@@ -264,9 +264,14 @@ def epilogue_program(hooks: Hooks, sides: tuple, out_dtype, shape: tuple[int, in
     where Rime's programs do not say it."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels._gemm import quantized
+    from dew.nn.kernels._gemm.locality import LogicalProgram
 
     if hooks.epilogue is None:
         return None
+    if isinstance(hooks.epilogue, LogicalProgram):
+        if hooks.out_forms is not None or (hooks.out_dtypes and len(hooks.out_dtypes) != 1):
+            raise rime_hooks.Untranslatable("a logical epilogue with formed or multi-output store")
+        return rime_hooks.Program(hooks.epilogue.text, hooks.epilogue.read)
     out_dtypes = hooks.out_dtypes or (out_dtype,)
     out_spans: tuple[int | None, ...] | None = None
     if hooks.out_forms is not None:
@@ -314,11 +319,18 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple, shape: tuple[int, int]) -
     once per row and each depth scale spans its block. Broadcast dimensions stay singleton until
     the hook itself broadcasts them. The program records how to index the original side storage."""
     from dew._rime import hooks as rime_hooks
+    from dew.nn.kernels._gemm import sides as hook_sides
     from dew.nn.kernels.axes import blocks_of
 
     if not hooks.sides_in_order:
         raise rime_hooks.Untranslatable("a side whose axes lie out of the launch's order")
     stored = getattr(hooks, name + '_axes')
+    if hooks.group_tiles and name == 'epilogue':
+        out = []
+        for side, axes in zip(sides, stored, strict=True):
+            desc = hook_sides.gradient_side(axes)
+            out.append((desc.tile_struct(shape, jnp.dtype(side.dtype)), desc.backing_axes))
+        return out
     rows, across = shape
     extents = {'rows': rows, 'groups': rows, 'depth' if name == 'prologue' else 'columns': across,
                **{axis: across for axes in stored for axis in axes if blocks_of(axis) is not None}}
@@ -496,7 +508,8 @@ def batched_launched(lhs: jax.Array, rhs: jax.Array, *, out_dtype, trans_rhs: bo
                      product: Product, whole: bool, interpret: bool) -> Callable | None:
     """Native `rime.batched_gemm` launch for plain 3D `[B, M, K] @ [B, N, K]^T` products
     (`templates.gemm.batched`), or None when the call should fold through `grouped_gmm` or XLA instead."""
-    if interpret or not trans_rhs or not whole or product.refusal is not None or product.promoted:
+    if (interpret or generation.draws() or not trans_rhs or not whole
+            or product.refusal is not None or product.promoted):
         return None
     if selection.forced(generation.Choice.GROUPED_MATMUL) not in (None, RIME.name):
         return None

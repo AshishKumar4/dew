@@ -149,12 +149,18 @@ def test_a_frozen_model_a_pool_placed_is_stacked_into_its_bank_where_its_rows_li
     (`multiprocess_worker.POOL_PLACED_ROWS`): on the bank's mesh (row 19755: read on the host, a process
     fetched shards it does not hold), on its devices in another order or shape, and on other devices of one
     shape or another, a region another host holds among them (rows 19761, 19766: one program over two
-    meshes; a placement of other devices and shape, which the companion transfer refused)."""
+    meshes; a placement of other devices and shape, which the companion transfer refused). Layers a placed
+    run left every other one in host memory are stacked alike, as is a bank stacked by stage of a host
+    array's layer beside placed ones in either memory (row 20834: each host read every row whole, which no
+    host holds, and moved each to every stage's devices)."""
     for report in run_pool("placed_bank", tmp_path / "out", 2):
+        staged = report.pop("stage-led")
+        assert staged["shards"] and all(staged["shards"]) and staged["placed"] and staged["stacked"], staged
         assert set(report) == set(worker.POOL_PLACED_ROWS)
         for name, case in report.items():
-            assert case["shards"] and all(case["shards"]), (name, case)
-            assert (case["rows_addressable"], case["placed"], case["stacked"]) == (False, True, True), name
+            for ran in (case, case["mixed"]):
+                assert ran["shards"] and all(ran["shards"]), (name, ran)
+                assert (ran["rows_addressable"], ran["placed"], ran["stacked"]) == (False, True, True), name
 
 
 def test_a_pools_fit_whose_count_fails_on_its_unlogging_rank_refuses_on_every_rank_and_fits_again(tmp_path):
@@ -2054,6 +2060,32 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
     assert [report["alone_width"] for report in reports] == [3 + 4, 4 + 4]
     for name in ("tokens", "lengths", "terminated", "decoder_steps"):
         assert reports[0][name] + reports[1][name] == single[name], name
+
+
+@pytest.mark.distributed
+def test_a_pools_lowering_publishes_only_what_every_rank_lowered_to_the_path_every_rank_named(tmp_path):
+    """A pool's lowering for a target (`published_lowering`, `dew lower`'s): a path one rank alone names is
+    refused on both ranks before either lowers; a lowering one rank's interrupt ends is published by none,
+    the interrupted rank raising its interrupt and its peer the peer's (`PeerCancelled`), neither waiting
+    for the other; and one both lower to one path is published there once (row 20867: the uninterrupted
+    rank, or the one naming a path, published and then waited for its peer at the export's agreement). An
+    interrupt landing on one rank at each point of its call, an agreement or a handoff between two, ends the
+    call on every rank, published by all or by none: its path holds the programs where its peer published
+    (row 20867's review: one landing between the lowering and its agreement, or past it, left the peer
+    waiting at the next agreement)."""
+    reports = run_pool("lowering_export", tmp_path / "pool", 2, devices=1, timeout=600)
+    assert all(report["stated"] not in ("published", "returned") for report in reports), reports
+    assert [report["interrupted"] for report in reports] == ["PeerCancelled", "KeyboardInterrupt"], reports
+    assert [report["agreed"] for report in reports] == ["published"] * 2, reports
+    assert all(report["written"] == ["agreed"] for report in reports), reports
+    assert reports[0]["programs"] == ["programs.json", "step.mlirbc"]
+    swept = [report["swept"] for report in reports]
+    assert len(swept[0]) == len(swept[1]) > 2, swept
+    for landing, ((first, held), (second, seen)) in enumerate(zip(*swept, strict=True)):
+        assert held == seen == (first == "published"), (landing, swept)
+        assert first in ("published", "PeerCancelled") and second in ("published", "KeyboardInterrupt"), (
+            landing, swept)
+    assert swept[1][-1][0] == "published"
 
 
 @pytest.mark.distributed

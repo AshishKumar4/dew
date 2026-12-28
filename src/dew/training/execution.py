@@ -49,6 +49,7 @@ from dew.inference.banks import (
     logical,
     narrowed,
     one_layer,
+    owned_row,
     placed_stack,
     without_banks,
 )
@@ -841,7 +842,10 @@ def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None
     row 19755) stacked where they lie (`placed_stack`); else the rows stacked on the host one device shard at
     a time (`StackedRows`), whatever memory each lies in (a held tree an earlier run placed holds some on the
     host and some on a device, a shared layer it pruned stays), each row's pages let go once the bank lands,
-    so the host holds one shard of the bank in transit, never the stack."""
+    so the host holds one shard of the bank in transit, never the stack. A row a placed run left, in either
+    memory, is read off the shards of it this process holds, laid on the devices that hold its part of the
+    bank first (`owned_row`), each row by the reader of its own kind: a global row no one host holds whole
+    is never read whole, nor laid where its bank holds none of it (row 20834)."""
     from dew.distributed.host import HostSource, StackedRows, place_leaf
     from dew.nn.host_memory import on_host, whole_bank
 
@@ -852,8 +856,10 @@ def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None
     if all(isinstance(row, jax.Array) for row in rows) and not on_host(rows):
         bank = placed_stack(rows, target, shape)
     else:
-        bank = place_leaf(StackedRows(tuple(row if isinstance(row, HostSource) else np.asarray(row)
-                                            for row in rows), shape), target)
+        bank = place_leaf(StackedRows(tuple(
+            owned_row(row, number, target, shape) if isinstance(row, jax.Array)
+            else row if isinstance(row, HostSource) else np.asarray(row)
+            for number, row in enumerate(rows)), shape), target)
     if stacked is not None:
         stacked.add(id(bank))
     return bank

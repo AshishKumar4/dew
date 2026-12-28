@@ -20,7 +20,6 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
-from concurrent.futures import Future
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack
 
 import jax
@@ -41,6 +40,7 @@ from jax.sharding import (
 )
 
 from dew import _cache, _environment, _facts, _records, _stated, communicators
+from dew._coordination import Produced, interrupts_held, interrupts_let
 from dew._devices import deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
@@ -212,7 +212,7 @@ to it raises (row 8411's review)."""
 def held_until_release(holder: Releasing) -> None:
     """Register `holder` for `release`, held weakly: a program as it is made, a cache as it first keeps a
     lowering."""
-    with _HOLDERS_LOCK:
+    with interrupts_held(), _HOLDERS_LOCK:
         _HOLDERS.add(holder)
 
 type Taken = Mapping[str, Callable[[], jax.stages.Compiled]]
@@ -502,29 +502,6 @@ def compiler_policy(explicit: Mapping | None = None) -> tuple:
     return effort, () if settings == (True, True, 0) else settings
 
 
-@dataclasses.dataclass(frozen=True)
-class Compiling:
-    """A program's first compile running in a thread of its own (`compiling`): the program, what its call
-    lowered from (`OuterProgram.abstract_of`, None for a plain jit) and its lowering, which Dew's compile
-    point takes where it compiles the same program over the same, lowering nothing again, else where it
-    lowers the same program (`program_key`) (`attempting`); and whether a call has taken its lowering
-    (`taken`), exposing a start that lowered again."""
-
-    program: Callable
-    abstract: Hashable | None
-    lowered: jax.stages.Lowered
-    attempt: Future
-    offline: bool
-    policy: tuple
-    options_key: str = ""
-    taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
-    refused: tuple | None = None
-    """The launches refused as its trace traced (`refusals.refusal_snapshot`), a Dew program's; None for
-    another's."""
-    reads: Facts = dataclasses.field(default_factory=dict)
-    """The facts its trace read (`_facts.recording`), a Dew program's."""
-
-
 @functools.cache
 def pallas_backends_imported() -> None:
     """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
@@ -535,74 +512,6 @@ def pallas_backends_imported() -> None:
     of them (row 5556)."""
     importlib.import_module("jax.experimental.pallas.tpu")
     importlib.import_module("jax.experimental.pallas.triton")
-
-
-def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
-    """`program` lowered here over these arguments (arrays or shapes), its first compile begun in a daemon
-    thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
-    while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
-    saying so (`dew._coordination.begun_behind`), so a run refused or stopped before taking it exits once
-    the compile ends, never through a compile XLA's exit tears down under it. A program a block hands
-    compiled (`taking`: a file of programs compiled ahead) is that executable, its thread none."""
-    from dew.nn.kernels import compiling
-
-    pallas_backends_imported()
-    # Dew's program's trace beside the launches refused as it traced and the facts it read, by which its
-    # begun lowering is taken (`_holds`).
-    traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
-                              else (program.trace(*args, **kwargs), None, {}))
-    lowered = traced.lower()
-    attempt: Future = compiling.Behind()
-    abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
-    offline = compiling.offline(compiling.devices_of(lowered) or ())
-    policy = compiler_policy(compiling.overrides(lowered, None))
-    options_key = compiling.option_key(lowered, None)
-    if (ahead := taken(lowered, None)) is not None:
-        attempt.set_running_or_notify_cancel()
-        attempt.set_result(compiling.Attempt(ahead()))
-        return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
-                         refused=refused, reads=reads)
-    # In this thread's context: the compile's target reads it (`compiling.for_devices`).
-    context, enter = contextvars.copy_context(), _cache.carried()
-
-    # Its compile runs inside jaxlib: the process's exit waits for it (`begun_behind`), so neither JAX's
-    # exit cleanup nor the C runtime's exit tears XLA down under it.
-    from dew._coordination import begun_behind
-
-    def said() -> None:
-        _log.warning("the process waits to exit for a program's compile it began beside its work, still "
-                     "running")
-
-    def attempted() -> None:
-        attempt.set_running_or_notify_cancel()
-        try:
-            with enter():
-                def _run():
-                    with _facts.detached(), compiling.behind(attempt):
-                        return compiling.attempted(lowered, None)
-
-                attempt.set_result(context.run(_run))
-        except BaseException as error:
-            # Its reader raises it (`attempting`).
-            attempt.set_exception(error)
-
-    begun_behind(attempted, name="dew-compile-ahead", waiting=said)
-    return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
-                     refused=refused, reads=reads)
-
-
-_ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
-    contextvars.ContextVar("dew_attempting", default=None))
-
-
-@contextlib.contextmanager
-def attempting(begun: Compiling | None) -> Iterator[None]:
-    """Within the block, a program compiled through Dew's compile point whose lowering is `begun`'s takes
-    its first compile from that thread (`compiling`), waiting for it there, and keeps it as one it compiled
-    itself (`compiling.compiled`'s `first`): the same program over the same abstract inputs takes the begun
-    lowering too, tracing nothing again; any other compiles as it would. None begins nothing."""
-    with _records.scoped(_ATTEMPTING, begun):
-        yield
 
 
 class _Collection(dict[str, jax.stages.Compiled]):
@@ -760,7 +669,7 @@ class _Lowering:
 
     program: OuterProgram
     key: tuple[Hashable, tuple]
-    pending: Future[_Kept | None]
+    pending: Produced[_Kept | None]
     lowered: jax.stages.Lowered
     args: tuple
     kwargs: dict
@@ -867,15 +776,22 @@ def _batched(publishing: Callable) -> Iterator[None]:
                     with call.enter():
                         executables.append(call.ahead())
                     held.append(call)
+        # Every staged call settled with interrupts held, within the abort, which lets go what none
+        # settled: one landing between two settlings left the later call's reservation for every later call
+        # to wait on (row 20854's review).
+        settled = []
+        with interrupts_held():
+            for call, executable in zip(held, executables, strict=True):
+                with call.enter():
+                    settled.append(_accepted(call.kept_from, call.lowered, call.relowered, call.refused,
+                                             call.reads))
+                    call.program._settle(call.key, call.pending, executable, settled[-1], call.args,
+                                         call.kwargs)
     except BaseException as failure:
-        for call in staged_calls():
-            call.program._released(call.key, call.pending, failure)
+        with interrupts_held():
+            for call in staged_calls():
+                call.program._released(call.key, call.pending, failure)
         raise
-    settled = []
-    for call, executable in zip(held, executables, strict=True):
-        with call.enter():
-            settled.append(_accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads))
-            call.program._settle(call.key, call.pending, executable, settled[-1], call.args, call.kwargs)
     # Heard and kept once every compile is settled, so a listener that raises, or a cache that fails, leaves
     # no call waiting.
     took = made([(call.span, None if call.restart is None else call.restart.made) for call in held],
@@ -1051,7 +967,7 @@ def release() -> None:
     owner: a later trainer of the process reads its step back from the persistent compilation cache."""
     # Snapshot under the lock, each holder asked outside it: a holder registers under its own lock
     # (`candidate_for` takes `_HOLDERS_LOCK` within `_KEEPING`), so asking it within ours inverts that order.
-    with _HOLDERS_LOCK:
+    with interrupts_held(), _HOLDERS_LOCK:
         holders = list(_HOLDERS)
     for holder in holders:
         holder.released()
@@ -1094,7 +1010,7 @@ class OuterProgram:
         # Every compile, in flight or settled, by its call's key and the refusals it began under
         # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
         # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept | None]] = (
+        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Produced[_Kept | None]] = (
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
@@ -1106,7 +1022,7 @@ class OuterProgram:
 
     def released(self) -> None:
         """Drop every executable it keeps (`release`), each compiled again at its next call."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             self._compiles.clear()
             self._kept.clear()
 
@@ -1154,7 +1070,7 @@ class OuterProgram:
         none was: read, never claimed, so a call at another key traces by a jit of its own and a held jit
         only answers its own call, from JAX's trace cache (traced at a new shape it would cache the program
         another thread's refusal made)."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             held = self._jits.get(key)
             if held is not None:
                 self._jits.move_to_end(key)
@@ -1172,7 +1088,7 @@ class OuterProgram:
     def _validated(self, key: Hashable, made: jax.stages.Wrapped) -> None:
         """`made`, a jit whose trace of the call of `key` read its refusals alone, the one that call takes
         from here on, where none is yet; the most recent `JITS_HELD` held."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             self._jits.setdefault(key, made)
             self._jits.move_to_end(key)
             while len(self._jits) > self.JITS_HELD:
@@ -1181,7 +1097,7 @@ class OuterProgram:
     def _invalidated(self, key: Hashable, held: jax.stages.Wrapped) -> None:
         """`held`, the jit validated for `key`, let go where a trace by it read other refusals (JAX's trace
         cache dropped its program and its trace raced, or its settle retraced past one)."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             if self._jits.get(key) is held:
                 del self._jits[key]
 
@@ -1241,7 +1157,7 @@ class OuterProgram:
     def _trace_facts(self, program: jax_core.Jaxpr, reads: Facts | None) -> Facts | None:
         """A fresh trace recorded its own facts. A JAX cache hit must replay the facts of
         exactly that program. A racing writer may not have published them yet."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             if reads is not None:
                 self._programs[program] = reads
                 return reads
@@ -1257,13 +1173,13 @@ class OuterProgram:
         from dew.nn.sharding import link_context
 
         mode = mode, link_context()
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             held = self._nested_jits.get(mode)
             if held is None:
                 held = self._nested_jits[mode] = made()
         traced, reads = _read_by(lambda: held.trace(*args, **kwargs))
         if self._trace_facts(traced.jaxpr, reads) is None:
-            with self._compiling:
+            with interrupts_held(), self._compiling:
                 if self._nested_jits.get(mode) is held:
                     del self._nested_jits[mode]
             return made()(*args, **kwargs)
@@ -1382,7 +1298,7 @@ class OuterProgram:
             kept = (_holding(self._kept.get(_Shapes(abstract, collected=True), ()), snapshot)
                     or _holding(self._kept.get(shapes, ()), snapshot)
                     or self._kept_for(shapes, args, kwargs, snapshot))
-            with self._compiling:
+            with interrupts_held(), self._compiling:
                 if kept in self._kept.get(kept.reserved[0], ()):
                     self._compiles.move_to_end(kept.reserved)
                     self._kept_under(key, kept)
@@ -1413,7 +1329,7 @@ class OuterProgram:
     def forgotten(self, executable: jax.stages.Compiled) -> None:
         """Keep `executable` no more, under any key reaching it: a call it ran compiles again. It is how a
         process gives up what a peer of its pool failed to compile, so both compile it next."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             for reserved in {kept.reserved for held in self._kept.values() for kept in held
                              if kept.executable is executable}:
                 self._compiles.pop(reserved, None)
@@ -1459,19 +1375,17 @@ class OuterProgram:
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, call)
 
-    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
+    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Produced[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
-        that waits on it waits on the work behind the steps that owns it (`compiling.Behind`)."""
+        that waits on it waits on the work behind the steps that owns it (`compiling.Behind`). Called with
+        interrupts held, by an owner whose release of it is armed (`_kept_for`, `_together`)."""
         from dew.nn.kernels import compiling
 
         while True:
             with self._compiling:
-                pending = self._compiles.get(key)
-                if pending is None:
+                if (pending := self._compiles.get(key)) is None:
                     pending = self._compiles[key] = compiling.reserved()
-                    # One bound over every compile it keeps (`_bounded`): this one, the most recently used,
-                    # is never the one it lets go.
-                    self._bounded()
+                    self._bounded()  # One bound over every compile it keeps, never letting this one go.
                     return pending, True
                 self._compiles.move_to_end(key)
             if (not pending.done() or pending.exception() is not None
@@ -1483,18 +1397,21 @@ class OuterProgram:
                     self._let_go(key)
 
     def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> _Kept:
-        """What a call of `key` under `snapshot` runs, compiled where nothing is (`compiled`), by the caller
-        owning its reservation (`_reserved`, of the key and the refusals)."""
+        """What a call of `key` under `snapshot` runs, compiled where nothing is (`compiled`) by the caller
+        owning its reservation (`_reserved`), reserved with interrupts held: its compile let in, a failure
+        there letting the reservation go, and its settling held whole (row 20854's review)."""
         while True:
             reserved = key, snapshot
-            pending, owner = self._reserved(reserved)
-            if owner:
-                try:
-                    executable, digest, settled = self._compiled_digested(args, kwargs)
-                except BaseException as error:
-                    self._released(reserved, pending, error)
-                    raise
-                return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
+            with interrupts_held():
+                pending, owner = self._reserved(reserved)
+                if owner:
+                    try:
+                        executable, digest, settled = interrupts_let(
+                            lambda: self._compiled_digested(args, kwargs))
+                    except BaseException as error:
+                        self._released(reserved, pending, error)
+                        raise
+                    return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
             if (kept := pending.result()) is None:
                 snapshot = refusals._snapshot()
             elif _current(kept.checked, snapshot):
@@ -1535,50 +1452,65 @@ class OuterProgram:
         """Warm one executable per signature and set of trace facts. An earlier invocation still
         needs its own result if a later one observes different facts under the same signature."""
         variants = together.setdefault((id(self), key), [])
-        if variants:
-            held = next((call for call in reversed(variants) if _holds(call.reads, key[1])), None)
-            pending = held.pending if held is not None else Future()
-            # Keep the last requested variant for live dispatch. Neither a release nor another
-            # owner's reservation can be undone by this batch.
-            if held is None or len(variants) > 1:
-                with self._compiling:
-                    if any(self._compiles.get(key) is call.pending for call in variants):
-                        self._compiles[key] = pending
-            if held is not None:
-                _facts.replay(held.reads)
-                return _visible_outputs(held.lowered), pending, None
-        else:
-            pending, owner = self._reserved(key)
-            if not owner:
-                # A foreign owner may be waiting on our batch. Infer outputs without waiting.
-                if pending.done() and pending.exception() is None:
-                    kept = pending.result()
-                    if kept is not None and _current(kept.checked, key[1]):
-                        _facts.replay(kept.reads)
-                        return kept.outputs, pending, None
-                traced, refused, reads = self._snapshot_trace(args, kwargs)
-                restart = self._restart(args, kwargs)
-                lowered = _lowered_for(restart, traced)
-                return _visible_outputs(lowered), pending, (lowered, refused, reads, restart)
-        try:
-            with spanned(Span(self.called)) as span:
-                restart = self._restart(args, kwargs)
-                if (held := None if restart is None else restart.found()) is not None:
-                    lowered, refused, reads = held
-                    _facts.replay(reads)
-                else:
-                    traced, refused, reads = self._snapshot_trace(args, kwargs)
-                    lowered = _lowered_for(restart, traced)
-                outputs = _visible_outputs(lowered)
-                ahead = taken(lowered, None)
-        except BaseException as failure:
-            self._released(key, pending, failure)
-            raise
-        variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter, span,
-                                  restart=restart, ahead=ahead))
-        return outputs, pending, None
 
-    def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept | None],
+        def traced() -> tuple[jax.stages.Lowered, tuple, Facts, Restart | None]:
+            # The owner's: a restart's program found where its last process kept it (`Restart.found`).
+            restart = self._restart(args, kwargs)
+            if (found := None if restart is None else restart.found()) is not None:
+                lowered, refused, reads = found
+                _facts.replay(reads)
+                return lowered, refused, reads, restart
+            trace, refused, reads = self._snapshot_trace(args, kwargs)
+            return _lowered_for(restart, trace), refused, reads, restart
+
+        # Reserved and staged with interrupts held, its trace let in: a reservation this batch made, or a
+        # variant's it published, is let go by any failure until it is staged with the batch (`_batched`),
+        # which settles or lets go what it stages (row 20854's review).
+        made = None
+        with interrupts_held():
+            try:
+                if not variants:
+                    pending, owner = self._reserved(key)
+                    if not owner:
+                        # A foreign owner may be waiting on our batch. Infer outputs without waiting.
+                        if pending.done() and pending.exception() is None:
+                            kept = pending.result()
+                            if kept is not None and _current(kept.checked, key[1]):
+                                _facts.replay(kept.reads)
+                                return kept.outputs, pending, None
+                        # Traced and lowered here, no restart's cross-process lookup taken for a compile
+                        # this batch does not own.
+                        trace, refused, reads = interrupts_let(lambda: self._snapshot_trace(args, kwargs))
+                        restart = self._restart(args, kwargs)
+                        lowered = interrupts_let(lambda: _lowered_for(restart, trace))
+                        return _visible_outputs(lowered), pending, (lowered, refused, reads, restart)
+                    made = pending
+                else:
+                    held = next((call for call in reversed(variants) if _holds(call.reads, key[1])), None)
+                    pending = held.pending if held is not None else Produced()
+                    made = None if held is not None else pending
+                    # Keep the last requested variant for live dispatch. Neither a release nor another
+                    # owner's reservation can be undone by this batch.
+                    if held is None or len(variants) > 1:
+                        with self._compiling:
+                            if any(self._compiles.get(key) is call.pending for call in variants):
+                                self._compiles[key] = pending
+                    if held is not None:
+                        _facts.replay(held.reads)
+                        return _visible_outputs(held.lowered), pending, None
+                with spanned(Span(self.called)) as span:
+                    lowered, refused, reads, restart = interrupts_let(traced)
+                    outputs = _visible_outputs(lowered)
+                    ahead = taken(lowered, None)
+                variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter,
+                                          span, restart=restart, ahead=ahead))
+            except BaseException as failure:
+                if made is not None:
+                    self._released(key, made, failure)
+                raise
+            return outputs, pending, None
+
+    def _settle(self, reserved: tuple[Hashable, tuple], pending: Produced[_Kept | None],
                 executable: jax.stages.Compiled, settled: _Accepted,
                 args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
@@ -1590,7 +1522,7 @@ class OuterProgram:
         key = reserved[0]
         accepted = (key, refused)
         kept = _Kept(executable, reads, refused, accepted, outputs, digest)
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             # Release can retire this reservation while XLA is running. Finish for its waiters
             # without publishing over a subsequent compile of the same signature.
             owns = self._compiles.get(reserved) is pending
@@ -1598,9 +1530,7 @@ class OuterProgram:
                 del self._compiles[reserved]
                 owns = accepted not in self._compiles
                 if owns:
-                    answered: Future[_Kept | None] = Future()
-                    answered.set_result(kept)
-                    self._compiles[accepted] = answered
+                    self._compiles[accepted] = Produced.settled(kept)
             if owns:
                 self._kept_under(key, kept)
                 self._bounded()
@@ -1614,7 +1544,7 @@ class OuterProgram:
         released (`released`). It says that one is kept, not that it is the one a call over given arguments
         runs: a caller reads it of a program called over one shape alone (a kept start's,
         `dew.training.distributed.start_compiling`)."""
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             return any(self._kept.values())
 
     def guided(self, executable: jax.stages.Compiled, replacement: jax.stages.Compiled) -> None:
@@ -1639,19 +1569,21 @@ class OuterProgram:
             raise ValueError(f"{self.called}'s guided compile states other {', '.join(differs)} than the "
                              f"executable it replaces: {differs}")
         # Each record keeping it, which its compile's future and every key reaching it answer with.
-        with self._compiling:
+        with interrupts_held(), self._compiling:
             for kept in (kept for kept_all in self._kept.values() for kept in kept_all):
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple[Hashable, tuple], pending: Future[_Kept | None],
+    def _released(self, key: tuple[Hashable, tuple], pending: Produced[_Kept | None],
                   failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
-        the program keeping none."""
-        with self._compiling:
-            if self._compiles.get(key) is pending:
-                del self._compiles[key]
-        if not pending.done():
+        the program keeping none; one settled (`_settle`, done) is committed, and left as it is."""
+        with interrupts_held():
+            if pending.done():
+                return
+            with self._compiling:
+                if self._compiles.get(key) is pending:
+                    del self._compiles[key]
             pending.set_exception(failure)
 
     def compiled(self, *args, **kwargs) -> jax.stages.Compiled:
@@ -1696,12 +1628,13 @@ class OuterProgram:
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels import compiling
+        from dew.nn.kernels.begun import attempted_here
 
         relowered: Relowered = []
         restart: Restart | None = None
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
         # the same abstract inputs, lowers nothing again: the begun lowering is its.
-        begun = _ATTEMPTING.get()
+        begun = attempted_here()
         if joined is not None:
             lowered, refused, reads, restart = joined
         elif lower_with is not None:
@@ -1970,10 +1903,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
                         if variable not in apart and not isinstance(value, decimal.Context)
                         and not _at_default(variable, held := stated(value))),
                        key=lambda pair: (pair[0].name, id(pair[0])))
-    # The run's boxed axes whole, where no fact holds them: a trace held with its facts reads each entry it
-    # asks through one (`sharding.boxed_at`), checked where it is taken.
-    boxes = () if facts_apart else sharding.boxes_stated()
-    entry = (sharding.trace_context(), boxes, sharding.stage_sites())
+    entry = (sharding.trace_context(), sharding.stage_sites())
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
             tuple((name, value) for name in sorted(_environment.KEYED)
@@ -2059,7 +1989,7 @@ def kernel_context() -> KernelContext:
             return KernelContext(portable)
         # Neither a repr nor a hash distinguishes arbitrary clients' context values. Match them
         # by equality here and keep the opaque trace out of the process's launch and verdict tables.
-        with refusals._GUARD:
+        with refusals.guarded():
             context = _local_kernel(trace)
             if (scope := refusals._SCOPE.get()) is not None:
                 scope.contexts.add(context)

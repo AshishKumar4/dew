@@ -50,8 +50,9 @@ def stated(value) -> Hashable:
     stated (`Again`), so a graph sharing its parts at every level states in time and size linear in its
     parts, not in its paths (an answer two levels of which shared each part grew exponentially); a part
     holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), and a tuple of
-    plain values, are their own statement, told before any part is walked: most questions and answers a trace
-    reads are one (a trace's context states 40 of them a call, `options.trace_context`)."""
+    plain values, are their own statement wherever they sit, told before any part is walked: most questions
+    and answers a trace reads are one (a trace's context states 40 of them a call,
+    `options.trace_context`)."""
     if type(value) in _PLAIN or (type(value) is tuple and _plain(value)):
         return value
     import jax
@@ -65,7 +66,9 @@ def stated(value) -> Hashable:
 
     def state(value) -> Hashable:
         kind = type(value)
-        if kind in _PLAIN:
+        # A plain value and a tuple of them state themselves wherever they sit, never a place among parts
+        # (`Again`): a question a restart asks again holds them as its arguments (a module's path twice).
+        if kind in _PLAIN or (kind is tuple and _plain(value)):
             return value
         if kind not in (tuple, list, dict):
             if isinstance(value, jax.Array):
@@ -185,6 +188,30 @@ def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: Tr
     set_here = {key for fact in facts for key, (asked, answer) in of(fact, captured).items()
                 if own(key) and asked() != answer}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in set_here}))
+
+
+@contextlib.contextmanager
+def answering_restored(enter: Callable[[], contextlib.AbstractContextManager]) -> Iterator[None]:
+    """Within the block, under the states `enter()` sets again (a context carried to a rule JAX traces
+    later, `dew._cache.Carried`), the facts read reach every enclosing recording but those these states
+    answer: a read that answers otherwise once the caller's states stand again, and as it did under
+    `enter()` asked once more, is the block's own (a choice's kernel, a projection's role, JAX's matmul
+    precision, whichever state a fact reads: none is listed); one that answers otherwise there too changed
+    with time, not with the states (a refusal its launch met), and reaches the recordings as it was read.
+    Both askings record into no recording (`detached`): a fact read through another (`device_memory`'s
+    `host_memory_share`) would record that one's answer where it was asked. A fact reading both such states
+    and an input none of them sets reads that input through a fact of its own (`dew.nn.kernels.report`'s
+    `named_certifying_kind`), which no state moves, so the recordings around keep it."""
+    with recording(alone=True) as reads, enter():
+        yield
+    captured = copied(reads)
+    with detached():
+        moved = {key: answered for key, answered in captured.items() if answered[0]() != answered[1]}
+        own: set[Hashable] = set()
+        if moved:
+            with enter():
+                own = {key for key, (asked, answer) in moved.items() if asked() == answer}
+    replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in own}))
 
 
 def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Callable[Question, Answer]:

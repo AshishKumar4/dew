@@ -162,6 +162,42 @@ def test_splash_softcap_accepts_static_visibility():
         np.testing.assert_array_equal(run(**given), expected, strict=True)
 
 
+@pytest.mark.parametrize("held", ["each head's", "a row's", "every row's"])
+def test_splash_meets_a_column_mask_with_a_key_validity_of_any_rank(held):
+    """A column mask `[1, 1, 1, K]` meets a key validity, each query head's own `[B, H, K]`, a row's
+    `[B, K]` or every row's `[K]`, head by head (`attention_tpu.tpu_visibility`), as the call is planned and
+    as it runs: head h of four over uniform weights sees its keys h and h + 64 within the mask's columns,
+    not h + 96 past them (h zero where every head holds one validity), so its output is their values'
+    mean, h + 32, on the TPU kernel as on the reference."""
+    at = jnp.arange(128)
+    query, key = jnp.zeros((1, 128, 4, 64)), jnp.zeros((1, 128, 2, 64))
+    value = jnp.broadcast_to(at[None, :, None, None], key.shape).astype(jnp.float32)
+    heads = jnp.arange(4)[:, None] if held == "each head's" else jnp.zeros((1, 1), jnp.int32)
+    seen = (at == heads) | (at == heads + 64) | (at == heads + 96)
+    valid = {"each head's": seen[None], "a row's": seen, "every row's": seen[0]}[held]
+    mask = (at < 96)[None, None, None]
+    expected = jnp.broadcast_to((heads[:, 0] + 32.0)[None, None, :, None], query.shape)
+    for implementation in ("tpu", "reference"):
+        out = jax.jit(lambda q, k, v, implementation=implementation: scaled_dot_product_attention(
+            q, k, v, implementation=implementation, key_valid=valid, mask=mask))(query, key, value)
+        np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("mask_heads, valid_heads", [(4, 1), (1, 4), (4, 4)])
+def test_a_splash_grid_holds_the_rows_and_heads_its_mask_and_validity_broadcast_to(mask_heads, valid_heads):
+    """A dynamic mask `[1, h, Q, K]` beside a key validity `[2, h', K]`, either a single head: the grid
+    Splash plans its mask over (`attention_tpu.splash_grid`) holds the rows and heads both broadcast to,
+    those of the mask the call runs (`visibility_mask`)."""
+    from dew.nn.attention_masks import visibility_mask
+    from dew.nn.attention_tpu import splash_grid
+
+    mask, valid = jnp.ones((1, mask_heads, 128, 128), bool), jnp.ones((2, valid_heads, 128), bool)
+    planned = splash_grid(4, causal=False, sliding_window=None, mask=jax.ShapeDtypeStruct(mask.shape, bool),
+                          segment_ids=None, key_valid=jax.ShapeDtypeStruct(valid.shape, bool))
+    ran = visibility_mask(128, 128, causal=False, sliding_window=None, mask=mask, key_valid=valid)
+    assert planned == ran.shape[:2] == (2, 4)
+
+
 def test_splash_counts_packed_windows_in_each_document():
     q = jnp.zeros((1, 128, 2, 64))
     slots = np.arange(128, dtype=np.int32)[None]

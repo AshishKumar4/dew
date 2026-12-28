@@ -286,8 +286,8 @@ class Run:
 
     def record(self, arm, pack, weights, device, peak, seconds, losses, norms, work, packages,
                precision, storage):
-        if not math.isfinite(seconds) or seconds <= 0 or not peak:
-            raise ValueError(f"{arm} has no positive timed window or allocator peak")
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{arm} has no positive timed window")
         if any(len(series) != self.total or not np.isfinite(series).all() for series in (losses, norms)):
             raise ValueError(f"{arm} did not complete every update with finite loss and gradient norm")
         if work.tokens_per_step != pack.tokens or work.batch_shape != pack.text.shape:
@@ -364,9 +364,10 @@ def train_dew(root: Path, run: Run) -> None:
     storage = {"copy_elements": sum(x.size for x in copies),
                "copy_dtypes": sorted({x.dtype.name for x in copies}),
                "gradient_norm_dtype": norms[-1].dtype.name}
-    record = run.record("dew", pack, weights, device.device_kind, window.whole_peak_allocated,
+    record = run.record("dew", pack, weights, device.device_kind, window.whole_peak["peak_device_bytes"],
                         elapsed, np.asarray(losses), np.asarray(norms), work, {"jax": jax.__version__},
                         precision, storage)
+    record.update({part: window.whole_peak[part] for part in ("peak_in_use_bytes", "peak_reserved_bytes")})
     common.attach_xplane_profile(record, trace, run.profile)
     common.write_record(root / "dew.json", record)
 

@@ -33,8 +33,7 @@ plan each lighter rung the run's remat-first search passed over that fits, at th
 tools/benchmark_step.py times each on the GPUs, a case at its remat and head tile, a plan of s
 microbatches as its microbatch's rows accumulated s times (`accumulation`), the time it reports a
 microbatch's, s of them an update; and the run names the fastest by its model's remat, `--trainer.split`
-and `LMObjective.head_tile`. No run times plans itself.
-"""
+and `LMObjective.head_tile`. No run times plans itself."""
 
 from __future__ import annotations
 
@@ -78,6 +77,7 @@ from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
 from dew.nn.kernels import compiling, options, refusals
+from dew.nn.kernels.begun import attempting
 from dew.nn.kernels.generation import (
     assumed,
     built_target,
@@ -89,7 +89,6 @@ from dew.nn.kernels.generation import (
 )
 from dew.nn.kernels.options import (
     OuterProgram,
-    attempting,
     collecting,
     compiled_output_shapes,
     owned_program,
@@ -2014,7 +2013,7 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
                                  phase: int) -> Release:
     """A plan of `trainer`'s step of data phase `phase`, at its pass count and device steps, over `state`'s
     shapes and `batch` (`LaterPlans`), on a compiler and objective of its own, its FLOP count waited for here
-    (`steps_kept_after`), its executables held by the run's compiler (`FitSearch.executables`), a search's
+    (`kept_after`), its executables held by the run's compiler (`FitSearch.executables`), a search's
     none of whose candidates fit the devices off the loop among them, which the boundary judges again."""
     from dew.mesh import FSDP_AXIS
     from dew.training.compiler import StepCompiler
@@ -2030,8 +2029,7 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
                             remat_stated=trainer._compiler.remat_stated, run=trainer._compiler.run)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())
     try:
-        with compiler.steps_kept_after():
-            compiler._plan(stepping, state, batch, None, provisional=True)
+        compiler.kept_after(lambda: compiler._plan(stepping, state, batch, None, provisional=True))
     except PlanRefused as refused:
         _log.info("the step of data phase %d fits no plan off the loop; its boundary plans it: %s", phase,
                   str(refused))
@@ -2101,9 +2099,11 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
-    with trainer._compiler.steps_kept_after(), Ledger(None) as work, stepping_whole(), modules_held():
-        ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known,
-                               resume=resume)
+    def planned() -> tuple[AheadOfTime, Ledger]:
+        with Ledger(None) as work, stepping_whole(), modules_held():
+            return _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology,
+                                  known=known, resume=resume), work
+    ahead, work = trainer._compiler.kept_after(planned)
     parts = {"start": 0.}
     for event in work.programs:
         key = "start" if event.called == START_PROGRAM else event.kind

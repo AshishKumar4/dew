@@ -603,7 +603,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
     agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
-    (`begun_behind`), as for any program's compile begun beside its caller (`options.compiling`). The thread
+    (`begun_behind`), as for any program's compile begun beside its caller (`begun.compiling`). The thread
     and the future its outcome settles."""
     from dew.nn.kernels.compiling import Behind, behind
 

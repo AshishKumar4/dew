@@ -58,6 +58,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import peak_memory
+
 
 @dataclasses.dataclass(frozen=True)
 class Shape:
@@ -497,18 +500,19 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
                 # process's stderr: raised past the row, a measured forward went unwritten.
                 traceback.print_exc()
                 row.update({part: None, 'failed_stage': part, 'error': _failure(error)})
-                row[part.replace('_ms', '_peak_mb')] = _jax_peak()
+                row.update(_jax_peak(part.removesuffix('_ms')))
                 break
-            row[part.replace('_ms', '_peak_mb')] = _jax_peak()
+            row.update(_jax_peak(part.removesuffix('_ms')))
     return rows
 
 
-def _jax_peak() -> float | None:
-    """The process's peak device memory so far in MB (None where the backend keeps no statistics)."""
-    import jax
-
-    stats = jax.devices()[0].memory_stats()
-    return None if not stats or 'peak_bytes_in_use' not in stats else stats['peak_bytes_in_use'] / 2 ** 20
+def _jax_peak(part: str) -> dict[str, float | None]:
+    """The process's peak device memory so far and that peak's parts (`peak_memory.Peaks.row`), of the
+    largest of its devices, as `part`'s fields in MB; None each that a device does not state."""
+    row = peak_memory.local().row()
+    return {f'{part}_{field}_mb': None if held is None else held / 2 ** 20
+            for field, held in (('peak', row['peak_device_bytes']), ('peak_in_use', row['peak_in_use_bytes']),
+                                ('peak_reserved', row['peak_reserved_bytes']))}
 
 
 def _failure(error: BaseException) -> str:
@@ -773,26 +777,29 @@ def main(argv: list[str] | None = None) -> None:
     except Unselected as refused:
         parser.error(str(refused))
     failed = []
-    for name, arms in runs:
+    pairs = [(name, arm) for name, arms in runs for arm in arms]
+    if len(pairs) > 1:
+        # Each (shape, arm) in its own process however another ended, an arm named or not: a process's peak
+        # memory never falls (JAX's is a process's), so a pair after another would read the earlier one's
+        # high water as its own. One ending without its row fails the run.
+        for name, arm in pairs:
+            command = [sys.executable, __file__, args.mode, '--shape', name, '--arm', arm, '--warmup',
+                       str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
+                       *(['--out', args.out] if args.out else []),
+                       *(['--length', str(args.length)] if args.length is not None else [])]
+            ended = subprocess.run(command, check=False)
+            if ended.returncode:
+                failed.append(f"{name} {arm} (exit {ended.returncode})")
+    else:
+        (name, arm), = pairs
         shape = SHAPES[name] if args.length is None else dataclasses.replace(SHAPES[name], length=args.length)
-        if args.mode == 'jax' and args.arm is None:
-            # Every arm runs in its process however another ended; one ending without its row fails the run.
-            for arm in arms:
-                command = [sys.executable, __file__, 'jax', '--shape', name, '--arm', arm, '--warmup',
-                           str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
-                           *(['--out', args.out] if args.out else []),
-                           *(['--length', str(args.length)] if args.length else [])]
-                ended = subprocess.run(command, check=False)
-                if ended.returncode:
-                    failed.append(f"{name} {arm} (exit {ended.returncode})")
-            continue
         if args.mode == 'jax':
             import jax
-            found = jax_arms(name, shape, args.warmup, args.repeats, args.arm)
+            found = jax_arms(name, shape, args.warmup, args.repeats, arm)
             for row in found:
                 row['device'] = jax.devices()[0].device_kind
         else:
-            found = [torch_arm(name, shape, args.arm, args.warmup, args.repeats)]
+            found = [torch_arm(name, shape, arm, args.warmup, args.repeats)]
         for row in found:
             row.update(time=time.time(), length=shape.length)
             line = json.dumps(row)

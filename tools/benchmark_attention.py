@@ -385,7 +385,7 @@ def main(config: BenchmarkConfig) -> list[dict]:
             case["sequence_length"], case["head_dim"], case["causal"])):
         for row in measure(list(group), config):
             peak = peaks[len(rows)]
-            row["peak_device_bytes"] = peak_memory.max_peak(peak) if row["served"] else None
+            row.update((peak if row["served"] else peak_memory.Peaks()).row())
             rows.append(row)
             for reason in row.get("unavailable", ()):
                 print(f"Unavailable vendor implementation: {reason}")

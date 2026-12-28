@@ -9,24 +9,22 @@ import jax
 import jax.numpy as jnp
 
 from dew._cache import unintercepted
-from dew._facts import traced_fact
 from dew._rime import composites
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
-from dew.nn.precision import float32_einsum, products_quantized
+from dew.nn.precision import float32_einsum, qwix_rule
 
-from .attention_masks import KeySpans, dense
+from .attention_masks import KeySpans, by_key_head, dense
 from .attention_rime import rime_spans
 
 
-@traced_fact
 def owner():
-    """Active Qwix `dot_general` rule at the calling module, or None."""
-    if not products_quantized():
-        return None
-    from qwix import pallas as qwix_pallas
+    """Active Qwix `dot_general` rule at the calling module, or None: within a quantized model's method (the
+    context a trace keys on, `dew._cache.QUANTIZED_TRACE`), Qwix's rule read through its fact, a module it
+    leaves alone's None among its answers (`dew.nn.precision.qwix_rule`)."""
+    from dew._cache import QUANTIZED_TRACE
 
-    return qwix_pallas.get_current_rule("dot_general")
+    return None if QUANTIZED_TRACE.value is None else qwix_rule()
 
 
 def quantizing():
@@ -99,7 +97,7 @@ class Scored:
 def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                scored: Scored) -> jax.Array:
     """The forward: the codes on Rime's quantized launch at unit logit scale, the weights coded at each
-    row's maximum (`BOUND`), the output taken by the values' columns' scales."""
+    row's maximum (`BOUND`), the output taken by the values' columns' scales, in the values' dtype."""
     query_codes, key_codes, value_codes, query_scale, key_scale, columns = _operands(query, key, value)
     mask, window, held = rime_spans(spans)
     with (composites.meaning() if scored.meaning else contextlib.nullcontext()):
@@ -108,7 +106,7 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
                                            bias=scored.bias, softcap=scored.softcap,
                                            query_scales=query_scale, key_scales=key_scale, rounds=BOUND,
                                            reads=spans.reads, reached=spans.reached)[0]
-    return (out * columns).astype(query.dtype)
+    return (out * columns).astype(value.dtype)
 
 
 def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -116,7 +114,8 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     """The call densely as Qwix's straight-through rule over its original residuals differentiates it, whose
     derivative alone the backward takes (`_attend_backward`): the logits the whole product plus its
     quantized one's difference from it, held constant, so the weights are the quantized logits'; the
-    values' product the whole one, its weights' and values' gradients each the other's original operand."""
+    values' product the whole one, its weights' and values' gradients each the other's original operand, its
+    output in the values' dtype as the forward's."""
     batch, queries, heads, width = query.shape
     kv_heads, keys = key.shape[2], spans.keys
     query_codes, key_codes, _, query_scale, key_scale, _ = _operands(query, key, value)
@@ -135,7 +134,7 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     if (bias := scored.bias) is not None:
         logits = logits + bias.logits(bias.terms, jnp.arange(keys, dtype=jnp.int32))
     hidden = jnp.float32(-jnp.inf if scored.fill is None else scored.fill)
-    logits = jnp.where(dense(spans)[:, None], logits, hidden)
+    logits = jnp.where(by_key_head(dense, spans), logits, hidden)
     peak = jnp.max(logits, axis=-1, keepdims=True)
     weights = jnp.exp(logits - jnp.where(jnp.isfinite(peak), peak, 0.0))
     total = jnp.sum(weights, axis=-1, keepdims=True)
@@ -146,7 +145,7 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
                               preferred_element_type=jnp.float32).reshape(batch, heads, queries, -1)
 
     seen = jnp.where(total > 0, total, 1.0)
-    return jnp.swapaxes(valued(weights / seen, value), 1, 2).astype(query.dtype)
+    return jnp.swapaxes(valued(weights / seen, value), 1, 2).astype(value.dtype)
 
 
 def _attend_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,

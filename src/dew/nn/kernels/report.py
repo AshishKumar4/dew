@@ -17,6 +17,7 @@ import jax
 
 from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
+from dew._coordination import interrupts_held
 from dew.nn.kernels import (
     assemblers,
     compiling,
@@ -38,7 +39,6 @@ from dew.nn.kernels.kernel_names import callers, kernel_of
 from dew.nn.kernels.refusals import (
     _ASIDE,
     _CERTIFYING,
-    _GUARD,
     _SETTLING,
     _TARGETED,
     Aside,
@@ -62,6 +62,7 @@ from dew.nn.kernels.refusals import (
     _Settlement,
     _withdrawn_captures,
     called,
+    guarded,
     names,
     refusals_of,
     spilled,
@@ -141,15 +142,18 @@ def _submitted(aside: Aside, key: _Certificate, work: Callable[[], lowerings.Res
         with held(), unblocked():
             return work()
 
-    with _GUARD:
-        if key in _CERTIFIED or key in _UNCERTIFIED:
-            return
-        lowering, mine = lowerings.reserved(key, functools.partial(context.run, isolated))
-        aside.pending[key] = dataclasses.replace(aside.pending[key], kernels=lowering.future, owned=mine)
-    if mine and aside.closed:
-        lowerings.ran(key, lowering)
-    elif mine:
-        _pool(aside).submit(lowerings.ran, key, lowering)
+    # Reserved and handed to whoever runs it with interrupts held, as `certified` reserves (row 20854's
+    # review), its run letting its work in (`lowerings.ran`).
+    with interrupts_held():
+        with guarded():
+            if key in _CERTIFIED or key in _UNCERTIFIED:
+                return
+            lowering, mine = lowerings.reserved(key, functools.partial(context.run, isolated))
+            aside.pending[key] = dataclasses.replace(aside.pending[key], kernels=lowering.future, owned=mine)
+        if mine and aside.closed:
+            lowerings.ran(key, lowering)
+        elif mine:
+            _pool(aside).submit(lowerings.ran, key, lowering)
 
 
 def _pool(aside: Aside) -> ThreadPoolExecutor:
@@ -157,7 +161,7 @@ def _pool(aside: Aside) -> ThreadPoolExecutor:
     certifies."""
     from dew.nn.kernels.options import pallas_backends_imported
 
-    with _GUARD:
+    with guarded():
         if aside.opened is None:
             # Every Pallas backend imported before its threads trace beside this one.
             pallas_backends_imported()
@@ -167,7 +171,7 @@ def _pool(aside: Aside) -> ThreadPoolExecutor:
 
 def settled_aside(aside: Aside, settlement: _Settlement) -> frozenset[tuple]:
     """Keep or refuse the launches submitted beside this trace in their original order."""
-    with _GUARD:
+    with guarded():
         captured = list(aside.pending.items())
     try:
         return _settled_captures(aside, captured, settlement)
@@ -191,7 +195,7 @@ def _settled_captures(aside: Aside, captured: list[tuple[_Certificate, _AsideLau
     """`_settled_aside`'s keeping of each of `captured`, in order, the keys of those refused."""
     refused = set()
     for key, each in captured:
-        with _GUARD:
+        with guarded():
             aside.pending.pop(key, None)
             # One certified meanwhile (a refusal's ladder, `tuning.KernelOp._certified`; another caller's
             # drain): its verdict is this block's to apply to its own scopes, which that caller never held.
@@ -203,7 +207,7 @@ def _settled_captures(aside: Aside, captured: list[tuple[_Certificate, _AsideLau
         else:
             continue
         if spilling:
-            with _GUARD:
+            with guarded():
                 scopes = tuple(each.reporting)
             kept = True
             launch = Launch(key.identity, type(each.op).__name__, each.config, shared=key.launch[0])
@@ -215,7 +219,7 @@ def _settled_captures(aside: Aside, captured: list[tuple[_Certificate, _AsideLau
                     kept = _offered_again(key.identity, each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
-                with _GUARD:
+                with guarded():
                     settlement.deferred.append((key, launch, spilling, reporting))
             # A trace afresh would take a kept one again (`keep_refusal`): none is asked for it.
             if not kept:
@@ -269,7 +273,7 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
     key, device = found
     aside = _ASIDE.get()
     reporting = _reporting()
-    with _GUARD:
+    with guarded():
         held = _CERTIFIED.get(key)
         if held is None:
             if key in _UNCERTIFIED:
@@ -306,17 +310,20 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
         return _assembled_launch(lowered, device)
 
     # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
-    # run here), else this one's, reserved here before any other thread asks.
-    with _GUARD:
-        held = _CERTIFIED.get(key)
-        reservation = lowerings.reserved(key) if held is None and key not in _UNCERTIFIED else None
-    if reservation is None:
-        return None if held is None else _outcome(key, held)
-    lowering, mine = reservation
-    if mine:
-        lowerings.finished(key, lowering, lowered_here)
-    else:
-        lowerings.ran(key, lowering)
+    # run here), else this one's, reserved here before any other thread asks. Reserved and ended with
+    # interrupts held, the lowering itself let in (`lowerings.finished`): one landing between would leave a
+    # reservation every later certification of the launch waits on (the review of row 20854's head).
+    with interrupts_held():
+        with guarded():
+            held = _CERTIFIED.get(key)
+            reservation = lowerings.reserved(key) if held is None and key not in _UNCERTIFIED else None
+        if reservation is None:
+            return None if held is None else _outcome(key, held)
+        lowering, mine = reservation
+        if mine:
+            lowerings.finished(key, lowering, lowered_here)
+        else:
+            lowerings.ran(key, lowering)
     return _result(key, op, device, stored, lowering.future)
 
 
@@ -354,7 +361,7 @@ def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> N
     before certification (`settled`), and the gate names it (`uncertified`)."""
     _log.warning("launch %s at %s is not certified: XLA does not compile it alone (%s)",
                  type(op).__name__, config, str(error)[:200])
-    with _GUARD:
+    with guarded():
         _UNCERTIFIED[key] = str(error)[:400]
         lowerings.withdrawn(key)
 
@@ -364,7 +371,7 @@ def _kept_certification(key: _Certificate, op, kernels: verdict_store.Verdict,
     """Publish a verdict once per process, preserving the first result of concurrent callers."""
     kernels = _published(verdict_target(device), stored, kernels)
     found = Certification(type(op).__name__, key.config, kernels, read, device)
-    with _GUARD:
+    with guarded():
         if found.refused:
             _CERTIFIED[key] = found
         else:
@@ -439,13 +446,13 @@ def _verdict_fields() -> list[str]:
 
 def certifications() -> tuple[Certification, ...]:
     """Each launch certified in this process (`certified`)."""
-    with _GUARD:
+    with guarded():
         return tuple(_CERTIFIED.values())
 
 
 def uncertified() -> dict[tuple, str]:
     """Each launch certification did not compile alone in this process (`certified`), and why."""
-    with _GUARD:
+    with guarded():
         return dict(_UNCERTIFIED)
 
 
@@ -464,9 +471,30 @@ def certifying_kind() -> str | None:
     none: what a certification's verdict reads of the device, one assembler a kind, so a trace reading it (a
     launch's derivation, `certified`) is held by it (`dew._facts.traced_fact`) and not by the device the block
     names (`certifying`, a context read as a fact, `dew._cache.read_as_fact`): a marked span traced certifying
-    on one compile-only GPU holds on another of its kind."""
+    on one compile-only GPU holds on another of its kind. The device a block names and the mesh a run
+    targets, which no restored context sets (`dew._cache.Carried.restored`), are read through facts of
+    their own (`named_certifying_kind`, `targeted_kinds`): a trace around a rule whose restored context
+    answers this fact as its own still keys on them."""
     device = _certifying_device()
     return None if device is None else device.device_kind
+
+
+@_facts.traced_fact
+def named_certifying_kind() -> str | None:
+    """The kind of the device a block names launches certified on (`certifying`), None where none does."""
+    named = _CERTIFYING.get()
+    return None if named is None else named.device_kind
+
+
+@_facts.traced_fact
+def targeted_kinds() -> tuple[str, ...] | None:
+    """The kind of this process's first device of the mesh a run targets (`targeting`), none where it holds
+    none of them; None where the run targets no mesh."""
+    targeted = _TARGETED.get()
+    if targeted is None:
+        return None
+    return tuple(device.device_kind for device in targeted.devices.flat
+                 if device.process_index == jax.process_index())[:1]
 
 
 def _certifying_device():
@@ -479,11 +507,11 @@ def _certifying_device():
     certify each launch a second time, apart from the start's compile certifying it on the mesh's."""
     from jax._src import mesh as mesh_lib
 
-    named = _CERTIFYING.get()
-    if named is not None:
-        return named
+    if named_certifying_kind() is not None:
+        return _CERTIFYING.get()
     placed = mesh_lib.get_concrete_mesh()
     if placed.empty:
+        targeted_kinds()
         placed = _TARGETED.get()
     if placed is None:
         # JAX's own default for a plain call: the device named, else this process's first of the platform
@@ -562,13 +590,13 @@ def _capture(aside: Aside, key: _Certificate, closed) -> None:
     of two shapes certifies by its program's compile (`settled`)."""
     from dew.nn.kernels.replay import replay_mesh, replayed
 
-    with _GUARD:
+    with guarded():
         each = aside.pending.get(key)
     if each is None or each.kernels is not None:
         return
     mesh = replay_mesh(closed, each.device)
     if mesh is None:
-        with _GUARD:
+        with guarded():
             aside.pending.pop(key, None)
             _UNCERTIFIED[key] = "its trace placed its operands on meshes of two shapes"
         return
@@ -591,12 +619,12 @@ def compiling_alone(compile_alone: Callable) -> Iterator[None]:
     """Within the block, certification compiles each launch alone through `compile_alone(lowered, compiled)`,
     `compiled(lowered)` its own compile's thunks (`executable_thunks`), which `compile_alone` answers for with
     thunks of its own. Held for every thread the block's certifications run in."""
-    with _GUARD:
+    with guarded():
         _COMPILING_ALONE.append(compile_alone)
     try:
         yield
     finally:
-        with _GUARD:
+        with guarded():
             _COMPILING_ALONE.remove(compile_alone)
 
 
@@ -613,7 +641,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, triton: set[str]) -> verdict_s
     def compiled(lowered: jax.stages.Lowered) -> list[tuple[str, bytes]]:
         return executable_thunks(compiling.xla_compiled(lowered, None))
 
-    with _GUARD:
+    with guarded():
         alone = _COMPILING_ALONE[-1] if _COMPILING_ALONE else None
     try:
         with compiling.kernels_read():

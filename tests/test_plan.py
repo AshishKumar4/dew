@@ -57,18 +57,39 @@ ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
 
 
-def test_a_plan_no_rung_compiled_for_says_what_its_last_compile_refused():
-    """A plan whose every rung its compile refused, so none read any headroom (row 20732: a PJRT plugin's
-    compile refused all of a 4B step's rungs for memory), says what the last compile said (`Probe.refusal`),
-    the compiler's own reason, which the allocator's numbers beside it do not give."""
-    from dew.training.planning import PlanRefused, Probe
+def test_a_plan_no_rung_compiled_for_says_what_its_last_compile_refused(monkeypatch):
+    """A plan whose every rung its compile refused for the devices' memory, so none read any headroom (row
+    20732: a PJRT plugin's compile refused all of a 4B step's rungs for memory), is refused with a probe for
+    each compile it asked, each holding its own compile's refusal (`Probe.refusal`), and says the last, the
+    compiler's own reason, which the allocator's numbers beside it do not give."""
+    class Refused(jax.errors.JaxRuntimeError):
+        """A compile its device refused for its memory, as XLA states it: an allocation of the device's."""
 
-    rung = {"remat": "full", "head_tile": None, "head_fused": False, "xla_defaults": False,
-            "pipelined": False}
-    said = "JaxRuntimeError: RESOURCE_EXHAUSTED: the step takes 81.20 GiB of the device's 78.68 GiB"
-    refused = PlanRefused([Probe(1, 1, rung, fits=False, headroom=None, temp=None, argument=None,
-                                 refusal=said)])
-    assert said in str(refused)
+        error_code_string = "RESOURCE_EXHAUSTED"
+        payloads = property(lambda self: allocation(host=False))
+
+    told: list[str] = []
+    compile_ = jax.stages.Lowered.compile
+
+    def refusing(lowered, *args, **options):
+        # The step, the program donating the state it updates, alone refused: every other compiles.
+        if not any(info.donated for info in jax.tree.leaves(lowered.args_info)):
+            return compile_(lowered, *args, **options)
+        told.append(f"compile {len(told)} of the step asked more than the device holds")
+        raise Refused(told[-1])
+
+    trainer = lm()
+    state, _, _ = trainer.place()
+    monkeypatch.setattr(jax.stages.Lowered, "compile", refusing)
+    with pytest.raises(PlanRefused) as refused:
+        trainer.compile(state, BATCH)
+    probes = refused.value.probes
+    assert len(told) > 1 and not any(probe.fits or probe.headroom is not None for probe in probes), probes
+    # A probe a refused compile of the step, in the order the search asked them, each holding its compile's
+    # own refusal: none dropped, none merged.
+    for probe, asked in zip(probes, told, strict=True):
+        assert probe.refusal == f"OutOfDeviceMemory: {asked}", (probe, asked)
+    assert probes[-1].refusal in str(refused.value)
 
 
 def test_every_process_keeps_or_drops_the_narrow_copies_together():
@@ -565,7 +586,7 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     ours = jax.devices()[0]
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
         "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30,
-        "peak_bytes_in_use": peak if device == ours else limit,
+        "peak_bytes_in_use": peak if device == ours else limit, "peak_bytes_reserved": 0,
         "largest_free_block_bytes": -1, "bytes_reserved": -1})
     spare = limit - used
     assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0

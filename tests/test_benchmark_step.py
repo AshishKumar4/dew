@@ -139,21 +139,27 @@ def a_cases_measured_peak_holds_at_least_the_bytes_xla_planned(tmp_path):
     assert any(traced.rglob("*.xplane.pb")) and "device_busy_percent" in row
 
 
-def test_a_runs_high_waters_leave_out_a_figure_its_backend_leaves_unstated(monkeypatch):
-    """A measured run's high-waters (`peak_memory.local_peaks`, `local_reserved`) read each device's figures
-    as Dew reads them (`dew._devices.device_memory`): one its backend leaves unstated, which JAX gives as
-    -1 (a PJRT plugin stating no workspace), is none, beside a device stating its own, a 0 among them, so
-    the run's peak is none where a device states none (`max_peak`; row 20793)."""
+def test_a_runs_peak_is_all_its_client_held_at_once_or_unknown(monkeypatch):
+    """A measured run's peak (`peak_memory.local`), the training log's and a reference run's are one: the
+    pool's high-water where nothing was held beside the pool, as XLA's client states, and where a workspace
+    was, as Rime's plugin's, the one it states of both together. Where that one, or whether there was a
+    workspace, reaches JAX unstated (-1), the peak is unknown, never the arrays' own or the sum of two
+    high-waters: a workspace a head adds showed no growth. So is a run's where one of its devices' is: the
+    largest may be that one's. The parts stand beside the peak, each as it is stated (row 20793)."""
     import jax
 
+    from dew.training.memory import peak_memory_gib
     from tools import peak_memory
+    from tools.reference_runs import common
+
+    gate = load("perf_gate")
 
     class Stating:
         """A device of a running backend's own client stating `figures`."""
 
         runtime_type = "pjrt"
 
-        def __init__(self, figures: dict[str, int]):
+        def __init__(self, **figures: int):
             self.figures, self.client = figures, self
 
         def local_devices(self) -> list:
@@ -162,11 +168,29 @@ def test_a_runs_high_waters_leave_out_a_figure_its_backend_leaves_unstated(monke
         def memory_stats(self) -> dict[str, int]:
             return self.figures
 
-    devices = [Stating({"peak_bytes_in_use": 0, "peak_bytes_reserved": 5}),
-               Stating({"peak_bytes_in_use": 7, "peak_bytes_reserved": -1})]
-    monkeypatch.setattr(jax, "local_devices", lambda: devices)
-    assert peak_memory.local_peaks() == [0, 7] and peak_memory.local_reserved() == [5, None]
-    assert peak_memory.max_peak(peak_memory.local_reserved()) is None
+    gib = 2 ** 30
+    arrays, workspace, both = 6 * gib, 5 * gib, 9 * gib
+
+    def measured(*devices: Stating) -> tuple:
+        """The one peak every reader has of a run on `devices`, in GiB, and the parts its row states."""
+        monkeypatch.setattr(jax, "local_devices", lambda: list(devices))
+        row = peak_memory.local().row()
+        peak = gate.peak(row)
+        recorded = common.device_memory()
+        assert peak_memory_gib(devices) == common.stated_peak_gib(recorded["peak_allocated_bytes"]) == peak
+        in_use = [device.figures.get("peak_bytes_in_use") for device in devices]
+        assert recorded["peak_in_use_bytes"] == in_use
+        return peak, row["peak_in_use_bytes"], row["peak_reserved_bytes"]
+
+    pool = Stating(peak_bytes_in_use=arrays, peak_bytes_reserved=0)
+    whole = Stating(peak_bytes_in_use=arrays, peak_bytes_reserved=workspace, peak_allocated_bytes=both)
+    parts = Stating(peak_bytes_in_use=arrays, peak_bytes_reserved=workspace)
+    arrays_alone = Stating(peak_bytes_in_use=arrays, peak_bytes_reserved=-1, peak_allocated_bytes=-1)
+    idle = Stating(peak_bytes_in_use=0, peak_bytes_reserved=0)
+    assert measured(pool) == (6.0, arrays, 0) and measured(whole) == (9.0, arrays, workspace)
+    assert measured(parts) == (None, arrays, workspace) and measured(arrays_alone) == (None, arrays, None)
+    assert measured(whole, idle) == (9.0, arrays, workspace) and measured(parts, idle)[0] is None
+    assert measured(Stating()) == (None, None, None)
 
 
 def test_a_case_naming_another_file_than_a_checkpoints_config_is_refused(tmp_path):

@@ -68,9 +68,10 @@ def sequence_parallel_attention(kernel, query, key, value, shards: int, *, causa
     reason: the all-to-all whole beside whole sequences, the gather its key-side ids whole beside the
     gathered keys and each striped query reading them at its slot; no dense mask is built.
     """
-    check_rows(query.shape[0], {**(visibility or {}), "key_value_seq_lengths": key_value_seq_lengths})
+    check_rows(query.shape, {**(visibility or {}), "key_value_seq_lengths": key_value_seq_lengths})
     masked = causal or sliding_window is not None or mask is not None or bool(visibility)
-    if visibility and (reason := visibility_refused(query, key, shards, visibility)):
+    slotted = causal or sliding_window is not None
+    if visibility and (reason := visibility_refused(query, key, shards, visibility, slotted=slotted)):
         raise LayoutRefused(f"{reason}, so its caller takes the visibility as a mask "
                             "(`dew.nn.attention._sequence_sharded`)")
     run = exchanged_heads_attention if exchanges_heads(query, key, shards, masked=masked) else (
@@ -90,17 +91,23 @@ ALIGNED_GATHERED = ("a cross call's documents align each query to its document's
 lengths need not belong to one sequence."""
 
 
-def visibility_refused(query, key, shards: int, visibility: dict | None = None) -> str | None:
+def visibility_refused(query, key, shards: int, visibility: dict | None = None, *,
+                       slotted: bool = True) -> str | None:
     """Why the sequence exchange takes this call's per-token `visibility` ids as a mask, or None where it
     passes them through: the one predicate both the exchange (`sequence_parallel_attention`) and its caller
     (`dew.nn.attention._sequence_sharded`) read. The all-to-all takes every call it exchanges
-    (`exchanges_heads`); the gather a call whose queries are its keys, each striped query reading the
-    key-side ids at its slot (`CROSS_GATHERED` otherwise), its documents one sequence's or slotted by the
-    call (`ALIGNED_GATHERED` otherwise)."""
+    (`exchanges_heads`). The gather takes a call whose striped queries read nothing at a slot of theirs
+    among the keys, `slotted` (its causality or window) and every id read there (`SLOTTED`) none: each
+    query's runs and documents its own, the keys' whole (a later pass's two sources,
+    `dew.nn.mixers.pass_keys`). A call slotted so takes them where its queries are its keys, each reading
+    the key-side ids at its slot (`CROSS_GATHERED` otherwise), its documents one sequence's or slotted by
+    the call (`ALIGNED_GATHERED` otherwise)."""
     from dew.nn.documents import CrossDocuments
 
     visibility = visibility or {}
     if exchanges_heads(query, key, shards, masked=True):
+        return None
+    if not slotted and SLOTTED.isdisjoint(visibility):
         return None
     if query.shape[-3] != key.shape[-3]:
         return CROSS_GATHERED
@@ -109,17 +116,47 @@ def visibility_refused(query, key, shards: int, visibility: dict | None = None) 
     return None
 
 
+SLOTTED = frozenset({"block_groups", "image_groups", "places", "query_slots"})
+"""The visibility ids a query reads at its own slot among the keys (its block, its image, its place, the
+slot itself), which the gather's striped queries hold only where they are the keys (`visibility_refused`)."""
+
+
 BATCHED_RANKS = {"key_value_seq_lengths": 1, "key_value_seq_starts": 1, "key_runs": 4}
 """Each visibility id's rank where it holds a row apiece, its rows leading: `[B]` lengths and starts,
 `[B, Q, R, 2]` runs,
 every other id `[B, S]`, `[B, Q]` or `[B, K]` (2); one of another rank is shared by every row (a `[K]`
-validity, `[Q, R, 2]` runs), as `dew.nn.attention_masks.key_spans` reads them."""
+validity, `[Q, R, 2]` runs), as `dew.nn.attention_masks.key_spans` reads them. A key validity may hold
+each query head's own too, `[B, H, K]` (`_batched_rank`)."""
 
 
 def _batched_rank(name: str, held) -> int:
     """The rank at which visibility id `name`'s value `held` holds a row apiece (`BATCHED_RANKS`): packed
-    keys' bits (`KeyBits`) their words' `[B, W, Q]`, which a shared run list's rank shares."""
-    return 3 if isinstance(held, KeyBits) else BATCHED_RANKS.get(name, 2)
+    keys' bits (`KeyBits`) their words' `[B, W, Q]`, which a shared run list's rank shares; a key validity
+    of each query head's own its `[B, H, K]`."""
+    return 3 if isinstance(held, KeyBits) or _per_head(name, held) else BATCHED_RANKS.get(name, 2)
+
+
+PER_HEAD = frozenset({"key_valid", "key_ids"})
+"""The key-side ids a call may give each query head's own of, `[B, H, K]`: its keys' validity, and the key
+documents a kernel reads them as (`dew.nn.attention_tpu`'s)."""
+
+
+def _per_head(name: str, held) -> bool:
+    """Whether visibility id `name`'s `held` is a key-side id of each query head's own, `[B, H, K]`."""
+    return name in PER_HEAD and jnp.ndim(held) == 3
+
+
+def visibility_axes(name: str, held) -> tuple[str | None, ...]:
+    """The logical axes a map over attention's rows splits visibility id `name`'s `held` on
+    (`on_attention_shards`, `query_split`): its rows where it holds a row apiece at its batched rank
+    (`_batched_rank`), a key-side id's query heads where it holds each one's own, every other axis whole,
+    and every axis of an id every row shares (a `[K]` validity, `[Q, R, 2]` runs) whole."""
+    leaf = jax.tree.leaves(held)[0]
+    rank, ndim = _batched_rank(name, held), jnp.ndim(leaf)
+    if ndim != rank:
+        return (None,) * ndim
+    heads = ("activation_heads",) if _per_head(name, leaf) else ()
+    return ("activation_batch", *heads, *(None,) * (ndim - 1 - len(heads)))
 
 
 def _row_leading(rank: int, leaf, rows: int) -> bool:
@@ -128,70 +165,91 @@ def _row_leading(rank: int, leaf, rows: int) -> bool:
     return jnp.ndim(leaf) == rank and leaf.shape[0] == rows
 
 
-def check_rows(rows: int, ids: dict) -> None:
-    """Refuse each of a split call's row-scoped `ids` (visibility ids and key lengths, by name) at its
-    batched rank (`BATCHED_RANKS`) whose leading length is neither one nor the batch's `rows`: replicated
-    whole beside the exchange's split rows, or folded into a mask before it, each shard would read
-    another's (e.g. `[2, Q, R, 2]` runs or two rows' documents or lengths beside four). Once, before any fold
-    or exchange: `dew.nn.attention._sequence_sharded` and `sequence_parallel_attention`."""
+def _id_entries(name: str, rank: int, leaf, shape: tuple[int, ...], *, rows, heads) -> list:
+    """The spec entries of a leaf of visibility id `name`, of batched `rank` (`_batched_rank`), beside a
+    call's queries of `shape` `[B, Q, H, D]`: its rows split `rows` where it leads with the call's
+    (`_row_leading`), a key validity of each query head's own (`[B, H, K]`) its heads split `heads` where it
+    holds every query head, any other axis whole."""
+    entries = [None] * jnp.ndim(leaf)
+    if _row_leading(rank, leaf, shape[0]):
+        entries[0] = rows
+    if _per_head(name, leaf) and leaf.shape[1] == shape[2]:
+        entries[1] = heads
+    return entries
+
+
+def check_rows(shape: tuple[int, ...], ids: dict) -> None:
+    """Refuse each of a call's row-scoped `ids` (visibility ids and key lengths, by name) at its batched rank
+    (`BATCHED_RANKS`) whose leading length is neither one nor the batch's rows, and a key-side id of each
+    query head's own whose heads are neither one nor the call's, its queries of `shape` `[B, Q, H, D]`:
+    whole beside a map's split rows or heads, or folded into a mask, each shard would read another's (e.g.
+    `[2, Q, R, 2]` runs or two rows' documents or lengths beside four, two heads' validity beside four).
+    Once, before any route, fold or split (`dew.nn.attention`'s call), and where an exchange is called
+    itself (`sequence_parallel_attention`)."""
+    rows, heads = shape[0], shape[2]
     for name, held in ids.items():
         rank = _batched_rank(name, held)
         for leaf in jax.tree.leaves(held):
             if jnp.ndim(leaf) == rank and leaf.shape[0] not in (1, rows):
                 raise ValueError(f"{name} of shape {leaf.shape} leads with {leaf.shape[0]} rows beside the "
                                  f"call's {rows}")
+            if _per_head(name, leaf) and leaf.shape[1] not in (1, heads):
+                raise ValueError(f"{name} of shape {leaf.shape} holds {leaf.shape[1]} heads beside the "
+                                 f"call's {heads} query heads")
 
 
-def _striped_visibility(visibility: dict, shards: int, length: int, queries, rows: int) -> dict:
-    """A self call's per-token ids as the gather's striped queries read them, each with its split: a query
-    side striped (`stripe`) and split as the queries' sequence (`queries`' spec), a key side whole, a row's
-    split as the queries' rows (`_row_leading`); documents and places their query's and key's apart
-    (`CrossDocuments`, a pair); and each query's slot, its global place, `query_slots` (a cached call's own
-    slots striped, else the striped indices), so Rime's walk reads the key-side ids at it and ends
-    causality there; packed keys' bits (`KeyBits`) striped by their queries, which their words lay last."""
+def _striped_visibility(visibility: dict, shards: int, queries, shape: tuple[int, ...]) -> dict:
+    """A self call's per-token ids as the gather's striped queries of `shape` read them, each with its split:
+    a query side striped (`stripe`) and split as the queries' sequence (`queries`' spec), a key side whole,
+    a row's split as the queries' rows and a head's as their heads (`_id_entries`); documents and places
+    their query's and key's apart (`CrossDocuments`, a pair); and each query's slot, its global place,
+    `query_slots` (a cached call's own slots striped, else the striped indices), so Rime's walk reads the
+    key-side ids at it and ends causality there; packed keys' bits (`KeyBits`) striped by their queries,
+    which their words lay last."""
     from dew.nn.documents import CrossDocuments
 
-    def split(rank: int, leaf, query_axis: int | None):
-        """`leaf`'s spec: its rows as the queries' where it leads with them at its id's batched `rank`
-        (`_batched_rank`), its `query_axis` as theirs."""
-        axis = None if query_axis is None else query_axis % jnp.ndim(leaf)
-        return P(*(_entry(queries, 0) if at == 0 and _row_leading(rank, leaf, rows)
-                   else _entry(queries, 1) if at == axis and leaf.shape[at] == length else None
-                   for at in range(jnp.ndim(leaf))))
+    rows, length = shape[0], shape[1]
 
-    def query_side(rank: int, leaf, axis: int):
-        return stripe(leaf, shards, axis=axis), split(rank, leaf, axis)
+    def split(name: str, rank: int, leaf, query_axis: int | None):
+        """`leaf`'s spec: its rows and heads as the queries' (`_id_entries`), its `query_axis` as theirs."""
+        entries = _id_entries(name, rank, leaf, shape, rows=_entry(queries, 0), heads=_entry(queries, 2))
+        if query_axis is not None and leaf.shape[query_axis % jnp.ndim(leaf)] == length:
+            entries[query_axis % jnp.ndim(leaf)] = _entry(queries, 1)
+        return P(*entries)
 
-    def key_side(rank: int, leaf):
-        return leaf, split(rank, leaf, None)
+    def query_side(name: str, rank: int, leaf, axis: int):
+        return stripe(leaf, shards, axis=axis), split(name, rank, leaf, axis)
+
+    def key_side(name: str, rank: int, leaf):
+        return leaf, split(name, rank, leaf, None)
 
     out = {}
     for name, ids in visibility.items():
         rank = _batched_rank(name, ids)
         if name == "segment_ids":
             query_ids, key_ids = (ids.query, ids.key) if isinstance(ids, CrossDocuments) else (ids, ids)
-            (query_ids, query_spec), (key_ids, key_spec) = (query_side(rank, query_ids, -1),
-                                                            key_side(rank, key_ids))
+            (query_ids, query_spec), (key_ids, key_spec) = (query_side(name, rank, query_ids, -1),
+                                                            key_side(name, rank, key_ids))
             documents = CrossDocuments(query_ids, key_ids)
             out[name] = (documents, jax.tree.unflatten(jax.tree.structure(documents), [query_spec, key_spec]))
         elif name == "places":
             query_places, key_places = ids if isinstance(ids, tuple) else (ids, ids)
-            (query_places, query_spec), (key_places, key_spec) = (query_side(rank, query_places, -1),
-                                                                  key_side(rank, key_places))
+            (query_places, query_spec), (key_places, key_spec) = (query_side(name, rank, query_places, -1),
+                                                                  key_side(name, rank, key_places))
             out[name] = ((query_places, key_places), (query_spec, key_spec))
         elif isinstance(ids, KeyBits):
             # `[B, W, Q]` or every row's `[1, W, Q]`: each word's queries striped, every key's bit whole.
-            words, spec = query_side(rank, ids.words, -1)
+            words, spec = query_side(name, rank, ids.words, -1)
             out[name] = (dataclasses.replace(ids, words=words),
                          jax.tree.unflatten(jax.tree.structure(ids), [spec]))
         elif name == "key_runs" and jnp.ndim(ids) >= 3:
             # `[B, Q, R, 2]` or every row's `[Q, R, 2]`, its queries third from last; `[R, 2]` every query's.
-            out[name] = query_side(rank, ids, -3)
+            out[name] = query_side(name, rank, ids, -3)
         elif name != "query_slots":
-            out[name] = key_side(rank, ids)
+            out[name] = key_side(name, rank, ids)
     slots = visibility.get("query_slots")
     slots = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32) if slots is None else slots, (rows, length))
-    out["query_slots"] = query_side(_batched_rank("query_slots", slots), slots, -1)
+    out["query_slots"] = query_side("query_slots", _batched_rank("query_slots", slots), slots, -1)
     return out
 
 
@@ -353,12 +411,6 @@ def query_split(axes, leaf, queries: P, shape: tuple[int, ...]) -> P:
                for axis, length in zip(axes, jnp.shape(leaf), strict=False)))
 
 
-def key_axes(columns):
-    """Key ids and validity split with their batch and, for head-specific columns, query heads."""
-    return (("activation_batch", "activation_heads", None)
-            if columns is not None and jnp.ndim(columns) == 3 else ("activation_batch", None))
-
-
 def four_dimensional(x):
     """A mask or a bias `[.., Q, K]` broadcastable to `[B, H, Q, K]`, as four
     dimensions; a broadcast dimension of 1 divides by no mesh axis, so the
@@ -428,12 +480,12 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
             ("activation_batch",), key_value_seq_lengths, queries, query.shape))
     for name, ids in (visibility or {}).items():
         # Whole along the sequence beside the whole sequences the exchange gives, a leaf's batch rows split
-        # as the query's own where its contract leads with them (`_row_leading`), any other whole: a
-        # shared `[K]` validity of the batch's length is the keys', not the rows'.
+        # as the query's own where its contract leads with them and a key validity's heads as the exchange
+        # leaves the queries' (`_id_entries`), any other whole: a shared `[K]` validity of the batch's
+        # length is the keys', not the rows'.
         rank = _batched_rank(name, ids)
-        extras[name] = (ids, jax.tree.map(
-            lambda leaf, rank=rank: P(_entry(queries, 0) if _row_leading(rank, leaf, query.shape[0])
-                                      else None), ids))
+        extras[name] = (ids, jax.tree.map(lambda leaf, name=name, rank=rank: P(*_id_entries(
+            name, rank, leaf, query.shape, rows=_entry(queries, 0), heads=exchanged_heads)), ids))
     if dropout_seed is not None:
         # Each shard's global rows and heads, split as its query rows and the exchanged heads.
         extras['dropout_seed'] = (dropout_seed, P(None))
@@ -534,7 +586,7 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
         extras['dropout_heads'] = (jnp.arange(query.shape[2]), P(_entry(queries, 2)))
         extras['dropout_queries'] = (positions, P(_entry(queries, 1)))
     if visibility:
-        extras.update(_striped_visibility(visibility, shards, q_len, queries, query.shape[0]))
+        extras.update(_striped_visibility(visibility, shards, queries, query.shape))
 
     def local(query, key, value, *arrays):
         if gathered:

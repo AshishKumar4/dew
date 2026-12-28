@@ -394,10 +394,11 @@ class Held:
 class StackedRows:
     """A run's rows on the host as the one leaf whose `leading` shape they fill, in its order, a `HostSource`:
     a read stacks each row's part of the index, each row read as it is read (a `HostSource` itself, a
-    memory-mapped array's view), so `place_leaf` holds one device shard of the stack at a time and never the
-    stack, and `release` gives back what each row's reads left resident."""
+    memory-mapped array's view, or a placed row off the shard of it this process holds, `_shard_read`), so
+    `place_leaf` holds one device shard of the stack at a time and never the stack, and `release` gives back
+    what each row's reads left resident."""
 
-    rows: tuple[HostSource | np.ndarray, ...]
+    rows: tuple[HostSource | np.ndarray | jax.Array, ...]
     leading: tuple[int, ...]
     cast: np.dtype | None = None
 
@@ -423,7 +424,8 @@ class StackedRows:
         lead, rest = index[:len(self.leading)], index[len(self.leading):]
         ranges = [range(*part.indices(size)) for part, size in zip(lead, self.leading, strict=True)]
         pieces = [self.rows[int(np.ravel_multi_index(at, self.leading))] for at in itertools.product(*ranges)]
-        read = np.stack([row.astype(self.dtype).read(rest) if isinstance(row, HostSource)
+        read = np.stack([_shard_read(row, rest).astype(self.dtype) if isinstance(row, jax.Array)
+                         else row.astype(self.dtype).read(rest) if isinstance(row, HostSource)
                          else np.asarray(row[rest], self.dtype) for row in pieces])
         return read.reshape((*map(len, ranges), *read.shape[1:]))
 
@@ -434,8 +436,22 @@ class StackedRows:
         for row in self.rows:
             if isinstance(row, HostSource):
                 row.release()
-            else:
+            elif not isinstance(row, jax.Array):
                 evict(row)
+
+
+def _shard_read(row: jax.Array, index: tuple[slice, ...]) -> np.ndarray:
+    """`row[index]` read off a shard of it this process holds that covers the region, never the row whole:
+    a placed row's (`StackedRows`), laid where the bank's shard that reads it lies."""
+    wanted = [part.indices(size)[:2] for part, size in zip(index, row.shape, strict=True)]
+    for shard in row.addressable_shards:
+        held = [part.indices(size)[:2] for part, size in zip(shard.index, row.shape, strict=True)]
+        bounds = list(zip(held, wanted, strict=True))
+        if all(start <= low and high <= stop for (start, stop), (low, high) in bounds):
+            return np.asarray(shard.data)[tuple(slice(low - start, high - start) for (start, _), (low, high)
+                                                in bounds)]
+    raise ValueError(f"no shard of a row of shape {row.shape} this process holds covers {index}: lay it "
+                     "where the bank's shard that reads it lies")
 
 
 def released(trees) -> None:

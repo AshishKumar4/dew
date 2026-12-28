@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import os
 import shutil
 import threading
@@ -34,6 +35,7 @@ from pool_records import (
     replicated_loader,
 )
 from process_support import (
+    an_interrupt_at,
     compiled_while,
     grid_refusals,
     placement_axes,
@@ -437,7 +439,10 @@ def mode_placed_bank(args) -> dict:
     """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
     stacked into the bank a run's start holds them in (`execution.host_bank`), wherever the two lie
     (`POOL_PLACED_ROWS`): every process's shards of the bank its layers' rows, in order, at the bank's
-    placement (rows 19755, 19761, 19766)."""
+    placement (rows 19755, 19761, 19766); the same of layers a placed run left every other one in host
+    memory (`mixed`), and, at a bank stacked by stage (`stage-led`), of a layer a host source holds beside
+    placed ones in either memory (row 20834: a held tree's, read whole on each host, which holds none whole,
+    and moved to every stage's devices)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.training.execution import host_bank
@@ -456,18 +461,37 @@ def mode_placed_bank(args) -> dict:
                                                       for device in devices[2:]]), ("fsdp",))}
     layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
     whole = np.stack(layers)
-    report = {}
-    for name, (rows_on, bank_on) in POOL_PLACED_ROWS.items():
+    def banked(rows_on: str, bank_on: str, *, mixed: bool) -> dict:
         placed = NamedSharding(meshes[rows_on], PartitionSpec("fsdp"))
-        rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
-                for layer in layers]
+        rows = [jax.make_array_from_callback(
+                    layer.shape, placed.with_memory_kind("pinned_host") if mixed and number % 2 else placed,
+                    lambda index, layer=layer: layer[index])
+                for number, layer in enumerate(layers)]
         target = NamedSharding(meshes[bank_on], PartitionSpec(None, "fsdp"))
         stacked: set[int] = set()
         bank = host_bank(rows, target, stacked)
-        report[name] = {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
-                        "stacked": id(bank) in stacked,
-                        "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
-                                   for shard in bank.addressable_shards]}
+        return {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
+                "stacked": id(bank) in stacked,
+                "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
+                           for shard in bank.addressable_shards]}
+
+    report = {name: {**banked(*on, mixed=False), "mixed": banked(*on, mixed=True)}
+              for name, on in POOL_PLACED_ROWS.items()}
+    # Four layers banked two a stage, each stage one host's devices: the first a host array, the rest placed
+    # over both hosts, the third in host memory.
+    staged = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(4)]
+    placed = NamedSharding(meshes["every"], PartitionSpec("fsdp"))
+    rows = [staged[0], *(jax.make_array_from_callback(
+        layer.shape, placed.with_memory_kind("pinned_host") if number == 2 else placed,
+        lambda index, layer=layer: layer[index]) for number, layer in enumerate(staged) if number)]
+    target = NamedSharding(Mesh(np.asarray(every).reshape(2, -1), ("stage", "fsdp")),
+                           PartitionSpec("stage", "fsdp"))
+    stacked: set[int] = set()
+    bank = host_bank(rows, target, stacked)
+    whole_staged = np.stack(staged)
+    report["stage-led"] = {"placed": bank.sharding == target, "stacked": id(bank) in stacked,
+                           "shards": [bool(np.array_equal(np.asarray(shard.data), whole_staged[shard.index]))
+                                      for shard in bank.addressable_shards]}
     return report
 
 
@@ -1267,6 +1291,55 @@ def mode_compile_agreed(args) -> dict:
     except (Uncounted, PeerFailure) as failed:
         return {"refused": type(failed).__name__}
     return {"refused": None}
+
+
+def mode_lowering_export(args) -> dict:
+    """A run's lowering published by a pool (`_lowering.published_lowering`), four ways in turn: a path
+    named on rank 0 alone, refused on both before either lowers; rank 1's lowering interrupted, which no
+    rank then publishes, each raising; both lowering to one path, published once; and an interrupt landing
+    on rank 1 at each point of its call, its agreements and the handoffs between them among them, each
+    landing's outcome on each rank and whether its path then holds the programs (`swept`), the sweep's end,
+    a landing past rank 1's last point, told rank 0 by rank 1 (row 20867's review)."""
+    from dew.training._lowering import Lowered, published_lowering
+
+    root, x = Path(args.out).parent, jnp.ones(4)
+
+    def lowering(*, interrupted: bool):
+        def lower() -> None:
+            if interrupted:
+                raise KeyboardInterrupt
+            raise Lowered("sm90", [("step", jax.jit(lambda v: v * 2).lower(x))])
+        return lower
+
+    def outcome(lower, path: Path | None) -> str:
+        try:
+            published_lowering(lower, None if path is None else str(path))
+        except Lowered:
+            return "published"
+        except BaseException as raised:
+            return type(raised).__name__
+        return "returned"
+
+    stated = outcome(lowering(interrupted=False), root / "stated" if args.process_id == 0 else None)
+    interrupted = outcome(lowering(interrupted=args.process_id == 1), root / "interrupted")
+    agreed = outcome(lowering(interrupted=False), root / "agreed")
+    written = sorted(path.name for path in root.iterdir() if path.is_dir())
+    swept: list[tuple[str, bool]] = []
+    while True:
+        path = root / "swept" / str(len(swept))
+        landed = False
+        if args.process_id == 1:
+            with an_interrupt_at(len(swept), inspect.unwrap(published_lowering)) as calls:
+                ended = outcome(lowering(interrupted=False), path)
+            landed = calls[0] > len(swept)
+        else:
+            ended = outcome(lowering(interrupted=False), path)
+        multihost_utils.sync_global_devices(f"swept {len(swept)}")
+        swept.append((ended, path.is_dir()))
+        if not multihost_utils.broadcast_one_to_all(np.int32(landed), is_source=args.process_id == 1):
+            break
+    return {"stated": stated, "interrupted": interrupted, "agreed": agreed, "written": written,
+            "programs": sorted(path.name for path in (root / "agreed").iterdir()), "swept": swept}
 
 
 def mode_pipeline(args) -> dict:
@@ -2332,6 +2405,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "replicated_rollout": mode_replicated_rollout,
          "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
          "tracked": mode_tracked, "pipeline": mode_pipeline, "compile_agreed": mode_compile_agreed,
+         "lowering_export": mode_lowering_export,
          "fit_uncounted": mode_fit_uncounted,
          "training_contract": mode_training_contract, **EVALUATION_MODES,
          "evaluation_clocks": mode_evaluation_clocks,

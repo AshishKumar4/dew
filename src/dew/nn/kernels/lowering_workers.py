@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 import types
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -27,6 +27,7 @@ import numpy as np
 from jax._src.core import ManualAxisType
 
 from dew import _cache, _isolated, _pool, _records
+from dew._coordination import Produced, interrupts_held
 from dew.nn.kernels import compiling, generation, kept_lowerings
 from dew.telemetry.records import traceback_text
 
@@ -177,6 +178,32 @@ class Recipe:
     variables: tuple[tuple[str, str, bytes], ...]
     axes: Sequence
     directory: str | None
+    bound: tuple[tuple[tuple[str, str | int], str], ...] = ()
+    """The digest of each bound table among its states (`_Binding`), by the state's name: what its worker
+    holds once it has taken the recipe (`_Workers._served`'s record)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Binding:
+    """A run's bound table (`dew._cache.Bound`: its parameters' axes, its expert banks' dispatches) as a
+    recipe ships it: by its digest, and whole (`table`) only where its worker holds another for that state,
+    which it then holds in its place (`_BOUND`), so a table ships to a worker once a binding, its later
+    launches naming it by its digest alone; None where the worker holds it already."""
+
+    digest: str
+    table: dict | None
+
+
+_BOUND: dict[tuple[str, str | int], _cache.Bound] = {}
+"""The bound tables this worker holds, each state's by its name in a recipe (`_Binding`): the last its parent
+shipped whole, the one before it dropped."""
+
+
+def _bound_here(named: tuple[str, str | int], binding: _Binding) -> _cache.Bound:
+    """The table `binding` names for the state `named`, held from here on where it ships whole."""
+    if binding.table is not None:
+        _BOUND[named] = _cache.Bound.restored(binding.digest, binding.table)
+    return _BOUND[named]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -229,13 +256,13 @@ _TALLY_LOCK = threading.Lock()
 
 def _told(what: str, count: int = 1) -> None:
     jax.monitoring.record_event(_EVENTS + what)
-    with _TALLY_LOCK:
+    with interrupts_held(), _TALLY_LOCK:
         _TALLY[what] += count
 
 
 def tally() -> dict[str, int]:
     """This process's count of each `_EVENTS` outcome so far, and the most bytes a worker held (`peak`)."""
-    with _TALLY_LOCK:
+    with interrupts_held(), _TALLY_LOCK:
         return dict(_TALLY)
 
 
@@ -253,8 +280,9 @@ def shipped(op, arguments, config: Hashable, target,
         return None
     taken = _Taken(op, arguments, config, target, placement, _cache.trace_states(),
                    contextvars.copy_context(), nn.get_logical_axis_rules())
-    future: Future = Future()
-    future.set_running_or_notify_cancel()
+    # Running as its certification takes it, offered with interrupts held, as the workers' lock and queue
+    # take theirs (row 20854's review).
+    future: Produced = Produced.started()
     workers.offer(taken, future)
     _told("shipped")
     return future
@@ -282,7 +310,7 @@ _POOL_LOCK = threading.Lock()
 def _workers(asked: int) -> "_Workers | None":
     """This process's lowering workers, made at a block's `STARTING`th launch; None before, or once every
     worker it started has ended (`_Workers.ended`)."""
-    with _POOL_LOCK:
+    with interrupts_held(), _POOL_LOCK:
         if not _POOL and asked >= STARTING:
             _POOL.append(_Workers(_most()))
         return _POOL[0] if _POOL and not _POOL[0].ended else None
@@ -330,7 +358,7 @@ class _Workers:
     def offer(self, taken: _Taken, future: Future) -> None:
         """Queue `taken` for the next idle worker, starting one where none is and fewer than `most` are; one
         offered as the workers end (`released`, `_ended`) lowered here, its future resolved at once."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             if self.ended:
                 future.set_exception(NotLowered("its process's lowering workers ended"))
                 return
@@ -353,12 +381,13 @@ class _Workers:
         idle: `IsolatedFailure`) is sent nothing more; one that lowered launches before is replaced by a new
         one (`_replaced`), none once the workers end. Its thread ends where none replaces it, and however it
         ends, its worker ended and it counted no more (`_retired`)."""
-        served, held, failed = 0, worker, None
+        # The digest of each bound table the worker holds (`_Binding`), by its state: none in a new one.
+        served, held, failed, bound = 0, worker, None, {}
         try:
             while (job := self._next()) is not None:
                 taken, future = job
                 try:
-                    lowered = _sent(held, taken)
+                    lowered = _sent(held, taken, bound)
                 except _isolated.IsolatedFailure as ended:
                     _told("failed")
                     _log.warning("a Triton lowering worker ended: %s", str(ended))
@@ -367,7 +396,7 @@ class _Workers:
                     lost.__exit__(RuntimeError, None, None)
                     if not served or (held := self._replaced()) is None:
                         return
-                    served = 0
+                    served, bound = 0, {}
                     continue
                 except NotLowered as unlowered:
                     future.set_exception(unlowered)
@@ -395,12 +424,12 @@ class _Workers:
     def _replaced(self) -> _isolated.Isolated | None:
         """A new worker in the place of the one this thread served, which ended; None where the workers end
         (`released`, before it starts or while it does) or none starts."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             if self.ended:
                 return None
         if (worker := self.started()) is None:
             return None
-        with self.lock:
+        with interrupts_held(), self.lock:
             if not self.ended:
                 self.workers[threading.current_thread()] = worker
                 return worker
@@ -411,24 +440,24 @@ class _Workers:
         """This thread and its worker counted no more, so a launch offered later may start another in their
         place (`offer`) and ending the workers finds none to kill (`released`); past the last, the workers
         have ended (`_ended`)."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.workers.pop(threading.current_thread(), None)
         self._ended()
 
     def _next(self) -> tuple[_Taken, Future] | None:
         """The next launch a worker's thread sends, counted idle as it waits for one (`offer`)."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.idle += 1
         try:
             return self.jobs.get()
         finally:
-            with self.lock:
+            with interrupts_held(), self.lock:
                 self.idle -= 1
 
     def _ended(self) -> None:
         """One worker's thread ended: past the last, the workers have ended and every launch still queued is
         lowered here."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.serving -= 1
             if self.serving:
                 return
@@ -439,26 +468,30 @@ class _Workers:
                 job[1].set_exception(NotLowered("no lowering worker serves"))
 
     def released(self) -> None:
-        """End every worker (`dew.release`, exit), each past the launch it lowers, within `_ENDING` seconds,
-        one still lowering then killed: a later block's `STARTING`th launch starts them again."""
-        with _POOL_LOCK:
-            if self in _POOL:
-                _POOL.remove(self)
-        atexit.unregister(self.released)
-        with self.lock:
-            self.ended, threads = True, list(self.workers)
-            for _ in threads:
-                self.jobs.put(None)
-        ending = time.monotonic() + _ENDING
-        for thread in threads:
-            thread.join(max(0.0, ending - time.monotonic()))
-            if thread.is_alive():
-                # The worker it serves now, none where it retired since.
-                with self.lock:
-                    worker = self.workers.get(thread)
-                if worker is not None:
-                    worker.kill()
-                thread.join()
+        """End every worker (`dew.nn.kernels.options.release`, exit), each past the launch it lowers, within
+        `_ENDING` seconds, one still lowering then killed: a later block's `STARTING`th launch starts them
+        again. One transaction, held from interrupts whole: one landing past the pool's detaching left it
+        serving beside a second pool a later compile started, and one past its unregistering skipped the
+        kill of a worker still lowering (row 20854's review)."""
+        with interrupts_held():
+            with _POOL_LOCK:
+                if self in _POOL:
+                    _POOL.remove(self)
+            atexit.unregister(self.released)
+            with self.lock:
+                self.ended, threads = True, list(self.workers)
+                for _ in threads:
+                    self.jobs.put(None)
+            ending = time.monotonic() + _ENDING
+            for thread in threads:
+                thread.join(max(0.0, ending - time.monotonic()))
+                if thread.is_alive():
+                    # The worker it serves now, none where it retired since.
+                    with self.lock:
+                        worker = self.workers.get(thread)
+                    if worker is not None:
+                        worker.kill()
+                    thread.join()
 
 
 def _started() -> _isolated.Isolated | None:
@@ -477,21 +510,27 @@ _SAID: dict[str, bool] = {}
 """Each reason a launch was lowered here (`_sent`), told once at INFO, after at DEBUG."""
 
 
-def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
-    """`taken` lowered by `worker` (`lowered_by_worker`): `NotLowered` where no pickle carries its recipe (a
-    hook's closure, which pickle names only) or the worker raised on it; `IsolatedFailure` where its process
-    ended before replying."""
+def _sent(worker: _isolated.Isolated, taken: _Taken, bound: dict[tuple[str, str | int], str]) -> Lowered:
+    """`taken` lowered by `worker` (`lowered_by_worker`), which holds the bound tables `bound` records,
+    updated to those it holds after (`_Binding`), none where it raised: `NotLowered` where no pickle carries
+    its recipe (a hook's closure, which pickle names only) or the worker raised on it; `IsolatedFailure`
+    where its process ended before replying."""
     try:
-        recipe = pickle.dumps(_recipe(taken))
+        shipped = _recipe(taken, bound)
+        recipe = pickle.dumps(shipped)
     except (pickle.PicklingError, AttributeError, TypeError) as unpicklable:
         _told("unshipped")
         reason = f"a {type(taken.op).__name__} launch is lowered here, its recipe pickling not: {unpicklable}"
-        with _TALLY_LOCK:
+        with interrupts_held(), _TALLY_LOCK:
             said, _SAID[reason] = reason in _SAID, True
         _log.log(logging.DEBUG if said else logging.INFO, "%s", reason)
         raise NotLowered(reason) from unpicklable
     lowered: Lowered = worker.call(lowered_by_worker, recipe)
-    with _TALLY_LOCK:
+    if lowered.error is None:
+        bound.update(shipped.bound)
+    else:
+        bound.clear()
+    with interrupts_held(), _TALLY_LOCK:
         _TALLY["peak"] = max(_TALLY["peak"], lowered.peak)
     if lowered.unkeyed:
         _told("unkeyed", len(lowered.unkeyed))
@@ -505,9 +544,10 @@ def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
     return lowered
 
 
-def _recipe(taken: _Taken) -> Recipe:
-    """`taken` as its worker lowers it, each state named and pickled apart; one no pickle carries left out,
-    which costs its kernels' keys only (a lowering of another key is told, never read)."""
+def _recipe(taken: _Taken, bound: Mapping[tuple[str, str | int], str]) -> Recipe:
+    """`taken` as its worker lowers it, each state named and pickled apart, a bound table by its digest
+    where its worker holds it (`bound`, `_Binding`); one no pickle carries left out, which costs its
+    kernels' keys only (a lowering of another key is told, never read)."""
     from jax._src import config as jax_config
 
     from dew.nn.kernels import tuning
@@ -516,13 +556,17 @@ def _recipe(taken: _Taken) -> Recipe:
     # The placement's own devices, by themselves: another client's device of the same id (a CPU's 0) is none.
     placed = frozenset(taken.placement[0].devices.flat)
     states: list = []
+    binds: list = []
     dew = 0
     for state, value in taken.states:
         if isinstance(state, jax_config.State) and state.name in _BACKENDS:
             continue
         named = ("jax", state.name) if isinstance(state, jax_config.State) else ("dew", dew)
         dew += not isinstance(state, jax_config.State)
-        _kept(states, named, value, placed)
+        if isinstance(value, _cache.Bound):
+            value = _Binding(value.digest, None if bound.get(named) == value.digest else dict(value.table))
+        if _kept(states, named, value, placed) and isinstance(value, _Binding):
+            binds.append((named, value.digest))
     names = _variable_names()
     variables: list = []
     for variable, value in taken.context.items():
@@ -532,7 +576,7 @@ def _recipe(taken: _Taken) -> Recipe:
     arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if tuning.traced_operand(leaf) else leaf,
                              dict(taken.arguments.arguments))
     return Recipe(taken.op, arguments, taken.config, taken.target, placement, tuple(states),
-                  tuple(variables), taken.axes, kept_lowerings.installed_directory())
+                  tuple(variables), taken.axes, kept_lowerings.installed_directory(), tuple(binds))
 
 
 class _Unpicklable(Exception):
@@ -556,10 +600,10 @@ class _Placed:
     id: int
 
 
-def _kept(held: list, named: tuple, value, placed: frozenset) -> None:
+def _kept(held: list, named: tuple, value, placed: frozenset) -> bool:
     """`value` pickled into `held` beside its name, one of the launch's placement's own devices (`placed`)
     by its id (`_Placed`), or left out, told (`left out`): a state its kernels' keys read then keys them apart
-    from this process's, which reads none of them (`kept_lowerings.SHIPPED`)."""
+    from this process's, which reads none of them (`kept_lowerings.SHIPPED`). Whether it is kept."""
     if isinstance(value, jax.Device) and value in placed:
         value = _Placed(value.id)
     try:
@@ -567,6 +611,8 @@ def _kept(held: list, named: tuple, value, placed: frozenset) -> None:
     except _Unpicklable as left:
         _told("left out")
         _log.debug("a shipped launch's state is left out: %s", str(left))
+        return False
+    return True
 
 
 _NAMED: dict[contextvars.ContextVar, tuple[str, str]] = {}
@@ -577,7 +623,7 @@ _SCANNED: list[int] = [0]
 def _variable_names() -> dict[contextvars.ContextVar, tuple[str, str]]:
     """Each context variable a module of `_PACKAGES` holds, by its module and name, which a worker reads it
     by (`_variable`): read again as modules load."""
-    with _NAMED_LOCK:
+    with interrupts_held(), _NAMED_LOCK:
         modules = dict(sys.modules)
         if len(modules) != _SCANNED[0]:
             for name, module in modules.items():
@@ -631,7 +677,10 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
         with contextlib.ExitStack() as stack:
             stack.enter_context(nn.logical_axis_rules(recipe.axes))
             for kind, name, held in recipe.states:
-                stack.enter_context(states[kind, name](_unplaced(pickle.loads(held), devices)))
+                value = _unplaced(pickle.loads(held), devices)
+                if isinstance(value, _Binding):
+                    value = _bound_here((kind, name), value)
+                stack.enter_context(states[kind, name](value))
             # The recipe's target in its parent's modes (a compile ahead's, portable), its assumption kept
             # where it holds it; with none, assumed: a worker's own devices are its CPU's (`_ON_THE_CPU`),
             # never read for the target its parent lowered for.

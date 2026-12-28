@@ -25,7 +25,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-from common import host, peak_flops, throughput, write_record
+from common import host, local_peak, peak_flops, throughput, write_record
 from qwen35 import MODEL, OPTIMIZER, REVISION, SCHEDULE, WHOLE_PEAK_SCOPE, inputs, workload
 from reference_source import git_head
 from work import measure
@@ -167,9 +167,7 @@ def train(args, trainer, state, compiled, batch):
         finite.append(valid)
     jax.block_until_ready(state)
     seconds = time.perf_counter() - started
-    peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use")
-    if not args.smoke and peak is None:
-        raise RuntimeError("GPU allocator supplied no peak_bytes_in_use")
+    peak = local_peak()
     samples = []
     for _ in range(args.steps):
         started = time.perf_counter()
@@ -199,7 +197,8 @@ def train(args, trainer, state, compiled, batch):
 def run(args) -> dict:
     prepare_process(multi_host=False)
     trainer, state, compiled, batch, compile_seconds, work = build(args)
-    seconds, peak_bytes, samples, checks = train(args, trainer, state, compiled, batch)
+    seconds, peak_row, samples, checks = train(args, trainer, state, compiled, batch)
+    peak_bytes = peak_row.pop("peak_device_bytes")
     rows, sequence = batch["tokens"].shape
     model = trainer.objective.model
     device_name = "CPU smoke (no MFU)" if args.smoke else jax.local_devices()[0].device_kind
@@ -228,7 +227,7 @@ def run(args) -> dict:
                    "step_ms_samples": [sample * 1000 for sample in samples],
                    "samples_scope": "diagnostic synchronized pass after timing; not gate samples"},
         "memory": {"whole_peak_bytes": peak_bytes, "whole_peak_scope": WHOLE_PEAK_SCOPE,
-                   "whole_peak_metric": "jax.local_devices()[0].memory_stats()['peak_bytes_in_use']",
+                   "whole_peak_metric": "peak_memory.Peaks.row's peak_device_bytes", **peak_row,
                    "peak_allocated_bytes": peak_bytes,
                    "peak_allocated_gib": None if peak_bytes is None else peak_bytes / 2**30,
                    "scope": WHOLE_PEAK_SCOPE},

@@ -100,7 +100,6 @@ from dew.nn.backbones.layer_names import (
     RunCut,
     built_or_deferred,
     cut_runs,
-    group_layers,
     stacked_by_stage,
     stage_count,
     stored_layers,
@@ -160,7 +159,14 @@ from dew.nn.protocols import (
     ProjectionGroup,
     StagedStacks,
 )
-from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, launched_whole, stored_paths
+from dew.nn.sharding import (
+    LOW_RANK_FACTORS,
+    declared,
+    factor_axes,
+    launched_whole,
+    scanned_layers,
+    stored_paths,
+)
 from dew.quantization import (
     QUANTIZATION,
     InputQuantization,
@@ -982,42 +988,31 @@ _RUN_ALIKE = {"scanned_like": LAYERS, "depth_like": DEPTHS}
 modules it asks of (`CausalTransformer`)."""
 
 
-def _targets_under(targets: Mapping[Path, object], path: Path) -> bool:
-    """Whether a target lies at or under the module `path`, as named or a scanned run standing for each
-    layer it runs (`_target_at`)."""
-    paths = [path]
-    for depth, name in enumerate(path):
-        layers = group_layers(name)
-        if layers is not None and len(layers) > 1:
-            paths += [(*held[:depth], f"layers_{index}", *held[depth + 1:])
-                      for held in paths for index in layers]
-    return any(target[:len(held)] == held for target in targets for held in paths)
+def _targets_under(targets: Mapping[Path, object], root: Path, path: Path) -> bool:
+    """Whether a target lies at or under the module at `path` below `root`, as named or as the layers of the
+    scanned run it is in (`sharding.scanned_layers`)."""
+    paths = (path, *(scanned_layers(path) or ()))
+    return any(target[:len(root) + len(held)] == (*root, *held) for target in targets for held in paths)
 
 
-def _target_at[T](targets: Mapping[Path, T], path: Path) -> T | None:
-    """Return the target a module path names, seen through the stack that runs
-    it: a scanned run's module `layers_3_7` stands for layers 3 through 7,
-    whose targets agree, since a decoder runs layers adapted otherwise as runs
-    of their own (`CausalTransformer.scanned_like`)."""
-    if path in targets:
-        return targets[path]
-    for depth, name in enumerate(path):
-        layers = group_layers(name)
-        if layers is None or len(layers) == 1:
-            continue
-        found = {targets.get((*path[:depth], f"layers_{index}", *path[depth + 1:])) for index in layers}
-        if found == {None}:
-            return None
-        assert len(found) == 1, f"{'/'.join(path)} runs layers adapted otherwise as one scanned run"
-        return found.pop()
-    return None
+def _target_at[T](targets: Mapping[Path, T], root: Path, path: Path) -> T | None:
+    """The target of the module at `path` below `root`, as named or seen through the scanned run that runs
+    it (`sharding.scanned_layers`): its layers', which agree, since a decoder runs layers adapted otherwise as
+    runs of their own (`CausalTransformer.scanned_like`)."""
+    if (*root, *path) in targets:
+        return targets[(*root, *path)]
+    found = {targets.get((*root, *held)) for held in scanned_layers(path) or ()}
+    if not found or found == {None}:
+        return None
+    assert len(found) == 1, f"{'/'.join(path)} runs layers adapted otherwise as one scanned run"
+    return found.pop()
 
 
 def _stored_target[T](targets: Mapping[Path, T], root: Path, path: Path) -> T | None:
     """The target of the module at `path` below `root`, a pipeline stage's layer standing for each
     stored layer it runs (`stored_paths`), whose targets must agree, since the stages run one program
     over one stacked factor pair."""
-    found = {_target_at(targets, root + held) for held in stored_paths(path)}
+    found = {_target_at(targets, root, held) for held in stored_paths(path)}
     if len(found) > 1:
         raise ValueError(f"{'/'.join(path)} runs the layers of every pipeline stage, whose adapter targets "
                          f"differ; a pipeline stacks one factor pair over all of them")
@@ -1158,23 +1153,28 @@ class _Branch:
     def reaches(self, module: nn.Module) -> bool:
         """Whether the branch may intercept `module`'s own call (`inspection.reaching`): one it adapts or
         trains experts of whole, or holding either; never an untargeted one (a sparse attention's indexer)."""
-        return any(_targets_under(targets, self.root + path)
+        return any(_targets_under(targets, self.root, path)
                    for path in stored_paths(module.path) for targets in (self.targets, self._sliced))
+
+    def _alike(self, module: nn.Module, prefix: str, index: int) -> tuple[tuple, tuple]:
+        """What a layer of `module` at `index` runs as beside its stack (`CausalTransformer.scanned_like`,
+        `depth_like`, by `prefix`): its targets with their scales and its sliced experts, by path below it, as
+        a scanned run stacks one factor pair over its layers; at each layer of a scanned run holding `module`
+        (a decoder a mixer runs, `sharding.scanned_layers`), whose targets agree, as its layers are alike."""
+        layers = [(*self.root, *parent, f"{prefix}{index}")
+                  for parent in (module.path, *(scanned_layers(module.path) or ()))]
+        own = {path[len(layer):]: (target, self.bound.scales.get(path)) for layer in layers
+               for path, target in self.targets.items() if path[:len(layer)] == layer}
+        sliced = {path[len(layer):]: experts for layer in layers
+                  for path, experts in self._sliced.items() if path[:len(layer)] == layer}
+        return tuple(sorted(own.items())), tuple(sorted(sliced.items()))
 
     def __call__(self, next_fun, args, kwargs, context):
         module = context.module
         root = self.root
         if (prefix := _RUN_ALIKE.get(context.method_name)) is not None:
-            # A layer runs as its stack says, and apart from layers whose factors or scales differ from its
-            # own (`CausalTransformer.scanned_like`): a scanned run stacks one factor pair over its layers. So
-            # does a prediction depth (`CausalTransformer.depth_like`).
             index = args[0] if args else kwargs["index"]
-            layer = (*root, *module.path, f"{prefix}{index}")
-            own = tuple(sorted((path[len(layer):], target, self.bound.scales.get(path))
-                               for path, target in self.targets.items() if path[:len(layer)] == layer))
-            sliced = tuple(sorted((path[len(layer):], experts) for path, experts in self._sliced.items()
-                                  if path[:len(layer)] == layer))
-            return next_fun(*args, **kwargs), own, sliced
+            return next_fun(*args, **kwargs), *self._alike(module, prefix, index)
         if context.method_name == "nonlinear_input":
             # A layer asks whether its submodule is linear in its input on
             # this call (`MultiHeadLatentAttention.nonlinear_input`): the
@@ -1183,7 +1183,7 @@ class _Branch:
             name = args[0] if args else kwargs["name"]
             return next_fun(*args, **kwargs) or bool(
                 self.dropout and module.has_rng("dropout")
-                and any(_targets_under(self.targets, root + path)
+                and any(_targets_under(self.targets, root, path)
                         for path in stored_paths((*module.path, name))))
         if context.method_name == "setup" and isinstance(leaf := context.module, StackedLeaf):
             # A targeted expert bank's factors, and a stacked leaf's slices that train whole, declared where

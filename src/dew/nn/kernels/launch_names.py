@@ -17,7 +17,7 @@ from dew import _cache, _records
 from dew._code import op_provenance
 from dew.nn.kernels import generation, kept_lowerings, kernel_names, verdict_store
 from dew.nn.kernels.kernel_names import kernel_of, launch_name
-from dew.nn.kernels.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
+from dew.nn.kernels.refusals import _LAUNCHES, _TRACING, Launch, _digest, _identity, guarded
 
 if TYPE_CHECKING:
     import tokamax
@@ -123,7 +123,7 @@ def called_name(name: str, equation) -> str:
     took = launch_name(kernel, final, index)
     if not portable:
         _log.debug("kernel %s calls a hook of a local program: kept by none", took)
-    with _GUARD:
+    with guarded():
         if pending.context is not None:
             first = kernel_names.stated(name)
             # An identity-only parameter cannot be kept across processes. Keep its canonical label
@@ -173,7 +173,7 @@ def named(name: str | None) -> str | None:
     assert pending is not None
     kernel = name or "kernel"
     took = launch_name(kernel, digest)
-    with _GUARD:
+    with guarded():
         if pending.hooked:
             pending.provisional.add(took)
         if pending.context is not None:
@@ -197,7 +197,7 @@ def kernel_identity(name: str) -> str | None:
     the full digest of all it is traced from (`kernel_names.stated`) and of Dew's code it runs
     (`verdict_store.record_code`). None for a name `named` gave no kernel, or gave kernels traced from other
     inputs, or in a state no process can state: no store serves or keeps what a body of that name made."""
-    with _GUARD:
+    with guarded():
         stated = kernel_names.stated(name)
     if stated is None:
         return None
@@ -240,7 +240,7 @@ def launch_digest() -> str | None:
         launch = Launch(pending.identity, pending.op, pending.config, pending.padded(),
                         context=pending.context, provenance=pending.provenance,
                         shared=pending.shared_identity)
-        with _GUARD:
+        with guarded():
             _LAUNCHES.setdefault(digest, launch)
         pending.digest = digest
     return pending.digest

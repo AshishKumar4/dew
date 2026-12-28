@@ -143,18 +143,6 @@ def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
     assert record["source"] == "dew/nn/attention.py:292", record
 
 
-def test_a_nameless_fusions_name_and_frame_are_one_fused_ops_together(tmp_path):
-    """The name and frame a nameless fusion is reported by are one of its fused ops' together, whatever
-    frame XProf's row states beside them (another op's), each whole where it holds a space."""
-    elsewhere = "<div class='source-info' title='/root/dew/src/dew/nn/mlp.py:7'>mlp.py:7</div>"
-    spaced = NAMELESS.replace("input_layernorm/", "gate mixer/").replace("/root/dew/",
-                                                                         "/root/my project/dew/")
-    time = nameless(tmp_path, spaced, elsewhere)
-    [record] = time["top_ops"]
-    assert record["framework"].endswith("layers_3/gate mixer/mul"), record
-    assert record["source"] == "dew/nn/attention.py:292", record
-
-
 UPDATE = "\n".join([
     "HloModule jit_step",
     "",

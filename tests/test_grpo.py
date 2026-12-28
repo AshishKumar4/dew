@@ -716,9 +716,11 @@ def grpo_loss(objective, params, reference, batch, updates=0):
 def test_a_grpo_step_is_its_dense_formula_over_the_policys_full_logits(settings, drawn, added):
     """A GRPO step's loss and its parameters' gradient are verl's written out over the policy's full logits,
     tempered as the sampler's, the mean over the trained tokens (check 1): old likelihoods past every clip
-    point, the KL to a reference beside; or, its old and behavior likelihoods the policy's, so each trained
-    token's ascent in its log-probability is its advantage, score centering's correction or on-policy
-    distillation's surrogate added to it."""
+    point, the KL to a reference beside; or, its old and behavior likelihoods the policy's, score centering's
+    correction or on-policy distillation's surrogate added to it, at each trained token's ascent in its
+    log-probability: the dense surrogate's own negative derivative there, held still, its advantage times its
+    ratio to the old likelihood, which a program scoring the policy apart from the one that recorded it may
+    round a few ulps from one."""
     model, temperature = TinyHead(vocab_size=16), 0.7
     objective = GRPOObjective(model, 11, sampling_temperature=temperature, **settings)
     initialize = jax.jit(objective.init)
@@ -745,10 +747,15 @@ def test_a_grpo_step_is_its_dense_formula_over_the_policys_full_logits(settings,
         logits = logits_of(params)
         mask, old, advantages = (jnp.asarray(batch[key], logits.dtype)[:, 1:] for key in (
             RESPONSE_MASK_KEY, OLD_LOG_PROBS_KEY, ADVANTAGES_KEY))
-        total = jnp.sum(mask * _policy_dense(scored(logits), old, scored(logits_of(reference)), advantages,
-                                             settings.get("beta", 0.0)))
+        log_p, held = scored(logits), scored(logits_of(reference))
+
+        def policy(log_p, beta):
+            return jnp.sum(mask * _policy_dense(log_p, old, held, advantages, beta))
+
+        total = policy(log_p, settings.get("beta", 0.0))
         if added is not None:
-            total += added(logits, batch, jnp.where(mask != 0, ids[:, 1:], -1), advantages * mask)
+            ascent = jax.lax.stop_gradient(-jax.grad(policy)(log_p, 0.0))
+            total += added(logits, batch, jnp.where(mask != 0, ids[:, 1:], -1), ascent)
         return total / jnp.sum(mask)
 
     assert_as_exact(jax.value_and_grad(functools.partial(grpo_loss, objective)), jax.value_and_grad(formula),

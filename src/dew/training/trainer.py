@@ -72,7 +72,8 @@ from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
 from dew.nn.kernels import refusals
-from dew.nn.kernels.options import Compiling, attempting, shapes_of
+from dew.nn.kernels.begun import Compiling, attempting
+from dew.nn.kernels.options import shapes_of
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.numerics import Numerics
 from dew.nn.protocols import GATHERED_COPY
@@ -1321,12 +1322,12 @@ class Trainer(Generic[Loss, Effects]):
                 if primary is None and error is not None:
                     raise error
 
-            # One inventory from placement through return. Checkpoint saves and
-            # the final stored state can use the same unstack executables.
+            # One inventory from placement through return: saves and the final state share unstack programs.
             with self._taking():
-                with exited(closing):
-                    with streaming.noting(self):
-                        trained = self._training_loop(plan, run, profiler, profile, scope, state)
+                # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
+                with exited(closing), streaming.noting(self):
+                    trained = self._compiler.kept_after(
+                        lambda: self._training_loop(plan, run, profiler, profile, scope, state))
                     trained = dataclasses.replace(trained, compute=None)
                     if plan.restore_best and run.preempted is None:
                         trained = self._best_model(trained, run)
@@ -1603,7 +1604,6 @@ class Trainer(Generic[Loss, Effects]):
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
-                    ("Kept step", self._compiler.steps_kept),
                     ("Display", self._display.close))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],

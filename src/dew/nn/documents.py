@@ -10,7 +10,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew.layout import document_firsts
+from dew.layout import document_firsts, prefix_max
 from dew.nn.precision import widened
 
 from .scatter import gather_positions
@@ -46,6 +46,15 @@ def document_ids(segment_ids) -> tuple[jax.Array, jax.Array]:
         common = jnp.promote_types(queries.dtype, keys.dtype)
         return queries.astype(common), keys.astype(common)
     return jnp.asarray(segment_ids), jnp.asarray(segment_ids)
+
+
+def document_begins(segment_ids: jax.Array) -> jax.Array:
+    """Each token's document's first slot `[B, S]` in rows of `segment_ids` whose documents each run
+    together, as a packed row's do: the running maximum of the slots a new id opens (`prefix_max`, kept
+    parallel on a mesh splitting the sequence)."""
+    ids = jnp.asarray(segment_ids)
+    opens = jnp.concatenate([jnp.ones_like(ids[:, :1], bool), ids[:, 1:] != ids[:, :-1]], axis=1)
+    return jnp.asarray(prefix_max(jnp.where(opens, jnp.arange(ids.shape[1], dtype=jnp.int32), 0), axis=1))
 
 
 def document_mask(segment_ids) -> jax.Array:

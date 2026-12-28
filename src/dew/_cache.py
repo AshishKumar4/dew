@@ -22,6 +22,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple, Protocol
 
 import jax
@@ -33,13 +34,13 @@ from dew._facts import (
     Held,
     answered,
     answering,
-    matmul_precision,
+    answering_restored,
     recorded,
     recording,
     replay,
+    stated,
     still,
     traced_fact,
-    x64,
 )
 from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON, scoped
@@ -605,11 +606,6 @@ def context_value(label: str):
     return _CONTEXTS[int(label.removeprefix(CONTEXT_LABEL))].value
 
 
-STATE_FACTS = (context_value, matmul_precision, x64)
-"""The facts a trace-affecting state answers (`Carried`): Dew's contexts read as facts (`context_value`) and
-JAX's settings read as facts (`dew._facts.matmul_precision`, `dew._facts.x64`)."""
-
-
 class FactContext:
     """A context of Dew's (`_context`) its readers read through a fact of its value (`context_value`), set as
     JAX's own is (`context(new_value)`). The key of a trace held with its facts leaves it out (`FACT_STATES`):
@@ -1085,15 +1081,20 @@ class Carried:
     states: tuple[tuple[str, Hashable], ...]
     axes: tuple
 
+    def restored(self) -> contextlib.AbstractContextManager[None]:
+        """These states entered again in a later trace on this thread (a rule JAX traces past the block its
+        call stood in: `dew.nn.derivatives._InContext`, `dew.nn.kernels.generation.linear_map`) as a block's
+        own: the answers they give the facts read within, whichever state each reads, are this context's,
+        kept from the recordings of the trace around it (`_facts.answering_restored`), which keys on the
+        answers it reads itself, never on the rule's. Entered in another thread (`__call__`), they are the
+        states its caller's recordings were made under, whose answers those recordings hold."""
+        return answering_restored(self)
+
     @contextlib.contextmanager
     def __call__(self) -> Iterator[None]:
         from flax import linen as nn
 
-        # Its states entered as a block's own: the answers they give the facts read within (`STATE_FACTS`) are
-        # this context's, kept from the recordings around it (`answering`), so a trace held around a rule run
-        # under it (a derivative's, traced past the block its call stood in) keys on the answers it reads
-        # itself, never on the rule's.
-        with answering(*STATE_FACTS), nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
+        with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
             for name, value in self.states:
                 # A state that stands so here is entered already: a server enters some 165 twice a step.
                 if (held := (state := _named_state(name)).value) is not value and held != value:
@@ -1134,9 +1135,9 @@ def captured() -> Carried:
     """This thread's trace-affecting states (`carried`) as a rule traced later restores them (a declared
     derivative's, `dew.nn.derivatives._Calling`; a linear map's expansion and transposition,
     `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
-    facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals): a trace held
-    around the capture holds where each answers as it did, and is traced again, capturing its own, where one
-    answers otherwise."""
+    facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals, the tables a run's
+    entry binds): a trace held around the capture holds where each answers as it did, and is traced again,
+    capturing its own, where one answers otherwise."""
     for at in FACT_STATES:
         context_value(STATE_LABELS[at])
     return carried()
@@ -1385,6 +1386,57 @@ OFFLOADED = _context((), priced=False)
 as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
 shift."""
 
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Bound:
+    """A table a block binds (`dew.nn.sharding.boxed`), its `table`, compared, hashed, stated and keyed by
+    the digest of its items' statement alone, taken once a binding: JAX's caches, a trace's key and a rule's
+    carried context holding it state the digest, never the table. Pickled as its digest beside its table,
+    restored with that digest (`restored`); a lowering worker's launches ship it once a binding the worker
+    holds (`dew.nn.kernels.lowering_workers._Binding`)."""
+
+    digest: str
+
+    def __init__(self, table: Mapping) -> None:
+        held = MappingProxyType(dict(table))
+        statement = repr(stated(tuple(sorted(held.items(), key=repr)))).encode()
+        object.__setattr__(self, "digest", hashlib.sha256(statement).hexdigest())
+        object.__setattr__(self, "held", held)
+
+    @property
+    def table(self) -> Mapping:
+        """The table bound, no field of the binding's: read, never stated or keyed."""
+        return self.__dict__["held"]
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Bound) and other.digest == self.digest
+
+    def __hash__(self) -> int:
+        return hash(self.digest)
+
+    def __reduce__(self):
+        return Bound.restored, (self.digest, dict(self.table))
+
+    @classmethod
+    def restored(cls, digest: str, table: dict) -> "Bound":
+        """The binding of `table` whose digest its binder took (`digest`), not taken again."""
+        bound = object.__new__(cls)
+        object.__setattr__(bound, "digest", digest)
+        object.__setattr__(bound, "held", MappingProxyType(table))
+        return bound
+
+
+BOXED = _fact_context(Bound({}))
+"""The axes a run's modules box their parameters in (`dew.nn.sharding.boxed`), read as a fact
+(`FactContext`): a parameter's entry through its own (`dew.nn.sharding.boxed_at`), the table whole by
+its digest where a rule's call carries it (`captured`); registered after `OFFLOADED` so existing labels
+never shift."""
+
+DISPATCHED = _fact_context(Bound({}), priced=False)
+"""The dispatch each expert bank's mixture states (`dew.nn.sharding.boxed`), read as `BOXED` is, a
+bank's entry through its own fact (`dew.nn.sharding.dispatched_at`); no part of a price's or a kernel's
+name (`priced`)."""
+
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
 keys its trace caches on their values' identities so a cached trace records again, and the program is the
@@ -1494,8 +1546,8 @@ def _implicit_refused(local: tuple[str, bool, str | None] | None) -> bool | str:
     # sets as the backend opens, which a pool's round (`jax.process_count`) would open first.
     alone = local is not None
     directory, enabled, named = local or _cache_settings()
-    stated = (enabled, named, None if named or not enabled else _unwritable(directory))
-    statements = [stated] if alone else [tuple(each) for each in from_every_process(list(stated))]
+    own = (enabled, named, None if named or not enabled else _unwritable(directory))
+    statements = [own] if alone else [tuple(each) for each in from_every_process(list(own))]
     if len({(each[0], each[1] is not None) for each in statements}) > 1:
         if enabled:
             _log.warning("compiling with no persistent cache, so a restart compiles again: the processes' "

@@ -19,7 +19,7 @@ from .attention_masks import (
     visibility_mask,
     visibility_rows,
 )
-from .attention_parallel import four_dimensional, key_axes, on_attention_shards
+from .attention_parallel import four_dimensional, on_attention_shards, visibility_axes
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
@@ -67,7 +67,8 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                           sinks=(sinks, ("activation_heads",) if sinks is None or sinks.ndim == 1
                                  else ("activation_batch", "activation_length", "activation_heads")),
                           segment_ids=(segment_ids.query if separate else segment_ids,
-                                       ("activation_batch", None)), key_ids=(ids, key_axes(ids)))
+                                       ("activation_batch", None)),
+                          key_ids=(ids, None if ids is None else visibility_axes("key_ids", ids)))
 
     if descriptor is None:
         # Mosaic multiplies 16-bit operands at the default precision only; Splash holds its precision inside
@@ -145,18 +146,26 @@ def tpu_visibility(mask, key_valid, key_runs, *, filled, abstract=False):
     if isinstance(key_runs, KeyBits) and key_runs.bounded:
         # These columns were not part of the original clipping.
         key_runs = dataclasses.replace(key_runs, bounded=False)
+    # The mask's columns and the key validity, each `[B, H, K]` (`_headed`), meet; a head axis they share
+    # whole collapses to the `[B, K]` every head reads.
+    also = () if key_valid is None else _headed(np.shape(key_valid))
+    shape = np.broadcast_shapes((batch, heads, keys), also)
     if abstract:
-        also = () if key_valid is None else np.shape(key_valid)
-        rows, length = np.broadcast_shapes((batch, keys), also)
-        valid = jax.ShapeDtypeStruct((rows, length) if heads == 1 else (rows, heads, length), bool)
+        valid = jax.ShapeDtypeStruct(shape if shape[1] != 1 else (shape[0], shape[2]), bool)
     else:
-        columns = four_dimensional(jnp.asarray(mask, bool))[:, :, 0]
-        if heads == 1:
-            columns = columns[:, 0]
-        elif key_valid is not None:
-            key_valid = jnp.expand_dims(key_valid, -2)
-        valid = columns if key_valid is None else jnp.logical_and(key_valid, columns)
+        valid = four_dimensional(jnp.asarray(mask, bool))[:, :, 0]
+        if key_valid is not None:
+            valid = jnp.logical_and(valid, jnp.reshape(key_valid, also))
+        valid = valid[:, 0] if valid.shape[1] == 1 else valid
     return None, valid, key_runs, None
+
+
+def _headed(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """A key validity's shape as `[B, H, K]`: a shared `[K]` every row's and head's, a row's `[B, K]` every
+    head's, each query head's own `[B, H, K]` as it is."""
+    if len(shape) == 1:
+        return (1, 1, *shape)
+    return (shape[0], 1, shape[1]) if len(shape) == 2 else shape
 
 
 def _query_gate(mask) -> bool:
@@ -182,10 +191,12 @@ def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segm
     rows = visibility_rows(segment_ids=segment_ids, key_valid=key_valid,
                            key_value_seq_lengths=key_value_seq_lengths,
                            key_value_seq_starts=key_value_seq_starts, **visibility)
-    # A dynamic row predicate combined with per-head key columns needs a mask per head.
-    if key_valid is not None and jnp.ndim(key_valid) == 3:
-        count = key_valid.shape[1]
-    return max(rows, math.prod(batch)), count
+    # The mask's rows and heads broadcast against the visibility's as the mask the call runs is
+    # (`visibility_mask`, `[B or 1, H or 1, Q, K]`): a per-head key validity's heads among them.
+    heads_of = (jnp.shape(key_valid)[1],) if key_valid is not None and jnp.ndim(key_valid) == 3 else ()
+    (count,) = np.broadcast_shapes((count,), heads_of)
+    (rows,) = np.broadcast_shapes((rows,), (math.prod(batch),))
+    return rows, count
 
 
 def splash_inputs(batch, q_len, kv_len, heads, causal, sliding_window, mask, segment_ids, *,

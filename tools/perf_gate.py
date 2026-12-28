@@ -144,7 +144,7 @@ for _ in range(3):
         restores.append(time.perf_counter() - started)
 if sys.argv[2:] != ["--peak-run"]:
     print(json.dumps({"save_ms": 1e3 * sorted(saves)[1], "restore_ms": 1e3 * sorted(restores)[1],
-                      "peak_device_bytes": None if None in peaks else max(peaks)}))
+                      **peaks.row()}))
 """
 
 
@@ -190,13 +190,17 @@ class Probe:
 
 
 GIB = 2 ** 30
+PEAK_BASIS = "all each device's client held at once"
+"""What a run's results say its peak rows are (`peak`), which `report` asks of results it reads again:
+those that say nothing are from before, a peak on Rime's plugin the arrays' alone."""
 
 
 def peak(record: dict) -> float | None:
     """A tool's record's measured peak device memory in GiB (`peak_device_bytes`, tools/peak_memory.py), or
-    None where it measured none: a tree whose tool predates it, or a device whose allocator keeps no
-    high-water, which the gate shows unmeasured, never as zero."""
-    measured = record.get("peak_device_bytes")
+    None where it measured none, which the gate shows unmeasured, never as zero: a device that does not say
+    its peak, or a tree whose tool states no parts beside it (`Peaks.row`) and so took the arrays' own
+    high-water for the whole, which a workspace a head adds is not in."""
+    measured = record.get("peak_device_bytes") if "peak_in_use_bytes" in record else None
     return None if measured is None else measured / GIB
 
 
@@ -493,7 +497,7 @@ def run(args: argparse.Namespace) -> int:
     arms = arms_of(base, head, base_path, head_path)
     results = {"base": base, "head": head, "alone": f"{base}{ALONE}", "rounds": args.rounds,
                "rows": [row.__dict__ for row in rows], "samples": {arm: [] for arm in ARMS}, "orders": [],
-               "claim": claiming, "head settings": settings, "lock": lock,
+               "claim": claiming, "head settings": settings, "lock": lock, "peaks": PEAK_BASIS,
                "environments": {name: str(python.parent.parent) for name, python in pythons.items()},
                "seconds": {"first round": 0.0, "later rounds": 0.0}}
     beside = Path(args.out).resolve().parent
@@ -882,7 +886,10 @@ def report(args: argparse.Namespace) -> int:
                       if claimed(row) and row.name not in included)
     for spec in results["rows"]:
         row = Row(**spec)
-        state, numbers = verdict(row, *([sample.get(row.name) for sample in samples[arm]] for arm in ARMS))
+        # A peak of another basis is none: its row is unmeasured, the run's times judged as they are.
+        comparable = row.unit != "GiB" or results.get("peaks") == PEAK_BASIS
+        state, numbers = verdict(row, *(
+            [sample.get(row.name) if comparable else None for sample in samples[arm]] for arm in ARMS))
         # A compile's plans, each arm's selected configurations, beside its verdict: why its planning moved.
         selected = {arm: [plans[row.name] for plans in results.get("plans", {}).get(arm, [])
                           if row.name in plans] for arm in ARMS}

@@ -19,7 +19,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
-from dew._rime.composites.attention import LOG2E
+from dew._rime.composites.attention import LOG2E, stored_output_dtype
 from dew._rime.rows_dispatch import target_facts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
@@ -165,8 +165,9 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
            key_rope: tuple[str, str] = ("half", "leading"),
            precision: str = "default", rounded: bool = False) -> tuple[jax.Array, jax.Array]:
     """A call on Rime's launch over bshd `[B, S, H, D]` operands (`value` None where the values are the
-    keys' leading `value_dim` columns): its f32 output `[B, Q, H, Dv]` and its softmax's natural log-sum-exp
-    `[B, H, Q]`, each differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
+    keys' leading `value_dim` columns): its output `[B, Q, H, Dv]` (f32, or the queries' 16-bit dtype where
+    the launch stores it so, `stored_output_dtype`) and its softmax's natural log-sum-exp `[B, H, Q]`, each
+    differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
     norm weight and the operands take their gradients in their own dtypes, the rotary angles none (constants
     of their positions). `scale` defaults to the head width's inverse root. The queries enter their
     `prologue` (QK-norm, RoPE) and the output its `gate` in the launch; the keys arrive normed, are rotated at
@@ -195,8 +196,65 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
         # A row of no mass reads NaN where the call hides no key, as jax.nn's softmax reads it: its value and
         # its derivative, its zeros over a NaN.
         massless = jnp.isneginf(jnp.moveaxis(lse, 1, 2))[..., None]
-        out = out / jnp.where(massless, jnp.float32(jnp.nan), jnp.float32(1.0))
+        out = out / jnp.where(massless, jnp.nan, 1.0).astype(out.dtype)
     return out, lse
+
+
+def spans_apart(spans: KeySpans, low: int, high: int) -> KeySpans:
+    """`spans` over the keys `[low, high)` alone, as a call over those keys reads them: each query's runs
+    within them, counted from `low`, stated as runs (its static form's bounds are the joined keys'), and
+    the keys' ids theirs."""
+    width = high - low
+    start, end = (jnp.clip(bound - low, 0, width) for bound in (spans.start, spans.end))
+    return dataclasses.replace(spans, start=jnp.minimum(start, end), end=end, keys=width, form="spans",
+                               reads=None, reached=(-1, -1),
+                               key_ids=None if spans.key_ids is None else spans.key_ids[..., low:high])
+
+
+def bias_apart(bias: composites.Bias | None, low: int, high: int) -> composites.Bias | None:
+    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, one
+    every key shares (an extent of one) as it is, a band's origins counted from `low`."""
+    if bias is None:
+        return None
+    terms = tuple(term[..., low:high] if keyed and term.shape[-1] > 1 else term
+                  for term, keyed in zip(bias.terms, bias.keyed, strict=True))
+    return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
+
+
+def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias, softcap,
+                 fill: float | None, value_dim: int | None, precision: str, fused: dict) -> jax.Array:
+    """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
+    `key_sources`), on Rime's launches without joining them: each source's launch, its output unrounded
+    and its log-sum-exp, the first's with the sinks, merged as the convex mean of finished states
+    (`means.merged_state`: each weighed by its mass, a source a row reads nothing of none), which
+    differentiates as the joined softmax; f32 `[B, Q, H, Dv]`, which the caller rounds once. The output
+    `gate`, a factor of each output entry, is each launch's own, so it gates their mean as it would the
+    joined output. Each
+    key's dropout drawn at its place among both, its `bias` each source's own (`bias_apart`), a hidden key's
+    `fill` its logit in either, as the joined call's; the queries' prologue each launch's, the keys' rotation
+    at each source's own angles (`fused`, `rope.rime_prologues`')."""
+    from dew.nn import means
+
+    total = key.shape[1]
+    outputs, anchors = [], []
+    for low, high, held in ((0, first, sinks), (first, total, None)):
+        drops = None
+        if dropping is not None:
+            places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
+            drops = dropping._replace(keys=places[low:high])
+        angles = fused.get("key_angles")
+        prologued = {**fused, **({} if angles is None else {"key_angles": tuple(
+            table[:, low:high] for table in angles)})}
+        out, lse = attend(query, key[:, low:high], None if value is None else value[:, low:high],
+                          dataclasses.replace(spans_apart(spans, low, high), excluded=True), fill=fill,
+                          bias=bias_apart(bias, low, high), dropout=drops, sinks=held, softcap=softcap,
+                          value_dim=value_dim, gate=gate, precision=precision, **prologued)
+        outputs.append(out.astype(jnp.float32))
+        anchors.append(jnp.moveaxis(lse, 1, 2))
+    anchors = jnp.stack(anchors, axis=-1)
+    totals = jnp.where(jnp.isneginf(anchors), 0.0, 1.0)
+    merged, _, _ = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(), axis=-1)
+    return merged
 
 
 def _bias(statics: Statics, terms, parts: Parts) -> composites.Bias | None:
@@ -226,7 +284,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-            precision=statics.precision, reads=statics.reads, reached=statics.reached)
+            precision=statics.precision, reads=statics.reads, reached=statics.reached,
+            rounded=statics.rounded and not kept)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -253,7 +312,9 @@ def _route(statics: Statics) -> Callable:
         prologued = rest.pop(0) if statics.prologue is not None else query
         lse = lse2 / jnp.float32(LOG2E)
         residuals = (query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail)
-        return (out, lse), residuals
+        # Its value in the dtype its meaning's returns (`value_of`, whose launch stores it narrow where the
+        # call is rounded), its delta reading the f32 output kept above.
+        return (out.astype(stored_output_dtype(query, rounded=statics.rounded)), lse), residuals
 
     def value_of(query, key, value, gate, terms, sinks, norm, parts):
         keys = _rotated_keys(statics, key, parts)
@@ -271,7 +332,7 @@ def _route(statics: Statics) -> Callable:
 
     return bind(Statement("test_a_fused_attention_kernel_holds_every_order", meaning=value_of),
                 Realization(value_of, launch=True, forward=forward, pulled=pulled, primal=value_of,
-                            nested=False))
+                            nested=False, zero_cotangents=True))
 
 
 def _aligned(gradient, operand) -> list:
@@ -293,6 +354,11 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
+    # Only this full attention call knows whether the normalizer has another contributor.
+    # An unused LSE has a symbolic zero. A supplied cotangent can be nonzero even at one key.
+    output_only = dlse is None and sinks is None and statics.fill is None
+    if dout is None:
+        dout = zero_cotangent(ungated)
     # A caller that rounds the output already hands back a cotangent of that dtype.
     # The gated delta and backward consume the same effective cotangent. Keep the
     # gate pullback wide under accurate arithmetic and for unrounded callers.
@@ -308,11 +374,12 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # is its keys' weights' (the products form), as a dropping call's is.
     delta, *through = composites.attention_surface_delta(
         prologued, keys, value, dout, ungated, lse2, tail,
-        dlse=dlse.astype(jnp.float32) / jnp.float32(LOG2E), gate=gated, products=sinks is not None, **given)
+        dlse=None if dlse is None else dlse.astype(jnp.float32) / jnp.float32(LOG2E),
+        gate=gated, products=sinks is not None, **given)
     effective, dgate = through if gated is not None else (dout, None)
     rotary = parts.rotary(statics)
     found = composites.attention_surface_backward(prologued, keys, value, effective, lse2, tail, delta,
-                                                  rotary=rotary, **given)
+                                                  rotary=rotary, output_only=output_only, **given)
     dq, dnorm = _query_pulled(statics, parts, query, norm, found[0], rotary)
     dk = found[1].astype(keys.dtype)
     dv = None if value is None else found[2].astype(value.dtype)
@@ -397,28 +464,30 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
 
 
 def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool,
-                    spans: bool, sources: bool = False, in_key: bool = False,
+                    value_dim: int, dtype: str, page_size: int, *, value_dtype: str, softcap: bool,
+                    sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
                     precision: str, band_width: int | None = None) -> str | None:
     """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
-    length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
-    their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
+    length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
+    keys' leading columns where `in_key`, or codes and their scales in a cache's `quantized` format; its
+    `sinks` a head's, or each query's own (`query_sinks`).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
     themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
     and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
     another. None where it takes them."""
     return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
-                            dtype, page_size, softcap, sinks, generation.numerics().accurate, spans, sources,
-                            in_key, quantized, query_sinks, precision, band_width)
+                            dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
+                            spans, sources, in_key, quantized, query_sinks, precision, band_width)
 
 
 @functools.lru_cache(maxsize=512)
 def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
-                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, softcap: bool,
-                     sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
+                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, value_dtype: str,
+                     page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
+                     in_key: bool,
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
                      band_width: int | None) -> str | None:
     """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
@@ -440,8 +509,10 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
             (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
+    stored = (dtype,) if in_key else (dtype, value_dtype)
     operands = (held((rows, queries, heads, head_dim), dtype),
-                tuple(held(pool, dtype if form is None else form.code_dtype) for pool in pools),
+                tuple(held(pool, kind if form is None else form.code_dtype)
+                      for pool, kind in zip(pools, stored, strict=True)),
                 whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
                 held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band)
