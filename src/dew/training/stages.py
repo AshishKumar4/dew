@@ -70,7 +70,8 @@ if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
     from dew.data.dataset import DataPartition
     from dew.distributed.placement import Layout
-    from dew.nn.backbones.decoder_stack import DecoderBank, RowCut, RowStack
+    from dew.nn.backbones.decoder_stack import DecoderBank
+    from dew.nn.backbones.stack_view import RowCut, RowStack
     from dew.nn.sharding import Schedule
     from dew.objectives.base import Objective
     from dew.state import TrainState

@@ -28,13 +28,25 @@ from dew.nn.protocols import BankedStacks, StagedStacks
 from dew.nn.sharding import drop_leading, leading_row, spec_partitions, with_partitions
 
 if TYPE_CHECKING:
-    from .decoder_stack import RowStack
+    from .stack_view import RowStack
 
 LAYERS = "layers_"
 """The prefix of every stack module's name: a layer's `layers_3`, a scanned run's `layers_3_7`."""
 DEPTHS = "mtp_"
 """The prefix of a prediction depth's module name, `mtp_1`, and of a run of them, `mtp_0_3`, as a decode's
 store stacks like depths (`decoder_predictions.depth_sites`)."""
+
+LAYER_ROWS = 'layer_rows'
+"""The collection, and the key within it, under which a one-stage scan's run holds the layers a stage-local
+state keeps on their stored layers, a row each (`stack_view.StackView.stack`): a frozen base the objective
+joins into the parameters, which each iteration reads where it lies (`decoder_stack._rows_read`), where a
+stacked copy would hold it twice. The collection holds each run's rows by the collection they join."""
+
+
+def rowed(trees: Sequence) -> dict:
+    """A run's layers of a collection it reads a row an iteration (`LAYER_ROWS`), in run order: what a run's
+    `LAYER_ROWS` collection holds for that collection."""
+    return {LAYER_ROWS: {str(offset): tree for offset, tree in enumerate(trees)}}
 
 
 class LoopDepth(NamedTuple):

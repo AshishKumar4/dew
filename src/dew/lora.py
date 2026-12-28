@@ -40,7 +40,7 @@ import json
 import math
 import numbers
 import re
-from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path as FilePath
@@ -72,6 +72,26 @@ from dew.batch import (
 from dew.distributed.host import frozen_as_stored
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
+from dew.lora_trees import (
+    FACTORS,
+    _bare,
+    _bound_experts,
+    _component,
+    _components,
+    _factors,
+    _holds,
+    _insert,
+    _insert_factors,
+    _node,
+    _own_leaf,
+    _shaped,
+    _source_layouts,
+    bound_layouts,
+    factor_shapes,
+    layer_shapes,
+    stored_factor,
+    stored_name,
+)
 from dew.nn import inspection
 from dew.nn.backbones.layer_names import (
     DEPTHS,
@@ -142,7 +162,6 @@ from dew.nn.protocols import (
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, launched_whole, stored_paths
 from dew.quantization import (
-    FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
     decoded_frozen_fp8,
@@ -157,34 +176,25 @@ PEFT_PREFIX = "base_model.model."
 DIFFUSERS_WEIGHTS = "pytorch_lora_weights.safetensors"
 DIFFUSERS_METADATA = "lora_adapter_metadata"
 
-FACTORS = LOW_RANK_FACTORS
-
-
-
-def stored_name(module: str, factor: str) -> str:
-    """A factor's (`FACTORS`) stored tensor name under its module's: `<module>.<factor>.weight`, PEFT's
-    and Diffusers' `lora_A.weight` and `lora_B.weight`."""
-    return f"{module}.{factor}.weight"
-
-
-def stored_factor(name: str) -> tuple[str, str] | None:
-    """The module and the factor (`FACTORS`) a stored tensor name holds (`stored_name`), None where it
-    holds no factor."""
-    for factor in FACTORS:
-        suffix = stored_name("", factor)
-        if name.endswith(suffix) and len(name) > len(suffix):
-            return name[:-len(suffix)], factor
-    return None
-
-
 @dataclass(frozen=True)
 class Target:
     """One adapted kernel's rank and alpha, and of an expert bank the `experts` it adapts, of the bank's,
-    where they are some alone (None every one): its factors hold those experts', so no other's train."""
+    where they are some alone (None every one): its factors hold those experts', so no other's train.
+    With `expert_groups`, contiguous blocks of `num_experts // expert_groups` experts share each adapter
+    pair (grouped expert LoRA)."""
 
     rank: int
     alpha: float
     experts: Groups | None = dataclasses.field(default=None, metadata={ADDED: True})
+    expert_groups: int | None = dataclasses.field(default=None, metadata={ADDED: True})
+
+
+def _expert_groups(owner: str, groups: object) -> int | None:
+    if groups is None:
+        return None
+    if isinstance(groups, bool) or not isinstance(groups, int) or groups < 1:
+        raise ValueError(f"{owner}: expert_groups must be a positive integer or None, not {groups!r}")
+    return groups
 
 
 def _rank(owner: str, rank: object) -> int:
@@ -242,12 +252,17 @@ class LoRA:
     source: str | None = None
     weight_name: str | None = None
     trained: tuple[str, ...] = ()
+    expert_groups: int | None = dataclasses.field(default=None, metadata={ADDED: True})
+    """Number of contiguous expert groups sharing low-rank factors on adapted expert banks (grouped expert
+    LoRA);
+    None gives each expert its own factors."""
 
     def __post_init__(self) -> None:
         if isinstance(self.modules, str):
             raise ValueError("modules is a sequence of module names, not one string")
         object.__setattr__(self, "modules", tuple(self.modules))
         _rank("LoRA", self.rank)
+        _expert_groups("LoRA", self.expert_groups)
         if self.alpha is not None:
             finite(self.alpha, "LoRA: alpha")
         if self.weight_name is not None and self.source is None:
@@ -299,19 +314,29 @@ class LoRA:
         if self.source is not None:
             return self._imported(self.source, model, variables, layouts, scaling, base)
         source, variables = variables, layer_shapes(model, variables)
-        bound = _named(bound_layouts(model, variables, layouts or {}), self.modules)
+        fused = self.expert_groups is not None
+        bound = _named(bound_layouts(model, variables, layouts or {}, fused_experts=fused), self.modules)
         targets: dict[Path, Target] = {}
         leaves: dict = {}
         experts = _bound_experts(bound, variables)
+        matched_expert_bank = False
         # Split in source-name order, including aliases of expert banks.
         keys = None if _shaped(source) else jax.random.split(request_key(key), len(bound))
         for position, name in enumerate(sorted(bound)):
             held = experts.get(bound[name].paths[0][:-1])
-            factors = _factors(name, bound[name], variables, self.rank, held)
+            kernel_shape = matrix_geometry(variables, bound[name].paths[0][:-1]).shape
+            is_bank = len(kernel_shape) == 3 and expert_kernel(bound[name].paths[0])
+            eg = self.expert_groups if is_bank else None
+            if is_bank and eg is not None:
+                matched_expert_bank = True
+                if held is not None:
+                    raise ValueError(f"{name}: expert_groups adapts a whole expert bank, "
+                                     "not a subset of experts")
+            factors = _factors(name, bound[name], variables, self.rank, held, expert_groups=eg)
             if factors.module in targets:
                 # Another expert's name of a bank whose factor pair one draw makes, at its first name's key.
                 continue
-            targets[factors.module] = Target(self.rank, scaling, held)
+            targets[factors.module] = Target(self.rank, scaling, held, eg)
             if keys is None:
                 factors.declare(leaves, self.rank)
             else:
@@ -319,8 +344,12 @@ class LoRA:
                 init = INIT_A_EXPERTS if factors.experts else INIT_A
                 _insert_factors(leaves, factors.module, init(keys[position], a, FACTOR_DTYPE),
                                 INIT_B(keys[position], b, FACTOR_DTYPE))
+        if self.expert_groups is not None and not matched_expert_bank:
+            raise ValueError("LoRA: expert_groups was set, but no targeted module is an expert bank")
         bases = {} if base is None else dict.fromkeys(_components(bound) or {""}, base)
-        trained = _trained(layouts or _own_layouts(variables), self.trained, variables)
+        trained_sources = (_with_loop_layouts(_source_layouts(layouts, fused_experts=fused), variables)
+                           if layouts else _own_layouts(variables))
+        trained = _trained(trained_sources, self.trained, variables)
         return Adapter.bound(model, overlay(source, leaves), targets, self.rslora, self.dropout, bound,
                              bases, trained, self.trained)
 
@@ -336,17 +365,28 @@ class LoRA:
         adapter = LoRA.load(model, variables, _adapter_files(pinned_source(source), self.weight_name),
                             layouts=layouts, base=base)
         shapes = layer_shapes(model, variables)
-        wanted = set(_named(bound_layouts(model, shapes, layouts or {}), self.modules))
+        fused = self.expert_groups is not None
+        wanted = set(_named(bound_layouts(model, shapes, layouts or {}, fused_experts=fused), self.modules))
         stated = {"targets": sorted(wanted), "rank": self.rank, "alpha": scaling, "rslora": self.rslora,
                   "dropout": self.dropout,
-                  "trained": sorted(_trained(layouts or _own_layouts(shapes), self.trained, shapes))}
+                  "trained": sorted(_trained(
+                      _with_loop_layouts(_source_layouts(layouts, fused_experts=fused), shapes)
+                      if layouts else _own_layouts(shapes),
+                      self.trained, shapes))}
         targets = adapter.targets.values()
         held = {"targets": sorted(adapter.layouts), "rank": {target.rank for target in targets},
                 "alpha": {target.alpha for target in targets}, "rslora": adapter.rslora,
                 "dropout": adapter.dropout, "trained": sorted(adapter.trained)}
+        # Every expert bank the file adapts holds the spec's experts per pair: grouped by its count, or apart;
+        # a spec of groups adapts some bank.
+        banks = {target.expert_groups for module, target in adapter.targets.items()
+                 if expert_kernel((*module, "kernel"))}
+        if banks or self.expert_groups is not None:
+            stated["expert_groups"], held["expert_groups"] = self.expert_groups, banks
         # Each target states its own rank and alpha: the spec's are every target's.
         differ = [name for name in stated
-                  if held[name] != ({stated[name]} if name in ("rank", "alpha") else stated[name])]
+                  if held[name] != ({stated[name]} if name in ("rank", "alpha", "expert_groups")
+                                    else stated[name])]
         if differ:
             raise ValueError(f"{source} holds another adapter than this spec states: its "
                              + ", ".join(f"{name} {held[name]!r}, not {stated[name]!r}" for name in differ))
@@ -376,8 +416,10 @@ class LoRA:
         reproduces the choice without measuring.
         """
         layered = thaw(model_tree(model, variables))
-        bound = _named(bound_layouts(model, layered, layouts or {}),
-                       self.modules if modules is None else tuple(modules))
+        bound = _named(
+            bound_layouts(model, layered, layouts or {}, fused_experts=self.expert_groups is not None),
+            self.modules if modules is None else tuple(modules),
+        )
         sites = tuple("/".join(layout.paths[0][1:-1]) for layout in bound.values())
         return measured_fp8_sites(layered, sites, tokens)
 
@@ -399,12 +441,14 @@ class LoRA:
         # adapter's split keeps each as it was; each layer's projection bound off its shapes (`layer_shapes`).
         variables = unpacked(model, variables, mixed=True)
         shapes = layer_shapes(model, variables)
-        bound = bound_layouts(model, shapes, layouts or {})
-        sources = layouts or _own_layouts(shapes)
         path = FilePath(path)
         if (path / PEFT_WEIGHTS).is_file():
             where = str(path / PEFT_CONFIG)
             config = _Config.read(json.loads(FilePath(where).read_text()), where)
+            fused = config.expert_groups is not None
+            bound = bound_layouts(model, shapes, layouts or {}, fused_experts=fused)
+            sources = (_with_loop_layouts(_source_layouts(layouts, fused_experts=fused), shapes)
+                       if layouts else _own_layouts(shapes))
             tensors, _ = read_file(path / PEFT_WEIGHTS)
             return _place(model, bound, variables, shapes,
                           _entries(_components(sources), tensors, {"": config}, PEFT_PREFIX), base, sources)
@@ -413,6 +457,10 @@ class LoRA:
             raise FileNotFoundError(f"{path} holds neither {PEFT_WEIGHTS} nor {DIFFUSERS_WEIGHTS}")
         tensors, metadata = read_file(file)
         configs = _diffusers_configs(tensors, metadata.get(DIFFUSERS_METADATA), str(file))
+        fused = any(c.expert_groups is not None for c in configs.values())
+        bound = bound_layouts(model, shapes, layouts or {}, fused_experts=fused)
+        sources = (_with_loop_layouts(_source_layouts(layouts, fused_experts=fused), shapes)
+                   if layouts else _own_layouts(shapes))
         return _place(model, bound, variables, shapes, _entries(_components(sources), tensors, configs, ""),
                       base, sources)
 
@@ -600,7 +648,8 @@ class Adapter:
             module = layout.paths[0][:-1]
             rank = targets[module].rank
             try:
-                expected = _factors(name, layout, whole, rank, targets[module].experts).shapes(rank)
+                expected = _factors(name, layout, whole, rank, targets[module].experts,
+                                    expert_groups=targets[module].expert_groups).shapes(rank)
             except (KeyError, ValueError) as error:
                 raise ValueError(f"the recorded binding {name} does not fit the checkpoint: "
                                  f"{error}") from None
@@ -681,7 +730,8 @@ class Adapter:
         for name, layout in self.layouts.items():
             target = self.targets[layout.paths[0][:-1]]
             component, relative = _component(components, name)
-            factors = _factors(name, layout, shapes, target.rank, target.experts)
+            factors = _factors(name, layout, shapes, target.rank, target.experts,
+                               expert_groups=target.expert_groups)
             for factor in (factors.a, factors.b):
                 tensors[factor.name] = factor.export(variables)
             named.setdefault(component, {})[relative] = target
@@ -772,8 +822,8 @@ class AdapterSet:
             raise ValueError("an adapter set's adapters are bound over one base model")
         kept = _beside_factors(first.variables)
         for name in names[1:]:
-            held = _beside_factors(adapters[name].variables)
-            if held.keys() != kept.keys() or not all(_same(held[path], kept[path]) for path in kept):
+            beside = _beside_factors(adapters[name].variables)
+            if beside.keys() != kept.keys() or not all(_same(beside[path], kept[path]) for path in kept):
                 raise ValueError(f"adapter {name!r} is bound over other weights than {names[0]!r}'s, and an "
                                  f"adapter set runs every adapter over one base's")
         # Each target's kernel's shape, the base read as its adapters hold it, the one store they share.
@@ -798,8 +848,8 @@ class AdapterSet:
                 experts = None if union == every else Groups(union, len(every))
                 for factor in FACTORS:
                     stacked[(*path[1:], factor)] = variant_factors(
-                        factor, [(factors[name][(*path[1:], factor)], own[name]) if name in held
-                                 else None for name in names], union, rank)
+                        factor, [(_per_expert(factors[name][(*path[1:], factor)], held[name], shape[0]),
+                                  own[name]) if name in held else None for name in names], union, rank)
             else:
                 some = factors[next(iter(held))]
                 a, b = some[(*path[1:], "lora_A")], some[(*path[1:], "lora_B")]
@@ -910,8 +960,22 @@ def _updated(kernel: jax.Array, a: jax.Array, b: jax.Array, scale: float) -> jax
                                                                          (batch, batch)),
                                 precision=exact_float32(None))
     delta = accumulated(product, a.astype(dtype), b.astype(dtype))
+    if len(batch) == 1 and delta.shape[0] != kernel.shape[0]:
+        groups = delta.shape[0]
+        per_group = kernel.shape[0] // groups
+        merged = (kernel.reshape(groups, per_group, *kernel.shape[1:]).astype(dtype)
+                  + scale * delta[:, None])
+        return merged.reshape(kernel.shape).astype(kernel.dtype)
     return (kernel.astype(dtype) + scale * delta).astype(kernel.dtype)
 
+
+
+def _per_expert(factor: jax.Array, target: Target, experts: int) -> jax.Array:
+    """A bank's `factor` at each of its `experts`: one its `target` shares across each block of contiguous
+    experts (`Target.expert_groups`) repeated over its block."""
+    if target.expert_groups is None:
+        return factor
+    return jnp.repeat(factor, experts // target.expert_groups, axis=-3)
 
 _RUN_ALIKE = {"scanned_like": LAYERS, "depth_like": DEPTHS}
 """The methods by which a decoder asks what a layer or a prediction depth runs as, each by the prefix of the
@@ -1127,12 +1191,14 @@ class _Branch:
             next_fun(*args, **kwargs)
             if isinstance(leaf, ExpertBank) and (
                     target := _stored_target(self.targets, root, module.path)) is not None:
-                held = leaf.num_experts if target.experts is None else len(target.experts.ids)
+                held = (target.expert_groups if target.expert_groups is not None
+                        else leaf.num_experts if target.experts is None else len(target.experts.ids))
+                grouped = target.expert_groups is not None and target.expert_groups != leaf.num_experts
                 declared_factors(module, leaf.kernel_axes or (),
                                  factor_shapes((held, leaf.in_features, leaf.features), 1, target.rank,
                                                batch=1),
-                                 whole=target.experts is None, variants=self._variants,
-                                 dispatch=leaf.dispatch)
+                                 whole=target.experts is None and not grouped,
+                                 variants=self._variants, dispatch=leaf.dispatch, grouped=grouped)
             if (slices := _stored_target(self._sliced, root, module.path)) is not None:
                 declared_slices(module, leaf, slices, self._variants if isinstance(leaf, ExpertBank) else 1)
             return None
@@ -1266,7 +1332,10 @@ class _Branch:
                   Groups(tuple(expert * variants + place for expert in target.experts.ids
                                for place in range(variants)), target.experts.count * variants))
         rate = self.dropout if self.dropout and module.has_rng("dropout") else 0.0
-        return LowRank(LowRankSite(scale, rate, groups), a, b, module.make_rng("dropout") if rate else None)
+        group_size = (1 if target.expert_groups is None
+                      else module.num_experts // target.expert_groups)
+        return LowRank(LowRankSite(scale, rate, groups, group_size=group_size), a, b,
+                       module.make_rng("dropout") if rate else None)
 
     def _named_rows(self, module: nn.Module) -> jax.Array:
         """An adapter set's rows (`rows`), as the call reaching `module` names them."""
@@ -1698,6 +1767,7 @@ class AdapterRecord:
         for module, target in self.targets.items():
             _rank(f"the adapter record's {module}", target.rank)
             finite(target.alpha, f"the adapter record's {module}: alpha")
+            _expert_groups(f"the adapter record's {module}", target.expert_groups)
         _dropout("the adapter record", self.dropout)
         if not self.targets or any(not name or name in ('.', '..')
                                    for module in self.targets for name in module.split('/')):
@@ -1707,15 +1777,17 @@ class AdapterRecord:
 
     def recorded_fields(self) -> Mapping[str, JSON]:
         """Its fields as a run records them (`dew.registry.Recorded`): those added since adapters were first
-        recorded (`trained`, `saved`, a target's and a binding's `experts`, `_records.ADDED`) only where they
-        hold any, so a plain adapter's record is the one it always was."""
+        recorded (`trained`, `saved`, a target's and a binding's `experts`, `expert_groups`, `_records.ADDED`)
+        only where they hold any, so a plain adapter's record is the one it always was."""
         from dew.registry import record_fields
 
         record = record_fields(self, type(self))
         record["targets"] = {module: {"rank": target.rank, "alpha": target.alpha,
                                       **({} if target.experts is None else
                                          {"experts": {"ids": list(target.experts.ids),
-                                                      "count": target.experts.count}})}
+                                                      "count": target.experts.count}}),
+                                      **({} if target.expert_groups is None else
+                                         {"expert_groups": target.expert_groups})}
                              for module, target in self.targets.items()}
         record["layouts"] = {module: _binding_record(binding) for module, binding in self.layouts.items()}
         return {name: value for name, value in record.items()
@@ -1791,256 +1863,6 @@ def _binding(layouts: Sequence[WeightLayout]) -> AdapterBinding:
                                 for index in range(max(named) + 1)))
 
 
-def _own_leaf(variables: Variables, path: Path):
-    """The parameter at `path` (a module's kernel, a table) whose slices an adapter trains whole: refused
-    where a load serves it packed (a checkpoint's NVFP4 codes, `packed_weights`,
-    `quantization.MatrixGeometry`), codes no step trains."""
-    held: Mapping = variables
-    for name in path[:-1]:
-        held = held.get(name, {})
-    if path[-1] not in held:
-        raise ValueError(f"{'/'.join(map(str, path))} is packed (a checkpoint's NVFP4 codes served as they "
-                         "are, `packed_weights`), whose codes no step trains: adapt it with factors, or load "
-                         "the source without packed_weights to train its slices whole")
-    return held[path[-1]]
-
-
-def _node(tree: Mapping, path: Path) -> Mapping:
-    node = tree
-    for name in path:
-        node = node[name]
-    return node
-
-
-def _holds(tree: Mapping, path: Path) -> bool:
-    """Whether `tree` holds a leaf at `path`."""
-    node = tree
-    for name in path:
-        if not isinstance(node, Mapping) or name not in node:
-            return False
-        node = node[name]
-    return not isinstance(node, Mapping)
-
-
-def _insert(tree: dict, path: Path, value) -> None:
-    for name in path[:-1]:
-        tree = tree.setdefault(name, {})
-    tree[path[-1]] = value
-
-
-
-def _shaped(tree) -> bool:
-    return any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(tree))
-
-
-@dataclass(frozen=True)
-class _Factors:
-    """Holds the source-layout bindings of one target's factors.
-
-    `a` stores `[r, in]` and `b` `[out, r]`, PEFT's `lora_A.weight` and
-    `lora_B.weight`, as transposed views of the tree's `[in..., r]` and
-    `[r, out...]` leaves, derived from how the kernel itself is stored.
-    `contracted` is how many of the kernel's axes past its `experts` are the
-    input. An expert bank's (`[experts, in, out]`, `experts` 1) factors each
-    hold the experts first, `[experts, in, r]` and `[experts, r, out]`,
-    stored `[experts, r, in]` and `[experts, out, r]`, or one expert's slice
-    of each where its source writes each expert apart (`WeightLayout.expert_index`).
-    """
-
-    module: Path
-    kernel_shape: tuple[int, ...]
-    contracted: int
-    a: WeightLayout
-    b: WeightLayout
-    experts: int = 0
-
-    def declare(self, leaves: dict, rank: int) -> None:
-        for name, shape in zip(FACTORS, self.shapes(rank), strict=True):
-            _insert(leaves, (*self.module, name), jax.ShapeDtypeStruct(shape, FACTOR_DTYPE))
-
-    def shapes(self, rank: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        """Return the tree's `lora_A` and `lora_B` shapes at `rank` (`factor_shapes`)."""
-        return factor_shapes(self.kernel_shape, self.contracted, rank, batch=self.experts)
-
-
-def factor_shapes(kernel_shape: Sequence[int], contracted: int, rank: int, *,
-                  batch: int = 0) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """A kernel's `lora_A` and `lora_B` shapes at `rank`: its leading `batch` axes (an expert bank's experts)
-    on both, then its `contracted` (input) axes and the rank; the rank, then its output axes."""
-    lead, rest = tuple(kernel_shape[:batch]), tuple(kernel_shape[batch:])
-    return (*lead, *rest[:contracted], rank), (*lead, rank, *rest[contracted:])
-
-
-def _insert_factors(leaves: dict, module: Path, a, b) -> None:
-    """Write one target's two factor leaves into `leaves`, under `FACTORS`, stored as `FACTOR_DTYPE`."""
-    for name, value in zip(FACTORS, (a, b), strict=True):
-        _insert(leaves, (*module, name), jnp.asarray(value, FACTOR_DTYPE))
-
-
-def _bound_experts(layouts: Mapping[str, WeightLayout], variables: Variables
-                   ) -> dict[Path, Groups | None]:
-    """The experts of each bank `layouts` bind an expert apart (`WeightLayout.expert_index`), by its module's
-    path: those they name, in order, None where they name its every one (`Target.experts`)."""
-    named: dict[Path, set[int]] = {}
-    for layout in layouts.values():
-        if layout.expert_index is not None:
-            named.setdefault(layout.paths[0][:-1], set()).add(layout.expert_index)
-    banks = {module: matrix_geometry(variables, module).shape[0] for module in named}
-    return {module: None if len(held) == banks[module] else Groups(tuple(sorted(held)), banks[module])
-            for module, held in named.items()}
-
-
-def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int,
-             held: Groups | None = None) -> _Factors:
-    """Return the factor layouts of the kernel `layout` binds in `variables`: a matrix's, or an expert bank's
-    (`expert_kernel`), written whole with its experts leading or an expert's matrix apart, whose factors are
-    those of the experts `held` where they are some alone (`Target.experts`)."""
-    if layout.paths[0][-1] != "kernel":
-        raise ValueError(f"{name} is not a projection weight, so it takes no low-rank delta")
-    if len(layout.paths) != 1 or layout.concatenate is not None:
-        raise ValueError(
-            f"{name} is assembled from several leaves of the model, and a low-rank "
-            "delta on the assembled tensor does not split into one per leaf")
-    kernel_shape = matrix_geometry(variables, layout.paths[0][:-1]).shape
-    experts = int(len(kernel_shape) == 3 and expert_kernel(layout.paths[0]))
-    whole = experts and layout.expert_index is None
-    if layout.expert_index is not None and not experts:
-        raise ValueError(f"{name} is expert {layout.expert_index} of {layout.paths[0]}, which is no expert "
-                         "bank")
-    transpose = layout.transpose or tuple(range(len(kernel_shape) - experts + whole))
-    if whole and (len(layout.shape) != 3 or transpose[0] != 0 or layout.shape[0] != kernel_shape[0]):
-        raise ValueError(f"{name} stores {layout.shape} of an expert bank of {kernel_shape} transposed "
-                         f"{transpose}, not its experts first")
-    # The matrix the layout stores: an expert's, past the bank's experts, where it holds a bank.
-    shape, transpose = ((layout.shape[1:], tuple(axis - 1 for axis in transpose[1:])) if whole
-                        else (layout.shape, transpose))
-    if len(shape) != 2:
-        raise ValueError(f"{name} stores {layout.shape}, not a [out, in] matrix")
-    out, inner = shape
-    stored = tuple(kernel_shape[experts + axis] for axis in transpose)
-
-    def splits(k: int) -> bool:
-        # The stored axes before `k` the output's, the rest the input's, which lead the kernel. Each side
-        # holds an axis: an empty side's product is 1 too, so a one-feature kernel (an exit gate's
-        # [emb, 1]) would otherwise read as all input (row 15728).
-        return (math.prod(stored[:k]) == out and math.prod(stored[k:]) == inner
-                and sorted(transpose[k:]) == list(range(len(stored) - k))
-                and sorted(transpose[:k]) == list(range(len(stored) - k, len(stored))))
-    split = next((k for k in range(1, len(stored)) if splits(k)), None)
-    if split is None:
-        raise ValueError(
-            f"{name} stores [out, in] {layout.shape} from a kernel of {kernel_shape} "
-            f"transposed {transpose}, whose input axes do not lead the kernel")
-    contracted = len(stored) - split
-    module = layout.paths[0][:-1]
-    prefix = name.removesuffix(".weight")
-    a, b = FACTORS
-    lead = (0,) * whole
-    row = layout.expert_index
-    if held is not None:
-        kernel_shape = (len(held.ids), *kernel_shape[1:])
-        row = None if row is None else held.ids.index(row)
-    order_a = (contracted, *transpose[split:])
-    order_b = (*(1 + axis - contracted for axis in transpose[:split]), 0)
-    return _Factors(
-        module, kernel_shape, contracted,
-        WeightLayout(stored_name(prefix, a), ((*module, a),), (*layout.shape[:whole], rank, inner),
-                     (*lead, *(whole + axis for axis in order_a)), expert_index=row),
-        WeightLayout(stored_name(prefix, b), ((*module, b),), (*layout.shape[:whole], out, rank),
-                     (*lead, *(whole + axis for axis in order_b)), expert_index=row),
-        experts)
-
-
-def bound_layouts(model: nn.Module, variables: Variables,
-                  layouts: Mapping[str, WeightLayout]) -> Mapping[str, WeightLayout]:
-    """Return the projections an adapter can bind on `model`, by the name a file uses.
-
-    A loaded source publishes `Pretrained.layouts`, the bindings its export
-    runs backwards, and those names are the ones PEFT and Diffusers write.
-    A model built from the registry has no published file, so its own module
-    path under `params` is the name and its kernel in `variables` is the
-    shape; that is the mapping this derives when none is given.
-
-    A derived layout covers a two-axis kernel, which stores `[in, out]` and
-    exports as PEFT's `[out, in]`, and an expert bank (`expert_kernel`),
-    `[experts, in, out]`, which exports each expert's so, `[experts, out, in]`.
-    Any other kernel of more axes splits into contracted and feature axes that
-    the module decides and the tree does not record, so it carries no derived
-    name and a target that asks for it is refused as unbound.
-    """
-    if layouts:
-        return layouts
-    derived = {".".join(module): _kernel_layout(module, shape)
-               for module, shape in _kernels(unboxed(variables))
-               if len(shape) == 2 or (len(shape) == 3 and expert_kernel(("params", *module, "kernel")))}
-    if not derived:
-        raise ValueError(
-            f"this {type(model).__name__}'s variables hold no two-axis kernel to adapt; "
-            f"pass the layouts of a loaded source, or train a model with Dense projections")
-    return derived
-
-
-def _bare(variables: Variables) -> Variables:
-    """`variables` without an adapter's factors (`FACTORS`), each node that held nothing else gone with
-    them: the store a model's own view of its runs reads (`layer_names.stored_layers`' `planned_from`),
-    where a layer whose factors the store holds apart from its run would read as a run of its own."""
-    def kept(node):
-        if not isinstance(node, Mapping):
-            return node
-        held = {name: kept(child) for name, child in node.items() if name not in FACTORS}
-        return {name: child for name, child in held.items() if not (isinstance(child, Mapping) and not child)}
-    return kept(thaw(variables))
-
-
-def layer_shapes(model: nn.Module, variables: Variables, *, banks: bool = False) -> Variables:
-    """The shapes of `variables` as the model's own tree holds them (`model_tree`), each layer's weights
-    under its own name and each packed group's members apart, read without building it: what an adapter
-    binds its projections by and sizes its factors from over a store held otherwise (a loaded task's, each
-    run stacked by stage and its groups packed), whose arrays it reads only as a call reads them (`_View`);
-    with `banks`, a banked store's runs too (`stored_layers`: a host-owned state's frozen weights), each
-    row read as its shape."""
-    held = thaw(variables)
-    # Each run read lazily (`StoredRow`), its rows' shapes alone kept, planned without what an adapter holds
-    # of a layer apart (`_bare`).
-    layered = stored_layers(model, held, banks=banks, lazily=True, planned_from=_bare(held))
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), layered)
-    return jax.eval_shape(functools.partial(unpacked, model), shapes)
-
-
-def _kernels(variables: Variables) -> Iterator[tuple[Path, tuple[int, ...]]]:
-    """A plain, packed or frozen projection has the same module name.
-    Its factors bind the logical kernel, independent of its storage.
-    """
-    for collection in ("params", QUANTIZATION):
-        for path in traverse_util.flatten_dict(dict(variables.get(collection, {}))):
-            if path[-1] == "kernel" or (collection == QUANTIZATION and path[-1] == FROZEN_FP8[0]):
-                yield path[:-1], matrix_geometry(variables, ("params", *path[:-1])).shape
-
-
-def _kernel_layout(module: Path, shape: tuple[int, ...]) -> WeightLayout:
-    """The file's output axis precedes the input axis, inside any expert axis."""
-    *experts, inner, out = shape
-    lead = tuple(range(len(experts)))
-    return WeightLayout(f"{'.'.join(module)}.weight", (("params", *module, "kernel"),),
-                        (*experts, out, inner), (*lead, len(lead) + 1, len(lead)))
-
-
-def _components(layouts: Mapping[str, WeightLayout]) -> frozenset[str]:
-    """Return the named components these layouts bind.
-
-    A pipeline source names each weight under the component that holds it,
-    `unet/down_blocks...`; a decoder and a registry-built model name theirs
-    under the model's own root, which is the one unnamed component the
-    reference injects into and matches its patterns against.
-    """
-    return frozenset(layout.name.partition("/")[0]
-                     for layout in layouts.values() if "/" in layout.name)
-
-
-def _component(components: frozenset[str], module: str) -> tuple[str, str]:
-    """Split one module name of a file into (component, name relative to it)."""
-    component, _, relative = module.partition(".")
-    return (component, relative) if component in components else ("", module)
 
 
 _INERT_FIELDS = frozenset({"task_type", "inference_mode", "auto_mapping", "peft_version", "init_lora_weights",
@@ -2088,6 +1910,8 @@ class _Config:
     base: AdapterBase | None
     trained: tuple[str, ...] = ()
     """PEFT's `modules_to_save`: the modules the adapter trains whole, their weights beside its factors."""
+    expert_groups: int | None = None
+    """Optional grouped expert LoRA expert group count."""
 
     @classmethod
     def read(cls, config: Mapping[str, object], where: str) -> _Config:
@@ -2099,6 +1923,7 @@ class _Config:
         read = {field: left.pop(name, absent) for field, (name, absent) in _PEFT_FIELDS.items()}
         name, revision = (left.pop(field, None) for field in _PEFT_BASE)
         trained = left.pop(_PEFT_SAVED, None) or []
+        expert_groups = _expert_groups(where, left.pop("expert_groups", None))
         if not isinstance(trained, list) or not all(isinstance(module, str) for module in trained):
             raise ValueError(f"{where} names its {_PEFT_SAVED} as a list of module names")
         # A field unset is absent, null, false, zero or empty, as PEFT writes every field it leaves at rest.
@@ -2121,7 +1946,7 @@ class _Config:
                    {module: finite(value, f"{where} alpha_pattern {module}: alpha")
                     for module, value in alpha_pattern.items()},
                    rslora, _dropout(where, read["dropout"]),
-                   None if name is None else AdapterBase(name, revision), tuple(trained))
+                   None if name is None else AdapterBase(name, revision), tuple(trained), expert_groups)
 
     def written(self, targets: Sequence[str]) -> Mapping[str, object]:
         """The `LoraConfig` of this config over the `targets` modules, as PEFT writes it (`read`'s)."""
@@ -2129,6 +1954,7 @@ class _Config:
         return {**_PEFT_FIXED, **{name: getattr(self, field) for field, (name, _) in _PEFT_FIELDS.items()},
                 "target_modules": list(targets),
                 **({_PEFT_SAVED: list(self.trained)} if self.trained else {}),
+                **({"expert_groups": self.expert_groups} if self.expert_groups is not None else {}),
                 **{field: value for field, value in base if value is not None}}
 
     def trains(self, relative: str) -> bool:
@@ -2162,9 +1988,13 @@ def _config(lora: Adapter, named: Mapping[str, Target], base: AdapterBase | None
     alphas = [target.alpha for target in held]
     rank = max(set(ranks), key=ranks.count)
     alpha = max(set(alphas), key=alphas.count)
+    eg_set = {target.expert_groups for target in held if target.expert_groups is not None}
+    if len(eg_set) > 1:
+        raise ValueError(f"cannot serialize mixed expert_groups values {sorted(eg_set)} in one PEFT config")
+    eg = next(iter(eg_set), None)
     return _Config(rank, alpha, {name: target.rank for name, target in named.items() if target.rank != rank},
                    {name: target.alpha for name, target in named.items() if target.alpha != alpha},
-                   lora.rslora, lora.dropout, base, tuple(sorted(trained))).written(sorted(named))
+                   lora.rslora, lora.dropout, base, tuple(sorted(trained)), eg).written(sorted(named))
 
 
 @dataclass(frozen=True)
@@ -2208,6 +2038,19 @@ def _entries(components: frozenset[str], tensors: Mapping[str, np.ndarray],
     return entries, trained
 
 
+def _write_row(module: str, banks: tuple[np.ndarray, np.ndarray], rows: set[int], row: int,
+               pair: Sequence[np.ndarray]) -> None:
+    """Write one expert's factor `pair` into row `row` of its bank's factors `banks` (`rows` those written):
+    a group's experts (`expert_groups`) each write its one pair's copy, refused where they part."""
+    copies = zip(banks, pair, strict=True)
+    if row in rows and not all(np.array_equal(bank[row], factor) for bank, factor in copies):
+        raise ValueError(f"{module} writes another pair than the experts sharing its factor row {row}: a "
+                         "group's experts hold one pair")
+    rows.add(row)
+    for bank, factor in zip(banks, pair, strict=True):
+        bank[row] = factor
+
+
 def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Variables, shapes: Variables,
            read: tuple[Sequence[_Entry], Mapping[str, np.ndarray]], base: AdapterBase | None = None,
            sources: Mapping[str, WeightLayout] | None = None) -> Adapter:
@@ -2238,6 +2081,10 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     bound: dict[str, WeightLayout] = {}
     leaves: dict = {}
     written: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    filled: dict[Path, set[int]] = {}
+    # The components whose config states expert groups, each struck off as it adapts a bank.
+    unbanked = {_component(components, entry.module)[0] for entry in entries
+                if entry.config.expert_groups is not None}
     experts = _bound_experts({entry.module: layouts[entry.module] for entry in entries
                               if entry.module in layouts}, shapes)
     for entry in entries:
@@ -2256,12 +2103,22 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
         if declared != rank:
             raise ValueError(f"{entry.module} stores rank {rank} but its config declares {declared}")
         held = experts.get(layout.paths[0][:-1])
-        factors = _factors(entry.module, layout, shapes, rank, held)
-        if (*a.shape[:-2], b.shape[-2], a.shape[-1]) != layout.shape:
+        kernel_shape = matrix_geometry(shapes, layout.paths[0][:-1]).shape
+        is_bank = len(kernel_shape) == 3 and expert_kernel(layout.paths[0])
+        eg = entry.config.expert_groups if is_bank else None
+        if eg is not None:
+            unbanked.discard(_component(components, entry.module)[0])
+        if is_bank and eg is not None and held is not None:
+            raise ValueError(f"{entry.module}: expert_groups adapts a whole expert bank, "
+                             "not a subset of experts")
+        factors = _factors(entry.module, layout, shapes, rank, held, expert_groups=eg)
+        expected_delta = ((eg, *layout.shape[1:]) if (eg is not None and layout.expert_index is None)
+                          else layout.shape)
+        if (*a.shape[:-2], b.shape[-2], a.shape[-1]) != expected_delta:
             raise ValueError(
                 f"{entry.module} carries a delta of {(*a.shape[:-2], b.shape[-2], a.shape[-1])} "
-                f"on a weight the source stores as {layout.shape}")
-        stated = Target(rank, entry.config.alpha_of(relative), held)
+                f"on a weight the source stores as {expected_delta}")
+        stated = Target(rank, entry.config.alpha_of(relative), held, eg)
         target = targets.setdefault(factors.module, stated)
         if target != stated:
             raise ValueError(f"{entry.module} is of rank {rank} and alpha {entry.config.alpha_of(relative)}, "
@@ -2280,9 +2137,13 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
         # One expert's matrices, its slices of its bank's factors, every expert of which the file writes.
         banks = written.setdefault(factors.module, (np.zeros(shape_a, FACTOR_DTYPE),
                                                     np.zeros(shape_b, FACTOR_DTYPE)))
-        for bank, laid, matrix, shape in zip(banks, (factors.a, factors.b), (a, b), (shape_a, shape_b),
-                                             strict=True):
-            bank[row] = dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
+        pair = [dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
+                for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b),
+                                               strict=True)]
+        _write_row(entry.module, banks, filled.setdefault(factors.module, set()), row, pair)
+    if unbanked:
+        raise ValueError(f"the adapter's config states expert_groups for {sorted(unbanked)}, whose targets "
+                         "hold no expert bank")
     for module, banks in written.items():
         _insert_factors(leaves, module, *banks)
     trained = {name: _source_layout(sources, name) for name in tensors}
@@ -2436,6 +2297,27 @@ def _own_layouts(variables: Variables) -> dict[str, WeightLayout]:
     its path under `params`, joined by `.`, stored as it is held."""
     return {".".join(path): WeightLayout(".".join(path), (("params", *path),), tuple(np.shape(leaf)))
             for path, leaf in leaves_by_path(unboxed(variables).get("params", {})).items()}
+
+
+def _with_loop_layouts(layouts: Mapping[str, WeightLayout],
+                       variables: Variables) -> dict[str, WeightLayout]:
+    """`layouts` extended with native layouts for freshly attached loop parameters (`read_scope`,
+    `pass_delta`, `loop_theta`, `loop_rule_*`) not already bound by the pretrained source, so `LoRA.trained`
+    can keep newly added loop parameters trainable alongside a frozen base."""
+    from dew.nn.pass_rules import read_scope
+
+    covered = {path for layout in layouts.values() for path in layout.paths}
+    merged = dict(layouts)
+    for path, leaf in leaves_by_path(unboxed(variables).get("params", {})).items():
+        full = ("params", *path)
+        if full in covered:
+            continue
+        is_loop = (read_scope(path[0]) or path[-1] == "pass_delta"
+                   or path[0] == "loop_theta" or path[0].startswith("loop_rule_"))
+        if is_loop:
+            name = ".".join(path)
+            merged[name] = WeightLayout(name, (full,), tuple(np.shape(leaf)))
+    return merged
 
 
 def _holding(model: nn.Module, variables: Variables, kept: frozenset[Path]) -> Variables:

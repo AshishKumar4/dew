@@ -953,7 +953,7 @@ def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_r
 def test_a_one_stage_residual_read_loop_holds_its_layers_as_every_pass_of_it_reads_them():
     """A one-stage stage-local residual-read loop whose passes read its sub-blocks apart lays its store out
     as they read it, decided by what holds alike where the store is laid out and in each pass
-    (`looping.groups_sub_blocks`): under dropout its passes draw each layer's masks apart, so its store
+    (`spanned.groups_sub_blocks`): under dropout its passes draw each layer's masks apart, so its store
     holds each layer apart too and no step cuts and restacks a run, where it held the block stacked at its
     period and every step cut it apart and stacked it back (`decoder_stages._held_apart`); its step holds no
     more than the run keeping its layers apart. A watch of its reads, its passes' alone, leaves the store

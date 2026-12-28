@@ -789,6 +789,61 @@ def _ranked(looping: jax.Array, groups: int, cap: int) -> Repack:
     return Repack(source, placed, jnp.max(jnp.sum(live, axis=1)), None, cap)
 
 
+def _offsets_rowwise(move: Callable, *held: SpanOffsets) -> SpanOffsets:
+    """A compacted pass's span offsets (`compacted`), each part of `held` (one, or the full and the
+    compacted's) moved along its rows by `move(*parts, axis)`: an offset's at axis 1, the transition's weights
+    at the axis their caller reads (`axis` None), a part one of them lacks none."""
+    def part(parts: list, axis: int | None):
+        return None if any(each is None for each in parts) else move(*parts, axis)
+
+    return SpanOffsets(move(*(each.entered for each in held), 1),
+                       move(*(each.endpoints for each in held), 1), (),
+                       part([each.gain for each in held], 1), part([each.shift for each in held], 1),
+                       part([each.transition for each in held], 1),
+                       part([each.transition_weights for each in held], None))
+
+
+def _bank_rowwise(move: Callable, *held: MemoryBank, point_axis: int) -> MemoryBank:
+    """A compacted pass's memory bank (`compacted`), each part of `held` moved along its rows by `move(*parts,
+    axis)`: its lanes, pending total, writes and trajectory at axis 1, its point (offsets, `_offsets_rowwise`,
+    or an array at `point_axis`) as it is held, a part one of them lacks none."""
+    def part(parts: list):
+        return None if any(each is None for each in parts) else move(*parts, 1)
+
+    points = [each.point for each in held]
+    offsets = [each for each in points if isinstance(each, SpanOffsets)]
+    point = _offsets_rowwise(move, *offsets) if len(offsets) == len(points) else move(*points, point_axis)
+    writes = (None if any(each.writes is None for each in held)
+              else tuple(move(*parts, 1) for parts in zip(*(each.writes for each in held), strict=True)))
+    return MemoryBank(point, move(*(each.lanes for each in held), 1), part([each.pending for each in held]),
+                      writes, part([each.trajectory for each in held]))
+
+def _rowwise(move: Callable, axis_of: Callable, *held):
+    """`held`, a compacted pass's offsets (`SpanOffsets`, `_offsets_rowwise`) or its memory banks
+    (`MemoryBank`, `_bank_rowwise`, its point along the axis `axis_of` finds its rows on), each part moved
+    along its rows by `move(*parts, axis)`; None where they are neither."""
+    if all(isinstance(each, SpanOffsets) for each in held):
+        return _offsets_rowwise(move, *held)
+    if all(isinstance(each, MemoryBank) for each in held):
+        return _bank_rowwise(move, *held, point_axis=0 if axis_of(held[0].point) == 0 else 1)
+    return None
+
+
+def _row_axis(leaf, rows: tuple[int, int]) -> int | None:
+    """The axis a compacted pass moves `leaf` along (`compacted`): a row's array's, whose leading axes are
+    the call's `rows` and tokens (a state, its bank, an input, a mask, a publication), 0; None for a table
+    of the tokens' (a position's rotation), whatever its sizes, and anything else."""
+    if not isinstance(leaf, jax.Array | np.ndarray):
+        return None
+    return 0 if leaf.shape[:2] == rows else None
+
+
+def _taken_whole(node) -> bool:
+    """Whether a compacted pass moves `node` along its rows whole (`compacted`): the call's coordinates, a
+    selection, a memory bank, offsets, or what numbers its blocks."""
+    return _coordinates(node) or isinstance(node, (Kept, MemoryBank, SpanOffsets)) or _numbers_blocks(node)
+
+
 def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int, whole=None):
     """`ran(module, carry, operands)`'s pass over the documents of `carry` still looping (`plan`, `repacked`:
     each at its own slots, repacked into the fewest rows of its group, a device's), gathered into each
@@ -807,12 +862,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     groups, rows, _ = plan.source.shape
     batch = groups * rows
     slots = jnp.arange(length)
-    def axis_of(leaf) -> int | None:
-        # A row's array: its leading axes the call's rows and tokens (a state, its bank, an input, a mask, a
-        # publication), not a table of the tokens' (a position's rotation), whatever its sizes.
-        if not isinstance(leaf, jax.Array | np.ndarray):
-            return None
-        return 0 if leaf.shape[:2] == (batch, length) else None
+    axis_of = functools.partial(_row_axis, rows=(batch, length))
 
     def grouped(leaf, axis: int, held: int) -> jax.Array:
         moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
@@ -848,39 +898,35 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
             return ungrouped(jax.vmap(back)(grouped(full, axis, rows), ran, plan.placed), axis)
 
     def taken(tree, size: int, capacity: int | None):
+        def take(leaf, axis: int | None):
+            # A part along its rows; the transition's weights where they have any (`axis` None).
+            if axis is None:
+                return leaf if axis_of(leaf) is None else gathered(leaf, size)
+            return gathered(leaf, size, axis)
+
         def row_of(leaf):
             if _coordinates(leaf):
                 return _coordinates_repacked(leaf, plan, size, capacity)
             if isinstance(leaf, Kept):
                 return leaf.gathered(lambda queries: gathered(queries, size))
-            if isinstance(leaf, SpanOffsets):
-                return SpanOffsets(gathered(leaf.entered, size, 1), gathered(leaf.endpoints, size, 1))
-            if isinstance(leaf, MemoryBank):
-                point = (SpanOffsets(gathered(leaf.point.entered, size, 1),
-                                     gathered(leaf.point.endpoints, size, 1))
-                         if isinstance(leaf.point, SpanOffsets)
-                         else gathered(leaf.point, size, 0 if axis_of(leaf.point) == 0 else 1))
-                pending = None if leaf.pending is None else gathered(leaf.pending, size, 1)
-                return MemoryBank(point, gathered(leaf.lanes, size, 1), pending)
+            if (moved := _rowwise(take, axis_of, leaf)) is not None:
+                return moved
             if _numbers_blocks(leaf):
                 held = taken(dataclasses.replace(leaf, blocks=None), size, capacity)
                 return dataclasses.replace(held, blocks=_blocks_repacked(leaf.blocks, plan, size))
             return leaf if axis_of(leaf) is None else gathered(leaf, size)
-        return jax.tree.map(row_of, tree, is_leaf=lambda node: (
-            _coordinates(node) or isinstance(node, (Kept, MemoryBank, SpanOffsets)) or _numbers_blocks(node)))
+        return jax.tree.map(row_of, tree, is_leaf=_taken_whole)
 
     def put(full_tree, part, size: int):
+        def put_back(full, each, axis: int | None):
+            # A part along its rows; the transition's weights where they have any (`axis` None).
+            if axis is None:
+                return each if axis_of(full) is None else scattered(full, each, size)
+            return scattered(full, each, size, axis)
+
         def placed(full, each):
-            if isinstance(full, SpanOffsets) and isinstance(each, SpanOffsets):
-                return SpanOffsets(scattered(full.entered, each.entered, size, 1),
-                                   scattered(full.endpoints, each.endpoints, size, 1))
-            if isinstance(full, MemoryBank):
-                point = (SpanOffsets(scattered(full.point.entered, each.point.entered, size, 1),
-                                     scattered(full.point.endpoints, each.point.endpoints, size, 1))
-                         if isinstance(full.point, SpanOffsets) and isinstance(each.point, SpanOffsets)
-                         else scattered(full.point, each.point, size, 0 if axis_of(full.point) == 0 else 1))
-                pending = None if full.pending is None else scattered(full.pending, each.pending, size, 1)
-                return MemoryBank(point, scattered(full.lanes, each.lanes, size, 1), pending)
+            if (moved := _rowwise(put_back, axis_of, full, each)) is not None:
+                return moved
             # A selection stays the first pass's, which no later one makes anew.
             held = full if isinstance(full, Kept) else each
             return held if axis_of(full) is None else scattered(full, each, size)
@@ -889,20 +935,21 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 
     def bucket(size: int, capacity: int | None):
         def run(module, carry):
-            if size == rows:
-                # Every row as it is where no fewer hold the documents still looping: no repacking, a stopped
-                # document's state no output reads (`Stopping.kept`).
-                return ran(module, carry, operands)
             state, left = ran(module, taken(carry, size, capacity), taken(operands, size, capacity))
             return put(carry, state, size), left if whole is None else put(whole, left, size)
         return run
+
+    def every(module, carry):
+        # Every row as it is where no fewer hold the documents still looping: no repacking, a stopped
+        # document's state no output reads (`Stopping.kept`).
+        return ran(module, carry, operands)
 
     # A program a size and, where its rows hold documents, a layout's capacity (`Repack.fitted`).
     capacities = (None,) if plan.heads is None else plan.capacities
     branches, offsets = [], []
     for size in plan.sizes:
         offsets.append(len(branches))
-        branches += [bucket(size, None)] if size == rows else [bucket(size, held) for held in capacities]
+        branches += [every] if size == rows else [bucket(size, held) for held in capacities]
     kept = _in_bounds(jnp.asarray([size == rows for size in plan.sizes]), plan.bucket)
     index = _in_bounds(jnp.asarray(offsets), plan.bucket) + jnp.where(kept, 0, plan.fitted)
     return sown_switch(index, tuple(branches), module, carry)

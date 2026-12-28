@@ -15,7 +15,13 @@ from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projectio
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
-from ..pass_rules import ResidualReads, residual_reads
+from ..pass_rules import (
+    ResidualReads,
+    residual_reads,
+    transition_bottleneck,
+    write_controlled_layers,
+    write_gate_rank,
+)
 from ..protocols import ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
@@ -68,7 +74,18 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     if reads.identity_keys:
         # Each read's identity scores: its token's rows weighing each row's scores of its sources' keys.
         flops += projection_flops(lengths, reads.read_at.rows, sum(counts))
-    return evaluations * streams * flops
+    if reads.pass_transition:
+        bottleneck = transition_bottleneck(width, reads.transition_rank)
+        flops += (projection_flops(lengths, 2 * width, 5 * bottleneck)
+                  + 2 * projection_flops(lengths, bottleneck, width))
+    write_flops = 0.0
+    if reads.write_control:
+        for _, heads, head_dim in write_controlled_layers(model, span):
+            gate_r = write_gate_rank(heads, head_dim)
+            total_dim = heads * head_dim
+            write_flops += (projection_flops(lengths, 3 * heads, heads + gate_r)
+                            + 2 * projection_flops(lengths, total_dim, gate_r))
+    return evaluations * (streams * flops + write_flops)
 
 
 def first_read_flops(model, lengths, features: int | None = None, *, streams: int = 1) -> float:

@@ -1297,6 +1297,22 @@ def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its
 
 
 @pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
+def test_a_looped_stack_refuses_write_control_its_layers_hold_no_site_for(looped):
+    """A looped DiT's or U-Net middle stage's layers name no mixer that writes, so write control
+    (`ResidualReads.write_control`) refuses at its draw and at its count (row 20730's review: each raised an
+    AttributeError looking for a decoder's mixers)."""
+    model = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), write_control=True)))
+    images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
+    with pytest.raises(ValueError):
+        jax.eval_shape(model.init, jax.random.key(0), images, noise)
+    with pytest.raises(ValueError):
+        if isinstance(model, SimpleDiT):
+            model.image_flops(model.image_lengths((8, 8, 4), 2), 4)
+        else:
+            model.spatial_flops((8, 8, 4), 2)
+
+
+@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
 def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
     """A looped DiT's or U-Net middle stage's count (`image_flops`, `spatial_flops`) holds its core read once
     a pass, its first pass's among them (`ResidualReads.core_read`, `decoder_counts.first_read_flops`): the

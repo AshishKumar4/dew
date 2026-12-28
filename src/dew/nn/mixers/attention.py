@@ -108,6 +108,7 @@ from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.paged_entries import GroupedRows, PagedEntries
+from dew.nn.pass_rules import WRITE_CONTROL_KEY, control_attention_write
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rms_statistics, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.qsa import (
@@ -683,6 +684,11 @@ class CausalSelfAttention(nn.Module):
     def value_dim(self) -> int:
         return self.ctx.head_dim if self.ctx.value_head_dim is None else self.ctx.value_head_dim
 
+    @property
+    def write_control_shape(self) -> tuple[int, int]:
+        """Pre-output-projection head context shape `(num_heads, value_dim)` for `WriteController`."""
+        return (self.ctx.num_heads, self.value_dim)
+
     @nn.nowrap
     def model_flops(self, lengths) -> float:
         """Query/output maps, unshared K/V maps and DEX's maps of its chosen heads, plus QK and AV."""
@@ -1100,7 +1106,7 @@ class CausalSelfAttention(nn.Module):
         if attention_metadata is not None and attention_metadata.rotary_positions is not None:
             rotary_positions = attention_metadata.rotary_positions
         own_value = value
-        project = functools.partial(self._output, squares=_squares) if _squares else self._output
+        project = functools.partial(self._output, squares=_squares, kv_store=kv_store)
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
@@ -2340,8 +2346,9 @@ class CausalSelfAttention(nn.Module):
         return tuple(name for name in sorted(self.reads - self.honours[route])
                      if getattr(metadata, name) is not None)
 
-    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=None):
-        """Apply optional DEX, XSA, output gating, nGPT norm, and output projection."""
+    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=None,
+                kv_store=None):
+        """Apply optional DEX, XSA, output gating, a loop's write control, nGPT norm and output projection."""
         if self.ctx.dex is not None:
             # Lambda annealed over the run's updates, one row's apiece (`dew.nn.progress`), its learned value
             # outside a run.
@@ -2361,6 +2368,9 @@ class CausalSelfAttention(nn.Module):
         elif gate is not None:
             attention = gated(attention, gate, self.ctx.output_gate_activation)
         attention = constrain(attention, HEADS)
+        if kv_store is not None and WRITE_CONTROL_KEY in kv_store:
+            attention, kv_store[WRITE_CONTROL_KEY] = control_attention_write(
+                attention, kv_store[WRITE_CONTROL_KEY])
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)
