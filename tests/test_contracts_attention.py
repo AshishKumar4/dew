@@ -329,26 +329,16 @@ def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wi
     """An int8 Qwix model's call of bf16 queries and keys over fp32 values: its output and its
     straight-through pullback in the values' dtype (`attention_quantized`), so a query whose window holds its
     own key alone reads its value's code and its weight's, each 127 of 127.5, in fp32 whole: (1 + 2^-10) *
-    (127 / 127.5)^2, as exactly, never a bf16 rounding of it; and the value's gradient is its cotangent,
-    1 + 2^-10, whole."""
+    (127 / 127.5)^2 within the few fp32 roundings of its scales and product, never a bf16 rounding of it
+    (2^-9 away); and the value's gradient is its cotangent, 1 + 2^-10, whole."""
     model = _quantized_attention(causal=True, sliding_window=1)
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
-    wide = 1 + 2.0 ** -10
-    variables = model.init(jax.random.key(0), query, key, jnp.full((1, 16, 2, 64), wide, jnp.float32), None)
-
-    def draw(seed):
-        del seed
-        return (jnp.full((1, 16, 2, 64), wide, jnp.float32),)
-
-    def written(value, dtype=jnp.float32):
-        return jnp.full(value.shape, wide * (127 / 127.5) ** 2, dtype)
-
-    assert_as_exact(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), written, draw,
-                    "a quantized call's fp32 values read whole", seeds=FEWEST_SEEDS,
-                    truth_fn=functools.partial(written, dtype=jnp.float64))
-    value = draw(0)[0]
+    value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
+    variables = model.init(jax.random.key(0), query, key, value, None)
     out, pull = jax.vjp(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), value)
     assert out.dtype == jnp.float32, out.dtype
+    assert_within_roundings(np.asarray(out), np.full(out.shape, (1 + 2.0 ** -10) * (127 / 127.5) ** 2),
+                            roundings=4, dtype=np.float32)
     np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 
 
@@ -418,7 +408,7 @@ def test_a_key_validity_of_other_rows_or_heads_than_the_calls_is_refused_whereve
 SHARED_IDS = {
     "a key validity": {"key_valid": jnp.asarray([True, False])},
     "key places beside each row's query places": {
-        "causal": True, "places": (jnp.asarray([[0, 1], [1, 1]]), jnp.arange(2))},
+        "causal": True, "sliding_window": 2, "places": (jnp.asarray([[0, 5], [0, 5]]), jnp.asarray([0, 5]))},
     "the queries' documents beside each row's keys'": {
         "segment_ids": jnp.asarray([[1, 2]]), "key_segment_ids": jnp.asarray([[1, 2], [2, 1]])},
 }
