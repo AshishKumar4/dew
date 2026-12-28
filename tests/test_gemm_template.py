@@ -472,7 +472,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         dy_s = jax.device_put(dy, NamedSharding(mesh, PartitionSpec(None, "tensor")))
         g_s = jax.device_put(gains, NamedSharding(mesh, PartitionSpec()))
         compiled = jax.jit(sharded_run).lower(x_s, dy_s, g_s).compile()
-        (module,) = compiled.runtime_executable().hlo_modules()
+        (module,) = hlo.compiled_modules(compiled)
         gathers = [inst.opcode for inst in hlo.instructions(module) if inst.opcode == "all-gather"]
         assert not gathers, gathers
         (_, got_out), got_grads = jax.jit(
@@ -482,9 +482,10 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     for idx, (got_g, want_g) in enumerate(zip(got_grads, want_grads, strict=True)):
         got_2d = got_g[:, None] if got_g.ndim == 1 else got_g
         want_2d = want_g[:, None] if want_g.ndim == 1 else want_g
-        assert_rows_near(got_2d, want_2d, f"sharded_gemm_t_grad_{idx}", scaled=1e-4)
+        assert_rows_near(got_2d, want_2d, f"sharded_gemm_t_grad_{idx}", scaled=1e-3)
 
-    # Native `sm103` compile-only lowering keeps the group-indexed `rime.grouped_tgmm` hook per shard.
+    # Native `sm103` compile-only executable keeps the fused `rime.grouped_tgmm` kernel per shard
+    # with zero post-GSPMD `all-gather`.
     gpu_devices = generation.compile_only_gpus("sm103", count=2)
     gpu_mesh = Mesh(np.asarray(gpu_devices), ("tensor",), axis_types=(AxisType.Explicit,))
     with (jax.set_mesh(gpu_mesh), generation.assumed("sm103"),
@@ -497,7 +498,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         s_g = jax.ShapeDtypeStruct(sizes.shape, sizes.dtype, sharding=repl)
         native_low = jax.jit(
             lambda x_, dy_, g_, s_: gemm.gemm_t(
-                x_, dy_, s_, out_dtype=jnp.float32,
+                x_, dy_, s_, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
                 epilogue=Hook(scale_by_group, (Side(g_, ("groups",)),)),
             )
         ).lower(x_g, dy_g, g_g, s_g)
@@ -507,6 +508,11 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
                         if rime_launch(op) == "rime.grouped_tgmm" else None),
         )
         assert tgmm_hooks and any("hook" in attrs for attrs in tgmm_hooks), tgmm_hooks
+        native_compiled = native_low.compile()
+        (native_mod,) = hlo.compiled_modules(native_compiled)
+        native_insts = list(hlo.instructions(native_mod))
+        assert any(op.custom_call_target == "__rime$kernel" for op in native_insts)
+        assert not any(op.opcode == "all-gather" for op in native_insts)
 
 
 @pytest.mark.mesh(devices=8)

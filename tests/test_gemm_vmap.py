@@ -45,6 +45,7 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
     from reference_error import assert_rows_near
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.telemetry import hlo
 
     rng = np.random.default_rng(20830)
     x = jnp.asarray(rng.integers(-2, 3, size=(2, 64, 128)), jnp.bfloat16)
@@ -69,7 +70,8 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
                 rows_local=True,
             )
             return gemm.gemm(
-                xi, wi, epilogue=Hook(ep), out_dtype=jnp.bfloat16, interpret_on_cpu=interpret
+                xi, wi, epilogue=Hook(ep), out_dtype=jnp.bfloat16,
+                precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret,
             )
 
         in_axes = (0, 0 if mapped_w else None, 0 if mapped_bias else None)
@@ -108,6 +110,9 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
         low_fwd = jax.jit(fwd).lower(xs, w_sds, bs)
         found = reached_operations(low_fwd, hook_attrs)
         assert found and any("hook" in attrs for attrs in found), (mapped_w, mapped_bias, found)
+        (fwd_mod,) = hlo.compiled_modules(low_fwd.compile())
+        fwd_rime = sum(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(fwd_mod))
+        assert fwd_rime >= 1, (mapped_w, mapped_bias, fwd_rime)
 
         def loss_native(b_, x_, w_, c_):
             return jnp.sum(fwd(x_, w_, b_).astype(jnp.float32) * c_)
@@ -121,6 +126,9 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
         assert bwd_launches.count(want_op) >= 2, (mapped_w, mapped_bias, want_op, bwd_launches)
         assert "rime.grouped_tgmm" in bwd_launches, (mapped_w, mapped_bias, bwd_launches)
         assert any("hook" in attrs for attrs in bwd_hooks), (mapped_w, mapped_bias, bwd_hooks)
+        (bwd_mod,) = hlo.compiled_modules(low_bwd.compile())
+        bwd_rime = sum(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(bwd_mod))
+        assert bwd_rime >= 3, (mapped_w, mapped_bias, bwd_rime)
 
     with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
         for mapped_bias, bias in ((False, b_shared), (True, b_mapped)):
