@@ -784,18 +784,6 @@ def _intercepted() -> bool:
     return QUANTIZED_TRACE.value is not None
 
 
-def products_quantized() -> bool:
-    """Whether a quantized model's rule owns the products the module calling forms: in the trace of a
-    quantized model's method (`dew._cache.QUANTIZED_TRACE`, which jit's cache keys on), a Qwix rule matching
-    `dot_general` at that module (`qwix.pallas.get_current_rule`, Qwix's query for code that runs its own
-    products). A module its rules leave alone forms the plain model's products, summed as the plain model
-    sums them. The rule read through its fact (`dew.quantization.qwix_rule`), unmatched as matched."""
-    from dew._cache import QUANTIZED_TRACE
-    from dew.quantization import qwix_rule
-
-    return QUANTIZED_TRACE.value is not None and qwix_rule() is not None
-
-
 _OWN_DERIVATIVES = (core.primitives.custom_vjp_call_p, core.primitives.custom_jvp_call_p)
 """JAX's primitives for a function that states its own derivative (`jax.custom_vjp`, `jax.custom_jvp`)."""
 

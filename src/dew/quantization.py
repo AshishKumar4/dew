@@ -333,9 +333,8 @@ class QuantizedTrace:
 @_facts.traced_fact
 def qwix_rule(op: str = "dot_general"):
     """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`), None where none matches:
-    the one read of the rules a quantized model's own layers make (`dew.nn.attention_quantized.owner`,
-    `dew.nn.precision.products_quantized`), unmatched as matched, which its method answers itself
-    (`_keyed`)."""
+    the one read of the rules a quantized model's own layers make (`dew.nn.attention_quantized.owner`),
+    unmatched as matched, which its method answers itself (`_keyed`)."""
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_current_rule(op)

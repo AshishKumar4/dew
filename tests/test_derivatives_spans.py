@@ -129,6 +129,49 @@ def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_conte
             assert isinstance(options.kernel_context().key, options.PriceContext), dispatches
 
 
+def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
+    """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
+    siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
+    reads the rule through its fact, None for the plain one (`dew.quantization.qwix_rule`), so it holds a
+    program for each answer, the selected sibling's never the plain one's, each taken again."""
+    pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import attention_quantized, derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.quantization import Quantization
+
+    def body(x):
+        jax.monitoring.record_event("/test/span", body="body")
+        return x * (2.0 if attention_quantized.owner() is None else 3.0)
+
+    span = derivatives.marked(Algebra(), body)
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="plain")(x), Sibling(name="chosen")(x)
+
+    model = Quantization(dtype="int8", patterns=("chosen",)).apply(Model())
+    x = jnp.ones((4,), jnp.float32)
+    variables = model.init(jax.random.key(0), x)
+
+    def applied():
+        plain, chosen = jax.jit(lambda x: model.apply(variables, x))(x)
+        np.testing.assert_array_equal(np.asarray(plain), np.full((4,), 2.0, np.float32))
+        np.testing.assert_array_equal(np.asarray(chosen), np.full((4,), 3.0, np.float32))
+
+    applied()
+    traces()
+    applied()
+    assert traces() == {}
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays
