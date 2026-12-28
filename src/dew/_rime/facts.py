@@ -365,7 +365,10 @@ def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> Nati
     """Each `EmittedLaunch` priced on `target` once by Rime (`facts_quote_emitted`): their native seconds,
     canonical residual feature inputs and seconds by kernel (row 18914)."""
     quoted = _rime.facts_quote_emitted(launches, target)
-    return NativeQuote(quoted["total"], tuple(quoted["launch_inputs"]), quoted["by_kernel"])
+    total, inputs, by_kernel = quoted["total"], quoted["launch_inputs"], quoted["by_kernel"]
+    # Rime's stub states its dict's values as objects.
+    assert isinstance(total, float) and isinstance(inputs, list) and isinstance(by_kernel, dict), quoted
+    return NativeQuote(total, tuple(inputs), by_kernel)
 
 
 @functools.cache

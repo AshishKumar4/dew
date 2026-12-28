@@ -109,15 +109,22 @@ def emit_region(
             builder.emit_set("sum_length", (term,), power)
             if counting:
                 builder.emit_relation("counting_sum", term)
-    # Each float's reach and least exponent (Rime's `algebra_dtype_limits`): the region's narrowest of each.
-    limits = [_rime.algebra_dtype_limits(_rime_proofs._dtype_name(dtype))
-              for dtype in set(region.dtypes.values())
+    # Each float's reach and least exponent (`_limits`): the region's narrowest of each.
+    limits = [_limits(dtype) for dtype in set(region.dtypes.values())
               if not _rime_proofs.is_opaque_dtype(dtype) and jnp.issubdtype(dtype, jnp.floating)]
     if limits:
         builder.emit_set("reach", (), min(reach for reach, _ in limits))
         builder.emit_set("least", (), max(least for _, least in limits))
     if include_summed:
         _emit_summed(builder, region)
+
+
+def _limits(dtype) -> tuple[int, int]:
+    """A float's reach (the largest power of two under its largest value) and least exponent, as Rime
+    states them (`algebra_dtype_limits`), which states them of every float."""
+    held = _rime.algebra_dtype_limits(_rime_proofs._dtype_name(dtype))
+    assert held is not None, dtype
+    return held
 
 
 def emit_bundle(
@@ -147,7 +154,10 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     (`Schedule.unpriced`)."""
     equations, leaf_bytes = fused_equations(programs.pruned(closed))
     found = _rime.facts_price_fused_equations(equations, leaf_bytes, target, min_kernels=1.0)
-    return cost.Seconds(found["work"], facts.Fused(target), found["extra"])
+    work, extra = found["work"], found["extra"]
+    # Rime's stub states its dict's values as objects: its work, and its seconds past the schedule's.
+    assert isinstance(work, facts.Work) and isinstance(extra, float), found
+    return cost.Seconds(work, facts.Fused(target), extra)
 
 
 def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]:
@@ -242,10 +252,10 @@ def reduced(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:
     operand = args[0]
     primitive, params = region.params[terms.integer(args[3])]
     cast = terms.args_of(operand, terms.Term.convert)
-    named = [None if (dtype := region.dtypes.get(terms.key(each))) is None
-             else _rime_proofs._dtype_name(dtype) for each in (term, operand)]
+    made, read = (None if (dtype := region.dtypes.get(terms.key(each))) is None
+                  else _rime_proofs._dtype_name(dtype) for each in (term, operand))
     return _rime.algebra_reduction_fact(
-        primitive.name, *named, cast is not None and region.dtypes.get(terms.key(cast[0])) == jnp.bool_,
+        primitive.name, made, read, cast is not None and region.dtypes.get(terms.key(cast[0])) == jnp.bool_,
         math.prod(region.shape(operand)[axis] for axis in params["axes"]))
 
 
