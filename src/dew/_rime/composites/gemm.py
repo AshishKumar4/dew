@@ -24,7 +24,6 @@ from .common import (
     _gelu_tanh_f32,
     _silu_f32,
     _take_optional,
-    accurate_asked,
     bounded_products_work,
     products_work,
 )
@@ -354,7 +353,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
         "rime.gemm", _gemm_decomp, a, b, *(() if b1 is None else (b1,)), *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
-        accurate=accurate_asked(accurate), round_pre_act=(True if round_pre_act else None),
+        accurate=accurate, round_pre_act=(True if round_pre_act else None),
         b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if b1 is not None else None),
         output_dtype=out_tag,
         out_tensor_scale=(float(out_tensor_scale)
@@ -481,7 +480,7 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
-        accurate=accurate_asked(accurate), round_pre_act=(True if round_pre_act else None),
+        accurate=accurate, round_pre_act=(True if round_pre_act else None),
         b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if w1 is not None else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
         has_a_tensor_scale=(True if has_a_tensor_scale else None),
@@ -510,7 +509,7 @@ def batched_gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = 
     """Emit `rime.batched_gemm` for `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T`."""
     return _emit(
         "rime.batched_gemm", _batched_gemm_decomp, a, b, *extra,
-        epilogue=epilogue, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate_asked(accurate),
+        epilogue=epilogue, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
     )
 
@@ -640,7 +639,7 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     return _emit_working("rime.grouped_tgmm", _grouped_tgmm_decomp,
                          _whole_tgmm_work if whole else _grouped_tgmm_work, a, b, group_offsets, *extra,
                          scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
-                         accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate_asked(accurate),
+                         accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
                          output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
                          hook=hook, requested_splits=_parts_asked())
 
@@ -694,12 +693,13 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
         *extra, epilogue=epilogue, routed=routed,
         accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl,
-        accurate=(accurate_asked(accurate) if requested_splits <= 1 else bool(accurate)),
+        # A split's partials take no activation, whose forms its merge states (Rime refuses them here).
+        accurate=accurate if requested_splits <= 1 else bool(accurate),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
-def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str) -> jax.Array:
-    del io_dtype
+def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str, accurate: bool) -> jax.Array:
+    del io_dtype, accurate
     return jnp.sum(partials, axis=1).astype(_dtype_from_tag(output_dtype))
 
 
@@ -778,7 +778,7 @@ def linear_ce(x: jax.Array, w: jax.Array, targets: jax.Array, *, bias: jax.Array
     return _emit(
         "rime.linear_ce", _linear_ce_decomp, *ops,
         has_bias=bias is not None, round_logits=round_logits, emit_best=emit_best,
-        accurate=accurate_asked(accurate), uses_pdl=uses_pdl, requested_tile_n=tile_n,
+        accurate=accurate, uses_pdl=uses_pdl, requested_tile_n=tile_n,
         store_logits=True if store_logits else None)
 
 
@@ -815,4 +815,4 @@ def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax
     return _emit(
         "rime.linear_ce_merge", _linear_ce_merge_decomp, *ops, vocab_size=vocab_size,
         emit_best=in_b is not None, keep_oob_logsumexp=True if keep_oob_logsumexp else None,
-        accurate=accurate_asked(accurate), uses_pdl=uses_pdl)
+        accurate=accurate, uses_pdl=uses_pdl)

@@ -57,7 +57,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, live: jax.Array 
     block in `(codes, scales)`."""
     codes, scales = rime_quantized(
         x, format="nvfp4", transpose=transpose, tiled_scales=tiled, live=live,
-        tensor_scale_buf=tensor, slices=slices, accurate=generation.numerics().accurate)
+        tensor_scale_buf=tensor, slices=slices)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
 

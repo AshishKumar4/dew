@@ -1308,12 +1308,11 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     has_active = local_operands.active is not None
     if has_active:
         extra.append(jnp.asarray(local_operands.active, jnp.bool_).astype(jnp.uint8))
-    accurate = generation.numerics().accurate
     out, state_out = composites.recurrence_step(
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
         local_operands.state, *extra, meaning=_step_decomposition(hooks),
         decay=_rime_decay(hooks), delta_rule=hooks.delta, has_skip=hooks.skip,
-        has_active=has_active, accurate=accurate, inplace=_donated())
+        has_active=has_active, inplace=_donated())
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
 
 

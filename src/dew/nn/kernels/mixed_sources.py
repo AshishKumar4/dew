@@ -36,7 +36,6 @@ from jax.core import eval_jaxpr
 from dew._rime import composites, rows_dispatch
 from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
 from dew.nn.kernels.row_maps import whole_rows, whole_rows_plan
@@ -903,7 +902,7 @@ def _rime_attrs(read: _Read, sources, bias, known, valid) -> dict:
     return {"kind": read.kind, "sources": read.n, "table_rows": read.r, "scaled": read.scaled,
             "last_partial": isinstance(sources[-1], Partial), "emit_stream": read.stream,
             "has_known": known is not None, "has_valid": valid is not None, "shifted": read.shifted,
-            "eps": read.eps, "accurate": generation.numerics().accurate}
+            "eps": read.eps}
 
 
 def _launch(read: _Read, sources, weights, queries, starts, bias, known, valid) -> tuple:

@@ -36,6 +36,16 @@ COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
 
+SCHEMA = _rime.xla_composite_schema()
+"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`): each one's attributes among
+it, which Dew reads here rather than stating its own."""
+
+FORMED: frozenset[str] = frozenset(
+    name for name, composite in SCHEMA["composites"].items()
+    if any(attribute["name"] == "accurate" for attribute in composite["attrs"]))
+"""The composites whose launches take the run's forms, those Rime's schema states an `accurate` attribute of:
+each one's `accurate` the run's where its emitter states none (`_formed`)."""
+
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
 
@@ -388,7 +398,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     from dew.nn.derivatives import contracted, declared_tangent
     from dew.nn.kernels.outputs import OUTPUT_DIMS
 
-    clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
+    clean = {k: v for k, raw in _formed(name, attrs).items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
     if _makes_nothing(decomposition, args, clean):
         # Nothing to make (a grouped product of no rows): no launch, every planner taking it.
@@ -679,14 +689,15 @@ def _dtype_tag(dtype: jnp.dtype) -> str:
     return tag
 
 
-def accurate_asked(accurate: bool | None) -> bool:
-    """Whether a composite uses accurate arithmetic: an explicit override if given, else the active
-    `generation.numerics().accurate` policy."""
-    if accurate is not None:
-        return accurate
+def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput]:
+    """`attrs` with composite `name`'s forms stated where it takes them (`FORMED`): its emitter's `accurate`
+    where it states one, else the run's (`generation.numerics`), the one statement its launch, its plan and
+    its meaning read, so no emitter or caller states the run's forms of its own."""
+    if name not in FORMED or attrs.get("accurate") is not None:
+        return attrs
     from dew.nn.kernels import generation
 
-    return generation.numerics().accurate
+    return {**attrs, "accurate": generation.numerics().accurate}
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:
