@@ -34,7 +34,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P2 findings. [17163, 17164]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
-- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20742]
 
 ## Models and interop
 
