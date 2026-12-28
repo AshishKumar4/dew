@@ -1903,8 +1903,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
                         if variable not in apart and not isinstance(value, decimal.Context)
                         and not _at_default(variable, held := stated(value))),
                        key=lambda pair: (pair[0].name, id(pair[0])))
-    entry = (sharding.trace_context(), sharding.stage_sites())
-    return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
+    return (traced, mesh_lib.get_concrete_mesh(), sharding.trace_context(), tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
             tuple((name, value) for name in sorted(_environment.KEYED)
                   if (value := os.getenv(name)) is not None),
