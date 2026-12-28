@@ -461,6 +461,24 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
             SEEDS[(2, 3, 31)])
 
 
+def test_a_norm_activation_is_traced_once_for_its_program_and_its_slope():
+    """An activation after the norm runs its body once for both its epilogue programs: it and its slope traced
+    together, each program translated from that one graph (`rows_dispatch.epilogue_programs`); and a second
+    norm over rows of the same domain asks it again tracing nothing."""
+    from dew._rime import rows_dispatch
+
+    bodies = []
+
+    def counted(y):
+        bodies.append(y.shape)
+        return y * jax.nn.sigmoid(y)
+
+    first = rows_dispatch.epilogue_programs(counted, shape=(2, 3, 31))
+    again = rows_dispatch.epilogue_programs(counted, shape=(2, 3, 31))
+    assert first.programs is not None and again == first
+    assert bodies == [(2, 3, 31)]
+
+
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused

@@ -1013,6 +1013,25 @@ def gated_quantizations(program) -> int:
     return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
 
 
+def test_a_gated_activation_is_traced_once_at_each_domain():
+    """A gated activation's element program reads its captures and translates from one trace of it
+    (`mx_quantize.gated_program`), once at each domain: asked again at the same half-width it traces
+    nothing, at another it traces once more."""
+    from dew.nn.kernels import mx_quantize
+
+    bodies = []
+
+    def counted(gate, up):
+        bodies.append(gate.shape)
+        return gate * up
+
+    first = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 128))
+    again = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 128))
+    wider = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 256))
+    assert isinstance(first, str) and isinstance(wider, str) and again == first
+    assert bodies == [(256, 128), (256, 256)]
+
+
 def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
     """A gated MXFP8 quantization binds its activation on the real logical half-width (not the [2, 3] probe),
     shares one normalized descriptor between admission and emission, handles unhashable callables, and
