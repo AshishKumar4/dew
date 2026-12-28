@@ -56,8 +56,8 @@ from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import holding
-from ..kv_rings import without_first
 from ..kv_retention import kept_rows
+from ..kv_rings import without_first
 from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
