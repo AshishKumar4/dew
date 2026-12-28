@@ -698,6 +698,9 @@ the one table `_dtype_from_tag` reads back."""
 _FORMAT_STORAGE: dict[str, jnp.dtype] = {"mxfp8": jnp.dtype(jnp.float8_e4m3fn), "nvfp4": jnp.dtype(jnp.uint8)}
 """The dtype a block format's stored codes take, an output Rime states by the format's name."""
 
+_TAGGED: dict[str, jnp.dtype] = {**{tag: dtype for dtype, tag in _DTYPE_TAGS.items()}, **_FORMAT_STORAGE}
+"""The dtype each wire tag or block format's name states (`_dtype_from_tag`)."""
+
 
 def _dtype_tag(dtype: jnp.dtype) -> str:
     dt = jnp.dtype(dtype)
@@ -727,8 +730,7 @@ def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:
-    """The dtype a wire tag or a block format's name states (`_DTYPE_TAGS` read back, `_FORMAT_STORAGE`)."""
-    table = {**{named: dtype for dtype, named in _DTYPE_TAGS.items()}, **_FORMAT_STORAGE}
-    if tag not in table:
+    """The dtype a wire tag or a block format's name states (`_TAGGED`)."""
+    if tag not in _TAGGED:
         raise ValueError(f"Unsupported Rime dtype tag: {tag!r}")
-    return table[tag]
+    return _TAGGED[tag]
