@@ -513,7 +513,7 @@ def test_a_forced_xla_call_stays_xlas_on_a_mesh_of_auto_axes():
 
 def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
     """A forced-XLA norm (`xla_passthrough`'s marker) whose activation chooses Rime's GEMM itself
-    (`kernels.use(grouped_matmul="rime")`): the GEMM's launch carries no mark and stays Rime's, the norm's
+    (`kernels.use(grouped_matmul="rime")`): the GEMM's launch is marked fusible and stays Rime's, the norm's
     own arithmetic marked around it."""
     import jax
     import jax.numpy as jnp
@@ -546,7 +546,8 @@ def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
     (module,) = hlo.compiled_modules(compiled)
     found = list(hlo.instructions(module))
     launches = [op for op in found if op.custom_call_target == "__rime$kernel"]
-    assert launches and not any(NO_FUSION in dict(op.proto.frontend_attributes.map) for op in launches)
+    assert launches and not any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in launches)
     assert any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1" for op in found
                if op.custom_call_target != "__rime$kernel")
 
