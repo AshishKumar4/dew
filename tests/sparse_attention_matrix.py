@@ -127,12 +127,11 @@ def _written_scores(query, *keys_and_live, paged: bool):
 
 def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
     """`sparse_selection.summed_agreements` on `case`'s GPU over dense keys and a paged cache's live
-    windows, on par with the scores written out on their own (`_written_scores`, check 1), its program
-    compiled for that GPU holding Rime's indexer launch as Rime's binary (read at the executable, as a
-    prepared run's stored program is, never by a trace's routes)."""
-    from kernel_compile import lowered_for
+    windows, on par with the scores written out on their own (`_written_scores`, check 1), its executable
+    making Rime's launch and no dot of XLA's own where it runs on the GPU (`truths_ahead.library_arm`,
+    checked on the executable that runs, prepared or the run's own, never by a trace's routes)."""
+    from truths_ahead import library_arm
 
-    from dew.nn.kernels import assembled, compiling
     from dew.nn.paged_entries import PagedEntries
 
     combination = dict(zip(AXES["sparse_attention"], case, strict=True))
@@ -147,12 +146,7 @@ def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
             return sparse_selection.summed_agreements(query, keys, SCALE, live=live)
 
         with generation.assumed(combination["generation"]):
-            assert_as_exact(jax.jit(ours), jax.jit(functools.partial(_written_scores, paged=paged)),
+            assert_as_exact(library_arm(jax.jit(ours), "__rime$kernel"),
+                            jax.jit(functools.partial(_written_scores, paged=paged)),
                             functools.partial(_scores_draw, dtype, paged),
                             f"indexer_scores {'-'.join(case)} {'paged' if paged else 'dense'}", seeds=SEEDS)
-        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
-                              _scores_draw(dtype, paged, 0))
-        compiled = compiling.xla_compiled(lowered_for(jax.jit(ours), shapes, combination["generation"]), None)
-        found = assembled.binaries(compiled)
-        assert any(binary.kind == "rime" and "indexer" in binary.kernel for binary in found), [
-            binary.kernel for binary in found]
