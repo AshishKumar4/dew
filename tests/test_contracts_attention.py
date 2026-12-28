@@ -328,17 +328,33 @@ def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back()
 def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wide():
     """An int8 Qwix model's call of bf16 queries and keys over fp32 values: its output and its
     straight-through pullback in the values' dtype (`attention_quantized`), so a query whose window holds its
-    own key alone reads its value's code and its weight's, each 127 of 127.5, in fp32 whole: (1 + 2^-10) *
-    (127 / 127.5)^2 within the few fp32 roundings of its scales and product, never a bf16 rounding of it
-    (2^-9 away); and the value's gradient is its cotangent, 1 + 2^-10, whole."""
+    own key alone reads its value's code and its weight's, each 127 of 127.5, in fp32 whole: as exactly as
+    the fp32 reference staging the contract's roundings (the column's scale `max |v| / 127.5`, its column
+    `scale / 127.5`, the codes' product times it), against (1 + 2^-10) * (127 / 127.5)^2 in float64, never a
+    bf16 rounding of it (2^-9 away); and the value's gradient is its cotangent, 1 + 2^-10, whole."""
+    from dew.nn.attention_quantized import PER_BOUND
+
     model = _quantized_attention(causal=True, sliding_window=1)
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
-    value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
-    variables = model.init(jax.random.key(0), query, key, value, None)
+    wide = 1 + 2.0 ** -10
+    variables = model.init(jax.random.key(0), query, key, jnp.full((1, 16, 2, 64), wide, jnp.float32), None)
+
+    def draw(seed):
+        del seed
+        return (jnp.full((1, 16, 2, 64), wide, jnp.float32),)
+
+    def staged(value):
+        column = value * jnp.float32(PER_BOUND) * jnp.float32(PER_BOUND)
+        return jnp.float32(127 * 127) * column
+
+    def exact(value):
+        return jnp.full(value.shape, wide * (127 / 127.5) ** 2, jnp.float64)
+
+    assert_as_exact(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), staged, draw,
+                    "a quantized call's fp32 values read whole", seeds=FEWEST_SEEDS, truth_fn=exact)
+    value = draw(0)[0]
     out, pull = jax.vjp(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), value)
     assert out.dtype == jnp.float32, out.dtype
-    assert_within_roundings(np.asarray(out), np.full(out.shape, (1 + 2.0 ** -10) * (127 / 127.5) ** 2),
-                            roundings=4, dtype=np.float32)
     np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 
 
