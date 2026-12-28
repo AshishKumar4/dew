@@ -2048,9 +2048,7 @@ class StepPhases(Forwarding):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
-        # Each phase's statement, read once a published form (`_statement`).
-        self._statements = list(stated)
-        self._stated: dict[tuple[int, bool], tuple[str, Ends]] = {}
+        self._statements = [functools.cache(statement) for statement in stated]
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2334,25 +2332,12 @@ class StepPhases(Forwarding):
 
     def _read_alike(self, saved: Sequence[str], phase: int) -> bool:
         """Whether the phases a position finished before `phase`, by their identities there (`saved`), are
-        this run's, all in one form they were published in (`dew.data.plan.published`)."""
-        from dew.data.plan import published
-
-        finished = list(saved[:phase])
-        return len(finished) == phase and any(
-            mine == finished for mine in published(lambda: [self._identity(at) for at in range(phase)]))
+        this run's."""
+        return list(saved[:phase]) == [self._identity(at) for at in range(phase)]
 
     def _identity(self, phase: int) -> str:
         """Phase `phase`'s plan identity (`Loader.stated`)."""
-        return self._statement(phase)[0]
-
-    def _statement(self, phase: int) -> tuple[str, Ends]:
-        """Phase `phase`'s statement (`Loader.stated`), kept by the published form in force."""
-        from dew.data.plan import tokenizers_in_force
-
-        key = (phase, tokenizers_in_force())
-        if key not in self._stated:
-            self._stated[key] = self._statements[phase]()
-        return self._stated[key]
+        return self._statements[phase]()[0]
 
     def identity(self) -> str:
         # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
@@ -2379,7 +2364,7 @@ class StepPhases(Forwarding):
     def ends(self) -> Ends:
         # Any phase's reader may run out before its end, as the last may: the run ends where the first
         # one does, on every share together only where each phase's does.
-        stated = {self._statement(phase)[1] for phase in range(len(self._statements))}
+        stated = {statement()[1] for statement in self._statements}
         return "apart" if "apart" in stated else "together" if "together" in stated else "never"
 
     def close(self) -> None:

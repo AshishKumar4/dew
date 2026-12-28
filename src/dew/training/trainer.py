@@ -94,7 +94,7 @@ from dew.optim_schedules import schedule_states, settable_rates, with_config_rat
 from dew.registry import Unrecordable
 from dew.scores import Summary
 from dew.state import MODEL_STATE, Count, TrainState, drawn_in, occupied, update_open
-from dew.telemetry.instrumentation import StepFlops
+from dew.telemetry.instrumentation import CountedFlops, StepFlops
 from dew.telemetry.profile import active_profile, region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
 from dew.training import _cooling as cooling, compiler as _compiler, restoring as _restoring, streaming
@@ -529,8 +529,8 @@ class Trainer(Generic[Loss, Effects]):
     @in_trainer_scope
     def stored(self, state: TrainState) -> TrainState:
         """`state` with a stage-local run's layers on `layers_N`, whole on every stage, every mirror alike,
-        each host table at its own rows: for a reader by layer name (an export), each layer on each device."""
-        return self._staging.tables.trimmed(self._staging.stored(state))
+        each host table at its own rows, as its own form says (`TrainState.form`): for an export."""
+        return state if state.form is None else state.form.stored(state)
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
@@ -546,7 +546,7 @@ class Trainer(Generic[Loss, Effects]):
             state = self.initial_state(initializer, key)
             state = dataclasses.replace(state, variables=banked_frozen(
                 self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
-            return self._staging.tables.padded(self._staging.state(state, self._staging.staged))
+            return self._staging.laid(self._staging.state(state, self._staging.staged))
 
     @property
     def key(self) -> jax.Array:
@@ -904,7 +904,7 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        initializer, _ = held_initializer(self.objective, self.objective.initializer, self._staging)
+        initializer, _ = held_initializer(self.objective, self.objective.initializer, lambda: self._staging)
         key = self.key
         self._handed_ahead()
         if self.host_master:
@@ -967,8 +967,8 @@ class Trainer(Generic[Loss, Effects]):
             if self.host_master:
                 from dew.training.execution import held_initializer, placed_host
 
-                initializer, _ = held_initializer(self.objective, self.objective.initializer, start.staging,
-                                                  shardings.variables, shared=True)
+                initializer, _ = held_initializer(self.objective, self.objective.initializer,
+                                                  lambda: start.staging, shardings.variables, shared=True)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
@@ -1057,7 +1057,7 @@ class Trainer(Generic[Loss, Effects]):
         run.warmed = rung
         if self.checkpoints is not None:
             began = time.perf_counter()
-            admitting(self.device_mesh, "checkpoint programs", lambda: saved_programs(self, shapes_of(state)))
+            admitting(self.device_mesh, "checkpoint programs", lambda: saved_programs(shapes_of(state)))
             run.other += time.perf_counter() - began
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
@@ -1333,7 +1333,7 @@ class Trainer(Generic[Loss, Effects]):
                 if run.preempted is not None:
                     raise Preempted(run.preempted)
                 returned = (trained if self._staging.stages > 1 else
-                            self._staging.stored(trained, consumed=True))
+                            self._staging.unstacked(trained, consumed=True))
                 if self.phase_passes.sampled is not None:
                     self._pass_draws.bind(returned, run.passes_words)
                 if after is not None:
@@ -1456,7 +1456,7 @@ class Trainer(Generic[Loss, Effects]):
             # Read under the axes the modules boxed, a stage-local run's stacked by stage, as `_groups` reads.
             with self._declared():
                 run.update_flops = self._config.update_flops(state.variables["params"])
-        compiled: CodeBounded[Hashable, tuple[CompiledStep, StepFlops | None]] = run.compiled
+        compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]] = run.compiled
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
@@ -2426,9 +2426,9 @@ class Trainer(Generic[Loss, Effects]):
         counted = prepare_counts(self.objective, batch, count_model=False)
         return counted if self._refusal is None else uncounted(counted, self.phase_passes.drawn_cap())
 
-    def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, StepFlops | None]],
+    def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]],
                       state: TrainState, batch: Batch, run: FitRun, interval: Interval,
-                      reported: int | None = None) -> tuple[CompiledStep, StepFlops | None, TrainState]:
+                      reported: int | None = None) -> tuple[CompiledStep, CountedFlops | None, TrainState]:
         """Return this signature's step and FLOPs and the state to step. Settle evaluation work
         before a new signature can change the model or its plan. AutoPGLE may replace the original
         state with its trial copy, including after a ramp changes the window."""
@@ -2466,7 +2466,8 @@ class Trainer(Generic[Loss, Effects]):
             with region("compile"), run.held(), _compiler.host_admitted():
                 step = self._compiled_step(state, batch, trials, run.passes_words)
             planned = None if self._compiled is None else self._compiled.planned
-            run.hold_step(signature, (step, self.step_flops), self.executable, planned,
+            counted = None if self._compiled is None else self._compiled.counted
+            run.hold_step(signature, (step, counted), self.executable, planned,
                           self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)

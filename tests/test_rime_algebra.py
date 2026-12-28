@@ -378,16 +378,15 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     ) == ["reorders", "not_equal"]
 
     _assert_native_scan(target)
-    if sys.platform == "linux":
-        import subprocess
+    import subprocess
 
-        from process_support import fresh_environment
+    from process_support import fresh_environment
 
-        # If the solver holds the GIL while blocked writing to the FIFO, terminate the deadlocked pair.
-        child = ("import sys; from test_rime_algebra import _extract_through_pipe; "
-                 "_extract_through_pipe(sys.argv[1])")
-        subprocess.run([sys.executable, "-c", child, str(tmp_path / "log")],
-                       env=fresh_environment(platforms="cpu"), check=True, timeout=15)
+    # If the solver holds the GIL while blocked writing to the FIFO, terminate the deadlocked pair.
+    child = ("import sys; from test_rime_algebra import _extract_through_pipe; "
+             "_extract_through_pipe(sys.argv[1])")
+    subprocess.run([sys.executable, "-c", child, str(tmp_path / "log")],
+                   env=fresh_environment(platforms="cpu"), check=True, timeout=15)
 
 
 def test_the_store_command_verifies_a_batch_of_verdicts_without_jax(tmp_path):

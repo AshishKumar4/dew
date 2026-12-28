@@ -484,13 +484,13 @@ def _forward(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int
     table = table.astype(operands)
     from dew.nn.kernels import linear_ce
 
-    # Its selector reads the operands' dtype and the head's form (`_head_form`: a vocabulary shard's columns,
-    # `picked`, refused under `sharding`, its terms beyond Rime's loss under `terms`): an unsupported one
-    # keeps this program, or refuses a `linear_ce='rime'` pin (row 20110). Predictions are its launch's
-    # (`best`: each row's first column at its maximum, as `_row_terms` takes them).
+    # Its selector reads the operands' dtype and the head's form (`_head_form`: its terms beyond Rime's loss
+    # refused under `terms`): an unsupported one keeps this program, or refuses a `linear_ce='rime'` pin (row
+    # 20110). Predictions are its launch's (`best`: each row's first column at its maximum, as `_row_terms`
+    # takes them).
     ran = linear_ce.fused_linear_ce(
         flat.astype(operands), table, labels, bias=columns.bias, precision=precision, best=predict,
-        form=_head_form(excluded, softcap, temperature, columns, vocabulary_split=picked))
+        form=_head_form(excluded, softcap, temperature, columns, picked=picked))
     if ran is not None:
         loss, peak, mass, rests, *best = (value.reshape(targets.shape) for value in ran)
         return (loss, best[0] if predict else None, peak + jnp.log(mass)), (peak, mass, rests)
@@ -750,7 +750,7 @@ def _accumulate_vocab_tile_bwd(
                 states_tile, matrix_tile, bias_tile = linear_ce.head_tile_gradients(
                     h_slice.astype(operands), matrix, tile_labels - first_col,
                     token_peak, token_mass, token_rest, token_loss, token_partition, bias=columns_tile.bias,
-                    beside=None if beside is None else beside(start, size))
+                    beside=None if beside is None else beside(start, size), picked=picked)
                 cap_tile, terms_tile = None, _Columns(None, bias_tile)
             else:
                 logits, pullback = _capped(_tile_logits(h_slice.astype(operands), matrix, precision), softcap,
@@ -860,16 +860,15 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                  live)
 
 
-def _head_form(excluded, softcap, temperature, columns: _Columns, *, picked: bool = False,
-               vocabulary_split: bool = False):
+def _head_form(excluded, softcap, temperature, columns: _Columns, *, picked: bool = False):
     """The head's form as Rime's fused loss reads it (`linear_ce.HeadForm`): what it excludes, tempers,
-    scales, biases and caps, whether its rows' first term is their target's logit (`picked`), and whether
-    its vocabulary is one device's share (`_vocabulary_split`)."""
+    scales, biases and caps, and whether its rows' first term is their target's logit (`picked`,
+    `_vocabulary_split`)."""
     from dew.nn.kernels import linear_ce
 
     return linear_ce.HeadForm(excluded=excluded is not None, tempered=temperature != 1.0,
                               scaled=columns.scale is not None, biased=columns.bias is not None,
-                              capped=softcap is not None, picked=picked, vocabulary_split=vocabulary_split)
+                              capped=softcap is not None, picked=picked)
 
 
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
@@ -877,8 +876,7 @@ def _fused_gradients(states, table, labels, operands, excluded, softcap, columns
     """Whether a head's gradients take the template's products a vocabulary tile at a time
     (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): wherever its fused loss takes it, asked of the
     head's form (`linear_ce.takes_head_gradients`, `_head_form`) and its column bias, which the products'
-    epilogue adds. A vocabulary shard's tiles read their rows' whole terms, so its share is no term of the
-    form; a picked target's cotangent is (`_softmax_cotangent`'s `picked`). Read once a call, as it traces."""
+    epilogue adds, including vocabulary shards (`picked`, row 20044). Read once a call, as it traces."""
     from dew.nn.kernels import linear_ce
 
     form = _head_form(excluded, softcap, temperature, columns, picked=picked)
@@ -956,7 +954,7 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     logits: losses, the top-1 column (None unless `predict`), log Z. They come
     from the one launch that stores its bf16 logits as it takes its rows' terms
     of them (`linear_ce.head_terms`) where its selector takes the head's form
-    (`_head_form`; a vocabulary shard's refused, row 20126), so the logits are
+    (`_head_form`, row 20044), so the logits are
     written once and never read back whole for their terms (a reduction that
     took over half the product's time on an H100 at a 248320-word head)."""
     operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
@@ -971,7 +969,7 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     with jax.named_scope(HEAD_SCOPE):
         stored = linear_ce.head_terms(
             flat, table, labels, best=predict, precision=precision,
-            form=_head_form(excluded, softcap, temperature, columns, vocabulary_split=picked or bool(group)))
+            form=_head_form(excluded, softcap, temperature, columns, picked=picked))
     if stored is not None:
         loss, peak, mass, rest, first, held = stored
         with jax.named_scope(HEAD_SCOPE):

@@ -651,8 +651,7 @@ def _rime_declined(case: SparseCase, sm: str) -> str | None:
 
     return attention_rime.decode_declined(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
-        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
-        accurate=generation.numerics().accurate, spans=False, in_key=True,
+        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False, spans=False, in_key=True,
         precision=products_precision(case.dtypes[0], case.precision))
 
 
@@ -754,7 +753,7 @@ def block_maxima(scores, visible, block_size: int):
     block with none: the
     Hierarchical Sparse Indexer's first level's pooling (`candidate_pool`),
     and MiniMax's indexer's onto its key blocks
-    (`dew.nn.block_sparse.pooled_selection`)."""
+    (`dew.nn.block_sparse.msa_candidates`)."""
     total = scores.shape[-1]
     count = -(-total // block_size)
     ranked = scores if visible is None else jnp.where(visible, scores, -jnp.inf)

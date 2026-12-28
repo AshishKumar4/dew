@@ -121,18 +121,29 @@ def kept(cache: Path) -> list[tuple[Path, Path]]:
 def last_asked(lock: Path, folder: Path) -> float:
     """When the environment `folder` was last asked for: each ask opens its `lock` for writing, which dates it
     (`built`). One no lock was made for yet is as old as its folder."""
-    return (lock if lock.exists() else folder).stat().st_mtime
+    made = folder.stat().st_mtime
+    try:
+        return lock.stat().st_mtime
+    except FileNotFoundError:
+        return made
 
 
 def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
     """Of `environments`, each its lock file and its folder, those nothing asked for in `UNUSED_SECONDS`
-    deleted, and, where less than `free` bytes are then free on their disk, the one least recently asked for,
-    but none asked for in `ASKED_SECONDS`. One a call, so that whoever keeps several caches on a disk takes
+    deleted, and, on each disk with less than `free` bytes then free, the one least recently asked for, but
+    none asked for in `ASKED_SECONDS`. One a disk a call, so that whoever keeps several caches on a disk takes
     from each in turn."""
-    there = sorted((each for each in environments if each[1].exists()), key=lambda each: last_asked(*each))
-    left = [each for each in there if not dropped(*each, UNUSED_SECONDS)]
-    if left and shutil.disk_usage(left[0][1].parent).free < free:
-        any(dropped(*each, ASKED_SECONDS) for each in left)
+    asked: list[tuple[float, Path, Path]] = []
+    for lock, folder in environments:
+        with contextlib.suppress(FileNotFoundError):  # Another evictor's, since this one listed it.
+            asked.append((last_asked(lock, folder), lock, folder))
+    disks: dict[int, list[tuple[Path, Path]]] = {}
+    for _, lock, folder in sorted(asked):
+        if not dropped(lock, folder, UNUSED_SECONDS):
+            disks.setdefault(folder.parent.stat().st_dev, []).append((lock, folder))
+    for left in disks.values():
+        if shutil.disk_usage(left[0][1].parent).free < free:
+            any(dropped(*each, ASKED_SECONDS) for each in left)
 
 
 def dropped(lock: Path, folder: Path, seconds: float) -> bool:
@@ -234,7 +245,7 @@ def main() -> int:
                         help="a reference environment's name, its installation after --")
     parser.add_argument("--python", default="3.12", help="a reference environment's Python")
     parser.add_argument("--evict", type=int, default=None, metavar="BYTES",
-                        help="delete what nothing uses, and one more while less than BYTES are free")
+                        help="delete what nothing uses, and one more on each disk with less than BYTES free")
     parser.add_argument("--of", type=Path, nargs="+", default=[], metavar="LOCK FOLDER",
                         help="the environments --evict reads, in place of the cache's")
     parser.add_argument("--cache", type=Path, default=CACHE)
@@ -244,6 +255,8 @@ def main() -> int:
         args = parser.parse_args(argv)
     if [args.tree, args.reference, args.evict].count(None) != 2:
         parser.error("name a TREE, a --reference and its installation after --, or the bytes to --evict to")
+    if len(args.of) % 2:
+        parser.error("--of takes a lock and a folder for each environment")
     if args.evict is not None:
         evict(zip(args.of[::2], args.of[1::2], strict=True) if args.of else kept(args.cache), args.evict)
     elif args.reference is not None:

@@ -1420,7 +1420,8 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     by_pass = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, PassReads(2))))
     variables = jax.jit(by_pass.init)(jax.random.key(0), images, noise, conditioning=condition)
-    out, sown = by_pass.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
+    out, sown = jax.jit(lambda held: by_pass.apply(held, images, noise, conditioning=condition,
+                                                   mutable=[REFINEMENT]))(variables)
     assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
     assert by_pass.refined_sites() == {}
 

@@ -101,8 +101,7 @@ def answers_stacks() -> None:
     asked, so its launcher asks for both when the pool may be stuck (2026-12-03: a two-node start's ranks
     waited 40 s at their first collective and were aborted, and nothing named the thread each device waited
     on)."""
-    if (STACKS_SIGNAL is None or _environment.read(PROCESS_ID) is None
-            or multiprocessing.parent_process() is not None):
+    if _environment.read(PROCESS_ID) is None or multiprocessing.parent_process() is not None:
         return
     if (stream := sys.__stderr__) is None:
         return
@@ -112,9 +111,7 @@ def answers_stacks() -> None:
         [sys.executable, "-c", READER, str(os.getpid()), str(Path(sys.executable).parent), READERS,
          str(int(STACKS_SIGNAL)), ANSWERS], stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
     _READER.append(reader)
-    if sys.platform.startswith("linux"):
-        with contextlib.suppress(OSError, AttributeError):
-            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PTRACER, ctypes.c_ulong(reader.pid), 0, 0, 0)
+    ctypes.CDLL(None).prctl(PR_SET_PTRACER, ctypes.c_ulong(reader.pid), 0, 0, 0)
 
 
 def reports_stalls() -> None:

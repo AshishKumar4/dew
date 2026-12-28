@@ -1,8 +1,8 @@
 """fp32 division correctly rounded on every backend (`correctly_rounded_divide`, a primitive of its own,
-`correctly_rounded_divide_p`: in float64 on a CPU, `software_divide` elsewhere), however far below the
-normal range (`lowered_divide`), its derivatives dividing as it does, PyTorch's backward order: the division
-a stored format's bytes are held to (an FP8 block cast's scales, `dew.nn.fake_quant`). Every other division
-is the backend's own `/`. `dew.nn.precision` re-exports it."""
+`correctly_rounded_divide_p`: in float64 on a CPU, `software_divide` elsewhere), its derivatives dividing as
+it does, PyTorch's backward order: the division a stored format's bytes are held to (an FP8 block cast's
+scales, `dew.nn.fake_quant`). Every other division is the backend's own `/`. `dew.nn.precision` re-exports
+it."""
 
 from __future__ import annotations
 
@@ -17,12 +17,17 @@ from jax.interpreters import ad, batching, mlir
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import bound_span, contracted
 from dew.nn.division_primitive import correctly_rounded_divide_p
-from dew.nn.float_bits import _widened_bits, exact_power2, float_bits, lowered_rounded, raw_fields
+from dew.nn.float_bits import _widened_bits, exact_power2, float_bits, raw_fields
 from dew.nn.programs import UNROUNDED, register_entrywise
 
 
-def software_divide(numerator: jax.typing.ArrayLike,
-                              denominator: jax.typing.ArrayLike) -> jax.Array:
+def _stood_in(value: jax.Array, sign: jax.Array, biased: jax.Array, fraction: jax.Array) -> jax.Array:
+    """An fp32 `value`, a subnormal one (its biased field 0, its fraction not) as a one of its sign."""
+    one = jax.lax.bitcast_convert_type(sign | np.int32(0x3F800000), jnp.float32)
+    return jnp.where((biased == 0) & (fraction != 0), one, value)
+
+
+def software_divide(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
     """The correctly rounded fp32 quotient, IEEE division's, on XLA's approximate
     dividers too: XLA:CPU rewrites a division by a broadcast into a multiplication
     by its reciprocal (openxla/xla#51148), and XLA:GPU's fp32 a / b is off IEEE on
@@ -48,27 +53,6 @@ def software_divide(numerator: jax.typing.ArrayLike,
     (`correctly_rounded_divide`) on every backend but a CPU's (`_float64_quotient`) and
     in a Mosaic GPU kernel, so no pass sees its error-free steps to reassociate them.
     """
-    return _divided(numerator, denominator)
-
-
-def lowered_divide(numerator: jax.Array, denominator: jax.Array, lowered: jax.Array) -> jax.Array:
-    """`numerator / denominator * 2^-lowered` (`lowered` int32, at least 0, broadcast), rounded once to fp32
-    however far below its least normal (`_divided`, `correctly_rounded_divide`'s): a quotient a CPU flushes
-    (row 4023), its numerator raised by `lowered` from its bits by its caller (`raised_exactly`); a subnormal
-    operand normalized from its bits as `correctly_rounded_divide`'s is."""
-    return _divided(numerator, denominator, lowered)
-
-
-def _stood_in(value: jax.Array, sign: jax.Array, biased: jax.Array, fraction: jax.Array) -> jax.Array:
-    """An fp32 `value`, a subnormal one (its biased field 0, its fraction not) as a one of its sign."""
-    one = jax.lax.bitcast_convert_type(sign | np.int32(0x3F800000), jnp.float32)
-    return jnp.where((biased == 0) & (fraction != 0), one, value)
-
-
-def _divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike,
-             lowered: jax.typing.ArrayLike = 0) -> jax.Array:
-    """`correctly_rounded_divide`'s quotient times `2^-lowered`, rounded once
-    (`software_divide`); a special operand's division lowered in integers (`lowered_rounded`)."""
     numerator, denominator = jnp.broadcast_arrays(jnp.asarray(numerator, jnp.float32),
                                                   jnp.asarray(denominator, jnp.float32))
     # Raw fields class a special operand; normalized ones divide a subnormal as its value, which XLA's
@@ -81,8 +65,6 @@ def _divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike,
     # A special lane's subnormal a one of its sign (-0 / 2^-149 is -0, not a flushed 0 / 0: `_stood_in`).
     plain = _stood_in(numerator, top_sign, top_biased, top_raw) / _stood_in(
         denominator, bottom_sign, bottom_biased, bottom_raw)
-    if not (isinstance(lowered, int) and lowered == 0):
-        plain = lowered_rounded(plain, jnp.broadcast_to(jnp.asarray(lowered, jnp.int32), plain.shape))
     top_field, bottom_field = top_exponent + 127, bottom_exponent + 127
     top_fraction, bottom_fraction = top_fraction.astype(jnp.uint32), bottom_fraction.astype(jnp.uint32)
     negative = top_sign != bottom_sign
@@ -91,7 +73,7 @@ def _divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike,
     top, bottom = (jax.lax.bitcast_convert_type(fraction | np.uint32(0x3F800000), jnp.float32)
                    for fraction in (top_fraction, bottom_fraction))
     significand, residual = _rounded_significand(top, bottom)
-    exponent = top_field - bottom_field - lowered
+    exponent = top_field - bottom_field
     # The rounded significand's fields (`raw_fields`), a positive normal's: its biased exponent once scaled,
     # 1 to 254 a normal float, set back in its bits.
     bits, _, significand_field, _ = raw_fields(significand)

@@ -57,6 +57,20 @@ ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
 
 
+def test_a_plan_no_rung_compiled_for_says_what_its_last_compile_refused():
+    """A plan whose every rung its compile refused, so none read any headroom (row 20732: a PJRT plugin's
+    compile refused all of a 4B step's rungs for memory), says what the last compile said (`Probe.refusal`),
+    the compiler's own reason, which the allocator's numbers beside it do not give."""
+    from dew.training.planning import PlanRefused, Probe
+
+    rung = {"remat": "full", "head_tile": None, "head_fused": False, "xla_defaults": False,
+            "pipelined": False}
+    said = "JaxRuntimeError: RESOURCE_EXHAUSTED: the step takes 81.20 GiB of the device's 78.68 GiB"
+    refused = PlanRefused([Probe(1, 1, rung, fits=False, headroom=None, temp=None, argument=None,
+                                 refusal=said)])
+    assert said in str(refused)
+
+
 def test_every_process_keeps_or_drops_the_narrow_copies_together():
     """A rank that sees no saving keeps the copies for the entire pool."""
     from types import SimpleNamespace

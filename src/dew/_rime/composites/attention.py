@@ -970,8 +970,8 @@ class _SurfaceWork:
 
 def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
                         softcap: float | None, spans: Spans | None, bias: Bias | None, fill: float | None,
-                        dropout: Dropping | None, value_dim: int | None, accurate: bool, precision: str,
-                        uses_pdl: bool) -> dict:
+                        dropout: Dropping | None, value_dim: int | None, accurate: bool | None,
+                        precision: str, uses_pdl: bool) -> dict:
     """The attributes a forward and its backward state alike (`rime.attention`'s, none where unset): its
     products' `precision` ("highest": an fp32 call's in IEEE fp32's accuracy, `Precision`; "default" TF32's)
     among them."""
@@ -1002,7 +1002,7 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                       softcap: float | None = None, spans: Spans | None = None, bias: Bias | None = None,
                       fill: float | None = None, dropout: Dropping | None = None,
                       sinks: jax.Array | None = None, carried: Carried | None = None,
-                      value_dim: int | None = None, heads: int = 1, accurate: bool = False,
+                      value_dim: int | None = None, heads: int = 1, accurate: bool | None = None,
                       query_scales: jax.Array | None = None, key_scales: jax.Array | None = None,
                       rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
                       prologue: Prologue | None = None, keeps_prologued: bool = False,
@@ -1067,7 +1067,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
                             bias: Bias | None = None, fill: float | None = None,
                             dropout: Dropping | None = None, products: bool = False,
                             dlse: jax.Array | None = None, carried: Carried | None = None,
-                            value_dim: int | None = None, heads: int = 1, accurate: bool = False,
+                            value_dim: int | None = None, heads: int = 1, accurate: bool | None = None,
                             gate: Gate | None = None, deterministic: bool = False,
                             precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
                             reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
@@ -1123,7 +1123,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
                                softcap: float | None = None, spans: Spans | None = None,
                                bias: Bias | None = None, fill: float | None = None,
                                dropout: Dropping | None = None, value_dim: int | None = None,
-                               heads: int = 1, dq_only: bool = False, accurate: bool = False,
+                               heads: int = 1, dq_only: bool = False, accurate: bool | None = None,
                                output_only: bool = False,
                                rotary: Rotary | None = None, deterministic: bool = False,
                                precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
@@ -1265,7 +1265,7 @@ class DecodeCache(NamedTuple):
 
 def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None, bias: Bias | None,
                        sinks: jax.Array | None,
-                       carried: Carried | None, softcap: float | None, accurate: bool, precision: str,
+                       carried: Carried | None, softcap: float | None, accurate: bool | None, precision: str,
                        uses_pdl: bool) -> dict:
     """The attributes `rime.attention_decode_direct` and `_split_kv` state alike (none where unset): its
     products' `precision` as a surface's (`attention_surface`), which a decode on the forward's tiles takes
@@ -1368,7 +1368,8 @@ def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
                             spans: Spans | None = None, bias: Bias | None = None,
                             sinks: jax.Array | None = None, carried: Carried | None = None,
-                            softcap: float | None = None, accurate: bool = False, precision: str = "default",
+                            softcap: float | None = None, accurate: bool | None = None,
+                            precision: str = "default",
                             uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_direct`, one launch: `q` `[B, T, H, D]` over each batch row's first
     `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`
@@ -1386,7 +1387,7 @@ def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array
 def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
                               splits: int, spans: Spans | None = None, bias: Bias | None = None,
                               softcap: float | None = None,
-                              accurate: bool = False, precision: str = "default",
+                              accurate: bool | None = None, precision: str = "default",
                               uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_split_kv` at `splits` (Rime's plan's, `attention_decode_merge` folding the
     sinks and carried state): `attention_decode_direct`'s call's partials `[B * H, T, splits, Dv]` f32 and
@@ -1408,8 +1409,8 @@ def _split_kv(operands: Sequence[jax.Array], splits: int,
 def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
                            splits: int, spans: Spans | None = None, bias: Bias | None = None,
                            sinks: jax.Array | None = None,
-                           softcap: float | None = None, accurate: bool = False, precision: str = "default",
-                           uses_pdl: bool = False) -> jax.Array:
+                           softcap: float | None = None, accurate: bool | None = None,
+                           precision: str = "default", uses_pdl: bool = False) -> jax.Array:
     """A decode step of `q` `[B, T, H, D]` over each batch row's first `kv_lens` keys of its `cache` in
     `splits` launches (`attention_decode_split_kv`) and their merge folding the `sinks`
     (`attention_decode_merge`): `[B, T, H, Dv]` in `q`'s dtype. Its derivative is the direct walk's
@@ -1499,7 +1500,8 @@ def _merge_of(out_dtype: jnp.dtype) -> Callable[..., tuple[jax.Array, jax.Array]
 
 def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *, out_dtype: jnp.dtype,
                            sinks: jax.Array | None = None, carried: Carried | None = None,
-                           accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+                           accurate: bool | None = None,
+                           uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_merge` of `attention_decode_split_kv`'s partials, folding the call's
     `sinks` (`[H]` or `[B, T, H]`) and `carried` state (`[B, H, T]` natural statistics, `[B, T, H, Dv]`
     values) after them: `[B * H, T, Dv]` in `out_dtype` and the base-2 log-sum-exp `[B * H, T]`."""

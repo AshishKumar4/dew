@@ -16,6 +16,7 @@ import jax
 from dew import _position
 from dew._coordination import agree_process_phase, agreed, from_every_process
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
+from dew.checkpoints._laid import stored_form
 from dew.checkpoints._published import generation
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
@@ -108,16 +109,16 @@ def saved_checkpoint[L, E](
     return time.perf_counter() - began
 
 
-def saved_programs[L, E](trainer: Trainer[L, E], state: TrainState) -> None:
-    """The programs a save of the run's `state` runs (`saved_checkpoint`), compiled over its shapes where
-    programs are collected (`options.collecting`): its refusal's check (`first_non_finite`) and its layout's
-    cut of what it holds (`_Laid.cut`), its window left out as a save leaves it out. A run compiling its own
+def saved_programs(state: TrainState) -> None:
+    """The programs a save of a run's `state` runs (`saved_checkpoint`), compiled over its shapes where
+    programs are collected (`options.collecting`): its refusal's check (`first_non_finite`) and its form's
+    cut of what it holds (`stored_form`), its window left out as a save leaves it out. A run compiling its own
     compiles them as its first step ends (`Trainer._warmed`), and a build compiled ahead with its step
     (`dew.training.ahead`), so no save compiles on the loop."""
     from dew.nn.finite import first_non_finite
 
     first_non_finite(state)
-    _Laid(staging=trainer._staging).cut(state.with_window(None))
+    stored_form(state.with_window(None))
 
 
 def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
@@ -133,8 +134,7 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
                                                                   trained=trainer.phase_passes.trained),
                            **trainer.phase_passes.drawn_record(run.passes_words),
                            **numerics_record()},
-                 boxed=trainer.objective.parameter_axes, held_apart=trainer._staging.apart,
-                 staging=trainer._staging, frozen_ema=trainer.objective.ema_is_reference)
+                 boxed=trainer.objective.parameter_axes, frozen_ema=trainer.objective.ema_is_reference)
     # A stream's place typed after each batch (`dew.data.dataset.Cursored`), encoded here, where it is stored.
     saved = _position.stored(position)
     return {"state": state, "saved": saved, "share": share, "control": control,

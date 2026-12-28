@@ -995,8 +995,8 @@ def test_a_biased_short_convolution_reads_its_padded_slots_as_its_source_does(tm
     ids, token = draw(0)
     cache = decoded(ids, token)[2]
     paused = np.array([[True], [False]])
-    _, stepped = loaded.model.apply({**loaded.variables, **cache}, token, attention_mask=paused, decode=True,
-                                    mutable=["cache"])
+    _, stepped = jax.jit(lambda held: loaded.model.apply(held, token, attention_mask=paused, decode=True,
+                                                         mutable=["cache"]))({**loaded.variables, **cache})
     histories = [[np.asarray(leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(tree)
                   if "conv_state" in jax.tree_util.keystr(path)] for tree in (cache, stepped)]
     assert histories[0]

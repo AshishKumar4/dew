@@ -65,10 +65,10 @@ class Statics(NamedTuple):
     keys where they are its leading columns, whether a row seeing no key reads zeros (else NaN, as jax.nn's
     softmax over no mass reads), its dropout's rate, its output gate's activation and scale, its queries'
     prologue's own statics (`composites.Prologue`'s, its operands none) and whether it norms them, its
-    keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`), whether
-    its launches take their accurate forms (the run's numerics', which Rime's plan admitted them by:
-    `attention_kernels._plan_refusal`) and their products' precision ("highest": an fp32 call declaring IEEE
-    fp32 products, `composites.attention_surface`'s), forward, delta and backward alike."""
+    keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`) and its
+    launches' products' precision ("highest": an fp32 call declaring IEEE fp32 products,
+    `composites.attention_surface`'s), forward, delta and backward alike. Its launches' forms are the run's,
+    which each composite states itself (`composites.common.FORMED`)."""
 
     mask: str
     window_size: int
@@ -83,7 +83,6 @@ class Statics(NamedTuple):
     prologue: composites.Prologue | None = None
     queries_normed: bool = False
     key_rope: tuple[str, str] | None = None
-    accurate: bool = False
     precision: str = "default"
     reads: int | None = None
     """The most keys any query sees where its spans state one (`KeySpans.reads`), its launches' stated
@@ -183,8 +182,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if gate is None else (gate.activation, float(gate.scale)),
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
-                      None if key_angles is None else key_rope, generation.numerics().accurate,
-                      precision, spans.reads, spans.reached, rounded, composites.in_meaning())
+                      None if key_angles is None else key_rope, precision, spans.reads, spans.reached,
+                      rounded, composites.in_meaning())
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -227,8 +226,7 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-            accurate=statics.accurate, precision=statics.precision, reads=statics.reads,
-            reached=statics.reached)
+            precision=statics.precision, reads=statics.reads, reached=statics.reached)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -303,14 +301,13 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # A caller that rounds the output already hands back a cotangent of that dtype.
     # The gated delta and backward consume the same effective cotangent. Keep the
     # gate pullback wide under accurate arithmetic and for unrounded callers.
-    if statics.rounded and (statics.gate is None or not statics.accurate):
+    if statics.rounded and (statics.gate is None or not generation.numerics().accurate):
         dout = dout.astype(prologued.dtype)
     given = {"scale": statics.scale, "mask": statics.mask, "window_size": statics.window_size,
              "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
-             "accurate": statics.accurate, "precision": statics.precision, "reads": statics.reads,
-             "reached": statics.reached}
+             "precision": statics.precision, "reads": statics.reads, "reached": statics.reached}
     gated = parts.gate(statics, gate)
     # A row a sink dominates holds a `dP - D` all but zero, which the output's rounding would swamp: its `D`
     # is its keys' weights' (the products form), as a dropping call's is.
@@ -378,12 +375,14 @@ def decode_plans(sm: str, rows: int, queries: int, keys: int, heads: int, kv_hea
 
 
 def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
-                  accurate: bool) -> int:
-    """The splits a decode step's launches take its keys in on `sm` (`decode_plans`), a step its selector
-    admitted (`decode_declined`): one Rime's plan declines reached no launch."""
+                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool,
+                  ids: bool) -> int:
+    """The splits a decode step's launches take its keys in on `sm` (`decode_plans`) in the run's forms, as
+    its launches state them, a step its selector admitted (`decode_declined`): one Rime's plan declines
+    reached no launch."""
     splits, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype,
-                                  page_size, softcap=softcap, sinks=sinks, ids=ids, accurate=accurate)
+                                  page_size, softcap=softcap, sinks=sinks, ids=ids,
+                                  accurate=generation.numerics().accurate)
     if reason is not None:
         raise ValueError(f"a decode step reached Rime's launch its plan declines: {reason}")
     return splits
@@ -404,7 +403,7 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
 
 
 def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
+                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool,
                     spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
                     precision: str, band_width: int | None = None) -> str | None:
@@ -414,11 +413,12 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
     their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
     themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
-    reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`):
-    a kernel for these heads may take one of those forms and not another. None where it takes them."""
+    reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
+    and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
+    another. None where it takes them."""
     return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
-                            dtype, page_size, softcap, sinks, accurate, spans, sources, in_key, quantized,
-                            query_sinks, precision, band_width)
+                            dtype, page_size, softcap, sinks, generation.numerics().accurate, spans, sources,
+                            in_key, quantized, query_sinks, precision, band_width)
 
 
 @functools.lru_cache(maxsize=512)
@@ -428,7 +428,8 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
                      band_width: int | None) -> str | None:
     """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
-    reads. Two devices of one SM tag can admit different launches."""
+    reads, and by the run's forms (`accurate`) its launches state. Two devices of one SM tag can admit
+    different launches."""
     _, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype, page_size,
                              softcap=softcap, sinks=sinks, ids=False, accurate=accurate)
     if reason is not None:
@@ -457,7 +458,7 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                                        sources=owner if sources else None, scales=scales or None,
                                        value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
-        return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None, bias=bias,
+        return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
     with meshless():
@@ -488,16 +489,15 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     and its planner's probe alike."""
     from dew.nn.attention import products_precision
 
-    return _decoded(target_sm(), generation.numerics().accurate, query, cache, spans,
-                    reach=reach, sinks=sinks, bias=bias, softcap=softcap, scale=scale,
-                    precision=products_precision(query.dtype, precision))
+    return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
+                    scale=scale, precision=products_precision(query.dtype, precision))
 
 
-def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
-             *, sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
+def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
+             sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
              reach: jax.Array | None = None, bias: composites.Bias | None = None) -> jax.Array:
-    """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast,
-    their products at `precision`."""
+    """`decode`'s launches for `sm` (none for a host targeting no GPU), in the run's forms, their products at
+    `precision`."""
     held = spans.per_query()
     rows, queries, heads, head_dim = query.shape
     if held.lengths is not None:
@@ -512,9 +512,8 @@ def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites
     splits = 1 if sm is None else decode_splits(
         sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
-        ids=visible is not None and visible.query_ids is not None, accurate=accurate)
-    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "accurate": accurate,
-             "precision": precision}
+        ids=visible is not None and visible.query_ids is not None)
+    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision}
     if splits == 1:
         return composites.attention_decode_direct(query, cache, lengths, sinks=sinks, **given)[0]
     return composites.attention_decode_split(query, cache, lengths, splits=splits, sinks=sinks, **given)

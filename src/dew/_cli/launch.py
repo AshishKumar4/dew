@@ -77,8 +77,7 @@ SIGTERM and SIGKILL: time for `Trainer.fit` to reach the step every rank
 agrees on and write its checkpoint and data position. A scheduler's own
 grace, often shorter, still ends the pool, and a second signal stops it at
 once."""
-STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP")
-                     if hasattr(signal, name))
+STOP_SIGNALS = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
 """Lines of a failed rank's output printed again once the pool has stopped."""
 MEGASCALE_PORT = "8081"
 """The port slices of a multislice run meet on, the one Ray's TPU support uses."""

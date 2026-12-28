@@ -22,11 +22,13 @@ place, which would not be the GPU's program.
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 import jax
 
@@ -178,6 +180,24 @@ class Lowered(SystemExit):
         self.options = options
         self.kernels = kernel_report(routes, *(lowered for _, lowered in self.programs))
         _log.info("the step lowered for %s; its %s", self.generation, self.kernels.summary())
+
+    def write(self, directory: Path) -> list[Path]:
+        """Each of the step's programs as JAX hands it to its PJRT client, StableHLO bytecode with its CHLO
+        operations as lowered (a client legalizes them and serializes VHLO for a plugin), written to
+        `<directory>/<name>.mlirbc`, a name a host step's bodies call again numbered past its first
+        (`<name>-1.mlirbc`): what an offline compiler compiles for the target (`LowerFor.path`)."""
+        directory.mkdir(parents=True, exist_ok=True)
+        written, seen = [], Counter()
+        for name, lowered in self.programs:
+            module = lowered.compiler_ir("stablehlo")
+            assert module is not None, "a lowered program holds its StableHLO module"
+            held = io.BytesIO()
+            module.operation.write_bytecode(held)
+            again, seen[name] = seen[name], seen[name] + 1
+            path = directory / (f"{name}-{again}.mlirbc" if again else f"{name}.mlirbc")
+            path.write_bytes(held.getvalue())
+            written.append(path)
+        return written
 
     @property
     def lowered(self) -> jax.stages.Lowered:

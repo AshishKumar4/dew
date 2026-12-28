@@ -20,8 +20,8 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable
-from typing import NamedTuple, Protocol, runtime_checkable
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -30,7 +30,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.dtypes import float0
 
-from dew import _cache
+from dew import _cache, _facts
 from dew._records import scoped
 from dew.batch import sows_appended
 
@@ -63,28 +63,36 @@ from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
 from .layer_names import run_name
 from .loop_stopping import converted_with_avals
 
+if TYPE_CHECKING:
+    from .decoder_stack import Loop
+
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
 checkpoint over the pass keeps (`recomputed_pass`) in place of running its sub-blocks again before the
 reverse recomputes each one."""
 
-_RECOMPUTED = _cache.outside_pricing(
-    contextvars.ContextVar("dew.nn.backbones.spanned: a recomputed pass", default=False))
+_RECOMPUTED = _cache.read_as_fact(_cache.outside_pricing(
+    contextvars.ContextVar("dew.nn.backbones.spanned: a recomputed pass", default=False)))
 """Whether a loop's checkpoint over its pass (`recomputed_pass`) holds the span being traced: its reverse
-then recomputes each sub-block from the kept endpoints, whatever its run's rung keeps (`spanned_run`). Held
-in the trace's key and read by no kernel's price (`_cache.outside_pricing`), as
-`decoder_block._SCANNED_REMAT`."""
+then recomputes each sub-block from the kept endpoints, whatever its run's rung keeps (`spanned_run`). Read by
+no kernel's price (`_cache.outside_pricing`), and only as a fact (`in_recomputed_pass`), as
+`decoder_stages.LOOPED`: a marked span held with the facts it read that never asks (a kernel's, within a
+sub-block) keys alike inside and outside a recomputed pass, and is traced once for both."""
 
-def in_recomputed() -> contextlib.AbstractContextManager[None]:
-    """Mark the dynamic extent as inside a recomputed loop pass (`in_recomputed_pass`)."""
-    return scoped(_RECOMPUTED, value=True)
+@contextlib.contextmanager
+def in_recomputed() -> Iterator[None]:
+    """Within the block, a recomputed loop pass (`in_recomputed_pass`), its own answers of the fact kept from
+    the recordings around it (`_facts.answering`, as `decoder_stages.walking_a_loop`): a trace held around the
+    pass (a step's at the compile point) is taken again outside it, where its caller's answer is its own."""
+    with _facts.answering(in_recomputed_pass), scoped(_RECOMPUTED, value=True):
+        yield
 
 
 def recomputed_pass[**Given, Value](function: Callable[Given, Value],
                                     model: nn.Module | None = None) -> Callable[Given, Value]:
     """A loop's pass `function` (a Flax module function) checkpointed whole whatever the rung
     (`fixed_remat`), its backward recomputing it but for its spans' endpoints and sows
-    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `model`'s rung offloads residuals
+    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `model`'s rung keeps anything there
     (`offloads`), on the device otherwise: a pass kept nothing, and its backward ran every span's sub-blocks
     forward once more before each span's reverse recomputed them a sub-block at a time."""
     @functools.wraps(function)
@@ -100,16 +108,31 @@ def recomputed_pass[**Given, Value](function: Callable[Given, Value],
     return nn.remat(fixed_remat(recomputed), policy=kept)
 
 
+@runtime_checkable
+class LoopRematted(Rematted, Protocol):
+    """A module looping its passes under a remat policy (a decoder's): its loop says whether a training step
+    recomputes them (`Loop.checkpoints`), which a rung keeping them on the host asks (`offloads`)."""
+
+    loop: "Loop | None"
+
+
 def offloads(model: nn.Module) -> bool:
-    """Whether `model`'s rung offloads residuals to the host (`RematPolicy.offload`; a DiT's or a fallback's
-    remat choice names none), so a pass its loop recomputes offloads its spans' endpoints too
-    (`recomputed_pass`)."""
-    return isinstance(model, Rematted) and isinstance(model.remat, RematPolicy) and bool(model.remat.offload)
+    """Whether `model`'s rung keeps anything in host memory: residuals it offloads (`RematPolicy.offload`),
+    or, where its loop recomputes its passes (`Loop.checkpoints`), those passes
+    (`RematPolicy.spanned_offload`); a DiT's or a fallback's remat choice names neither. A pass its loop
+    recomputes then keeps its spans' endpoints there (`recomputed_pass`), and a cut window keeping one history
+    of its passes' endpoints each pass's inputs beside them (`loop_window._dedup_window_passes`)."""
+    if not (isinstance(model, Rematted) and isinstance(model.remat, RematPolicy)):
+        return False
+    passes = isinstance(model, LoopRematted) and model.loop is not None and model.loop.checkpoints
+    return bool(model.remat.offload) or (model.remat.spanned_offload and passes)
 
 
+@_facts.traced_fact
 def in_recomputed_pass() -> bool:
     """Whether a loop's checkpoint over its pass holds the run being traced (`recomputed_pass`), which keeps
-    a span's endpoints alone: a run there spans its sub-blocks whatever it reads (`spanned_run`)."""
+    a span's endpoints alone: a run there spans its sub-blocks whatever it reads (`spanned_run`). The state's
+    one reader (`_RECOMPUTED`)."""
     return _RECOMPUTED.get()
 
 
@@ -160,7 +183,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     # Outside a recomputed pass, each sub-block saves its own pullback (`saveable_args=False` suppresses
     # verbatim primal arguments such as `fixed` and the pre-split `finished` slots, which `_pulled` restores
     # from `endpoints` before invoking the pullback; row 16804, 17070).
-    pulled = not _RECOMPUTED.get()
+    pulled = not in_recomputed_pass()
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
     row_groups = (tuple(run.groups) if pulled and reading is not None and isinstance(run, _ChunkedStage)
                   else ())

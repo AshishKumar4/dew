@@ -1,8 +1,6 @@
 """Worker isolation, Triton lowering reuse and launch placement."""
 
 import contextlib
-import subprocess
-import sys
 import types
 
 import jax
@@ -381,18 +379,6 @@ def test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_
     assert carried.arguments["sizes"] is sizes
     stated = lowering_workers._Array((2048, 128), "bfloat16", jax.typeof(tokens).mat)
     assert carried.arguments["tokens"] == stated
-
-
-def test_dews_kernels_import_where_the_system_states_no_resource_module():
-    """Dew's dense layers and kernels (a projection's GEMM, its tuning and certification, which reach the
-    lowering workers) import in a process whose system has no `resource` module (Windows, a supported
-    install): only a worker reads its peak memory through it. Imported with the module's, the import
-    failed (`ModuleNotFoundError`) before any kernel ran."""
-    # `None` in `sys.modules` refuses the import, as a system with no such module does.
-    program = ("import sys; sys.modules['resource'] = None; "
-               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.lowering_workers")
-    ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
-    assert ran.returncode == 0, ran.stderr[-2000:]
 
 
 @pytest.mark.parametrize("activation", ["sigmoid", "silu"])

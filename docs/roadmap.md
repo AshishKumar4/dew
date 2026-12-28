@@ -8,24 +8,24 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964, 20653, 20654]
-- Performance measurements. [569, 1378, 20615]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20611, 20612, 20614, 20672, 20729, 20731, 20736, 20748, 20749]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20672, 20729, 20731, 20736, 20748, 20749, 20769]
 - P0 findings. [16706, 20045, 20046, 20063]
-- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645, 20742]
-- The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20609, 20689, 20728, 20732, 20753, 20758]
+- The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20689, 20728, 20732, 20753, 20758]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 20652]
+- Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
-- Model consumers fused through the template's hooks. [1376, 3422, 14084, 20651]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
-- P1 findings. [19588, 19665, 19759, 19773, 20044, 20191]
+- P1 findings. [19588, 19665, 19759, 19773, 20191]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
+- Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
@@ -37,10 +37,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Formats read and written. [871, 2548, 2534, 2535, 13744, 20766]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
+- Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
@@ -48,18 +48,17 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Serving and RL measured where users run them. [5568, 20610]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
+- Serving and RL measured where users run them. [5568]
 - Diffusion solvers on par with their sources under check 1. [13657]
 
 ## Data
 
 - P0 findings. [16800]
-- The saved data plan as recorded rules, one last version, and the resume modes. [20647, 20648, 20649]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
@@ -73,6 +72,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
+- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20742]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - algebra.md and the engine agree. [20618]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
@@ -88,11 +88,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20613]
 - P0 findings. [16588]
 - Final post18 native wheels and Python correction. [19945]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
 - P1 findings. [19771]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20641, 20761]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20641]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]

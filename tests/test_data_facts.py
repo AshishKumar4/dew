@@ -6,6 +6,9 @@ import dataclasses
 import itertools
 import json
 import threading
+from collections import defaultdict
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -374,7 +377,6 @@ def _pull_rows(stream, count: int) -> list[int]:
     return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
 
 
-
 def _plan_versions(saved: bytes, version: int | None = None):
     """The versions of the data plans a saved position holds (`Plan.record`'s, each the mapping of a plan's
     rules, manifest and version), found by those fields whatever other versions the position holds; given a
@@ -397,6 +399,116 @@ def _plan_versions(saved: bytes, version: int | None = None):
     for plan in plans:
         plan["version"] = version
     return json.dumps(state).encode()
+
+
+class WeightedLabel(NamedTuple):
+    label: int
+    weight: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Labels:
+    classes: dict
+    observer: object = dataclasses.field(default=None, compare=False)
+
+    def __call__(self, row):
+        choices = self.classes.get(1, ())
+        label = (choices.label if isinstance(choices, WeightedLabel)
+                 else sum(choices) if isinstance(choices, tuple) else choices[0])
+        return {"x": row["x"] + label}
+
+
+@dataclasses.dataclass(frozen=True)
+class BoundLabels:
+    step: Labels
+    reader: Callable = dataclasses.field(init=False, repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "reader", self.read)
+
+    def read(self, row):
+        return self.step(row)
+
+    def __call__(self, row):
+        return self.reader(row)
+
+
+@dataclasses.dataclass(frozen=True)
+class Filled:
+    values: Any
+
+    def __call__(self, row):
+        return {"x": row["x"] + self.values.filled()[0]}
+
+
+def _label_resume(step, same, first, changes):
+    from dew.data.plan import PlanChanged
+
+    def read(transform):
+        rows = Memory([{"x": i} for i in range(6)], identity="labels")
+        data = compile(rows.map(transform).batch(2), read="indexed", loading=Loading(workers=0),
+                       resume="exact")
+        return contextlib.closing(data.train(DataPartition()))
+
+    with read(step) as source:
+        assert _pull_rows(source, 1) == [first, first + 1]
+        position = source.get_state()
+    with read(same) as resumed:
+        resumed.set_state(position)
+        assert _pull_rows(resumed, 1) == [first + 2, first + 3]
+    for transform, other in changes:
+        with read(transform) as changed, read(transform) as same_change:
+            assert _pull_rows(changed, 1) == [other, other + 1]
+            same_change.set_state(changed.get_state())
+            assert _pull_rows(same_change, 1) == [other + 2, other + 3]
+            with pytest.raises(PlanChanged):
+                changed.set_state(position)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_a_generated_step_resumes_on_its_deciding_fields_including_keys_and_sequence_types(bound):
+    def labelled(classes, observer=None):
+        step = Labels(classes, observer)
+        return BoundLabels(step) if bound else step
+
+    _label_resume(labelled({1: (2, 5)}), labelled({1: (2, 5)}, lambda _: None), 7,
+                  [(labelled({"1": (2, 5)}), 0), (labelled({1: [2, 5]}), 2),
+                   (labelled({1: WeightedLabel(2, 5)}), 2)])
+
+
+@dataclasses.dataclass(frozen=True)
+class Offset:
+    reader: Callable
+
+    def __call__(self, row):
+        return {"x": row["x"] + self.reader(b"label")}
+
+
+def _offset():
+    return 7
+
+
+def test_a_bound_lookup_holds_its_table_and_its_missing_key_factory():
+    _label_resume(Offset({b"label": 0}.get), Offset({b"label": 0}.get), 0, [(Offset({b"label": 7}.get), 7)])
+    _label_resume(Offset(defaultdict(int).__getitem__), Offset(defaultdict(int).__getitem__), 0,
+                  [(Offset(defaultdict(_offset).__getitem__), 7)])
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_a_changed_mask_or_fill_changes_the_rows_and_refuses_exact_resume(captured):
+    import numpy as np
+
+    def label(mask, fill):
+        values = np.ma.array([7], mask=[mask], fill_value=fill)
+
+        def step(row):
+            return {"x": row["x"] + values.filled()[0]}
+
+        return step if captured else Filled(values)
+
+    _label_resume(label(mask=True, fill=3), label(mask=True, fill=3), 3,
+                  [(label(mask=False, fill=3), 7), (label(mask=True, fill=4), 4)])
+
 
 @pytest.mark.parametrize("read", ["streamed", "indexed"])
 def test_an_exact_resume_holds_a_steps_reached_code_and_random_key(read, tmp_path, monkeypatch):

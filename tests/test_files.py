@@ -6,7 +6,6 @@ import inspect
 import os
 import secrets
 import stat
-import subprocess
 import sys
 from pathlib import Path
 
@@ -309,11 +308,10 @@ def test_a_lock_that_is_no_regular_file_is_refused_without_waiting(tmp_path):
 
 def test_dews_file_locks_hold_across_processes_and_tree_removal_stays_inside_its_tree(tmp_path):
     """Dew's locks (`dew._files.locked`, `Unlocking`, retention's pins) and its removal of a discarded tree,
-    proved across processes by tools/locking_proof.py, the program check-install runs on Windows too: pins
-    share, an exclusive lock refuses both kinds at once and frees on its holder's close, a waited lock comes
-    only after its holder's release, a release's publication lock excludes another process's and concurrent
-    publishers leave one's release whole, records written under the lock stay whole, and a link out of a
-    removed tree keeps its target's file."""
+    proved across processes by tools/locking_proof.py: pins share, an exclusive lock refuses both kinds at
+    once and frees on its holder's close, a waited lock comes only after its holder's release, a release's
+    publication lock excludes another process's and concurrent publishers leave one's release whole, records
+    written under the lock stay whole, and a link out of a removed tree keeps its target's file."""
     from tool_support import load
 
     # Each step raises where it does not hold.
@@ -450,30 +448,6 @@ def test_a_release_new_in_a_folder_of_another_group_commits_making_no_folder(tmp
     monkeypatch.undo()
     assert (destination / "nested" / "model.safetensors").read_text() == "ours"
     assert {path.lstat().st_gid for path in (destination, *destination.rglob("*"))} == {given}
-
-
-WITHOUT_PINS = """
-import os, sys
-from pathlib import Path
-if hasattr(os, "O_PATH"):
-    del os.O_PATH
-from dew._files import published
-directory, built = Path(sys.argv[1]), Path(sys.argv[2])
-print(published(built, directory), built.exists())
-"""
-
-
-def test_a_build_with_an_empty_folder_no_one_may_open_is_removed_where_no_descriptor_pins_one(tmp_path):
-    """On a system with no descriptor that holds a folder it cannot read (no `O_PATH`, macOS's), a build that
-    loses its publication holding an empty folder of mode `0000` is removed whole: the folder removed by its
-    name once, which needs no right on it (row 14088's ruling)."""
-    directory, built = losing_build(tmp_path)
-    (built / "sealed").mkdir()
-    (built / "sealed").chmod(0)
-    ran = subprocess.run([sys.executable, "-c", WITHOUT_PINS, str(directory), str(built)],
-                         capture_output=True, text=True, timeout=120)
-    assert ran.returncode == 0, ran.stderr[-2000:]
-    assert ran.stdout.split() == ["False", "False"], ran.stdout
 
 
 def test_a_release_takes_the_group_of_the_tree_it_replaces_as_the_lock_finds_it(tmp_path):

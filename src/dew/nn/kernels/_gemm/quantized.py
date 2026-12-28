@@ -246,29 +246,6 @@ class QuantizedRows:
             hidden = rounded if self.activation is None else self.activation(*held, rounded)
         yield from codec(hidden.astype(self.out_dtype).astype(jnp.float32), *scale)
 
-    def fragment(self, rows, columns, inputs):
-        """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
-        from .hooks import column_local
-        from .locality import DenseProgram, RowProgram
-        if self.activation is None or column_local(self.activation):
-            # A declared column-local activation (a gated MLP's SwiGLU) computes any fragment of its own
-            # tiles as it is, so the codec stays column-local through its binding (`hooks.column_local`): a
-            # tcgen05 launch reads it out a narrower chunk (`pricing.hook_stagings`, the pin's 32 columns).
-            return self
-        scales = len(self.scale_axes) or int(self.tensor_scaled)
-        sides = inputs[1:len(inputs) - scales]
-        value = jax.ShapeDtypeStruct((rows, columns), self.out_dtype)
-        args = (*sides, value)
-        if any(a.shape != value.shape for a in args):
-            return None
-        act = DenseProgram(RowProgram(self.activation, args, ((0,1),)*len(args), 1))
-        return dataclasses.replace(self, activation=act)
-
-    def fits(self, shape):
-        from .locality import DenseProgram
-        return not shape[1] % self.unit and (not isinstance(self.activation, DenseProgram)
-                                             or self.activation.fits(shape))
-
 
 _ROWS_CODECS: dict[str, tuple[Callable, int]] = {
     "blockwise_fp8": (_blockwise_fp8_quantized, product_formats.SCALE_DEPTH),

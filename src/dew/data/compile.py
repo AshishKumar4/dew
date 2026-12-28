@@ -167,16 +167,7 @@ from dew.data.pipeline import (
     with_children,
     with_stores,
 )
-from dew.data.plan import (
-    RAMP_STEPS,
-    DataResume,
-    Plan,
-    StepIdentity,
-    described,
-    described_fingerprint,
-    fingerprint,
-    identified,
-)
+from dew.data.plan import RAMP_STEPS, DataResume, Plan, StepIdentity, described, fingerprint, identified
 from dew.data.readers import GRAIN, _CanonicalPass, _Host, _PerShare, _Statistics, statistics_of
 from dew.data.sources.base import (
     TOKENIZER_CONTRACT,
@@ -1132,7 +1123,7 @@ def _compiled(
 
     member_records = functools.partial(_member_manifests, train, build, host)
 
-    members = {key: described_fingerprint(value) for key, value in member_records().items()}
+    members = {key: fingerprint(value) for key, value in member_records().items()}
     plan = Plan(
         "global" if global_order else "per-share",
         _manifest({"sources": [source.fingerprint() for source in sources]}, sources,

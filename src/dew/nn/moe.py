@@ -172,9 +172,11 @@ class FixedRouters:
     balanced: set[tuple[str, ...]] = dataclasses.field(default_factory=set)
 
 
-_FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.outside_pricing(
-    contextvars.ContextVar("dew_fixed_routers", default=None))
-"""The open `fixed_routers` block's findings, None outside one."""
+_FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.collecting(_cache.outside_pricing(
+    contextvars.ContextVar("dew_fixed_routers", default=None)), "trained")
+"""The open `fixed_routers` block's findings, None outside one: a collection a trace adds its trained routers
+to (`_cache.collecting`), so a held span taken in another block adds the routers it found to that block's,
+as its trace did to its own (a span's report, `_differentiated`, runs as it traces, never as it is taken)."""
 
 
 _PASS_WEIGHTS: contextvars.ContextVar[RowWeights | None] = _cache.traced_ambient(contextvars.ContextVar(
@@ -273,9 +275,17 @@ def fixed_router(path: tuple[str, ...], params: jax.Array | Variables) -> None:
     """Report the router at module `path`, whose weight is fixed (`weighs_one`), to the open `fixed_routers`
     block, as trained where its trace differentiates `params`, the parameters its scores read
     (`_differentiated`)."""
+    if _FIXED.get() is not None:
+        _differentiated(functools.partial(_trained, tuple(path)), params)
+
+
+def _trained(path: tuple[str, ...]) -> None:
+    """Report the router at `path` to the block open where a trace differentiates it (`fixed_router`): read
+    as the report runs, so a span traced apart collects it apart and a block taking that span again
+    (`_cache.collecting`)."""
     found = _FIXED.get()
     if found is not None:
-        _differentiated(functools.partial(found.trained.append, tuple(path)), params)
+        found.trained.append(path)
 
 
 def balancing(routers: Iterable[tuple[str, ...]]) -> None:

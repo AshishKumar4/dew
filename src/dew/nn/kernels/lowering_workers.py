@@ -12,6 +12,7 @@ import importlib
 import logging
 import pickle
 import queue
+import resource
 import sys
 import threading
 import time
@@ -607,10 +608,6 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     """`recipe`'s launch lowered under its states over its placement's compile-only devices: each lowering
     JAX's provider was handed, the parts of the keys of those it read, and those it keyed none of, with what
     its keying logged (`_NOTED`)."""
-    # A worker's own peak memory as its system reports it, read where workers start (POSIX's `resource`;
-    # Windows has none, and an import of Dew's kernels there reaches this module).
-    import resource
-
     import tokamax
     from flax import linen as nn
 

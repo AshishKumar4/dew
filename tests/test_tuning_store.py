@@ -658,8 +658,6 @@ def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritt
     assert inventory(moved) != held
 
     import importlib
-    import platform
-    import sys
 
     import compile_records
 
@@ -678,14 +676,13 @@ def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritt
 
     # The library of Rime's that XLA's CUDA builds call names what they compile, and nothing where none is.
     assert _builds.rime_xla_digest() is None or _devices.cuda_plugin()
-    if sys.platform == "linux" and platform.machine() == "x86_64":
-        library = importlib.import_module("jax._src.lib.rime_xla").rime_xla_digest()
-        plugin, about = tmp_path / "jax_plugins/xla_cuda13", tmp_path / "jax_cuda13_pjrt-1.0.dist-info"
-        plugin.mkdir(parents=True)
-        about.mkdir()
-        (plugin / "__init__.py").touch()
-        (about / "METADATA").write_text("Metadata-Version: 2.1\nName: jax-cuda13-pjrt\nVersion: 1.0\n")
-        monkeypatch.syspath_prepend(tmp_path)
-        assert _builds.rime_xla_digest() == library != "none"
-        assert library[:16] in _cache.plugin_builds.__wrapped__()
-        assert library in compile_records.builds.__wrapped__()
+    library = importlib.import_module("jax._src.lib.rime_xla").rime_xla_digest()
+    plugin, about = tmp_path / "jax_plugins/xla_cuda13", tmp_path / "jax_cuda13_pjrt-1.0.dist-info"
+    plugin.mkdir(parents=True)
+    about.mkdir()
+    (plugin / "__init__.py").touch()
+    (about / "METADATA").write_text("Metadata-Version: 2.1\nName: jax-cuda13-pjrt\nVersion: 1.0\n")
+    monkeypatch.syspath_prepend(tmp_path)
+    assert _builds.rime_xla_digest() == library != "none"
+    assert library[:16] in _cache.plugin_builds.__wrapped__()
+    assert library in compile_records.builds.__wrapped__()

@@ -156,6 +156,17 @@ CUDA_LOWERINGS = ('cuda', *RIME_PLATFORMS)
 plugin's (`rime_cuda`), which compile the same programs (`on_cuda`)."""
 
 
+def cuda_lowering() -> str:
+    """The platform of `CUDA_LOWERINGS` a step lowered for a GPU this process need not have is lowered for
+    (`dew lower`'s check, `dew.training._candidates.lowered_for`): Rime's PJRT plugin's where it is this
+    process's default backend (`JAX_PLATFORMS=rime_cuda,...`), whose routes and composites the run's own
+    step there takes, else XLA's CUDA backend's."""
+    import jax
+
+    backend = jax.default_backend()
+    return backend if backend in RIME_PLATFORMS else 'cuda'
+
+
 def on_cuda[T](branch: T) -> dict[str, T]:
     """`branch` for each platform of `CUDA_LOWERINGS`, as `jax.lax.platform_dependent` takes branches by
     name: one branch, which JAX joins for both."""

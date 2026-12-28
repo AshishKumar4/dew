@@ -349,12 +349,13 @@ class Probe:
 
 def unplanned(probes: Sequence[Probe]) -> str:
     """Why no candidate fits: every candidate the plan compiled, and the closest, the most headroom, with its
-    numbers; where none read any, the last, which XLA refused."""
+    numbers; where none read any, the last, as its compiler refused it (`Probe.refusal`, its own words: XLA's
+    or a PJRT plugin's, a compile's limit or an allocation's)."""
     gib = 1024 ** 3
     known = [probe for probe in probes if probe.headroom is not None]
     closest = max(known, key=lambda probe: probe.headroom or 0) if known else probes[-1]
     if closest.headroom is None or closest.temp is None or closest.argument is None:
-        said = f"the last, {closest.named()}, XLA refused for memory"
+        said = f"the last, {closest.named()}, its compile refused ({closest.refusal})"
     else:
         placed = "" if closest.beside is None else (
             f" and {closest.beside / gib:.2f} GiB more beside them (outputs no donated argument holds, and "

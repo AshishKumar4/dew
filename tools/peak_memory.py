@@ -26,16 +26,21 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
+from typing import NamedTuple
 from pathlib import Path
 
 MEASURED = """
-import atexit, json, os, runpy, sys
+import atexit, importlib.util, json, os, runpy, sys
 from dew.telemetry.instrumentation import compilation_cache_counts, count_compilation_cache
 from dew.telemetry.compiles import Compiles
-stage, out, *argv = sys.argv[1:]
+stage, out, helper, *argv = sys.argv[1:]
 # The script's own directory first, as `python script.py` puts it, for the modules beside it.
 sys.path[0] = os.path.dirname(os.path.abspath(argv[0]))
-import peak_memory
+# The helper that asked, by its path, whatever tree the program measured imports its own from (a gate's head
+# measuring its base, tools/perf_gate.py).
+spec = importlib.util.spec_from_file_location("dew_peak_memory", helper)
+peak_memory = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(peak_memory)
 count_compilation_cache()
 needed = Compiles(None).__enter__()
 
@@ -44,7 +49,8 @@ def report():
     if stage == "measure":
         loaded = compilation_cache_counts().get("train/cache_hits", 0)
         with open(out, "w") as written:
-            json.dump({"compiled": needed.count - int(loaded), "peaks": peak_memory.local_peaks()}, written)
+            json.dump({"compiled": needed.count - int(loaded), "peaks": peak_memory.local_peaks(),
+                       "reserved": peak_memory.local_reserved()}, written)
 
 
 atexit.register(report)
@@ -68,9 +74,22 @@ class CompiledWhileMeasured(RuntimeError):
 
 def local_peaks() -> list[int | None]:
     """Each local device's allocator high-water (`peak_bytes_in_use`), or None where a device reports none."""
+    return _high_waters("peak_bytes_in_use")
+
+
+def local_reserved() -> list[int | None]:
+    """Each local device's high-water of what its client holds beside the arrays it hands out
+    (`peak_bytes_reserved`: Rime's PJRT plugin's workspace beside its pool, which `peak_bytes_in_use`
+    leaves out), or None where a device reports none. Beside `local_peaks`', the two summed bound the
+    device's simultaneous peak from above."""
+    return _high_waters("peak_bytes_reserved")
+
+
+def _high_waters(stat: str) -> list[int | None]:
+    """Each local device's `stat` among its memory statistics, None where it states none."""
     import jax
 
-    return [(device.memory_stats() or {}).get("peak_bytes_in_use") for device in jax.local_devices()]
+    return [(device.memory_stats() or {}).get(stat) for device in jax.local_devices()]
 
 
 def max_peak(peaks: Sequence[int | None] | None) -> int | None:
@@ -102,8 +121,21 @@ names one an arm, so each of its rounds' first runs loads what its first round c
 call's own, removed after it, where unset."""
 
 
+class HighWaters(NamedTuple):
+    """Each local device's high-waters over a measured run (`high_waters`): of the arrays its allocator
+    handed out (`local_peaks`), and of what its client holds beside them (`local_reserved`)."""
+
+    in_use: list[int | None]
+    reserved: list[int | None]
+
+
 def measured(argv: list[str]) -> list[int | None]:
-    """Each local device's high-water over `python <argv>`'s run, in a process that loaded every program
+    """Each local device's allocator high-water over `python <argv>`'s run (`high_waters`' `in_use`)."""
+    return high_waters(argv).in_use
+
+
+def high_waters(argv: list[str]) -> HighWaters:
+    """Each local device's high-waters over `python <argv>`'s run, in a process that loaded every program
     from the cache a first run of it filled, so compiled nothing; a `CalledProcessError` where either run
     fails, `CompiledWhileMeasured` where the second compiled. The cache is PEAK_CACHE's where it names one."""
     with tempfile.TemporaryDirectory(prefix="dew-peak-") as directory:
@@ -115,7 +147,8 @@ def measured(argv: list[str]) -> list[int | None]:
                        "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1"}
         out = Path(directory, "peaks.json")
         for stage in ("warm", "measure"):
-            done = subprocess.run([sys.executable, "-c", MEASURED, stage, str(out), *argv],
+            asking = os.path.abspath(__file__)
+            done = subprocess.run([sys.executable, "-c", MEASURED, stage, str(out), asking, *argv],
                                   env={**environment, PEAK_STAGE: stage}, capture_output=True, text=True)
             try:
                 done.check_returncode()
@@ -126,4 +159,4 @@ def measured(argv: list[str]) -> list[int | None]:
     if report["compiled"]:
         raise CompiledWhileMeasured(f"{' '.join(argv)}: {report['compiled']} programs compiled in its "
                                     "measured run, which the cache did not give it", report["compiled"])
-    return report["peaks"]
+    return HighWaters(report["peaks"], report["reserved"])
