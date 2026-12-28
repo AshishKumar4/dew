@@ -1506,7 +1506,7 @@ def _key_heads_checked(key_valid, heads: int) -> None:
     """Refuse a key validity of each query head's own (`[B, h, K]`) whose h is neither one nor the call's
     query `heads`, before any route or split: a mesh splitting the heads would hand each shard the whole
     validity beside its own heads, which would read other heads' keys as theirs."""
-    if jnp.ndim(key_valid) == 3 and jnp.shape(key_valid)[1] not in (1, heads):
+    if key_valid is not None and jnp.ndim(key_valid) == 3 and jnp.shape(key_valid)[1] not in (1, heads):
         raise ValueError(f"key_valid of shape {jnp.shape(key_valid)} holds {jnp.shape(key_valid)[1]} heads "
                          f"beside the call's {heads} query heads")
 
