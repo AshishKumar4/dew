@@ -1144,10 +1144,15 @@ def _interception() -> Hashable:
 
 @_facts.scoped_fact(_interception)
 def qwix_rule(op: str = "dot_general"):
-    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`), None where none matches:
-    the one read of the rules a quantized model's own layers make (`active_rule`), unmatched as matched,
-    which holds within Qwix's interception alone (`_interception`): a trace around a quantized model's call
-    (a `dew.jit` step) holds on what it reads itself, never on the rules the call's provider answers."""
+    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`) where Qwix intercepts this
+    thread's products (`_intercepting`), None elsewhere and where none matches: every quantized site's one
+    read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s layers, `_quantized`), alike under
+    Dew's quantization and a model Qwix quantizes directly, unmatched and unintercepted as matched. Its
+    answers hold within the scope they are read in (`_interception`): a value made outside Qwix's
+    interception holds on its None, asked again where one opens; a trace around a quantized model's call (a
+    `dew.jit` step) holds on what it reads itself, never on the rules the call's provider answers."""
+    if not _intercepting():
+        return None
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_current_rule(op)
@@ -1160,20 +1165,12 @@ def _intercepting() -> bool:
     return _intercepted() or (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE
 
 
-def active_rule(op: str = "dot_general"):
-    """Qwix's rule for `op` at the calling module where Qwix intercepts this thread's products
-    (`_intercepting`), None elsewhere and where none matches: every quantized site's one read of its rule
-    (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s layers, `_quantized`), alike under Dew's
-    quantization and a model Qwix quantizes directly."""
-    return qwix_rule(op) if _intercepting() else None
-
-
 def _quantized(function: Callable) -> bool:
     """Whether Qwix quantizes the contraction `function` at the module calling it: a rule of its matching an
-    op the contraction reaches where it intercepts (`active_rule`). Qwix owns the products it quantizes; a
+    op the contraction reaches where it intercepts (`qwix_rule`). Qwix owns the products it quantizes; a
     contraction no rule matches stays float, and Dew's sums govern it, so a quantized model's kept-in-float
     parts compute as the unquantized model's."""
-    return any(active_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
+    return any(qwix_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
 
 
 def _contraction(product: Callable, preferred_element_type) -> tuple | None:

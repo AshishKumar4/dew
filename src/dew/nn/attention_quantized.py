@@ -12,7 +12,7 @@ from dew._cache import unintercepted
 from dew._rime import composites
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
-from dew.nn.precision import active_rule, float32_einsum
+from dew.nn.precision import float32_einsum, qwix_rule
 
 from .attention_masks import KeySpans, by_key_head, dense
 from .attention_rime import rime_spans
@@ -21,8 +21,8 @@ from .attention_rime import rime_spans
 def owner():
     """Active Qwix `dot_general` rule at the calling module, or None: where Qwix intercepts the products,
     under Dew's quantization or a model Qwix quantizes directly, its rule read through its fact, a module it
-    leaves alone's None among its answers (`dew.nn.precision.active_rule`)."""
-    return active_rule()
+    leaves alone's None among its answers (`dew.nn.precision.qwix_rule`)."""
+    return qwix_rule()
 
 
 def quantizing():
