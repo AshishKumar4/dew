@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 
 
 def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, documents: jax.Array | None,
-           prologues: tuple[Hook, Hook] | None) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
+           prologues: tuple[Hook, Hook] | None, metadata: AttentionMetadata | None
+           ) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
     """The first pass's keys published under `name` where this call is a later pass's, beside the call's
     keys and prologues as both sources take them; else None, the call's keys and prologues as given, this
     first pass's call publishing its own: its keys and values as its kernel reads them, the key prologue its
@@ -35,12 +36,17 @@ def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, 
     keys take one rotation alone in the launch (normed before it), that rotation runs over both laid one
     after the other, each at its own angles; where their prologues stand apart (one call's keys rotated, the
     other's to be, as a call's route takes them; a norm's weight of each call's own), each source's keys
-    take their own prologue before it, the queries' still the launch's."""
+    take their own prologue before it, the queries' still the launch's. A first pass publishes its keys'
+    validity as its call states it (`PassKV.valid`: its tokens' own and the keys its coordinates `metadata`
+    hide), which a later pass reads of the first source beside its own call's."""
     own = None if prologues is None or prologues[1].fn is None else prologues[1]
     if name not in kv_store:
         rows, length = key.shape[:2]
+        hidden = None if metadata is None or metadata.key_valid is None else jnp.asarray(metadata.key_valid,
+                                                                                         bool)
         kv_store[name] = PassKV(key, value, jnp.broadcast_to(jnp.asarray(places, jnp.int32), (rows, length)),
-                                None if documents is None else jnp.asarray(documents), own)
+                                None if documents is None else jnp.asarray(documents), own,
+                                _both_valid(real_tokens(metadata, documents), hidden))
         return None, key, prologues
     shared: PassKV = kv_store[name]
     first = shared.prologue
@@ -56,6 +62,12 @@ def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, 
         shared.keys, first.fn, first.sides))
     key = key if own is None else prologued(key, own.fn, own.sides)
     return shared, key, None if prologues is None else (prologues[0], NO_HOOK)
+
+
+def _both_valid(one: jax.Array | None, other: jax.Array | None) -> jax.Array | None:
+    """Two validities `[B, S]` of one set of keys together, a key valid where both hold it; None where
+    neither restricts."""
+    return other if one is None else one if other is None else one & other
 
 
 def _laid_after(early: jax.Array, own: jax.Array) -> jax.Array:
@@ -158,22 +170,25 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
                                axis=-2)
     ids = None if documents is None else CrossDocuments(documents, jnp.concatenate(
         [documents if shared.documents is None else shared.documents, documents], axis=-1))
-    return laid._replace(runs=both, documents=ids, sources=first,
-                         valid=None if valid is None else jnp.concatenate([valid, valid], axis=-1))
+    first_valid = _both_valid(shared.valid, valid)
+    return laid._replace(runs=both, documents=ids, sources=first, valid=None if first_valid is None else (
+        jnp.concatenate([first_valid, jnp.ones_like(first_valid) if valid is None else valid], axis=-1)))
 
 
-def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
+def windowed(seen: jax.Array, width: int, real: jax.Array | None, first: jax.Array | None) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
     query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys of its causal prefix as it shows
     them, its own of its last `width + 1` real tokens up to its own, counted as `sources` counts them (the
     tokens' validity `real`, `counted`; by index where every slot is real), never by the places a caller's
-    mask states, whatever later keys groups or a caller's mask show it."""
+    mask states, whatever later keys groups or a caller's mask show it; the first pass's keys its own call
+    hid (`first`, `PassKV.valid`) none."""
     queries, keys = seen.shape[-2], seen.shape[-1]
     index = jnp.arange(keys, dtype=jnp.int32)
     prefix = (index[:queries, None] >= index[None, :])[None, None]
     held = index[None] if real is None else counted(jnp.broadcast_to(real, (seen.shape[0], keys)))
     near = (held[:, :queries, None] - held[:, None, :] <= width)[:, None]
-    return jnp.concatenate([seen & prefix, seen & prefix & near], axis=-1)
+    early = seen & prefix if first is None else seen & prefix & first[:, None, None, :]
+    return jnp.concatenate([early, seen & prefix & near], axis=-1)
 
 
 def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
@@ -202,7 +217,7 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
         laid = joined(shared, masking.key, masking.value, masking.key_places)
         return masking._replace(
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, width, real), documents=None, max_segments=None, valid=None,
+            mask=windowed(seen, width, real, shared.valid), documents=None, max_segments=None, valid=None,
             runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))

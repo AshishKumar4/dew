@@ -51,6 +51,10 @@ class PassKV(NamedTuple):
     prologue: Hook | None = None
     """The key prologue the launch applies to the keys (their norm and rotation at their own angles), where
     the call's route leaves it to the launch; None where they arrive as read."""
+    valid: jax.Array | None = None
+    """Each key's validity `[B, S]` as the first pass's call states it (its tokens' own, `real_tokens`, and
+    the keys it hides, `AttentionMetadata.key_valid`): what a later pass reads of the first source beside its
+    own call's restrictions; None where every key is valid."""
 
 
 @dataclasses.dataclass(frozen=True)
