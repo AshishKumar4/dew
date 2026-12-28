@@ -221,6 +221,21 @@ ONE_DTYPE = _one_dtype()
 """`_one_dtype` of a kernel a call names or the selector takes alike."""
 
 
+def _value_width(kind: str = 'capability') -> _Need:
+    """A fused kernel's need of values no wider than the query (`attention._fused_attention`, which pads a
+    narrower value out to the query's one head width, `widen_value_heads`): a wider value would have its
+    logits scaled by the padded width. A call of wider values takes a route keeping them (Rime's launch
+    where its planner takes them, `BLOCKWISE`, the reference)."""
+    return _Need('value_width', lambda case: case.value_dim <= case.head_dim,
+                 lambda case: f"the values are {case.value_dim} wide, past the query's {case.head_dim}, the "
+                              "one head width the kernel scales its logits by",
+                 row=INHERENT, kind=kind)
+
+
+VALUE_WIDTH = _value_width()
+"""`_value_width` of a kernel a call names or the selector takes alike."""
+
+
 def _flash_built() -> bool:
     """Whether the installed FlashAttention wheel holds code for the GPU a call lowers for
     (`generation.lowering_generation`, as `flash_target` tells the wheel; `flash_built_for` its
@@ -247,6 +262,7 @@ FLASH_SUPPORTS = (
     _Need('dtype', lambda case: case.dtype in SIXTEEN_BIT, lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
     ONE_DTYPE,
+    VALUE_WIDTH,
     _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= _flash_widest(),
                 lambda case: f"the heads are {case.head_dim} wide, past the {_flash_widest()} its "
                              "backward takes here", row=INHERENT),
@@ -299,6 +315,7 @@ CUDNN_SUPPORTS = (
     _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
     ONE_DTYPE,
+    VALUE_WIDTH,
     _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= cudnn_max_head_dim(),
                 lambda case: f"the heads are {case.head_dim} wide, past the {cudnn_max_head_dim()} it "
                              "tiles here", row=INHERENT),
@@ -338,6 +355,7 @@ TRITON_SUPPORTS = (
     _Need('capability', lambda case: generation.cuda_at_least(8, 0), "tokamax's Triton kernel needs sm80",
                 row=INHERENT),
     ONE_DTYPE,
+    VALUE_WIDTH,
     _Need('dtype', lambda case: case.dtype in SIXTEEN_BIT,
                 lambda case: f"the query is {case.dtype}, where it was measured on bf16 and fp16 alone",
                 row='measured: tokamax Triton attention (docs/performance.md)', kind='measured'),
@@ -389,6 +407,7 @@ TPU_SUPPORTS = (
     TPU_BACKEND,
     NATIVE_FLOAT16,
     ONE_DTYPE,
+    VALUE_WIDTH,
     _Need('bias', lambda case: not case.bias or case.separable_bias,
           "splash takes no bias; flash adds a dense one beside the scores, which XLA's attention adds alike",
           row=INHERENT, kind='measured'),
@@ -434,6 +453,7 @@ XLA_SUPPORTS = (
     _Need('dropout', lambda case: not case.dropout, "jax.nn's attention takes no probability dropout",
           row=INHERENT, kind='handoff'),
     _one_dtype('handoff'),
+    _value_width('handoff'),
     _Need('wide_cpu', lambda case: not (wide_cpu_arithmetic() and generation.backend() == 'cpu'),
           "a CPU under Dew's wide arithmetic (`WIDE_CPU_ARITHMETIC`) sums fp32 products in float64 "
           "(`precision.accumulated`), where jax.nn's attention sums them in fp32: its reference path keeps "
@@ -657,26 +677,21 @@ def primal_alone(kernel: str) -> tuple[str, str] | None:
     return None
 
 
-MEASURED_AHEAD = {'sm80': FLASH}
-"""Each GPU generation's best attention reference where Rime's launches are measured behind it natively, the
-call's default where it takes the call (BIBLE: the best reference the default until Rime's is not slower):
-an A100's FlashAttention-2, 2.8 to 4.7 times faster forward and backward in bf16 at five training shapes
-(row 21025; receipts rime-against-triton-attention-a100)."""
-
-
 def _attention_preferred(case: AttentionCase) -> str:
-    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU the
-    reference Rime is measured behind there where it takes the call (`MEASURED_AHEAD`), else Rime's, its
-    launches the default until measured against the references natively (row 20185); on another host Rime's
-    meaning where XLA's dense step would not fit, else XLA's."""
+    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU before
+    sm90 (its `mma.sync` generations) FlashAttention-2 where it takes the call, the best reference Rime's
+    launches are measured behind there (an A100's: bf16 forward and backward at five training shapes, Rime's
+    4.4 to 7.5 times its device time; row 21025, Rime's to close), else Rime's, its launches the default
+    until measured against the references natively (row 20185); on another host Rime's meaning where XLA's
+    dense step would not fit, else XLA's."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
     if backend == 'tpu' and _flash_case(case):
         return 'tpu'
     if backend == 'gpu':
-        ahead = MEASURED_AHEAD.get(generation.device_generation())
-        return ahead.name if ahead is not None and ahead.refused(case) is None else RIME.name
+        behind = not generation.cuda_at_least(9, 0) and FLASH.refused(case) is None
+        return FLASH.name if behind else RIME.name
     if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
