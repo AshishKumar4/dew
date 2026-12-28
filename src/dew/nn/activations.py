@@ -120,9 +120,9 @@ def logistic(x: jax.Array) -> jax.Array:
     Dew's on one whose is not, a v5e's) and a true division: a backend's logistic is no part of it, a v5e's
     approximate even at HIGHEST. Every silu (`silu`), gelu (`gelu_tanh`), sigmoid and softplus's derivative
     (`precision.softplus`) of Dew's reads it; a kernel's body, which differentiates nothing, its arithmetic
-    (`precision.logistic_value`). Its slope is the numerics' in force where it is called
-    (`tangents.numerics`), wherever the rule runs: a scan's or a checkpoint's body is differentiated past the
-    scope it was traced in."""
+    (`precision.logistic_value`). Its slope is the numerics' in force where it is called, wherever the rule
+    runs (`dew.nn.derivatives._InContext`): a scan's or a checkpoint's body is differentiated past the scope
+    it was traced in."""
     return _bound_logistic(x)
 
 

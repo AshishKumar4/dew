@@ -721,18 +721,12 @@ def bind(statement: Statement, realization: Realization) -> Callable:
             realization.value, lambda *arguments: scheduled(*arguments[-2])[law.operand],
             nondiff_argnums=fixed))
     if statement.derived is not None:
-        from dew.nn.derived.tangents import derived_rule, numerics
+        from dew.nn.derived.tangents import derived_rule
 
-        # The numerics in force where the value is called its first static argument, its rule run under them
-        # wherever it runs (`derived_rule`'s): a scan's or a checkpoint's body is traced in the scope a call
-        # is written in and differentiated past it, where a rule reading the numerics when it ran took the
-        # default slope under an accurate scope.
+        # The rule runs under the numerics its call stood in, as every declared rule does (`_InContext`): a
+        # scan's or a checkpoint's body is differentiated past the scope its call is written in.
         def value(*arguments):
             return declared(*arguments)
-
-        def at_policy(chosen: str, *arguments):
-            del chosen
-            return realization.value(*arguments)
 
         derived = derived_rule(value, statement.derived, layout=realization.layout, axes=realization.axes)
 
@@ -741,14 +735,9 @@ def bind(statement: Statement, realization: Realization) -> Callable:
             return derived(*static, primals, scheduled(*tangents))
 
         declared = contracted("test_every_derived_tangent_holds_its_bound_orders")(
-            declared_tangent(_tangent_kind(statement, realization), at_policy, tangent,
-                             nondiff_argnums=(0, *(index + 1 for index in fixed)), rule_kind=Algebra()))
-
-        @functools.wraps(realization.value)
-        def bound_at(*arguments):
-            return declared(numerics(), *arguments)
-
-        return bound_at
+            declared_tangent(_tangent_kind(statement, realization), realization.value, tangent,
+                             nondiff_argnums=fixed, rule_kind=Algebra()))
+        return declared
     meaning = statement.meaning
     if meaning is None:
         raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning")

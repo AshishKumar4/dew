@@ -284,7 +284,8 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
     """A declared derivative whose rule alone reads a fact (a projection's role) takes the answer its call
     stood in (`derivatives._call_context`): a marked span calling it holds a program for each answer, each
     traced once and taken again at every later call under it, and a call inside a checkpoint's or a loop's
-    body setting its own role, whose rule JAX traces after the body's block has closed, takes the body's."""
+    body setting its own role, whose rule JAX traces after the body's block has closed, takes the body's,
+    while a marked span taking that derivative holds a program for each role it reads itself."""
     from dew import _cache
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
@@ -317,12 +318,29 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
         with projection_role("mlp"):
             return doubled(x)
 
+    def taking(staged):
+        # A held span reading the role itself and taking a deferred derivative whose rule runs under the
+        # body's role: keyed on its own answer, never on the one the rule's restored context gave.
+        def taken(x):
+            jax.monitoring.record_event("/test/span", body="taken")
+            return (7.0 if _cache.PROJECTION_ROLE.value == "mlp" else 11.0) * x + jax.jvp(
+                staged, (x,), (direction,))[1]
+
+        return derivatives.marked(Algebra(), taken)
+
     for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda held, _: (held, body(held)), x,
                                                                  length=1)[1][0]):
         with projection_role("router"):
             tangent = jax.jvp(staged, (x,), (direction,))[1]
         np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), 2.0, np.float32))
-    assert traces() == {}
+        assert traces() == {}
+        held = taking(staged)
+        for role, value, traced in (("router", 13.0, {"taken": 1}), ("mlp", 9.0, {"taken": 1}),
+                                    ("router", 13.0, {}), ("mlp", 9.0, {})):
+            with projection_role(role):
+                made = jax.jit(lambda x: held(x))(x)
+            np.testing.assert_array_equal(np.asarray(made), np.full((4,), value, np.float32))
+            assert traces() == traced, role
 
 
 @pytest.mark.mesh(devices=2)
