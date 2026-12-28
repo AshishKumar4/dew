@@ -476,13 +476,13 @@ def _looped(window: int | None, *, layers: int = 2, causal: bool = True, **loop)
 
 
 def _first_passs_keys_joined(window: int, *, cut: bool):
-    """Intercept every attention call of the decoder but each layer's first with the dense two-source
-    oracle (`_joined`'s), chosen by what the call is, not by the field under test: the layer's first
-    pass's input and the later pass's laid one after the other under one pairwise mask, the first half's
-    keys read by the second half's queries over their causal prefix and the second half's over the last
+    """Intercept every attention call of the decoder but each layer's first with the dense two-source oracle
+    (`_joined`'s), chosen by what the call is, not by the field under test: the layer's first pass's input and
+    the later pass's laid one after the other, each at its own places, under one pairwise mask, the first
+    half's keys read by the second half's queries over their causal prefix and the second half's over the last
     `window + 1` tokens, the layer's own weights, its own parameters' plain attention; the second half's
-    output. Where `cut`, the first pass's input carries no gradient. Its layers run unrolled, each holding
-    its first pass's input by its path."""
+    output. Where `cut`, the first pass's input carries no gradient. Its layers run unrolled, each holding its
+    first pass's input by its path."""
     first, inside = {}, []
 
     def joined(call, args, kwargs, context):
@@ -498,8 +498,11 @@ def _first_passs_keys_joined(window: int, *, cut: bool):
         causal = index[:, None] >= index[None, :]
         near = causal & (index[:, None] - index[None, :] <= window)
         mask = np.block([[causal, np.zeros_like(causal)], [causal, near]])
+        # Each half its own document, so each token's place is its own (`counted_places`), its mask the
+        # caller's alone (a call's pairwise mask reads no documents).
         places = jnp.broadcast_to(jnp.asarray(np.concatenate([index, index])), (rows, 2 * length))
-        metadata = AttentionMetadata(coordinates=coordinates(positions=places),
+        halves = jnp.broadcast_to(jnp.asarray(np.repeat([1, 2], length)), (rows, 2 * length))
+        metadata = AttentionMetadata(coordinates=coordinates(segments=halves, positions=places),
                                      pairwise_mask=jnp.broadcast_to(jnp.asarray(mask), (rows, *mask.shape)))
         own = dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None)
         laid = jnp.concatenate([first[layer.path], x], axis=1)
