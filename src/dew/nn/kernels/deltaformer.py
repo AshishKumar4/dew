@@ -82,7 +82,7 @@ def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK
     causal = (spans(length, length, batch, causal=True) if starts is None else
               KeySpans(first, jnp.broadcast_to(tokens + 1, first.shape), None, None, keys=length,
                        reached=(-1, 0)))
-    out, _ = _attend(q[:, :length], k[:, :length], corrected, causal, scale=scale, rounded=True)
+    out, _ = _attend(q[:, :length], k[:, :length], corrected, causal, scale=scale, rounded=dtype == work)
     return out.astype(dtype)
 
 

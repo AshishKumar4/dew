@@ -1,6 +1,7 @@
 """Float-range and nested-derivative contracts of attention seams (harness: `tests/contract_support.py`)."""
 
 
+import contextlib
 import dataclasses
 import functools
 
@@ -18,7 +19,14 @@ from contract_support import (
     normal_draw,
 )
 from flax import linen as nn
-from reference_error import FEWEST_SEEDS, assert_as_exact, assert_within_roundings, dew_path, with_gradients
+from reference_error import (
+    FEWEST_SEEDS,
+    as_given,
+    assert_as_exact,
+    assert_within_roundings,
+    dew_path,
+    with_gradients,
+)
 
 from dew.mesh import DEFAULT_RULES
 from dew.nn import attention, attention_kernels, attention_masks, attention_quantized, kv_cache
@@ -222,6 +230,103 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
     # Every logit is zero. A zero fill therefore gives exactly the unmasked scores.
     for actual, expected in zip(run(causal=True), run(causal=False), strict=True):
         np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back():
+    """An int8 Qwix model's call on Rime's quantized launch with a key validity of each query head's own
+    (`[B, H, K]`): each head's output and query gradient are the head's own validity's, shared by every
+    head, in its straight-through pullback as in its forward (`attention_masks.by_key_head`)."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value, valid):
+            return attention.scaled_dot_product_attention(query, key, value, implementation="rime",
+                                                          key_valid=valid)
+
+    model = Quantization(dtype="int8").apply(Model())
+    keys = jax.random.split(jax.random.key(20806), 3)
+    query = jax.random.normal(keys[0], (1, 64, 4, 64), jnp.bfloat16)
+    key, value = (jax.random.normal(each, (1, 64, 2, 64), jnp.bfloat16) for each in keys[1:])
+    at = jnp.arange(64)
+    valid = (at % 4 == jnp.arange(4)[:, None]) | (at < 8)
+    variables = model.init(jax.random.key(0), query, key, value, valid[None])
+
+    def pulled(valid):
+        def loss(query):
+            out = model.apply(variables, query, key, value, valid)
+            return jnp.sum(jnp.asarray(out, jnp.float32) ** 2), out
+
+        (_, out), d_query = jax.value_and_grad(loss, has_aux=True)(query)
+        return out, d_query
+
+    out, d_query = jax.jit(pulled)(valid[None])
+    for head in range(4):
+        alone, d_alone = jax.jit(pulled)(valid[None, head])
+        np.testing.assert_array_equal(out[:, :, head], alone[:, :, head], strict=True)
+        np.testing.assert_array_equal(d_query[:, :, head], d_alone[:, :, head], strict=True)
+
+
+@pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
+                                      pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
+def test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequence_exchange(exchange):
+    """A key validity of each query head's own (`[B, H, K]`) splits with its queries' rows and heads through
+    either sequence exchange (`attention_parallel._id_entries`): the call on a sequence mesh is on par with
+    it on one device, forward and back. The all-to-all exchanges four query heads over two sequence shards;
+    the gather takes six, which tensor times sequence does not divide, its rows and heads split."""
+    from dew.nn.attention_parallel import exchanges_heads
+    from dew.training import MeshSpec
+
+    axes, heads = ({"sequence": 2}, 4) if exchange == "all-to-all" else (
+        {"fsdp": 2, "tensor": 2, "sequence": 2}, 6)
+    rows = axes.get("fsdp", 1)
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        query = jax.random.normal(keys[0], (rows, 64, heads, 64), jnp.bfloat16)
+        key, value = (jax.random.normal(each, (rows, 64, 2, 64), jnp.bfloat16) for each in keys[1:3])
+        valid = jax.random.bernoulli(keys[3], 0.5, (rows, heads, 64)).at[..., 0].set(True)
+        return query, key, value, valid, jax.random.normal(keys[4], query.shape, jnp.bfloat16)
+
+    def pulled(implementation):
+        def run(query, key, value, valid, cotangent):
+            return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+                q, k, v, causal=True, key_valid=valid, implementation=implementation))(query, key, value,
+                                                                                     cotangent)
+        return run
+
+    traced = jax.jit(pulled("rime"))
+
+    def on_the_mesh(*arguments):
+        # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
+        with jax.set_mesh(mesh):
+            return traced(*arguments)
+
+    with jax.set_mesh(mesh):
+        query, key, *_ = draw(0)
+        assert exchanges_heads(query, key, 2, masked=True) is (exchange == "all-to-all")
+    assert_as_exact(as_given(on_the_mesh), jax.jit(pulled("rime")), draw,
+                    f"each query head's key validity through the {exchange}", seeds=FEWEST_SEEDS,
+                    truth_fn=pulled("reference"))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axes", [{}, {"tensor": 2}, {"sequence": 2}])
+def test_a_key_validity_of_other_heads_than_the_calls_is_refused_wherever_it_runs(axes):
+    """Two heads' key validity `[B, 2, K]` beside four query heads holds no head of its own for half of
+    them: the call refuses it before any route or split (`attention._key_heads_checked`), on one device as
+    on a mesh splitting the heads over tensor or the sequence, rather than read the two heads' masks on
+    every shard's heads."""
+    from dew.training import MeshSpec
+
+    query, key = jnp.zeros((1, 64, 4, 64), jnp.bfloat16), jnp.zeros((1, 64, 2, 64), jnp.bfloat16)
+    valid = jnp.ones((1, 2, 64), bool)
+    placed = jax.set_mesh(MeshSpec(**axes).build(jax.devices()[:2])) if axes else contextlib.nullcontext()
+    with placed, pytest.raises(ValueError):
+        jax.eval_shape(lambda: attention.scaled_dot_product_attention(
+            query, key, key, causal=True, key_valid=valid, implementation="rime"))
 
 
 def _gated_attention(implementation, cos, sin, **options):
@@ -569,6 +674,19 @@ def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, 
     assert all(each.get("window_size") == 7 and not each.get("spans") for each in stated), stated
     assert not any(each.get("output_dtype") for each in stated), stated
     assert [each.get("output_dtype") for each in alone] == [None if inner == "accurate" else "bf16"], alone
+
+
+def test_a_call_of_wider_values_than_its_queries_keeps_its_output_and_value_gradient_wide():
+    """bf16 queries and keys over fp32 values: the call returns the values' dtype, which its queries' is
+    not, so Rime's launch stores no narrow output and its backward takes the cotangent as it arrives
+    (`attend`'s `rounded`). A query whose window holds its own key alone reads that key's value whole,
+    1 + 2^-10, and the value's gradient is its cotangent, each of which bf16 rounds to 1."""
+    query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
+    value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
+    out, pull = jax.vjp(lambda value: attention.scaled_dot_product_attention(
+        query, key, value, causal=True, sliding_window=1, implementation="rime"), value)
+    np.testing.assert_array_equal(out, value, strict=True)
+    np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 
 
 def _doubled(tile, positions):

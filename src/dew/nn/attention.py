@@ -726,7 +726,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                                        dropout=dropping, sinks=sinks, softcap=softcap,
                                        value_dim=value.shape[-1] if keyed else None, gate=launched_gate,
                                        precision=products_precision(query.dtype, precision),
-                                       rounded=gate is None or launched_gate is not None, **fused)
+                                       rounded=(gate is None or launched_gate is not None)
+                                       and value.dtype == query.dtype, **fused)
         if gate is not None and launched_gate is None:
             out = output_hooked_rows(out, gate.fn, gate.sides)
         return out.astype(value.dtype)
@@ -1405,6 +1406,7 @@ def _scaled_dot_product_attention_body(
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False):
     value, in_key = _value_of(key, value)
+    _key_heads_checked(key_valid, query.shape[-2])
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     shards = sequence_shards()
@@ -1498,6 +1500,15 @@ def _filled_bits(mask, key_runs, fill: float | None, queries: int, keys: int):
         return mask, key_runs
     packed = visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=key_runs)
     return (packed if mask is None else jnp.logical_and(mask, packed)), None
+
+
+def _key_heads_checked(key_valid, heads: int) -> None:
+    """Refuse a key validity of each query head's own (`[B, h, K]`) whose h is neither one nor the call's
+    query `heads`, before any route or split: a mesh splitting the heads would hand each shard the whole
+    validity beside its own heads, which would read other heads' keys as theirs."""
+    if key_valid is not None and jnp.ndim(key_valid) == 3 and jnp.shape(key_valid)[1] not in (1, heads):
+        raise ValueError(f"key_valid of shape {jnp.shape(key_valid)} holds {jnp.shape(key_valid)[1]} heads "
+                         f"beside the call's {heads} query heads")
 
 
 def _fill_of(mask_fill, shards: int) -> float | None:

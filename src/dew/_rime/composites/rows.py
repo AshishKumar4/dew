@@ -1192,10 +1192,11 @@ def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
     scan takes `(b + addend) * input_scale` as its term, the offset in an affine scan.
     The shared [rows, tokens] mask zeroes that term on the way in, or in reverse the
     returned value alone, preserving the carry to all earlier tokens. Its tiles take `threads_per_block`
-    threads, Rime's scan default where None, the one count its launch and its meaning read.
+    threads, Rime's scan default where None or 0 (as Rime's plan reads 0), the one count its launch and its
+    meaning read.
     """
     extra = [x for x in (addend, zero_mask) if x is not None]
-    threads = SCHEMA["scan_default_threads"] if threads_per_block is None else threads_per_block
+    threads = threads_per_block or SCHEMA["scan_default_threads"]
     return _emit(
         "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest, *extra,
         op=op, exclusive=exclusive, reverse=reverse, emit_chunk_totals=emit_chunk_totals,
