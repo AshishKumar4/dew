@@ -1086,40 +1086,110 @@ def test_an_adapter_over_a_loaded_tasks_periodic_store_reads_each_positions_pack
                     truth_fn=_trained_under(wide, frozen, "plain"))
 
 
+def _merged(adapter: Adapter, base: nn.Module, frozen):
+    """The logits `base` computes over `adapter`'s base `frozen` with its factors (the call's `params`)
+    merged in (`Adapter.merge`): an adapted call's reference that reads no adapter of its own."""
+    def run(params, tokens):
+        return base.apply(adapter.merge({**adapter.variables, FROZEN: frozen, "params": params}), tokens)
+    return run
+
+
+def _decodes_as_merged(model, lora_spec: LoRA, tree, store, label: str) -> None:
+    """`lora_spec` over `store` (a staged form of `tree`) decodes a prompt from its cache under the plain
+    layer scan as the base merged with its factors (drawn nonzero, `_drawn_factors`) computes it, the truth
+    merging in float64 over the frozen tree widened, so it repeats no rounding of the merge."""
+    from model_support import float64_twin
+    from reference_error import FEWEST_SEEDS
+
+    from dew.nn.kernels import generation
+
+    plain, staged = (lora_spec.apply(model, held, key=0) for held in (tree, store))
+    frozen = staged.variables[FROZEN]
+    draw = _drawn_factors(plain)
+
+    def decoded(params, tokens):
+        with generation.chosen(layer_scan="plain"):
+            variables = {**staged.variables, FROZEN: frozen, "params": params}
+            cache = staged.model.apply(variables, tokens.shape[0], method="init_cache", mutable=["cache"])[1]
+            return staged.model.apply({**variables, **cache}, tokens, decode=True, mutable=["cache"])[0]
+
+    assert_as_exact(decoded, dew_path(_merged(plain, model, plain.variables[FROZEN])),
+                    lambda seed: draw(seed)[:2], label, seeds=FEWEST_SEEDS,
+                    truth_fn=_merged(plain, float64_twin(model), widened(plain.variables[FROZEN])))
+
+
 def test_an_adapter_over_a_loaded_tasks_periodic_store_decodes_through_its_factors():
     """An adapter over a loaded task's packed periodic store decodes a prompt from its cache under the plain
     layer scan as the base merged with its factors computes it: the cache, held a layer at a time, leaves
     each position's packed group found where the run holds it (row 20859: the cache hid the run's positions
     from the split, and the packed `qkv_proj` served the base)."""
-    from model_support import float64_twin
-    from reference_error import FEWEST_SEEDS
-
     from dew.nn.kernels import generation
     from dew.nn.projections import packed_owned, staged_owned
 
     model, tree = _hybrid()
     with generation.chosen(layer_scan="scanned"):
         store = staged_owned(model, packed_owned(model, jax.tree.map(jnp.copy, tree)))
+    _decodes_as_merged(model, LoRA(rank=2, modules=("q_proj",)), tree, store,
+                       "an adapter decoding over a loaded task's periodic store")
+
+
+def test_an_adapter_of_one_layer_over_a_staged_dex_store_decodes_through_its_factors():
+    """An adapter of one layer's queries over a staged store whose differential extension stacks its
+    constants for its later layers alone (`constants/stages/layers_2_3`) decodes from its cache as the base
+    merged with its factors computes it: the adapted run, cut onto its layers in each collection stacking
+    it, leaves the constants as they are (row 20877: the cut looked for the run in every collection and
+    raised where one stacked it nowhere)."""
+    from dew.nn.dex import DifferentialExtension
+    from dew.nn.kernels import generation
+    from dew.nn.projections import staged_owned
+    from dew.registry import models
+
+    model = models.build("causal_transformer", vocab_size=64, emb_features=32, num_layers=4, num_heads=4,
+                         num_kv_heads=2, mlp_features=64, max_seq_len=16).with_dex(
+        DifferentialExtension(((2, (0,)), (3, (0,)))))
+    tree = nn.unbox(model.init(jax.random.key(0), jnp.zeros((2, 8), jnp.int32)))
+    with generation.chosen(layer_scan="scanned"):
+        store = staged_owned(model, jax.tree.map(jnp.copy, tree))
+    _decodes_as_merged(model, LoRA(rank=2, modules=("layers_0.self_attn.q_proj",)), tree, store,
+                       "an adapter of one layer decoding over a staged DEX store")
+
+
+def test_an_adapter_over_a_packed_two_stage_store_trains_as_over_its_unpacked_one():
+    """An adapter of the queries over a store stacked for two pipeline stages, its projections packed before
+    (`packed_owned`), computes its logits and its factors' gradients as over the unpacked two-stage store,
+    and its logits as the base merged with its factors: each stage's run holds its packed group where the
+    parameters' keys name it (`layer_names.held_at`: layers 1 and 2 at `stages/layers_0`, layer 0 ahead
+    of the stages) (row 20878: global layer indices read against the stage-local run names left the run
+    packed, both its layers' adapters bypassed)."""
+    from model_support import float64_twin
+    from reference_error import FEWEST_SEEDS
+
+    from dew.nn.backbones.layer_names import staged_runs
+    from dew.nn.projections import packed_owned
+
+    model = _hybrid(3)[0].clone(first_attention_norm=False)
+    tree = nn.unbox(model.init(jax.random.key(0), jnp.zeros((2, 8), jnp.int32)))
+
+    def two_stages(held):
+        return staged_runs(model.stage_sites(held, 2), held)
+
     lora_spec = LoRA(rank=2, modules=("q_proj",))
-    plain, packed = (lora_spec.apply(model, held, key=0) for held in (tree, store))
-    frozen = packed.variables[FROZEN]
+    plain, packed = (lora_spec.apply(model, two_stages(held), key=0)
+                     for held in (tree, packed_owned(model, jax.tree.map(jnp.copy, tree))))
+    wide = lora_spec.apply(float64_twin(model), two_stages(tree), key=0).model
+    frozen = plain.variables[FROZEN]
+    assert_as_exact(_trained_under(packed.model, packed.variables[FROZEN], "plain"),
+                    dew_path(_trained_under(plain.model, frozen, "plain")), _drawn_factors(plain),
+                    "an adapter over a packed two-stage store", seeds=FEWEST_SEEDS,
+                    truth_fn=_trained_under(wide, frozen, "plain"))
+
+    def adapted(params, tokens):
+        return packed.model.apply({**packed.variables, "params": params}, tokens)
+
     draw = _drawn_factors(plain)
-
-    def decoded(params, tokens):
-        with generation.chosen(layer_scan="plain"):
-            variables = {FROZEN: frozen, "params": params}
-            cache = packed.model.apply(variables, tokens.shape[0], method="init_cache", mutable=["cache"])[1]
-            return packed.model.apply({**variables, **cache}, tokens, decode=True, mutable=["cache"])[0]
-
-    def merged(base: nn.Module, base_frozen):
-        def run(params, tokens):
-            return base.apply(plain.merge({FROZEN: base_frozen, "params": params}), tokens)
-        return run
-
-    # The truth merges in float64 over the frozen tree widened, so it repeats no rounding of the merge.
-    assert_as_exact(decoded, dew_path(merged(model, plain.variables[FROZEN])), lambda seed: draw(seed)[:2],
-                    "an adapter decoding over a loaded task's periodic store", seeds=FEWEST_SEEDS,
-                    truth_fn=merged(float64_twin(model), widened(plain.variables[FROZEN])))
+    assert_as_exact(adapted, dew_path(_merged(plain, model, frozen)), lambda seed: draw(seed)[:2],
+                    "a packed two-stage store's adapted logits", seeds=FEWEST_SEEDS,
+                    truth_fn=_merged(plain, float64_twin(model), widened(frozen)))
 
 
 def test_an_adapter_reads_its_targets_through_a_host_banked_run_as_through_a_resident_one():
