@@ -17,6 +17,7 @@ import collections
 import concurrent.futures.thread
 import contextlib
 import contextvars
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -899,21 +900,114 @@ def interrupts_held() -> Iterator[None]:
     `with` is taken so too (`_BEGINNING`, a rung record's `_WRITING_HELD`): from Python 3.14 the statement
     calls the lock's `__enter__` as a call, past which Python runs a signal's handler before the block's exit
     is armed, and an interrupt landing there leaves the lock held for ever. A block inside another keeps what
-    arrives for the outer one, whose handler it holds."""
-    interrupting = (signal.getsignal(signal.SIGINT)
-                    if threading.current_thread() is threading.main_thread() else None)
-    if not callable(interrupting):
+    arrives for the outer one, the holds' one handler (`_Interrupts`) routing it."""
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
-    arrived: list[types.FrameType | None] = []
-    signal.signal(signal.SIGINT, lambda _, frame: arrived.append(frame))
+    standing = signal.getsignal(signal.SIGINT)
+    if isinstance(standing, _Interrupts):
+        interrupts, outermost = standing, False
+    elif callable(standing):
+        # One handler for every hold, the outermost's: an inner hold, and a block it lets interrupts into
+        # (`interrupts_let`), only switches what it does, never the handler itself.
+        interrupts, outermost = _Interrupts(standing), True
+    else:
+        yield
+        return
+    hold = _Hold()
     try:
+        interrupts.holds.append(hold)
+        if outermost:
+            signal.signal(signal.SIGINT, interrupts)
         yield
     finally:
-        # One handler put back: an interrupt landing past it is its own, raised there.
-        signal.signal(signal.SIGINT, interrupting)
-        if arrived:
-            interrupting(signal.SIGINT, arrived[0])
+        try:
+            if outermost:
+                # The program's handler put back while this hold still keeps what arrives: CPython runs one
+                # pending as a handler changes by the handler it replaces, which keeps it here. Put back, the
+                # holds' handler is held by this call alone, and the program's handler by it, however the
+                # rest of this ends.
+                signal.signal(signal.SIGINT, interrupts.program)
+        finally:
+            if hold in interrupts.holds:
+                interrupts.holds.remove(hold)
+        # Handed on past the hold: to the enclosing one, or to the program's handler, back in its place.
+        if hold.arrived:
+            (interrupts.program if outermost else interrupts)(signal.SIGINT, hold.arrived[0])
+
+
+@contextlib.contextmanager
+def interrupts_let() -> Iterator[None]:
+    """Within a block the innermost hold encloses (`interrupts_held`), interrupts land as they would outside
+    it, handed to the handler the holds set aside, what arrived before it among them as the block begins,
+    and held again as the block ends, however it ends: the hold's one handler switched, never swapped. So an
+    operation that owns what it begins (a build's drain, `StepCompiler.steps_kept_after` of
+    `dew.training.compiler`) holds interrupts from before it begins anything and lets them in for its work
+    alone: one lands in the work, or past the drain, never between, where it would leave the work to the
+    next operation's drain."""
+    main = threading.current_thread() is threading.main_thread()
+    standing = signal.getsignal(signal.SIGINT) if main else None
+    if not isinstance(standing, _Interrupts) or not standing.holds:
+        yield
+        return
+    hold = standing.holds[-1]
+    hold.forwarding = True
+    try:
+        if hold.arrived:
+            frame = hold.arrived[0]
+            hold.arrived.clear()
+            standing.program(signal.SIGINT, frame)
+        yield
+    finally:
+        hold.forwarding = False
+
+
+class _Interrupts:
+    """SIGINT's handler while any hold stands (`interrupts_held`), the holds' own, owning the program's
+    handler it stands in for and the holds, the innermost last: an interrupt is kept by the innermost hold,
+    or handed to the program's handler where the innermost lets them in (`interrupts_let`). Nothing else
+    holds it, so the program's handler is let go with it once put back."""
+
+    def __init__(self, program: Callable[[int, types.FrameType | None], None]):
+        self.program = program
+        self.holds: list[_Hold] = []
+
+    def __call__(self, number: int, frame: types.FrameType | None) -> None:
+        if self.holds and not self.holds[-1].forwarding:
+            self.holds[-1].arrived.append(frame)
+        else:
+            self.program(number, frame)
+
+
+@dataclasses.dataclass(eq=False)
+class _Hold:
+    """An interrupt hold of the main thread's (`interrupts_held`): the frames the interrupts it kept arrived
+    in, and whether a block within it lets them in (`interrupts_let`)."""
+
+    arrived: list[types.FrameType | None] = dataclasses.field(default_factory=list)
+    forwarding: bool = False
+
+
+def outcome[T](future: concurrent.futures.Future[T]) -> T:
+    """`future`'s result once it has ended (`ended`), read with interrupts held (`interrupts_held`): reading
+    takes the future's condition by a `with` statement, which from Python 3.14 an interrupt can leave
+    taken."""
+    ended(future)
+    with interrupts_held():
+        return future.result()
+
+
+def ended(future: concurrent.futures.Future) -> None:
+    """Wait for `future` to end on a lock its end lets go, an interrupt landing in the wait as in any other,
+    never as it takes the future's condition: `concurrent.futures.wait` and `Future.result` take it before the
+    statement that lets it go is armed (`_AcquireFutures.__enter__`, and from Python 3.14 a `with`), so one
+    landing there leaves it taken, and the thread that would end the future, the process's end with it,
+    waits for ever. Its callback is registered with interrupts held (`interrupts_held`), for the same."""
+    gate = threading.Lock()
+    gate.acquire()
+    with interrupts_held():
+        future.add_done_callback(lambda _: gate.release())
+    gate.acquire()
 
 
 _BEGINNING = threading.Lock()
