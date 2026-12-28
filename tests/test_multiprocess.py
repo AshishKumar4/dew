@@ -72,6 +72,7 @@ CLOCKED = 17
 one global order a last global batch of one row, which one share holds and the other does not."""
 
 LOG_WRITER = Path(__file__).with_name("log_writer_worker.py")
+INTERRUPTED = Path(__file__).with_name("interrupted_worker.py")
 
 
 def dumped_params(out: Path, suffix: str = ".npz") -> dict:
@@ -1393,7 +1394,9 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, w
 def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote(tmp_path, mode):
     """A local restore preserves supplied arrays and reads the same progress and late score on every
     rank as the persistent step, including after a replica replaced a missing local copy; a local write
-    alone at a scored step's number reads none of that score (`retried`)."""
+    alone at a scored step's number reads none of that score (`retried`). Where one rank's own part of a
+    restore fails (`lone_restore_failures`), both raise where it is agreed, before the read or the exchange
+    they make together (row 20965's review: the other went on into it alone)."""
     reports = run_pool(mode, tmp_path / "out", 2, name="made", run_dir=tmp_path / "run", fsdp_size=2,
                        local_dir=tmp_path / "local")
     for report in reports:
@@ -2063,6 +2066,28 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
 
 
 @pytest.mark.distributed
+def test_an_interrupt_at_each_point_of_one_ranks_part_of_a_pools_read_leaves_no_peer_waiting(tmp_path):
+    """An interrupt landing on one rank at each point of a read two ranks make together past each one's own
+    part (`_coordination.admitting`) ends the call on both: wherever it lands, either both join the read, the
+    interrupted rank raising once it has, or neither does, the peer hearing it at their agreement (row
+    20965's review: one landing as the rank agreed spent its word unsaid, one landing past it left the peer in
+    the read alone, and one landing between a round's two barriers left the peer at the second). Where the
+    peer's own part fails at the agreement the interrupt lands around, both end there, neither meeting the
+    other's failure again at the next."""
+    first, second = run_pool("admitted_read", tmp_path / "pool", 2, devices=1, script=INTERRUPTED)
+    assert len(first["swept"]) == len(second["swept"]) > 2, (first, second)
+    for landing, (peer, own, *joined) in enumerate(zip(first["swept"], second["swept"], first["joined"],
+                                                       second["joined"], strict=True)):
+        assert own in ("read", "KeyboardInterrupt"), (landing, second)
+        assert joined == [peer == "read"] * 2 and peer in ("read", "PeerFailure"), (landing, first, second)
+    assert set(first["failed"]) == {"OSError"}, first
+    assert set(second["failed"]) == {"PeerFailure", "KeyboardInterrupt"}, second
+    assert not first["failed_joined"] and not second["failed_joined"]
+    assert first["swept"][-1] == second["swept"][-1] == "read"
+    assert {"read", "PeerFailure"} <= set(first["swept"]), first
+
+
+@pytest.mark.distributed
 def test_a_pools_lowering_publishes_only_what_every_rank_lowered_to_the_path_every_rank_named(tmp_path):
     """A pool's lowering for a target (`published_lowering`, `dew lower`'s): a path one rank alone names is
     refused on both ranks before either lowers; a lowering one rank's interrupt ends is published by none,
@@ -2073,7 +2098,7 @@ def test_a_pools_lowering_publishes_only_what_every_rank_lowered_to_the_path_eve
     call on every rank, published by all or by none: its path holds the programs where its peer published
     (row 20867's review: one landing between the lowering and its agreement, or past it, left the peer
     waiting at the next agreement)."""
-    reports = run_pool("lowering_export", tmp_path / "pool", 2, devices=1, timeout=600)
+    reports = run_pool("lowering_export", tmp_path / "pool", 2, devices=1, timeout=600, script=INTERRUPTED)
     assert all(report["stated"] not in ("published", "returned") for report in reports), reports
     assert [report["interrupted"] for report in reports] == ["PeerCancelled", "KeyboardInterrupt"], reports
     assert [report["agreed"] for report in reports] == ["published"] * 2, reports
