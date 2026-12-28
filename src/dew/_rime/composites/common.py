@@ -33,15 +33,12 @@ type CompositeOut = jax.Array | tuple[jax.Array, ...]
 _log = logging.getLogger(__name__)
 
 SCHEMA = _rime.xla_composite_schema()
-"""Rime's composite wire facts (`rime.xla_composite_schema`), the one statement of each: its version, its
-dtype tags, a scan's default threads and items each, a recurrence chunk's dimension quantum and attention
-dropout's hash domain and threshold scale. Dew reads them here and states none of its own."""
+"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`), the one statement of each
+wire fact: each composite's attributes, the version, the dtype tags, a scan's default threads and items each,
+a recurrence chunk's dimension quantum and attention dropout's hash domain and threshold scale. Dew reads
+them here and states none of its own."""
 
 COMPOSITE_VERSION: int = SCHEMA["version"]
-
-SCHEMA = _rime.xla_composite_schema()
-"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`): each one's attributes among
-it, which Dew reads here rather than stating its own."""
 
 FORMED: frozenset[str] = frozenset(
     name for name, composite in SCHEMA["composites"].items()
