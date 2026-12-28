@@ -653,6 +653,14 @@ def test_a_staged_runs_state_saved_outside_its_trainer_holds_its_layers_and_resu
     for mine, theirs in zip(jax.tree.leaves((again.variables, again.opt_state, again.ema)),
                             jax.tree.leaves((whole.variables, whole.opt_state, whole.ema)), strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+    # The rows a restore reads are its own: each given up as its stage's are stacked, whatever the program
+    # makes of its buffer, so no stage holds its layers twice (row 21013).
+    rows = resumed._staging.saved(placed).variables
+    layers = [leaf for name, layer in rows["params"].items() if name.startswith("layers_")
+              for leaf in jax.tree.leaves(layer)]
+    stacked = resumed._staging.restored(rows)
+    assert layers and all(leaf.is_deleted() for leaf in layers)
+    jax.tree.map(np.testing.assert_array_equal, stacked, placed.variables)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

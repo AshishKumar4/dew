@@ -26,7 +26,7 @@ import itertools
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
@@ -816,22 +816,24 @@ def placed_stack(rows: Sequence[jax.Array], sharding: NamedSharding,
 def owned_stack(rows: Sequence[jax.Array], sharding: NamedSharding, shape: tuple[int, ...], *,
                 donated: bool = False) -> jax.Array:
     """`rows`, each on the devices that hold its part of the bank `sharding` places alone (`owned_row`, or a
-    checkpoint's read onto its stage's), stacked into that bank, its leading axes `shape`: each block its
-    first axis is split into, a stage's rows, stacked on that block's devices by one program (`restack`), and
-    the blocks' pieces made one array, their buffers its shards. No device holds another block's rows: a row
-    laid on the whole mesh, the split dropped, took every stage's memory for each stage's rows (row 20834).
-    Rows `donated`, the caller's alone, give their buffers up to it; any other's stay its own."""
+    checkpoint's read onto its stage's), stacked into that bank, its leading axes `shape`: each block those
+    are split into (`_blocks`), a stage's rows, stacked on that block's devices by one program (`restack`),
+    and the blocks' pieces made one array, their buffers its shards. No device holds another block's rows: a
+    row laid on the whole mesh, the split dropped, took every stage's memory for each stage's rows (row
+    20834). Rows `donated`, the caller's alone, are given up as each block is stacked, whichever of their
+    buffers its piece takes; any other's stay its own."""
+    from dew.distributed.host import released
     from dew.nn.sharding import prefix_whole
 
-    first = _leading_axes(sharding, shape)[0]
-    blocks = math.prod(sharding.mesh.shape[axis] for axis in first)
-    count, leading = len(rows) // blocks, (shape[0] // blocks, *shape[1:])
     # On a block's devices, outside the caller's mesh, which refuses an array on devices it holds not.
     with jax.set_mesh(None):
         pieces = []
-        for at in range(0, len(rows), count):
-            piece = prefix_whole(_owned_placement(at, sharding, shape, sharding.memory_kind), len(shape))
-            pieces.append(restack(piece, donated=donated)(list(rows[at:at + count]), leading=leading))
+        for numbers in _blocks(sharding, shape):
+            first, held = int(numbers.flat[0]), [rows[number] for number in numbers.flat]
+            piece = prefix_whole(_owned_placement(first, sharding, shape, sharding.memory_kind), len(shape))
+            pieces.append(restack(piece, donated=donated)(held, leading=numbers.shape))
+            if donated:
+                released(held)
     # A process on none of the bank's devices holds none of its shards, whose dtype it states (row 10780).
     return jax.make_array_from_single_device_arrays(
         (*shape, *rows[0].shape), sharding,
@@ -879,6 +881,17 @@ def _owned_placement(number: int, target: NamedSharding, shape: tuple[int, ...],
             devices = np.take(devices, [at], axis=mesh.axis_names.index(axis))
     owning = Mesh(devices, mesh.axis_names, axis_types=mesh.axis_types)
     return drop_leading(NamedSharding(owning, target.spec), len(shape), memory_kind=memory_kind)
+
+
+def _blocks(target: NamedSharding, shape: tuple[int, ...]) -> Iterator[np.ndarray]:
+    """The numbers of the rows in each block a bank's leading axes, `shape`, are split into at `target`, in
+    the bank's order and the block's own leading shape: the rows the same devices hold. Cut along the first
+    axis alone, a block took rows the second axis splits onto other devices (row 21012)."""
+    numbers = np.arange(math.prod(shape)).reshape(shape)
+    splits = [math.prod(target.mesh.shape[axis] for axis in axes) for axes in _leading_axes(target, shape)]
+    for block in np.ndindex(*splits):
+        yield numbers[tuple(slice(at * size // split, (at + 1) * size // split)
+                            for at, size, split in zip(block, shape, splits, strict=True))]
 
 
 def _leading_axes(target: NamedSharding, shape: tuple[int, ...]) -> list[tuple[str, ...]]:
