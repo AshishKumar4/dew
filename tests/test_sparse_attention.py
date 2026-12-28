@@ -572,8 +572,10 @@ def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width
 def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334: a
     launch took 64 query rows a head, 63 of them masked), compiled for an A100 and a B200: its one Rime launch
-    stages the shared bytes the launch of 16 queries does (an mma.sync tile's rows), fewer than the launch of
-    64 queries, and as many over a paged cache's windows, read through each row's table to its live ones."""
+    stages no more shared bytes than the launch of 16 queries (its heads packed into one query's stage) and
+    fewer than the launch of 64 queries, a prefill's; over a paged cache's windows, read through each row's
+    table to its live ones, at least as many as over dense windows (its table's tile beside them) and still
+    fewer than the prefill's."""
     def staged(target, queries, **shape) -> int:
         launches, (binary,) = _indexer_scores_compiled(target, queries, **shape)
         assert launches == ["rime.indexer_scores"], launches
@@ -581,8 +583,8 @@ def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
 
     for target in ("sm80", "sm100"):
         one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
-        assert one == tile < whole, (target, one, tile, whole)
-        assert staged(target, 1, paged=True) == one, target
+        paged = staged(target, 1, paged=True)
+        assert one <= tile < whole and one <= paged < whole, (target, one, tile, whole, paged)
 
 
 @COMPILES_ON_CPU
