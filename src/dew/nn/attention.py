@@ -718,8 +718,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             keyed = in_key and _values_kept(launched, value.shape[-1])
             fused = {"prologue": launched.prologue, "key_angles": launched.key_angles,
                      "key_rope": launched.key_rope, "scale": query.shape[-1] ** -0.5 * launched.factor}
-        # Rime's launch gates its output (`_rime_gate`); any other declared entrywise hook its output takes
-        # past it, once, as the decode's and the quantized launch's do.
+        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
         launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
                          else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
