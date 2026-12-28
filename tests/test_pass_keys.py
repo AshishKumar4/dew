@@ -294,15 +294,22 @@ def _later_under_cudnn(later: AttentionMetadata | None):
     return taken
 
 
-def test_a_later_pass_naming_cudnn_is_refused_its_two_sources_runs_never_routed_elsewhere():
+def test_a_call_naming_cudnn_over_runs_of_keys_runs_them_on_cudnn_as_the_mask_they_mean():
     """A later pass over its two sources' runs within a run naming cuDNN keeps the request
-    (`pass_keys.sourced`), which cuDNN reads none of: refused by that requirement (`key_runs`), never handed
-    to another kernel as a route of its own."""
-    from dew.nn.kernels.selection import KernelRefused
+    (`pass_keys.sourced`), as a bf16 call naming cuDNN over runs of its keys does: cuDNN, reading no runs,
+    takes them as the mask they mean, its dense bias (`attention._attention_kernel`), as it takes a caller's
+    mask, so each is routed to cuDNN on an H100, never refused (`key_runs`: a preference an automatic route
+    keeps) nor handed to another kernel."""
+    from dew.nn.kernels.selection import Unlowerable
 
-    with pytest.raises(KernelRefused) as refused:
-        _later_under_cudnn(None)
-    assert refused.value.first.code == "key_runs", refused.value
+    taken = _later_under_cudnn(None)
+    assert taken and set(taken) == {"cudnn"}, taken
+    query, key, value, runs, documents, _ = _sourced(0, rows=1)
+    typed = [jax.ShapeDtypeStruct(each.shape, jnp.bfloat16) for each in (query, key, value)]
+    with generation.assumed("sm90"), pytest.raises(Unlowerable) as named:
+        jax.eval_shape(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, key_runs=runs, segment_ids=documents, implementation="cudnn"), *typed)
+    assert named.value.kernel == "cudnn", named.value
 
 
 def test_a_later_pass_under_a_callers_mask_naming_cudnn_runs_its_mask_on_cudnn():
@@ -335,6 +342,105 @@ def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_so
 
     assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(_joined(_layer(0)))),
                     _drawn(variables), "a later pass under bidirectional blocks", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("blocks", [False, True], ids=["its runs", "bidirectional blocks"])
+def test_a_later_pass_reads_its_first_passs_keys_within_the_documents_each_pass_packed(blocks):
+    """A later pass whose first pass packed its row otherwise (documents [1, 2, 2, 2] beside its own
+    [1, 1, 2, 2]): a first-pass key is read within its query's document as each pass packed it, the call's
+    documents and the key's own (`PassKV.documents`), on the later pass's runs (`pass_keys.sources`) and
+    under bidirectional blocks (`pass_keys.windowed`) alike, so its second query reads none of its first
+    pass's second document, computing and differentiating as the dense oracle over both passes."""
+    first_ids, later_ids = np.array([[1, 2, 2, 2]]), np.array([[1, 1, 2, 2]])
+    length = first_ids.shape[1]
+    ctx = MixerContext(emb_features=FEATURES, num_heads=4, num_kv_heads=2, head_dim=16,
+                       max_seq_len=2 * length, pass_kv=NAME, pass_kv_window=1)
+    layer = CausalSelfAttention(ctx=ctx, bidirectional_blocks=blocks)
+    plain = CausalSelfAttention(ctx=dataclasses.replace(ctx, pass_kv=None, pass_kv_window=None))
+    variables = layer.init(jax.random.key(0), jnp.zeros((1, length, FEATURES)))
+
+    def call(ids, store):
+        tokens = coordinates(segments=jnp.asarray(ids), positions=jnp.asarray(_places(ids)))
+        return MixerCall(metadata=AttentionMetadata(
+            coordinates=tokens, block_groups=jnp.asarray([[1, 1, 2, 2]]) if blocks else None), kv_store=store)
+
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, call(first_ids, store))
+        return layer.apply(variables, later, call(later_ids, store))
+
+    def within(queries, keys):
+        return (queries[:, :, None] == keys[:, None, :]) & (queries[:, :, None] != 0)
+
+    index = np.arange(length)
+    prefix = index[:, None] >= index[None, :]
+    own = prefix & within(later_ids, later_ids)
+    early, near = own & within(later_ids, first_ids), own & (index[:, None] - index[None, :] <= 1)
+    alone = prefix & within(first_ids, first_ids)
+    mask = np.concatenate([np.concatenate([alone, np.zeros_like(alone)], -1),
+                           np.concatenate([early, near], -1)], axis=1)
+    places = np.concatenate([_places(first_ids), _places(later_ids)], 1)
+    laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(places)),
+                             pairwise_mask=jnp.asarray(mask), rotary_positions=jnp.asarray(places))
+
+    def joined(variables, first, later):
+        both = jnp.concatenate([first, later], axis=1)
+        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:]
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        drawn = jax.tree.map(lambda leaf, at: jax.random.normal(at, leaf.shape, leaf.dtype) * 0.2,
+                             variables, _keyed(variables, keys[0]))
+        first, later, cotangent = (jax.random.normal(at, (1, length, FEATURES)) for at in keys[1:])
+        return drawn, first, later, cotangent
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(joined)), draw,
+                    "a later pass over a first pass packed otherwise", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_later_passs_windows_search_whole_rows_on_an_explicit_sequence_mesh():
+    """A later pass of a window of two over packed rows, the second ending in padding (`SEGMENTS`), its
+    tokens and their coordinates split over an Explicit sequence axis of two as a step lays them: its
+    windows count each row's real tokens back along the whole row (`layout.counted_back`: the row whole on
+    each device, the result placed back as the counts lay), where JAX refused a search of the split counts,
+    so the mixer computes and differentiates as on one device."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import MESH_AXES
+    from dew.training import MeshSpec
+
+    layer = _layer(2)
+    variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    mesh = MeshSpec(sequence=2, explicit=MESH_AXES).build(jax.devices()[:2])
+    segments, places = jnp.asarray(SEGMENTS), jnp.asarray(_places(SEGMENTS))
+
+    @jax.jit
+    def pulled(variables, first, later, segments, places, cotangent):
+        call = MixerCall(metadata=AttentionMetadata(coordinates=coordinates(segments=segments,
+                                                                            positions=places)))
+
+        def passes(variables, first, later):
+            store = {}
+            layer.apply(variables, first, dataclasses.replace(call, kv_store=store))
+            return layer.apply(variables, later, dataclasses.replace(call, kv_store=store))
+
+        return with_gradients(passes)(variables, first, later, cotangent)
+
+    def on_the_mesh(variables, first, later, cotangent):
+        # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
+        with jax.set_mesh(mesh):
+            tokens = NamedSharding(mesh, PartitionSpec(None, "sequence", None))
+            rows = NamedSharding(mesh, PartitionSpec(None, "sequence"))
+            first, later, cotangent = (jax.device_put(each, tokens) for each in (first, later, cotangent))
+            return pulled(variables, first, later, jax.device_put(segments, rows),
+                          jax.device_put(places, rows), cotangent)
+
+    def alone(variables, first, later, cotangent):
+        return pulled(variables, first, later, segments, places, cotangent)
+
+    assert_as_exact(as_given(on_the_mesh), alone, _drawn(variables),
+                    "a later pass's windows on an Explicit sequence mesh", seeds=FEWEST_SEEDS)
 
 
 def _keyed(tree, key):
