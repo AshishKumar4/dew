@@ -19,7 +19,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20689, 20728, 20732, 20753, 20758, 20847, 20962, 20979, 20980, 20998]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829, 20959, 20978]
 - Cached and block visibility on the template's spans. [245]
-- Low-precision and decode-size GEMMs. [483, 4518, 20652]
+- Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378, 20982]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 5284, 5285]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
