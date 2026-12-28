@@ -192,12 +192,12 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
     if table is None:
         held = (rows(keys, key_lanes),)
     elif key_lanes:
-        # Each lane's pool a group of the lanes' (`whole_pool_table`, its entries int32 first: a narrow
-        # table's lane bases past its range): an entry naming none of its own lane's pages (negative, or its
-        # pool's size and past) past every page, never the next lane's.
+        # Each lane's pool a group of the lanes' (`whole_pool_table`, in int32 whatever the table's width):
+        # an entry naming none of its own lane's pages (negative, or its pool's size and past) past every
+        # page, never the next lane's.
         pages = keys.shape[1]
         held = (keys.reshape(lanes * pages, *keys.shape[2:]),
-                whole_pool_table(rows(table.astype(jnp.int32), table_lanes), lanes * pages, lanes))
+                whole_pool_table(rows(table, table_lanes), lanes * pages, lanes))
     else:
         held = (keys, rows(table, table_lanes))
     folded = launch(rows(query, query_lanes), *held, *(() if live is None else (rows(live, live_lanes),)),
