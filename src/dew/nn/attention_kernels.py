@@ -657,16 +657,27 @@ def primal_alone(kernel: str) -> tuple[str, str] | None:
     return None
 
 
+MEASURED_AHEAD = {'sm80': FLASH}
+"""Each GPU generation's best attention reference where Rime's launches are measured behind it natively, the
+call's default where it takes the call (BIBLE: the best reference the default until Rime's is not slower):
+an A100's FlashAttention-2, 2.8 to 4.7 times faster forward and backward in bf16 at five training shapes
+(row 21025; receipts rime-against-triton-attention-a100)."""
+
+
 def _attention_preferred(case: AttentionCase) -> str:
-    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; Rime's on
-    every GPU, its launches the default until measured against the references natively (row 20185); on
-    another host Rime's meaning where XLA's dense step would not fit, else XLA's."""
+    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU the
+    reference Rime is measured behind there where it takes the call (`MEASURED_AHEAD`), else Rime's, its
+    launches the default until measured against the references natively (row 20185); on another host Rime's
+    meaning where XLA's dense step would not fit, else XLA's."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
     if backend == 'tpu' and _flash_case(case):
         return 'tpu'
-    if backend == 'gpu' or (backend != 'tpu' and not _dense_fits(case)):
+    if backend == 'gpu':
+        ahead = MEASURED_AHEAD.get(generation.device_generation())
+        return ahead.name if ahead is not None and ahead.refused(case) is None else RIME.name
+    if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
 
