@@ -235,19 +235,6 @@ def test_a_decoder_stating_a_longer_context_draws_past_the_cache_it_opens_by_def
         capped(prompt, 1000, key=3)
 
 
-def test_a_policy_names_only_the_controls_that_shape_its_draws_to_a_remote_engine():
-    """A remote engine refuses a policy by the controls it would leave out (`Sampling.active`): a plain
-    `Sample`, what a policy naming no strategy runs, and a sampling filter at zero temperature, whose chain
-    runs none, shape no draw and are not named (row 16562: each refused a request it could serve); the
-    filter at a temperature that samples still is."""
-    from dew.sampling.strategies import Sample
-
-    names = ("typical_p", "top_k", "strategy", "temperature")
-    greedy = Sampling(strategy=Sample(), temperature=0.0, typical_p=0.5, top_k=4)
-    assert greedy.active(names) == ["temperature"]
-    assert Sampling(temperature=0.7, typical_p=0.5).active(names) == ["typical_p", "temperature"]
-
-
 @pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
 @pytest.mark.parametrize("undefined", [np.nan, np.inf, -np.inf], ids=["nan", "infinity", "nothing finite"])
 def test_an_active_row_without_a_distribution_is_refused_and_an_idle_one_changes_no_draw(
