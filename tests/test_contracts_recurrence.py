@@ -441,8 +441,8 @@ sized 256 on the mesh."""
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_wkv4_scan_holds_its_orders(taken):
-    """RWKV4's normalized walk from fla's carry (three parts), held to its associative scan and its token
-    oracle, each final carry's age a count (`walk_matrix.counted`)."""
+    """RWKV4's normalized walk from fla's carry, held to its token walk in the inputs' precision and in
+    float64, each final carry read as fla's (`walk_matrix.as_fla`)."""
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
@@ -450,13 +450,13 @@ def test_the_wkv4_scan_holds_its_orders(taken):
         primals = (decay, bonus, 2.0 * key, value * scale, state)
         drawn = normal_draw(1456 + 4096 * seed, *(operand.shape for operand in primals))
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
-        return primals, direction, normal_draw(1457 + 4096 * seed, (2, 13, 128))[0]
+        return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    from walk_matrix import counted
+    from walk_matrix import as_fla
 
-    kernel, truth = _channel_arms(counted(rwkv4.wkv4), rwkv4.WKV4.choice, "rime")
+    kernel, truth = _channel_arms(as_fla(rwkv4.wkv4), rwkv4.WKV4.choice, "rime")
     assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=truth,
-                          plain_fn=_joined_carry(counted(rwkv4.scanned)),
+                          plain_fn=_joined_carry(as_fla(rwkv4.recurrent_wkv4)),
                           taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 

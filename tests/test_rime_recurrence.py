@@ -704,22 +704,29 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
 
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
-    """RWKV4 from fla's empty carry (three parts) at a decay of -1, its last frame a near tie: two tokens from
-    its key (0.125 + 5 * 2^-26) the frame stays that key's against a last key of -1.875, as one rounding of
-    `fma(age, decay, key)` gives it and two would not. Split before that last key, the second call takes up
-    the first's carry (four parts) and ends as the whole walk does: its frame's key and age bit for bit, its
-    outputs and every gradient, the last frame's cotangent reaching the key that won it. On Rime's walk (its
-    composites' meaning off a GPU) and on the portable scan."""
+    """RWKV4 from fla's empty carry (three parts) over two near ties, each frame's key decided by rounded
+    comparisons in turn as Rime's walk decides it, whole or split before the last token, the second call
+    taking up the first's carry (four parts). Half the channels at a decay of -1: two tokens from its key
+    (0.125 + 5 * 2^-26) the frame stays that key's against a last key of -1.875, as one rounding of
+    `fma(age, decay, key)` gives it and two would not. The other half at a decay of -5u/8 (u = 2^-24) over
+    keys 1, 1 - u and 1 - 2u: each key ties the frame it meets and takes it, where a tree of spans weighing 1
+    against the last two's winner keeps 1. Both end as the whole walk does: the frame's key and age bit for
+    bit, its outputs and every gradient, the last frame's cotangent reaching the key that won it. On Rime's
+    walk (its composites' meaning off a GPU) and on the portable route."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.rwkv4 import wkv4
 
-    channels = 128
+    channels, half, u = 128, 64, 2.0**-24
     keys = np.zeros((1, 6, channels), np.float32)
-    keys[0, 3:] = np.asarray([np.uint32(0x3E000005).view(np.float32), -2.0, -1.875], np.float32)[:, None]
+    near = np.uint32(0x3E000005).view(np.float32)
+    keys[0, 3:, :half] = np.asarray([near, -2.0, -1.875], np.float32)[:, None]
+    keys[0, :, half:] = np.asarray([-100.0, -100.0, -100.0, 1.0, 1.0 - u, 1.0 - 2 * u], np.float32)[:, None]
     values = np.linspace(-1.0, 1.0, keys.size, dtype=np.float32).reshape(keys.shape)
+    time_decay = np.zeros((channels,), np.float32)
+    time_decay[half:] = np.log(5 * u / 8)
     empty = jnp.asarray(np.broadcast_to(np.float32([0.0, 0.0, -np.inf])[:, None], (1, 3, channels)))
-    # A time decay of zero, the decay -1, and no bonus.
-    operands = (jnp.zeros((channels,), jnp.float32), jnp.zeros((channels,), jnp.float32), jnp.asarray(keys),
+    # No bonus.
+    operands = (jnp.asarray(time_decay), jnp.zeros((channels,), jnp.float32), jnp.asarray(keys),
                 jnp.asarray(values))
 
     def whole(time_decay, time_first, key, value):
@@ -741,19 +748,19 @@ def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     def frame_key(walk):
         return jax.jit(jax.grad(lambda key: jnp.sum(walk(*operands[:2], key, operands[3])[1][:, 2])))
 
+    # The first half's frame is the fourth token's key two tokens on, the second half's the last token's.
+    won = np.where(np.arange(channels) < half, 3, 5)
     (out, final), (taken_up, carried) = jax.jit(whole)(*operands), jax.jit(split)(*operands)
-    np.testing.assert_array_equal(final[0, 2], keys[0, 3])
-    np.testing.assert_array_equal(composites.wkv4_ages(final), 2)
-    np.testing.assert_array_equal(np.asarray(carried[:, 2:]).view(np.uint32),
-                                  np.asarray(final[:, 2:]).view(np.uint32))
+    for carry in (final, carried):
+        np.testing.assert_array_equal(carry[0, 2], keys[0, won, np.arange(channels)])
+        np.testing.assert_array_equal(composites.wkv4_ages(carry)[0], 5 - won)
     np.testing.assert_allclose(carried[:, :2], final[:, :2], rtol=1e-6)
     np.testing.assert_allclose(taken_up, out, rtol=1e-6, atol=1e-7)
     for got, want in zip(read(split)(*operands), read(whole)(*operands), strict=True):
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
-    # The final frame's key is the fourth token's, whole or taken up.
-    fourth = np.broadcast_to((np.arange(6) == 3)[None, :, None], keys.shape).astype(np.float32)
+    frames = np.broadcast_to(np.arange(6)[:, None] == won, keys.shape).astype(np.float32)
     for walk in (whole, split):
-        np.testing.assert_array_equal(frame_key(walk)(operands[2]), fourth)
+        np.testing.assert_array_equal(frame_key(walk)(operands[2]), frames)
 
 
 @COMPILES_ON_CPU
