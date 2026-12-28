@@ -63,11 +63,6 @@ SCALE_DEPTH = 128
 step-scaled launches step it whole (`gemm.mosaic_gpu.gmm`'s and `tgmm`'s `step_scales`), and the portable
 product sums it a block at a time (`xla_products.step_scaled`)."""
 
-SUMMED_DEPTH = 128
-"""The depth an exactly summed partial covers on a family whose accumulator carries across steps
-(`mosaic.Issuer.summed_window`): DeepSeek-V3's promotion interval for FP8 sums, 128."""
-
-
 def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple = (),
              operands: tuple = (), formed: bool = False) -> Product:
     """The product a caller asks for with `precision` (explicitly or through

@@ -284,10 +284,10 @@ class KimiDeltaAttention(nn.Module):
         # fla's layer hands them over, the wide one for the math.
         rows, keys, values = (split(part) for part in jnp.split(projected, 3, axis=-1))
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
-        ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g, beta)
+        ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g)
         if admitted is not None:
             # Its pieces' conv rounds for the kernel that takes them; its rows' as a decode's.
-            ported = pieces_routed(admitted, rows, keys, values, g, beta)
+            ported = pieces_routed(admitted, rows, keys, values, g)
         shards = sequence_split(decode, tokens)
         if shards > 1:
             rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,

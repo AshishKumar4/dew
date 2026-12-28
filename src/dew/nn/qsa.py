@@ -468,7 +468,7 @@ def closed_windows_compact(spec: QSA, slots, starts) -> jax.Array:
     return rows_mapped(placed, place, closing)
 
 
-def window_means(spec: QSA, keys) -> jax.Array:
+def window_means(keys) -> jax.Array:
     """The means `[B, S, width]` of windows of raw keys `keys` `[B, S, ratio, width]` (the slots from each's
     first, `window_slots`), in fp32 rounded to the keys' dtype, as `qsa_bits` pools a document's windows."""
     return widened(keys).mean(axis=2).astype(keys.dtype)
@@ -767,7 +767,7 @@ def seen_windows(spec: QSA, query, keys, key_docs, places, query_docs, turn, ind
     each query's choice of them `[B, Q, T]` and where its unfinished prefix starts `[B, Q]`."""
     windows = document_windows(key_docs, key_docs != 0, spec.indexer_compress_ratio)
     firsts = windows.sources[..., 0]
-    blocks = window_keys(indexer, window_means(spec, windows.gathered(keys)), firsts, turn, traced=traced)
+    blocks = window_keys(indexer, window_means(windows.gathered(keys)), firsts, turn, traced=traced)
     chosen, tail = _windows_seen(spec, query, windows, blocks, places, query_docs, indexer)
     return windows, chosen, tail
 

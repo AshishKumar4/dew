@@ -170,8 +170,8 @@ def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: in
         return jax.tree.map(lambda each: jax.sharding.reshard(each, back(kept)), outputs)
 
 
-def _norm_whole(x, scale, inject) -> int:
-    """The last dimensions of a norm's rows `x` each shard holds whole (`_per_shard`'s `whole`): its
+def _norm_whole(scale, inject) -> int:
+    """The last dimensions of a norm's rows each shard holds whole (`_per_shard`'s `whole`): its
     features; a periodic weight's rows too, each period of rows whole on a shard, its residues the weight's
     rows; an injected branch's groups, each shard's branch a row of its whole groups."""
     return 2 if inject is not None else 1 if scale is None else max(1, scale.ndim)
@@ -621,7 +621,7 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                            meaning=_Stored(portable, norm, len(operands) - 1)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
-                      _norm_whole(x, scale, inject))
+                      _norm_whole(scale, inject))
 
 
 def collapsed_weights(streams, pre):
@@ -737,7 +737,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
         local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=dyn_meaning),
                      _realized(dyn_forward, _typed(dyn_backward, parameters=2 if eps_whole else 1)))
         whole_flags = (False, False, eps_whole, True) if has_side else (False, eps_whole, True)
-        return _per_shard(local, axes, operands, whole_flags, _norm_whole(x, scale, None))
+        return _per_shard(local, axes, operands, whole_flags, _norm_whole(scale, None))
 
     operands = (x, total, scale) if projected else (x, scale) if gate is None else (x, gate, scale)
 
@@ -762,7 +762,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
-                      _norm_whole(x, scale, None))
+                      _norm_whole(scale, None))
 
 
 def swiglu(gate, up, portable, *, axes=None, implementation=None):

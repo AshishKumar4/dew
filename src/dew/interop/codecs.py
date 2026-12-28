@@ -2104,7 +2104,7 @@ def _modelopt_encode(name: str, weight: np.ndarray, *, grid: Mapping[str, Stored
     return {name: packed, **dict(zip(parts, held[:-1], strict=True))}
 
 
-def modelopt_nvfp4(config: Mapping[str, object], quantization: Mapping[str, object],
+def modelopt_nvfp4(quantization: Mapping[str, object],
                    grid: Mapping[str, Stored] | None) -> SourceQuantization:
     """ModelOpt's per-layer dispatch, held to the author's exporter and quantizers.
 
@@ -2488,7 +2488,7 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
                     v1=quantization.get("checkpoint_format", "gptq") == "gptq", grid=grid)
     if method == "modelopt":
         # Inkling 2's expert banks wherever a checkpoint stores them, by their layout (`with_expert_banks`).
-        return with_expert_banks(inkling2_experts(grid, loaded), modelopt_nvfp4(config, quantization, grid))
+        return with_expert_banks(inkling2_experts(grid, loaded), modelopt_nvfp4(quantization, grid))
     raise ValueError(
         f"quantization_config names quant_method {method!r}; this loader reads fp8 (DeepSeek's "
         f"blocks and V4 `.scale` storage), mxfp4 (GPT OSS), compressed-tensors "
