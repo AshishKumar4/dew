@@ -238,7 +238,7 @@ class DerivedOnce[T]:
         self._held: weakref.WeakKeyDictionary[Callable, dict[Hashable, T]] = weakref.WeakKeyDictionary()
 
     def __call__(self, fn: Callable, domain: Hashable, derive: Callable[[], tuple[T, bool]]) -> T:
-        named = type(fn).__hash__ is object.__hash__ and type(fn).__weakrefoffset__ != 0
+        named = type(fn).__hash__ is object.__hash__ and getattr(type(fn), "__weakrefoffset__", 0) != 0
         held = self._held.get(fn, {}) if named else {}
         if domain in held:
             return held[domain]
@@ -371,20 +371,22 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
                       out_dtypes, unsigned=unsigned, out_spans=out_spans)
 
 
-def program_of(body: jax_core.ClosedJaxpr, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
+def output_of(body: jax_core.Jaxpr, output: int) -> Callable:
+    """Hook `body` (already traced) as a function of its operands making its `output`th result alone: its
+    recorded equations bound again, never its source's, so a caller deriving several programs of one hook
+    (a norm activation and its slope) translates each from the one trace."""
+    return lambda *args: _eval_jaxpr(body.jaxpr, body.consts, *args)[output]
+
+
+def program_of(body: jax_core.Jaxpr, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
                tile_axes: tuple[str, str], out_dtypes: Sequence, *, unsigned: Sequence[int] = (),
-               out_spans: Sequence[int | None] | None = None, output: int | None = None) -> Program:
+               out_spans: Sequence[int | None] | None = None) -> Program:
     """`program` of a hook already traced at its lanes' tiles then each side's (`body`), so a caller that
-    reads its captures or derives several programs of it traces it once: where `output` is given, the
-    program of that one of its results alone. Its outputs' work alone (`programs.pruned`): a value no
-    output reads (the primal a pullback's forward forms) is no node of its program, nor a side only it reads
-    one the program reads."""
+    reads its captures from that trace translates the same graph. Its outputs' work alone
+    (`programs.pruned`): a value no output reads (the primal a pullback's forward forms) is no node of its
+    program, nor a side only it reads one the program reads."""
     from dew.nn import programs
 
-    if output is not None:
-        whole = body
-        body = jax.make_jaxpr(lambda *args: _eval_jaxpr(whole.jaxpr, whole.consts, *args)[output])(
-            *(jax.ShapeDtypeStruct(aval.shape, aval.dtype) for aval in whole.in_avals))
     entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
     flat, _, _ = programs.flattened(body)
     traced = programs.pruned(flat)

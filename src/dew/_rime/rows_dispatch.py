@@ -398,16 +398,17 @@ DYNAMIC_ACTIVATION = ("activation captures a dynamic, device, or non-scalar arra
 """Why a norm's activation has no epilogue program where it captures an operand a program cannot hold."""
 
 
-def _translated(paired: jax_core.ClosedJaxpr) -> Epilogue:
+def _translated(paired: jax_core.Jaxpr, shape: tuple[int, ...]) -> Epilogue:
     """The epilogue programs of an activation and its slope traced together (`paired`, `_paired`), each
-    translated from that one graph (`hooks.program_of`); none, and why, where it captures a constant no
+    translated from that one graph (`hooks.output_of`); none, and why, where it captures a constant no
     element program holds or either is none of Rime's element programs."""
     _, refusal = hooks.static_const_key(paired.consts)
     if refusal is not None:
         return Epilogue(None, refusal)
 
     def made(output: int) -> str:
-        return hooks.program_of(paired, 1, (), ("rows", "columns"), (jnp.float32,), output=output).text
+        return hooks.program(hooks.output_of(paired, output), 1, (), ("rows", "columns"), jnp.float32,
+                             (jnp.float32,), tile=shape).text
 
     try:
         return Epilogue((made(0), made(1)), None)
@@ -415,7 +416,7 @@ def _translated(paired: jax_core.ClosedJaxpr) -> Epilogue:
         return Epilogue(None, str(untranslatable))
 
 
-def _paired(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...], dtype) -> jax_core.ClosedJaxpr:
+def _paired(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...], dtype) -> jax_core.Jaxpr:
     """`fn` and its slope (`jax.jvp` of it, entrywise: a custom derivative's own rule) traced once together
     on its rows' real `shape` and `dtype`, the one graph its captures are read from and its programs
     translated from."""
@@ -442,7 +443,7 @@ def analyze_activation(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, .
             lifted = hooks.lift_captures(fn, (jax.ShapeDtypeStruct(shape, dtype),), with_jvp=True)
             return ActivationAnalysis(lifted.fn, lifted.operands,
                                       Epilogue(None, DYNAMIC_ACTIVATION if with_epilogue else None)), False
-        epilogue = _translated(paired) if with_epilogue else Epilogue(None, None)
+        epilogue = _translated(paired, shape) if with_epilogue else Epilogue(None, None)
         return ActivationAnalysis(fn, (), epilogue), True
 
     return _ANALYSED(fn, (shape, dtype, with_epilogue), derive)

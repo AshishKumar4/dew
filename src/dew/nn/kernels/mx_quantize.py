@@ -17,8 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites, rows_dispatch
-from dew._rime import hooks as _rime_hooks
+from dew._rime import composites, hooks as _rime_hooks, rows_dispatch
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
