@@ -330,6 +330,46 @@ def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_mod
     assert not np.array_equal(np.asarray(within), np.asarray(plain))
 
 
+def test_one_contraction_step_in_two_sibling_modules_of_one_provider_reads_each_ones_rule():
+    """One `dew.jit` contraction (`float32_einsum`) called within two sibling modules of one model Qwix
+    quantizes directly, its provider's rules matching them apart (`left` int8, `right` fp8), at the same
+    shapes: its program at `left` held `left`'s rule (`dew.nn.precision.qwix_rule`, its scope the calling
+    module's path), which `right` answers otherwise, so the step is traced again there and each sibling
+    computes as one whose step is its own."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.precision import float32_einsum
+
+    def product(x, kernel):
+        return float32_einsum("bi,io->bo", x, kernel)
+
+    class Projected(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return self.step(x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+    class Siblings(nn.Module):
+        left: Callable
+        right: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return Projected(self.left, name="left")(x), Projected(self.right, name="right")(x)
+
+    provider = qwix.QtProvider([
+        qwix.QtRule(module_path="left", weight_qtype=jnp.int8, act_qtype=jnp.int8),
+        qwix.QtRule(module_path="right", weight_qtype=jnp.float8_e4m3fn, act_qtype=jnp.float8_e4m3fn)])
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    shared = dew.jit(product)
+    variables = Siblings(dew.jit(product), dew.jit(product)).init(jax.random.key(1), x)
+    left, right = qwix.quantize_model(Siblings(shared, shared), provider).apply(variables, x)
+    apart = qwix.quantize_model(Siblings(dew.jit(product), dew.jit(product)), provider).apply(variables, x)
+    np.testing.assert_array_equal(np.asarray(left), np.asarray(apart[0]), strict=True)
+    np.testing.assert_array_equal(np.asarray(right), np.asarray(apart[1]), strict=True)
+
+
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
 @pytest.mark.parametrize("weight_only", [False, True])
 def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, weight_only):
