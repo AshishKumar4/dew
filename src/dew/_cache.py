@@ -29,8 +29,18 @@ import jax
 from dew import _environment
 from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import RIME_PLATFORMS, apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
-from dew._facts import (Held, answered, answering, matmul_precision, recorded, recording, replay, still,
-                        traced_fact, x64)
+from dew._facts import (
+    Held,
+    answered,
+    answering,
+    matmul_precision,
+    recorded,
+    recording,
+    replay,
+    still,
+    traced_fact,
+    x64,
+)
 from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON, scoped
 

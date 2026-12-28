@@ -328,7 +328,11 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
 
         return derivatives.marked(Algebra(), taken)
 
-    for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda held, _: (held, body(held)), x,
+    def calling(span):
+        # A fresh caller at each call, so each takes the span anew.
+        return jax.jit(lambda x: span(x))
+
+    for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda carry, _: (carry, body(carry)), x,
                                                                  length=1)[1][0]):
         with projection_role("router"):
             tangent = jax.jvp(staged, (x,), (direction,))[1]
@@ -338,7 +342,7 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
         for role, value, traced in (("router", 13.0, {"taken": 1}), ("mlp", 9.0, {"taken": 1}),
                                     ("router", 13.0, {}), ("mlp", 9.0, {})):
             with projection_role(role):
-                made = jax.jit(lambda x: held(x))(x)
+                made = calling(held)(x)
             np.testing.assert_array_equal(np.asarray(made), np.full((4,), value, np.float32))
             assert traces() == traced, role
 
