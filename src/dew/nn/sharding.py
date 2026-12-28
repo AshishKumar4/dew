@@ -2080,7 +2080,7 @@ class Bound:
 
     def __init__(self, table: Mapping) -> None:
         held = types.MappingProxyType(dict(table))
-        stated = repr(_facts.stated(dict(held))).encode()
+        stated = repr(_facts.stated(tuple(sorted(held.items(), key=repr)))).encode()
         object.__setattr__(self, "digest", hashlib.sha256(stated).hexdigest())
         object.__setattr__(self, "held", held)
 
