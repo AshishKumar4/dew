@@ -73,18 +73,19 @@ def _passes(layer: CausalSelfAttention, *, pairwise: bool, attention: str | None
     return run
 
 
-def _joined(layer: CausalSelfAttention):
+def _joined(layer: CausalSelfAttention, shift: int = 0):
     """The dense two-source oracle: one call over both passes' tokens laid one after the other, each half at
-    its own tokens' places, whose second half's queries read the first half's keys of their causal prefix
-    and the second half's of the last `pass_kv_window + 1` tokens within their document (a pairwise mask);
-    its second half's output."""
+    its own tokens' places (the second's rotated `shift` places on), whose second half's queries read the
+    first half's keys of their causal prefix and the second half's of the last `pass_kv_window + 1` tokens
+    within their document (a pairwise mask); its second half's output."""
     plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
     causal, near = _visible(None), _visible(layer.ctx.pass_kv_window)
     mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], axis=-1),
                            np.concatenate([causal, near], axis=-1)], axis=1)
-    places = np.concatenate([_places(SEGMENTS)] * 2, axis=1)
-    metadata = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(places)),
-                                 pairwise_mask=jnp.asarray(mask))
+    places = _places(SEGMENTS)
+    laid = coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1)))
+    metadata = AttentionMetadata(coordinates=laid, pairwise_mask=jnp.asarray(mask),
+                                 rotary_positions=jnp.asarray(np.concatenate([places, places + shift], 1)))
 
     def run(variables, first, later):
         both = jnp.concatenate([first, later], axis=1)
@@ -352,7 +353,7 @@ def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
 
 def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
     """Passes rotated at places of their own (`AttentionMetadata.rotary_positions`, a call's each): a later
-    pass's key prologue rotates its first pass's keys at the angles that pass published (`PassKV.angles`)
+    pass's key prologue rotates its first pass's keys at the angles that pass published (`PassKV.prologue`)
     and its own at its own, so it computes and differentiates as the dense oracle whose first half runs at
     the first pass's places and second at the later's."""
     layer = _layer(2)
@@ -362,28 +363,17 @@ def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
 
     def passes(variables, first, later):
         store = {}
-        for x, shift in ((first, 0), (later, 7)):
-            call = MixerCall(metadata=AttentionMetadata(coordinates=tokens,
+
+        def call(shift: int) -> MixerCall:
+            return MixerCall(metadata=AttentionMetadata(coordinates=tokens,
                                                         rotary_positions=jnp.asarray(places + shift)),
                              kv_store=store)
-            out = layer.apply(variables, x, call)
-        return out
 
-    plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
-    causal, near = _visible(None), _visible(2)
-    mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], axis=-1),
-                           np.concatenate([causal, near], axis=-1)], axis=1)
-    joined_places = np.concatenate([places] * 2, axis=1)
-    metadata = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(joined_places)),
-                                 rotary_positions=jnp.asarray(np.concatenate([places, places + 7], axis=1)),
-                                 pairwise_mask=jnp.asarray(mask))
+        layer.apply(variables, first, call(0))
+        return layer.apply(variables, later, call(7))
 
-    def oracle(variables, first, later):
-        both = jnp.concatenate([first, later], axis=1)
-        return plain.apply(variables, both, MixerCall(metadata=metadata))[:, LENGTH:]
-
-    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(oracle)), _drawn(variables),
-                    "a later pass at angles apart from its first's", seeds=FEWEST_SEEDS)
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(_joined(layer, 7))),
+                    _drawn(variables), "a later pass at angles apart from its first's", seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize(("axes", "heads"), [((("sequence", 2),), 4),
@@ -402,7 +392,7 @@ def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_
 
     rows = dict(axes).get("fsdp", 1)
     query, key, value, runs, documents, cotangent = _sourced(0, rows=rows, heads=heads)
-    gate = jnp.ones(query.shape[:-1] + (32,))
+    gate = jnp.ones((*query.shape[:-1], 32))
 
     def call(query, key, value, runs, documents, gate):
         return attention.scaled_dot_product_attention(
