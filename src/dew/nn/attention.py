@@ -726,9 +726,10 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
         if key_sources is not None and spans.bits is None and spans.lengths is None:
             out = attention_rime.attend_apart(query, key, None if keyed else value, spans, key_sources,
-                                              dropping, sinks, launched_gate, bias=form, softcap=softcap,
-                                              fill=fill, value_dim=width, precision=products, rounded=rounded,
-                                              fused=fused)
+                                              dropping, sinks, bias=form, softcap=softcap, fill=fill,
+                                              value_dim=width, precision=products, fused=fused)
+            # Its sources' merged output, which the gate takes and the call rounds once.
+            launched_gate = None
         else:
             out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                            dropout=dropping, sinks=sinks, softcap=softcap, value_dim=width,
@@ -1375,9 +1376,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     whole. Rime's attention reads these as its spans (`key_spans`); every other path takes
     the mask they mean (`visibility_mask`). `key_sources` is how many of the keys, the first, lie in a
     source of their own (a looped block's first pass's, `dew.nn.mixers.pass_keys`), every key run within
-    one source: Rime's attention takes each source in a launch of its own, the second carried from the
-    first's softmax state (`attention_rime.attend`'s `carried`), so none joins them; every other path
-    reads them as laid.
+    one source: Rime's attention takes each source in a launch of its own and merges their finished
+    states (`attention_rime.attend_apart`), so none joins them; every other path reads them as laid.
 
     A mesh sequence axis above one runs `sequence_parallel_attention`. Active dropout draws each weight
     from `dropout_rng` on the route the selector takes for it (`reference`, or `rime` where named),

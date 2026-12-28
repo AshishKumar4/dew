@@ -155,10 +155,10 @@ def _drawn(variables):
     ({"attention_dropout_rate": 0.25}, True)], ids=["plain", "sinks and a gate", "dropout"])
 def test_rime_reads_a_later_passs_two_sources_apart_as_the_reference_reads_them_joined(fields, train):
     """On Rime's launches a later pass reads its two sources of keys each in a launch of its own, as many
-    keys as the source holds, the second carried from the first's softmax state (`attention_rime.attend`'s
-    `carried`, `scaled_dot_product_attention`'s `key_sources`): it computes and differentiates, as
-    exactly, what the reference computes over the keys laid one after the other, its sinks, output gate
-    and dropout's draw at each key's place among both taken once."""
+    keys as the source holds, their finished states merged (`attention_rime.attend_apart`,
+    `scaled_dot_product_attention`'s `key_sources`): it computes and differentiates, as exactly, what the
+    reference computes over the keys laid one after the other, its sinks, output gate and dropout's draw at
+    each key's place among both taken once."""
     layer = _layer(2, **fields)
     variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
     draw = _drawn(variables)
