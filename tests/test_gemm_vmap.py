@@ -144,4 +144,6 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
         for mapped_bias, b_arr in ((False, b_shared), (True, b_mapped)):
             bs = jax.ShapeDtypeStruct(b_arr.shape, b_arr.dtype)
             for mapped_w, w_sds, want_op in ((False, ws, "rime.gemm"), (True, wm, "rime.grouped_gmm")):
-                check_native_case(xs, w_sds, bs, cs, mapped_w=mapped_w, mapped_bias=mapped_bias, want_op=want_op)
+                check_native_case(
+                    xs, w_sds, bs, cs, mapped_w=mapped_w, mapped_bias=mapped_bias, want_op=want_op,
+                )
