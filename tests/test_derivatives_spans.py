@@ -313,8 +313,9 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
         assert traces() == traced, role
 
     def body(x):
+        # The declared derivative called afresh, its rule traced by no earlier call.
         with projection_role("mlp"):
-            return span(x)
+            return doubled(x)
 
     for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda held, _: (held, body(held)), x,
                                                                  length=1)[1][0]):
