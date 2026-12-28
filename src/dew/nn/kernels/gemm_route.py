@@ -119,58 +119,11 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
 
 
 def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
-    """`cells_mapped`'s split of a kernel gradient's `operands` (its rows, cotangent and group sizes, then its
-    prologue's sides on `prologue_axes` and its tables, then its epilogue's sides from `head`, on
-    `epilogue_axes`): each operand's dimension following the gradient's rows and its columns (`kept`: a
-    prologue side's along the rows' columns, its 'depth'), the one set of mesh axes splitting each (None where
-    none does), and an operand splitting one. The product's operands place their dimension; a hook's side
-    another way resharded to it (a gain split on `(fsdp, tensor)` beside features on `fsdp`), its split
-    placing a dimension the product's operands leave whole (or shadow) on the axes no earlier claim holds,
-    the rows' before the columns'. None where another dimension is split, a side's kept one by two sets of
-    the axes left it, or none."""
-    from dew.mesh import mesh_axes, placed_once
-    from dew.nn.sharding import explicit_spec
+    """`cells_mapped`'s split of a kernel gradient's `operands`, delegated to `gemm_xla.gradient_cell_splits`
+    so mapped primal and portable derivatives derive one identical Explicit cell placement."""
+    from dew.nn.kernels.gemm_xla import gradient_cell_splits
 
-    # The rows' columns are the gradient's rows; the cotangent's its columns.
-    prologued = {3 + place: axes.index('depth') for place, axes in enumerate(prologue_axes)
-                 if 'depth' in axes}
-    kept = {name: {own: 1, **(prologued if name == 'rows' else {}),
-                   **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
-                      if name in axes}}
-            for name, own in (('rows', 0), ('columns', 1))}
-    # Each dimension's splits: the product's operands' (its rows and cotangent, first), and its sides'.
-    product: dict[str, dict] = {'rows': {}, 'columns': {}}
-    sided: dict[str, dict] = {'rows': {}, 'columns': {}}
-    for place, operand in enumerate(operands):
-        spec = None if operand is None else explicit_spec(operand)
-        entries = () if spec is None else spec.spec.partitions
-        dims = {at[place]: name for name, at in kept.items() if place in at}
-        if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
-            return None
-        for at, name in dims.items():
-            if at < len(entries) and entries[at] is not None:
-                (product if place < 2 else sided)[name].setdefault(entries[at], operand)
-    names = ('rows', 'columns')
-    if any(len(product[name]) > 1 for name in names):
-        return None
-    # The product's operands place their dimensions first, the rows' before the columns' (`placed_once`);
-    # then, in the same order, its sides' splits place a dimension the product's leave whole (or shadowed,
-    # its own split's axes an earlier dimension's), each on the axes no earlier claim holds, the sides
-    # resharded: sides' splits alike on those axes one split, two that differ none.
-    splits = dict(zip(names, placed_once(tuple(next(iter(product[name]), None) for name in names)),
-                      strict=True))
-    reserved = {axis for entry in splits.values() for axis in mesh_axes(entry)}
-    for name in names:
-        if splits[name] is None:
-            free = {placed_once((entry,), reserved)[0] for entry in sided[name]} - {None}
-            if len(free) > 1:
-                return None
-            splits[name] = next(iter(free), None)
-            reserved |= set(mesh_axes(splits[name]))
-    splitting = next((operand for name in names for entry, operand in (*product[name].items(),
-                                                                         *sided[name].items())
-                      if set(mesh_axes(entry)) & set(mesh_axes(splits[name]))), None)
-    return None if splitting is None else (kept, splits, splitting)
+    return gradient_cell_splits(operands, prologue_axes, head, epilogue_axes, cell_only=True)
 
 
 def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
