@@ -25,6 +25,7 @@ from .common import (
     _silu_f32,
     _take_optional,
     bounded_products_work,
+    formed_accurate,
 )
 
 
@@ -1058,13 +1059,13 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                               uses_pdl=uses_pdl))
 
 
-def _narrow_output(q: jax.Array, *, accurate: bool) -> str | None:
+def _narrow_output(q: jax.Array, *, accurate: bool | None) -> str | None:
     """The dtype a prefill forward stores its output in (`rime.attention`'s `output_dtype`): the queries' own
-    where they are 16-bit and the run's forms fast, so no pass rounds an fp32 output after the launch; none
-    (fp32) under the accurate forms, which keep the output their walk sums, and for a call carrying a state
-    into the next (its caller's), whose output the next call reads before any rounding."""
+    where they are 16-bit and the launch's forms (`formed_accurate`) fast, so no pass rounds an fp32 output
+    after the launch; none (fp32) under the accurate forms, which keep the output their walk sums, and for a
+    call carrying a state into the next (its caller's), whose output the next call reads before any rounding."""
     dtype = jnp.dtype(q.dtype)
-    if accurate or dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
+    if formed_accurate(accurate) or dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
         return None
     return _dtype_tag(dtype)
 
