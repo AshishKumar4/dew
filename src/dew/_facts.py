@@ -196,7 +196,9 @@ def answering_restored(enter: Callable[[], contextlib.AbstractContextManager]) -
     precision, whichever state a fact reads: none is listed); one that answers otherwise there too changed
     with time, not with the states (a refusal its launch met), and reaches the recordings as it was read.
     Both askings record into no recording (`detached`): a fact read through another (`device_memory`'s
-    `host_memory_share`) would record that one's answer where it was asked."""
+    `host_memory_share`) would record that one's answer where it was asked. A fact reading both such states
+    and an input none of them sets reads that input through a fact of its own (`dew.nn.kernels.report`'s
+    `named_certifying_kind`), which no state moves, so the recordings around keep it."""
     with recording(alone=True) as reads:
         with enter():
             yield

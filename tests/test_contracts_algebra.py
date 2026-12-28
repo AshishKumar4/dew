@@ -2,6 +2,7 @@
 contracts): every order finite wherever its float64 truth is a normal float32 and its plain float32 formula is
 finite."""
 
+import collections
 import dataclasses
 import functools
 import types
@@ -465,6 +466,32 @@ def test_a_step_whose_reverse_reads_its_calls_choice_is_taken_again_with_no_trac
     np.testing.assert_array_equal(step(x), 2 * np.asarray(x) + 3)
     with executable_only():
         np.testing.assert_array_equal(step(x), 2 * np.asarray(x) + 3)
+
+
+def test_a_value_made_under_a_restored_context_keys_on_the_device_a_block_names():
+    """A value made where a rule's restored context answers the certifying device as its own (an assumed
+    sm90's trace on a host whose own device certifies nothing for it, `_cache.Carried.restored`) keeps the
+    device a block names to certify on (`refusals.certifying`), read apart (`report.named_certifying_kind`):
+    held where no block names one, made again where one does."""
+    from dew import _cache
+    from dew.nn.kernels import generation, refusals, report
+
+    with generation.assumed("sm90"):
+        carried = _cache.carried()
+    found = []
+
+    def made():
+        with carried.restored():
+            found.append(report.certifying_kind())
+        return len(found)
+
+    held = collections.OrderedDict()
+    compile_only = types.SimpleNamespace(device_kind="NVIDIA H100 80GB HBM3")
+    assert _cache.holding(held, "certified", made, 4) == 1
+    assert _cache.holding(held, "certified", made, 4) == 1
+    with refusals.certifying(compile_only):
+        assert _cache.holding(held, "certified", made, 4) == 2
+    assert found == [None, compile_only.device_kind]
 
 
 def test_a_launchs_second_order_is_as_exact_as_its_twins():
