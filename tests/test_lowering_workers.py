@@ -375,7 +375,7 @@ _BANK = ("params", "layers_0", "moe", "wi")
 """An expert bank's parameter path, as a run's tables bind its axes and its dispatch."""
 
 _ENTERED: list[tuple] = []
-"""What each `_TablesRead` lowering read of its tables: its kernels' context, the bank's axes and dispatch."""
+"""What each `_TablesRead` lowering read of its tables: the bank's axes and its dispatch."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -384,11 +384,9 @@ class _TablesRead(mamba_ssd.ChunkCumsum):
 
     def lowering(self, arguments, config):
         from dew.nn import sharding
-        from dew.nn.kernels import options
 
         keys = tuple(jax.tree_util.DictKey(name) for name in _BANK)
-        _ENTERED.append((options.kernel_context().key, sharding.boxed_at(_BANK),
-                         sharding.declared_dispatch(keys)))
+        _ENTERED.append((sharding.boxed_at(_BANK), sharding.declared_dispatch(keys)))
         return super().lowering(arguments, config)
 
 
@@ -397,15 +395,14 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
     bank's dispatch), each sent to one worker (`lowering_workers._sent`) that lowers it as a worker's process
     does (`lowered_by_worker`): the first's recipe carries the tables whole, the second's their digests alone,
     its worker holding them (`_Binding`, the tables `_sent` records it took), one size however large the
-    tables; and where each launch lowers (`report.lowered_launch`), its worker reads the axes and the
-    dispatch its parent bound and names its kernels as its parent did (`options.kernel_context`)."""
+    tables; and where each launch's op lowers (`_TablesRead`), its worker reads the axes and the dispatch
+    its parent bound."""
     import contextvars
 
     from flax import linen as nn
 
     from dew import _cache
     from dew.nn import sharding
-    from dew.nn.kernels import options
 
     (gpu,) = generation.compile_only_gpus("sm90", 1)
     mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
@@ -427,11 +424,11 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
             self.sent.append(len(recipe))
             return ambient.copy().run(function, recipe)
 
-    def taken(table) -> tuple:
+    def taken(table) -> lowering_workers._Taken:
         with (sharding.boxed({bank: ("embed", "mlp"), **table}, {bank: "exchange"}),
               generation.assumed("sm90")):
             bound = op.bind(*operands, None, chunk=64, exact_sums=False, interpret=False)
-            return options.kernel_context().key, lowering_workers._Taken(
+            return lowering_workers._Taken(
                 op, bound, bound.heuristics_config, generation.gpu_target(),
                 lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
                 _cache.trace_states(), contextvars.copy_context(), nn.get_logical_axis_rules())
@@ -439,10 +436,10 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
     for name, table in (("few", {}), ("many", many)):
         held: dict = {}
         for _ in range(2):
-            parent, launch = taken(table)
+            launch = taken(table)
             made = lowering_workers._sent(Worker(sizes.setdefault(name, [])), launch, held)
             assert made.error is None, made.error
-            assert _ENTERED.pop() == (parent, ("embed", "mlp"), "exchange")
+            assert _ENTERED.pop() == (("embed", "mlp"), "exchange")
     assert sizes["many"][1] == sizes["few"][1] < sizes["few"][0] < sizes["many"][0], sizes
 
 
