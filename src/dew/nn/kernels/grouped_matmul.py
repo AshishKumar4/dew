@@ -92,6 +92,9 @@ class GroupedCase:
     derived: bool = False
     """Whether a reverse pass asks for the product (`gemm`'s input gradients, every kernel gradient): a role
     its dispatch carries, which a primal's product of the same orientation does not (`_rime_direction`)."""
+    explicit: bool = False
+    """Whether the call or a reused `Route.forced` explicitly named Rime's GEMMs (`explicit=true` on
+    `rime.gemm`, keeping plain BF16 products on Rime where auto defers to XLA)."""
     bound: HookPrograms | None = dataclasses.field(default=None, kw_only=True, compare=False, repr=False)
     """A row shard's hooks translated over the whole product before the split."""
     stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
@@ -438,13 +441,12 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 
     if plan is _rime_composites.gemm:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
-        named = selection.forced(generation.Choice.GROUPED_MATMUL) == RIME.name
 
         def dense(tokens, other, paired_b, sides):
             return as_stated(plan(tokens, other[0], *sides,
                                   b1=None if paired_b is None else paired_b[0],
                                   epilogue=ep_mode, output_dtype=out_dtype, b_layout=b_layout,
-                                  hook=hook, prologue_a=prologue_a, explicit=named))
+                                  hook=hook, prologue_a=prologue_a, explicit=case.explicit))
 
         return dense, (tokens, other, paired, sides)
 
@@ -606,7 +608,8 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
 
 
 def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
-                 stages: tuple[generation.Choice, ...] = (), derived: bool = False) -> GroupedCase:
+                 stages: tuple[generation.Choice, ...] = (), derived: bool = False,
+                 explicit: bool | None = None) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`), its
     kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s, an input
     gradient or a forward from `gmm_call`'s, dense or grouped; and whether a GPU kernel runs on its target
@@ -635,19 +638,30 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     placed = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 promoted=options['exact_sums'] is True)
+    named = selection.forced(generation.Choice.GROUPED_MATMUL) == RIME.name if explicit is None else explicit
     return GroupedCase(placed, whole, product, target, kind, (rows, depth, width), paired=paired or beside,
                        groups=arguments[2].shape[0], stated=(arguments, options), required=required(stages),
-                       derived=derived or gradient)
+                       derived=derived or gradient, explicit=named)
 
 
-def row_programs(case: GroupedCase, rows: int) -> HookPrograms | None:
+def _with_selected_pin(case: GroupedCase, selected: generation.Route | None) -> GroupedCase:
+    """Carry a reused `Route.forced == 'rime'` pin onto `case` so planning and emission stay explicit
+    even outside the `generation.chosen` scope where `selected` was resolved."""
+    if selected is not None and selected.forced == RIME.name and not case.explicit:
+        return dataclasses.replace(case, explicit=True)
+    return case
+
+
+def row_programs(case: GroupedCase, rows: int, *,
+                 selected: generation.Route | None = None) -> HookPrograms | None:
     """Translate hooks on the logical product, then plan each shard at its own row count.
     Both the probe and the launch run the same program. A named kernel's refusal carries
     the reason for the shard, where the launch would actually run."""
+    case = _with_selected_pin(case, selected)
     with _cache.trial():
         logical = dataclasses.replace(case, extents=(rows, *case.extents[1:]))
         local = dataclasses.replace(case, bound=logical.programs)
-        return local.programs if _chosen(local, selected=None).kernel == RIME.name else None
+        return local.programs if _chosen(local, selected=selected).kernel == RIME.name else None
 
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
@@ -665,6 +679,7 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
     where it takes the call, `APART` where a paired call's products run apart, or None where XLA's program
     takes it. `selected`, the route a caller's own selection of this call found unreported (a reverse pass's
     one launch for several products), taken and reported as it is, the call selected once (row 8735)."""
+    case = _with_selected_pin(case, selected)
     route = generation.published(_chosen(case, selected=selected))
     if route.kernel == APART.name:
         return APART
@@ -682,8 +697,9 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
     under this context's facts, a region's route decided under another's), the call then selected again; a
     stage the call's launch must run (`required`) refused where XLA's program or its products apart take
     it."""
+    case = _with_selected_pin(case, selected)
     if selected is None or (selected.kernel == RIME.name and RIME.refused(case) is not None):
-        selected = selection.decided(GROUPED, case)
+        selected = selection.decided(GROUPED, case, named=None if selected is None else selected.forced)
     stage = next(iter(case.required), None)
     if stage is None or selected.kernel == RIME.name or selected.forced == XLA.name or generation.draws():
         return selected
