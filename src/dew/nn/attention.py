@@ -2336,8 +2336,9 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
     if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
     if implementation == 'xla':
-        # An explicit xla's decode step: xla's lowering of it, a decode choice `chosen` names overriding it.
-        return chosen(DECODE, case, preference=('xla', 'reference'))
+        # An explicit xla's decode step: xla's lowering of it, a decode choice `chosen` names overriding it;
+        # what xla hands off, XLA's walk of it blockwise where its scores would not fit, else the reference.
+        return chosen(DECODE, case, preference=('xla', BLOCKWISE.name, 'reference'))
     return chosen(DECODE, case, {'auto': None, 'cudnn': 'cudnn'}[implementation])
 
 
