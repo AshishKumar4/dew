@@ -230,14 +230,15 @@ def _program_form(jaxpr, named: dict) -> tuple:
     return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 
 
-@runtime_checkable
-class LogicalTraced(Protocol):
-    """A hook carrying an explicit logical-domain trace adapter (`_FoldedLogicalHook`): returns
-    `(fn, tile, side_tiles)` so Rime traces the hook at its original per-item logical domain."""
+class LogicalTraced:
+    """Nominal base for internal hooks carrying an explicit logical-domain trace adapter
+    (`_FoldedLogicalHook`): returns `(fn, tile, side_tiles)` so Rime traces the hook at its original
+    per-item logical domain. Never matches arbitrary user callables structurally."""
 
     def logical_trace(
         self, tile: tuple[int, ...], side_tiles: list
-    ) -> tuple[Callable, tuple[int, ...], list]: ...
+    ) -> tuple[Callable, tuple[int, ...], list]:
+        raise NotImplementedError
 
 
 def logical_tracer(hook: Callable) -> LogicalTraced | None:

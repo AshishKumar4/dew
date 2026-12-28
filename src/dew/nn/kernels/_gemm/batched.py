@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels import tuning, xla_products
+from dew.nn.kernels._gemm.hooks import LogicalTraced
 
 
 def _with_committed(fn: Callable, *operands):
@@ -33,7 +34,7 @@ def _broadcast_rows(array: jax.Array, axis_size: int, rows_each: int, is_batched
 
 
 @dataclasses.dataclass(frozen=True)
-class _FoldedLogicalHook:
+class _FoldedLogicalHook(LogicalTraced):
     """Evaluates a `ColumnLocal(rows_local=True)` hook over a batch-folded `[B * M, N]` product while
     preserving its logical `(M, N)` domain both on XLA (`jax.vmap` over `B`) and inside Rime's element
     program tracer (`logical_trace`), so lifted closures (`_LiftedCall`) and mapped non-row sides folded

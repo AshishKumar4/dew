@@ -433,6 +433,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     from reference_error import assert_rows_near
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.telemetry import hlo
 
     rng = np.random.default_rng(20828)
     x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.float32)
@@ -470,10 +471,9 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         x_s = jax.device_put(x, NamedSharding(mesh, PartitionSpec()))
         dy_s = jax.device_put(dy, NamedSharding(mesh, PartitionSpec(None, "tensor")))
         g_s = jax.device_put(gains, NamedSharding(mesh, PartitionSpec()))
-        lowered = jax.jit(sharded_run).lower(x_s, dy_s, g_s)
-        gathers = reached_operations(
-            lowered, lambda op: op.name if op.name == "stablehlo.all_gather" else None
-        )
+        compiled = jax.jit(sharded_run).lower(x_s, dy_s, g_s).compile()
+        (module,) = compiled.runtime_executable().hlo_modules()
+        gathers = [inst.opcode for inst in hlo.instructions(module) if inst.opcode == "all-gather"]
         assert not gathers, gathers
         (_, got_out), got_grads = jax.jit(
             jax.value_and_grad(sharded_loss, argnums=(0, 1, 2), has_aux=True)
