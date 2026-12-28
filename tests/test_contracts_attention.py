@@ -633,6 +633,32 @@ def test_a_padded_sliding_call_of_wider_values_takes_a_route_keeping_them():
     assert taken == {"rime"}, routes
 
 
+def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them():
+    """An attention layer of 128-wide values over 64-wide heads in bf16 on an A100, its call stating its
+    visibility as a caller's pairwise mask (its mask kernel, `CausalSelfAttention._mask_kernel`, bound to the
+    call's own values): no fused kernel its values' width refuses is chosen, and it lowers."""
+    from kernel_compile import lowered_for
+
+    from dew.layout import coordinates
+    from dew.nn.inputs import AttentionMetadata, MixerCall
+
+    layer = CausalSelfAttention(ctx=MixerContext(emb_features=512, num_heads=8, num_kv_heads=8, head_dim=64,
+                                                 value_head_dim=128, max_seq_len=256, dtype=jnp.bfloat16))
+    inputs = jax.ShapeDtypeStruct((2, 256, 512), jnp.bfloat16)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
+    seen = jnp.tril(jnp.ones((256, 256), bool))[None].repeat(2, axis=0)
+    metadata = AttentionMetadata(coordinates=coordinates(positions=jnp.arange(256)[None].repeat(2, axis=0)),
+                                 pairwise_mask=seen)
+
+    def attended(variables, x):
+        return layer.apply(variables, x, MixerCall(metadata=metadata))
+
+    with generation.routes() as routes:
+        lowered_for(attended, (variables, inputs), "sm80")
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken and not taken & {"flash", "cudnn", "triton", "xla"}, routes
+
+
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
     """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic."""
