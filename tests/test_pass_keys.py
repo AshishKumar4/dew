@@ -88,8 +88,10 @@ def _joined(layer: CausalSelfAttention, shift: int = 0, position_bias: jax.Array
     mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], axis=-1),
                            np.concatenate([causal, near], axis=-1)], axis=1)
     places = _places(SEGMENTS)
+    # Its own ids the second half's, which its pairwise mask lets read the first's: counted apart.
+    later = np.where(SEGMENTS != 0, SEGMENTS + SEGMENTS.max(), 0)
     laid = coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1)),
-                       segments=jnp.asarray(np.concatenate([SEGMENTS] * 2, 1)) if documents else None)
+                       segments=jnp.asarray(np.concatenate([SEGMENTS, later], 1)) if documents else None)
     metadata = AttentionMetadata(coordinates=laid, pairwise_mask=jnp.asarray(mask),
                                  rotary_positions=jnp.asarray(np.concatenate([places, places + shift], 1)),
                                  position_bias=None if position_bias is None else jnp.tile(position_bias,
@@ -142,6 +144,60 @@ def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(t
                     jax.jit(with_gradients(_joined(layer, position_bias=bias, documents=True))),
                     _drawn(variables),
                     f"a later pass's {term} over both sources", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("pairwise", [False, True], ids=["its documents", "a caller's mask"])
+def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(pairwise):
+    """A row whose middle slot is padding (`valid` [True, False, True]), its one document running on across
+    it ([1, 0, 1]), a later pass of window 1 in a layer of window 2: its last query reads its first pass's
+    prefix within two real tokens and its own pass's last two real tokens, slot 0 among them, the padding
+    opening no document and widening no window (`pass_keys.counted`, `document_begins`). It computes, as
+    exactly, and differentiates as the dense oracle over both passes whose mask counts real tokens."""
+    segments = np.array([[1, 0, 1]])
+    valid, length = segments != 0, segments.shape[1]
+    counts = np.cumsum(valid, axis=1)
+    places = np.maximum(counts - 1, 0)
+    layer = CausalSelfAttention(ctx=MixerContext(
+        emb_features=FEATURES, num_heads=4, num_kv_heads=2, head_dim=16, max_seq_len=2 * length,
+        sliding_window=2, pass_kv=NAME, pass_kv_window=1))
+    index = np.arange(length)
+    near = (index[:, None] >= index[None, :]) & valid[:, None, :] & valid[:, :, None]
+    back = counts[:, :, None] - counts[:, None, :]
+    held = coordinates(segments=jnp.asarray(segments), valid=jnp.asarray(valid),
+                       positions=jnp.asarray(places))
+    metadata = (AttentionMetadata(coordinates=coordinates(valid=jnp.asarray(valid),
+                                                          positions=jnp.asarray(places)),
+                                  pairwise_mask=jnp.asarray(near))
+                if pairwise else AttentionMetadata(coordinates=held))
+
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, MixerCall(metadata=metadata, kv_store=store))
+        return layer.apply(variables, later, MixerCall(metadata=metadata, kv_store=store))[:, valid[0]]
+
+    plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None,
+                                                sliding_window=None))
+    mask = np.concatenate([np.concatenate([near, np.zeros_like(near)], -1),
+                           np.concatenate([near & (back <= 2), near & (back <= 1)], -1)], axis=1)
+    laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1))),
+                             pairwise_mask=jnp.asarray(mask),
+                             rotary_positions=jnp.asarray(np.concatenate([places] * 2, 1)))
+
+    def joined(variables, first, later):
+        both = jnp.concatenate([first, later], axis=1)
+        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:][:, valid[0]]
+
+    variables = layer.init(jax.random.key(0), jnp.zeros((1, length, FEATURES)))
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        drawn = jax.tree.map(lambda leaf, at: jax.random.normal(at, leaf.shape, leaf.dtype) * 0.2,
+                             variables, _keyed(variables, keys[0]))
+        first, later = (jax.random.normal(at, (1, length, FEATURES)) for at in keys[1:3])
+        return drawn, first, later, jax.random.normal(keys[3], (1, int(valid.sum()), FEATURES))
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(joined)), draw,
+                    "a later pass's windows across a padding hole", seeds=FEWEST_SEEDS)
 
 
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
