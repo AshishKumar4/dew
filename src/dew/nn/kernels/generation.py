@@ -41,6 +41,7 @@ from dew.nn.kernels.targets import (
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
+    from dew._cache import Carried
     from dew.nn.numerics import Numerics
 
     from .selection import Refusal
@@ -1116,7 +1117,7 @@ def _linear_primitive() -> type:
         traced_tangent: bool
         summed_first: bool
         residual_tangent: Callable | None
-        carried: Callable | None
+        carried: Carried | None
         """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
         tangent in its residuals (`residual_tangent`) and the context it was called in (`carried`, entered as
         each rule traces; None within a launch's body), `params` that `HiPrim` makes attributes."""
