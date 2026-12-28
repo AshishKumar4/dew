@@ -545,8 +545,13 @@ class Outer(nn.Module):
         return Entry(name="entry")(x)
 
 
+class Own(qwix.QtProvider):
+    pass
+
+
 qtype = {"int8": jnp.int8, "fp8": jnp.float8_e4m3fn}[sys.argv[1]]
-provider = qwix.QtProvider([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)])
+kind = {"qt": qwix.QtProvider, "own": Own}[sys.argv[2]]
+provider = kind([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)])
 out = qwix.quantize_model(Outer(), provider).apply({}, ruled_child.x)
 traced = len({id(program.span) for program in listened.programs
               if program.span is not None and program.span.traced})
@@ -559,20 +564,26 @@ def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_provi
     called within a named module of a model Qwix quantizes directly, in new processes over one compilation
     cache: under int8 it is traced and kept; under fp8, the same path and shapes, its program holds the
     provider stack it began under (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it
-    is traced again and computes as a process keeping nothing; under int8 again it is traced not at all."""
+    is traced again and computes as a process keeping nothing; under int8 again it is traced not at all.
+    Under a provider stating none of its dispatch (a subclass of Qt's opting into no key) it is kept for no
+    process: traced again in the next, computing alike."""
     pytest.importorskip("qwix")
     from process_support import fresh
 
     (tmp_path / "ruled_child.py").write_text(RULED_CHILD)
     variables = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": "true"}
 
-    def run(qtype, cache):
-        return fresh(RESTARTED_RULED, qtype, cache_dir=tmp_path / cache, cwd=tmp_path, variables=variables)
+    def run(qtype, cache, kind="qt"):
+        return fresh(RESTARTED_RULED, qtype, kind, cache_dir=tmp_path / cache, cwd=tmp_path,
+                     variables=variables)
 
     int8, fp8, again = run("int8", "kept"), run("fp8", "kept"), run("int8", "kept")
     alone = run("fp8", "alone")
     assert int8["traced"] and fp8["traced"] and not again["traced"], (int8, fp8, again)
     assert fp8["out"] == alone["out"] != int8["out"] == again["out"]
+    unkeyed, unkeyed_again = run("int8", "unkeyed", "own"), run("int8", "unkeyed", "own")
+    assert unkeyed["traced"] and unkeyed_again["traced"], (unkeyed, unkeyed_again)
+    assert unkeyed["out"] == unkeyed_again["out"] == int8["out"]
 
 
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
