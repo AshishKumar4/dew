@@ -29,10 +29,10 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import math
 import sys
-import dataclasses
 from collections.abc import Callable, Hashable, Sequence
 from typing import Protocol, Self, overload
 
@@ -1155,7 +1155,7 @@ class HeldRules:
     rules: tuple = dataclasses.field(compare=False)
 
 
-def _held(token) -> HeldRules | None:
+def _rules_held(token) -> HeldRules | None:
     """The rules a declared derivative's call held (`dew._cache.QWIX_RULES`) within its rule where no
     provider entered or left since it began (`token` the one it began within, `QWIX_AROUND`); else None."""
     from dew._cache import QWIX_AROUND, QWIX_RULES
@@ -1167,8 +1167,8 @@ def _held(token) -> HeldRules | None:
 def _path(token) -> tuple | None:
     """The calling module's path as Qwix's providers match their rules against it
     (`qwix.pallas.current_module_path`) where they intercept (`token`) and no declared call's rules answer
-    (`_held`); else None."""
-    if token is None or _held(token) is not None:
+    (`_rules_held`); else None."""
+    if token is None or _rules_held(token) is not None:
         return None
     from qwix import pallas as qwix_pallas
 
@@ -1177,9 +1177,9 @@ def _path(token) -> tuple | None:
 
 def _answered(op: str, token, path: tuple | None):
     """Qwix's rule for `op` within `token`'s providers at the module `path` names: a declared call's held
-    one where it answers (`_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`), None
+    one where it answers (`_rules_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`), None
     where none intercepts."""
-    held = _held(token)
+    held = _rules_held(token)
     if held is not None:
         return next(rule for name, rule in held.rules if name == op)
     if path is None:
@@ -1201,9 +1201,9 @@ def held_rules() -> HeldRules:
 
 def _scope() -> tuple:
     """The scope Qwix's rule answers in: this thread's providers (`interception_token`) and the rules a
-    declared call held where they answer (`_held`)."""
+    declared call held where they answer (`_rules_held`)."""
     token = interception_token()
-    return token, _held(token)
+    return token, _rules_held(token)
 
 
 def qwix_rule(op: str = "dot_general"):
@@ -1218,7 +1218,7 @@ def qwix_rule(op: str = "dot_general"):
     provider answers."""
     token = interception_token()
     rule = _rule_here(op)
-    if token is None or _held(token) is not None:
+    if token is None or _rules_held(token) is not None:
         return rule
     from qwix import pallas as qwix_pallas
 
@@ -1242,10 +1242,10 @@ a program made under it is made under is held for no later call (`dew._facts.unr
 def _entry() -> tuple:
     """Where a program begins as Qwix decides its products: the active providers' dispatch keys (their kinds,
     rules and own options) in the order their dispatch falls through them (`qwix.pallas.active_rules`), the
-    calling module's path (`_path`), and a declared call's held rules (`_held`), each stated, none where
+    calling module's path (`_path`), and a declared call's held rules (`_rules_held`), each stated, none where
     there is none."""
     token = interception_token()
-    held = _held(token)
+    held = _rules_held(token)
     statement = None if held is None else held.statement
     if token is None:
         return (), None, statement
