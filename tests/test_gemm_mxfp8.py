@@ -1030,7 +1030,10 @@ def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
     joined = jnp.asarray(rng.normal(size=(256, 256)), jnp.bfloat16)
     wider = jnp.asarray(rng.normal(size=(256, 512)), jnp.bfloat16)
 
+    observed: list[tuple[int, int]] = []
+
     def width_scaled(gate, up):
+        observed.append((int(gate.shape[0]), int(gate.shape[-1])))
         return gate * up / gate.shape[-1]
 
     class _UnhashableAct:
@@ -1045,8 +1048,10 @@ def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
         val = (g * u / half) if factor is None else (g * u * factor)
         return formats.MxFp8.quantized(val.astype(jnp.bfloat16))
 
-    # Distinct logical half-widths (128 and 256) and unhashable callables decode identically to reference.
-    for x_in, acts in ((joined, (width_scaled, _UnhashableAct())), (wider, (width_scaled,))):
+    # Distinct logical half-widths (128 and 256) and unhashable callables decode identically to reference;
+    # reusing one activation across two fresh outer traces at the same domain traces it once, then re-traces
+    # at a new logical half-width.
+    for x_in, acts in ((joined, (width_scaled, width_scaled, _UnhashableAct())), (wider, (width_scaled,))):
         ref = expected(x_in)
         for act in acts:
             with (generation.assumed("sm100"), generation.chosen(mx_quantize="rime"),
@@ -1055,24 +1060,31 @@ def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
             assert [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE] == ["rime"], routes
             np.testing.assert_array_equal(
                 np.asarray(got.decoded(jnp.float32)), np.asarray(ref.decoded(jnp.float32)))
+    assert observed == [(256, 128), (256, 256)], observed
 
-    # A gated activation reading a declared `_facts.traced_fact` re-translates when the fact changes
-    # and records its dependency on cache hits.
+    # A gated activation reading a declared `_facts.traced_fact` reuses its cached program at the same fact,
+    # re-translates once when the fact changes, and records its dependency on cache hits.
     @_facts.traced_fact
     def gain() -> float:
         return _GAIN[0]
 
-    def fact_scaled(gate, up):
-        return gate * up * gain()
+    fact_traces: list[float] = []
 
-    for val in (2.0, 3.0):
+    def fact_scaled(gate, up):
+        val = gain()
+        fact_traces.append(val)
+        return gate * up * val
+
+    for val, want_traces in ((2.0, 1), (2.0, 1), (3.0, 2)):
         _GAIN[0] = val
         with generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
             got_f = jax.jit(lambda x: formats.MxFp8.gated(x, fact_scaled, out_dtype=jnp.bfloat16))(joined)
         np.testing.assert_array_equal(
             np.asarray(got_f.decoded(jnp.float32)), np.asarray(expected(joined, val).decoded(jnp.float32)))
+        assert len(fact_traces) == want_traces, (val, fact_traces)
     with _facts.recording() as reads, generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
         jax.jit(lambda x: formats.MxFp8.gated(x, fact_scaled, out_dtype=jnp.bfloat16)).trace(joined)
+    assert len(fact_traces) == 2, fact_traces
     assert any(question[0].endswith(".gain") for question in reads), reads
 
     # Neither cached programs nor cached refusals retain references to dropped activation closures.
