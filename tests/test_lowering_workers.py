@@ -369,11 +369,12 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
 
 
 def test_a_recipe_under_a_runs_bound_tables_names_its_kernels_in_its_worker_as_its_parent_does():
-    """A launch shipped from within a run's bound tables (`sharding.boxed`, a parameter's axes and an expert
-    bank's dispatch) carries them in its recipe (`lowering_workers._recipe`, each pickled as its table,
-    `_cache.Bound`), so its worker, entering the recipe's states and variables as `_lowered` does, names its
-    kernels as its parent did (`options.kernel_context`): the axes are part of that name, the dispatch no
-    part; a table its recipe left out named each of the worker's kernels apart and lowered it twice."""
+    """Launches shipped from within a run's bound tables (`sharding.boxed`, a parameter's axes and an expert
+    bank's dispatch) carry them in their recipes (`lowering_workers._recipe`), so their worker, entering a
+    recipe's states and variables as `_lowered` does, reads the axes and the dispatch its parent bound and
+    names its kernels as its parent did (`options.kernel_context`): the axes are part of that name, the
+    dispatch no part. Its second launch takes the binding its first restored (`_cache.Bound`), its tables
+    decoded once. A table a recipe left out named each of the worker's kernels apart and lowered it twice."""
     import contextvars
     import pickle
 
@@ -389,26 +390,32 @@ def test_a_recipe_under_a_runs_bound_tables_names_its_kernels_in_its_worker_as_i
     ambient = contextvars.copy_context()
     with sharding.boxed({bank: ("embed", "mlp")}, {bank: "exchange"}):
         parent = options.kernel_context().key
-        recipe = _recipe(mesh, states=tuple(_cache.trace_states()), context=contextvars.copy_context())
+        recipes = [_recipe(mesh, states=tuple(_cache.trace_states()), context=contextvars.copy_context())
+                   for _ in range(2)]
     assert options.kernel_context().key != parent
 
     def unpickled(held):
         return lowering_workers._unplaced(pickle.loads(held), devices)
 
-    def worker(states):
+    def worker(recipe, states):
         for module, attribute, held in recipe.variables:
             lowering_workers._variable(module, attribute).set(unpickled(held))
         entered = lowering_workers._states()
         with contextlib.ExitStack() as stack:
             for kind, name, held in states:
                 stack.enter_context(entered[kind, name](unpickled(held)))
-            return options.kernel_context().key
+            keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+            return (options.kernel_context().key, _cache.BOXED.context.value, sharding.boxed_at(bank),
+                    sharding.declared_dispatch(keys))
 
-    assert ambient.copy().run(worker, recipe.states) == parent
+    first, second = (ambient.copy().run(worker, recipe, recipe.states) for recipe in recipes)
+    assert first[0] == second[0] == parent
+    assert first[2:] == second[2:] == (("embed", "mlp"), "exchange")
+    assert first[1] is second[1]
     dews = [state for state, _ in _cache.trace_states() if not isinstance(state, jax_config.State)]
     dispatch = ("dew", dews.index(_cache.DISPATCHED.context))
-    undispatched = [held for held in recipe.states if tuple(held[:2]) != dispatch]
-    assert ambient.copy().run(worker, undispatched) == parent
+    undispatched = [held for held in recipes[0].states if tuple(held[:2]) != dispatch]
+    assert ambient.copy().run(worker, recipes[0], undispatched)[0] == parent
 
 
 def test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_by_their_types():
