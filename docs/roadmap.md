@@ -68,13 +68,13 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Every decoder scans: one stacked program from training to serving. [20833, 20862]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
 ## Algebra
 
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
+- Every decoder scans: one stacked program from training to serving. [20862]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dory: the release qualified and its tests' oracles. [638]
