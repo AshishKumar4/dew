@@ -82,10 +82,10 @@ def test_a_marked_span_reading_a_banks_dispatch_holds_across_tables_that_dispatc
     from dew.nn.derivative_kinds import Algebra
 
     bank, other = ("params", "layers_0", "moe", "wi"), ("params", "layers_1", "moe", "wi")
-    keys = tuple(jax.tree_util.DictKey(name) for name in bank)
 
     def scaled(x):
         jax.monitoring.record_event("/test/span", body="scaled")
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
         if binding == "whole":
             return x * (2.0 if sharding.current_dispatches().get(bank) == "exchange" else 3.0)
         result = x * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
