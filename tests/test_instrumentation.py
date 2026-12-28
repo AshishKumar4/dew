@@ -442,8 +442,8 @@ def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: thre
                      ) -> Iterator[list[int]]:
     """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
     where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
-    one pending runs, `signal.signal` among them) and returns, and as each of its lines begins, a loop's back
-    edge among them. The events are counted in the list it gives, so a block that saw no more than `landing`
+    one pending runs, `signal.signal` among them) and returns, and as a loop's back edge brings it to a line
+    again. The events are counted in the list it gives, so a block that saw no more than `landing`
     ran whole; `left` is set as a frame of the first of `functions` returns or raises. The program's
     handler is `handler` within the block, Python's own by default."""
     codes = {function.__code__ for function in functions}
@@ -461,9 +461,16 @@ def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: thre
         if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
             counted()
 
+    reached: dict[int, int] = {}
+
     def lined(frame: types.FrameType, event: str, _: object):
+        # A line its frame comes back to, past a loop's back edge, where Python runs a signal's handler; not
+        # a line it goes on to (a `try:` begins with no instruction that takes one).
         if event == "line":
-            counted()
+            back = frame.f_lasti < reached.get(id(frame), -1)
+            reached[id(frame)] = frame.f_lasti
+            if back:
+                counted()
         return lined
 
     def traced(frame: types.FrameType, _event: str, _: object):
@@ -585,7 +592,7 @@ def _counts_held_back(monkeypatch) -> Callable[[float], jax.stages.Compiled]:
 
 def test_an_interrupt_at_each_point_of_the_programs_end_wait_leaves_no_work_running_past_it(monkeypatch):
     """An interrupt landing at each point the program's end waits for the work begun behind
-    (`_coordination._drained`, as Python ends its main thread: each call, each line, its loop's back edge),
+    (`_coordination._drained`, as Python ends its main thread: each call, its loop's back edge),
     two FLOP counts running there, the newer ending first, leaves neither running past the wait (row 20812's
     review: the wait let a thread go before joining it, and one landing on its loop's back edge as the newer
     ended unwound past the older, so a compile ran on into the process's teardown)."""
@@ -641,7 +648,7 @@ def test_an_interrupt_as_the_programs_end_begins_its_wait_leaves_the_work_to_the
 def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
     """An interrupt landing at each point a build owns the work its plans began (the scope a public compile
     and a fit run in, `StepCompiler.steps_kept_after`, and the drain it ends with, `steps_kept`: each call,
-    each line, their loops' back edges), two pieces of it running, the older failing first and the newer
+    their loops' back edges), two pieces of it running, the older failing first and the newer
     running on past it, ends the build only once both have ended: the failure raised, or the interrupt with
     the failure its context (or, where it landed as the build's own work ended, noted on it), or, landing
     before the build began, the interrupt alone; and the next build drains none of it (row 20823: one
