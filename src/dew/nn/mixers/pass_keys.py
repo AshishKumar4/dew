@@ -65,10 +65,13 @@ def _laid_after(early: jax.Array, own: jax.Array) -> jax.Array:
 
 
 def both(values: jax.Array, shared: PassKV | None) -> jax.Array:
-    """`values` stated over a call's own keys `[..., K]` (its position bias, its keys' slots) as a later pass
-    reads them over its two sources (`joined`): the first pass's keys, of the call's own tokens, then its own;
-    `values` themselves where the call reads its own keys alone (`shared` None)."""
-    return values if shared is None else jnp.concatenate([values, values], axis=-1)
+    """`values` stated over a call's own keys `[..., K]` (its position bias) as a later pass reads them over
+    its two sources (`joined`): the first pass's keys, of the call's own tokens, then its own; `values`
+    themselves where the call reads its own keys alone (`shared` None) or every key alike (a scalar, or a
+    key axis of one, broadcast over both)."""
+    if shared is None or jnp.ndim(values) == 0 or jnp.shape(values)[-1] == 1:
+        return values
+    return jnp.concatenate([values, values], axis=-1)
 
 
 class Sources(NamedTuple):
@@ -101,33 +104,39 @@ def counted(real: jax.Array) -> jax.Array:
     return prefix_sum(real, dtype=jnp.int32)
 
 
-def _back(counts: jax.Array, by: jax.Array | int) -> jax.Array:
+def _back(counts: jax.Array | None, by: int, index: jax.Array) -> jax.Array:
     """Each slot's first slot `[B, S]` whose count (`counted`) is at least its own less `by`: where a window
-    of `by` real tokens back from it begins."""
+    of `by` real tokens back from it begins; its `index` less `by` `[S]` where every slot is real (`counts`
+    None), no count taken."""
+    if counts is None:
+        return jnp.maximum(index - by, 0)
     return jax.vmap(functools.partial(jnp.searchsorted, side="left"))(counts, counts - by).astype(jnp.int32)
 
 
 def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, documents: jax.Array | None,
-            valid: jax.Array | None, runs: jax.Array | None, window: int | None, width: int) -> Sources:
+            valid: jax.Array | None, real: jax.Array | None, runs: jax.Array | None, window: int | None,
+            width: int) -> Sources:
     """The two sources a later pass's query reads (`joined`), each a run of its own: the first pass's keys of
     its causal prefix, and its own pass's of its last `width + 1` real tokens (its own among them), each
     within its document (`documents`, whose rows' documents each run together, `document_begins`), its
     layer's causal `window` and the call's own `runs` over its keys where given (each run read within either
-    source's bounds); the keys' validity each source's (`valid`). The windows count a row's real tokens
-    (`counted`), as a pass's ring of keys holds them and its places count them, a padding slot none."""
+    source's bounds); the keys' validity each source's (`valid`, a caller's hidden keys among them). The
+    windows count a row's real tokens (`real`, the tokens' validity, and `documents`, `counted`), as a pass's
+    ring of keys holds them and its places count them, a padding slot none, a hidden key one."""
     laid = joined(shared, key, value, key_places)
     rows, queries, first = key.shape[0], key.shape[-3], shared.keys.shape[-3]
     index = jnp.arange(queries, dtype=jnp.int32)
-    real = jnp.ones((rows, queries), bool) if valid is None else jnp.broadcast_to(valid, (rows, queries))
+    held = None if real is None else jnp.broadcast_to(real, (rows, queries))
     if documents is not None:
         # A document id of 0 is a padding slot's (`counted_places`).
-        real = real & (jnp.asarray(documents) != 0)
-    counts = counted(real)
+        documented = jnp.asarray(documents) != 0
+        held = documented if held is None else documented & held
+    counts = None if held is None else counted(held)
     begins = (jnp.zeros((rows, queries), jnp.int32) if documents is None
-              else document_begins(documents, real))
-    low = (begins if window is None
-           else jnp.maximum(begins, _back(counts, window_sides(causal=True, sliding_window=window)[0])))
-    near, end = jnp.maximum(low, _back(counts, width)), jnp.broadcast_to(index + 1, (rows, queries))
+              else document_begins(documents, held))
+    low = (begins if window is None else jnp.maximum(
+        begins, _back(counts, window_sides(causal=True, sliding_window=window)[0], index)))
+    near, end = jnp.maximum(low, _back(counts, width, index)), jnp.broadcast_to(index + 1, (rows, queries))
     if runs is None:
         both = jnp.stack([jnp.stack([low, end], -1), jnp.stack([near + first, end + first], -1)], -2)
     else:
@@ -182,7 +191,7 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
-                   valid=masking.valid, runs=runs, window=masking.window, width=width)
+                   valid=masking.valid, real=masking.real, runs=runs, window=masking.window, width=width)
     implementation = (masking.implementation if chosen_attention() == 'auto'
                       else mask_kernel(masking.query, laid.key, decode=False))
     return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)

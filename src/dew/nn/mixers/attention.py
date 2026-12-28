@@ -421,6 +421,7 @@ class _Masking(NamedTuple):
     runs: jax.Array | KeyBits | None
     query_places: jax.Array | None
     query_slots: jax.Array | None = None
+    real: jax.Array | None = None
     reads: jax.Array | None = None
     """A cached call's count `[B, S]` of the slots `kept` each query reads alone (`_kept_alone`), in place of
     `key` and `value`."""
@@ -1219,15 +1220,14 @@ class CausalSelfAttention(nn.Module):
                 position_bias = within_reach(position_bias, masking.key.shape[-3])
             position_bias = pass_keys.both(position_bias, shared)
             bias = position_bias if bias is None else bias + position_bias
-        if paired and bias is not None:
-            bias = paired_bias(bias)
+        bias = paired_bias(bias) if paired and bias is not None else bias
         if (spec := self.relative_bias) is None:
             return bias
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
         if decode:
             query_slots, key_slots = positions, jnp.arange(keys)
-        elif keys == pass_keys.both(counted, shared).shape[-1]:
-            query_slots, key_slots = counted, pass_keys.both(counted, shared)
+        elif shared is not None or keys == length:
+            query_slots, key_slots = counted, counted if shared is None else masking.key_places
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")
@@ -1500,11 +1500,11 @@ class CausalSelfAttention(nn.Module):
         cached = isinstance(documents, CrossDocuments)
         if (cached or groups != _Groups()) and chosen_attention() != 'auto':
             implementation = masked()
-        valid = prefix_valid
+        valid = real = prefix_valid
         if (prefix is None and not cached and attention_metadata is not None
                 and (decode or (attention_metadata.valid is not None
                                 and not self._causal_implies_right_padding(attention_metadata, causal)))):
-            valid = None if decode else attention_metadata.valid
+            valid = real = None if decode else attention_metadata.valid
             if decode or chosen_attention() != 'auto':
                 implementation = masked()
         anchor = None
@@ -1543,7 +1543,7 @@ class CausalSelfAttention(nn.Module):
                             attention_metadata, B, S).max_segments) if isinstance(documents, CrossDocuments)
                         else coordinates_of(attention_metadata, B, S).max_segments)
         return _Masking(query, key, value, causal, window, mask, documents, max_segments, implementation,
-                        cursor, starts, key_places, groups, valid, runs, query_places, query_slots)
+                        cursor, starts, key_places, groups, valid, runs, query_places, query_slots, real)
 
     def _appended(self, query, key, value, positions, places, append, kv_store, segment_ids,
                   attention_metadata: AttentionMetadata | None, visibility: tuple):
