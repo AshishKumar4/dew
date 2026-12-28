@@ -99,23 +99,21 @@ class StoredConsumer:
     projection's own rows, none changed between them (`direct`), and takes their sum of squares in place of
     them (`summed`); whether a caller reads either's original arrays (`observed`); what of the projection's
     own `form` the stage cannot take (a quantization recipe or a recipe's chain, rows no device holds whole, a
-    bias no epilogue takes, one GEMM standing in for no projection's own call); the launch it plans
-    (`planned`), None where one of those already refuses it; and whether the call names the product portable
-    (`portable`), whose launch is none to plan."""
+    bias no epilogue takes, one GEMM standing in for no projection's own call); and the launch it plans
+    (`planned`), None where one of those already refuses it."""
 
     direct: bool = True
     summed: bool = True
     observed: bool = False
     form: Refusal | None = None
     planned: StoredLaunch | None = None
-    portable: bool = dataclasses.field(default_factory=grouped_matmul.names_portable)
 
 
 def _of_launch(requirement: Requirement[StoredLaunch]) -> Requirement[StoredConsumer]:
     """`requirement` of a consumer's planned launch (`StoredConsumer.planned`), which one planning none
-    meets."""
+    meets, as a product named portable does."""
     return analysed(requirement.code,
-                    lambda case: (None if case.planned is None or case.portable
+                    lambda case: (None if case.planned is None or grouped_matmul.names_portable()
                                   else requirement.analysis(case.planned)),
                     requirement.row, requirement.kind)
 
@@ -138,7 +136,8 @@ LAUNCH_SUPPORTS: tuple[Requirement[StoredLaunch], ...] = (
 
 EPILOGUE: Op[StoredConsumer] = Op(Choice.GEMM_EPILOGUE, (
     Kernel('fused', (
-        analysed('stage', lambda case: grouped_matmul.PORTABLE_STAGE if case.portable else None, INHERENT),
+        analysed('stage', lambda _: (grouped_matmul.PORTABLE_STAGE if grouped_matmul.names_portable()
+                                     else None), INHERENT),
         Requirement('producer', lambda case: case.direct,
                     "the norm after the sublayer reads no projection's own rows", INHERENT),
         Requirement('consumer', lambda case: case.summed,

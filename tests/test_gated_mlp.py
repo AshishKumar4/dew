@@ -184,6 +184,37 @@ def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
     assert isinstance(result, Squared) == expected
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("stated", ["assumed", "mesh"])
+def test_a_refusals_later_reasons_are_the_refused_calls_wherever_they_are_read(stated):
+    """An epilogue named fused over a width no whole summed blocks fill is refused at its first need; the
+    needs after it, the norm's own launch and the product's, are asked as the refusal is read. Read once the
+    call's scopes have closed and another norm kernel stands, on another GPU or none, they answer as they do
+    within the call's, whose GPU is one assumed or its mesh's alone."""
+    from dew.nn.kernels.projections import squared_product
+    from dew.nn.kernels.selection import KernelRefused
+
+    rows, matrix = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((4096, 2048), (2048, 2064)))
+    residual = rows.update(shape=(4096, 2064))
+
+    def project(x, matrix, residual):
+        return squared_product(x, matrix, None, _read_for(residual), precision=None)
+
+    mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
+    target = generation.assumed("sm103") if stated == "assumed" else jax.set_mesh(mesh)
+    with (target, jax.default_matmul_precision("tensorfloat32"),
+          generation.chosen(gemm_epilogue="fused")):
+        with pytest.raises(KernelRefused) as within:
+            jax.eval_shape(project, rows, matrix, residual)
+        reasons = within.value.refusals
+        with pytest.raises(KernelRefused) as after:
+            jax.eval_shape(project, rows, matrix, residual)
+    with (generation.assumed("sm80" if stated == "assumed" else None),
+          generation.chosen(rms_norm="xla")):
+        assert after.value.refusals == reasons
+    assert reasons[0].code == "columns"
+
+
 def _output_norms_skipped(next_fun, args, kwargs, context):
     """A Flax interceptor (`nn.intercept_methods`) returning each output norm's rows as it takes them, so the
     norms create and read no scale."""

@@ -31,7 +31,6 @@ from .generation import INHERENT
 from .grouped_cells import Kind, Made
 from .grouped_rows import gather_rows, group_offsets
 
-
 PORTABLE_STAGE = selection.Refusal(
     'stage', "an explicit portable product (grouped_matmul='xla') runs no stage in a launch", row=INHERENT)
 """Why a stage named fused is refused beside a product named portable (`names_portable`), never rewritten."""
@@ -48,7 +47,7 @@ def required(stages: tuple[generation.Choice, ...]) -> tuple[generation.Choice, 
     names fused."""
     named = tuple(stage for stage in stages if selection.forced(stage) == 'fused')
     if named and names_portable():
-        raise selection.KernelRefused(named[0], 'fused', PORTABLE_STAGE, iter(()))
+        raise selection.KernelRefused(named[0], 'fused', PORTABLE_STAGE)
     return named
 
 
@@ -690,7 +689,7 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
         return selected
     reason = selected.refusal or selection.Refusal(
         'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
-    raise selection.KernelRefused(stage, 'fused', reason, iter(()))
+    raise selection.KernelRefused(stage, 'fused', reason)
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),

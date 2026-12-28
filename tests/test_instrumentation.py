@@ -874,6 +874,81 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     assert landing > 1
 
 
+class _Swaps:
+    """A thread state of JAX's whose swaps are calls of Python's, so a sweep's interrupt lands between two of
+    them, where one lands as JAX's own compiled call returns."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def __getattr__(self, name: str):
+        return getattr(self.state, name)
+
+    def swap_local(self, value):
+        return self.state.swap_local(value)
+
+    def set_local(self, value) -> None:
+        self.state.set_local(value)
+
+
+def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_context_as_it_stood(monkeypatch):
+    """A kernel's refusal read where another mesh and another matmul precision stand, and interrupted at each
+    point it sets the refused call's own and puts the reader's back (`KernelRefused.refusals`,
+    `interrupts_let_within`, the meshes' and the settings' swaps): the reader's meshes, axes, settings and
+    handler stand as they did, and the next read gives every reason, asked of the refused call's mesh."""
+    from jax._src import core as jax_core, mesh as mesh_lib
+
+    from dew._cache import Carried
+    from dew._coordination import interrupts_held, interrupts_let, interrupts_let_within
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.generation import INHERENT, Choice
+    from dew.nn.programs import meshless
+
+    for module, state in ((mesh_lib, "device_context"), (jax_core, "axis_env_state")):
+        monkeypatch.setattr(module, state, _Swaps(getattr(module, state)))
+
+    def mesh(axis: str) -> jax.sharding.Mesh:
+        return jax.sharding.Mesh(np.asarray(jax.local_devices()[:1]), (axis,))
+
+    def axes() -> tuple[str, ...]:
+        return jax.sharding.get_abstract_mesh().axis_names
+
+    launch = selection.Op(Choice.GEMM_EPILOGUE, (selection.Kernel("fused", (
+        selection.Requirement("form", lambda case: case is None, "no form", INHERENT),
+        selection.Requirement("mesh", lambda case: axes() == ("read",), lambda case: axes()[0], INHERENT),
+    ), portable=True),))
+
+    def standing() -> tuple:
+        return (jax.sharding.get_abstract_mesh(), mesh_lib.get_concrete_mesh(), jax_core.get_axis_env(),
+                jax.config.jax_default_matmul_precision)
+
+    def refused() -> selection.KernelRefused:
+        with (jax.set_mesh(mesh("refused")), jax.default_matmul_precision("tensorfloat32"),
+              pytest.raises(selection.KernelRefused) as raised):
+            selection.decided(launch, "a call", "fused")
+        return raised.value
+
+    reading = selection.KernelRefused.refusals.fget
+    assert reading is not None
+    sweep = (reading, interrupts_let_within, interrupts_let, inspect.unwrap(interrupts_held),
+             inspect.unwrap(meshless), inspect.unwrap(Carried.__call__))
+    landing = 0
+    with jax.set_mesh(mesh("read")):
+        stood = standing()
+        while True:
+            refusal = refused()
+            with an_interrupt_at(landing, *sweep) as calls:
+                with contextlib.suppress(KeyboardInterrupt):
+                    reading(refusal)
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert standing() == stood, landing
+            assert [str(reason) for reason in refusal.refusals] == ["no form", "refused"], landing
+            if calls[0] <= landing:
+                break
+            landing += 1
+    assert landing > 1
+
+
 def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_work():
     """A let within another's work on the same hold (`interrupts_let`: a fit's start, `begun.compiling`,
     within its loop's, `StepCompiler.kept_after`) leaves the hold letting interrupts in as it found it: an
