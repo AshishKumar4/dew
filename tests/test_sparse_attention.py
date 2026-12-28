@@ -661,6 +661,27 @@ def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(pag
     assert [shape for shape, _ in call.signature[1]] == [(2, 4096, 1024)], call
 
 
+def test_an_indexers_lanes_each_read_their_own_pool_past_a_sentinel_page():
+    """Three lanes each holding a pool of one page, the middle lane's table naming a second (its pool's size:
+    no page), mapped over the lanes (`jax.vmap`) as one launch over their rows (`sparse_selection._folded`,
+    each lane's tables indexing the lanes' pools whole, `whole_pool_table`): each lane reads its own page
+    alone, the sentinel's windows none, never the next lane's page, as each lane's call alone does."""
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import _scored
+
+    def scored(query, pool, table):
+        return _scored(query, PagedEntries(pool, table, 4, 64), None, scale=0.125, window_count=None)
+
+    streams = jax.random.split(jax.random.key(0), 2)
+    query = jax.random.normal(streams[0], (3, 1, 2, 2, 32), jnp.bfloat16)
+    pool = jax.random.normal(streams[1], (3, 1, 16, 32), jnp.bfloat16)
+    table = jnp.asarray([[[0, 0]], [[0, 1]], [[0, 0]]], jnp.int32)
+    mapped = jax.vmap(scored)(query, pool, table)
+    alone = jnp.stack([scored(query[lane], pool[lane], table[lane]) for lane in range(3)])
+    np.testing.assert_array_equal(np.asarray(mapped), np.asarray(alone), strict=True)
+    assert not np.asarray(mapped)[1, ..., 16:].any()
+
+
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
     """A language-model objective's draw of a bf16 QSA decoder's variables (its `init` under
     `generation.drawing`, as a trainer draws them), its 32 tokens past its two kept windows of two, so its
