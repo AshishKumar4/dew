@@ -1174,11 +1174,12 @@ def _path(token) -> tuple | None:
 def _answered(op: str, token, path: tuple | None):
     """Qwix's rule for `op` within `token`'s providers at the module `path` names: a declared call's held
     one where it answers (`_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`: whichever
-    module is current), None where none intercepts."""
+    module is current), at the calling module's path (`_path`) for a question asked with none (outside every
+    provider: a replay where one now intercepts reads its rule), None where none intercepts."""
     held = _held(token)
     if held is not None:
-        return dict(held)[op]
-    if path is None:
+        return next(rule for name, rule in held if name == op)
+    if path is None and (path := _path(token)) is None:
         return None
     from qwix import pallas as qwix_pallas
 
