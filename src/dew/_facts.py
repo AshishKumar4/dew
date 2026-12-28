@@ -137,12 +137,41 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
         yield opened.reads
 
 
-def scopes_now() -> tuple[Hashable, ...]:
-    """Each registered scope as it answers now (`scoped_fact`): what a dispatch keys its programs on beside
-    the facts they read (`dew.nn.kernels.options`), since a scope's reads within another (a child module's,
-    a provider's) never reach a recording opened in it; process-local (a provider's identity), never held
-    by a recording."""
-    return tuple(scope() for scope in _SCOPES)
+UNREUSED = "dew._facts.unreused"
+"""The key a recording holds where what it makes may be held for no later call (`unreused`)."""
+
+
+def unreused() -> None:
+    """Hold what each open recording makes for no later call: its trace read what no fact states (a
+    provider stating none of what decides its ops, `dew.nn.precision.qwix_entry`). Such a recording never
+    holds (`still`, `reusable`): a program made within it is kept neither for a later call nor for another
+    process, made again at each."""
+    with _LOCK:
+        for each in _RECORDINGS.get():
+            each.reads[UNREUSED] = (lambda: True, False)
+
+
+def reusable(reads: Facts) -> bool:
+    """Whether what a recording made (`reads`, its facts) may be held for a later call (`unreused`)."""
+    return UNREUSED not in copied(reads)
+
+
+_ENTRY: list[Callable[[], Hashable]] = []
+"""The facts each program's trace reads where it begins (`entry_fact`, `entered`)."""
+
+
+def entry_fact[Answer](reader: Callable[[], Answer]) -> Callable[[], Answer]:
+    """Declare `reader`, a declared fact of no question (`traced_fact`, `scoped_fact`), one each program's
+    trace reads where it begins (`entered`): what its program holds on, though reads within it are another
+    scope's (a child module's, a provider's) and never reach its recording."""
+    _ENTRY.append(reader)
+    return reader
+
+
+def entered() -> None:
+    """Read each entry fact (`entry_fact`) where a program's trace begins (`dew.nn.kernels.options`)."""
+    for reader in _ENTRY:
+        reader()
 
 
 def _reaching(scope: Scope | None) -> tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]:
@@ -173,7 +202,8 @@ def copied(reads: Facts) -> Facts:
 
 def still(reads: Facts) -> bool:
     """Whether each fact of `reads` (a `recording`'s) answers now as it did when it was read."""
-    return all(asked() == answer for asked, answer in copied(reads).values())
+    held = copied(reads)
+    return UNREUSED not in held and all(asked() == answer for asked, answer in held.values())
 
 
 def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:

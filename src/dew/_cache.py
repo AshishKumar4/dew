@@ -630,11 +630,11 @@ class FactContext:
             yield
 
 
-def _context(default_value=None, *, priced: bool = True):
+def _context(default_value=None, *, priced: bool = True, portable: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered (`_registered`)."""
     context = jax.make_user_context(default_value)
-    _registered(context, priced=priced)
+    _registered(context, priced=priced, portable=portable)
     return context
 
 
@@ -1447,10 +1447,11 @@ QWIX_RULES = _context(None)
 call to a rule JAX traces past it (`captured`: its reverse, once Qwix's interception ended with the call),
 so the reverse reads the rules its call did; registered after `STAGE_SITES` so existing labels never shift."""
 
-QWIX_AROUND = _context(None)
+QWIX_AROUND = _context(None, priced=False, portable=False)
 """The providers of Qwix's a declared derivative's rule began within (`dew.nn.precision.interception_token`):
 its held rules (`QWIX_RULES`) answer while this thread's still are these, a provider entered or left within
-the rule its own; registered after `QWIX_RULES` so existing labels never shift."""
+the rule its own; its providers' activations this process's alone (neither priced nor portable); registered
+after `QWIX_RULES` so existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

@@ -684,6 +684,10 @@ class Restart:
         # The first process doing this work writes it. The pool's coordinator may own no device here.
         if self.kept is None or jax.process_index() != self.together[0]:
             return
+        if not _facts.reusable(reads):
+            _log.info("%s is traced again by each process: its trace read what no fact states",
+                      self.program.called)
+            return
         launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads) if name == _REFUSALS)
         try:
             record = {"facts": facts_told(reads, self.processes), "refused": [

@@ -31,6 +31,7 @@ import contextlib
 import contextvars
 import functools
 import math
+import dataclasses
 from collections.abc import Callable, Hashable, Sequence
 from typing import Protocol, Self, overload
 
@@ -1150,10 +1151,20 @@ def interception_token():
     return qwix.active_interception_token()
 
 
-def _held(token) -> tuple | None:
-    """The rules a declared derivative's call held (`dew._cache.QWIX_RULES`, none among them authoritative)
-    within its rule where no provider entered or left since it began (`token` the one it began within,
-    `QWIX_AROUND`); else None."""
+@dataclasses.dataclass(frozen=True)
+class HeldRules:
+    """Qwix's rule of each op a quantized site reads, as a declared call held them (`held_rules`), none
+    among them as authoritative as the rest: equal, and hashed, by their statement (`dew._facts.stated`: a
+    rule's lists and mappings stated canonically), so a trace's key holds them; the rules themselves beside
+    it."""
+
+    statement: Hashable
+    rules: tuple = dataclasses.field(compare=False)
+
+
+def _held(token) -> HeldRules | None:
+    """The rules a declared derivative's call held (`dew._cache.QWIX_RULES`) within its rule where no
+    provider entered or left since it began (`token` the one it began within, `QWIX_AROUND`); else None."""
     from dew._cache import QWIX_AROUND, QWIX_RULES
 
     held = QWIX_RULES.value
@@ -1177,7 +1188,7 @@ def _answered(op: str, token, path: tuple | None):
     where none intercepts."""
     held = _held(token)
     if held is not None:
-        return next(rule for name, rule in held if name == op)
+        return next(rule for name, rule in held.rules if name == op)
     if path is None:
         return None
     from qwix import pallas as qwix_pallas
@@ -1185,22 +1196,21 @@ def _answered(op: str, token, path: tuple | None):
     return qwix_pallas.get_rule_at(op, path)
 
 
-def held_rules() -> tuple:
-    """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`), none among
-    them as authoritative as the rest: what a declared derivative's call holds for its rule, which JAX may
-    trace past Qwix's interception or within another provider's module (`dew._cache.QWIX_RULES`)."""
+def held_rules() -> HeldRules:
+    """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`): what a
+    declared derivative's call holds for its rule, which JAX may trace past Qwix's interception or within
+    another provider's module (`dew._cache.QWIX_RULES`)."""
     token = interception_token()
     path = _path(token)
-    return tuple((op, _answered(op, token, path)) for op in _RULED)
+    rules = tuple((op, _answered(op, token, path)) for op in _RULED)
+    return HeldRules(_facts.stated(rules), rules)
 
 
 def _scope() -> tuple:
-    """The scope Qwix's rule answers in: this thread's providers (`interception_token`), the rules a
-    declared call held where they answer (`_held`), and the calling module's path where the providers'
-    own answer (`_path`). Those fix every answer within it (a provider's rules at a path are its own), so a
-    recording opened at one module holds on its own reads alone, asked again wherever it is replayed."""
+    """The scope Qwix's rule answers in: this thread's providers (`interception_token`) and the rules a
+    declared call held where they answer (`_held`)."""
     token = interception_token()
-    return token, _held(token), _path(token)
+    return token, _held(token)
 
 
 def qwix_rule(op: str = "dot_general"):
@@ -1209,10 +1219,10 @@ def qwix_rule(op: str = "dot_general"):
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
     unintercepted as matched. A fact (`_rule_here`) whose answers hold within the scope they are read in
-    (`_scope`): two providers' entries, or two modules of one, two scopes, a recording holding the one it
-    opened in; a value made outside Qwix's interception holds on its None, asked again where one opens; a
-    trace around a quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the
-    rules the call's provider answers."""
+    (`_scope`): two providers' entries two scopes, a program holding where it began (`qwix_entry`); a value
+    made outside Qwix's interception holds on its None, asked again where one opens; a trace around a
+    quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the rules the call's
+    provider answers."""
     token = interception_token()
     rule = _rule_here(op)
     if token is None or _held(token) is not None:
@@ -1229,6 +1239,43 @@ def _rule_here(op: str):
     holds and asks again (`qwix_rule`'s fact)."""
     token = interception_token()
     return _answered(op, token, _path(token))
+
+
+_UNSTATED = "unstated"
+"""The providers' stack as `_entry` answers it where one of them states none of what decides its ops: what
+a program made under it is made under is held for no later call (`dew._facts.unreused`)."""
+
+
+def _entry() -> tuple:
+    """Where a program begins as Qwix decides its products: the active providers' dispatch keys (their kinds,
+    rules and own options) in the order their dispatch falls through them (`qwix.pallas.active_rules`), the
+    calling module's path (`_path`), and a declared call's held rules (`_held`), each stated, none where
+    there is none."""
+    token = interception_token()
+    held = _held(token)
+    statement = None if held is None else held.statement
+    if token is None:
+        return (), None, statement
+    from qwix import pallas as qwix_pallas
+
+    stack = qwix_pallas.active_rules()
+    # A provider stating none of what decides its ops (`dispatch_key`: routines injected, arrays held).
+    stated = _UNSTATED if any(key is None for key in stack) else _facts.stated(stack)
+    return stated, _path(token), statement
+
+
+@_facts.entry_fact
+@_facts.scoped_fact(_entry)
+def qwix_entry() -> tuple:
+    """Where a program begins as Qwix decides its products (`_entry`): a fact each program's trace reads as
+    it begins (`dew._facts.entry_fact`), so a program made under one provider stack, at one module, holds
+    there alone, though its rule reads within a child's or another provider's scope never reach it; held by
+    the recordings opened where it answers alike (its own scope), never by one enclosing it elsewhere. Under
+    a provider stating none of what decides its ops, what the trace makes is held for no later call."""
+    entry = _entry()
+    if entry[0] == _UNSTATED:
+        _facts.unreused()
+    return entry
 
 
 def _quantized(function: Callable) -> bool:

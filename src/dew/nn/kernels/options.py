@@ -1161,7 +1161,8 @@ class OuterProgram:
         exactly that program. A racing writer may not have published them yet."""
         with interrupts_held(), self._compiling:
             if reads is not None:
-                self._programs[program] = reads
+                if _facts.reusable(reads):
+                    self._programs[program] = reads
                 return reads
             found = self._programs.get(program)
         if found is None or not _facts.still(found):
@@ -1279,7 +1280,7 @@ class OuterProgram:
             if kept is None:
                 continue
             kept_reads = _facts.copied(kept.reads)
-            if kept_reads.keys() != captured.keys():
+            if not _facts.reusable(kept_reads) or kept_reads.keys() != captured.keys():
                 continue
             if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
                 return kept.executable
@@ -1343,7 +1344,10 @@ class OuterProgram:
 
     def _kept_under(self, key: Hashable, kept: _Kept) -> None:
         """Keep `kept` under `key` (`_kept`), first, past any it replaces (its executable's or its
-        compile's). Called with `_compiling` held."""
+        compile's), none where its trace read what no fact states (`_facts.reusable`). Called with
+        `_compiling` held."""
+        if not _facts.reusable(kept.reads):
+            return
         self._kept[key] = (kept, *(each for each in self._kept.get(key, ()) if each.executable is not
                                    kept.executable and each.reserved != kept.reserved))
 
@@ -1833,7 +1837,7 @@ class OuterProgram:
                     if self.names else ())
         leaves, structure = jax.tree.flatten((dynamic, named))
         return (len(args), (positional, keywords), structure, tuple(map(signature, leaves)),
-                self.execution_context(), jax.sharding.get_mesh(), _facts.scopes_now()), dynamic, named
+                self.execution_context(), jax.sharding.get_mesh()), dynamic, named
 
     def execution_context(self) -> tuple:
         """A dispatch checks this before lowering. Include measured links and ambient compiler
@@ -2341,6 +2345,7 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
     with _records.scoped(_RAN, ran), _facts.recording() as reads:
+        _facts.entered()
         returned = call()
     return returned, reads if ran else None
 
