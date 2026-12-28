@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 
-@pytest.mark.mesh(devices=2)
 def test_a_hook_body_calling_the_host_goes_with_its_last_user():
     """A hook's body that calls the host, which no process keys (`kept_lowerings._local`): named in this
     process by its own identity, the same name while it lives, and held by no entry of its key, so it and
@@ -29,6 +28,7 @@ def test_a_hook_body_calling_the_host_goes_with_its_last_user():
     assert held() is None
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
     """Verify a matching device loads kept single- and multi-output programs via native
     `PlacedProgramKey` bindings while a second device or reordered device tuple builds its own."""
