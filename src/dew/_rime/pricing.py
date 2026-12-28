@@ -169,6 +169,13 @@ def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]
     return [int(extent) for extent in atom.aval.shape], name, itemsize
 
 
+def _array_dtype(atom: jcore.Var | jcore.Literal):
+    """A product's operand's or result's dtype: an array's, as a product's are."""
+    aval = atom.aval
+    assert isinstance(aval, ShapedArray), aval
+    return aval.dtype
+
+
 def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     """`closed`'s equations as Rime prices them at XLA's fused schedule (`facts_price_fused_equations`), each
     as a region writes it (`terms.written_equations`: in the language or outside it, a broadcast of a
@@ -209,8 +216,9 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
         elif operation.kind == "reduction":
             spec["reduce_axes"] = list(stated.axes)
         elif operation.kind == "product":
-            lhs, rhs = (atom.aval.dtype for atom in equation.invars)
-            spec["product"] = _rime_algebra.product_payload(stated, lhs, rhs, equation.outvars[0].aval.dtype)
+            lhs, rhs = (_array_dtype(atom) for atom in equation.invars)
+            spec["product"] = _rime_algebra.product_payload(stated, lhs, rhs,
+                                                            _array_dtype(equation.outvars[0]))
         if operation is not None:
             given = terms.interned_parameters(equation, operation)
             interned = _keys.parameters_key(equation.primitive, given)
