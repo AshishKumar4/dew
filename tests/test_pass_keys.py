@@ -341,7 +341,8 @@ def _sourced(seed, rows: int = 2, heads: int = 4):
     documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
     places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)))
     laid = pass_keys.sources(PassKV(first, first_values, places, documents), own, own_values, places,
-                             documents=documents, valid=None, runs=None, window=None, width=2)
+                             documents=documents, valid=None, real=documents != 0, runs=None, window=None,
+                             width=2)
     assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
     return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
 
