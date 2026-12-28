@@ -149,12 +149,18 @@ def test_a_frozen_model_a_pool_placed_is_stacked_into_its_bank_where_its_rows_li
     (`multiprocess_worker.POOL_PLACED_ROWS`): on the bank's mesh (row 19755: read on the host, a process
     fetched shards it does not hold), on its devices in another order or shape, and on other devices of one
     shape or another, a region another host holds among them (rows 19761, 19766: one program over two
-    meshes; a placement of other devices and shape, which the companion transfer refused)."""
+    meshes; a placement of other devices and shape, which the companion transfer refused). Layers a placed
+    run left every other one in host memory are stacked alike, as is a bank stacked by stage of a host
+    array's layer beside placed ones in either memory (row 20834: each host read every row whole, which no
+    host holds, and moved each to every stage's devices)."""
     for report in run_pool("placed_bank", tmp_path / "out", 2):
+        staged = report.pop("stage-led")
+        assert staged["shards"] and all(staged["shards"]) and staged["placed"] and staged["stacked"], staged
         assert set(report) == set(worker.POOL_PLACED_ROWS)
         for name, case in report.items():
-            assert case["shards"] and all(case["shards"]), (name, case)
-            assert (case["rows_addressable"], case["placed"], case["stacked"]) == (False, True, True), name
+            for ran in (case, case["mixed"]):
+                assert ran["shards"] and all(ran["shards"]), (name, ran)
+                assert (ran["rows_addressable"], ran["placed"], ran["stacked"]) == (False, True, True), name
 
 
 def test_a_pools_fit_whose_count_fails_on_its_unlogging_rank_refuses_on_every_rank_and_fits_again(tmp_path):
