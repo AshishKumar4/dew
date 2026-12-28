@@ -29,7 +29,7 @@ from dew.nn.kernels._gemm.hooks import (
     column_local,
     launch_parts,
 )
-from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
+from dew.nn.kernels.gemm import _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
@@ -571,7 +571,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
                                            whole=launched_whole(lhs, sizes, table, *cotangents))
         route = rime_route(case)
         launched = route and grouped_matmul.case_launch(case, selected=route)
-        if callable(launched) and not _UNBUILT.get():
+        if callable(launched):
             return tuple(launched())
         return apart(lhs, sizes, table, *cotangents)
 

@@ -9,12 +9,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import generations, runs
-from jax.experimental.pallas import fuser
+from generation_support import runs
 from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn.kernels import fused_gemm, gemm, generation, product
+from dew.nn.kernels import gemm, generation, product
 from dew.nn.kernels._gemm import hooks
 from dew.nn.kernels.hooks import Hook, Side
 
@@ -242,75 +241,6 @@ def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():
     with generation.assumed("sm80"):
         assert_as_exact(dew, jax.jit(plain), draw, "named kernel's pullback", seeds=SEEDS,
                         truth_fn=functools.partial(plain, wide=jnp.float64))
-
-
-def _moved_columns(columns: int, block: int):
-    """A custom fusion adding the residual's column block `c * c - c` at the product's column block `c`,
-    its pull rule mapping block 1 to 0, yet at the classifier's one-point probe (1, 2) the identity's."""
-    from jax.experimental.pallas import fuser as pallas_fuser
-
-    def moved(column):
-        return column * column - column
-
-    @pallas_fuser.custom_fusion
-    def added(prod, residual):
-        # The order traced from an iota, so the fusion's body closes over no constant.
-        count = columns // block
-        order = moved(jnp.arange(count))
-        blocks = residual.reshape(residual.shape[0], count, block)[:, order].reshape(residual.shape)
-        return prod + blocks
-
-    @added.def_pull_block_spec
-    def _(transforms):
-        (out,) = transforms
-
-        def residual_index(*indices):
-            row, column = out.block_index_transform(*indices)
-            return row, moved(column)
-
-        return out, out.replace(block_index_transform=residual_index)
-
-    @added.def_eval_rule
-    def _(ctx, prod, residual):
-        del ctx
-        return (prod + residual,)
-
-    return added
-
-
-@pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))
-def test_a_consumer_reading_its_side_off_the_tile_keeps_the_programs_value(generation_name):
-    """`fused_gemm._followed` refuses the epilogue for `_moved_columns`, the identity at one point only:
-    a map read at (1, 2) alone was taken for the tile, adding each block's own residual (row 3636)."""
-    sizes = jnp.asarray(SIZES)
-
-    def draw(seed):
-        x, w, _, _, _, u, *_ = _draw(seed)
-        return x, w, u[:, :WIDTH].astype(jnp.float32)
-
-    def fusing(x, w, r):
-        product = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True)
-        return _moved_columns(WIDTH, 64)(product, r)
-
-    def unfused(x, w, r):
-        return _moved_columns(WIDTH, 64).fun(gemm.gemm(x, w, sizes, out_dtype=jnp.float32), r)
-
-    def truth(x, w, r):
-        matrix = w.astype(jnp.bfloat16).astype(x.dtype)
-        product = jax.lax.ragged_dot(x, matrix, sizes, preferred_element_type=x.dtype)
-        return _moved_columns(WIDTH, 64).fun(product, r.astype(x.dtype))
-
-    with generation.assumed(generation_name):
-        assert_as_exact(jax.jit(fuser.fuse(fusing)), jax.jit(unfused), draw, "a residual off the tile",
-                        seeds=SEEDS, truth_fn=truth)
-
-
-def rms_norm(x, weight, epsilon=1e-6):
-    """An RMS norm of the residual stream as a model writes it: statistics at least fp32 (float64 for the
-    float64 truth), one rounding."""
-    wide = _wide(x)
-    mean_square = jnp.mean(wide * wide, axis=-1, keepdims=True)
-    return (wide * jax.lax.rsqrt(mean_square + epsilon) * weight).astype(x.dtype)
 
 
 def _momentum(dw, momentum, decay, scale, rows):

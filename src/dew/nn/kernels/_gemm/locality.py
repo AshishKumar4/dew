@@ -45,20 +45,6 @@ def follows(spec, axes, shape) -> bool:
     return True
 
 
-def tiled_body(tiled, *tiles) -> core.Jaxpr:
-    """A pulled hook's body (`fuser.pull_block_spec`'s `tiled`) traced at its two launch indices over
-    `tiles`."""
-    index = jax.ShapeDtypeStruct((), jnp.int32)
-    return jax.make_jaxpr(lambda row, column, *operands: tiled((row, column), (), *operands))(
-        index, index, *tiles).jaxpr
-
-
-def reads_position(body: core.Jaxpr) -> bool:
-    """Whether a tiled body's outputs (`tiled_body`) read its launch indices (an iota, a position mask): a
-    template's kernels place ragged tiles where no grid index says."""
-    return bool(programs.read_by(body, body.outvars).intersection(body.invars[:2]))
-
-
 def restored(tile, axes: tuple, rows: int, columns: int):
     """A side tile as its hook's whole program takes it: the singleton dimensions the launch squeezed
     (`axes`' None) given back, each real one its fragment's `rows` or `columns`; a tile the launch kept them

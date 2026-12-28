@@ -226,8 +226,7 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
 
     with jax.default_device(RimeDevice()):
         assert generation.device_generation() == "sm100"
-        for stage in (fused_gemm.EPILOGUE, fused_gemm.PROLOGUE):
-            assert selection.decided(stage, fused_gemm.Tiling(())).kernel == "fused"
+        assert selection.decided(fused_gemm.EPILOGUE, ()).kernel == "fused"
         adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
         assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"
     opened = dict.fromkeys(("cpu", "cuda", "rime_cuda"))

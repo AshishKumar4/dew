@@ -149,7 +149,6 @@ class Choice(enum.StrEnum):
     GATED_MLP = 'gated_mlp'
     GATED_READ = 'gated_read'
     GEMM_EPILOGUE = 'gemm_epilogue'
-    GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
     INDEXER_SCORES = 'indexer_scores'
     """A lightning indexer's heads' relus of a query's agreements with every key its queries share, summed

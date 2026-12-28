@@ -35,7 +35,7 @@ import math
 import operator
 import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -79,7 +79,6 @@ __all__ = [
     "Reverse",
     "Statement",
     "StraightThrough",
-    "Tiling",
     "added_cotangent",
     "bind",
     "bound_span",
@@ -574,11 +573,6 @@ class Realization:
     forward: Callable | None = None
     zero_cotangents: bool = False
     differentiated_meaning: bool = False
-    tile: Tiling | None = None
-    """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
-    product's prologue on its base's tile beside its sides'): its value the meaning traced at its operands'
-    logical types and evaluated on each tile (`Tiling.evaluate`), each value derived from a shape the
-    logical one's, and every order of it the meaning's derivative evaluated alike (`_tiled`)."""
 
     def __post_init__(self):
         policy = (self.unread, self.primal, self.live_forward, self.traced, self.placed)
@@ -697,10 +691,6 @@ def bind(statement: Statement, realization: Realization) -> Callable:
                          "of the realization's")
     if realization.launch and isinstance(law, Reverse):
         raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
-    if realization.tile is not None:
-        if fixed or statement.meaning is None or realization.launch or realization.pulled is not None:
-            raise ValueError(f"{statement.contract}: a tiled value is its meaning's of its operands alone")
-        return _tiled(statement.meaning, realization.tile, kind)
     if isinstance(law, Reverse):
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
@@ -1700,46 +1690,3 @@ def _unreached_zeros(cotangent, outputs):
     arrived = structure.flatten_up_to(cotangent)
     return structure.unflatten([jnp.zeros_like(output) if each is None else each
                                 for each, output in zip(arrived, flat, strict=True)])
-
-
-class Tiling(Protocol):
-    """How a value runs on tiles of its operands (`Realization.tile`): `evaluate(function, *tiles)` runs a
-    function of whole operands (their logical types) on the tiles given, each value it derives from a
-    shape the logical one's; `doubled()` the tiling of those operands followed by their tangents, each
-    tangent tiled as its operand is (a meaning's derivative's operands). Hashable: a tiled meaning is
-    traced once a tiling."""
-
-    def evaluate(self, function: Callable, *tiles): ...
-
-    def doubled(self) -> Tiling: ...
-
-
-@functools.lru_cache(maxsize=256)
-def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
-    """`meaning` as a kernel's stage runs it on tiles of its operands (`Realization.tile`): evaluated on
-    the tiles by `tiling` at its operands' logical types; its tangent the meaning's forward derivative's
-    tangent evaluated alike over the operands and their tangents (`Tiling.doubled`), a tiled meaning again
-    (`_tangent_of`), so every order is the meaning's, each value derived from a shape the logical one's (a
-    row's width, not a padded tile's)."""
-    def value(*tiles):
-        return tiling.evaluate(meaning, *tiles)
-
-    def tangent(primals, tangents):
-        # The value from the primals alone beside the tangent's stage: a tiling whose evaluation a
-        # linearization cannot see into (a producer's prologue tile) leaves a
-        # primal formed with the tangents unknown to reverse mode.
-        return value(*primals), _tiled(_tangent_of(meaning, len(primals)), tiling.doubled(), kind)(
-            *primals, *tangents)
-
-    return contracted("test_the_fused_norms_and_products_hold_every_order")(
-        declared_tangent(kind, value, tangent))
-
-
-@functools.lru_cache(maxsize=256)
-def _tangent_of(meaning: Callable, count: int) -> Callable:
-    """`meaning`'s forward derivative's tangent as a function of its `count` operands and then their
-    tangents: one function a meaning and arity, so a tiled meaning's orders share it."""
-    def derived(*arrays):
-        return jax.jvp(meaning, arrays[:count], arrays[count:])[1]
-
-    return derived

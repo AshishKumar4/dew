@@ -32,12 +32,9 @@ accumulator only where the epilogue's VJP reads it.
 from __future__ import annotations
 
 import collections
-import contextlib
-import contextvars
 import dataclasses
 import functools
 import types
-import weakref
 from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -50,18 +47,9 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._facts import Held
-from dew._records import scoped
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import (
-    Realization,
-    Statement,
-    Tiling,
-    bind,
-    marked,
-    with_gradients_formed,
-    zero_cotangent,
-)
+from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradients_formed, zero_cotangent
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
 from dew.nn.kernels._gemm.factored import factored
@@ -70,8 +58,6 @@ from dew.nn.kernels._gemm.hooks import (
     Hooks,
     Parted,
     Residualized,
-    StatedPrologue,
-    given_hook,
     held_outputs,
     kept_outputs,
     launch_parts,
@@ -135,40 +121,18 @@ if TYPE_CHECKING:
     from dew._rime.composites import Quote
 
 
-_UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
-    contextvars.ContextVar('gemm_unbuilt', default=False))
-"""Whether the calls traced here are weighed, not built (`unbuilt`)."""
-
-
-@contextlib.contextmanager
-def unbuilt():
-    """Within the block a call is weighed, not built: it selects and reports its launch as it would run, and
-    its value is XLA's program of the same outputs, so a pass that reads only the routes and the shapes
-    (`fused_gemm.analysis`) traces no launch's kernel, whose body is most of a call's trace (on a
-    compile-only H100, a 4B projection's and most of a fused region's)."""
-    with scoped(_UNBUILT, value=True), _cache.trial():
-        yield
-
-
-def _widened(rows, *, dtype):
-    """Rows widened to `dtype` as a launch's prologue reads them."""
-    return rows.astype(dtype)
-
-
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | MxFp8Bank,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
-         prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
-         layer: jax.Array | None = None, paired: jax.Array | None = None, beside: tuple = (),
+         compute=None, layer: jax.Array | None = None, paired: jax.Array | None = None, beside: tuple = (),
          gather: jax.Array | Gather | None = None, scatter: jax.Array | combined.Combined | None = None,
          applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None,
          stages: tuple[generation.Choice, ...] = ()):
     """Multiply each group's rows by its matrix, returning `[rows, width]` in `out_dtype` or a tuple
     in `out_dtypes`. Forward and reverse use the same declared precision (`product.declared`).
-    The fusion planner supplies `stages` even when a widened producer needs no tile callback.
-    The prologue differentiates as `prologue_meaning(lhs, *sides)`, tiled by `prologue_tiling`.
+    `stages` names the hook stages its launch must run where the call names their kernel fused.
     `compute` rounds both operands before multiplication, passing tangents through unrounded.
     The input cotangent accumulates in fp32 before rounding to the input dtype.
     A traced `layer` selects matrices in place from stacked weights. Its gradient fills that layer
@@ -184,7 +148,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     `summed_as` preserves the original accumulation contract across a change in storage dtype.
     A `hooks.Parted` prologue reads the column ranges of `lhs` where they lie."""
     lhs, prologue, applied, refused = _packed_call(rhs, lhs, prologue, (applied, applied_name), group_sizes, (
-        transpose_rhs, paired, prologue_meaning, out_dtypes, beside, selected, summed_as, gather))
+        transpose_rhs, paired, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, MxFp8Bank):
         rhs, layer, mx_out = _mxfp8_served(
@@ -204,14 +168,6 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
                   prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
                                                                 applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
-    from dew.nn.kernels import grouped_matmul
-
-    read = compute
-    if (before is None and lhs.dtype != compute
-            and generation.Choice.GEMM_PROLOGUE in grouped_matmul.required(stages)):
-        # A widening read the launch must run: the rows read as they lie, widened by its prologue.
-        read, before = lhs.dtype, functools.partial(_widened, dtype=compute)
-    before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
@@ -219,7 +175,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     rows_n = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
     before, prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes = hook_sides.lifted(
         (before, prologue_arrays, prologue_axes), (after, epilogue_arrays, epilogue_axes),
-        (rows_n, lhs.shape[1], rhs.shape[-2 if transpose_rhs else -1]), read, 1 if paired is None else 2)
+        (rows_n, lhs.shape[1], rhs.shape[-2 if transpose_rhs else -1]), compute, 1 if paired is None else 2)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     # One output whose epilogue states its form (`hooks.Formed`) runs as its tuple of one, which a launch
@@ -237,7 +193,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, **shared)
-        return _gemm(lhs.astype(read), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
+        return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
                      selected=selected, **shared)
 
@@ -506,8 +462,7 @@ def _packed_call(rhs, lhs, prologue: Hook, formed: tuple, group_sizes, given: tu
     formed prologue of the rows' shape (a gated MLP's down projection over the gated product its pair's
     epilogue formed, row 16680), its rows the formed value itself, held as `gemm` holds one
     (`_held_applied`), their derivatives the prologue's (`_applied_rows`), no prologue left; the call as
-    given elsewhere (no formed value, or one beside a gather or a prologue's JVP stated apart, each
-    refused)."""
+    given elsewhere (no formed value, or one beside a gather, each refused)."""
     applied, name = formed
     if not isinstance(rhs, PACKED_FORMATS):
         return lhs, prologue, applied, ()
@@ -549,7 +504,7 @@ none of the formed value's own, as `gemm` differentiates a formed value its laun
 
 def _packed_takes(refused: tuple) -> bool:
     """Whether a packed matrix's product (`_packed_gemm`) takes a call: none of the parts it refuses (a
-    transposed matrix, a prologue, its side operands, a pair, a prologue's JVP, several outputs) given, each
+    transposed matrix, a prologue, its side operands, a pair, several outputs) given, each
     None, False or empty where it is not (an array where it is, never compared)."""
     return all(given is None or given is False or (isinstance(given, tuple) and not given)
                for given in refused)
@@ -611,7 +566,7 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     """`gemm` of a word-packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale,
     frozen; `Bf16Window`: decoded fp32 sums), its epilogue on them in XLA before the one rounding, its rows
     scattered as any, one output; none of `refused` (a transposed matrix, a prologue, its side operands, a
-    pair, a prologue's JVP, several outputs) given."""
+    pair, several outputs) given."""
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
@@ -810,7 +765,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                                         interpret=interpret, promoted=product.promoted, dense=dense,
                                         summed_as=summed, epilogue_operands=epilogue_arrays)
         launch = grouped_matmul.launched(*call, product=product, whole=whole, stages=stages)
-        if callable(launch) and not _UNBUILT.get():
+        if callable(launch):
             return launch()
         direct = not interpret and not targets.tpu(generation.gpu_target())
         return portable(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, direct_bf16=direct)
@@ -1192,8 +1147,6 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
     through the decoded values in fp32, summed back into the rows a gather read before its one rounding (the
     frozen words, scales, sizes and table taking none)."""
     portable_product = functools.partial(_packed_portable, bank=bank)
-    if _UNBUILT.get():
-        return portable_product(rows, words, scales, sizes, gather, first)
 
     def kernel(*operands, interpret: bool):
         del interpret  # Rime's composite lowers its decomposition where no GPU takes it
@@ -1923,7 +1876,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                           transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
                           precision=precision, dense=dense, first=first, gather=gather, scatter=scatter,
                           derived=derived)
-        if not callable(launch) or _UNBUILT.get():
+        if not callable(launch):
             direct = not interpret and not targets.tpu(generation.gpu_target())
             return portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                             scatter, beside, direct_bf16=direct)
@@ -2004,7 +1957,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 def _native_batched_gemm(lhs_3d, rhs_3d, *, dtypes, several: bool, transpose_rhs: bool,
                          interpret_on_cpu: bool, precision: PrecisionLike, summed_as: tuple):
     """Run native `rime.batched_gemm` for vmapped plain `[B, M, K] @ [B, N, K]^T` products."""
-    if several or xla_products.interpreted(interpret_on_cpu) or _UNBUILT.get():
+    if several or xla_products.interpreted(interpret_on_cpu):
         return None
     from dew.nn.kernels import grouped_matmul
 
@@ -2105,7 +2058,7 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # Varying over every manual axis its operands and routing tables vary over (`sharding.varying_like`, from
     # their types: the backward traces with no map's context): typed the same on every device, the VJP of
     # an epilogue adding a side each device reads its own of summed the devices' cotangents into it (the
-    # add's broadcast transposed to a psum, row 10526), as the forward's is typed (`fused_gemm._product`'s).
+    # add's broadcast transposed to a psum, row 10526), as the forward's is typed.
     operands = (lhs, *matrices, *jax.tree.leaves(prologue_arrays),
                 *(table for table in (group_sizes, plain.get('gather'), scatter) if table is not None))
 
@@ -2357,39 +2310,14 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
     return stored_products(products, dtypes, epilogue, several=several, scatter=scatter)
 
 
-def _prologued(prologue, prologue_meaning, prologue_tiling):
-    """`prologue`, its derivatives those of `prologue_meaning` (bound, `derivatives.bind`), on tiles as
-    `prologue_tiling` runs it where given (a producer of custom derivatives, `fused_gemm.ProducerTiles`): one
-    derivative contract for forward mode, reverse mode and every higher order; the form a prologue states
-    (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
-    if prologue is None or prologue_meaning is None:
-        return prologue
-    if isinstance(prologue, Parted):  # each range's tile its function's, a meaning of the rows whole none
-        raise ValueError("a parted prologue (`hooks.Parted`) is differentiated as its function is")
-    derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
-                   Realization(prologue, kind=KernelGlue(), tile=prologue_tiling))
-    _PROLOGUE_MEANINGS[derived] = prologue_meaning
-    given = given_hook(prologue)
-    return StatedPrologue(derived, given.form) if isinstance(given, StatedPrologue) else derived
-
-
-_PROLOGUE_MEANINGS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-"""Each bound prologue's meaning (`_prologued`), which the product's reverse pass differentiates where it
-pulls the prologue back (`_prologue_cotangents` whole, `gemm_route.prologue_pulled` on an entrywise prologue's
-tiles): the binder's tiled tangent states no transpose a reverse pass traced within the product's own takes
-(two tiles' accumulators met in its transpose), and a meaning is the prologue's derivative whole, an
-entrywise one's on any tile."""
-
-
 def _meaning_of(prologue: Callable) -> Callable:
-    """`prologue`'s meaning where it is a bound prologue (`_PROLOGUE_MEANINGS`) however a launch wraps it
-    (`tuning.Prepared`, `StatedPrologue`, `ColumnLocal`), else the function it wraps."""
+    """The function `prologue` is however a launch wraps it (`tuning.Prepared`, `ColumnLocal`): the
+    prologue as written, which a reverse pass differentiates whole."""
     from dew.nn.kernels.tuning import Prepared
 
-    while isinstance(prologue, Prepared | StatedPrologue | ColumnLocal):
-        prologue = (prologue.source if isinstance(prologue, Prepared)
-                    else prologue.fn if isinstance(prologue, StatedPrologue) else prologue.hook)
-    return _PROLOGUE_MEANINGS.get(prologue, prologue)
+    while isinstance(prologue, Prepared | ColumnLocal):
+        prologue = prologue.source if isinstance(prologue, Prepared) else prologue.hook
+    return prologue
 
 
 def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None, plain=None):

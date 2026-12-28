@@ -7508,18 +7508,6 @@ null,
 429109248,
 "task"
 ],
-"tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gemm_prologue-0]": [
-0.059,
-null,
-429109248,
-"task"
-],
-"tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gemm_prologue-1]": [
-0.057,
-null,
-429109248,
-"task"
-],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.grouped_matmul-0]": [
 0.063,
 null,
@@ -8588,12 +8576,6 @@ null,
 870039552,
 "task"
 ],
-"tests/test_contracts_algebra.py::test_a_launch_bound_to_its_twin_holds_every_order[tile]": [
-0.53,
-2.485,
-870039552,
-"task"
-],
 "tests/test_contracts_algebra.py::test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout": [
 0.068,
 0.143,
@@ -9598,12 +9580,6 @@ null,
 1739104256,
 "task"
 ],
-"tests/test_contracts_gemm.py::test_a_fused_gemm_epilogue_holds_every_order": [
-1.481,
-1.984,
-1739104256,
-"task"
-],
 "tests/test_contracts_gemm.py::test_a_fused_mlp_holds_every_order[minimal]": [
 9.302,
 9.302,
@@ -9613,18 +9589,6 @@ null,
 "tests/test_contracts_gemm.py::test_a_fused_mlp_holds_every_order[ordinary]": [
 6.564,
 6.564,
-1739104256,
-"task"
-],
-"tests/test_contracts_gemm.py::test_a_gemm_prologue_holds_every_order[meaning]": [
-0.897,
-2.077,
-1739104256,
-"task"
-],
-"tests/test_contracts_gemm.py::test_a_gemm_prologue_holds_every_order[tiled]": [
-0.773,
-0.988,
 1739104256,
 "task"
 ],
@@ -20164,66 +20128,6 @@ null,
 1282490368,
 "task"
 ],
-"tests/test_fused_gemm.py::test_a_captured_scalars_effect_is_never_computed_before_the_launch": [
-0.009,
-null,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_fused_norms_launch_is_its_products_prologue": [
-1.286,
-1.951,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes[8-bit compute]": [
-0.294,
-1.76,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes[fused region]": [
-0.608,
-1.112,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes[read at its routes]": [
-0.303,
-0.424,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes[summed in]": [
-0.162,
-0.536,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_paired_widening_finishes_both_accumulators_before_the_consumer[bfloat16]": [
-0.057,
-2.926,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_paired_widening_finishes_both_accumulators_before_the_consumer[float16]": [
-0.211,
-7.19,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matrix": [
-0.284,
-1.612,
-524840960,
-"task"
-],
-"tests/test_fused_gemm.py::test_a_widening_that_states_its_own_derivative_keeps_it_before_a_regions_product": [
-0.231,
-0.256,
-524840960,
-"task"
-],
 "tests/test_gate_arms.py::test_a_draw_declared_shaped_alike_wrongly_is_red_at_its_run": [
 0.15,
 0.22,
@@ -21962,18 +21866,6 @@ null,
 474312704,
 "task"
 ],
-"tests/test_gemm_template.py::test_a_consumer_reading_its_side_off_the_tile_keeps_the_programs_value[sm80]": [
-0.202,
-0.768,
-770113536,
-"task"
-],
-"tests/test_gemm_template.py::test_a_consumer_reading_its_side_off_the_tile_keeps_the_programs_value[sm90]": [
-0.174,
-5.461,
-770113536,
-"task"
-],
 "tests/test_gemm_template.py::test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix_on_xla": [
 0.101,
 0.522,
@@ -22838,12 +22730,6 @@ null,
 "task"
 ],
 "tests/test_gpu_gemm.py::test_the_blockwise_matrix_holds_on_this_gpu": [
-0.0,
-null,
-321236992,
-"task"
-],
-"tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu": [
 0.0,
 null,
 321236992,
@@ -28571,42 +28457,6 @@ null,
 1367023616,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[fused_gemm-a fused gemm training step is on par: sm80-both-silu-residual-float16-combination56]": [
-0.095,
-null,
-1367023616,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[fused_gemm-a fused gemm training step is on par: sm80-epilogue-bias-cast-bfloat16-combination55]": [
-0.054,
-null,
-1367023616,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[fused_gemm-a fused gemm training step is on par: sm90-both-bias-cast-bfloat16-combination58]": [
-0.086,
-null,
-1367023616,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[fused_gemm-a fused gemm training step is on par: sm90-both-silu-residual-bfloat16-combination53]": [
-0.116,
-null,
-1367023616,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[fused_gemm-a fused gemm training step is on par: sm90-epilogue-bias-cast-float16-combination54]": [
-0.054,
-null,
-1367023616,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[fused_gemm-a fused gemm training step is on par: sm90-epilogue-silu-residual-bfloat16-combination57]": [
-0.075,
-null,
-1367023616,
-"task"
-],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[gated_mlp-a fused mlps training step is on par: sm100-geglu-clamped-bfloat16-combination64]": [
 0.079,
 null,
@@ -29605,12 +29455,6 @@ null,
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[delta_decode]": [
 0.003,
-null,
-1609875456,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[fused_gemm]": [
-0.548,
 null,
 1609875456,
 "task"
@@ -33121,18 +32965,6 @@ null,
 "tests/test_lowering.py::test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie[right padded-its layout beside whole activations]": [
 0.683,
 0.979,
-1671712768,
-"task"
-],
-"tests/test_lowering.py::test_a_fused_epilogues_intermediates_never_reach_global_memory[sm80]": [
-0.52,
-2.046,
-1671712768,
-"task"
-],
-"tests/test_lowering.py::test_a_fused_epilogues_intermediates_never_reach_global_memory[sm90]": [
-0.173,
-0.862,
 1671712768,
 "task"
 ],

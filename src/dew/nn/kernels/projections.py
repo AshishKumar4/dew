@@ -1978,7 +1978,7 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         rounded = value.astype(dtype)
         return rounded, jnp.square(rounded.astype(jnp.float32))
 
-    after = StatedEpilogue(squared, (), out_forms=(None, fused_gemm.SUMMED))
+    after = StatedEpilogue(squared, out_forms=(None, fused_gemm.SUMMED))
     outputs = (dtype, jnp.dtype(jnp.float32))
     inputs, weight, original, before, held = jax.tree.map(
         lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype), (rows, matrix, epilogue, prologue, applied))
@@ -2005,6 +2005,8 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         return None
 
     def store(rows, matrix, sides):
+        # The stage this launch runs, reported at every launch storing squares (a held decision traces none).
+        generation.published(fused_gemm.stage_route(fused_gemm.EPILOGUE, (after,)))
         out, partials = gemm(rows, matrix, epilogue=Hook(after, sides), out_dtype=dtype,
                              stages=(generation.Choice.GEMM_EPILOGUE,),
                              out_dtypes=outputs, summed_as=(dtype,), precision=precision, prologue=prologue,
