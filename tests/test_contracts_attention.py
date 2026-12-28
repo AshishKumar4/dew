@@ -279,6 +279,27 @@ class _CausalOnValues(nn.Module):
         return pullback(cotangent)[0]
 
 
+class _DeclaredOnValues(_CausalOnValues):
+    """`_CausalOnValues` whose call is a declared derivative's (`derivatives.declared_derivative`): its
+    forward saves the values, its backward pulls its cotangent back through the call again, a vjp traced
+    where the reverse runs, after the model's call returned."""
+
+    @nn.compact
+    def __call__(self, value):
+        from dew.nn.derivative_kinds import Protected
+        from dew.nn.derivatives import declared_derivative
+
+        def causal(held):
+            zeros = jnp.zeros_like(held)
+            return attention.scaled_dot_product_attention(zeros, zeros, held, implementation="rime",
+                                                          causal=True)
+
+        def backward(saved, cotangent):
+            return jax.vjp(causal, saved)[1](cotangent)
+
+        return declared_derivative(Protected(), causal, lambda held: (causal(held), held), backward)(value)
+
+
 def _launched(fn, *args) -> list:
     """The Rime launches `fn` of abstract `args` lowers to for an H100 (compile-only), each by its name and
     config, in program order."""
@@ -307,17 +328,19 @@ def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantiz
     assert direct == wrapped != plain, (direct, wrapped, plain)
 
 
-@pytest.mark.parametrize("staged", ["vjp", "checkpointed"])
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared"])
 def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
     """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
     whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
-    there too), lowered for an H100: its forward and reverse launch what its call does within the provider
-    (`pulled`), the quantized launch's forward and straight-through reverse, never a plain attention's that
-    a rule asked past its provider takes."""
+    there too, a declared derivative's backward pulling it back again, `_DeclaredOnValues`), lowered for an
+    H100: its forward and reverse launch what its call does within the provider (`pulled`), the quantized
+    launch's forward and straight-through reverse, never a plain attention's that a rule asked past its
+    provider takes."""
     pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
-    model = Quantization(dtype="int8").apply(_CausalOnValues())
+    model = Quantization(dtype="int8").apply(_DeclaredOnValues() if staged == "declared"
+                                             else _CausalOnValues())
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
 
     def past(x, cotangent):
