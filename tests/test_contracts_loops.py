@@ -258,9 +258,9 @@ def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="
 
 
 @pytest.mark.parametrize("blocks", [
-    pytest.param(2, id="one run", marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, id="one-run", marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     # Its twelve layers' three programs take most of a task to trace and compile: two tasks draw its seeds.
-    pytest.param(4, id="two runs", marks=pytest.mark.check1_shards(seeds=8, per_task=4))])
+    pytest.param(4, id="two-runs", marks=pytest.mark.check1_shards(seeds=8, per_task=4))])
 def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blocks, request):
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
