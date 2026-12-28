@@ -80,7 +80,9 @@ def test_a_routes_decision_builds_what_its_kernels_build_once_a_call_once():
 
 
 def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call():
-    """A measured winner can avoid planning every other arm. A rejected one is asked once."""
+    """A measured winner can avoid planning every other arm. A rejected one is asked once. A draw asks JAX's
+    own program first, which plans nothing, past a generic kernel declared before it (Rime's GEMMs, whose
+    requirement plans its launch; row 20727: 46 GEMM plans of a 40-layer start's draw)."""
     import collections
 
     from dew.nn.kernels import selection
@@ -92,15 +94,17 @@ def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call(
         taking: frozenset[str]
         cell: tuple[str, str] = ("sm80", "forward")
 
-    def kernel(name: str, *, generic: bool = False) -> selection.Kernel:
+    def kernel(name: str, *, generic: bool = False, portable: bool = False) -> selection.Kernel:
         def holds(case: Call) -> bool:
             asked[name] += 1
             return name in case.taking
 
         return selection.Kernel(name, (selection.Requirement(f"{name} takes it", holds,
-                                                             row=generation.INHERENT),), generic=generic)
+                                                             row=generation.INHERENT),),
+                                generic=generic, portable=portable)
 
-    kernels = (kernel("first"), kernel("second"), kernel("third"), kernel("portable", generic=True))
+    kernels = (kernel("first"), kernel("second"), kernel("third"), kernel("planned", generic=True),
+               kernel("portable", generic=True, portable=True))
     choice = generation.Choice("grouped_matmul")
     op = selection.Op(choice, kernels)
     taken = selection.decided(op, Call(frozenset({"second", "third", "portable"})))
@@ -110,7 +114,11 @@ def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call(
     generic = selection.decided(op, Call(frozenset({"portable"})))
     assert (generic.kernel, generic.preferred) == ("portable", "first")
     assert generic.refusal is not None and generic.refusal.code == "first takes it"
-    assert asked == {"first": 1, "second": 1, "third": 1, "portable": 1}
+    assert asked == {"first": 1, "second": 1, "third": 1, "planned": 1, "portable": 1}
+    asked.clear()
+    with generation.drawing():
+        drawn = selection.decided(op, Call(frozenset({"planned", "portable"})))
+    assert drawn.kernel == "portable" and asked == {"portable": 1}
     asked.clear()
     declaring = {name: selection.Op(choice, kernels, declared={Call.cell: (declared, "a receipt")})
                  for name, declared in (("third", kernels[2]), ("first", kernels[0]))}

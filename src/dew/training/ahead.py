@@ -2103,6 +2103,7 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     with Ledger(None) as work, stepping_whole(), modules_held():
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known,
                                resume=resume)
+    trainer._compiler.steps_kept()
     parts = {"start": 0.}
     for event in work.programs:
         key = "start" if event.called == START_PROGRAM else event.kind
