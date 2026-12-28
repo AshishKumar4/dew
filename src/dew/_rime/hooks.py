@@ -408,28 +408,15 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
     return Program(builder.finish(), tuple(read))
 
 
-def _unwrap_logical_domain(fn: Callable):
-    """Unwrap `ColumnLocal`/`StatedEpilogue`/`StatedPrologue`/`tuning.Prepared` to a folded logical-domain
-    hook carrying `logical_trace`, if present."""
-    cur = fn
-    for _ in range(4):
-        if hasattr(cur, "logical_trace"):
-            return cur
-        nxt = getattr(cur, "hook", None) or getattr(cur, "fn", None) or getattr(cur, "source", None)
-        if nxt is None or nxt is cur:
-            break
-        cur = nxt
-    return None
-
-
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
             tile_dtype, unsigned: Sequence[int], tile: tuple[int, ...] = TILE):
     """`fn` traced at `lanes` tiles (`tile`) of `tile_dtype` (those `unsigned` names uint32) then each side's
     tile, its outputs' work alone (`programs.pruned`): a value no output reads (the primal a pullback's
     forward forms) is no node of its program, nor a side only it reads one the program reads."""
     from dew.nn import programs
+    from dew.nn.kernels._gemm.hooks import logical_tracer
 
-    logical = _unwrap_logical_domain(fn)
+    logical = logical_tracer(fn)
     if logical is not None:
         fn, tile, side_tiles = logical.logical_trace(tile, [s for s, _ in sides])
     else:

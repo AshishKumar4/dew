@@ -4,7 +4,7 @@ its dimensions of one for a launch (`launchable`), or taken as an output's tiles
 gradient's epilogue's over its gradient (`gradient_sides`, `gradient_epilogue`)."""
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -248,9 +248,9 @@ class GradientSideDescriptor:
         return jax.ShapeDtypeStruct(self.tile_shape(tile), dtype)
 
 
-def gradient_side(axes: tuple) -> GradientSideDescriptor:
+def gradient_side(axes: Sequence[str | None]) -> GradientSideDescriptor:
     """Derive callback tile dimensions and backing-buffer axes for one `gemm_t` epilogue side."""
-    backing = tuple(axes)
+    backing = tuple(axis for axis in axes if axis is not None)
     return GradientSideDescriptor(backing, tile_dims(backing))
 
 

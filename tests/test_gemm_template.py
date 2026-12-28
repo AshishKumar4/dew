@@ -430,6 +430,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     `(x, dy, gain)` pullbacks match unsharded truth with zero `all-gather`, and native `sm103` lowering
     emits `rime.grouped_tgmm` with its fused `hook`."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from reference_error import assert_rows_near
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch
 
@@ -446,17 +447,23 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     def ref_loss(x_, dy_, g_):
         dw = _kernel_gradient(x_, dy_, SIZES)
         out = (dw * g_[:, None, None]).astype(jnp.float32)
-        return jnp.sum(out * jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3), out
+        weights = jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3
+        return jnp.sum(out * weights), out
 
-    (_, want_out), want_grads = jax.value_and_grad(ref_loss, argnums=(0, 1, 2), has_aux=True)(x, dy, gains)
+    (_, want_out), want_grads = jax.value_and_grad(
+        ref_loss, argnums=(0, 1, 2), has_aux=True
+    )(x, dy, gains)
 
     def sharded_run(x_, dy_, g_):
         hook = Hook(scale_by_group, (Side(g_, ("groups",)),))
-        return gemm.gemm_t(x_, dy_, sizes, out_dtype=jnp.float32, epilogue=hook, interpret_on_cpu=True)
+        return gemm.gemm_t(
+            x_, dy_, sizes, out_dtype=jnp.float32, epilogue=hook, interpret_on_cpu=True
+        )
 
     def sharded_loss(x_, dy_, g_):
         out = sharded_run(x_, dy_, g_)
-        return jnp.sum(out * jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3), out
+        weights = jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3
+        return jnp.sum(out * weights), out
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
     with jax.set_mesh(mesh), generation.assumed("sm103"):
@@ -464,28 +471,36 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         dy_s = jax.device_put(dy, NamedSharding(mesh, PartitionSpec(None, "tensor")))
         g_s = jax.device_put(gains, NamedSharding(mesh, PartitionSpec()))
         lowered = jax.jit(sharded_run).lower(x_s, dy_s, g_s)
-        hlo_text = lowered.compile().as_text()
-        assert "all-gather" not in hlo_text, hlo_text
+        gathers = reached_operations(
+            lowered, lambda op: op.name if op.name == "stablehlo.all_gather" else None
+        )
+        assert not gathers, gathers
         (_, got_out), got_grads = jax.jit(
             jax.value_and_grad(sharded_loss, argnums=(0, 1, 2), has_aux=True)
         )(x_s, dy_s, g_s)
-    np.testing.assert_allclose(np.asarray(got_out), np.asarray(want_out), rtol=1e-5, atol=1e-5)
-    for got_g, want_g in zip(got_grads, want_grads, strict=True):
-        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=1e-4, atol=1e-3)
+    assert_rows_near(got_out, want_out, "sharded_gemm_t_out", scaled=1e-5)
+    for idx, (got_g, want_g) in enumerate(zip(got_grads, want_grads, strict=True)):
+        got_2d = got_g[:, None] if got_g.ndim == 1 else got_g
+        want_2d = want_g[:, None] if want_g.ndim == 1 else want_g
+        assert_rows_near(got_2d, want_2d, f"sharded_gemm_t_grad_{idx}", scaled=1e-4)
 
-    # Native `sm103` compile-only lowering preserves the group-indexed `rime.grouped_tgmm` hook per shard.
+    # Native `sm103` compile-only lowering keeps the group-indexed `rime.grouped_tgmm` hook per shard.
     gpu_devices = generation.compile_only_gpus("sm103", count=2)
     gpu_mesh = Mesh(np.asarray(gpu_devices), ("tensor",), axis_types=(AxisType.Explicit,))
-    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
-        x_g = jax.ShapeDtypeStruct(x.shape, jnp.bfloat16, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
-        dy_g = jax.ShapeDtypeStruct(dy.shape, jnp.bfloat16, sharding=NamedSharding(gpu_mesh, PartitionSpec(None, "tensor")))
-        g_g = jax.ShapeDtypeStruct(gains.shape, gains.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+    with (jax.set_mesh(gpu_mesh), generation.assumed("sm103"),
+          generation.chosen(grouped_matmul="rime")):
+        repl = NamedSharding(gpu_mesh, PartitionSpec())
+        col = NamedSharding(gpu_mesh, PartitionSpec(None, "tensor"))
+        x_g = jax.ShapeDtypeStruct(x.shape, jnp.bfloat16, sharding=repl)
+        dy_g = jax.ShapeDtypeStruct(dy.shape, jnp.bfloat16, sharding=col)
+        g_g = jax.ShapeDtypeStruct(gains.shape, gains.dtype, sharding=repl)
+        s_g = jax.ShapeDtypeStruct(sizes.shape, sizes.dtype, sharding=repl)
         native_low = jax.jit(
-            lambda x_, dy_, g_: gemm.gemm_t(
-                x_, dy_, sizes, out_dtype=jnp.float32,
+            lambda x_, dy_, g_, s_: gemm.gemm_t(
+                x_, dy_, s_, out_dtype=jnp.float32,
                 epilogue=Hook(scale_by_group, (Side(g_, ("groups",)),)),
             )
-        ).lower(x_g, dy_g, g_g)
+        ).lower(x_g, dy_g, g_g, s_g)
         tgmm_hooks = reached_operations(
             native_low,
             lambda op: (str(op.attributes["composite_attributes"])

@@ -231,6 +231,31 @@ def _program_form(jaxpr, named: dict) -> tuple:
 
 
 @runtime_checkable
+class LogicalTraced(Protocol):
+    """A hook carrying an explicit logical-domain trace adapter (`_FoldedLogicalHook`): returns
+    `(fn, tile, side_tiles)` so Rime traces the hook at its original per-item logical domain."""
+
+    def logical_trace(
+        self, tile: tuple[int, ...], side_tiles: list
+    ) -> tuple[Callable, tuple[int, ...], list]: ...
+
+
+def logical_tracer(hook: Callable) -> LogicalTraced | None:
+    """Return `hook`'s `LogicalTraced` owner through Dew's typed hook wrappers (`tuning.Prepared`,
+    `StatedEpilogue`/`StatedPrologue`, `ColumnLocal`), never stripping arbitrary user callables."""
+    cur: object = given_hook(hook)
+    while True:
+        if isinstance(cur, LogicalTraced):
+            return cur
+        if isinstance(cur, (StatedEpilogue, StatedPrologue)):
+            cur = cur.fn
+        elif isinstance(cur, ColumnLocal):
+            cur = cur.hook
+        else:
+            return None
+
+
+@runtime_checkable
 class Formed(Protocol):
     """An epilogue that states how each of its outputs stores (`Hooks.out_forms`, `quantized.Form`): one
     whose outputs are narrower than its tile (`wide.Gated`'s gated product), which a launch's declared

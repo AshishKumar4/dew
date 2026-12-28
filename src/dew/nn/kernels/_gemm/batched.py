@@ -46,7 +46,9 @@ class _FoldedLogicalHook:
     folded_axes: tuple[tuple, ...]
     lanes: int
 
-    def logical_trace(self, tile: tuple[int, ...], side_tiles: list) -> tuple[Callable, tuple[int, ...], list]:
+    def logical_trace(
+        self, tile: tuple[int, ...], side_tiles: list
+    ) -> tuple[Callable, tuple[int, ...], list]:
         logical_tile = (self.rows_each, *tile[1:]) if tile else tile
         logical_sides = []
         for st, exp, ax in zip(side_tiles, self.expanded, self.folded_axes, strict=True):
@@ -67,7 +69,7 @@ class _FoldedLogicalHook:
         side_in_axes = []
         for s, exp, ax in zip(flat_args[self.lanes:], self.expanded, self.folded_axes, strict=True):
             if exp:
-                # `sides.rows` repeated each group's slice `m` times along axis 0; recover `(b, ...)` per group.
+                # `sides.rows` repeats each group's slice `m` times along axis 0; recover `(b, ...)`.
                 batched_sides.append(s.reshape(b, m, *s.shape[1:])[:, 0])
                 side_in_axes.append(0)
             elif 'rows' in ax:
