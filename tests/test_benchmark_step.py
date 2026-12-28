@@ -176,8 +176,10 @@ def test_a_runs_peak_is_all_its_client_held_at_once_or_unknown(monkeypatch):
         monkeypatch.setattr(jax, "local_devices", lambda: list(devices))
         row = peak_memory.local().row()
         peak = gate.peak(row)
-        recorded = common.stated_peak_gib(common.device_memory()["peak_allocated_bytes"])
-        assert peak_memory_gib(devices) == recorded == peak
+        recorded = common.device_memory()
+        assert peak_memory_gib(devices) == common.stated_peak_gib(recorded["peak_allocated_bytes"]) == peak
+        in_use = [device.figures.get("peak_bytes_in_use") for device in devices]
+        assert recorded["peak_in_use_bytes"] == in_use
         return peak, row["peak_in_use_bytes"], row["peak_reserved_bytes"]
 
     pool = Stating(peak_bytes_in_use=arrays, peak_bytes_reserved=0)
