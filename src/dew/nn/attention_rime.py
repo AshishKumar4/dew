@@ -253,7 +253,12 @@ def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks
         anchors.append(jnp.moveaxis(lse, 1, 2))
     anchors = jnp.stack(anchors, axis=-1)
     totals = jnp.where(jnp.isneginf(anchors), 0.0, 1.0)
-    merged, _, _ = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(), axis=-1)
+    merged, _, anchor = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(),
+                                           axis=-1)
+    if not spans.excluded:
+        # Each source neutral where it holds no mass, the call's own policy past their merge, as `attend`'s: a
+        # row of no mass in either reads NaN where the call hides no key, its value and its derivative.
+        merged = merged / jnp.where(jnp.isneginf(anchor)[..., None], jnp.nan, 1.0).astype(merged.dtype)
     return merged
 
 
