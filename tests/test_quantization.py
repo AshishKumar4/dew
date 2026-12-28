@@ -233,6 +233,28 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
                            "Qwix's own PTQ decoder scanned and unrolled")
 
 
+def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
+    """A Dense layer Qwix quantizes directly (`qwix.quantize_model` with a provider that runs unjitted,
+    which sets none of Dew's quantization contexts), stepped through `dew.jit`: the rule its provider answers
+    within the call (`dew.nn.precision.qwix_rule`, read where the layer hands Qwix its product) is the
+    call's own, never the step's, where Qwix answers none, so the step's program is taken again at the next
+    identical call with no trace (`executable_only`)."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.dense import Dense
+    from dew.telemetry.compiles import executable_only
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    variables = model.init(jax.random.key(1), x)
+    step = dew.jit(lambda x: model.apply(variables, x))
+    first = step(x)
+    with executable_only():
+        again = step(x)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(again), strict=True)
+
+
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
 @pytest.mark.parametrize("weight_only", [False, True])
 def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, weight_only):

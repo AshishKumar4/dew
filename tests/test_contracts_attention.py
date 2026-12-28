@@ -265,6 +265,57 @@ def test_a_quantized_attention_step_is_taken_again_with_no_trace():
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other), strict=True)
 
 
+class _CausalOnValues(nn.Module):
+    """Causal attention on Rime of zero queries and keys over `value`, its rows' cumulative means; and the
+    pullback of a `cotangent` taken within the call (`pulled`)."""
+
+    @nn.compact
+    def __call__(self, value):
+        zeros = jnp.zeros_like(value)
+        return attention.scaled_dot_product_attention(zeros, zeros, value, implementation="rime", causal=True)
+
+    def pulled(self, value, cotangent):
+        _, pullback = jax.vjp(lambda held: self.__call__(held), value)
+        return pullback(cotangent)[0]
+
+
+def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does():
+    """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
+    contexts), its attention on Rime: the rule at its call takes it to Rime's quantized launch
+    (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
+    computing alike and neither as the plain model."""
+    qwix = pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
+    direct, wrapped, plain = (np.asarray(model.apply(model.init(jax.random.key(0), value), value))
+                              for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
+                                            Quantization(dtype="int8").apply(_CausalOnValues()),
+                                            _CausalOnValues()))
+    np.testing.assert_array_equal(direct, wrapped, strict=True)
+    assert not np.array_equal(direct, plain)
+
+
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed"])
+def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
+    whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
+    there too): the reverse is the one its call takes within the provider (`pulled`), the quantized
+    launch's straight-through, never a plain attention's that a rule asked past its provider gives."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    model = Quantization(dtype="int8").apply(_CausalOnValues())
+    value = jax.random.normal(jax.random.key(0), (1, 16, 1, 16), jnp.bfloat16)
+    cotangent = jax.random.normal(jax.random.key(1), value.shape, jnp.bfloat16)
+    variables = model.init(jax.random.key(2), value)
+    called = functools.partial(model.apply, variables)
+    _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, value)
+    within = model.apply(variables, value, cotangent, method=_CausalOnValues.pulled)
+    np.testing.assert_array_equal(np.asarray(pullback(cotangent)[0]), np.asarray(within), strict=True)
+
+
 def _quantized_attention(**call):
     """An int8 Qwix model's call on Rime's quantized launch (`attention_quantized`) and its variables at
     `query`, `key`, `value` and `valid`, the call's other arguments `call`."""

@@ -654,6 +654,33 @@ print(json.dumps({"loaded": loaded, "rate": float(cotangent[0])}))
     assert fresh(script, platforms="cpu") == {"loaded": False, "rate": 2.0}
 
 
+def test_a_rules_reverse_reads_a_stage_stacked_banks_dispatch_as_its_call_did_past_the_stage_block():
+    """A declared derivative over an expert bank stacked by stage (`params/stages/<run>/moe/wi`, a stage-local
+    run's leaf under `held_by_stage`) whose backward reads the bank's dispatch, its pullback run past both
+    the stage-local block and the tables' (`boxed`): it reads the dispatch its stored layer is bound
+    ('exchange'), the call's stage-local sites carried with the tables (`_cache.STAGE_SITES`), not the
+    default the stacked path alone names ('auto')."""
+    from dew.nn import derivative_kinds, derivatives, sharding
+    from dew.nn.backbones.decoder_stack import DecoderBank, StackView
+
+    view = StackView(((0, 2),), stages=2, staged=("params",))
+    stacked = tuple(jax.tree_util.DictKey(name) for name in ("params", "stages", view.bank_names()[0],
+                                                             "moe", "wi"))
+
+    def backward(residuals, cotangent):
+        del residuals
+        return (cotangent * (2.0 if sharding.declared_dispatch(stacked) == "exchange" else 3.0),)
+
+    doubled = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * 2.0,
+                                              lambda x: (x * 2.0, None), backward)
+    with sharding.held_by_stage([DecoderBank((), view)]), sharding.boxed({}, {_BANK: "exchange"}):
+        assert sharding.declared_dispatch(stacked) == "exchange"
+        _, pulled = jax.vjp(doubled, jnp.ones((4,), jnp.float32))
+    assert sharding.declared_dispatch(stacked) == "auto"
+    (cotangent,) = pulled(jnp.ones((4,), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), 2.0, np.float32))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(traces):
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
