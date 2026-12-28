@@ -8,6 +8,7 @@ import functools
 import os
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
@@ -499,8 +500,6 @@ def test_a_step_under_a_provider_stating_none_of_its_dispatch_is_made_again_at_e
 
 
 RULED_CHILD = """
-import jax
-import jax.numpy as jnp
 import flax.linen as nn
 from dew.nn.precision import float32_einsum
 
@@ -511,17 +510,16 @@ class Child(nn.Module):
         return float32_einsum("bi,io->bo", x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
 
 
-x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
-variables = Child().init(jax.random.key(1), x)
-
-
-def applied(x):
+def applied(variables, x):
     return Child().apply(variables, x)
 """
 
 RESTARTED_RULED = """
-import json, sys
+import json, site, sys
+
+sys.path.insert(0, site.getusersitepackages())
 import flax.linen as nn
+import jax
 import jax.numpy as jnp
 import numpy as np
 import qwix
@@ -531,12 +529,14 @@ from dew.telemetry.compiles import Compiles
 
 listened = Compiles(None).__enter__()
 step = answering(ruled_child.applied)
+x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+variables = ruled_child.Child().init(jax.random.key(1), x)
 
 
 class Entry(nn.Module):
     @nn.compact
     def __call__(self, x):
-        return step(x)
+        return step(variables, x)
 
 
 class Outer(nn.Module):
@@ -552,7 +552,7 @@ class Own(qwix.QtProvider):
 qtype = {"int8": jnp.int8, "fp8": jnp.float8_e4m3fn}[sys.argv[1]]
 kind = {"qt": qwix.QtProvider, "own": Own}[sys.argv[2]]
 provider = kind([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)])
-out = qwix.quantize_model(Outer(), provider).apply({}, ruled_child.x)
+out = qwix.quantize_model(Outer(), provider).apply({}, x)
 traced = len({id(program.span) for program in listened.programs
               if program.span is not None and program.span.traced})
 print(json.dumps({"traced": traced, "out": np.asarray(out).tolist()}))
@@ -560,28 +560,41 @@ print(json.dumps({"traced": traced, "out": np.asarray(out).tolist()}))
 
 
 def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_providers_own(tmp_path):
-    """A restarted step (`answering`) applying a child model, its rule matched at the child's root alone,
-    called within a named module of a model Qwix quantizes directly, in new processes over one compilation
-    cache: under int8 it is traced and kept; under fp8, the same path and shapes, its program holds the
-    provider stack it began under (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it
-    is traced again and computes as a process keeping nothing; under int8 again it is traced not at all.
-    Under a provider stating none of its dispatch (a subclass of Qt's opting into no key) it is kept for no
-    process: traced again in the next, computing alike."""
+    """A restarted step (`answering`) of an installed package's code applying a child model, its rule
+    matched at the child's root alone, called within a named module of a model Qwix quantizes directly, in
+    new processes over one compilation cache: under int8 it is traced and kept, and under int8 again traced
+    not at all; under fp8, the same path and shapes, its program holds the provider stack it began under
+    (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it is traced again and computes
+    as a process keeping nothing. Under a provider stating none of its dispatch (a subclass of Qt's opting
+    into no key) it reaches its keeping and is kept for no process: traced again in the next, computing
+    alike, the cache holding no record more."""
     pytest.importorskip("qwix")
     from process_support import fresh
 
-    (tmp_path / "ruled_child.py").write_text(RULED_CHILD)
-    variables = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": "true"}
+    installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
+    (release := installed / "ruled-1.0.dist-info").mkdir(parents=True)
+    (release / "METADATA").write_text("Metadata-Version: 2.1\nName: ruled\nVersion: 1.0\n")
+    (release / "top_level.txt").write_text("ruled_child\n")
+    (installed / "ruled_child.py").write_text(RULED_CHILD)
+    variables = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": "true",
+                 "PYTHONUSERBASE": str(tmp_path)}
 
     def run(qtype, cache, kind="qt"):
-        return fresh(RESTARTED_RULED, qtype, kind, cache_dir=tmp_path / cache, cwd=tmp_path,
-                     variables=variables)
+        return fresh(RESTARTED_RULED, qtype, kind, cache_dir=tmp_path / cache, variables=variables)
 
-    int8, fp8, again = run("int8", "kept"), run("fp8", "kept"), run("int8", "kept")
-    alone = run("fp8", "alone")
-    assert int8["traced"] and fp8["traced"] and not again["traced"], (int8, fp8, again)
+    def records(cache):
+        return sorted(path.name for path in (tmp_path / cache).glob("dew-*")
+                      if path.is_file() and not path.name.endswith("-atime"))
+
+    int8, again = run("int8", "kept"), run("int8", "kept")
+    assert int8["traced"] and not again["traced"], (int8, again)
+    fp8, alone = run("fp8", "kept"), run("fp8", "alone")
+    assert fp8["traced"], fp8
     assert fp8["out"] == alone["out"] != int8["out"] == again["out"]
-    unkeyed, unkeyed_again = run("int8", "unkeyed", "own"), run("int8", "unkeyed", "own")
+    assert records("kept")
+    unkeyed = run("int8", "unkeyed", "own")
+    assert not records("unkeyed")
+    unkeyed_again = run("int8", "unkeyed", "own")
     assert unkeyed["traced"] and unkeyed_again["traced"], (unkeyed, unkeyed_again)
     assert unkeyed["out"] == unkeyed_again["out"] == int8["out"]
 
