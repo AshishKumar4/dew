@@ -255,7 +255,7 @@ def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back()
     def pulled(valid):
         def loss(query):
             out = model.apply(variables, query, key, value, valid)
-            return jnp.sum(out.astype(jnp.float32) ** 2), out
+            return jnp.sum(jnp.asarray(out, jnp.float32) ** 2), out
 
         (_, out), d_query = jax.value_and_grad(loss, has_aux=True)(query)
         return out, d_query
@@ -277,8 +277,8 @@ def test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequenc
     from dew.training import MeshSpec
 
     axes, heads = ({"sequence": 2}, 4) if exchange == "all-to-all" else (
-        {"data": 2, "tensor": 2, "sequence": 2}, 6)
-    rows = axes.get("data", 1)
+        {"fsdp": 2, "tensor": 2, "sequence": 2}, 6)
+    rows = axes.get("fsdp", 1)
     mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
 
     def draw(seed):
