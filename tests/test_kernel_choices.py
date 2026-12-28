@@ -531,8 +531,9 @@ def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
     weight = np.eye(256, dtype=np.float32)
 
     def projected(y):
+        # The norm's float32 row, multiplied in bf16 as the GEMM takes it.
         with kernels.use(grouped_matmul="rime"):
-            return gemm.gemm(y, jnp.asarray(weight, y.dtype), out_dtype=y.dtype)
+            return gemm.gemm(y.astype(jnp.bfloat16), jnp.asarray(weight, jnp.bfloat16), out_dtype=y.dtype)
 
     def normed(x):
         return norms.stream_rms_normalized(x, None, jnp.ones((256,), jnp.float32), 1e-6, x.dtype,
