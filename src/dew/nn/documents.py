@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.layout import document_firsts, document_starts, prefix_max
 from dew.nn.precision import widened
@@ -40,11 +41,14 @@ def document_ids(segment_ids) -> tuple[jax.Array, jax.Array]:
     """The query's and the key's ids of `segment_ids`, one `[B, S]` array of a
     call's own documents or a `CrossDocuments`, the two in one dtype (their
     promotion), so an id names one document on both sides however it is
-    ordered."""
+    ordered, and over the rows both share (a side of one row every row's, as
+    its other's rows read it)."""
     if isinstance(segment_ids, CrossDocuments):
         queries, keys = jnp.asarray(segment_ids.query), jnp.asarray(segment_ids.key)
         common = jnp.promote_types(queries.dtype, keys.dtype)
-        return queries.astype(common), keys.astype(common)
+        rows = np.broadcast_shapes(queries.shape[:1], keys.shape[:1])
+        return (jnp.broadcast_to(queries.astype(common), rows + queries.shape[1:]),
+                jnp.broadcast_to(keys.astype(common), rows + keys.shape[1:]))
     return jnp.asarray(segment_ids), jnp.asarray(segment_ids)
 
 
