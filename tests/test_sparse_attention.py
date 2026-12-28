@@ -1048,8 +1048,8 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
         return indexer.apply(v, *operands, method=lambda m, *a: piece_bits(spec, *a, m), mutable=[SELECTIONS])
 
     program = jax.make_jaxpr(observed)(variables, *held)
-    widths = {var.aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
-              if getattr(var.aval, "shape", ())[:3] == (1, 64, 4)}
+    widths = {shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+              if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, 64, 4)}
     assert 256 in widths and not any(width >= 512 for width in widths), widths
 
 
