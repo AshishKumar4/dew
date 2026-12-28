@@ -119,7 +119,9 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
     (primals,) = [case for case in form.cases.operands
                   if all(p.dtype == jnp.float32 for p in case) and len(case[0].shape) <= 3][-1:]
     shapes = [(3, 5, *(extent + 1 for extent in primal.shape[1:])) for primal in primals]
-    meaning = jax.vmap(form.meaning)
+    # The meaning over the operands its cases draw, a static of its own at its default (a unit norm's eps): a
+    # bound function's every parameter is an operand or a declared static, as JAX's custom rules bind them.
+    meaning = jax.vmap(lambda *operands: form.meaning(*operands))
     reduced = None if form.layout == "elementwise" else (lambda: tuple(range(2, len(shapes[0]))))
     bound = tangents.derived(meaning, name, layout=form.layout, axes=reduced)
     drawn = normal_draw(6201, *shapes)
