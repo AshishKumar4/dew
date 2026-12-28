@@ -499,7 +499,8 @@ def test_a_bound_meanings_rule_with_no_direction_moving_returns_its_values_symbo
     both's), and its value the realization's."""
     from jax.custom_derivatives import SymbolicZero
 
-    from dew.nn.derivatives import Realization, Statement, bind
+    from dew import _cache
+    from dew.nn.derivatives import Realization, Statement, _Context, bind
 
     def rounded(x, b):
         return (x * jnp.sqrt(b)).astype(jnp.bfloat16).astype(x.dtype)
@@ -509,7 +510,8 @@ def test_a_bound_meanings_rule_with_no_direction_moving_returns_its_values_symbo
     (x,) = normal_draw(3286, (5,))
     frozen = jnp.zeros((5,), jnp.float32)
     zeros = tuple(SymbolicZero(jax.typeof(operand).to_tangent_aval()) for operand in (x, frozen))
-    value, tangent = bound.jvp((x, frozen), zeros)
+    # The rule as JAX registered it, its first argument the context its call stands in (`_Calling`).
+    value, tangent = bound.rule.jvp(_Context(_cache.carried()), (x, frozen), zeros)
     np.testing.assert_array_equal(np.asarray(value), np.asarray(rounded(x, frozen)))
     assert isinstance(tangent, SymbolicZero), tangent
     assert tangent.aval == jax.typeof(value).to_tangent_aval(), tangent.aval

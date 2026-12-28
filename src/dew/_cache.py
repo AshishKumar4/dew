@@ -29,7 +29,18 @@ import jax
 from dew import _environment
 from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import RIME_PLATFORMS, apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
-from dew._facts import Held, answered, answering, recorded, recording, replay, still, traced_fact
+from dew._facts import (
+    Held,
+    answered,
+    answering,
+    matmul_precision,
+    recorded,
+    recording,
+    replay,
+    still,
+    traced_fact,
+    x64,
+)
 from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON, scoped
 
@@ -594,6 +605,11 @@ def context_value(label: str):
     return _CONTEXTS[int(label.removeprefix(CONTEXT_LABEL))].value
 
 
+STATE_FACTS = (context_value, matmul_precision, x64)
+"""The facts a trace-affecting state answers (`Carried`): Dew's contexts read as facts (`context_value`) and
+JAX's settings read as facts (`dew._facts.matmul_precision`, `dew._facts.x64`)."""
+
+
 class FactContext:
     """A context of Dew's (`_context`) its readers read through a fact of its value (`context_value`), set as
     JAX's own is (`context(new_value)`). The key of a trace held with its facts leaves it out (`FACT_STATES`):
@@ -1073,7 +1089,11 @@ class Carried:
     def __call__(self) -> Iterator[None]:
         from flax import linen as nn
 
-        with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
+        # Its states entered as a block's own: the answers they give the facts read within (`STATE_FACTS`) are
+        # this context's, kept from the recordings around it (`answering`), so a trace held around a rule run
+        # under it (a derivative's, traced past the block its call stood in) keys on the answers it reads
+        # itself, never on the rule's.
+        with answering(*STATE_FACTS), nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
             for name, value in self.states:
                 # A state that stands so here is entered already: a server enters some 165 twice a step.
                 if (held := (state := _named_state(name)).value) is not value and held != value:
@@ -1108,6 +1128,18 @@ def carried() -> Carried:
 
     return Carried(tuple((name, state.value) for name, state in _named_states()),
                    tuple(nn.get_logical_axis_rules()))
+
+
+def captured() -> Carried:
+    """This thread's trace-affecting states (`carried`) as a rule traced later restores them (a declared
+    derivative's, `dew.nn.derivatives._Calling`; a linear map's expansion and transposition,
+    `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
+    facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals): a trace held
+    around the capture holds where each answers as it did, and is traced again, capturing its own, where one
+    answers otherwise."""
+    for at in FACT_STATES:
+        context_value(STATE_LABELS[at])
+    return carried()
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
-from reference_error import assert_as_exact, seeds_for
+from reference_error import assert_as_exact, assert_within_roundings, seeds_for
 
 from dew.algebra import scan
 from dew.nn import means
@@ -119,7 +119,9 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
     (primals,) = [case for case in form.cases.operands
                   if all(p.dtype == jnp.float32 for p in case) and len(case[0].shape) <= 3][-1:]
     shapes = [(3, 5, *(extent + 1 for extent in primal.shape[1:])) for primal in primals]
-    meaning = jax.vmap(form.meaning)
+    # The meaning over the operands its cases draw, a static of its own at its default (a unit norm's eps): a
+    # bound function's every parameter is an operand or a declared static, as JAX's custom rules bind them.
+    meaning = jax.vmap(lambda *operands: form.meaning(*operands))
     reduced = None if form.layout == "elementwise" else (lambda: tuple(range(2, len(shapes[0]))))
     bound = tangents.derived(meaning, name, layout=form.layout, axes=reduced)
     drawn = normal_draw(6201, *shapes)
@@ -130,6 +132,30 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
     for edge, scale in SCALES.items():
         assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
                         f"the derived {name} {edge}", plain_fn=meaning, taking=BOUND_ORDERS)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_a_derived_tangents_static_argument_keeps_its_place_where_it_trails(dtype):
+    """A derived tangent whose static argument trails its operand, left to its default, given by place or
+    by keyword: its rule calls the value with each argument in its own place, a narrow operand's widened
+    one too, so its tangent is the declaration the static argument names."""
+    from dew.nn.derived import tangents
+
+    exp = tangents.derived(lambda x, base="e": jnp.exp2(x) if base == "2" else jnp.exp(x),
+                           lambda base: "exp2" if base == "2" else "exp", nondiff_argnums=(1,))
+    x = jnp.asarray([-1.5, 0.5, 2.0], dtype)
+    wide = np.asarray(x, np.float64)
+    base2 = np.log(2) * np.exp2(wide)
+    for called, slope in ((lambda x: exp(x), np.exp(wide)), (lambda x: exp(x, "2"), base2),
+                          (lambda x: exp(x, base="2"), base2)):
+        tangent = jax.jvp(called, (x,), (jnp.ones_like(x),))[1]
+        assert tangent.dtype == dtype
+        if dtype == jnp.float32:
+            assert_within_roundings(tangent, slope, roundings=8, dtype=dtype)
+        else:
+            # Worked in float32 and rounded once: the float64 slope's own rounding, each of these slopes
+            # a hundredth of a unit or more from a bfloat16 tie.
+            np.testing.assert_array_equal(np.asarray(tangent), np.asarray(jnp.asarray(slope, dtype)))
 
 
 @pytest.mark.parametrize("placed", [False, pytest.param(True, marks=pytest.mark.mesh(devices=2))],
