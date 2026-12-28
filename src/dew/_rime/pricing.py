@@ -17,9 +17,10 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 from jax._src import ad_util
+from jax.core import ShapedArray
 
 from dew import _keys
-from dew._rime import algebra_proofs as _rime_proofs, cost, facts, terms
+from dew._rime import algebra as _rime_algebra, algebra_proofs as _rime_proofs, cost, facts, terms
 from dew._rime.algebra import TypedJobBuilder
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -108,17 +109,22 @@ def emit_region(
             builder.emit_set("sum_length", (term,), power)
             if counting:
                 builder.emit_relation("counting_sum", term)
-    floating = [
-        dtype
-        for dtype in region.dtypes.values()
-        if not _rime_proofs.is_opaque_dtype(dtype) and jnp.issubdtype(dtype, jnp.floating)
-    ]
-    if floating:
-        builder.emit_set("reach", (), min(map(reach_of, floating)))
-        narrowest = max(floating, key=lambda dtype: jnp.finfo(dtype).minexp)
-        builder.emit_set("least", (), int(jnp.finfo(narrowest).minexp))
+    # Each float's reach and least exponent (`_limits`): the region's narrowest of each.
+    limits = [_limits(dtype) for dtype in set(region.dtypes.values())
+              if not _rime_proofs.is_opaque_dtype(dtype) and jnp.issubdtype(dtype, jnp.floating)]
+    if limits:
+        builder.emit_set("reach", (), min(reach for reach, _ in limits))
+        builder.emit_set("least", (), max(least for _, least in limits))
     if include_summed:
         _emit_summed(builder, region)
+
+
+def _limits(dtype) -> tuple[int, int]:
+    """A float's reach (the largest power of two under its largest value) and least exponent, as Rime
+    states them (`algebra_dtype_limits`), which states them of every float."""
+    held = _rime.algebra_dtype_limits(_rime_proofs._dtype_name(dtype))
+    assert held is not None, dtype
+    return held
 
 
 def emit_bundle(
@@ -138,16 +144,85 @@ def emit_bundle(
 
 
 def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
-    """`closed` as XLA's fusion runs it on `target`: the equations its outputs read (`programs.pruned`: none
-    it leaves dead) as terms (`terms.region`) in their e-graph, extracted greedily at XLA's schedule
-    (`facts.Fused`), each shared value priced once: its leaves' bytes read, its reductions and products each a
-    kernel, its elementwise and special-function work per element (`cost.work`), and one kernel at least, its
-    outputs' fusion, which an elementwise program's launch is (a producer formed whole before a GEMM). The
-    price of an XLA program a launch is weighed against (a fused GEMM's prologue sides, `fused_gemm.priced`);
-    its `Seconds`, whose work no rate of `target` prices its schedule tells (`Schedule.unpriced`)."""
-    found = price_fused_unsaturated(terms.region(programs.pruned(closed)), target)
-    launched = cost.Work(kernels=max(0.0, 1.0 - found.work.kernels))  # its outputs' fusion, at least one
-    return found + cost.Seconds(launched, found.schedule)
+    """`closed` as XLA's fusion runs it on `target`, priced by Rime (`facts_price_fused_equations`) at XLA's
+    schedule (`facts.Fused`): the equations its outputs read (`programs.pruned`: none it leaves dead) as a
+    region writes them (`fused_equations`), each shared value priced once: its leaves' bytes read, its
+    reductions and products each a kernel, its elementwise and special-function work per element, and one
+    kernel at least, its outputs' fusion, which an elementwise program's launch is (a producer formed whole
+    before a GEMM). The price of an XLA program a launch is weighed against (a fused GEMM's prologue sides,
+    `fused_gemm.priced`); its `Seconds`, whose work no rate of `target` prices its schedule tells
+    (`Schedule.unpriced`)."""
+    equations, leaf_bytes = fused_equations(programs.pruned(closed))
+    found = _rime.facts_price_fused_equations(equations, leaf_bytes, target, min_kernels=1.0)
+    work, extra = found["work"], found["extra"]
+    # Rime's stub states its dict's values as objects: its work, and its seconds past the schedule's.
+    assert isinstance(work, facts.Work) and isinstance(extra, float), found
+    return cost.Seconds(work, facts.Fused(target), extra)
+
+
+def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]:
+    """`atom`'s shape, its dtype's name and its bytes an element (`algebra_proofs.dtype_name_and_bytes`): a
+    token's none."""
+    if not isinstance(atom.aval, ShapedArray):
+        return [], "token", 0
+    name, itemsize = _rime_proofs.dtype_name_and_bytes(atom.aval.dtype)
+    return [int(extent) for extent in atom.aval.shape], name, itemsize
+
+
+def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
+    """`closed`'s equations as Rime prices them at XLA's fused schedule (`facts_price_fused_equations`), each
+    as a region writes it (`terms.written_equations`: in the language or outside it, a broadcast of a
+    broadcast one of its source), those its outputs read, in program order; and the bytes of each input and
+    constant they read. One variable is one identity, one literal (`_keys.literal_key`) another, and an
+    equation of the language's parameters a third (`param_key`: as its region interns them,
+    `terms.interned_parameters`), so equal equations of the language are priced once, as the region's terms
+    are shared."""
+    jaxpr = closed.jaxpr
+    written = terms.written_equations(jaxpr)
+    live = {atom for atom in jaxpr.outvars if isinstance(atom, jcore.Var)}
+    read = []
+    for equation, operation in reversed(written):
+        if any(var in live for var in equation.outvars):
+            live.update(atom for atom in equation.invars if isinstance(atom, jcore.Var))
+            read.append((equation, operation))
+    named: dict[jcore.Var, int] = {}
+    literals: dict[Hashable, int] = {}
+    parameters: dict[Hashable, int] = {}
+
+    def identity(atom: jcore.Var | jcore.Literal) -> int:
+        if isinstance(atom, jcore.Literal):
+            return literals.setdefault(_keys.literal_key(atom), -1 - len(literals))
+        return named.setdefault(atom, len(named))
+
+    equations = []
+    for equation, operation in reversed(read):
+        given, made = list(map(_typed, equation.invars)), list(map(_typed, equation.outvars))
+        stated = _rime_proofs.equation_terms(equation.primitive, equation.params)
+        spec = {"prim_name": equation.primitive.name, "in_ids": list(map(identity, equation.invars)),
+                "out_ids": list(map(identity, equation.outvars)),
+                "in_shapes": [shape for shape, _, _ in given], "in_dtypes": [dtype for _, dtype, _ in given],
+                "out_shapes": [shape for shape, _, _ in made], "out_dtypes": [dtype for _, dtype, _ in made],
+                "is_language": operation is not None,
+                "convert_new_dtype": stated.new_dtype or stated.out_dtype,
+                "reduce_precision_bits": stated.precision_bits, "int_pow_exponent": stated.power}
+        if operation is None:
+            spec.update(is_entrywise=programs.entrywise(equation.primitive),
+                        live_outs=[var in live for var in equation.outvars],
+                        out_itemsizes=[itemsize for _, _, itemsize in made])
+        elif operation.kind == "reduction":
+            spec["reduce_axes"] = list(stated.axes)
+        elif operation.kind == "product":
+            lhs, rhs = (atom.aval.dtype for atom in equation.invars)
+            spec["product"] = _rime_algebra.product_payload(stated, lhs, rhs, equation.outvars[0].aval.dtype)
+        if operation is not None:
+            given = terms.interned_parameters(equation, operation)
+            interned = _keys.parameters_key(equation.primitive, given)
+            spec["param_key"] = str(parameters.setdefault(interned, len(parameters)))
+        equations.append(spec)
+    leaf_bytes = [float(math.prod(shape) * (itemsize or 0))
+                  for var in (*jaxpr.constvars, *jaxpr.invars) if var in live
+                  for shape, _, itemsize in (_typed(var),)]
+    return equations, leaf_bytes
 
 
 def price_fused_unsaturated(
@@ -168,44 +243,30 @@ def price_fused_unsaturated(
     return cost.Seconds(traced["work"], facts.Fused(target), traced["cost"][0]["added"])
 
 
-def reach_of(dtype) -> int:
-    """A float's reach: the largest power of two under its largest value, exactly."""
-    return math.frexp(float(jnp.finfo(dtype).max))[1] - 1
-
-
 def reduced(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:
-    """What a reduction states of its length: its power (`sum_length`) and whether a sum of it counts
-    exactly (`counting_sum`, `counts_exactly`); None for any other term."""
+    """What a reduction states of its length (Rime's `algebra_reduction_fact`): its power (`sum_length`) and
+    whether a sum of it counts exactly (`counting_sum`: a sum of a predicate's elements its dtype holds every
+    count of); None for any other term."""
     if (args := terms.args_of(term, terms.Term.reduce)) is None:
         return None
+    operand = args[0]
     primitive, params = region.params[terms.integer(args[3])]
-    length = math.prod(region.shape(args[0])[axis] for axis in params["axes"])
-    return max(length - 1, 0).bit_length(), (
-        primitive is jax.lax.reduce_sum_p
-        and counts_exactly(region, args[0], region.dtypes.get(terms.key(term)), length))
+    cast = terms.args_of(operand, terms.Term.convert)
+    made, read = (None if (dtype := region.dtypes.get(terms.key(each))) is None
+                  else _rime_proofs._dtype_name(dtype) for each in (term, operand))
+    return _rime.algebra_reduction_fact(
+        primitive.name, made, read, cast is not None and region.dtypes.get(terms.key(cast[0])) == jnp.bool_,
+        math.prod(region.shape(operand)[axis] for axis in params["axes"]))
 
 
 def contracted(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:
-    """What a product states of its contracted length: its power (`contracted_length`) and whether it is at
-    most 256 (`exact_int8_product`); None for any other term."""
+    """What a product states of its contracted length (Rime's `algebra_contraction_fact`): its power
+    (`contracted_length`) and whether it is at most 256 (`exact_int8_product`); None for any other term."""
     if (args := terms.args_of(term, terms.Term.dot)) is None:
         return None
     _, params = region.params[terms.integer(args[2])]
     (contracting, _), _ = params["dimension_numbers"]
-    length = math.prod(region.shape(args[0])[axis] for axis in contracting)
-    return max(length - 1, 0).bit_length(), 0 < length <= 256
-
-
-def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int) -> bool:
-    """Two counts of predicate elements fit the unit-spaced integer range of the accumulator."""
-    if dtype is None or not jnp.issubdtype(dtype, jnp.floating):
-        return False
-    cast = terms.args_of(operand, terms.Term.convert)
-    if cast is None or region.dtypes.get(terms.key(cast[0])) != jnp.bool_:
-        return False
-    limits = jnp.finfo(dtype)
-    return (region.dtypes.get(terms.key(operand)) == dtype
-            and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
+    return _rime.algebra_contraction_fact(math.prod(region.shape(args[0])[axis] for axis in contracting))
 
 
 def _sums_exactly(params: Mapping, dtype) -> bool:
