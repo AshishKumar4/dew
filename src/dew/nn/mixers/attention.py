@@ -52,7 +52,7 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
 from dew.nn.dense import Dense, column_product, intercepting, observed, watched_or_owned
 from dew.nn.dex import DEX_COLLECTION, DexStart, LayerDex, annealed, differential
-from dew.nn.documents import CrossDocuments
+from dew.nn.documents import CrossDocuments, document_begins
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
 from dew.nn.inputs import (
     PLAIN_CALL,
@@ -104,7 +104,7 @@ from dew.nn.kv_cache import (
     written_as,
 )
 from dew.nn.local_attention import local_attention
-from dew.nn.mixer_base import MixerBase, MixerContext
+from dew.nn.mixer_base import MixerBase, MixerContext, PassKV
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.paged_entries import GroupedRows, PagedEntries
@@ -143,7 +143,7 @@ from dew.nn.sharding import (
 )
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
-from dew.nn.visibility import windowed
+from dew.nn.visibility import window_sides, windowed
 
 
 def temperature_scale(positions, floor_scale: float, attn_scale: float, *, dtype: DTypeLike):
@@ -833,7 +833,8 @@ class CausalSelfAttention(nn.Module):
     def _defers(self, decode: bool, kv_store, local: bool) -> bool:
         """Whether uncached calls defer per-head QK norm and half-pair RoPE to attention prologues."""
         ctx = self.ctx
-        if decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None):
+        if (decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None)
+                or ctx.pass_kv is not None):
             return False
         if self.nope or self.rotary_pairs != 'half' or self.rotary_per_axis:
             return False
@@ -1060,7 +1061,8 @@ class CausalSelfAttention(nn.Module):
         # call's prologues (`_defers`, `_prologues`), which the template takes where it loads them.
         # The call's route: local attention, which takes no prologues, but under training dropout.
         local = (self._runs_local(attention_metadata, decode)
-                 and not (self.ctx.attention_dropout_rate and train))
+                 and not (self.ctx.attention_dropout_rate and train)
+                 and not (kv_store is not None and self.ctx.pass_kv in kv_store))
         deferred = self._defers(decode, kv_store, local)
         together = decode and S == 1 and self._norms_together()  # a decoding token's heads (`_step_normed`)
         normed = not (deferred or together)
@@ -1103,6 +1105,8 @@ class CausalSelfAttention(nn.Module):
         project = functools.partial(self._output, squares=_squares) if _squares else self._output
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
+        shared = self._pass_keys(kv_store, key, value, counted, segment_ids,
+                                 cached=decode or append is not None or prefix is not None)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1128,6 +1132,8 @@ class CausalSelfAttention(nn.Module):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
         masking = self._masking(query, key, value, positions, counted, held, rotary_positions, append,
                                 prefix, kv_store, segment_ids, attention_metadata, decode)
+        if shared is not None:
+            masking = self._sourced(masking, shared)
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
@@ -1554,6 +1560,84 @@ class CausalSelfAttention(nn.Module):
         if kv_store is not None and self.ctx.kv_store_key is not None:
             kv_store[self.ctx.kv_store_key] = (key, value, positions, key_places, history)
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
+
+    def _pass_keys(self, kv_store: dict | None, key: jax.Array, value: jax.Array, places, documents, *,
+                   cached: bool) -> PassKV | None:
+        """What a looped block's first pass published of this layer (`MixerContext.pass_kv`), where this call
+        is a later pass's, whose queries read it beside their own keys (`_sourced`); else None, a first pass's
+        call publishing its own: its keys and values as its kernel reads them (rotated, normed, scaled),
+        each key's place and document (`PassKV`)."""
+        name = self.ctx.pass_kv
+        if name is None or kv_store is None:
+            return None
+        if cached:
+            raise ValueError(f"{self.name}: a cached call of a layer whose later passes read its first "
+                             "pass's keys (`pass_kv`) reads them from its passes' caches, which it keeps "
+                             "none of")
+        if self.qsa is not None:
+            raise ValueError(f"{self.name}: a QSA indexer chooses among its call's own keys, and a later "
+                             "pass reading its first pass's keys (`pass_kv`) reads two sources of them")
+        if name in kv_store:
+            return kv_store[name]
+        B, S = key.shape[:2]
+        kv_store[name] = PassKV(key, value, jnp.broadcast_to(jnp.asarray(places, jnp.int32), (B, S)),
+                                None if documents is None else jnp.asarray(documents))
+        return None
+
+    def _sourced(self, masking: _Masking, shared: PassKV) -> _Masking:
+        """`masking` of a looped block's later pass (the Loop-Pass Transformer's, arXiv 2610.02383): each
+        query attends one softmax over two sources of keys laid one after the other, the first pass's
+        (`shared`) at the tokens of its causal prefix, and its own pass's at its last `pass_kv_window + 1`
+        tokens (its own among them, so a window of 0 reads it still), each within what the call shows it
+        (its document, its layer's window, its validity). Each source is its own run of keys (`key_runs`); a
+        call whose visibility a pairwise mask, groups or another sequence's slots state reads that mask over
+        both, its own source's within the window. The windows count a row's tokens, as a pass's ring of keys
+        holds them."""
+        query, own = masking.query, masking.key
+        B, S, keys = query.shape[0], query.shape[1], own.shape[-3]
+        first, width = shared.keys.shape[-3], self.ctx.pass_kv_window or 0
+        key = jnp.concatenate([shared.keys, own], axis=-3)
+        value = jnp.concatenate([shared.values, masking.value], axis=-3)
+        key_places = jnp.concatenate([shared.key_places, jnp.broadcast_to(masking.key_places, (B, keys))],
+                                     axis=-1)
+        index = jnp.arange(S, dtype=jnp.int32)
+        dense = (masking.mask is not None or masking.groups != _Groups() or masking.query_places is not None
+                 or masking.query_slots is not None or isinstance(masking.runs, KeyBits))
+        if dense:
+            # What the call shows each query of its own keys, as its attention would read it (`_attended`).
+            held = (None if (masking.valid is None and masking.runs is None) or masking.window is None
+                    else masking.key_places if masking.query_places is None
+                    else (masking.query_places, masking.key_places))
+            seen = visibility_mask(S, keys, masking.causal, masking.window, masking.mask, masking.documents,
+                                   block_groups=masking.groups.block_groups,
+                                   image_groups=masking.groups.image_groups, key_valid=masking.valid,
+                                   key_runs=masking.runs, places=held, query_slots=masking.query_slots)
+            near = (index[:, None] - jnp.arange(keys, dtype=jnp.int32)[None, :]) <= width
+            return masking._replace(
+                key=key, value=value, key_places=key_places, causal=False, window=None,
+                mask=jnp.concatenate([seen, seen & near], axis=-1), documents=None, max_segments=None,
+                valid=None, runs=None, groups=_Groups(), query_places=None, query_slots=None,
+                implementation=self._mask_kernel(query, key, False))
+        ids = masking.documents
+        begins = jnp.zeros((B, S), jnp.int32) if ids is None else document_begins(ids)
+        lo = (begins if masking.window is None
+              else jnp.maximum(begins, index - window_sides(True, masking.window)[0]))
+        near, end = jnp.maximum(lo, index - width), jnp.broadcast_to(index + 1, (B, S))
+        if masking.runs is None:
+            runs = jnp.stack([jnp.stack([lo, end], -1), jnp.stack([near + first, end + first], -1)], -2)
+        else:
+            # The call's own runs over its keys, each read within either source's bounds.
+            starts, ends = masking.runs[..., 0], jnp.minimum(masking.runs[..., 1], end[..., None])
+            runs = jnp.concatenate([
+                jnp.stack([jnp.maximum(starts, lo[..., None]), ends], -1),
+                jnp.stack([jnp.maximum(starts, near[..., None]) + first, ends + first], -1)], axis=-2)
+        documents = None if ids is None else CrossDocuments(
+            ids, jnp.concatenate([ids if shared.documents is None else shared.documents, ids], axis=-1))
+        valid = None if masking.valid is None else jnp.concatenate([masking.valid] * 2, axis=-1)
+        implementation = (masking.implementation if chosen_attention() == 'auto'
+                          else self._mask_kernel(query, key, False))
+        return masking._replace(key=key, value=value, key_places=key_places, causal=False, window=None,
+                                documents=documents, valid=valid, runs=runs, implementation=implementation)
 
     def _pass_kept[Chosen](self, kv_store: dict | None, choose: Callable[[], Chosen]) -> Chosen:
         """The keys a QSA call's queries read (`Kept`, `_mixed_kept`): what its indexer chooses (`choose`),
