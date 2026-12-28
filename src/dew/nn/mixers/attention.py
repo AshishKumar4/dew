@@ -1081,8 +1081,9 @@ class CausalSelfAttention(nn.Module):
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         # A cached call's keys at their slots (a sharer's, its provider's), an uncached call's at its places.
-        shared, key, prologues = pass_keys.published(
-            self, kv_store, key, value, positions if decode else counted, segment_ids, prologues, decode, append)
+        shared, key, prologues = pass_keys.published(self, kv_store, key, value,
+                                                     positions if decode else counted, segment_ids, prologues,
+                                                     decode, append)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
