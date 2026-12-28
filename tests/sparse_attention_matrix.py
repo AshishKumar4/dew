@@ -20,8 +20,9 @@ KERNELS = {"sparse_attention": frozenset({"rime"}), "top_k": frozenset({"rime"})
 """The non-generic kernels run under test: `sparse_attention`'s Rime decode by the cells; `top_k`'s Rime
 launch by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted selection's mask, its
 meaning traced for an H100 and, by the attention kernels' GPU flow, launched on a GPU, and compiled for one
-as a single launch without a spill; `indexer_scores`' Rime launch by its meaning's parity with the written
-scores, dense and paged, and its one launch compiled on every GPU at any count of heads; and
+as a single launch without a spill; `indexer_scores`' Rime launch by the cells (`an_indexers_scores_are_on_
+par`: dense keys and a paged cache's live windows, launched on each GPU), by its meaning's parity with the
+written scores, dense and paged, and its one launch compiled on every GPU at any count of heads; and
 `selected_bits`' Rime launch by its meaning's bits, its own launch on a B300 and its placement on an
 Explicit mesh."""
 
@@ -83,3 +84,63 @@ def a_sparse_attention_step_is_on_par(case: tuple[str, ...]) -> None:
     with generation.assumed(combination["generation"]):
         assert_as_exact(jax.jit(run), jax.jit(ref_fn), functools.partial(_draw, dtype),
                         f"sparse_attention {'-'.join(case)}", seeds=SEEDS)
+
+
+WINDOWS, PER, SIZE = 64, 4, 64
+"""An indexer cell's windows a row, and its paged cache's entry and page (`PagedEntries`: `SIZE // PER`
+entries a page)."""
+
+
+def _scores_draw(dtype, paged: bool, seed: int):
+    """An indexer cell's queries `[B, L, H, R]`, keys (a dense `[B, WINDOWS, R]`, or a paged cache's pool and
+    each row's table, its pages in no row's order) and each row's live windows."""
+    keys = jax.random.split(jax.random.key(seed), 3)
+    query = jax.random.normal(keys[0], (BATCH, LENGTH, HEADS, RANK), dtype)
+    live = jnp.asarray([WINDOWS, WINDOWS // 2 + 3], jnp.int32)
+    if not paged:
+        return query, jax.random.normal(keys[1], (BATCH, WINDOWS, RANK), dtype), live
+    pages = BATCH * WINDOWS * PER // SIZE
+    pool = jax.random.normal(keys[1], (pages, SIZE // PER, RANK), dtype)
+    table = jax.random.permutation(keys[2], pages).reshape(BATCH, pages // BATCH).astype(jnp.int32)
+    return query, pool, table, live
+
+
+def _written_scores(query, *keys_and_live, paged: bool):
+    """The scores written out on their own: each live window's key (a paged cache's at its table's page and
+    its place in it), each head's agreement with it past its relu, summed over the heads and scaled; zero
+    past a row's live windows."""
+    if paged:
+        pool, table, live = keys_and_live
+        at = jnp.arange(WINDOWS)
+        keys = pool[table[:, at // (SIZE // PER)], at % (SIZE // PER)]
+    else:
+        keys, live = keys_and_live
+    wide = jnp.einsum("blhr,bwr->blhw", query.astype(jnp.float32), keys.astype(jnp.float32))
+    scores = jnp.sum(jnp.maximum(wide, 0), axis=2) * SCALE
+    return jnp.where(jnp.arange(WINDOWS) < live[:, None, None], scores, 0)
+
+
+@matrix_cell("sparse_attention", CASES)
+def an_indexers_scores_are_on_par(case: tuple[str, ...]) -> None:
+    """`sparse_selection.summed_agreements` on `case`'s GPU, its selector's route Rime's launch
+    (`INDEXER_SCORES`), over dense keys and a paged cache's live windows, on par with the scores written
+    out on their own (`_written_scores`, check 1)."""
+    from dew.nn.paged_entries import PagedEntries
+
+    combination = dict(zip(AXES["sparse_attention"], case, strict=True))
+    dtype = _dtype(combination["dtype"])
+    for paged in (False, True):
+        def ours(query, *keys_and_live, paged=paged):
+            if paged:
+                pool, table, live = keys_and_live
+                keys = PagedEntries(pool, table, PER, SIZE)
+            else:
+                keys, live = keys_and_live
+            return sparse_selection.summed_agreements(query, keys, SCALE, live=live)
+
+        with generation.assumed(combination["generation"]), generation.routes() as routes:
+            assert_as_exact(jax.jit(ours), jax.jit(functools.partial(_written_scores, paged=paged)),
+                            functools.partial(_scores_draw, dtype, paged),
+                            f"indexer_scores {'-'.join(case)} {'paged' if paged else 'dense'}", seeds=SEEDS)
+        taken = {route.kernel for route in routes if route.choice is generation.Choice.INDEXER_SCORES}
+        assert taken == {"rime"}, routes
