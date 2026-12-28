@@ -229,23 +229,28 @@ class _LiftedCall:
 
 
 class DerivedOnce[T]:
-    """What a caller derives of a hook at each domain (its programs, its captures' analysis), traced and
-    translated once while the hook lives where its identity names it (a function or a partial, its code and
-    closure its own) and the caller keeps the value (none of a trace's operands in it); derived at each call
-    for a hook whose type states its own hash."""
+    """What a caller derived of a hook at each domain (its programs, its verdict), kept while the hook lives
+    where its identity names it (a function or a partial, its code and closure its own) and held apart from
+    it: a value is detached data (texts, reasons), never the hook, a trace's operand or an exception whose
+    traceback reaches either, so holding it keeps nothing alive. A domain names everything the derivation
+    read beside the hook (its shapes, dtypes and trace context, `options.trace_context`)."""
 
     def __init__(self) -> None:
         self._held: weakref.WeakKeyDictionary[Callable, dict[Hashable, T]] = weakref.WeakKeyDictionary()
 
-    def __call__(self, fn: Callable, domain: Hashable, derive: Callable[[], tuple[T, bool]]) -> T:
-        named = type(fn).__hash__ is object.__hash__ and getattr(type(fn), "__weakrefoffset__", 0) != 0
-        held = self._held.get(fn, {}) if named else {}
-        if domain in held:
-            return held[domain]
-        value, kept = derive()
-        if named and kept:
+    @staticmethod
+    def _named(fn: Callable) -> bool:
+        return type(fn).__hash__ is object.__hash__ and getattr(type(fn), "__weakrefoffset__", 0) != 0
+
+    def get(self, fn: Callable, domain: Hashable) -> T | None:
+        """What was derived of `fn` at `domain`, None where nothing was or `fn` is no hook its identity
+        names."""
+        return self._held.get(fn, {}).get(domain) if self._named(fn) else None
+
+    def keep(self, fn: Callable, domain: Hashable, value: T) -> None:
+        """Hold `value`, derived of `fn` at `domain`, where `fn` is a hook its identity names."""
+        if self._named(fn):
             self._held.setdefault(fn, {})[domain] = value
-        return value
 
 
 class Lifted(NamedTuple):

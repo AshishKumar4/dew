@@ -479,6 +479,55 @@ def test_a_norm_activation_is_traced_once_for_its_program_and_its_slope():
     assert bodies == [(2, 3, 31)]
 
 
+def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs():
+    """Dew's silu after the norm under the fast forms, then the same callable under the accurate ones,
+    whose logistic's slope its numerics state: the second norm reads the accurate forms' epilogue programs
+    (`rows_dispatch.analyze_activation`, kept by the trace's context), so its output and gradients are
+    those of a callable the first never saw."""
+    from dew._rime import rows_dispatch
+    from dew.nn import activations
+    from dew.nn.numerics import Numerics
+
+    shape = (2, 3, 31)
+    x = jnp.asarray(np.random.default_rng(20848).standard_normal(shape), jnp.float32)
+    scale = jnp.ones(shape[-1:], jnp.float32)
+
+    def pulled(activation):
+        def normed(x, scale):
+            return norms.stream_rms_normalized(x, None, scale, 1e-6, x.dtype, False, False, True,
+                                               implementation="rime", activation=activation)[1]
+        out, pull = jax.vjp(normed, x, scale)
+        return out, *pull(jnp.ones_like(out))
+
+    with generation.run_precision(Numerics(forms="fast")):
+        fast = rows_dispatch.epilogue_programs(activations.silu, shape=shape)
+        pulled(activations.silu)
+    with generation.run_precision(Numerics(forms="accurate")):
+        assert rows_dispatch.epilogue_programs(activations.silu, shape=shape) != fast
+        reused, fresh = pulled(activations.silu), pulled(lambda y: activations.silu(y))
+    for one, other in zip(reused, fresh, strict=True):
+        np.testing.assert_array_equal(one, other, strict=True)
+
+
+def test_a_norm_activations_kept_programs_hold_no_activation_alive():
+    """A static activation's epilogue programs kept for its next norm (`rows_dispatch._ANALYSED`) hold no
+    reference to it: a closure made for one norm and dropped is collected."""
+    import gc
+    import weakref
+
+    from dew._rime import rows_dispatch
+
+    def made(gain):
+        return lambda y: y * gain
+
+    activation = made(0.5)
+    held = weakref.ref(activation)
+    assert rows_dispatch.epilogue_programs(activation, shape=(2, 3, 31)).programs is not None
+    del activation
+    gc.collect()
+    assert held() is None
+
+
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused

@@ -1032,6 +1032,24 @@ def test_a_gated_activation_is_traced_once_at_each_domain():
     assert bodies == [(256, 128), (256, 256)]
 
 
+def test_a_gated_activations_kept_program_holds_no_activation_alive():
+    """A gated activation's program or refusal kept for its next quantization (`mx_quantize._GATED`) holds no
+    reference to it, a refusal's exception among it: a closure made for one call and dropped is collected,
+    whether Rime's element programs state it or not."""
+    import gc
+    import weakref
+
+    from dew.nn.kernels import mx_quantize
+
+    for stated in (True, False):
+        made = (lambda gate, up: gate * up) if stated else (lambda gate, up: jnp.sort(gate, axis=-1) * up)
+        held = weakref.ref(made)
+        mx_quantize.gated_program(made, jnp.bfloat16, (256, 128))
+        del made
+        gc.collect()
+        assert held() is None
+
+
 def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
     """A gated MXFP8 quantization binds its activation on the real logical half-width (not the [2, 3] probe),
     shares one normalized descriptor between admission and emission, handles unhashable callables, and

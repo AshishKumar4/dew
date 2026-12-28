@@ -263,38 +263,50 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
     return codes, formats.laid_scales(scales, tiled, whole_tiles), *values
 
 
-_GATED: _rime_hooks.DerivedOnce[str | ValueError] = _rime_hooks.DerivedOnce()
-"""Each gated activation its identity names translated at each domain (`gated_program`)."""
+_GATED: _rime_hooks.DerivedOnce[tuple[str | None, str | None]] = _rime_hooks.DerivedOnce()
+"""Each gated activation its identity names translated at each domain and trace context (`gated_program`):
+its program's text, or why none, never the exception that said so."""
 
 
 def gated_program(activation, out_dtype, shape: tuple[int, ...]) -> str | ValueError:
     """The gated activation's element program over the joined product's halves, bound on its real logical
     domain `shape` so a shape-dependent activation reads the real half-width: each half's fp32 tile cast to
-    `out_dtype`, the activation, its value cast to `out_dtype` again, traced once (`hooks.program_of`), the
-    graph its captures are read from too, and once for an activation its identity names
-    (`_GATED`); where none of Rime's states it, why (`hooks.Untranslatable`)."""
-    dtype = jnp.dtype(out_dtype)
-    domain = tuple(int(d) for d in shape)
+    `out_dtype`, the activation, its value cast to `out_dtype` again, traced once under this trace's context
+    (`hooks.program_of`), the graph its captures are read from too, and once for an activation its identity
+    names (`_GATED`); where none of Rime's states it, why (`hooks.Untranslatable`)."""
+    from dew.nn.kernels import options
 
+    dtype = jnp.dtype(out_dtype)
+    domain = (dtype, tuple(int(d) for d in shape), options.trace_context())
+    if (held := _GATED.get(activation, domain)) is None:
+        held = _gated_verdict(activation, dtype, domain[1])
+        if held != (None, _GATED_DYNAMIC):
+            _GATED.keep(activation, domain, held)
+    text, refusal = held
+    return _rime_hooks.Untranslatable(refusal) if text is None else text
+
+
+_GATED_DYNAMIC = ("gated activation captures a dynamic, device, or non-scalar array operand, which a static "
+                  "element program does not hold")
+"""Why a gated activation capturing an operand a program cannot hold has no program."""
+
+
+def _gated_verdict(activation, dtype: np.dtype, shape: tuple[int, ...]) -> tuple[str | None, str | None]:
+    """`gated_program`'s program text, or why none, of `activation` traced once at `shape`."""
     def hidden(gate, up):
         return activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
 
-    def derive() -> tuple[str | ValueError, bool]:
-        tile = jax.ShapeDtypeStruct(domain, jnp.float32)
-        traced = jax.make_jaxpr(hidden)(tile, tile)
-        if any(_rime_hooks.is_dynamic_capture(const) for const in traced.consts):
-            return _rime_hooks.Untranslatable(
-                "gated activation captures a dynamic, device, or non-scalar array operand, "
-                "which a static element program does not hold"), False
-        _, refusal = _rime_hooks.static_const_key(traced.consts)
-        if refusal is not None:
-            return _rime_hooks.Untranslatable(refusal), True
-        try:
-            return _rime_hooks.program_of(traced, 2, (), ("rows", "columns"), (dtype,)).text, True
-        except _rime_hooks.Untranslatable as untranslatable:
-            return untranslatable, True
-
-    return _GATED(activation, (dtype, domain), derive)
+    tile = jax.ShapeDtypeStruct(shape, jnp.float32)
+    traced = jax.make_jaxpr(hidden)(tile, tile)
+    if any(_rime_hooks.is_dynamic_capture(const) for const in traced.consts):
+        return None, _GATED_DYNAMIC
+    _, refusal = _rime_hooks.static_const_key(traced.consts)
+    if refusal is not None:
+        return None, refusal
+    try:
+        return _rime_hooks.program_of(traced, 2, (), ("rows", "columns"), (dtype,)).text, None
+    except _rime_hooks.Untranslatable as untranslatable:
+        return None, str(untranslatable)
 
 
 def gated_launch(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False,
