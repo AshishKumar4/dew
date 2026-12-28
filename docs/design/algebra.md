@@ -1112,119 +1112,27 @@ directions. A finite observation at zero weight retains its one-sided weight der
 Direct covariance returns each variable's own marginal mean, independent of the other marginal's shape
 or missing observations. Its covariance term centers and differentiates only pairs that are present.
 
-## 7. Bit-level forms
+## 7. Low-precision formats at their bits
 
-Design record, 2026-11-05 (theme T82). The e-graph engine derives real-valued forms; this part holds the
-instruction forms of low-precision formats' decodes and encodes over a GPU's integer pipes, each checked in
-with its encoder and proven exact on every input by its tests. A form is what a template takes, so nothing
-about it is an estimate. Rime's code generation decodes NVFP4 itself (`cvt` of E2M1 pairs, or shifts and a
-bfloat16 FMA); the forms here serve the portable path and the epilogue's packing.
+The e-graph engine derives real-valued forms. A low-precision format's decode and encode are integer
+arithmetic instead, exact on every input, in `dew.nn.kernels.bits`. Rime's kernels decode packed operands and
+convert to a narrow output with their own instructions. The functions here serve XLA's programs, a
+quantization's codes and the values both are held to.
 
-### 7.1 Forms
-
-- **A form** (`BitForm`) is a list of instructions over the stored word (`BitStep`), the register each output
-  is, and the encoder (its bit `j` the parity of the input's bits `encoder[j]` names).
-- **Its layout** is fixed (the stored word is the input, the encoder the identity) or free: the stored word
-  may be any invertible re-encoding of the input, chosen with the form. The encoder runs once where the
-  weights are stored (Dew's quantization codec, `bits.packed`), the decoder each time they are read.
-
-### 7.2 Vocabulary and price
-
-- A decode's instructions are GF(2)-linear (the `linear` ones of `BitOp`, whose other members the non-linear
-  encodes below use): a logical right shift and a left shift (SHF on the ALU, or IMAD.HI and IMAD.SHL, a
-  multiply by a power of two, on the FMA pipe), a rotation (SHF's funnel shift, the ALU's alone), and LOP3
-  masking the XOR of one or two values (the mask an immediate). Every architecture from sm75 to sm120 issues
-  them alike.
-- **Price** (`BitForm.price`): the busiest pipe's issues, then the instruction count. A consumer is to price
-  the form it takes through `Work` (§7.4). Nsight Compute's Kernel Profiling Guide (its pipelines) puts
-  logic, shifts and every integer instruction but IMAD and IMUL on the ALU, and IMAD and IMUL on the FMA
-  pipe; the CUDA C++ Best Practices Guide 13 (Table 5) gives a shift, a bitwise operation and an integer
-  multiply-add 64 results a clock per multiprocessor on every compute capability from 7.5 to 12.1. A
-  decoder's words are many and independent, so throughput prices it, not its chain's latency, and a shift
-  goes on whichever pipe balances the two. A form is checked against measured kernels where a consumer takes
-  it, never against instruction counts alone (§7.4).
-
-### 7.3 The checked-in forms
-
-- **Decodes**: `NVFP4_BFLOAT16_FORM`, eight E2M1 codes of a word in their natural order into four bfloat16
-  pairs, each the code's value times 2^-126, the fp4 challenge's (4 LOP3 + 1 SHF + 3 IMAD.SHL against the 7 + 2
-  before, bit-identical): a rotation by 6, shifts by 2 and 6 and the rotation's by 2, four masked XORs, its
-  layout free. `E4M3_SCALE_FORM`, a block scale's E4M3 code at a float32's fields (a right shift, two left
-  shifts and a masked XOR, its layout fixed), and `E8M0_SCALE_FORM`, MX's scale. Their tests hold each form's
-  traced program to its decode and the decoded values to the ones their formats define.
-- **Transforms that are not linear** (row 4050): an encode's rounding and saturation is no GF(2)-linear map,
-  so its form takes the integer pipes' arithmetic beside the linear instructions (`BitOp`'s others: LOP3 of
-  any table, IADD3, IMAD, minima and maxima, an arithmetic shift, shifts by a value, a compare and a select,
-  PRMT's literal byte selection), each with its PTX (`_written`). Its reference is a jax.numpy function of
-  uint32 words (`encoded`: fp32 to e4m3, e5m2 or e2m1, round to nearest even, saturated finite, a NaN as
-  its format's NaN code, and e2m1, which has none, as its largest finite code of the NaN's sign), proven
-  exhaustively over every fp32 word against ml_dtypes' cast. Its form is found at
-  development time by a superoptimizer outside Dew (Z3 its dependency, not Dew's): the reference's jaxpr
-  traced into the vocabulary (a shift by a value a logical one: an arithmetic one by a value is refused), then
-  each window of up to three steps that only its last step leaves and that reads at most three values from
-  outside it replaced by a cheaper program of one or two, its operations, operands, immediates and tables unknowns, by
-  counterexample-guided synthesis, a replacement taken only where Z3 proves it equal on every value of the
-  window's inputs. For the three encodes it finds the same program, 41 issues to 37 (`x != 0` as
-  `min(x, 1)`, two adds as one IADD3, a select and a mask as one), its constants the minifloat's:
-  `encode_form`, proven against `encoded` on every fp32 word by its test, and its E4M3 and E5M2 PTX, inline
-  in the quantize epilogue compiled on an H100 and an A100, `encoded` bit for bit (tests/test_gpu_gemm.py's
-  encode cells). Windows of four steps into three found nothing further (one round within its bounds).
-  Whether its PTX beats the compiler's lowering of `encoded` is its consumer's measurement
-  (sm80's FP8 and FP4 epilogue, row 3733).
-- **Decodes searched** (the tool's `e4m3-decode-*`, `e5m2-decode-*` and `e8m0` references): an FP8
-  word's four codes into two bfloat16 pairs in their natural byte order take 13 steps a register (11 issues on
-  the ALU, two IMADs placing two fields in one multiply), from a seed of 15 or 16; the free layout's linear
-  form takes 2 a register (a shift and a masked XOR), so a consumer of FP8 weights would
-  store them in its free layout once (`BitForm.encoded` where it packs them), as NVFP4's does, and no natural-
-  order form is checked in. MX's E8M0 scale has an exact seven-instruction form (row 9040), including
-  the 2^-127 and NaN endpoints. It is a standalone decode, not the production MX path: the exact
-  portable `formats.MxFp8` decoder applies the stored exponent to each code before rounding to
-  the destination format. A free-layout FP8 weight decoder is not served by sm80's W8A8 GEMM yet
-  (row 8548); the sm80 attention-cache path is separate (row 8549).
-
-### 7.4 Interface with the GEMM template (its first consumer, row 3733)
-
-Its terms:
-
-- A thread's input is the packed words it loads: a 32-bit word holds 8 E2M1 codes.
-- Block scales (NVFP4's 1×16, MX's 1×32) are a separate transform of a fixed layout, which feeds the
-  template's promotion and epilogue: a form may re-encode the codes, never the scales. NVFP4's E4M3 scale's
-  form is `E4M3_SCALE_FORM`, its fields placed at a float32's own (the code's value times 2^-120,
-  `E4M3_SCALE_OWED`; one right and two left shifts and a masked XOR), restored by the one integer rule an
-  NVFP4 code's restore shares (`dew.nn.float_bits.raised_exactly`, the owed 2^120 from its bits: a subnormal
-  scale as its mantissa's integer times 2^-9, never through a flushing lane), `scales_decoded` the two
-  together, the format's integer decode (`bits.decoded`) on every code.
-- Each decode a template takes is checked in once, in `dew.nn.kernels.bits`, the one source the consumer's
-  tests prove: `NVFP4_BFLOAT16_FORM`, eight E2M1 codes of a word in their natural order (code `i` at bits
-  `4i`, a byte's low nibble the earlier element) into four bfloat16 pairs, each the code's value times 2^-126.
-  The codec stores the codes in the form's layout once, where it packs them (`bits.packed` applies the form's
-  encoder to an e2m1 word, `BitForm.encoded` a naturally packed word's), so a consumer receives stored words
-  and never encodes again; its portable path reads a word tile `[r, c]` back as `[r, 8c]` elements in depth
-  order (`BitForm.values`). The scaled codec a GEMM takes is declared beside the form: `nvfp4_coded(x)` gives
-  a tile's codes, its block scales (e4m3, one for each sixteen along the depth) and its tensor scale, and
-  `nvfp4_decoded(words, scales)` the tile of their stored words in bfloat16, each value its code times its
-  block scale over `NVFP4_OWED` (2^8), exactly: the code is restored to float32 from the form's decode (the
-  code times 2^-126) by integer exponent arithmetic, multiplied by the block scale over 2^8 in float32 and
-  narrowed to bfloat16, every such product within its range, and the epilogue's fp32 scale takes the owed
-  factor with the tensor scale. An E2M1 subnormal (±0.5) decodes to a bfloat16 subnormal, so the portable path
-  scales it in integer exponent arithmetic, never through a lane that flushes subnormals.
-- The consumer records the form it takes: its encoder and the encoder's version (`BitForm.version`, a digest
-  of its encoder, in the checkpoint, a load refusing words of another), the decoder's live registers per thread (which `resources.py` prices before a tile is admitted)
-  and its issues by pipe (`BitForm.issues`). `BitForm.work` counts ALU operations and FMA-pipe integer
-  multiply-adds separately (row 5386). The consumer's tests prove the form again.
-- A form has two emitters, both reading one declaration of each step (`BitStep`). `BitForm.traced` computes
-  its registers in `jax.numpy`, by the one evaluator (`bits._run`), which a compiled kernel lowers
-  as the interpreter runs it. `BitForm.ptx_registers()` writes every output register as one PTX block over
-  the stored word (`$N`, N the outputs) into `$0` to `$N-1`, each step as its pipe's instruction (`shr`,
-  `shl` and `shf` on the ALU, `mul.lo` and `mul.hi` by a power of two on the FMA pipe, `lop3` for a mask),
-  for a kernel's inline assembly of several results (`inline_forms.registers`); each step is its emitter's
-  (`bits._written`). The form's tests compile the block through ptxas for sm80 and sm90; what it computes
-  on a GPU is held where a kernel consumes it, the epilogue's packing. PTX fixes the arithmetic, not the
-  SASS: ptxas chooses the instructions, which the consumer's compile report shows.
-- The NVFP4 packed GEMM's mainloop decodes at its matrix-operand hook (row 3621) by `traced`, compiled and
-  interpreted (row 3733): the inline PTX ran slower on both GPUs measured (a Llama-3-8B up projection on a
-  GH200 and an A100), output bits equal. A compiled epilogue's packing encodes by the PTX
-  (`gemm.quantized.encode_tile`, row 8547).
-- Scope: NVFP4 and MXFP4 on sm90 and sm80; FP8 on sm80, which has no FP8 MMA; FP8 and FP4 packing in the
-  epilogue. FP8 on sm90 needs no decode: wgmma multiplies E4M3 and E5M2 from shared memory.
-- A form is taken only where it is bit-identical over its whole domain and timed no slower on the real GEMM.
+- **An encode** (`encoded`) rounds fp32 to e4m3, e5m2 or e2m1: to nearest even, saturated finite, a NaN as
+  the format's NaN code, and e2m1, which has none, as its largest finite code of the NaN's sign. Its test
+  proves it on every fp32 word against ml_dtypes' cast.
+- **A decode** (`decoded`) reads a code's fields into fp32's, with no conversion instruction, which older
+  GPUs lack. A block scale's decodes are its own functions. `scales_decoded` reads an E4M3 scale as its fields
+  at a float32's times 2^-120, the owed power restored from its bits (`dew.nn.float_bits.raised_exactly`), so
+  a subnormal scale never passes through a lane that flushes it. `e8m0_decoded` reads an MX E8M0 scale, its
+  2^-127 and NaN endpoints among them, with no branch. Tests hold both on every byte.
+- **An NVFP4 matrix** (`dew.nn.kernels.formats.NvFp4`) holds eight E2M1 codes a uint32 word in OCP's natural
+  order, code `i` at bits `4i`, the layout `bits.packed` writes. A decoded value is its code times its block's
+  scale over 2^8, exact in bfloat16 and within its range. The product's fp32 scale takes the owed 2^8
+  (`NVFP4_OWED`) with the tensor scale.
+- **A stored matrix names its form** (`formats.form_version`), a digest a checkpoint holds beside the words. A
+  load refuses words of another form and asks for them repacked from the source weights. The one exception is
+  the scrambled word an earlier Dew stored (`formats.STAGED_FORM`), which a restore repacks code by code.
+- **MXFP8's portable decode** (`formats.MxFp8`) applies the stored exponent to each code before it rounds to
+  the destination format.

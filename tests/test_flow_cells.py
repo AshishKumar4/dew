@@ -141,8 +141,8 @@ def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fau
 
 
 def test_a_parts_prepare_draws_an_nvfp4_tiles_values_on_the_host(tmp_path, monkeypatch):
-    """In a GPU tier part's prepare (its node an H100), the NVFP4 tile of quantized values
-    (`test_algebra_bits._quantized_values`) is drawn and its arms prepared, nothing computed on the
+    """In a GPU tier part's prepare (its node an H100), the NVFP4 matrix of quantized values
+    (`test_algebra_bits._quantized_values`) is drawn and its arm prepared, nothing computed on the
     compile-only GPU its default device is: its draw ran eagerly there and raised "'Executable' object has no
     attribute 'local_devices'", naming its test unprepared (row 8617)."""
     import model_flows
@@ -156,9 +156,9 @@ def test_a_parts_prepare_draws_an_nvfp4_tiles_values_on_the_host(tmp_path, monke
     monkeypatch.setenv(tier_wire.PREPARE, "1")
     with prepared(tmp_path / "store", stamp="a", target=node_target()):
         assert test_algebra_bits._quantized_values().shape == (256, 64)
-    # Each of its arms prepared in the store, as the run reads them (row 11747).
+    # Its arm prepared in the store, as the run reads it (row 11747).
     store = CompiledTruths(tmp_path / "store", prepare=False, stamp="a")
-    assert all(store.holds(armed(f"an NVFP4 tile's values, {step}")) for step in ("quantized", "decoded"))
+    assert store.holds(armed("an NVFP4 matrix's values"))
 
 
 def test_a_parts_prepare_prepares_the_apg_arms(tmp_path, monkeypatch):
