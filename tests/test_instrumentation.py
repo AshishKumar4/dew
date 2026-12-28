@@ -874,6 +874,36 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     assert landing > 1
 
 
+def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_work():
+    """A let within another's work on the same hold (`interrupts_let`: a fit's start, `begun.compiling`,
+    within its loop's, `StepCompiler.kept_after`) leaves the hold letting interrupts in as it found it: an
+    interrupt after the inner let returns lands in the outer work at once (the review of row 20855's
+    landing: the inner let's end held them, so a fresh fit's later steps and input waits kept a SIGINT till
+    the fit ended)."""
+    from dew._coordination import interrupts_held, interrupts_let
+
+    landed = []
+
+    def outer() -> None:
+        interrupts_let(lambda: None)
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except KeyboardInterrupt:
+            landed.append("in the work")
+            return
+        landed.append("kept")
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with interrupts_held():
+            interrupts_let(outer)
+    except KeyboardInterrupt:
+        landed.append("as the hold ended")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert landed == ["in the work"], landed
+
+
 def test_an_interrupt_kept_as_a_compile_begins_lands_at_its_wait_for_a_slot_another_holds():
     """An interrupt kept as a compile begins, under its hold (`compiling.xla_compiled`'s), lands at its wait
     for the one compile slot, the first point it lets one in, while another compile still holds that slot,
