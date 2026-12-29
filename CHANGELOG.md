@@ -27,7 +27,15 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   logits. Each of its slots built a point mass over the vocabulary and scored two distributions.
 - A speculative block keeps no candidate the target gives no chance. One was kept where the row's uniform
   draw was exactly zero.
-
+- A server folds a Markov block drafter's readout into the head in float64 and rounds the result to the
+  states' dtype, its bias included, as vLLM does. The fold ran through the head's own product in fp32.
+- A Markov block drafter reads its cached context where the store holds it on GPUs whose Rime decode takes the
+  block. Each layer's launch walks the rows' own pages and goes on from the block's softmax. It copied every
+  page of a layer's keys and values out of the pool once a block.
+- A server packs a looped decoder's cross-pass merges once for the weights it serves. Each layer reads its
+  bank once for all of its merges and runs its mixer's controllers as one batched product.
+- A windowed layer's decode step splits its walk by the keys its window holds. The split was planned over
+  every slot of the cache.
 - `dew.nn.derived` holds the derived tangents alone. Its generated copies of the FP4, FP8 and MX codecs, the
   GEMM's quantizing epilogues, the rounding surrogates and classifier-free guidance
   (`format_cases`, `guidance_cases`, `acceptance` and their `shared` helpers) are gone with the generator's

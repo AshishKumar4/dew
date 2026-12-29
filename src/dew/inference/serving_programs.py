@@ -132,8 +132,8 @@ class Programs:
                  tables: Callable[[Variables], Variables] | None = None) -> None:
         self.sizes, self.rows = sizes, sizes.rows
         self._derive = tables
-        """What the served model derives of its weights alone for its drafts (`serving.drafted_tables`), None
-        where its policy drafts by none."""
+        """What the served model derives of its weights alone for its steps (`serving.derived_tables`), None
+        where they read none."""
         self.tables: Variables = {}
         """The tables it derived of the weights served now (`fitted`, `derived`), handed every call beside
         them (`Server._handed`)."""
@@ -329,8 +329,8 @@ class Programs:
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
 
     def derived(self, weights: Variables) -> Variables:
-        """The tables the served model derives of `weights` for its drafts (`tables`), made and held before
-        they are returned, so a failure to make them is this call's; none where its policy drafts by none."""
+        """The tables the served model derives of `weights` for its steps (`tables`), made and held before
+        they are returned, so a failure to make them is this call's; none where they read none."""
         if self._derive is None:
             return {}
         with self.context():
@@ -343,12 +343,12 @@ class Programs:
         ledgers held to it (`PagedRows.held_to`); as it is where the caller named the pool's pages. A pool
         sized by its rows alone asked for 77 GB beside an 8B decoder's weights on an 80 GB GPU, at 256 rows
         of 2,048 slots (row 20303). Its steps' room (`workspace`) is what its devices hold as stated less
-        `weights`, the drafts' tables and all the state at the pool's pages (`steps_room`), the least of every
+        `weights`, their tables and all the state at the pool's pages (`steps_room`), the least of every
         process's; a mesh its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less
         what of all those and its copy of the weights lies on them."""
-        # The tables the drafts read held first, within one agreement (a process that fails to make them
+        # The tables the steps read held first, within one agreement (a process that fails to make them
         # stops every process there), so the room the pool is sized by is what they leave; no round where
-        # the policy drafts by none.
+        # they read none.
         if self._derive is not None:
             self.tables = self.agreed("served tables", lambda: self.derived(weights), lambda _: None)[0]
         rows, shapes = self.rows, self.shapes(model, weights)
@@ -383,7 +383,7 @@ class Programs:
                 shapes = self.shapes(model, weights)
                 placed = placed_of(shapes)
         # Its steps' room, and a prefill mesh's: what each device holds less all the server keeps on it, its
-        # weights, the drafts' tables, its state with the pool at the pages every process holds among it and a
+        # weights, their tables, its state with the pool at the pages every process holds among it and a
         # prefill mesh's copy of the weights, however its meshes share devices.
         apart = self.apart
         resident = (weights, self.tables, placed, kept, None if apart is None else apart.variables)

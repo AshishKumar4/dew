@@ -14,7 +14,8 @@ head beside a correction the Markov head adds: a gated cell over `markov_rank` f
 along the block, fed the token drafted before (the anchor first) and the place's states beside the mix of
 the last context token's taps, its latent read out through a projection to the stream (`hidden_out`) and
 the target's head: folded into the head's rows once a block where the head is linear in the states it reads,
-as vLLM folds it (`Inkling2MarkovHead.fold`), else by scoring each correction.
+or once a snapshot in float64 where a server holds the fold, as vLLM folds it (`Inkling2MarkovHead.fold`),
+else by scoring each correction.
 """
 
 from __future__ import annotations
@@ -30,10 +31,13 @@ import numpy as np
 from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike
 
+from dew._rime import composites
 from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
-from dew.nn.attention import Products, reference_attention
+from dew.nn.attention_masks import KeySpans
 from dew.nn.dense import Dense, watched_or_owned
+from dew.nn.kernels.generation import Choice
+from dew.nn.kernels.selection import forced
 from dew.nn.kv_cache import (
     CURSOR,
     CacheSpec,
@@ -48,9 +52,18 @@ from dew.nn.kv_cache import (
     kept,
     unpaged,
 )
-from dew.nn.kv_rings import ring_places
+from dew.nn.kv_formats import rotated
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import at_least_fp32, capped_logits, float32_dot_general, widened
+from dew.nn.precision import (
+    at_least_fp32,
+    capped_logits,
+    float32_dot_general,
+    float32_einsum,
+    operand_precision,
+    rounds_to_bf16,
+    widened,
+)
+from dew.nn.protocols import OutputTable
 from dew.nn.rope import rotary_freqs, rotate
 
 CARRIED = 'taps'
@@ -167,23 +180,54 @@ def added_norm(norm: nn.Module, x, residual) -> tuple[jax.Array, jax.Array]:
 
 
 class Context(NamedTuple):
-    """A draft layer's context: its keys and values `[B, M, kv_heads, head_dim]`, each slot's place and
-    whether it holds a token `[B, M]`, and each row's anchor's place `[B]`, its count of context tokens."""
+    """A draft layer's context as given: its keys and values `[B, M, kv_heads, head_dim]`, the slots a block
+    after it sees `[B, M]`, and each row's anchor's place `[B]`, its count of context tokens."""
 
     keys: jax.Array
     values: jax.Array
-    places: jax.Array
-    real: jax.Array
+    seen: jax.Array
     anchor: jax.Array
+
+    def attended(self, query, keys, values, precision: PrecisionLike) -> jax.Array:
+        """A block's `query` `[B, K, H, D]` over this context and the block's own `keys` and `values` `[B, K,
+        KV, D]` (`attended_beside`)."""
+        return attended_beside(query, (self.keys, keys), (self.values, values), self.seen, precision)
+
+
+@dataclasses.dataclass(frozen=True)
+class StoredContext:
+    """A draft layer's cached context where it lies, in its `store`: each row's first slots, as many as its
+    count of context tokens `anchor` `[B]` or as a ring holds, each a place a block after it sees
+    (`ContextStore`)."""
+
+    store: KVStore
+    anchor: jax.Array
+
+    def attended(self, query, keys, values, precision: PrecisionLike) -> jax.Array:
+        """`Context.attended` over the store: where Rime's decode takes the list, the launch walks each row's
+        slots in place and goes on from the block's own softmax (`block_state`), so no page is copied out and
+        the output rounds once, after both. A merge of two finished attentions would round the context's to
+        the query's dtype first. A row of no context is its block's alone, the launch walking no key of it.
+        Any other kernel, one the caller names among them, reads the slots the call reaches gathered beside
+        the block's."""
+        store, count = self.store, jnp.minimum(self.anchor, self.store.keys_read)
+        if forced(Choice.ATTENTION) in (None, 'rime') and store.attends_rows(query, None, None, carried=True):
+            ends = jnp.broadcast_to(count[:, None], query.shape[:2])
+            spans = KeySpans(jnp.zeros_like(ends), ends, None, None, keys=store.keys_read)
+            turned = query if store.rotation is None else rotated(query, store.rotation)
+            return store.attend_rows(turned, spans, None, None,
+                                     carried=block_state(query, keys, values, precision))
+        held, stored = store.read(cut=True)
+        return attended_beside(query, (store.plain(held), keys), (stored, values),
+                               jnp.arange(held.shape[1]) < count[:, None], precision)
 
 
 class ContextStore(nn.Module):
     """A draft layer's cached context: each row's keys and values in a store of its own (`KVSpec`), its
     cursor each row's count of context tokens. A local layer's (`window`) holds its last `window` places
-    alone, a ring each place written at its place modulo the window (`ring_places`, each slot's place read
-    off the cursor, which every place below it fills): its keys rotated at their places as they are
-    written, it reads no place a window refuses and keeps no store a row's whole capacity long (row
-    13541)."""
+    alone, a ring each place written at its place modulo the window, so its first slots fill in order and
+    then hold the latest places alone: its keys rotated at their places as they are written, it reads no
+    place a window refuses and keeps no store a row's whole capacity long (row 13541)."""
 
     kv_cache: KVCache
     capacity: int
@@ -209,7 +253,7 @@ class ContextStore(nn.Module):
         return {**self.spec(rows, dtype).leaves(), **cursor(rows)}
 
     @nn.compact
-    def __call__(self, mixed, valid, rows: int, dtype: jnp.dtype, project: Callable) -> Context:
+    def __call__(self, mixed, valid, rows: int, dtype: jnp.dtype, project: Callable) -> StoredContext:
         """The context of `rows` rows (of `dtype`, the drafter's) after writing `mixed`'s real tokens
         (`valid`, every one where None) after those the store holds, each projected at its count
         (`project(mixed, places)`, its keys and values); `mixed` None writes none."""
@@ -226,14 +270,7 @@ class ContextStore(nn.Module):
                 store.write(keys, values, jnp.where(kept_here, places % size, -1))
         else:
             cache_variables(self, cursor(rows))
-        # A row's context to the slots its call reaches; a ring's places lie anywhere in it.
-        keys, values = store.read(cut=self.window is None)
-        count = self.get_variable('cache', CURSOR)
-        if self.window is None:
-            places = jnp.broadcast_to(jnp.arange(keys.shape[1])[None], (rows, keys.shape[1]))
-            return Context(store.plain(keys), values, places, places < count[:, None], count)
-        places = ring_places(count, self.slots())
-        return Context(store.plain(keys), values, places, places >= 0, count)
+        return StoredContext(store, self.get_variable('cache', CURSOR))
 
 
 class Carried(nn.Module):
@@ -298,7 +335,7 @@ class DraftAttention(nn.Module):
         keys = self._rotated(self.k_norm_ctx(self._heads(self.k_proj_ctx(mixed), heads)), places)
         return keys, self._heads(self.v_proj_ctx(mixed), heads)
 
-    def held(self, mixed, valid, rows: int, dtype: jnp.dtype) -> Context:
+    def held(self, mixed, valid, rows: int, dtype: jnp.dtype) -> StoredContext:
         """The cached context of `rows` rows of `dtype` after writing `mixed`'s real tokens (`valid`, every
         one where None) after those the store holds, each at its count (`ContextStore`); `mixed` None writes
         none."""
@@ -306,37 +343,84 @@ class DraftAttention(nn.Module):
 
     def given(self, mixed, valid) -> Context:
         """The context `mixed` uncached, each real token (`valid`) at its rank among its row's, as a cache
-        holds it."""
+        holds it, a local layer's last `window` of them alone seen."""
         rows, length = mixed.shape[:2]
+        window = self.spec.window if self.local else None
         real = jnp.ones((rows, length), bool) if valid is None else jnp.asarray(valid, bool)
         places = prefix_sum(real, dtype=jnp.int32) - 1
         keys, values = self.context(mixed, jnp.maximum(places, 0))
-        return Context(keys, values, places, real, jnp.sum(real, axis=1, dtype=jnp.int32))
+        count = jnp.sum(real, axis=1, dtype=jnp.int32)
+        seen = real if window is None else real & (places >= count[:, None] - window)
+        return Context(keys, values, seen, count)
 
-    def __call__(self, x, context: Context):
+    def __call__(self, x, context: Context | StoredContext):
         """The block `x` `[B, K, D]` at the places after `context`'s, read both ways beside it."""
         spec = self.spec
         rows, length = x.shape[:2]
-        anchor = context.anchor[:, None]
-        places = anchor + jnp.arange(length)[None]
+        places = context.anchor[:, None] + jnp.arange(length)[None]
         query = self._rotated(self.q_norm(self._heads(self.q_proj(x), spec.num_heads)), places)
         keys = self._rotated(self.k_norm(self._heads(self.k_proj(x), spec.num_kv_heads)), places)
         values = self._heads(self.v_proj(x), spec.num_kv_heads)
-        seen = context.real & (context.places < anchor)
-        if self.local:
-            assert spec.window is not None
-            seen = seen & (context.places >= anchor - spec.window)
-        allowed = jnp.concatenate([jnp.broadcast_to(seen[:, None], (rows, length, seen.shape[1])),
-                                   jnp.ones((rows, length, length), bool)], axis=-1)
-        # The scores of the rounded queries and keys in at least fp32, scaled after their product, and their
-        # weights unrounded over the values widened, the output rounded once (the draft's attention, vLLM's
-        # `block_decode_attention`).
-        wide = at_least_fp32(x.dtype)
-        attended = reference_attention(query, jnp.concatenate([context.keys, keys], axis=1),
-                                       jnp.concatenate([context.values, values], axis=1),
-                                       mask=allowed[:, None], wide_logits=True,
-                                       precision=Products(self.precision, self.precision, weighted=wide))
+        attended = context.attended(query, keys, values, self.precision)
         return self.o_proj(attended.astype(x.dtype).reshape(rows, length, spec.num_heads * spec.head_dim))
+
+
+def attended_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array], seen,
+                    precision: PrecisionLike = None) -> jax.Array:
+    """A block's queries `[B, K, H, D]` over the context's keys and its own, `[B, M, KV, D]` and `[B, K, KV,
+    D]`, each where it lies, `[B, K, H, Dv]` in at least fp32: one softmax over both, each context key where
+    `seen` `[B, M]`, the block's every key by every query. The two share one maximum and one mass, so
+    neither is normalized apart and merged after, and no context key is copied beside the block's; a row
+    that sees no context reads its block alone."""
+    logits = (jnp.where(seen[:, None, None, None, :], block_scores(query, keys[0], precision), -jnp.inf),
+              block_scores(query, keys[1], precision))
+    # Every query sees its block, so the maximum is finite whatever it sees of the context.
+    peak = jax.lax.stop_gradient(functools.reduce(jnp.maximum, (
+        jnp.max(each, axis=-1, keepdims=True, initial=-jnp.inf) for each in logits)))
+    shares = [jnp.exp(each - peak) for each in logits]
+    mass = functools.reduce(jnp.add, (jnp.sum(each, axis=-1, keepdims=True) for each in shares))
+    return functools.reduce(jnp.add, (weighed_values(share / mass, held, query.dtype, precision)
+                                      for share, held in zip(shares, values, strict=True)))
+
+
+def block_state(query, keys, values, precision: PrecisionLike = None) -> composites.Carried:
+    """A block's softmax over its own keys and values `[B, K, KV, D]` as a launch over the context goes on
+    from it: its maximum logit and its mass at that `[B, H, K]`, and its values weighed and not yet
+    normalized `[B, K, H, Dv]`, each in at least fp32."""
+    rows, length, heads, _ = query.shape
+    logits = block_scores(query, keys, precision)
+    peak = jnp.max(logits, axis=-1, keepdims=True)
+    shares = jnp.exp(logits - peak)
+    return composites.Carried(peak.reshape(rows, heads, length),
+                              jnp.sum(shares, axis=-1).reshape(rows, heads, length),
+                              weighed_values(shares, values, query.dtype, precision))
+
+
+def block_scores(query, keys, precision: PrecisionLike) -> jax.Array:
+    """The scaled logits `[B, KV, H / KV, K, S]` of a block's queries `[B, K, H, D]` over the keys `[B, S, KV,
+    D]`, each key head read by its group of query heads, their product in the query's dtype, its sums in at
+    least fp32."""
+    rows, length, heads, width = query.shape
+    compute, kv_heads = query.dtype, keys.shape[2]
+    wide = at_least_fp32(compute)
+    logits = float32_einsum("blkgd,bskd->bkgls", query.reshape(rows, length, kv_heads, -1, width),
+                            keys.astype(compute), precision=operand_precision(compute, precision),
+                            preferred_element_type=wide)
+    return logits * jnp.asarray(width ** -0.5, wide)
+
+
+def weighed_values(weights, values, compute, precision: PrecisionLike) -> jax.Array:
+    """The values `[B, S, KV, Dv]` summed by `weights` `[B, KV, H / KV, K, S]`, `[B, K, H, Dv]` in at least
+    fp32, multiplied in the `compute` dtype: a weight as two parts of it, which hold its fp32 value to 16
+    bits. Its wide value would read every value widened, a copy of the context as long as the call."""
+    wide = at_least_fp32(compute)
+    parts = [weights.astype(compute)]
+    if compute != wide:
+        parts.append((weights - parts[0].astype(wide)).astype(compute))
+    summed = float32_einsum("pbkgls,bskd->pblkgd", jnp.stack(parts), values.astype(compute),
+                            precision=operand_precision(compute, precision), preferred_element_type=wide)
+    rows, kv_heads, group, length, _ = weights.shape
+    return jnp.sum(summed, axis=0).reshape(rows, length, kv_heads * group, values.shape[-1])
 
 
 class DraftMLP(nn.Module):
@@ -382,7 +466,7 @@ class DraftLayer(nn.Module):
                                         dtype=self.dtype, precision=self.precision)
         self.mlp = DraftMLP(spec.mlp_features, self.emb_features, dtype=self.dtype, precision=self.precision)
 
-    def __call__(self, x, residual, context: Context):
+    def __call__(self, x, residual, context: Context | StoredContext):
         """The layer's MLP output and the stream before it, from the layer before's output `x` and its
         stream `residual` (None into the first layer, whose stream `x` is)."""
         residual, normed = ((x, self.input_layernorm(x)) if residual is None
@@ -497,7 +581,8 @@ class BlockDrafter(nn.Module):
                    for index in range(spec.layers)},
                 'carried': carried.cache_spec(rows, dtype)}
 
-    def contexts(self, taps, valid, rows: int, decode: bool) -> tuple[list[Context], jax.Array]:
+    def contexts(self, taps, valid, rows: int, decode: bool
+                 ) -> tuple[list[Context | StoredContext], jax.Array]:
         """Each layer's context and the Markov head's carried taps `[B, D]`: cached, after writing the
         real tokens of `taps` `[B, M, T * D]` (`valid`, every one where None; None writes none) and carrying
         each row's last; uncached, of `taps` as given."""
@@ -530,7 +615,7 @@ class BlockDrafter(nn.Module):
         return (fused_taps(taps[jnp.arange(rows), at], weights, self.markov_head.dflare_norm),
                 jnp.any(real, axis=1))
 
-    def states(self, embedded, contexts: Sequence[Context]):
+    def states(self, embedded, contexts: Sequence[Context | StoredContext]):
         """The block's final states `[B, K, D]` from the anchor's embedding `embedded` `[B, D]` and the
         mask embedding after it, through every layer over its context."""
         rows, width = embedded.shape
@@ -559,11 +644,11 @@ class BlockDrafter(nn.Module):
         return self.markov_head.matrix()
 
     def folded(self, scores_of: Callable, narrow) -> tuple[jax.Array, jax.Array] | None:
-        """The Markov head's readout matrix as the target's head scores it (`scores_of` of its rows and of its
-        bias, once a block): its rows' scores `[vocab, r]` in `narrow`, the states' dtype, laid out as a
-        product reads its second operand's rows (`nk`, a vocabulary row's `r` values together), and its
-        bias's `[vocab]`; those a server holds for the weights it serves (`hold_folded`, `MARKOV_FOLDED`)
-        where it holds them; None where the readout is no matrix."""
+        """The Markov head's readout matrix as the target's head scores it: its rows' scores `[vocab, r]` in
+        `narrow`, the states' dtype, laid out as a product reads its second operand's rows (`nk`, a
+        vocabulary row's `r` values together), and its bias's `[vocab]`. A server holds them for the weights
+        it serves, folded once in float64 (`hold_folded`, `MARKOV_FOLDED`); any other draft scores them once
+        a block by the head's own product (`scores_of`). None where the readout is no matrix."""
         if self.has_variable(MARKOV_FOLDED, 'spread'):
             return self.get_variable(MARKOV_FOLDED, 'spread'), self.get_variable(MARKOV_FOLDED, 'offset')
         out = self.markov_matrix()
@@ -574,13 +659,49 @@ class BlockDrafter(nn.Module):
                                    [kernel.shape[0]])
         return jnp.swapaxes(spread.astype(narrow), 0, 1), offset
 
-    def hold_folded(self, scores_of: Callable, narrow) -> None:
-        """Hold the folded readout (`folded`) in `MARKOV_FOLDED`, which a server derives once for the weights
-        it serves (`dew.nn.backbones.decoder_drafts.served_tables`), so no drafting call scores the readout's
-        matrix by the head again; nothing where the readout is no matrix."""
-        if (folded := self.folded(scores_of, narrow)) is not None:
-            for name, table in zip(('spread', 'offset'), folded, strict=True):
-                self.put_variable(MARKOV_FOLDED, name, table)
+    def hold_folded(self, table: OutputTable, narrow) -> None:
+        """Hold the readout folded into the rows of the target's head `table` (`folded_rows`) in
+        `MARKOV_FOLDED`, which a server derives once for the weights it serves
+        (`dew.nn.backbones.decoder_drafts.served_tables`), so no drafting call scores the readout's matrix by
+        the head again; nothing where the readout is no matrix."""
+        if (out := self.markov_matrix()) is not None:
+            for name, held in zip(('spread', 'offset'), folded_rows(table, *out, narrow), strict=True):
+                self.put_variable(MARKOV_FOLDED, name, held)
+
+
+def folded_rows(table: OutputTable, kernel: jax.Array, bias: jax.Array, narrow
+                ) -> tuple[jax.Array, jax.Array]:
+    """The scores the linear head `table` gives a readout's `kernel` `[r, D]` and `bias` `[D]`, `[vocab, r]`
+    and `[vocab]` in `narrow`: each summed in float64 from the operands the two products multiply (the head's
+    rows in its product's dtype, the readout in `narrow`) and rounded once, as vLLM's
+    `Inkling2MarkovHead.fold` holds them. The head is read where it lies, a tile of its rows at a time, the
+    most whose float64 copy takes no more room than the folded table: a reload folds beside a cache that
+    holds the rest of the device."""
+    from dew.nn.kernels import mixed_sources
+
+    head, over = table.scored_matrix(), 0 if table.vocab_major else 1
+    vocab, width = head.shape[over], head.shape[1 - over]
+    multiplied = (jnp.bfloat16 if rounds_to_bf16(narrow if table.compute is None else table.compute,
+                                                 table.precision) else head.dtype)
+    readout = jnp.concatenate([kernel, bias[None]]).astype(narrow)
+    with jax.enable_x64(new_val=True):
+        double = functools.partial(jnp.asarray, dtype=jnp.float64)
+        read = double(readout)
+        if (projection := table.projection) is not None:
+            compute = (jnp.result_type(narrow, projection.kernel) if projection.compute is None
+                       else projection.compute)
+            read = read @ double(projection.kernel.astype(compute))
+
+        def scored(tokens):
+            rows = double(jnp.take(head, tokens, axis=over, mode='clip').astype(multiplied))
+            scores = jnp.einsum('vd,rd->vr' if table.vocab_major else 'dv,rd->vr', rows, read)
+            if table.scale is not None:
+                scores = scores * double(jnp.take(table.scale, tokens, mode='clip'))[:, None]
+            return (), scores.astype(narrow)
+
+        tile = max(1, vocab * readout.shape[0] * readout.itemsize // (width * read.itemsize))
+        _, folded = mixed_sources.over_row_tiles(scored, jnp.arange(vocab, dtype=jnp.int32), tile)
+    return folded[:, :-1], folded[:, -1]
 
 
 MARKOV_FOLDED = 'markov_folded'

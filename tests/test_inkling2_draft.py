@@ -4,6 +4,8 @@ Dew's Markov block drafter (`dew.nn.block_draft`), against vLLM's draft ported t
 taps: tools/inkling2_fixture.py --draft writes the tiny draft beside tests/fixtures/hf/inkling2-tiny's decoder
 and records both there (recorded_draft.npz)."""
 
+import contextlib
+import functools
 import json
 from pathlib import Path
 
@@ -11,13 +13,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from contract_support import normal_drawn
+from flax import linen as nn
 from model_support import attending, decoder, draft_taps, initialized, moved
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
 from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
 from dew.interop import Pretrained
 from dew.layout import coordinates as laid_out
+from dew.nn.block_draft import ContextStore
 from dew.nn.inputs import ModelInputs
+from dew.nn.kernels import generation
+from dew.nn.kv_cache import KVCache
 from dew.sampling import Sample, Sampling, Speculative, generate
 
 TINY = Path(__file__).parent / 'fixtures' / 'hf' / 'inkling2-tiny'
@@ -154,7 +161,7 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
     reads where held (`MARKOV_FOLDED`), reading no readout matrix of its own: its logits are those of the
     draft that scores them itself, and tables of other weights draft otherwise, so a reload derives them
     again (a server's start and reload, below)."""
-    from dew.nn.block_draft import BlockDrafter
+    from dew.nn.block_draft import MARKOV_FOLDED, BlockDrafter
 
     derive = jax.jit(source.model.served_tables())
     inputs, other = draw(0), moved(source.variables, jax.random.key(2), 0.1)
@@ -165,7 +172,7 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
         return matrix(drafter)
 
     def logits(variables, derived_of):
-        tables = derive(derived_of)
+        tables = {MARKOV_FOLDED: derive(derived_of)[MARKOV_FOLDED]}
         # Each read of the readout matrix while the draft runs over the held tables, counted (no interceptor,
         # which a linear head reads as a watched call).
         with monkeypatch.context() as patched:
@@ -177,6 +184,28 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
                                       np.asarray(drafted(source.model, variables, inputs)['logits']))
     assert not read
     assert not np.array_equal(logits(other, source.variables), logits(other, other))
+
+
+def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
+    """The fold a server of the release's own bf16 weights holds is the float64 product of the operands the
+    two products multiply, the head's rows and the readout's kernel and bias each in bf16, rounded as torch
+    copies a double into a bf16 tensor (vLLM's `Inkling2MarkovHead.fold`), its bias's among them: bit for bit
+    the same product made in NumPy, where the head's own bf16 product accumulates in fp32 and rounds twice."""
+    from dew.nn.block_draft import MARKOV_FOLDED
+
+    narrow = Pretrained.load(TINY, dtype='bfloat16', param_dtype='bfloat16')
+    held = jax.jit(narrow.model.served_tables())(narrow.variables)[MARKOV_FOLDED]['block_drafter']
+    readout = narrow.variables['params']['block_drafter']['markov_head']['hidden_out']
+    bf16 = jnp.bfloat16.dtype
+
+    def double(leaf):
+        return np.asarray(leaf).astype(bf16).astype(np.float64)
+
+    rows = double(narrow.model.apply(narrow.variables, method='output_table').rows())
+    for name, folded in (('spread', rows @ double(readout['kernel']).T),
+                         ('offset', rows @ double(readout['bias']))):
+        assert held[name].dtype == bf16
+        np.testing.assert_array_equal(np.asarray(held[name]), folded.astype(np.float32).astype(bf16))
 
 
 def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_its_blocks(source):
@@ -221,11 +250,12 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
     its start and again within each reload, the tables its steps hand each draft (which reads no readout
     matrix of its own where they are held, above): the first weights' at its start, the new weights' once
     reloaded, where it draws what a server started on them draws (row 20922). A server whose policy drafts
-    by no block drafter (the row-wise sampler) holds none, its pool's room theirs."""
+    by no block drafter (the row-wise sampler) folds none, its pool's room theirs."""
     from serving_support import served
 
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
+    from dew.nn.block_draft import MARKOV_FOLDED
 
     sampling = Sampling(temperature=1.0, pad_token_id=0, strategy=Speculative(block=4))
     old = TextGeneration(source.model, source.variables, sampling=sampling)
@@ -244,7 +274,7 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
 
     rowwise = TextGeneration(source.model, source.variables,
                              sampling=Sampling(temperature=1.0, pad_token_id=0))
-    assert not Server.from_task(rowwise, slots=2, capacity=64).programs.tables
+    assert MARKOV_FOLDED not in Server.from_task(rowwise, slots=2, capacity=64).programs.tables
     server = Server.from_task(old, slots=2, capacity=64)
     held_as(server, source.variables)
     served(server, requests)
@@ -275,8 +305,6 @@ def test_a_local_draft_layer_caches_its_window_alone(source, paged):
     names; the cached draft is opened and drafts."""
     import dataclasses
 
-    from dew.nn.kv_cache import KVCache
-
     model = source.model if not paged else source.model.clone(
         kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
     _, opened = model.apply(source.variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
@@ -297,6 +325,73 @@ def test_a_local_draft_layer_caches_its_window_alone(source, paged):
     drafted = model.apply({**source.variables, 'cache': written['cache']}, None, inputs['anchor'],
                           method='draft', mutable=['cache'])[0]
     assert np.all(np.isfinite(np.asarray(drafted.logits)))
+
+
+CONTEXT, KEPT = (4, 100), 128
+"""The rows and the tokens the stored contexts below are written from, and the slots a row's store holds."""
+
+
+class Beside(nn.Module):
+    """A block's attention beside a draft layer's cached context (`ContextStore`), its `keys` and `values`
+    `[B, S, KV, D]` written where `valid`, the block's `own` read with them."""
+
+    layout: KVCache
+    window: int | None
+
+    @nn.compact
+    def __call__(self, query, keys, values, *own, valid):
+        store = ContextStore(self.layout, KEPT, *keys.shape[2:], window=self.window, name='held')
+        context = store(jnp.stack([keys, values], axis=-1), valid, keys.shape[0], keys.dtype,
+                        lambda mixed, places: (mixed[..., 0], mixed[..., 1]))
+        return context.attended(query, *own, None).astype(query.dtype)
+
+
+@pytest.mark.parametrize('target', [None, 'sm103'], ids=['gathered', 'launched'])
+@pytest.mark.parametrize('window', [None, 16], ids=['global', 'local'])
+@pytest.mark.parametrize('page_size', [None, 16], ids=['dense', 'paged'])
+def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, target):
+    """A block's bf16 queries over a cached context and the block's own keys, computed as one softmax over
+    both, on par with the formula in fp32 from float64 (check 1), whatever each row holds: no context, a few
+    tokens, more than a ring of 16, and as many as were written. Where Rime's decode takes the list, its
+    launch reads the store's own buffers, a paged context's pool among them, and goes on from the block's
+    softmax."""
+    from test_contracts_attention import _composites
+
+    counts = np.array([0, 3, 40, CONTEXT[1]])
+    valid = np.arange(CONTEXT[1])[None] < counts[:, None]
+    seen = valid if window is None else valid & (np.arange(CONTEXT[1])[None] >= counts[:, None] - window)
+    width, block = 64, 8
+    draw = normal_drawn(0x3C7E, (CONTEXT[0], block, 4, width), *((*CONTEXT, 2, width),) * 2,
+                        *((CONTEXT[0], block, 2, width),) * 2, dtype=jnp.bfloat16)
+    beside = Beside(KVCache(page_size=page_size), window)
+    step = functools.partial(beside.apply, valid=valid, mutable=['cache'])
+
+    def attended(*operands):
+        cache = beside.init(jax.random.key(0), *operands, valid=valid)['cache']
+        with contextlib.nullcontext() if target is None else generation.assumed(target):
+            return step({'cache': cache}, *operands)[0]
+
+    def formula(query, keys, values, own_keys, own_values):
+        wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(query.dtype, jnp.float32))
+        held, read = (jnp.repeat(jnp.concatenate([wide(each) for each in pair], axis=1), 2, axis=2)
+                      for pair in ((keys, own_keys), (values, own_values)))
+        logits = jnp.einsum('bthd,bshd->bhts', wide(query), held) / np.sqrt(width)
+        sees = np.concatenate([seen, np.ones((CONTEXT[0], block), bool)], axis=1)[:, None, None]
+        weights = jax.nn.softmax(jnp.where(sees, logits, -jnp.inf), axis=-1)
+        return jnp.einsum('bhts,bshd->bthd', weights, read).astype(query.dtype)
+
+    assert_as_exact(attended, formula, draw, f'a block beside its context, {page_size}, {window}, {target}',
+                    seeds=16)
+    cache = beside.init(jax.random.key(0), *draw(0), valid=valid)['cache']
+    with contextlib.nullcontext() if target is None else generation.assumed(target):
+        launches = _composites(jax.make_jaxpr(step)({'cache': cache}, *draw(0)), include_decode=True)
+    assert bool(launches) == (target is not None)
+    if launches:
+        reads = [launch for launch in launches if launch['name'] != 'rime.attention_decode_merge']
+        for name in ('cached_key', 'cached_value'):
+            assert all(cache['held'][name].shape in {given.shape for given in launch['inputs']}
+                       for launch in reads), launches
+        assert any(launch.get('initial') == 'carried_values' for launch in launches), launches
 
 
 @attending('reference')

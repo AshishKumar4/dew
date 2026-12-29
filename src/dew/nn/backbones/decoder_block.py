@@ -32,10 +32,11 @@ from ..attention_residuals import (
     closed,
     shifted_input,
     sources,
+    split_sources,
     zero_read_eps,
 )
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
-from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
+from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites, served_messages
 from ..engram import Engram
 from ..expert_routes import EXPERT_DISPATCHES, exchange_axes
 from ..flops import counted_flops, parameter_flops, projection_flops
@@ -991,12 +992,43 @@ class _Depth(NamedTuple):
 
     `finished` is a Python int, static per layer (`ResidualSite.finished`), so
     a `_Depth` lives only inside one block's forward and never crosses a jax
-    transform, where it would become a traced leaf."""
+    transform, where it would become a traced leaf.
+
+    A cached forward holds `whole`, the state the block received: its sites
+    mix the finished blocks where they lie in it, the partial the layer closed
+    (`shut`, its last finished block) and the open one apart, and the block
+    writes those two alone into it as it leaves (`left`). None in any other
+    forward, whose reverse pass reads each site's sources joined."""
 
     blocks: jax.Array
     partial: jax.Array
     finished: int
     query: jax.Array | None = None
+    whole: jax.Array | None = None
+    shut: jax.Array | None = None
+
+    def mixed(self, partial: jax.Array) -> jax.Array | tuple[jax.Array, ...]:
+        """What a site mixes with `partial` the open block: the finished ones, then it."""
+        if self.whole is None:
+            return sources(self.blocks, self.finished, partial)
+        if self.shut is None:
+            return split_sources(self.blocks, self.finished, partial)
+        return split_sources(self.blocks, self.finished - 1, self.shut, partial)
+
+    def opened(self, site: ResidualSite) -> _Depth:
+        """The state once the layer closes the partial it received into the next slot (or a window,
+        `closed`), its attention output starting the new partial."""
+        finished = self.finished + (not site.windowed)
+        if self.whole is not None:
+            return self._replace(shut=self.partial, finished=finished)
+        return self._replace(blocks=closed(self.blocks, self.partial, site), finished=finished)
+
+    def left(self) -> jax.Array:
+        """The state the block hands the next one, `[B, S, blocks + 1, D]`."""
+        if self.whole is None:
+            return jnp.concatenate([self.blocks, self.partial[:, :, None]], axis=2)
+        whole = self.whole if self.shut is None else self.whole.at[:, :, self.finished - 1].set(self.shut)
+        return whole.at[:, :, -1].set(self.partial)
 
 
 _BlockState = _Plain | _Streams | _Depth
@@ -1575,14 +1607,17 @@ class DecoderBlock(nn.Module):
             # initialized at one pass resumes at more.
             for merge in self.cross_pass_merges.values():
                 merge.declare()
-        site_inputs = None
+        site_inputs = messages = None
         if bank is not None:
             # Each site's input its own merge of the bank, normed as the block norms its attention's input;
             # a seam norm's fused stream would norm the stream, which no merge reads.
-            # The sites' merges read the bank once together (`merged_sites`).
-            merged = merged_sites(tuple(self.cross_pass_merges[name] for name in sites),
-                                  read if site_reads is None else tuple(site_reads[name] for name in sites),
-                                  bank)
+            # The sites' merges read the bank once together (`merged_sites`), where a server packed them the
+            # feed-forward's with them (`served_messages`).
+            reads = read if site_reads is None else tuple(site_reads[name] for name in sites)
+            messages = served_messages(tuple(self.cross_pass_merges.values()), bank,
+                                       jax.tree.leaves(reads)[0].dtype)
+            merged = merged_sites(tuple(self.cross_pass_merges[name] for name in sites), reads, bank,
+                                  messages)
             normed, *rest = (self._site_input(name, each) for name, each in zip(sites, merged, strict=True))
             site_inputs = dict(zip(sites[1:], rest, strict=True)) or None
         elif site_reads is not None:
@@ -1628,7 +1663,7 @@ class DecoderBlock(nn.Module):
                 assert not isinstance(read, dict), "a feed-forward reads one input"
                 if bank is not None:
                     # The feed-forward's site (and a parallel branch's, which reads it unnormed).
-                    read = self.cross_pass_merges['mlp'](read, bank)
+                    read = self.cross_pass_merges['mlp'](read, bank, messages)
                 if self.wiring.shared_parallel_norm:
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)
@@ -1681,7 +1716,7 @@ class DecoderBlock(nn.Module):
             assert self.residual_site is not None
             if self.residual_site.reads_alone():
                 return partial
-            return self.attention_res(sources(state.blocks, state.finished, partial))
+            return self.attention_res(state.mixed(partial))
         return state._replace(partial=cross(state.partial, context, read=mixture))
 
     def _site_input(self, name: str, read: jax.Array) -> jax.Array:
@@ -1764,7 +1799,9 @@ class DecoderBlock(nn.Module):
                 # The partial block the layer is handed, as Inkling 2's drafter reads a visit (vLLM's
                 # Inkling2LoopModel.forward `stack[num_blocks]`, `dew.nn.block_draft`).
                 self._record_prediction(residual[:, :, -1:])
-            return _Depth(residual[:, :, :-1], residual[:, :, -1], self.residual_site.finished)
+            apart = decode and not (self.residual_site.rectified or self.residual_site.windowed)
+            return _Depth(residual[:, :, :-1], residual[:, :, -1], self.residual_site.finished,
+                          whole=residual if apart else None)
         predictions = None if self.altup is None else self.altup_layer.predict(residual, train=train)
         x = residual if self.altup is None or predictions is None else predictions[self.altup.active_idx]
         if self.prediction_site in ('input', 'visits'):
@@ -1852,7 +1889,7 @@ class DecoderBlock(nn.Module):
             assert state.query is not None
             return state, state.query + state.partial, None
         if site == "mlp":
-            return state, self.mlp_res(sources(state.blocks, state.finished, state.partial)), None
+            return state, self.mlp_res(state.mixed(state.partial)), None
         # The attention reads the mixture of the blocks finished before this
         # layer with the partial it received, or that partial alone before any
         # block is finished (KimiDecoderLayer._forward_attn_residual,
@@ -1868,18 +1905,13 @@ class DecoderBlock(nn.Module):
                     reader(state.partial[:, :, None])
             reads = dict.fromkeys(readers, state.partial)
         else:
-            held = sources(state.blocks, state.finished, state.partial)
+            held = state.mixed(state.partial)
             reads = {name: reader(held) for name, reader in readers.items()}
         # Each site's read under `depth_sites` (Inkling 2's full layers), else the one every site takes.
         read = reads if self.depth_sites else next(iter(reads.values()))
         if site_spec.query_fed:
             state = state._replace(query=next(iter(reads.values())))
-        if site_spec.opens:
-            # A layer that opens a block closes the partial it received into
-            # the next slot (or a window, `closed`), and its attention output starts the new partial.
-            state = state._replace(blocks=closed(state.blocks, state.partial, site_spec),
-                                   finished=state.finished + (not site_spec.windowed))
-        return state, read, None
+        return state.opened(site_spec) if site_spec.opens else state, read, None
 
     def _ngpt_rates(self, ngpt: NGPT):
         """nGPT's per-feature step rates, one a sublayer, each stored from its initializer's scale
@@ -1941,7 +1973,7 @@ class DecoderBlock(nn.Module):
                 return leave_streams(carried, spec, self.hc_head if self._leaving_head else None)
             return carried
         if isinstance(state, _Depth):
-            return jnp.concatenate([state.blocks, state.partial[:, :, None]], axis=2)
+            return state.left()
         x = state.x
         embeddings = None if per_layer_input is None else per_layer_input.embeddings
         if self.altup is not None and state.predictions is not None:

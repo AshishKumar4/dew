@@ -1324,13 +1324,15 @@ class KeepsOnHost(Protocol):
 
 @runtime_checkable
 class DerivesServedTables(Protocol):
-    """A model whose serving reads tables of its weights alone (a block drafter's readout folded by its head,
-    `dew.nn.block_draft.MARKOV_FOLDED`), which a server derives once a snapshot of the weights it serves, at
+    """A model whose serving reads tables of its weights alone (a block drafter's readout folded into its
+    head, `dew.nn.block_draft.MARKOV_FOLDED`; its passes' merges packed a layer,
+    `dew.nn.cross_pass.SERVED_MERGES`), which a server derives once a snapshot of the weights it serves, at
     its start and within a reload's agreement, and hands every call beside them (`dew.inference.serving`)."""
 
-    def served_tables(self) -> Callable[[VariableDict], VariableDict] | None:
-        """The function of its weights that derives the tables, read of the model's structure alone, so a
-        server makes none where it returns None; None where the model reads none."""
+    def served_tables(self, *, drafts: bool = True) -> Callable[[VariableDict], VariableDict] | None:
+        """The function of its weights that derives the tables, those its `drafts` read among them where the
+        server draws by the model's own drafter, read of the model's structure alone, so a server makes none
+        where it returns None; None where the model reads none."""
         ...
 
 

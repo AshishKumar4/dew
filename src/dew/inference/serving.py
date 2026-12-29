@@ -233,16 +233,15 @@ class _InFlight(NamedTuple):
     iteration it draws in."""
 
 
-def drafted_tables(model: nn.Module, sampling: Sampling) -> Callable[[Variables], Variables] | None:
-    """What a server derives once a snapshot of its weights for the drafts its policy draws by
-    (`DerivesServedTables`), compiled through Dew's compile point (`owned_program`): the model's, where its
-    strategy drafts each block by the model's own drafter (`Speculative` over none of a loop's passes); None
-    where it draws otherwise (the row-wise sampler, a draft of a loop's first passes), which reads none."""
-    strategy = sampling.strategy
-    if not (isinstance(model, DerivesServedTables) and isinstance(strategy, Speculative)
-            and strategy.block > 1 and strategy.draft_passes is None):
+def derived_tables(model: nn.Module, sampling: Sampling) -> Callable[[Variables], Variables] | None:
+    """What a server derives once a snapshot of its weights (`DerivesServedTables`), compiled through Dew's
+    compile point (`owned_program`): the model's tables, its drafter's among them where the policy drafts each
+    block by that (`Speculative` over none of a loop's passes); None where the model reads none."""
+    if not isinstance(model, DerivesServedTables):
         return None
-    derive = model.served_tables()
+    strategy = sampling.strategy
+    derive = model.served_tables(drafts=isinstance(strategy, Speculative) and strategy.block > 1
+                                 and strategy.draft_passes is None)
     return None if derive is None else owned_program(derive)
 
 
@@ -358,7 +357,7 @@ class Server:
                 self.cross[0].context_length, *self.cross[1:]),
             apart=None if prefill_mesh is None else PrefillMesh(prefill_mesh, self.mesh, variables,
                                                                 self._held_tables),
-            tables=drafted_tables(model, sampling))
+            tables=derived_tables(model, sampling))
         """What it compiled over its cache, and runs."""
         self.prefill_mesh, self._local = prefill_mesh, self.programs.local
         self.pooled = self.programs.pooled
