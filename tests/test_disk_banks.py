@@ -40,13 +40,15 @@ def decoder(config, bank_layers, dtype="float32"):
 BANKED_SEEDS = 8
 
 
-def assert_streamed_as_resident(model, streamed, resident, config: dict, shape: tuple[int, ...], label: str):
+def assert_streamed_as_resident(model, streamed, resident, config: dict, shape: tuple[int, ...], label: str,
+                                **fields):
     """`model`'s logits over its `streamed` banks on par with its `resident` weights' (check 1) from the
-    float64 twin over the resident weights, over tokens drawn at `shape` from the vocabulary of `config`
-    (a source's): two programs of one function, which XLA promises no common bits."""
+    float64 twin over the resident weights (`model`'s `fields` beside `config`'s), over tokens drawn at
+    `shape` from the vocabulary of `config` (a source's): two programs of one function, which XLA promises
+    no common bits."""
     vocab = translate_config(config)["vocab_size"]
     with jax.enable_x64(new_val=True):
-        wide = decoder(config, None, "float64")
+        wide = decoder(config, None, "float64").clone(**fields)
         wide_variables = widened(jax.device_get(resident))
 
     def truth(drawn):
@@ -90,6 +92,28 @@ def test_disk_moe_logits_and_cached_decode_equal_resident(bank_layers, read_ahea
 
         np.testing.assert_array_equal(drawn(streamed).tokens, drawn(resident).tokens)
         assert source.stats().cache_bytes == 0
+
+
+@attending("reference")
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("bank_layers", [None, 1])
+def test_a_disk_decoder_whose_later_passes_read_its_first_passs_keys_scores_as_resident(bank_layers):
+    """A decoder streamed from disk whose loop's later passes read their first pass's keys beside their own
+    (`Loop.pass_kv_window`) scores what the resident one does (check 1 against float64): each layer's rows
+    of what its first pass published ride its prefetched run beside the weights it reads from disk."""
+    from dew.inference.banks import SafetensorsBanks
+    from dew.nn.backbones.decoder_stack import Loop
+
+    loop = Loop(3, step_norm=False, pass_kv_window=3)
+    with SafetensorsBanks(FIXTURE, cache_bytes=0, param_dtype="float32") as source:
+        model = decoder(source.config, bank_layers).clone(loop=loop)
+        weights = translate_weights(read_weights(FIXTURE), translate_config(source.config), "mixtral")
+        resident = HeldBanks(weights).place(model, mesh=single_mesh(), layout=DEVICE)
+        streamed = source.stream(model, mesh=single_mesh(), layout=DEVICE)
+        tokens = np.load(FIXTURE / "input_ids.npy")
+        assert_streamed_as_resident(model, streamed, resident, source.config, tokens.shape,
+                                    "a disk-banked looped decoder over its first pass's keys", loop=loop)
+        assert source.stats().misses > 0
 
 
 @attending("reference")

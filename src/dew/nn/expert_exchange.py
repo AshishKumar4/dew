@@ -20,7 +20,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
-from .derivatives import Realization, Statement, bind
+from .derivatives import Realization, Statement, bind, deferred_gradient_barrier, with_gradients_formed
 from .expert_routes import ExpertOrder, _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
@@ -587,7 +587,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     rounds = jax.lax.pmax(rounds, axes)
     active_plain = lazy_consts if lazy_plain else cur_plain
     send, pull_send = jax.vjp(rebuilt, rebuilt_held)
-    # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
+    # A copy read beside its master (`copies.WideCopy`) takes no derivative, its master's in its place.
     unread = jax.tree.map(lambda master: varying_like(jnp.zeros(master.shape, master.dtype), master), wide)
     given = (leaves, unread, active_plain)
     copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
@@ -608,12 +608,18 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
             cur_leaves, cur_wide, cur_cap = fill(values)
             return plain_call(cur_cap, arrived, cur_leaves, cur_wide, runs_read)[0]
 
-        rows, pull = jax.vjp(projected_at, arrived, *moving)
-        back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, axes=axes)
-        d_arrived, *each = pull(back)
+        # The round's kernel gradients added into the sums as Rime's kernel gradient forms them (fp32 over
+        # the widened matrices, `copies.WideCopy`), its accumulation the launch's own, no barrier between
+        # them (`deferred_gradient_barrier`); the sums and the sent rows' cotangent leave together after.
+        with deferred_gradient_barrier():
+            rows, pull = jax.vjp(projected_at, arrived, *moving)
+            back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, axes=axes)
+            d_arrived, *each = pull(back)
         # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
         d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, axes=axes)
-        return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
+        d_send, sums = with_gradients_formed(d_send, [summed + one for summed, one in zip(sums, each,
+                                                                                          strict=True)])
+        return index + 1, d_send, sums
 
     # Each sum typed as its operand, as a round's pullback gives its share: a replicated operand's summed over
     # the devices by the pullback itself, each round once, and never again after the rounds, which counted

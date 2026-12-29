@@ -30,8 +30,7 @@ run passing no gradient back; one program for every count, each skipped pass cos
 An inference call's passes stop under an exit threshold at its gate (`loop_stopping.RowStop`, `gate_stop`),
 its state, schedule and compaction `loop_stopping`'s: the drivers here hand it their passes, exits and
 caches (`_Passes.stopping`). A caller stopping rows by a rule of its own drives the loop's pieces itself
-(`LoopPiece`).
-"""
+(`LoopPiece`)."""
 
 from __future__ import annotations
 
@@ -48,7 +47,6 @@ from flax import linen as nn
 from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_filter_empty
 
 from dew import _cache
-from dew.batch import sows_appended
 from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
@@ -58,6 +56,7 @@ from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import holding
 from ..kv_retention import kept_rows
+from ..kv_rings import block_left, later_pass
 from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
@@ -106,7 +105,7 @@ from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_b
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
-from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
+from .decoder_stack import WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -224,87 +223,6 @@ def _stepped(loop: Loop, out, x, injected):
     return out + (injected - x) if loop.implicit else out
 
 
-@dataclasses.dataclass
-class PassStack:
-    """What later passes write, stacked on a leading pass axis as a scan over `views`' passes reads it,
-    and each pass's back where the unrolled passes put it. A collection a stack writes (`WRITTEN`) holds
-    a pass's layer entries under the names its view (`PassView`) stores them by, but for what a pass
-    observes of the block's weights (`BY_CALL`); under `shared`, and for those, every pass's entries are
-    the block's own, its sows extending them in pass order, and under `shared` the cache is the
-    scan's carry, which comes back dropped. What a pass sows elsewhere (`appended`: captured
-    intermediates, a name of no layer) extends the tuples it sows into at each leaf, pass by pass, as
-    the unrolled passes' sows did. Unstacked (`stacked=False`), its one view's pass is mapped alone, as one
-    call of a pass's program (`_Passes.once`) reads it: its entries unstacked, each sow made afresh and
-    appended after it, so every pass's call sees the same tree. Flax calls `inside` before `outside`
-    within one trace, which holding the tree relies on."""
-
-    views: Sequence[PassView | ExitingPass]
-    shared: bool = False
-    appended: frozenset[str] = frozenset()
-    stacked: bool = True
-    held: dict = dataclasses.field(default_factory=dict)
-    ran: jax.Array | None = None
-    """Whether each pass ran under a count given per call (`sows_appended`'s `ran`); None, every pass did."""
-
-    def _per_pass(self, collection: str) -> bool:
-        """Whether `collection` keeps each pass's layer entries apart, under the pass's own names: none of
-        what a pass observes of the block's weights (`BY_CALL`), which every pass sows at their names."""
-        return collection in WRITTEN and collection not in BY_CALL and not self.shared
-
-    def inside(self, variables: Mapping[str, Mapping]) -> dict:
-        self.held = {collection: dict(tree) for collection, tree in variables.items()}
-        out = {}
-        for collection, tree in self.held.items():
-            if self.shared and collection == 'cache':
-                # The scan's carry, which each pass replaces with the step's entering cache.
-                out[collection] = tree
-            elif self._per_pass(collection):
-                named = [view.layers(tree) for view in self.views]
-                out[collection] = (jax.tree.map(lambda *rows: jnp.stack(rows), *named)
-                                   if self.stacked else named[0])
-            else:
-                # Each pass sows afresh; `outside` appends its sows to the step's.
-                out[collection] = {}
-        return out
-
-    def outside(self, variables: Mapping[str, Mapping]) -> dict:
-        out = {collection: dict(tree) for collection, tree in self.held.items()}
-        for collection, tree in variables.items():
-            if self.shared and collection == 'cache':
-                continue
-            kept = out.setdefault(collection, {})
-            separate = [name for name in tree if group_layers(name)] if self._per_pass(collection) else []
-            for index, view in enumerate(self.views):
-                entries = (jax.tree.map(lambda leaf, index=index: leaf[index], dict(tree))
-                           if self.stacked else dict(tree))
-                for name in separate:
-                    kept[view.stored(name)] = entries.pop(name)
-                if entries:
-                    kept = sows_appended(kept, entries, None if self.ran is None else self.ran[index])
-            out[collection] = kept
-        return out
-
-
-@dataclasses.dataclass
-class ExitingPass:
-    """A later pass of a loop whose pass before it exits (`Loop.exits_at`), as one step of the scan over the
-    passes sees what the stack writes: the exit of the pass before it, the coda run under that exit's own
-    entries (`exit_offset`, `coda`), and its block under its own (`block`), each shown under its layers'
-    own names (`PassView`)."""
-
-    block: PassView
-    coda: PassView
-
-    def layers(self, tree: Mapping) -> dict:
-        return {**self.coda.layers(tree), **self.block.layers(tree)}
-
-    def stored(self, name: str) -> str:
-        """The name the step's entry `name` is stored by: its block's or its coda's, by its layer."""
-        run = group_layers(name)
-        own = self.coda if run is not None and run.start >= self.coda.first else self.block
-        return own.stored(name)
-
-
 def pass_offset(loop: Loop, layers: int, step: int, block: int = 0) -> int:
     """Where later pass `step` (from 1) of block `block` of a `loop` over a stack of `layers` keeps its
     block's layer entries apart (`PassView.offset`): after the stack's, each pass's after the last's, and
@@ -420,9 +338,8 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
-    # holds them (`_part`).
-    with contextlib.nullcontext() if decode else walking_a_loop():
+
+    def run():
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store,
                               span_exchange=span_exchange, **inputs)
@@ -433,6 +350,13 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
             return module.stack(x, span=span, train=train, decode=decode, prior_bank=read, kv_store=store,
                                 **inputs)
         return (*message_pass(module, x, bank, block or (0, module.num_layers), stacked), store)
+
+    # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
+    # holds them (`_part`).
+    with contextlib.nullcontext() if decode else walking_a_loop():
+        *passed, left = run()
+    # What a later pass published for its block's layers alone stays within it (`kv_rings.block_left`).
+    return (*passed, block_left(left))
 
 
 def _forms_offsets(module) -> bool:
@@ -469,21 +393,29 @@ def _write_spec_for_run(module, reads: ResidualReads, run: tuple[int, int],
     `run`."""
     if not reads.write_control:
         return None
-    controls = module.loop_write_controls
+    controls, sites = module.loop_write_controls, module.loop_write_sites
     start, end = run
-    layers = [layer for layer in range(start, end) if layer in controls]
-    if not layers:
+    # Each controlled layer's sites, in the order its writes are (`WriteSlot.written`): the loop's.
+    held: dict[int, list] = {}
+    for site in sites:
+        if start <= site.layer < end:
+            held.setdefault(site.layer, []).append(site)
+    if not held:
         return None
-    slot_of = {layer: slot for slot, layer in enumerate(layers)}
-    written = {layer: index for index, layer in enumerate(sorted(controls))}
-    positions = tuple(slot_of.get(layer, -1) for layer in range(start, end))
-    eps = controls[layers[0]].norm_eps
+    layers = sorted(held)
+    written = {(site.layer, site.name): index for index, site in enumerate(sites)}
+    positions = tuple(layers.index(layer) if layer in held else -1 for layer in range(start, end))
+    names = tuple(tuple(site.name for site in held[layer]) for layer in layers)
+    eps = controls[(sites[0].layer, sites[0].name)].norm_eps
     if prior_writes is None:
-        spec = WriteSpec(positions, None, None, None, eps, scanned_span=scanned_span)
+        spec = WriteSpec(positions, None, None, None, eps, scanned_span=scanned_span, names=names)
     else:
-        spec = WriteSpec(positions, tuple(prior_writes[written[layer]][0] for layer in layers),
-                         tuple(controls[layer].read_parameters() for layer in layers), weights, eps,
-                         scanned_span=scanned_span)
+        spec = WriteSpec(
+            positions,
+            tuple(tuple(prior_writes[written[(site.layer, site.name)]][0] for site in held[layer])
+                  for layer in layers),
+            tuple(tuple(controls[(site.layer, site.name)].read_parameters() for site in held[layer])
+                  for layer in layers), weights, eps, scanned_span=scanned_span, names=names)
     return spec.run(0, reads.block_size, (end - start) // reads.block_size) if periodic else spec
 
 
@@ -905,21 +837,22 @@ def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array
     return first + tau * (last - first)
 
 
-def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, **inputs):
+def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, store=None, **inputs):
     """Evaluate the residual block at the given offsets and time. The offsets carry
     a leading block dimension. Times may be global, per row, or per packed document.
-    A training query reads the same placement as the pass that produced its anchor."""
+    A training query reads the same placement as the pass that produced its anchor, and the publications
+    its block's later passes read (`store`: the prelude's and its first pass's, as the walk sowed them,
+    `REFINEMENT`'s `store`), where its layers read any (`opens_store`)."""
     loop = model.loop
     refuse_refined(loop)
     reads = residual_reads(loop)
     assert reads is not None
-    if model.provides:
-        raise ValueError("a refined query runs the block alone, its layers reading no publication the "
-                         "prelude left: a decoder whose layers publish keys, values or selections is refused")
+    if model.opens_store and store is None:
+        raise ValueError("a refined query of a block whose layers read publications reads the ones its walk "
+                         "sowed (REFINEMENT's 'store'): pass them as store")
     held = _block_reader(model, decode=False) if train else None
 
     def query(module, x, inputs, store, tau, segments):
-        del store  # The block alone runs, reading no publication.
         point = offsets
         if held is not None:
             # Each offset lies as the anchor's tokens; replicated as a scalar time it copied every shard's.
@@ -927,17 +860,19 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
             placed = jax.sharding.PartitionSpec(None, *spec.partitions)
             point = jax.tree.map(lambda leaf: jax.sharding.reshard(leaf, placed), offsets)
         weights = _read_weights_at(reads, tau, segments)
-        stack = functools.partial(module.stack, train=train, decode=False, kv_store=None, **inputs)
+        stack = functools.partial(module.stack, train=train, decode=False,
+                                  kv_store=None if store is None else dict(store), **inputs)
         written = _evaluated(module, reads, x, point, weights, loop.span(module.num_layers), stack)[1]
         return written if isinstance(point, MemoryBank) else bank_point(written)
 
-    return _placed_passes(model, query, anchor, inputs, None, (tau, segments), held, train=train)
+    return _placed_passes(model, query, anchor, inputs, store, (tau, segments), held, train=train)
 
 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
     """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
-    at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering) and reads its
-    sources once a layer, which their attention reads as it is (no sublayers or differential attention).
+    at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering), reads its
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention),
+    and passes its later passes nothing its first left (a decoder's shared selection or first pass's keys).
     Its residual reads otherwise, classified once for the stack's setup (`pass_rules.read_modules`)."""
     reads = residual_reads(loop)
     if reads is None:
@@ -948,6 +883,9 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
     if reads.sublayers or reads.differential_attention:
         raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
                          "reads as it is: no sublayers or differential_attention")
+    if loop.share_selection or loop.pass_kv_window is not None:
+        raise ValueError(f"{owner}'s later passes read nothing its first pass leaves them, a decoder's "
+                         "attention's: no share_selection or pass_kv_window")
     return reads
 
 
@@ -1099,7 +1037,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
     # its part's and every part after it.
-    left, end, taps = {} if model.provides else None, 0, None
+    left, end, taps = {} if model.opens_store else None, 0, None
     exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
@@ -1211,7 +1149,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     first, end = schedule[piece.block] if piece.kind != "closed" else schedule[-1]
     if piece.kind == "opened":
         if piece.block == 0:
-            start, store = 0, {} if model.provides else None
+            start, store = 0, {} if model.opens_store else None
         else:
             assert held is not None, "a later block opens from the block before's walk"
             # The block before's state, normed where the loop reinjects, and the publications its last pass
@@ -1297,10 +1235,9 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
     """Refuse a forward's refined query (`run_loop`'s `refining`) of a loop that answers none
     (`answers_refined`), or outside a call of its one block's own passes that sows it."""
     refuse_refined(model.loop)
-    if decode or driven is not None or model.loop.blocks is not None or model.provides:
-        raise ValueError("a forward's refined query runs the one block's own passes, its layers reading no "
-                         "publication: not in decode, under driven passes, a loop of blocks or a decoder "
-                         "whose layers publish keys, values or selections")
+    if decode or driven is not None or model.loop.blocks is not None:
+        raise ValueError("a forward's refined query runs the one block's own passes: not in decode, under "
+                         "driven passes or a loop of blocks")
     if not model.is_initializing() and not model.is_mutable_collection(REFINEMENT):
         raise ValueError("a forward's refined query sows its estimate into REFINEMENT, which the call opens "
                          "none of (mutable=[REFINEMENT])")
@@ -1365,8 +1302,7 @@ class _Passes:
     inputs: dict
     prelude: dict | None = None
     """The prelude's publications every pass enters with (`_passed`), a later one with the first's
-    selections beside them where the passes share them (`hand_selections`); None where no layer
-    publishes."""
+    selections beside them where the passes share them (`hand_selections`); None where none publishes."""
     injected: jax.Array | None = None
     exited: list = dataclasses.field(default_factory=list)
     left: dict | None = None
@@ -1547,7 +1483,7 @@ class _Passes:
         later one (under one scan, `counted_step`, where a count `passes` is given, else `fixed`). Its
         state; what each pass exits stays in `exited`, the publications the last left in `left`."""
         loop = self.loop
-        x, bank = self.opened(module, x)
+        x, bank = self.opened(module, x, passes)
         if self.exits_apart:
             self.first_exit = (x, self.left if _coda_reads_block(module, self.span) else None)
         if self.driven is not None:
@@ -1603,6 +1539,8 @@ class _Passes:
                 module.sow(REFINEMENT, name, jax.tree.map(jax.lax.stop_gradient, value))
 
         keep("anchor", self.injected)
+        # The publications a later pass reads, which a refined query of the walk reads as it does (`refined`).
+        keep("store", self.prelude or None)
         keep("first", self.first_offsets)
         keep("last", bank)
         keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
@@ -1624,18 +1562,18 @@ class _Passes:
         if self.mid_step is not None and step == self.mid_step:
             self.mid = jax.lax.stop_gradient(bank)
 
-    def opened(self, module, x):
+    def opened(self, module, x, passes=None):
         """The block's first pass over its input `x` (`injected`): the block's own (`run_block`, through the
         shared cache's view under `shared_cache`), its state moved under `euler` (`damped`), or a caller's
         own (`Driven.first`). Its state and bank (a driven loop's carry), the publications it left in
-        `left`."""
+        `left`, its later passes handed theirs at the call's count of passes (`hand_selections`)."""
         loop = self.loop
         self.injected = x
         if self.driven is not None:
             given = self.given(self.inputs, self.prelude)
             carry = self.driven.first(module, x, given)
             self.left = given.get("kv_store")
-            self.hand_selections()
+            self.hand_selections(passes)
             return self.driven.state(carry), carry
         first_pass = self.run_block if self.shared is None else nn.map_variables(
             self.run_block, mapped_collections=WRITTEN, trans_in_fn=self.shared.first,
@@ -1647,7 +1585,7 @@ class _Passes:
         before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
-        self.hand_selections()
+        self.hand_selections(passes)
         # Whether the block or its exit coda draws from a stream of the call's (`make_rng`, rows 15800,
         # 17710), each later pass alike. Only when a deterministic block with no model/adapter dropout flag
         # (`not dropped`) has a stochastic exit coda do we pre-split per-pass RNG keys (`self.pass_rngs`),
@@ -1672,14 +1610,21 @@ class _Passes:
         self.first_offsets = bank if reads is not None else None
         return x, bank
 
-    def hand_selections(self) -> None:
-        """Have every later pass enter with the selections the first left (`left`) beside the prelude's
-        publications, where the passes share them (`Loop.share_selection`): each layer then reads its own
-        (`MixerContext.pass_selection`) and chooses none."""
-        if not self.loop.share_selection or self.left is None:
+    def hand_selections(self, passes=None) -> None:
+        """Have every later pass enter with what the first left for them (`left`) beside the prelude's
+        publications: the selections the passes share (`Loop.share_selection`, `MixerContext.pass_selection`)
+        and the attention layers' keys and values (`Loop.pass_kv_window`, `LayerSpec.pass_kv_names`), across a
+        backprop cut as the first pass's state (`Loop.backprop_steps`, at the call's count `passes`)."""
+        loop = self.loop
+        if self.left is None:
             return
-        chosen = [name for name in map(pass_selection, range(*self.span)) if name in self.left]
-        self.prelude = {**(self.prelude or {}), **{name: self.left[name] for name in chosen}}
+        names = [*(map(pass_selection, range(*self.span)) if loop.share_selection else ()),
+                 *((name for spec in self.model.specs for name in spec.pass_kv_names)
+                   if loop.pass_kv_window is not None else ())]
+        handed = {name: self.left[name] for name in names if name in self.left}
+        count = loop.steps if passes is None else passes
+        stop = loop.backprop_steps is not None and count > loop.backprop_steps
+        self.prelude = {**(self.prelude or {}), **_stopped(handed, stop)}
 
     def later_at(self, module, x, bank, step):
         """Later pass `step` (a traced int32, 1 the second) from the state `x` and bank the pass before left,
@@ -1689,7 +1634,7 @@ class _Passes:
         if self.driven is not None:
             given = self.given(self.inputs, self.prelude)
             held = self.driven.later(module, step, self.injected, bank, given)
-            return self.driven.state(held), held, given.get("kv_store")
+            return self.driven.state(held), held, block_left(given.get("kv_store"))
         rows = _theta(module, self.loop, range(1, self.loop.steps), rows=True)
         theta = (_theta(module, self.loop, range(1, 2)) if rows is None
                  else jax.tree.map(lambda row: row[step - 1], rows))
@@ -1718,7 +1663,8 @@ class _Passes:
         weights = reads.row_weights(tau=jnp.asarray(self.refining, jnp.float32))
         weights = weights[:, None] if weights.ndim == 2 else weights
         unwritten = nn.map_variables(self.run_block, mapped_collections=True, init=False, mutable=False)
-        _, estimate, _ = unwritten(module, anchor, (point, weights), **self.inputs)
+        # Reading the publications a later pass reads (`hand_selections`): the prelude's and the first pass's.
+        _, estimate, _ = unwritten(module, anchor, (point, weights), store=self.prelude, **self.inputs)
         return bank_point(estimate)
 
     def sampled(self, module, x, first, count: int | None = None):
@@ -2061,7 +2007,7 @@ class _Passes:
     def own_view(self, step: int):
         first, end = self.span
         offset = pass_offset(self.loop, self.model.num_layers, step, self.block)
-        return self.shared or PassView(offset, first, end - first)
+        return self.shared or PassView(offset, first, end - first, self.loop.pass_kv_window is not None)
 
     def pass_rng(self, step, part: int) -> dict[str, jax.Array] | None:
         """Per-logical-pass RNG keys (`part=0` exit coda, `part=1` repeated block; row 17710)."""
@@ -2112,11 +2058,12 @@ class _Passes:
 
             def later(module, carry, given):
                 carry = driven.later(module, step, injected, carry, given)
-                return carry, given.get("kv_store")
+                return carry, block_left(given.get("kv_store"))
             run = nn.map_variables(later, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
             _, held = carry
-            held, left = run(module, held, self.given(inputs, store))
+            with later_pass():
+                held, left = run(module, held, self.given(inputs, store))
             return (driven.state(held), held), (None, None, None), left
         x, bank = carry
         if theta is None and isinstance(step, int):
@@ -2146,7 +2093,7 @@ class _Passes:
         routing = self.loop.router_weights(step)
         if routing is not None and not self.train:
             routing = one_row(routing, self.loop.router_row(step))
-        with passed_with(routing), clocked(clock):
+        with passed_with(routing), clocked(clock), later_pass():
             out, bank, left = (
                 run(module, entered, bank, store=store, **extra_block, **inputs) if block_rng is None
                 else with_rngs(module, block_rng,
@@ -2163,7 +2110,8 @@ class _Passes:
         model, loop = self.model, self.loop
         layers = model.num_layers
         first, end = self.span
-        views = [PassView(pass_offset(loop, layers, step, self.block), first, end - first) for step in steps]
+        views = [PassView(pass_offset(loop, layers, step, self.block), first, end - first,
+                          loop.pass_kv_window is not None) for step in steps]
         if exits_after:
             # A stop's pass, its exit read after it, the coda under that exit's own entries (`_exit_state`).
             if end < layers:

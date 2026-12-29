@@ -210,6 +210,21 @@ class LayerSpec:
     """The name the layer's first pass publishes its sparse selection under, its later ones reading it there
     (`Loop.share_selection`, `dew.nn.qsa.pass_selection`), where it is in a looped block sharing it and of a
     kind that does (`MixerBase.shares_pass_selection`); None for the rest."""
+    pass_kv: tuple[str, int] | None = None
+    """The name the layer's first pass publishes its keys and values under, its later ones reading them there
+    beside their own of their window, and that window (`Loop.pass_kv_window`, `decoder_stack.PASS_KV`), where
+    it is in a looped block reading them and of a kind that does (`MixerBase.reads_pass_kv`); None for the
+    rest. One name for every such layer, its stack holding each layer's row of it (`PassPublished`), so like
+    layers stay one scanned run."""
+    pass_kv_names: tuple[str, ...] = ()
+    """The names the layer's mixers publish their first pass's keys under (`MixerBase.pass_kv_names` of
+    `pass_kv`'s): its name, or a parallel layer's attention branches' each beneath it."""
+
+    @property
+    def pass_names(self) -> tuple[str, ...]:
+        """The names the layer's first pass publishes under for its later passes, each layer's row of them
+        (`pass_published.PassPublished`)."""
+        return self.pass_kv_names
 
 
 def scan_plan(specs: Sequence[Hashable], first: int, end: int, *, limit: int | None = None,

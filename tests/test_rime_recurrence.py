@@ -5,6 +5,7 @@ the diagonal walk's spans planned on the device's own multiprocessors."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 
@@ -850,6 +851,130 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
         assert call.operands[0] == (rows, length, width // 2)
         assert call.operands[1][-1] == operands[-2].shape[-1] // 2
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("ambient", [True, False], ids=["on-its-mesh", "off-any-mesh"])
+@pytest.mark.parametrize("split", ["values", "documents"])
+def test_the_native_wkv4_walk_runs_the_rows_its_operands_split_on_each_device(split, ambient):
+    """RWKV4 on Rime's walk over two compile-only H100s whose Explicit axis splits only the values', or only
+    the packed documents', rows beside whole keys, called on their mesh or off any: the walk's one plan
+    (`diagonal.channel_plan`), on its operands' own mesh (`diagonal.on_operands_mesh`), splits its rows as
+    they do, so each device's launch walks its own rows, as the portable walk keeps them (row 21118: the
+    rule table's plan alone kept every row on every device, gathering the split operand)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, split=False, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+
+    rows, length, width = 8, 256, 128
+    starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
+    operands = (placed(width), placed(width), placed(rows, length, width),
+                placed(rows, length, width, split=split == "values"))
+    with (jax.set_mesh(mesh) if ambient else contextlib.nullcontext(), generation.assumed("sm90"),
+          generation.chosen(wkv4="rime")):
+        lowered = jax.jit(lambda starts, *operands: wkv4(*operands, starts=starts)).trace(
+            starts, *operands).lower()
+    call, = [each for each in kernel_calls(lowered) if each.kind == "rime" and each.name == "wkv4"]
+    assert call.operands[0] == (rows // 2, length, width), call.operands
+
+
+@pytest.mark.parametrize("split", ["whole", "values", "documents"])
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_channel_walks_routes_type_their_results_alike(kind, split):
+    """A channel walk on Rime's walk and on the portable route over two compile-only H100s, its operands whole
+    beside a rule splitting their channels over an Explicit axis, or its values or packed documents alone
+    split by rows: both routes read the walk's one plan (`diagonal.channel_plan`), so its forward's and its
+    jvp's results are typed alike, as the portable tangent of the walk's product reads the portable route's
+    types for the native's (`recurrence_chunk._per_product`; row 21118: the portable route rediscovered its
+    placement and left whole what the native split)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, split=False, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+
+    rows, length, width = 4, 64, 256
+    starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
+    tokens = placed(rows, length, width), placed(rows, length, width, split=split == "values")
+    if kind == "wkv4":
+        operands = (placed(width), placed(width), *tokens)
+
+        def walk(starts, *operands):
+            return wkv4(*operands, starts=starts)
+    else:
+        operands = tokens[1], placed(rows, length, width)
+
+        def walk(starts, *operands):
+            return diagonal_scan(*operands, starts=starts)
+
+    def tangent(starts, *pairs):
+        return jax.jvp(functools.partial(walk, starts), pairs[:len(operands)], pairs[len(operands):])
+
+    def typed(route: str) -> list[tuple]:
+        rules = (("activation_heads", "parts"),) if split == "whole" else ()
+        with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: route}),
+              nn.logical_axis_rules(rules)):
+            infos = jax.tree.leaves([jax.jit(walk).trace(starts, *operands).out_info,
+                                     jax.jit(tangent).trace(starts, *operands, *operands).out_info])
+        return [spec_partitions(info.sharding.spec, len(info.shape)) for info in infos]
+
+    assert typed("rime") == typed("xla")
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_portable_channel_walk_moves_its_carry_onto_its_plan_rather_than_gather_its_rows(kind):
+    """A channel walk on the portable route over four compile-only H100s, its tokens' rows split by an
+    Explicit `rows` axis and its given carry's by `cache`, the rule table placing rows on `rows`: the plan
+    (`diagonal.channel_plan`) resolves the conflict to `rows`, the carry moves onto it before the walk, so
+    no device gathers the tokens' rows to walk them all, and the final comes back placed as the carry was
+    given (row 21118: the walk took the carry as given, its rows conflicting, and ran every row on every
+    device)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    devices = np.asarray(generation.compile_only_gpus("sm90", 4)).reshape(2, 2)
+    mesh = Mesh(devices, ("rows", "cache"), axis_types=(AxisType.Explicit,) * 2)
+
+    def placed(*shape, spec=None):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec or P()))
+
+    rows, length, width = 4, 64, 256
+    tokens = placed(rows, length, width, spec=P("rows"))
+    if kind == "wkv4":
+        walk, operands = wkv4, (placed(width), placed(width), tokens, tokens,
+                                placed(rows, 3, width, spec=P("cache")))
+    else:
+        walk, operands = diagonal_scan, (tokens, tokens, placed(rows, width, spec=P("cache")))
+    with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: "xla"}),
+          nn.logical_axis_rules((("activation_batch", "rows"),))):
+        traced = jax.jit(walk).trace(*operands)
+        compiled = traced.lower().compile()
+    gathered = [op for op in hlo_instructions(compiled).values() if collective(op.op) == "all-gather"
+                and any(shape[:2] == (rows, length) for shape in op.shapes)]
+    assert not gathered, gathered
+    _, final = traced.out_info
+    assert spec_partitions(final.sharding.spec, len(final.shape))[0] == "cache", final.sharding
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])

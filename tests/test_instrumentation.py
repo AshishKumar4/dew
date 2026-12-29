@@ -1014,6 +1014,54 @@ def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_m
     assert ran[-2:] == [(("own",), ("own",), "sm90"), ((), (), None)]
 
 
+def test_an_interrupt_at_each_point_of_pricing_a_projection_on_each_device_leaves_the_map_unentered():
+    """A projection priced on each device's rows over a mesh an Explicit axis splits
+    (`projections._gathered_projection`, which `Dense` takes on split rows: `programs.on_each_device`) and a
+    launch's identity read in its call's map (`programs.within_map`, `report.lowered_launch`'s), interrupted
+    at each point they bind the map's axes, its manual mesh and its variance check and put them back: the
+    caller's mesh, axes, check and handler stand as they did, and the calls uninterrupted run in the map (row
+    21119: the map was a generator's block, entered by a call past which an interrupt lands before its exit
+    is armed)."""
+    from jax._src import config as jax_config, core as jax_core
+    from jax.sharding import AxisType, Mesh
+
+    from dew._coordination import interrupts_held, interrupts_let_within
+    from dew.nn import programs
+    from dew.nn.kernels import generation, projections
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+    rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((128, 64), jnp.bfloat16)
+
+    def standing() -> tuple:
+        return jax.sharding.get_abstract_mesh(), jax_core.get_axis_env(), jax_config._check_vma.value
+
+    inside = []
+
+    def calls() -> None:
+        projections._gathered_projection(rows, (matrix,), jnp.bfloat16, None)
+        programs.within_map(lambda: inside.append(jax.sharding.get_abstract_mesh().manual_axes),
+                            jax.sharding.get_abstract_mesh(), ("parts",), check_vma=True)
+
+    sweep = (calls, programs.on_each_device, programs.within_map, interrupts_let_within,
+             inspect.unwrap(interrupts_held), inspect.unwrap(programs._within_map),
+             projections._gathered_projection)
+    landing = 0
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        stood = standing()
+        while True:
+            with an_interrupt_at(landing, *sweep) as events:
+                with contextlib.suppress(KeyboardInterrupt):
+                    calls()
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert standing() == stood, landing
+            if events[0] <= landing:
+                break
+            landing += 1
+    assert landing > 1
+    assert inside[-1] == ("parts",)
+
+
 def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_work():
     """A let within another's work on the same hold (`interrupts_let`: a fit's start, `begun.compiling`,
     within its loop's, `StepCompiler.kept_after`) leaves the hold letting interrupts in as it found it: an

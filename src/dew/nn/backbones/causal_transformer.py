@@ -123,11 +123,13 @@ from .decoder_cache import named_caches, trunk_cache
 from .decoder_fields import refuse_dex, refuse_unbuildable, settle_fields, softmax_attention_layers
 from .decoder_stack import (
     LAYER_ROWS,
+    PASS_KV,
     DecoderBank,
     Loop,
     StackView,
     StageSplit,
     banked_collections,
+    layer_store,
     row_containers,
     split_stages,
 )
@@ -673,7 +675,8 @@ class CausalTransformer(LinearProducts):
 
     def mixer_context(self, kind: "ResolvedKind", layer_type: str, kv_shared: bool,
                       dex: LayerDex | None = None, dex_start: DexStart | None = None,
-                      routed: bool = False, selection: str | None = None) -> MixerContext:
+                      routed: bool = False, selection: str | None = None,
+                      first_keys: tuple[str, int] | None = None, stored: bool = True) -> MixerContext:
         """Return one layer's mixer geometry as a `MixerContext` built from the resolved kind.
 
         `head_dim`, `rope_theta`, `window`, the rope scaling, the partial
@@ -681,7 +684,9 @@ class CausalTransformer(LinearProducts):
         (`kind_of`), and the precision the model's layers take (`products`). Every other field
         is the model's field of the same name. A kind builds its `DecoderBlock` factory
         from this context and its own record, and `setup` chooses the mixer
-        there and nowhere else.
+        there and nowhere else. `stored`: whether another layer reads its keys and values from the
+        stack's store (`kv_store_key`), a cross-layer provider's or a sharing layer's; a layer of the
+        stack that is neither keeps none there, and defers its rotation to its kernel's prologue.
         """
         resolved = {
             "num_heads": kind.num_heads, "num_kv_heads": kind.num_kv_heads, "head_dim": kind.head_dim,
@@ -689,8 +694,10 @@ class CausalTransformer(LinearProducts):
             "sliding_window": kind.window, "bidirectional_window": kind.bidirectional_window,
             "attention_chunk": kind.chunk,
             "k_eq_v": self.attention_k_eq_v and kind.window is None,
-            "kv_shared": kv_shared, "kv_store_key": layer_type, "pass_selection": selection,
-            "pass_kv": None, "pass_kv_window": None,
+            "kv_shared": kv_shared, "kv_store_key": layer_type if stored else None,
+            "pass_selection": selection,
+            "pass_kv": None if first_keys is None else first_keys[0],
+            "pass_kv_window": None if first_keys is None else first_keys[1],
             "partial_rotary_factor": kind.partial_rotary_factor, "attention_sinks": kind.sinks,
             "qk_norm": kind.qk_norm, "init_std": self.init_stds[0], "output_init_std": self.init_stds[1],
             "precision": self.precision, "dex": dex, "dex_start": dex_start,
@@ -964,8 +971,15 @@ class CausalTransformer(LinearProducts):
         def selection(index: int, layer_type: str) -> str | None:
             mixer, loop = kinds[layer_type].mixer or mixer_spec, self.loop
             shares = (loop is not None and loop.share_selection and loop.repeats(index, self.num_layers)
-                      and mixer is not None and mixer.shares_pass_selection)
+                      and mixer.shares_pass_selection)
             return pass_selection(index) if shares else None
+
+        def first_keys(index: int, layer_type: str) -> tuple[str, int] | None:
+            mixer, loop = kinds[layer_type].mixer or mixer_spec, self.loop
+            if (loop is None or loop.pass_kv_window is None or not loop.repeats(index, self.num_layers)
+                    or not mixer.reads_pass_kv):
+                return None
+            return PASS_KV, loop.pass_kv_window
 
         def provides(index: int, layer_type: str) -> bool:
             mixer = kinds[layer_type].mixer or mixer_spec
@@ -996,7 +1010,10 @@ class CausalTransformer(LinearProducts):
                 dex=None if self.dex is None else self.dex.layer(index),
                 streams=layer_streams(self.hyper_connections, index, self.num_layers, self.loop is not None),
                 messaged=self._messaged(index), pass_rows=self._pass_rows(index),
-                differential=self._differential(index), pass_selection=selection(index, layer_type))
+                differential=self._differential(index), pass_selection=selection(index, layer_type),
+                pass_kv=first_keys(index, layer_type), pass_kv_names=(
+                    () if first_keys(index, layer_type) is None
+                    else (kinds[layer_type].mixer or mixer_spec).pass_kv_names(PASS_KV)))
             for index, layer_type in enumerate(types))
 
     @nn.nowrap
@@ -1055,9 +1072,7 @@ class CausalTransformer(LinearProducts):
         # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
         passed = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
         return DecoderBlock(
-            mixer=(spec.kind.mixer or mixer_spec).build(self.mixer_context(
-                spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed,
-                spec.pass_selection)),
+            mixer=(spec.kind.mixer or mixer_spec).build(self.spec_context(spec, index)),
             feedforward=(
                 functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size,
                                   **passed)
@@ -1109,13 +1124,25 @@ class CausalTransformer(LinearProducts):
             name=name)
 
     @nn.nowrap
+    def spec_context(self, spec: LayerSpec, index: int) -> MixerContext:
+        """Layer `index`'s mixer context as its spec states it (`mixer_context`): its keys and values the
+        stack's store's where it is a cross-layer provider or reads another's."""
+        return self.mixer_context(spec.kind, spec.layer_type, spec.kv_shared, spec.dex,
+                                  self._dex_start(index), spec.routed, spec.pass_selection, spec.pass_kv,
+                                  stored=spec.provider is not None or spec.kv_shared)
+
+    @nn.nowrap
     def mixer_of(self, index: int) -> nn.Module:
         """Layer `index`'s mixer, unbound, as its kind builds it over the layer's context."""
+        return self.mixers_in((index, index + 1))[0]
+
+    def mixers_in(self, span: tuple[int, int]) -> tuple[nn.Module, ...]:
+        """Each of `span`'s layers' mixers, unbound, as their kinds build them over their contexts, the layer
+        plan resolved once (`pass_rules.LayerMixers`)."""
         types = self.per_layer_types
-        spec = self.layer_specs(types, self.layer_kinds(types), self.layer_mixer)[index]
-        context = self.mixer_context(spec.kind, spec.layer_type, spec.kv_shared, spec.dex,
-                                     self._dex_start(index), spec.routed, spec.pass_selection)
-        return (spec.kind.mixer or self.layer_mixer).build(context)(parent=None)
+        specs = self.layer_specs(types, self.layer_kinds(types), self.layer_mixer)
+        return tuple((spec.kind.mixer or self.layer_mixer).build(self.spec_context(spec, index))(parent=None)
+                     for index, spec in zip(range(*span), specs[slice(*span)], strict=True))
 
     def scanned_like(self, index: int, key: Hashable) -> Hashable:
         """What layer `index`, of spec and stored structure `key`, runs and draws as under a scan (its entry
@@ -1679,7 +1706,7 @@ class CausalTransformer(LinearProducts):
 
     def refined(self, anchor, offsets, tau, tokens, *, train: bool = False, positions=None, segment_ids=None,
                 attention_mask=None, right_padded: bool = False, coordinates: Coordinates | None = None,
-                **call):
+                store=None, **call):
         """One evaluation of the loop's block by its residual reads by time (`looping.refined`), at the point
         `offsets` (`[blocks, B, S, D]`) and time `tau` from its input `anchor`, as the walk's `REFINEMENT`
         sows them, over the call `tokens` and its own inputs, exactly those the forward took (its layout,
@@ -1687,20 +1714,21 @@ class CausalTransformer(LinearProducts):
         (`_prepared`): its sub-blocks' offsets in at least float32, the field a training objective regresses
         (one core query, `refined_flops`). `tau` a scalar, one a row `[B]`, or one a packed example
         `[B, slots]` read at each token's document (its slot the call's `Coordinates.segments`); a call's
-        own streams (`rngs`) its dropout's."""
+        own streams (`rngs`) its dropout's; the publications its block's later passes read as the walk sowed
+        them (`store`, `REFINEMENT`'s), where its layers read any."""
         coordinates = token_coordinates(tokens.shape[:2], coordinates, segments=segment_ids,
                                         valid=attention_mask, positions=positions, right_padded=right_padded)
         _, ple, attention_metadata = self._prepared(tokens, train, decode=False, coordinates=coordinates,
                                                     **call)
         segments = None if coordinates is None else coordinates.segments
-        return refined(self, anchor, offsets, tau, segments=segments, train=train,
+        return refined(self, anchor, offsets, tau, segments=segments, train=train, store=store,
                        attention_metadata=attention_metadata, per_layer_input=ple)
 
     @nn.nowrap
-    def refined_flops(self, lengths) -> float:
-        """One `refined` query's work: the block's layers' and their reads'
-        (`decoder_counts.refined_flops`)."""
-        return decoder_counts.refined_flops(self, lengths)
+    def refined_flops(self, lengths, *, token_time: bool = False) -> float:
+        """One `refined` query's work: the block's layers' and their reads' (`decoder_counts.refined_flops`),
+        its time a token's own where `token_time` (a packed example's `tau`)."""
+        return decoder_counts.refined_flops(self, lengths, token_time=token_time)
 
     def exit_states(self, x):
         """The stack's residual `x` as it leaves for the head and the exit gate: hyper-connections' streams
@@ -1832,7 +1860,8 @@ class CausalTransformer(LinearProducts):
             output = jax.eval_shape(lambda held: layer.apply(
                 held, x, mutable=opened, rngs={'params': jax.random.key(0)},
                 train=train, decode=decode,
-                kv_store=dict(kv_store) if kv_store is not None else ({} if self.provides else None),
+                kv_store=(layer_store(kv_store, self.specs[first], first) if kv_store is not None
+                          else ({} if self.opens_store else None)),
                 per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
                 attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
         output = output if opened is False else output[0]
@@ -1906,9 +1935,15 @@ class CausalTransformer(LinearProducts):
     def provides(self) -> bool:
         """Whether a layer leaves what a later one reads (`LayerSpec.provider`): keys and
         values a sharing layer takes, or a CSA2 layer's publications, which its Reindex
-        and Reuse layers read whether or not any layer shares keys. The stack then
-        threads a kv_store through its layers."""
+        and Reuse layers read whether or not any layer shares keys."""
         return any(spec.provider is not None for spec in self.specs)
+
+    @property
+    def opens_store(self) -> bool:
+        """Whether the stack threads a kv_store through its layers: a provider's publications
+        (`provides`), or what a looped layer's first pass leaves its later passes
+        (`LayerSpec.pass_names`)."""
+        return self.provides or any(spec.pass_names for spec in self.specs)
 
     @nn.nowrap
     def routing_visits(self, steps: int | None = None) -> int:
@@ -2280,10 +2315,8 @@ class CausalTransformer(LinearProducts):
     def layer_mixers(self) -> tuple[tuple[MixerBase, MixerContext], ...]:
         """Each layer's mixer and the context it is built with, in order (`decoder_refusals`)."""
         types, default = self.per_layer_types, self.layer_mixer
-        return tuple((spec.kind.mixer or default, self.mixer_context(
-            spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed,
-            spec.pass_selection))
-            for index, spec in enumerate(self.layer_specs(types, self.layer_kinds(types), default)))
+        return tuple((spec.kind.mixer or default, self.spec_context(spec, index))
+                     for index, spec in enumerate(self.layer_specs(types, self.layer_kinds(types), default)))
 
     @nn.nowrap
     def mixed_admission_refusal(self) -> str | None:

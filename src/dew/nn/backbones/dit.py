@@ -150,6 +150,11 @@ class SimpleDiT(_DiTStackOptions):
         return False
 
     @property
+    def opens_store(self) -> bool:
+        """Whether its loop's stack threads a store of publications: none, as no block publishes."""
+        return False
+
+    @property
     def residual_in_fp32(self) -> bool:
         """Whether its blocks' stream is held in float32 whatever its dtype: a DiT's is its dtype's."""
         return False
@@ -170,13 +175,14 @@ class SimpleDiT(_DiTStackOptions):
         return x
 
     @nn.nowrap
-    def refined_flops(self, lengths) -> float:
+    def refined_flops(self, lengths, *, token_time: bool = False) -> float:
         """One `refined` query over `lengths` patch tokens: its loop's block's blocks' work and their reads'
-        (`decoder_counts.read_flops`), the noise time's conditioning none of it."""
+        (`decoder_counts.read_flops`, its time a token's own where `token_time`), the noise time's
+        conditioning none of it."""
         assert self.loop is not None
         first, end = self.loop.span(self.num_layers)
         return (sum(counted_flops(block, np.asarray(lengths)) for block in self.counted_blocks()[first:end])
-                + read_flops(self, lengths, 1))
+                + read_flops(self, lengths, 1, token_time=token_time))
 
     def refined(self, anchor, offsets, tau, *, temb, textcontext=None, duration=None, train: bool = False,
                 segments=None):

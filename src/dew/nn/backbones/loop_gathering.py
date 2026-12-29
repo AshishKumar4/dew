@@ -416,8 +416,8 @@ def _block_reader(model, *, decode: bool) -> _Gathering | None:
 def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping | None, given: tuple,
                    gathered: _Gathering | None, *, train: bool):
     """`every_pass(module, x, inputs, store, *given)`, `store` the publications the layers before the block
-    left (None for a refined query, whose block reads none). Read the same parameter placement in the walk,
-    teacher and training query.
+    left (a refined query's those its walk sowed, `looping.refined`). Read the same parameter placement in
+    the walk, teacher and training query.
     The gathered region uses Explicit axes to keep each gradient local until all
     reads are complete. Restore mutable collections on the outer mesh. The block's like layers run as the
     run's layer scan has them, a scan carrying the copies' reduced placements as any other's. A training

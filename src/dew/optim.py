@@ -53,7 +53,7 @@ from dew.gauss_newton import gauss_newton, solved_directions
 from dew.held_updates import holds_state, refuse_untold, update_applied, update_status
 from dew.laprop import laprop
 from dew.mesh import LogicalAxes
-from dew.muon_axes import BATCH_AXES, SELECTION_AXES, matrix_sides, stacked_numbers
+from dew.muon_axes import BATCH_AXES, SELECTION_AXES, TABLE_AXES, matrix_sides, stacked_numbers
 from dew.newton_schulz import (
     NEWTON_SCHULZ,
     Preconditioning,
@@ -98,11 +98,12 @@ def _decays(path: jax.tree_util.KeyPath, param) -> bool:
     """Whether weight decay takes the parameter at `path` by default: all but the biases and the vectors,
     nanoGPT's split (model.py, `GPT.configure_optimizers`), with Megatron Core's and timm's `bias` of any
     rank (core/optimizer/__init__.py, optim/_param_groups.py), a per-head one included. A stage-local run's
-    leaf is read as a layer of it (`layers_of`), and a stack of vectors over declared batch axes
-    (`BATCH_AXES`: a group's or an expert's) as its vectors."""
+    leaf is read as a layer of it (`layers_of`), and a loop's table of vectors a row each (`TABLE_AXES`) as
+    its vectors; a group's or an expert's stack (`BATCH_AXES`) as declared, its rank-two leaves the matrices
+    a run's saved partition holds them as."""
     stacked = layers_of(path)[1]
     declared = declared_axes(path, param.ndim)
-    stacks = 0 if declared is None else sum(axis in BATCH_AXES for axis in declared[stacked:])
+    stacks = 0 if declared is None else sum(axis in TABLE_AXES for axis in declared[stacked:])
     return param.ndim - stacked - stacks >= 2 and parameter_path(path)[-1:] != ("bias",)
 
 

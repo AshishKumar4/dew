@@ -69,11 +69,12 @@ def alibi_slopes(num_heads: int) -> np.ndarray:
 
 def alibi_bias(key_positions, num_heads: int, *, dtype) -> jax.Array:
     """BLOOM/Falcon's per-head linear key-position bias, `[B, H, 1, K]`: each head's slope
-    (`alibi_slopes`) times each key's position. Dropping the query's position subtracts one constant
-    from every visible logit of that query, which leaves softmax unchanged.
+    (`alibi_slopes`) times each key's position, formed in at least float32 of `dtype` (a float64
+    model's own). Dropping the query's position subtracts one constant from every visible logit of that
+    query, which leaves softmax unchanged.
     """
     positions = jnp.atleast_2d(key_positions)
-    return (jnp.asarray(alibi_slopes(num_heads))[None, :, None, None]
+    return (jnp.asarray(alibi_slopes(num_heads), at_least_fp32(dtype))[None, :, None, None]
             * positions[:, None, None, :]).astype(dtype)
 
 
