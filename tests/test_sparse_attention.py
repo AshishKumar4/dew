@@ -1105,7 +1105,8 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks(queries):
     off a GPU) is narrower than its kept windows, and its program forms its agreements a pass at a time,
     never the 512 windows wide its kept-windows shortcut would; and so does a decode step's one query, whose
     scores take less room than its keys (`qsa._held_whole`), which ranks the table in one pass only where
-    that pass fits the room it is admitted."""
+    that pass fits the room it is admitted, its passes then as many as the table takes, with no loop or
+    branch whose predicate a GPU would read back on the host (row 19031)."""
     from dew import _cache
     from dew.nn import programs, qsa
     from dew.nn.mla import SELECTIONS
@@ -1129,9 +1130,15 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks(queries):
 
     with _cache.WORKSPACE(qsa._pass_scratch(held[0], held[1], 256, spec.blocks, observing=True)):
         program = jax.make_jaxpr(observed)(variables, *held)
-    widths = {shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+    found = list(programs.equations(program.jaxpr))
+    widths = {shape[-1] for eqn in found for var in eqn.outvars
               if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, queries, 4)}
     assert 256 in widths and not any(width >= 512 for width in widths), widths
+    names = {eqn.primitive.name for eqn in found}
+    if queries == 1:
+        assert not names & {"while", "cond"}, names
+    else:
+        assert "while" in names, names
 
 
 def _check_sm103_chunked_qsa_compile():

@@ -663,9 +663,10 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
     operands = (q_l, blocks_l, firsts_l, start_l, place_l)
     with _planned():
         room = _workspace(*operands)
-    # A step's few queries rank the table in one pass where its scratch fits the room it is admitted.
-    one_pass = _held_whole(q_l, blocks_l, observing) and (
-        room is None or _pass_scratch(q_l, blocks_l, total, kept, observing) <= room)
+    # A step's few queries take no branch and no loop whose end a GPU reads back on the host (row 19031): one
+    # pass where its scratch fits the room it is admitted, else as many passes as the table takes.
+    steady = _held_whole(q_l, blocks_l, observing)
+    one_pass = steady and (room is None or _pass_scratch(q_l, blocks_l, total, kept, observing) <= room)
     chunk = total if one_pass else _chunk_width(
         lambda width: functools.partial(_one_pass, spec, indexer, width, total=total, observing=observing),
         operands, total, kept, observing, room)
@@ -748,15 +749,20 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
                 jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
             return off + jnp.int32(chunk), new_s, new_v, new_f, next_s, max_s, zero_gap, max_agr
 
-        # Below `total` too, which `max_live` never passes: the most chunks a step's FLOP count reads.
-        _, final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma = jax.lax.while_loop(
-            lambda c: (c[0] < max_live) & (c[0] < total), body, init)
+        if steady:
+            # A step's passes as many as the table takes, those past its rows' live windows masked
+            # (`_chunk_firsts`): a trip count of their own, which XLA knows, no predicate read back.
+            final = jax.lax.fori_loop(0, -(-total // chunk), lambda _, carry: body(carry), init)
+        else:
+            # Below `total` too, which `max_live` never passes: the most chunks a step's FLOP count reads.
+            final = jax.lax.while_loop(lambda c: (c[0] < max_live) & (c[0] < total), body, init)
+        _, final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma = final
         return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
 
-    # A decode step's one pass over the table takes no branch: a GPU reads its predicate back on the host.
-    # Else a row of no more live windows than it keeps takes them all unranked, an observer scoring them
-    # within a pass's width alone: past it, the chunked passes state its statistics.
-    if one_pass or (observing and min(total, kept) > chunk):
+    # A decode step's passes take no branch: a GPU reads its predicate back on the host. Else a row of no
+    # more live windows than it keeps takes them all unranked, an observer scoring them within a pass's
+    # width alone: past it, the chunked passes state its statistics.
+    if steady or (observing and min(total, kept) > chunk):
         return scored_path()
     return jax.lax.cond(max_live <= kept, short_path, scored_path)
 
