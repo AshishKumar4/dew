@@ -2221,8 +2221,9 @@ def _restored(shapes: Variables, trained: Mapping[str, WeightLayout],
             if expert is None:
                 restored[path] = value
             elif (experts := slices.get(path)) is not None:
-                rows = restored.setdefault((*path[:-1], KEPT_EXPERTS),
-                                           np.empty((len(experts), *value.shape), leaf.dtype))
+                # The bank's trained experts, made once at its first expert's row.
+                if (rows := restored.get(kept := (*path[:-1], KEPT_EXPERTS))) is None:
+                    rows = restored[kept] = np.empty((len(experts), *value.shape), leaf.dtype)
                 rows[experts.index(expert)] = value
     for (path, expert), (name, value) in written.items():
         if expert is not None and (whole := written.get((path, None))) is not None:
