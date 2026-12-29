@@ -155,7 +155,7 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
             config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
             fused = rime.describe_custom_call_attributes(config["attributes"])["fused"]
             read = sorted(each for operand in op.operands for each in arrays[op.computation, operand])
-            if fused or fused is not None and read.count("s32") > 1:
+            if fused or (fused is not None and read.count("s32") > 1):
                 launches = found.setdefault(op.proto.metadata.op_name.partition("/")[2], Counter())
                 launches[f"{' '.join(read)} -> {' '.join(written)}"] += 1
     return found
