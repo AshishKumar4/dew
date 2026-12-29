@@ -133,9 +133,10 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     traced each under, its module's path in it, below the function compiled (`jit(...)`, which a program's
     wrapper names), and by the arrays each reads, in no order, and writes, by their types
     (`bf16 bf16 s32 s32 -> f32`). One does more where its plan says it computes more (Rime's
-    `describe_custom_call_attributes`), or where it reads more than a product's two operands and a grouped
-    one's sizes: its rows through a combine's table, which no plan says (row 21170: a mixture's combine
-    dropped from its down projection's derivative left every launch a plan calls fused). What a launch does
+    `describe_custom_call_attributes`), or where it reads an integer array beside a grouped product's
+    offsets: its rows through a combine's table, which no plan says yet (row 21180; row 21170: a mixture's
+    combine dropped from its down projection's derivative left every launch a plan calls fused). A scaled
+    product's scales are no such array: it is a plain one, as Rime may leave to XLA. What a launch does
     beside its product it reads, a gate's other rows, a combine's weights and places, a bias, an accumulator,
     so one that lost a part and kept another is another launch here, and one left plain is none (row 21023),
     whether its product is then XLA's or a launch of its own. A part that reads nothing (an activation), lost
@@ -154,7 +155,7 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
             config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
             fused = rime.describe_custom_call_attributes(config["attributes"])["fused"]
             read = sorted(each for operand in op.operands for each in arrays[op.computation, operand])
-            if fused or fused is not None and len(read) > 3:
+            if fused or fused is not None and read.count("s32") > 1:
                 launches = found.setdefault(op.proto.metadata.op_name.partition("/")[2], Counter())
                 launches[f"{' '.join(read)} -> {' '.join(written)}"] += 1
     return found
@@ -165,9 +166,9 @@ def _short(stated: Mapping[str, int], launched: Mapping[str, int]) -> bool:
     launch of its own that writes the same and reads all it reads, or more, as one that does more has lost
     nothing."""
     left = Counter(launched)
-    for arrays, count in sorted(stated.items(), key=lambda each: -len(each[0])):
+    for arrays, count in sorted(stated.items(), key=lambda each: -len(each[0].split())):
         read, _, written = arrays.partition(" -> ")
-        for has in sorted(left, key=len):
+        for has in sorted(left, key=lambda each: len(each.split())):
             also, _, writes = has.partition(" -> ")
             if writes == written and Counter(read.split()) <= Counter(also.split()):
                 met = min(count, left[has])
