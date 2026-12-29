@@ -135,7 +135,6 @@ from dew.data.pipeline import (
     FlatMap,
     HostStep,
     Interleave,
-    LaysOutWindows,
     Limit,
     Map,
     MapBatch,
@@ -162,6 +161,7 @@ from dew.data.pipeline import (
     Workers,
     children,
     examples_bound,
+    lays_out_windows,
     record_stage,
     runs,
     with_children,
@@ -1303,8 +1303,7 @@ def _declared(*pipelines: Pipeline) -> _Declared:
     def walk(pipeline: Pipeline, *, packed: bool, itself: bool = False) -> None:
         nonlocal unseen
         # A window step that lays its windows out (`LaysOutWindows`), after any pack, a plan's or a source's.
-        itself = itself or any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
-                               for stage in pipeline.stages)
+        itself = itself or lays_out_windows(pipeline.stages)
         for at, stage in enumerate(pipeline.stages):
             if isinstance(stage, Pack):
                 floor = _floor(pipeline, at, stage)
@@ -1319,8 +1318,7 @@ def _declared(*pipelines: Pipeline) -> _Declared:
         # The most documents a window of a memory read's packed windows holds, None where it packed none.
         documents = source.segments if isinstance(source, _Memory) else None
         written = _written(source, ())
-        itself = itself or any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
-                               for stage in written)
+        itself = itself or lays_out_windows(written)
         for stage in written:
             if isinstance(stage, Pack):
                 declare(stage, stage.segments if documents is None else documents, not itself)
@@ -1448,20 +1446,20 @@ def _drawn_order(build: _Build, pipeline: Pipeline, stepping: DataPartition
         # Each window of the order as its batch balances it, by the work of the rows the read holds there
         # (`WorkBalancedRows`): a step's set of rows is one at any count of readers, and a phase ends at a
         # step, so the rows it trained are the twin's whatever readers dealt them.
-        from dew.data.balance import dealt_rows, delivered, work_field
+        from dew.data.balance import dealt_rows, delivered, row_work_of
 
         rows = build.records(pipeline, DataPartition())
         if not isinstance(rows, pygrain.MapDataset):
             raise TypeError(f"{_name(pipeline)} is no global order, whose rows a twin of draws follows")
         if build.lowering.rooted:
             rows = _repeated(rows, None, _name(pipeline), build.loading)
-        field = work_field(stage.balance, pipeline)
+        work = row_work_of(stage.balance, pipeline)
         stepped = DataPartition(ramp=stepping.ramp)  # Dealt as the read deals it, in delivery order.
         # A filled batch's repeats deal as the read's do, by their rows' work, and train no place (`Repeats`).
         places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False,
                                   repeats="untrained")
         rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
-        places = dealt_rows(places, rows, stage.balance, field, stepping, stage.size)
+        places = dealt_rows(places, rows, stage.balance, work, stepping, stage.size)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,
                            counted=False)
 
