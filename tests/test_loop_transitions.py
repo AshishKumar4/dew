@@ -17,7 +17,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from float64_terms import float64_terms
 from map_judge import marked_seeds
-from model_support import assert_forwards_alike, float64_twin
+from model_support import assert_forwards_alike, float64_twin, refined_estimate, refined_query
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
 from selection_margins import MARGIN, clearing, routing_margin
 
@@ -31,7 +31,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture, remat_policy
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
-from dew.nn.backbones.looping import refined_point
 from dew.nn.hyper_connections import HyperConnection, HyperConnections
 from dew.nn.kernels import generation
 from dew.nn.mixers import AttentionMixer
@@ -45,11 +44,9 @@ from dew.nn.pass_rules import (
     TimeReads,
     WriteController,
     WriteSlot,
-    bank_point,
     control_attention_write,
     read_scope,
 )
-from dew.nn.protocols import REFINEMENT
 from dew.optim import muon_weight_dimension_numbers
 from dew.registry import ModelConfig
 from dew.training import MeshSpec
