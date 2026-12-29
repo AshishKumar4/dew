@@ -312,7 +312,7 @@ def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure(
     `StepCompiler.link_rate`: the one a resumed run's rung records, `link_topology`), asked as the gathers
     are priced and not as the search is made (row 21108: only a stated rate priced them, every default
     run's search keeping its incumbent)."""
-    from test_compile_ahead import BATCH, fine_tune, need_ahead
+    from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune, need_ahead
 
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
@@ -323,7 +323,8 @@ def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure(
     compiler = trainer._compiler
     compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
     assert (mesh, FSDP_AXIS) not in compiler._bandwidths
-    need_ahead(trainer, BATCH)
+    rows = np.arange(BATCH * (SEQ_LEN + 1)).reshape(BATCH, SEQ_LEN + 1) % VOCAB
+    need_ahead(trainer, {"text": rows.astype(np.int32)})
     assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
 
 
