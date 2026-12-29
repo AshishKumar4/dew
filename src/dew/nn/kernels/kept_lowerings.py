@@ -12,10 +12,11 @@ import logging
 import os
 import threading
 import weakref
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
+import rime as _rime
 from jax.core import ShapedArray
 
 from dew import _builds, _cache, _files, _keys
@@ -144,9 +145,15 @@ lowered twice, reported with the parts its two keys differ in (`PallasLowerings.
 trace (`dew._cache.untraced`): the certification's trace keys and names its kernels as with no worker."""
 
 
-def _operand(value) -> Hashable:
-    """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
-    never to the process's effect objects. Unknown parameters keep a kernel local."""
+_DOMAIN = "dew.kept.v1"
+"""The domain a kept lowering's keys are digested in (`rime.canonical_parameter_key`, `rime.plain_key`)."""
+
+
+def _operand(value):
+    """The Pallas-specific parts of a kernel's structural key, as Rime's walk resolves a value it holds no
+    rule for (`rime.canonical_parameter_key`'s `resolve`): plain parts it walks in turn, resolving theirs
+    here again. Effects refer to operand indices, never to the process's effect objects. Unknown parameters
+    keep a kernel local (`TypeError`, its key's opaque part)."""
     from jax._src import config as jax_config, flattree, linear_util
     from jax._src.named_sharding import UNSPECIFIED
     from jax._src.pallas import core as pallas
@@ -154,9 +161,6 @@ def _operand(value) -> Hashable:
 
     from dew.nn import derivative_kinds as marks
     from dew.nn.kernels import options
-
-    def structural(fields):
-        return _keys.opaque(_keys.parameter_key(fields), resolve=_operand)
 
     if value is UNSPECIFIED or options.unconfigured(value):
         # An equation traced under tokamax's unset configuration (its `user_context`) as under none.
@@ -167,7 +171,7 @@ def _operand(value) -> Hashable:
     if isinstance(value, flattree.FlatTree):
         # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
         # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
-        return structural((type(value).__name__, _flat_fields(value)))
+        return (type(value).__name__, _flat_fields(value))
     # Parameter keys already distinguish a mark or effect by its class, including subclasses.
     if isinstance(value, marks.Algebra):
         return ()
@@ -180,17 +184,16 @@ def _operand(value) -> Hashable:
         # body is lowered, not differentiated.
         return ("derivative rule",)
     if type(value) is pallas.AbstractRefUnion:
-        return structural((value.refs, value.kind))
+        return (value.refs, value.kind)
     if type(value) is state.AbstractRef:
-        return structural((value.inner_aval, value.memory_space, value.kind))
+        return (value.inner_aval, value.memory_space, value.kind)
     if isinstance(value, jax.tree_util.PyTreeDef):
         node = value.node_data()
         if node is None:
             return ()
         kind, metadata = node
         if kind.__module__.partition(".")[0] in ("builtins", "jax", "dew"):
-            return (kind.__module__, kind.__qualname__, structural(metadata),
-                    tuple(_operand(child) for child in value.children()))
+            return kind.__module__, kind.__qualname__, metadata, tuple(value.children())
     raise TypeError(f"no persistent kernel representation for {type(value)}", value)
 
 
@@ -217,22 +220,31 @@ def hooked_program(body) -> tuple[str, bool]:
     """The actual program beside the launch's fixed-tile key. An identity-only parameter or
     callback can still have a display name, but authorizes no lowering or emission reuse. Held by its body
     either way: a local one's identities are its body's, alive while it is (each naming of its kernel
-    rekeyed it). Its values by their types but their placements (`_keys.unplaced`): a body runs on each
+    rekeyed it). Its values by their types but their placements (unplaced, unsized): a body runs on each
     device whatever mesh its values' types name, and a lowering worker typing a carried literal under no mesh
     named a fused epilogue's kernel apart from its parent's, which typed it under its manual one."""
 
     with _PROGRAMS_LOCK:
         found = _PROGRAMS.get(body)
     if found is None:
-        with _keys.unplaced():
-            key, portable = _hook_key(body)
-        found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
+        found = _hook_key(body)
         with _PROGRAMS_LOCK:
             _PROGRAMS[body] = found
-    return found
+    digest, opaque = found
+    if not opaque:
+        return digest, True
+    # Its parts held by identity named by it, each held here while the body is (`_PROGRAMS`), so no other
+    # body's parts take their ids: a local kernel never shares another's lowering in this process. A body
+    # held whole (`_local`) is named by its own id, read here alone: the entry holds it weakly, never in
+    # its value, so it and its constants go with their last user.
+    ids = [id(body) if part is _WHOLE else id(part) for part in opaque]
+    return hashlib.sha256(f"{digest} {ids}".encode()).hexdigest(), False
 
 
-def _hook_key(body) -> tuple[Hashable, bool]:
+def _hook_key(body) -> tuple[str, Sequence[object]]:
+    """`body`'s digest on Rime's canonical walk (`rime.canonical_parameter_key`), unsized and unplaced, beside
+    the parts it holds by identity (none where the key is portable, each held here so no other takes its
+    id): a body that calls the host or reads a ref none of its operands is held by identity whole."""
     from jax._src.interpreters import partial_eval
     from jax._src.state import types as state
 
@@ -243,32 +255,36 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     # the walk below checks and keys whole; its derivative and transpose rules, which no lowered body reads,
     # stated by none (row 17655).
     body = partial_eval.lower_jaxpr2(body) if body.is_high else body
-    key = _keys.parameter_key(body)
     accesses = []
     for position, eqn in enumerate(programs.equations(body, distinct=True)):
         if eqn.primitive in programs.HOST_CALLS:
-            return _local(key, "it calls the host", eqn)
+            return _local(body, "it calls the host", eqn)
         if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
             # JAX stores a ref effect's input as a Var, even though the primitive states an
             # operand number. Recover the number before sorting the unordered effect set.
             slots = {id(var): at for at, var in enumerate(eqn.invars)}
             if any(id(eff.input) not in slots for eff in refs):
-                return _local(key, "a ref it reads or writes is none of its operands", eqn)
+                return _local(body, "a ref it reads or writes is none of its operands", eqn)
             accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
-    try:
-        return (_keys.opaque(key, resolve=_operand), tuple(accesses)), True
-    except TypeError as unknown:
-        if _log.isEnabledFor(logging.DEBUG):
-            _log.debug("A hook's kernel is local: %s, held at %s", unknown.args[0],
-                       _held_at(body, unknown.args[-1]))
-        return _keys.opaque(key), False
+    digest, opaque = _rime.canonical_parameter_key((body, tuple(accesses)), domain=_DOMAIN, sized=False,
+                                                   placed=False, resolve=_operand)
+    if opaque and _log.isEnabledFor(logging.DEBUG):
+        _log.debug("A hook's kernel is local: %s held at %s", type(opaque[0]).__name__,
+                   _held_at(body, opaque[0]))
+    return digest, opaque
 
 
-def _local(key, why: str, eqn) -> tuple[Hashable, bool]:
-    """`_hook_key`'s key of a body no process keys, logged with why and the equation that makes it so."""
+_WHOLE = object()
+"""A local body's marker among its parts (`_local`): the body itself by identity, which `hooked_program`
+names by the id of the body it is asked of, so no entry's value holds its own key."""
 
+
+def _local(body, why: str, eqn) -> tuple[str, Sequence[object]]:
+    """`_hook_key`'s key of a body no process keys, its parts and itself held by identity (`_WHOLE`), logged
+    with why and the equation that makes it so."""
     _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
-    return _keys.opaque(key), False
+    digest, opaque = _rime.canonical_parameter_key(body, domain=_DOMAIN, sized=False, placed=False)
+    return digest, (*opaque, _WHOLE)
 
 
 def _held_at(body, value) -> str:
@@ -561,18 +577,17 @@ def _typed(value) -> JSON | Hashable:
     if isinstance(value, tuple | list):
         return tuple(_typed(part) for part in value)
     if isinstance(value, ShapedArray):
-        # An operand's type as its kernel's module reads it (`_keys.unplaced`, as a held hook body's): its
+        # An operand's type as its kernel's module reads it (unplaced, as a held hook body's): its
         # shape, dtype, weak type, memory space and layout, never the mesh around its launch (a worker's own
         # `('launch',)` and its program's `('fsdp', 'tensor')`: every grouped GEMM and split decode attention
         # keyed apart, lowered again on the tracing thread, row 17284), nor the device it names (`_given`). A
         # launch reading its mesh states it apart (its request's own meshes).
-        with _keys.unplaced():
-            typed = _keys.plain_key(value, sized=True)
+        typed = _rime.plain_key(value, domain=_DOMAIN, sized=True, placed=False)
         if typed is None:
             raise TypeError("ShapedArray has process-local placement")
         return typed
     if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
-        if (key := _keys.plain_key(value, sized=True)) is None:
+        if (key := _rime.plain_key(value, domain=_DOMAIN, sized=True)) is None:
             raise TypeError(f"{type(value).__name__} has process-local placement")
         return key
     return tuning.encoded(value)
