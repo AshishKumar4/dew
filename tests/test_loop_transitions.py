@@ -179,11 +179,15 @@ def _differentiated(fn):
     return run
 
 
-def _trained(model: CausalTransformer, layer_scan: str):
-    """`model`'s training call of `PASSES` passes under `layer_scan`, with its gradients."""
+def _trained(model: CausalTransformer, layer_scan: str, *, counted: bool = True):
+    """`model`'s training call of `PASSES` passes under `layer_scan`, with its gradients: the count given
+    (`loop_passes`, traced, as a training step draws it) where `counted`, else every pass run (the loop's
+    `steps`, `PASSES` too), whose program no count steers: a reference's and its float64 truth's, so their
+    rounding and terms are compiled once for every draw, not walked a draw at a time (`float64_terms`)."""
     def logits(variables, ids):
         with generation.chosen(layer_scan=layer_scan):
-            return model.apply(variables, ids, train=True, loop_passes=jnp.int32(PASSES))
+            return model.apply(variables, ids, train=True,
+                               loop_passes=jnp.int32(PASSES) if counted else None)
     return _differentiated(logits)
 
 
@@ -330,7 +334,7 @@ def _trained_terms(reference: CausalTransformer):
     """The terms of `reference`'s float64 training call (`float64_terms`), each hyper-connection site's
     pre-mixing rows at least their terms through the cancellation inside them (`_stream_terms`)."""
     model = float64_twin(reference)
-    truth = _trained(model, "plain")
+    truth = _trained(model, "plain", counted=False)
 
     def terms(variables, ids, cotangent):
         logits, gradients = jax.tree.map(np.array, float64_terms(truth, variables, ids, cotangent)[1])
@@ -372,9 +376,10 @@ def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     # A GDN's decay leaves and a later prelude layer's hyper-connection bases, a few elements a layer, sum
     # their tokens' terms, one element ruling a draw's error: their pooled ratios' draws heavy-tailed about
     # parity, which the weighed check judges in units of the reference's rounding there.
-    assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
+    assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain", counted=False)),
                     _routed_draw(_looped()[0], 0x7E0), label, seeds=marked_seeds(request),
-                    truth_fn=_trained(float64_twin(reference), "plain"), terms=_trained_terms(reference),
+                    truth_fn=_trained(float64_twin(reference), "plain", counted=False),
+                    terms=_trained_terms(reference),
                     conditioning=request.node.get_closest_marker("check1_shards").kwargs["conditioning"])
 
 
@@ -570,9 +575,9 @@ def test_a_bfloat16_transitioned_loop_scans_its_cut_window_as_it_runs_plainly():
     their cotangents meet) computes its logits and gradients alike to the cut window run plainly."""
     looped = _hybrid(LOOP, dtype=jnp.bfloat16)
     cut = _hybrid(dataclasses.replace(LOOP, remat=False), dtype=jnp.bfloat16)
-    assert_as_exact(_trained(looped, "scanned"), dew_path(_trained(cut, "plain")),
+    assert_as_exact(_trained(looped, "scanned"), dew_path(_trained(cut, "plain", counted=False)),
                     _active_draw(looped, 0x7E1), "a bfloat16 recomputed cut window", seeds=TRAINED_SEEDS,
-                    truth_fn=_trained(float64_twin(cut), "plain"))
+                    truth_fn=_trained(float64_twin(cut), "plain", counted=False))
 
 
 @functools.cache
@@ -835,10 +840,12 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
         return lambda params, frozen, ids: model.apply({FROZEN: frozen, "params": params}, ids, train=True)
 
     logits = applied(adapted.model)
+    # One program for every draw, traced and compiled once under the mesh it always runs under.
+    stepped = jax.jit(_differentiated(logits))
 
     def meshed(params, frozen, ids, cotangent):
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            return jax.jit(_differentiated(logits))(params, frozen, ids, cotangent)
+            return stepped(params, frozen, ids, cotangent)
 
     def draw(seed):
         variables = _drawn_factors(adapted.variables, jax.random.fold_in(jax.random.key(44), seed))
@@ -880,12 +887,14 @@ def test_write_control_over_explicit_tensor_parallel_heads_is_its_one_device_cal
     def written(context, prior, tables, weights):
         return control_attention_write(context, WriteSlot(prior, tables, weights, 1e-6))[0]
 
+    stepped = jax.jit(with_gradients(written))
+
     def split(context, prior, tables, weights, cotangent):
         with jax.set_mesh(mesh):
             placed = (jax.device_put(context, heads), jax.device_put(prior, heads),
                       jax.device_put(tables, whole), jax.device_put(weights, whole),
                       jax.device_put(cotangent, heads))
-            return jax.jit(with_gradients(written))(*placed)
+            return stepped(*placed)
 
     def draw(seed, *, by_token: bool):
         drawn = jax.random.split(jax.random.fold_in(jax.random.key(51), seed), 5)
