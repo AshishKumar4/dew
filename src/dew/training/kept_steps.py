@@ -33,7 +33,7 @@ _log = logging.getLogger(__name__)
 
 _CALLED = "the run's step"
 
-_ADMITTED = (refusals.refusal_snapshot, generation.device_memory, generation.host_memory_share)
+_ADMITTED = (refusals.refusal_snapshot, generation.device_holds)
 """The facts a start that takes a kept step has no need to ask again: the launches its search was refused,
 which the step holds and hands on (`AheadOfTime.refusals`), and the memory of its devices, which the step is
 admitted by as this start finds it."""
