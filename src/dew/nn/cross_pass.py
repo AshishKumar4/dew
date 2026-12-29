@@ -46,7 +46,7 @@ from flax import linen as nn
 
 from .. import _cache
 from .._records import ADDED
-from .attention_residuals import DepthAttention, depth_read
+from .attention_residuals import DepthAttention, depth_query, depth_read
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
@@ -393,7 +393,7 @@ def served_merge_tables(params: Mapping, dtype) -> dict:
         depths = [node[name]["depth"] for names in groups for name in names]
         wide = at_least_fp32(depths[0]["kernel"].dtype)
         found[groups[0][0]]["queries"] = jnp.stack(
-            [depth["scale"].astype(wide) * depth["kernel"][..., 0].astype(wide) for depth in depths], axis=-1)
+            [depth_query(depth["kernel"], depth.get("scale"), wide) for depth in depths], axis=-1)
         return found
 
     tables = packed(params)
@@ -494,8 +494,7 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
     # once their cotangent has arrived and forms the gradients of (`derivatives._launched`).
     def merged(reads, bank, at, parameters):
         wide = at_least_fp32(reads[0].dtype)
-        queries = jnp.stack([scale.astype(wide) * kernel[:, 0].astype(wide)
-                             for scale, kernel, *_ in parameters], axis=1)
+        queries = jnp.stack([depth_query(kernel, scale, wide) for scale, kernel, *_ in parameters], axis=1)
         mixed = depth_read(bank.astype(reads[0].dtype), queries, norm_eps=eps,
                            normalize_values=spec.normalize_values, scaled=spec.scaled)
         return tuple(_merged(each, mixed[:, :, site], controller, spec, eps, _timed(at, clock))

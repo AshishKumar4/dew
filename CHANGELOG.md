@@ -30,7 +30,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A speculative block keeps no candidate the target gives no chance. One was kept where the row's uniform
   draw was exactly zero.
 - A server folds a Markov block drafter's readout into the head in float64 and rounds the result to the
-  states' dtype, its bias included, as vLLM does. The fold ran through the head's own product in fp32.
+  states' dtype, its bias included, as vLLM does. The fold ran through the head's own product in fp32, as a
+  TPU's, which has no float64, still does.
 - A Markov block drafter reads its cached context where the store holds it on GPUs whose Rime decode takes the
   block. Each layer's launch walks the rows' own pages and goes on from the block's softmax. It copied every
   page of a layer's keys and values out of the pool once a block.

@@ -55,6 +55,11 @@ any of a site's cases asked)."""
 MESSAGES = CrossPass(block_size=2, rank=4)
 """Messages over blocks of two layers through a controller of rank 4."""
 
+RELEASED = dataclasses.replace(MESSAGES, additive=False, scaled=True, gained=False, scale_by_input_rms=False,
+                               normalize_message=False)
+"""The messages Inkling 2 Mini's config states (`dew.interop.families.inkling`): no gain on a depth query, the
+message neither normalized nor scaled by its input."""
+
 CLOCKED = dataclasses.replace(MESSAGES, memory_lanes=2, read_at=TimeReads(3), core_read=True)
 """`MESSAGES` reading a memory of two lanes beside its bank, its controllers on a pass clock of three knots,
 and each pass's output once more as it leaves the block."""
@@ -301,7 +306,7 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
 
 @attending("reference")
 @pytest.mark.parametrize("form, messages", [
-    ("attention", MESSAGES), ("depth", MESSAGES), ("scanned", dataclasses.replace(MESSAGES, block_size=4)),
+    ("attention", MESSAGES), ("depth", RELEASED), ("scanned", dataclasses.replace(MESSAGES, block_size=4)),
     ("attention", dataclasses.replace(MESSAGES, additive=False, normalize_values=False, scaled=True,
                                       read_at=TimeReads(3)))],
     ids=["attention", "depth", "scanned", "attention on a clock"])

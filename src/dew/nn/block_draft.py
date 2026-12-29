@@ -36,7 +36,7 @@ from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
 from dew.nn.attention_masks import KeySpans
 from dew.nn.dense import Dense, watched_or_owned
-from dew.nn.kernels.generation import Choice
+from dew.nn.kernels.generation import Choice, backend
 from dew.nn.kernels.selection import forced
 from dew.nn.kv_cache import (
     CURSOR,
@@ -211,6 +211,8 @@ class StoredContext:
         Any other kernel, one the caller names among them, reads the slots the call reaches gathered beside
         the block's."""
         store, count = self.store, jnp.minimum(self.anchor, self.store.keys_read)
+        # A launch reads 16-bit queries alone (`kv_cache.RIME_READS`), whose products are whole in fp32 at any
+        # `precision`; a wider block's are the gathered read's, at its own.
         if forced(Choice.ATTENTION) in (None, 'rime') and store.attends_rows(query, None, None, carried=True):
             ends = jnp.broadcast_to(count[:, None], query.shape[:2])
             spans = KeySpans(jnp.zeros_like(ends), ends, None, None, keys=store.keys_read)
@@ -647,8 +649,8 @@ class BlockDrafter(nn.Module):
         """The Markov head's readout matrix as the target's head scores it: its rows' scores `[vocab, r]` in
         `narrow`, the states' dtype, laid out as a product reads its second operand's rows (`nk`, a
         vocabulary row's `r` values together), and its bias's `[vocab]`. A server holds them for the weights
-        it serves, folded once in float64 (`hold_folded`, `MARKOV_FOLDED`); any other draft scores them once
-        a block by the head's own product (`scores_of`). None where the readout is no matrix."""
+        it serves, folded once (`hold_folded`, `MARKOV_FOLDED`); any other draft scores them once a block by
+        the head's own product (`scores_of`). None where the readout is no matrix."""
         if self.has_variable(MARKOV_FOLDED, 'spread'):
             return self.get_variable(MARKOV_FOLDED, 'spread'), self.get_variable(MARKOV_FOLDED, 'offset')
         out = self.markov_matrix()
@@ -659,14 +661,20 @@ class BlockDrafter(nn.Module):
                                    [kernel.shape[0]])
         return jnp.swapaxes(spread.astype(narrow), 0, 1), offset
 
-    def hold_folded(self, table: OutputTable, narrow) -> None:
+    def hold_folded(self, scores_of: Callable, table: OutputTable, narrow) -> None:
         """Hold the readout folded into the rows of the target's head `table` (`folded_rows`) in
         `MARKOV_FOLDED`, which a server derives once for the weights it serves
         (`dew.nn.backbones.decoder_drafts.served_tables`), so no drafting call scores the readout's matrix by
-        the head again; nothing where the readout is no matrix."""
-        if (out := self.markov_matrix()) is not None:
-            for name, held in zip(('spread', 'offset'), folded_rows(table, *out, narrow), strict=True):
-                self.put_variable(MARKOV_FOLDED, name, held)
+        the head again; nothing where the readout is no matrix. A TPU has no float64 (XLA writes it as pairs
+        of float32, and not for every operation), so its fold is the head's own product, as a draft of no
+        server makes it (`folded`)."""
+        out = self.markov_matrix()
+        if out is None:
+            return
+        folded = self.folded(scores_of, narrow) if backend() == 'tpu' else folded_rows(table, *out, narrow)
+        assert folded is not None, "a readout that is a matrix folds"
+        for name, held in zip(('spread', 'offset'), folded, strict=True):
+            self.put_variable(MARKOV_FOLDED, name, held)
 
 
 def folded_rows(table: OutputTable, kernel: jax.Array, bias: jax.Array, narrow

@@ -144,7 +144,7 @@ def _hold_folded(decoder: CausalTransformer, narrow) -> None:
     (`served_tables`)."""
     table = decoder_head.output_table(decoder)
     assert table is not None, "a head linear in its states is a table (`linear_head`)"
-    decoder.block_drafter.hold_folded(table, narrow)
+    decoder.block_drafter.hold_folded(decoder.head_scores, table, narrow)
 
 
 def reach(decoder: CausalTransformer, tokens, dtype):

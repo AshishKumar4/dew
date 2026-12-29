@@ -208,6 +208,20 @@ def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
         np.testing.assert_array_equal(np.asarray(held[name]), folded.astype(np.float32).astype(bf16))
 
 
+def test_a_tpus_server_folds_the_drafts_readout_in_no_float64(source):
+    """A TPU has no float64, which XLA writes there as pairs of float32 for some operations alone: a server's
+    tables derived for one sum in none, where any other's fold does."""
+    from dew.nn.programs import equations
+
+    def doubles(device: str | None) -> bool:
+        with contextlib.nullcontext() if device is None else generation.assumed(device):
+            traced = jax.make_jaxpr(source.model.served_tables())(source.variables)
+        return any(getattr(var.aval, 'dtype', None) == np.float64
+                   for equation in equations(traced.jaxpr) for var in equation.outvars)
+
+    assert doubles(None) and not doubles('v6e')
+
+
 def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_its_blocks(source):
     """At zero temperature a server drafting from the tables it folded and packed at its start emits each
     request's greedy walk, and counts, place by place, what became of the candidates its rows were offered
