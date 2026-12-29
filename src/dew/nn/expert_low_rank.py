@@ -36,13 +36,14 @@ def bank_axes(kernel: LogicalAxes, factor: str, ndim: int, *, whole: bool,
     """The logical axes of a bank's low-rank `factor` of `ndim` dimensions under its kernel's `kernel`
     (`factor_axes`), () under a kernel that names none: of its every expert where `whole`; when `grouped`
     (shared factors across contiguous expert blocks, `group_size > 1`), kept replicated `('groups', None,
-    None)` so FSDP does not all-gather small grouped factor banks before local slicing; else of some experts
+    None)` so FSDP does not all-gather small grouped factor banks before local slicing, a set's variants
+    (`ndim` past three) unnamed beside its groups, as no axis names an array twice; else of some experts
     alone (`'groups'` leading axis)."""
     axes = factor_axes(kernel, factor, 3, batch=1)
     if not axes:
         return ()
     if grouped:
-        return ('groups', *('groups',) * (ndim - 3), None, None)
+        return ('groups', *(None,) * (ndim - 3), None, None)
     return (axes[0] if whole else 'groups', *('groups',) * (ndim - 3), *axes[1:])
 
 
@@ -59,6 +60,14 @@ class LowRankSite:
     group_size: int = 1
     """Contiguous experts sharing each adapter pair (`LoRA.expert_groups`): 1 for per-expert LoRA,
     `num_experts // expert_groups` for grouped expert LoRA."""
+    variants: int = 1
+    """An adapter set's variants a group (`dew.lora.AdapterSet`, its adapters and the base's): the dispatch's
+    group `id` an expert's variant, `expert * variants + variant`, its factor row of a grouped bank
+    `(id // variants // group_size) * variants + id % variants`."""
+
+    def row(self, group):
+        """The factor row a grouped bank holds the dispatch's `group` at (`variants`)."""
+        return (group // self.variants // self.group_size) * self.variants + group % self.variants
 
     def bound(self, held: Iterator[jax.Array]) -> LowRank:
         """The update over its next leaves of the dispatch's parameters (`LowRank.leaves`)."""
@@ -106,7 +115,7 @@ class LowRank:
         if not reached:
             return None
         if group_size > 1:
-            rows = jnp.asarray([groups.ids[at] // group_size for at in reached], jnp.int32)
+            rows = jnp.asarray([self.site.row(groups.ids[at]) for at in reached], jnp.int32)
         else:
             rows = (groups.local(own)[0] if held is None else
                     jnp.asarray([held.ids.index(groups.ids[at]) for at in reached], jnp.int32))
@@ -134,6 +143,12 @@ class LowRank:
             count = (rows.rows if isinstance(rows, Gathered) else out).shape[0]
             order, counts = self.site.groups.parted(sizes, count)[1]
             rows, landed = _rows_at(rows, order), order if scatter is None else scatter[order]
+        elif self.site.group_size > 1 and self.site.variants > 1:
+            # A set's grouped banks: each row multiplied by its group and variant's factor row, the rows of
+            # one sorted together, every row past the dispatch's groups after them.
+            count = (rows.rows if isinstance(rows, Gathered) else out).shape[0]
+            order, counts = self._compacted(sizes, count, a.shape[0])
+            rows, landed = _rows_at(rows, order), order if scatter is None else scatter[order]
         elif self.site.group_size > 1:
             group_size = self.site.group_size
             own = sizes.shape[0]
@@ -158,6 +173,19 @@ class LowRank:
                 b = jax.lax.dynamic_slice_in_dim(b, g0, k, axis=0)
         delta = product(product(rows, a, counts), b, counts, landed)
         return out + (self._scale(delta, sizes, scatter) * delta).astype(out.dtype)
+
+    def _compacted(self, sizes: jax.Array, count: int, held: int) -> tuple[jax.Array, jax.Array]:
+        """A dispatch's `count` rows, `sizes` each of its groups' (an exchange's device's own, from its
+        first), in the order of the factor rows of a grouped bank of `held` rows they read
+        (`LowRankSite.row`), and each factor row's count of them."""
+        axes = exchanged()
+        own = sizes.shape[0]
+        first = jnp.int32(0) if not axes else jax.lax.axis_index(axes) * own
+        compact = self.site.row(first + jnp.arange(own, dtype=jnp.int32))
+        group = jnp.searchsorted(jnp.cumsum(sizes), jnp.arange(count), side='right', method='scan_unrolled')
+        read = jnp.where(group < own, compact[jnp.minimum(group, own - 1)], held)
+        counts = jax.ops.segment_sum(sizes, compact, num_segments=held)
+        return jnp.argsort(read, stable=True).astype(jnp.int32), counts.astype(sizes.dtype)
 
     def _scale(self, delta: jax.Array, sizes: jax.Array, scatter: jax.Array | None) -> jax.Array:
         """The update's scale, or each row's of `delta` where its groups' differ (`LowRankSite.scale`)."""

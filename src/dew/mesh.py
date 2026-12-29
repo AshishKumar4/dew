@@ -35,6 +35,10 @@ decoder read them off the mesh in context: the sequence axis attention splits
 its queries over, and the tensor and stage axes, which hold a width and a
 pipeline stage and never a row."""
 
+LOOP_ROWS = 'loop_rows'
+"""The logical axis of a loop's tables, a knot or row each (its transition's, its write control's): no rule
+places it, so a table stays whole on every device."""
+
 
 MESH_AXES = (DILOCO_AXIS, DATA_AXIS, EXPERT_AXIS, FSDP_AXIS, TENSOR_AXIS, SEQUENCE_AXIS, STAGE_AXIS)
 """Every mesh's axes, in the order `MeshSpec.build` lays them out."""

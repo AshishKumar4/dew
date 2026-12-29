@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 import optax
 
-from dew.mesh import LogicalAxes
+from dew.mesh import LOOP_ROWS, LogicalAxes
 
 # Attention stores its projections either as one matrix over the flattened
 # head space or as a dimension per head. The head dimensions count as one
@@ -21,7 +21,11 @@ HEAD_AXES = frozenset({'heads', 'head_dim', 'kv'})
 # V4's grouped output projection). Each names neither side, and optax
 # orthogonalizes each expert or group on its own (optax/contrib/_muon.py:56-74).
 # No rule shards 'groups', so a group stack stays whole on every device.
-BATCH_AXES = frozenset({'exp', 'groups'})
+# A loop's tables a knot or row each ('loop_rows': its transition's and write
+# control's) stack whole matrices too, and their vectors stay vectors
+# (`TABLE_AXES`), stepped undecayed by AdamW.
+TABLE_AXES = frozenset({LOOP_ROWS})
+BATCH_AXES = frozenset({'exp', 'groups', LOOP_ROWS})
 
 # A parameter that maps into or out of a discrete index is a lookup, so AdamW
 # keeps the embeddings, the head and the router
