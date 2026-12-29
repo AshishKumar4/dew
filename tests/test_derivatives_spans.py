@@ -486,6 +486,66 @@ def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_its_ca
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
+@pytest.mark.parametrize("elsewhere_first", [True, False], ids=["another tree first", "its own tree first"])
+def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whichever_tree_applies_it(
+        elsewhere_first):
+    """A held marked span over a declared derivative whose backward calls a child its model bound before
+    (`kept`), its pullback applied both within its own model and within another applied in its call
+    (`Elsewhere`), either first, under a rule matching only the span's calling module (`caller`): the child
+    is no model applied afresh within the backward, in either tree it is called from, so it reads the call's
+    rule in both (`dew.nn.qwix_rules._afresh`), int8, never its own (`kept`), which the rule does not select,
+    one transform of the span serving both."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _scaled(x)
+
+    Apply = _applying()
+    pulled = []
+
+    class Elsewhere(nn.Module):
+        @nn.compact
+        def __call__(self, cotangent):
+            return Apply(name="apply")(pulled[0], cotangent)
+
+    class Caller(nn.Module):
+        @nn.compact
+        def __call__(self, span, x):
+            out, pull = jax.vjp(span, x)
+            pulled.append(pull)
+            return out
+
+    class Model(nn.Module):
+        def setup(self):
+            self.kept, self.caller, self.here = Helper(), Caller(), Apply()
+
+        def __call__(self, x):
+            def backward(saved, cotangent):
+                del saved
+                return (self.kept(cotangent),)
+
+            span = derivatives.marked(Algebra(), derivatives.declared_derivative(
+                Protected(), _scaled, lambda x: (_scaled(x), None), backward))
+            out = self.caller(span, x)
+            ones = jnp.ones_like(out)
+            if elsewhere_first:
+                elsewhere = Elsewhere().apply({}, ones)
+                return out, elsewhere, self.here(pulled[0], ones)
+            here = self.here(pulled[0], ones)
+            return out, Elsewhere().apply({}, ones), here
+
+    rule = qwix.QtRule(module_path="caller", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
 def test_a_held_declared_derivative_differentiates_where_no_quantization_is_installed():
     """A marked span over a declared derivative, differentiated under `jax.jit` in a process where Qwix cannot
     be imported (Dew's core alone): its call holds no providers' rules (`dew.nn.qwix_rules.held_rules`), and
