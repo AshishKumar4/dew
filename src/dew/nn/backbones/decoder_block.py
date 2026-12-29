@@ -1015,7 +1015,7 @@ class _Depth(NamedTuple):
             return split_sources(self.blocks, self.finished, partial)
         return split_sources(self.blocks, self.finished - 1, self.shut, partial)
 
-    def opened(self, site: ResidualSite) -> _Depth:
+    def opened(self, site: ResidualSite) -> Self:
         """The state once the layer closes the partial it received into the next slot (or a window,
         `closed`), its attention output starting the new partial."""
         finished = self.finished + (not site.windowed)
