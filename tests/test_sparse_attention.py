@@ -1093,7 +1093,7 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
 def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(widest):
     """A decode step's ranking of nine queries a row over 321 windows, its kernels interpreted on this CPU for
     an H100 (`generation.assumed(..., interpreted=True)`) and no server's workspace: its passes are sized by
-    the assumed GPU's own memory (`qsa._planned`, `qsa._workspace`), so where it states room for passes of
+    the assumed GPU's own memory (`qsa._planned`, `qsa._fitting`), so where it states room for passes of
     128 windows at most the program ranks the table in passes no wider, and so where it states room for 40,
     fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
     tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory

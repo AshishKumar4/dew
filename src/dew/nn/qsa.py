@@ -546,18 +546,16 @@ def _held_whole(query: jax.Array, blocks: jax.Array | PagedEntries, observing: b
     return stored.shape[-1] * stored.dtype.itemsize >= scores
 
 
-def _pass_widths(total: int, widest: int | None = None) -> list[int]:
+def _pass_widths(total: int, widest: int) -> list[int]:
     """The windows a pass of a ranking over `total` may score, widest first: the least whole tiles of the
     scores' launch (`RANK_TILE`) that take the table in each count of passes, the table's own width where
     one pass takes it (its tail no tile's), each width a count of passes' boundary; those no wider than the
-    widest pass the shard's room admits (`widest`, `_widest_pass`; None where its room is unbounded), and
+    widest pass the shard's room admits (`widest`, `_widest_pass`: `total` where its room is unbounded), and
     that width itself, a tile's or not, where it is narrower than the table: the room bounds a pass, the
     tiles rank the passes it admits (`_chunk_width`). The narrowest tile's where the room admits no window
-    (`widest` below 1), its compile's peak the judge."""
+    (`widest` 0), its compile's peak the judge."""
     tiles = -(-total // RANK_TILE)
     tiled = {min(total, -(-tiles // passes) * RANK_TILE) for passes in range(1, tiles + 1)}
-    if widest is None:
-        return sorted(tiled, reverse=True)
     fitting = {width for width in tiled if width <= widest} | ({widest} if 0 < widest < total else set())
     return sorted(fitting or {min(tiled)}, reverse=True)
 
@@ -578,26 +576,37 @@ def _pass_scratch(query: jax.Array, blocks: jax.Array | PagedEntries, width: int
 
 
 def _widest_pass(query: jax.Array, blocks: jax.Array | PagedEntries, kept: int, observing: bool,
-                 room: int) -> int:
-    """The most windows a ranking pass may score on a shard within `room` bytes beside its operands
-    (`_pass_scratch`, which grows by as much with each window): below 1 where its winners alone pass it."""
-    least = _pass_scratch(query, blocks, 0, kept, observing)
-    return (room - least) // (_pass_scratch(query, blocks, 1, kept, observing) - least)
+                 fits: Callable[[int], bool], total: int) -> int:
+    """The most windows, at most `total`, a ranking pass may score on a shard whose scratch beside its
+    operands (`_pass_scratch`, which grows with each window) `fits` the room the shard is admitted
+    (`_fitting`): 0 where its winners alone do not. Found by halves, each a question of whether a size fits,
+    never the room's bytes, which a device states another figure of at each start
+    (`generation.device_holds`)."""
+    def width_fits(width: int) -> bool:
+        return fits(_pass_scratch(query, blocks, width, kept, observing))
+
+    if not width_fits(0):
+        return 0
+    low, high = 0, total
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if width_fits(middle) else (low, middle - 1)
+    return low
 
 
-def _workspace(*operands) -> int | None:
-    """The bytes a shard's ranking passes may hold on its device: its caller's admitted workspace
-    (`dew._cache.WORKSPACE`, a server's steps' room), else, on its own, its device's memory beside its own
-    `operands` (`generation.device_memory`, the assumed GPU's facts' where one is assumed); None where no
-    device states its memory."""
+def _fitting(*operands) -> Callable[[int], bool]:
+    """Whether so many bytes of a shard's ranking pass fit the room it may hold on its device: its caller's
+    admitted workspace (`dew._cache.WORKSPACE`, a server's steps' room), else, on its own, its device's
+    memory beside its own `operands`, as the device answers whether it holds a size
+    (`generation.device_holds`: the assumed GPU's facts' where one is assumed, every size where no device
+    states its memory)."""
     from dew import _cache
     from dew.nn.kernels import generation
 
     if (held := _cache.WORKSPACE.value) is not None:
-        return held
-    memory = generation.device_memory()
+        return lambda size: size <= held
     own = sum(leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(operands))
-    return None if memory is None else memory - own
+    return lambda size: generation.device_holds(own + size)
 
 
 @contextlib.contextmanager
@@ -616,7 +625,7 @@ def _planned() -> Iterator[None]:
 
 
 def _chunk_width(spec: QSA, indexer: QSAIndexer, operands: tuple, *, total: int, observing: bool,
-                 widest: int | None) -> int:
+                 widest: int) -> int:
     """The windows a chunked ranking's pass scores (`_rank_local_windows`): of the widths a pass may take
     within the shard's room (`_pass_widths`, `widest`), the one of least time over the table, each priced as
     its routes trace it (`launches.mixed_seconds`: its scores' and merge's launches as Rime's planner quotes
@@ -750,12 +759,11 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
     ratio, kept = spec.indexer_compress_ratio, spec.blocks
     operands = (q_l, blocks_l, firsts_l, start_l, place_l)
     with _planned():
-        room = _workspace(*operands)
+        widest = _widest_pass(q_l, blocks_l, kept, observing, _fitting(*operands), total)
     # A step's few queries take no branch and no loop whose end a GPU reads back on the host (row 19031): one
     # pass where its scratch fits the room it is admitted, else as many passes as the table takes.
     steady = _held_whole(q_l, blocks_l, observing)
-    widest = None if room is None else _widest_pass(q_l, blocks_l, kept, observing, room)
-    one_pass = steady and (widest is None or widest >= total)
+    one_pass = steady and widest >= total
     chunk = total if one_pass else _chunk_width(spec, indexer, operands, total=total, observing=observing,
                                                 widest=widest)
     score_dtype = at_least_fp32(q_l.dtype)
