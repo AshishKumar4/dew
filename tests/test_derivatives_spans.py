@@ -280,6 +280,60 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     assert traces() == {}
 
 
+def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
+    """A child a rule selects calls a declared derivative whose backward reads the quantized attention's rule,
+    and its parent, which the rule does not select, applies the pullback once the child returned, within
+    its own call: the backward reads the rule at the child's module, where its call stood (the parent's,
+    the module its rule is entered in, stands for it: `dew.nn.qwix_rules.deferred`), so it scales by the
+    child's int8 rule, never the parent's none; and so does the pullback applied outside every module."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    declared, pulled = _ruled_derivative("child"), []
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return out
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out = Child(name="child")(x)
+            return out, pulled[-1](jnp.ones_like(out))[0]
+
+    rule = qwix.QtRule(module_path="child", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    out, inside = model.apply({}, jnp.ones((4,), jnp.float32))
+    (outside,) = pulled[-1](jnp.ones_like(out))
+    for each in (out, inside, outside):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_held_declared_derivative_differentiates_where_no_quantization_is_installed():
+    """A marked span over a declared derivative, differentiated under `jax.jit` in a process where Qwix cannot
+    be imported (Dew's core alone): its call holds no providers' rules (`dew.nn.qwix_rules.held_rules`), and
+    its rule, traced past the call, reads none, importing nothing of Qwix's."""
+    from process_support import fresh
+
+    script = """
+import json, sys
+sys.modules["qwix"] = None
+import jax, jax.numpy as jnp
+from dew.nn import derivative_kinds, derivatives
+
+doubled = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * 2.0,
+                                          lambda x: (x * 2.0, None),
+                                          lambda saved, cotangent: (cotangent * 2.0,))
+span = derivatives.marked(derivative_kinds.Algebra(), doubled)
+value, slope = jax.jit(jax.value_and_grad(lambda x: jnp.sum(span(x))))(jnp.ones((4,), jnp.float32))
+print(json.dumps({"value": float(value), "slope": float(slope[0])}))
+"""
+    assert fresh(script, platforms="cpu") == {"value": 8.0, "slope": 2.0}
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays

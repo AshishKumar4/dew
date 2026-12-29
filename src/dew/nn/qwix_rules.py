@@ -6,9 +6,11 @@ products, an entry fact (`qwix_entry`). Reads Qwix only where some code imported
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import sys
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 
 from dew import _facts
 
@@ -27,13 +29,15 @@ def interception_token():
 @dataclasses.dataclass(frozen=True)
 class HeldRules:
     """Qwix's rules as a declared call held them (`held_rules`): its providers' `get_rule_at` handlers
-    captured (`qwix.pallas.captured_rules`), which answer at any module whenever they are asked, and the
-    module the call stood in (`path`), where a read that no module makes is placed. Equal, and hashed, by
-    their statement (`dew._facts.stated`): each op's rule a quantized site reads (`_RULED`) at the call and
-    the providers' dispatch keys (`_stack`), which decide every answer, so a trace's key holds them."""
+    captured (`qwix.pallas.captured_rules`, None where none intercepted), which answer at any module
+    whenever they are asked, and the module the call stood in (`root`, `path`), where a read its rule makes
+    in no module of its own is placed (`_here`). Equal, and hashed, by their statement (`dew._facts.stated`):
+    each op's rule a quantized site reads (`_RULED`) at the call and the providers' dispatch keys (`_stack`),
+    which decide every answer, so a trace's key holds them."""
 
     statement: Hashable
     captured: object | None = dataclasses.field(compare=False)
+    root: object = dataclasses.field(compare=False)
     path: tuple | None = dataclasses.field(compare=False)
     stack: Hashable = dataclasses.field(compare=False)
 
@@ -47,19 +51,51 @@ def _rules_held(token) -> HeldRules | None:
     return held if held is not None and token == QWIX_AROUND.value else None
 
 
-def _path(token) -> tuple | None:
-    """The calling module's path as Qwix's providers match their rules against it
-    (`qwix.pallas.current_module_path`) where they intercept (`token`) or a declared call's rules answer
-    (`_rules_held`), there the call's own module's where no module is calling (a reverse traced at
-    transposition); else None."""
+_ENTERED: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("dew_qwix_rule_entered", default=None)
+"""The module a declared call's rule traced past the call was entered in (`deferred`): its root and path."""
+
+
+@contextlib.contextmanager
+def deferred() -> Iterator[None]:
+    """Within the block, a declared call's rule traced past its call (`dew.nn.derivatives._InContext`): the
+    module it is entered in, whoever's (a caller's taking the pullback, none at transposition), stands for
+    the call's own (`_here`)."""
+    qwix_pallas = sys.modules.get("qwix.pallas")
+    frame = None if qwix_pallas is None else (qwix_pallas.current_module_root(),
+                                               qwix_pallas.current_module_path())
+    entered = _ENTERED.set(frame)
+    try:
+        yield
+    finally:
+        _ENTERED.reset(entered)
+
+
+def _here(token) -> tuple | None:
+    """The calling module's root and path as Qwix's providers match their rules against it
+    (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
+    (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
+    in the module its rule was entered in (`deferred`), or in none, is the call's own module's (`HeldRules`),
+    a module the rule enters beneath it beneath the call's, and one of a model it applies afresh its own;
+    None where none answers."""
     held = _rules_held(token)
     if (token if held is None else held.captured) is None:
         return None
     from qwix import pallas as qwix_pallas
 
-    if held is not None and qwix_pallas.current_module_root() is None:
-        return held.path
-    return qwix_pallas.current_module_path()
+    root, path = qwix_pallas.current_module_root(), qwix_pallas.current_module_path()
+    if held is None:
+        return root, path
+    entered = _ENTERED.get()
+    if root is None:
+        return held.root, held.path
+    if entered is not None and root is entered[0] and path[:len(entered[1])] == entered[1]:
+        return held.root, (*held.path, *path[len(entered[1]):])
+    return root, path
+
+
+def _path(token) -> tuple | None:
+    """The calling module's path as Qwix's providers match their rules against it (`_here`), else None."""
+    return None if (here := _here(token)) is None else here[1]
 
 
 def _answered(op: str, token, path: tuple | None):
@@ -86,7 +122,8 @@ def held_rules() -> HeldRules:
     placed from where it began (`_from_begin`), as the reads they answer never reach it."""
     token = interception_token()
     held = _rules_held(token)
-    place = None if (path := _path(token)) is None else ("here", path)
+    root, path = _here(token) or (None, None)
+    place = None if path is None else ("here", path)
     rules = tuple((op, _rule_here(op, place)) for op in _RULED)
     if held is not None:
         captured = held.captured
@@ -97,7 +134,7 @@ def held_rules() -> HeldRules:
     else:
         captured = None
     stack = _providers()
-    return HeldRules(_facts.stated((rules, stack)), captured, path, stack)
+    return HeldRules(_facts.stated((rules, stack)), captured, root, path, stack)
 
 
 def _scope() -> tuple:
@@ -142,15 +179,10 @@ def _placed_path(token, place: tuple | None) -> tuple | None:
 
 @_facts.noted
 def _root():
-    """The root of the calling module's tree where Qwix intercepts (`qwix.pallas.current_module_root`), None
-    elsewhere: an identity each recording notes as it opens, which tells a path read in its own tree from
-    one read in a model applied afresh within it (`_from_begin`), both paths counting from ()."""
-    token = interception_token()
-    if token is None and _rules_held(token) is None:
-        return None
-    from qwix import pallas as qwix_pallas
-
-    return qwix_pallas.current_module_root()
+    """The root of the calling module's tree as Qwix's providers match their rules against it (`_here`), None
+    where none answers: an identity each recording notes as it opens, which tells a path read in its own
+    tree from one read in a model applied afresh within it (`_from_begin`), both paths counting from ()."""
+    return None if (here := _here(interception_token())) is None else here[0]
 
 
 def _from_begin(question: tuple, opened) -> tuple:
