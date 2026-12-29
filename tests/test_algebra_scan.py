@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew.algebra import SATURATION, scan
+from dew.algebra import scan
 from dew.nn.kernels import generation
 
 TOKENS, CHUNK = 128, 32
@@ -124,7 +124,7 @@ def gated_walk(forms, axes: dict, size: int = CHUNK):
 def test_two_delta_rule_walks_merged_give_the_final_state(update_fn, operands, draw_fn):
     """Merging two walks by the second transfer holds check 1 against the token scan."""
     forms = scan.derive_scan(scan.Scan(update_fn, gated_readout, operands, walked="time",
-                                       state=((KEY, VALUE), jnp.float32)), saturation=SATURATION)
+                                       state=((KEY, VALUE), jnp.float32)))
     half = TOKENS // CHUNK // 2
 
     def merged(q, k, v, g, beta):
@@ -146,7 +146,7 @@ def test_a_chunk_form_any_target_extracts_computes_the_token_scan(update_fn, ope
     against the token scan, outputs and final state."""
     with generation.assumed(target):
         forms = scan.derive_scan(scan.Scan(update_fn, gated_readout, operands, walked="time",
-                                           state=((KEY, VALUE), jnp.float32)), saturation=SATURATION)
+                                           state=((KEY, VALUE), jnp.float32)))
         assert_as_exact(jax.jit(gated_walk(forms, operands)), jax.jit(gated_tokenwise(update_fn)), draw_fn,
                         f"{update_fn.__name__} on {target}", seeds=8)
 
@@ -177,7 +177,7 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
               "g": jnp.full((CHUNK,) + (() if operands is GATED else (KEY,)), -80.0, jnp.float32),
               "beta": jnp.full((CHUNK,), 0.5, jnp.float32)}
     with generation.assumed("sm90"):
-        forms = scan.derive_scan(declared, saturation=SATURATION)
+        forms = scan.derive_scan(declared)
         outputs = forms.mapped(forms.prepare(values), forms.init({}))
     assert np.isnan(np.asarray(outputs[2])).all()
 

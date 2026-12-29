@@ -558,9 +558,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
         # Its identity as its call reads it, in its call's map (`programs.within_map`): its hooks' sides typed
         # there (a fused epilogue's scalar a step's map made), as the call's own trace took them.
-        with (contextlib.nullcontext() if mapped is None
-              else within_map(mapped.mesh, manual, check_vma=mapped.checked)):
-            identity = _identity(op, arguments, generation.gpu_target())
+        def identified():
+            return _identity(op, arguments, generation.gpu_target())
+
+        identity = (identified() if mapped is None
+                    else within_map(identified, mapped.mesh, manual, check_vma=mapped.checked))
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config)
         # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
         # its lowering (`lowerings`), which one of them may read. On no concrete mesh, lowered for the device

@@ -1449,13 +1449,20 @@ def manual_spec(shape: Sequence[int], dtype, manual: jax_core.ManualAxisType,
         held, jax.sharding.PartitionSpec()), manual_axis_type=manual)
 
 
+def within_map[T](work: Callable[[], T], mesh, manual: Collection[str], *, check_vma: bool) -> T:
+    """`work()` in the context a manual mesh's body is traced in (`jax.shard_map`'s staging,
+    jax/_src/shard_map.py): its `manual` axes of `mesh` bound, its abstract mesh with them manual, and its
+    variance checked as the map checks it (`check_vma`). The one convention by which a program a map holds
+    is traced again in it: a launch's identity a lowering reads before wrapping the launch in its map
+    (`report.lowered_launch`). A call, as `meshless` is: the axes, the mesh and the check set and put back
+    with interrupts held (`dew._coordination.interrupts_let_within`), so none leaves this thread inside a
+    map it never entered."""
+    return interrupts_let_within(_within_map(mesh, manual, check_vma), work)
+
+
 @contextlib.contextmanager
-def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[None]:
-    """The context a manual mesh's body is traced in (`jax.shard_map`'s staging, jax/_src/shard_map.py): its
-    `manual` axes of `mesh` bound, its abstract mesh with them manual, and its variance checked as the map
-    checks it (`check_vma`). The one convention by which a program a map holds is traced again in it: a
-    launch's identity a lowering reads before
-    wrapping the launch in its map (`report.lowered_launch`)."""
+def _within_map(mesh, manual: Collection[str], check_vma: bool) -> Iterator[None]:
+    """`within_map`'s settings, a block entered with interrupts held."""
     from jax._src import shard_map
 
     newly = frozenset(manual)
@@ -1465,17 +1472,14 @@ def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[No
         yield
 
 
-@contextlib.contextmanager
-def on_each_device() -> Iterator[None]:
-    """Within a map over every axis of the mesh traced under that none holds yet, as a product whose rows
-    split alone runs in (`dew.nn.kernels.projections.mapped_shards`), so a selector decides for one device's
-    operands; the context as it is where every axis is held."""
+def on_each_device[T](work: Callable[[], T]) -> T:
+    """`work()` within a map over every axis of the mesh traced under that none holds yet, as a product whose
+    rows split alone runs in (`dew.nn.kernels.projections.mapped_shards`), so a selector decides for one
+    device's operands (`within_map`, a call); as it is where every axis is held."""
     mesh = jax.sharding.get_abstract_mesh()
     if not (left := (*mesh.auto_axes, *mesh.explicit_axes)):
-        yield
-        return
-    with within_map(mesh, left, check_vma=False):
-        yield
+        return work()
+    return within_map(work, mesh, left, check_vma=False)
 
 
 type _Made = Callable[[], contextlib.AbstractContextManager[None]]

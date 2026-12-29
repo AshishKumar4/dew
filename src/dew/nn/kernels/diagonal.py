@@ -12,20 +12,34 @@ as it is.
 """
 
 import dataclasses
+import math
+from collections.abc import Callable
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
+from dew._coordination import interrupts_let_within
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew.mesh import MeshAxes, kept_axes, mesh_axes, named_partitions
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map, placed_like, shard_shapes, varying, varying_like
+from dew.nn.sharding import (
+    grouped_heads,
+    manual_map,
+    placed_like,
+    shard_shapes,
+    typed_mesh,
+    varying,
+    varying_like,
+)
 
 from . import recurrence
 from .generation import INHERENT, Choice
 from .recurrence import CHUNK_SIZE
 from .recurrence_chunk import Chunk, _per_product, _varying, chunk
+from .row_maps import mesh_anchor
 from .selection import Kernel, Op, Requirement, select
 
 DIAGONAL = recurrence.Hooks(decay='none', delta=False, value_decay=True, scale=1.0)
@@ -97,6 +111,61 @@ def channel_spec(x, gates) -> P:
     return P(rows, None, channels)
 
 
+def channel_plan(x, gates, *named: tuple[jax.Array, tuple[str | None, ...]]) -> P:
+    """`channel_spec`'s rows and complete groups of channels, each as the walk's operands `named` (each an
+    array beside its axes' walk dimensions: rows, time, channels, None for an axis it reads whole) place it
+    where an Explicit axis places any of them (`dew.nn.sharding.named_partitions`, the portable walk's own
+    placement, `dew._rime.composites.walks`), else as the rule table places it (`channel_spec`'s); a mesh
+    axis on the rows alone where both would take it, the channels whole where their split cuts a group.
+    The one plan the walk's choice (`channel_case`), its native map (`channel_walk`) and its portable
+    recurrence read (row 21118: values or documents split by rows beside whole keys left the native map
+    gathering them, each device walking every row)."""
+    ruled = channel_spec(x, gates)
+    planned = named_partitions(named, ("rows", "channels"))
+    if planned is None:
+        return ruled
+    mesh, explicit = planned
+    used: set[str] = set()
+    walk = []
+    for split, rule in zip(explicit, (ruled[0], ruled[2]), strict=True):
+        axes = mesh_axes(split) or mesh_axes(rule)
+        axes = tuple(axis for axis in axes if axis not in used)
+        used |= set(axes)
+        walk.append(axes)
+    rows, channels = walk
+    if gates.shape[-1] % math.prod(mesh.shape[axis] for axis in channels):
+        channels = ()
+
+    def entry(axes: tuple[str, ...]) -> MeshAxes:
+        return None if not axes else axes[0] if len(axes) == 1 else axes
+
+    return P(entry(rows), None, entry(channels))
+
+
+def walked_as(plan: P, *named: tuple[jax.Array, tuple[str | None, ...]]) -> list[jax.Array]:
+    """Each operand, an array beside its axes' walk dimensions (`channel_plan`'s), placed as the walk's
+    `plan` places its rows and channels along the Explicit axes in context (the placement a value's type
+    states; an Auto axis is the partitioner's), every other axis whole: the portable walk's operands and
+    results typed as the native map's (`channel_walk`), which the portable tangent of the call's product
+    reads for it (`recurrence_chunk._per_product`; row 21118). As they are where no Explicit axis is in
+    context."""
+    explicit = set(jax.sharding.get_abstract_mesh().explicit_axes)
+    if not explicit:
+        return [x for x, _ in named]
+    kept = kept_axes(plan, explicit.__contains__)
+    walk: dict[str | None, MeshAxes] = {"rows": kept[0], "channels": kept[2]}
+    return [jax.sharding.reshard(x, P(*(walk.get(dimension) for dimension in dimensions)))
+            for x, dimensions in named]
+
+
+def on_operands_mesh[T](work: Callable[[], T], *operands) -> T:
+    """`work()` on the mesh the first of `operands` an Explicit axis splits is placed on, where no mesh is in
+    context (`dew.nn.sharding.typed_mesh`, `row_maps.mesh_anchor`), so a walk's choice, its native map and its
+    portable walk read the plan its operands' own mesh gives (`channel_plan`; row 21118: a call off any mesh
+    priced every row and mapped none); set and put back with interrupts held (`interrupts_let_within`)."""
+    return interrupts_let_within(typed_mesh(mesh_anchor(*operands)), work)
+
+
 def channel_walk(walk, operands, specs, outputs, state):
     """Walk independent channels locally. A supplied carry is also the
     caller's result layout, including when it is a replicated scan carry.
@@ -106,16 +175,18 @@ def channel_walk(walk, operands, specs, outputs, state):
     return out, final if state is None else placed_like(final, state)
 
 
-def channel_case(x, g, *operands, starts=None, wkv4=False) -> ChannelCase:
-    """The call as each shard runs it, including inside an enclosing manual map."""
-    local, = shard_shapes((x,), (channel_spec(x, g),))
+def channel_case(x, g, *operands, starts=None, wkv4=False, spec: P | None = None) -> ChannelCase:
+    """The call as each shard runs it, split as `spec` splits it (its walk's plan, `channel_plan`), or as
+    the rule table does inside an enclosing manual map."""
+    local, = shard_shapes((x,), (channel_spec(x, g) if spec is None else spec,))
     return ChannelCase(bool(varying(x, g, *operands)), local.shape, jnp.dtype(x.dtype),
                        jnp.dtype(g.dtype), x.shape[-1] // g.shape[-1], starts is not None, wkv4)
 
 
-def diagonal_kernel(x, g, *operands, starts=None) -> str:
-    """The kernel `DIAGONAL_SCAN` gives a call of `x` and `g` (`operands` the rest it reads)."""
-    return select(DIAGONAL_SCAN, channel_case(x, g, *operands, starts=starts)).kernel
+def diagonal_kernel(x, g, *operands, starts=None, spec: P | None = None) -> str:
+    """The kernel `DIAGONAL_SCAN` gives a call of `x` and `g` (`operands` the rest it reads), split as
+    `spec` splits it (`channel_plan`)."""
+    return select(DIAGONAL_SCAN, channel_case(x, g, *operands, starts=starts, spec=spec)).kernel
 
 
 def checkpoint_stride(case: ChannelCase) -> int:
@@ -146,22 +217,38 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         starts = jnp.asarray(given[0], jnp.int32) if given else None
         return _rime_scan(x, g, state, starts, checkpoint_stride(channel_case(x, g, starts=starts)))
 
-    def run(kernel, x, g, state, starts):
-        if kernel != 'rime':
-            return _diagonal_portable(x, g, state, starts, chunk_size)
-        tokens = channel_spec(x, g)
-        memory = P(tokens[0], tokens[2])
-        # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
-        held = (state.astype(jnp.float32) if state is not None
-                else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
-        operands = (x, g, held, *([] if starts is None else [starts]))
-        specs = (tokens, tokens, memory, P(tokens[0], None))
-        return channel_walk(walked, operands, specs, (tokens, memory), state)
-
     given = [operand for operand in (state, starts) if operand is not None]
-    # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
-    chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts))
-    return _per_product(chosen, run, x, g, state, starts, parameters=())
+    along = ("rows", "time", "channels")
+
+    def chosen_walk():
+        plan = channel_plan(x, g, (x, along), (g, along), *(() if state is None else ((state, along[::2]),)),
+                            *(() if starts is None else ((starts, along[:2]),)))
+
+        def run(kernel, x, g, state, starts):
+            if kernel != 'rime':
+                # The portable math on the plan's rows and channels, its entering state among them, typed as
+                # the native map's results; a given state's final placed as it was given.
+                x, g, *rest = walked_as(plan, (x, along), (g, along),
+                                        *(() if state is None else ((state, along[::2]),)),
+                                        *(() if starts is None else ((starts, along[:2]),)))
+                entering = None if state is None else rest.pop(0)
+                out, final = _diagonal_portable(x, g, entering, rest[0] if rest else None, chunk_size)
+                if state is not None:
+                    return walked_as(plan, (out, along))[0], placed_like(final, state)
+                return tuple(walked_as(plan, (out, along), (final, along[::2])))
+            memory = P(plan[0], plan[2])
+            # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
+            held = (state.astype(jnp.float32) if state is not None
+                    else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
+            operands = (x, g, held, *([] if starts is None else [starts]))
+            specs = (plan, plan, memory, P(plan[0], None))
+            return channel_walk(walked, operands, specs, (plan, memory), state)
+
+        # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
+        chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts, spec=plan))
+        return _per_product(chosen, run, x, g, state, starts, parameters=())
+
+    return on_operands_mesh(chosen_walk, x, g, *given)
 
 
 def _rime_scan(x, g, state, starts, span_tokens: int):

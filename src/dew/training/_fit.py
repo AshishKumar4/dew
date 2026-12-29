@@ -78,6 +78,7 @@ from dew.scores import Summary
 from dew.state import Accumulation, Count, Open, TrainState, last_commit, local_count, update_open
 from dew.telemetry.profile import Profiler, region
 from dew.telemetry.records import EvaluationFailed
+from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
 from dew.training.cooldown import Branch, Cooldowns
@@ -711,6 +712,9 @@ class FitRun:
     signatures: dict[Hashable, str] = dataclasses.field(default_factory=dict)
     """Each batch signature's digest the run compiled a step for (`dew.training.trainer.signature_digest`),
     computed as it compiled."""
+    launched: dict[Hashable, LaunchedStep] = dataclasses.field(default_factory=dict)
+    """What each step the run compiled launches, by its batch signature (`launched_step`), read beside its
+    FLOP count and recorded as the run ends (`StepLaunched`)."""
     signature: str | None = None
     """The digest of the signature the run's latest step was compiled for (`signatures`)."""
     best: HeldBest = dataclasses.field(default_factory=HeldBest)
@@ -972,6 +976,8 @@ class FitRun:
                        else tuple(exe for _, exe in planned.inventory()))
         self.compiled.hold(signature, step, max(from_every_process(code_bytes(*executables))))
         self.programs.add(program)
+        if executable is not None:
+            self.launched[signature] = launched_step(planned, executable)
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch

@@ -10,7 +10,7 @@ import functools
 import json
 import math
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -28,7 +28,9 @@ from dew.telemetry.instrumentation import (
     HARDWARE_FLOPS,
     LAUNCH,
     MODEL_FLOPS,
+    RIME_COMPOSITES,
     UNSIZED,
+    Launched,
     call_weights,
     counted_trips,
     custom_call_kind,
@@ -71,6 +73,10 @@ class KernelCall:
     (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
     """The launch named by the call's frontend attribute (`instrumentation.LAUNCH`), if present."""
+    planned: str | None = None
+    """The Rime composite the call was planned as (`rime.gemm`): a lowering's composite its own, and a
+    compiled program's call, Rime's launch of it or what ran it in Rime's place (`compiled_launches`,
+    `instrumentation.RIME_COMPOSITES`); None for any other call."""
 
     @property
     def operands(self) -> tuple[tuple[int, ...], ...]:
@@ -302,7 +308,7 @@ def rime_launch(operation: ir.Operation) -> str | None:
     if operation.name != "stablehlo.composite":
         return None
     name = ir.StringAttr(operation.attributes["name"]).value
-    return name if name.startswith("rime.") else None
+    return name if name.startswith(RIME_COMPOSITES) else None
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
@@ -436,6 +442,7 @@ def kernel_call(target: str, operation: ir.Operation, *, callers: dict) -> Kerne
             model_flops=model,
             bounded=metadata.get(BOUNDED) == "1",
             signature=(typed(operation.operands), typed(operation.results)),
+            planned=target,
         )
     kind = custom_call_kind(target)
     if kind == "no_matmul":
@@ -472,9 +479,7 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
         # Its estimate as the fork's Pallas-Triton lowering states it, Mosaic GPU's way (`_stated_flops`).
         config = ir.DictAttr(attributes["mhlo.backend_config"])
         return KernelCall(kind, ir.StringAttr(config["name"]).value, ir.StringAttr(config["ir"]).value_bytes,
-                          f"warps={ir.IntegerAttr(config['num_warps']).value} "
-                          f"stages={ir.IntegerAttr(config['num_stages']).value}", stated_flops(config),
-                          model_flops=_model_flops(metadata))
+                          _triton_settings(config), stated_flops(config), model_flops=_model_flops(metadata))
     if kind == "rime":
         config = str(attributes["backend_config"]) if "backend_config" in attributes else ""
         hardware, model = _rime_work(metadata)
@@ -511,6 +516,38 @@ def _rime_work(attributes) -> tuple[float | None, float | None]:
     if MODEL_FLOPS not in attributes or attributes.get(UNSIZED) == "1":
         return None, None
     return float(attributes[HARDWARE_FLOPS]), float(attributes[MODEL_FLOPS])
+
+
+def _triton_settings(config: ir.DictAttr) -> str:
+    """A Pallas-Triton call's settings as its backend config states them, its warps and pipeline stages."""
+    return (f"warps={ir.IntegerAttr(config['num_warps']).value} "
+            f"stages={ir.IntegerAttr(config['num_stages']).value}")
+
+
+def compiled_launches(launched: Iterable[Launched]) -> list[tuple[KernelCall, float]]:
+    """Each kernel a compiled program launches, as `kernel_launches` holds a lowered one's, with the times one
+    call of it runs each: what its executable's module runs (`instrumentation.launched_calls`, or its FLOP
+    count's read of them, `instrumentation.launching`), each call named by what ran it (`_compiled_call`)."""
+    return [(_compiled_call(each), each.runs) for each in launched]
+
+
+def _compiled_call(launched: Launched) -> KernelCall:
+    """The `KernelCall` of a compiled module's launch (`compiled_launches`): a Pallas-Triton kernel named and
+    set as its lowering states it (its backend config, an attribute dictionary as XLA keeps it); Rime's by the
+    composite it was planned as, else, fused after partitioning, by its plan's family, its config the
+    arithmetic its plan issues; any other by its target, XLA's own matmul by its emitter."""
+    planned = launched.planned
+    if launched.kind == "triton":
+        with ir.Context():
+            config = ir.DictAttr(ir.Attribute.parse(launched.config))
+            name, settings = ir.StringAttr(config["name"]).value, _triton_settings(config)
+    elif launched.kind == "rime":
+        name = (planned or launched.family or launched.target).removeprefix("rime.")
+        settings = " ".join(part for part in (launched.family, launched.arithmetic) if part)
+    else:
+        name, settings = launched.target, ""
+    return KernelCall(launched.kind, name, b"", settings, launched.flops, model_flops=launched.model_flops,
+                      bounded=launched.bounded, caller=launched.caller, planned=planned)
 
 
 def triton_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:

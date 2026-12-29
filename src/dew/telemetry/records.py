@@ -167,10 +167,10 @@ class StepCompiled:
     the mesh splits, by axis name, the arithmetic of the check that it
     fits this process's devices (`dew.training.memory.memory_record`), and
     its plan: the microbatches it reads each batch in, their rows, every
-    compile the search made (`dew.training.memory.Probe`), its kernels
-    (`dew.training._lowering.KernelReport.record`), and the kernels those compiles found spilling, the
-    launch configs they refused and the regions the algebra rewrote as they traced
-    (`dew.training.planning.FitSearch.kernels`)."""
+    compile the search made (`dew.training.memory.Probe`), its kernels' routes and its lowering's candidates
+    (`dew.training._lowering.KernelReport.record`, what it launches its `StepLaunched`), and the kernels those
+    compiles found spilling, the launch configs they refused and the regions the algebra rewrote as they
+    traced (`dew.training.planning.FitSearch.kernels`)."""
     seconds: float
     remat: JSON
     links: Mapping[str, AxisLink]
@@ -179,6 +179,16 @@ class StepCompiled:
     signature: str | None = None
     """The digest of the batch signature it was compiled for (`dew.training.trainer.signature_digest`), by
     which a profile window that ran it names it (`ProfileTraced.signature`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class StepLaunched:
+    """The kernels a step a run compiled launches (`dew.training._lowering.KernelReport.record` of its
+    executable, `realized`: each launch by what ran it, and the Rime composite it was planned as), read by
+    its FLOP count's own read of its module and recorded once the run ends, by the digest of the batch
+    signature it was compiled for (`StepCompiled.signature`)."""
+    signature: str
+    kernels: JSON
 
 
 @dataclasses.dataclass(frozen=True)
@@ -335,7 +345,8 @@ class TrialFinished:
                       for field in dataclasses.fields(cls)})
 
 
-type Record = (RunRecord | FitStarted | StepCompiled | CheckpointRequested | CheckpointSkipped | DataRestarted
+type Record = (RunRecord | FitStarted | StepCompiled | StepLaunched | CheckpointRequested | CheckpointSkipped
+               | DataRestarted
                | ReadTimed | ProfileTraced | EvaluationFailed | FitEnded | TrialFinished)
 # A PEP 695 alias holds its union in `__value__`; `get_args` of the alias
 # itself is empty, and these are the classes `isinstance` is given.

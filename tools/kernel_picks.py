@@ -11,7 +11,7 @@ family's maintainers. FSDP splits the parameters, not the rows a norm
 or an expert matmul reads, so one device at a pool's per-device batch holds
 the launches each of the pool's devices runs. It prints the step's kernel
 report first (`dew.training._lowering.KernelReport`: each dispatch's route
-and each kernel's launches, configs and FLOPs). Run it on a GPU it has to
+and the lowering's candidate launches, their configs and FLOPs). Run it on a GPU it has to
 itself (`gpu-run`, never `-n 0.5`, where nothing is measured):
 
     gpu-run python tools/kernel_picks.py --config Qwen/Qwen3-30B-A3B --batch 2 --seq 4096
