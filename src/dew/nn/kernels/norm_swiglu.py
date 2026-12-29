@@ -55,13 +55,18 @@ from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
 
-def _selected[C](op: Op[C], case: C, implementation: str) -> str:
-    """The kernel `op` runs for `case`, reported as the target's route (`selection.select`): the one a
-    per-call `implementation` names, as the call's preference, a refused one handing the call to XLA
-    with its refusal; for 'auto', the one `chosen` names, else the target's preference."""
+def _routed[C](op: Op[C], case: C, implementation: str) -> generation.Route:
+    """The route `op` runs `case` by, reported as the target's (`selection.select`): the kernel a per-call
+    `implementation` names, as the call's preference, a refused one handing the call to XLA with its
+    refusal; for 'auto', the one `chosen` names, else the target's preference."""
     named(op, implementation)
     preference = {'auto': (), 'xla': ('xla',)}.get(implementation, (implementation, 'xla'))
-    return select(op, case, preference=preference).kernel
+    return select(op, case, preference=preference)
+
+
+def _selected[C](op: Op[C], case: C, implementation: str) -> str:
+    """The kernel `op` runs for `case` (`_routed`)."""
+    return _routed(op, case, implementation).kernel
 
 
 def named(op: Op, implementation: str) -> str:
@@ -368,20 +373,24 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, b
 def supplied_total_refused(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
                            dynamic_epsilon: bool = False) -> Refusal | None:
     """Why the norm's resolved kernel reads no sum of squares a GEMM supplies, None where Rime's launch reads
-    it (`has_total`), its first pass skipped. A norm named onto a launch that does not take it answers with
-    that refusal, its code and row kept and its norm named: the choice asking is another's
-    (`fused_gemm.StoredLaunch`), and the norm's own call raises its refusal."""
+    it (`has_total`), its first pass skipped. Where that launch refuses the norm, whether its call falls back
+    to XLA or, `chosen`, raises, the answer is that refusal, its code and row kept: the choice asking is
+    another's (`fused_gemm.StoredLaunch`)."""
     unread = Refusal('consumer', "the norm after the projection reads no supplied sum of squares")
     explicit = generation.kernel_named(Choice.RMS_NORM)
     if (implementation if explicit is None else explicit) not in ('auto', RIME_NORM.name):
         return unread
     eps = jax.ShapeDtypeStruct((), jnp.float32) if dynamic_epsilon else None
+    case = norm_case(x, scale, dtype, None, fp32_statistics=fp32_statistics, supplied_total=True, epsilon=eps)
     try:
-        kernel = rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True,
-                            epsilon=eps)
+        route = _routed(NORM, case, implementation)
     except KernelRefused as refused:
-        return dataclasses.replace(refused.first, detail=str(refused))
-    return None if kernel == RIME_NORM.name else unread
+        found = refused.first
+    else:
+        if route.kernel == RIME_NORM.name:
+            return None
+        found = route.refusal
+    return unread if found is None else dataclasses.replace(found, detail=f"{unread.detail}: {found.detail}")
 
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
