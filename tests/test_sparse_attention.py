@@ -718,6 +718,28 @@ def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(hel
         binary.kernel for binary in found]
 
 
+@pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
+def test_the_keys_an_indexer_scores_at_each_rows_own_offset_are_each_rows_slice(paged):
+    """The keys an indexer's scores read (`taken_keys`, its launch's decomposition's) over two rows of 96
+    keys, dense or a paged cache's, each row's slice of 32 from an offset of its own `[2]` (one launch over
+    lanes of distinct offsets, `sparse_selection._folded`): each row's its own slice, as the row read alone
+    at its offset reads it, within bounds alike."""
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import taken_keys
+
+    rng = np.random.default_rng(21152)
+    dense = jnp.asarray(rng.normal(size=(2, 96, 16)), jnp.float32)
+    keys = PagedEntries(dense.reshape(2 * 6, 16, 16), jnp.arange(12, dtype=jnp.int32).reshape(2, 6), 1, 16) \
+        if paged else dense
+    offsets = jnp.asarray([8, 80], jnp.int32)
+    taken, valid = taken_keys(keys, offset=offsets, window_count=32)
+    for row in range(2):
+        held = keys.replace(table=keys.table[row:row + 1]) if paged else keys[row:row + 1]
+        alone, alone_valid = taken_keys(held, offset=int(offsets[row]), window_count=32)
+        np.testing.assert_array_equal(np.asarray(taken[row:row + 1]), np.asarray(alone))
+        np.testing.assert_array_equal(np.asarray(valid[row:row + 1]), np.asarray(alone_valid))
+
+
 def test_a_grouped_pools_uint8_tables_read_each_groups_own_pages():
     """A pool of three groups of 128 pages, each row's uint8 table naming pages within its own group's part
     (one row a group; the second's last entry its part's size: no page): read whole (`ungrouped`, its
