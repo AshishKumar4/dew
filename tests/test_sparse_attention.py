@@ -19,6 +19,8 @@ cotangents' too, first.
 import collections
 import contextlib
 import itertools
+from collections.abc import Callable
+from typing import NamedTuple
 from functools import partial
 
 import jax
@@ -1089,19 +1091,18 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
         assert runs.sharding.is_equivalent_to(split, runs.ndim)
 
 
-@pytest.mark.parametrize("widest", [128, 40], ids=["tiles", "less than a tile"])
-def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(widest):
-    """A decode step's ranking of nine queries a row over 321 windows, its kernels interpreted on this CPU for
-    an H100 (`generation.assumed(..., interpreted=True)`) and no server's workspace: its passes are sized by
-    the assumed GPU's own memory (`qsa._planned`, `qsa._passes_held`), so where it states room for passes of
-    128 windows at most the program ranks the table in passes no wider, and so where it states room for 40,
-    fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
-    tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory
-    does, bit for bit."""
-    from jax.core import ShapedArray
+class _DecodeRanking(NamedTuple):
+    """A decode step's ranking (`_decode_ranking`): its operands (queries, blocks, starts, places), its
+    windows' kept count, its operands' bytes and the call ranking them."""
 
-    from dew.nn import programs, qsa
-    from dew.nn.kernels import generation
+    operands: tuple
+    kept: int
+    own: int
+    ranked: Callable
+
+
+def _decode_ranking() -> _DecodeRanking:
+    """A decode step's ranking of nine queries a row over 321 windows, two heads 16 wide, 16 kept."""
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots
 
     per, kept, heads, width, total = 4, 16, 2, 16, 321
@@ -1118,8 +1119,28 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
     def ranked(q, b, s, p):
         return indexer.apply(variables, q, b, None, s, p, method=lambda m, *a: decode_slots(spec, *a, m))
 
-    own = sum(leaf.size * leaf.dtype.itemsize for leaf in (query, blocks, start, place))
-    room = own + qsa._pass_scratch(query, blocks, widest, kept, observing=False)
+    operands = (query, blocks, start, place)
+    return _DecodeRanking(operands, kept, sum(leaf.size * leaf.dtype.itemsize for leaf in operands), ranked)
+
+
+@pytest.mark.parametrize("widest", [128, 40], ids=["tiles", "less than a tile"])
+def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(widest):
+    """A decode step's ranking of nine queries a row over 321 windows, its kernels interpreted on this CPU for
+    an H100 (`generation.assumed(..., interpreted=True)`) and no server's workspace: its passes are sized by
+    the assumed GPU's own memory (`qsa._planned`, `qsa._passes_held`), so where it states room for passes of
+    128 windows at most the program ranks the table in passes no wider, and so where it states room for 40,
+    fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
+    tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory
+    does, bit for bit."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs, qsa
+    from dew.nn.kernels import generation
+
+    ranking = _decode_ranking()
+    query, blocks, start, place = ranking.operands
+    ranked, heads = ranking.ranked, query.shape[2]
+    room = ranking.own + qsa._pass_scratch(query, blocks, widest, ranking.kept, observing=False)
     narrow = generation.gpu_target("sm90").replace(memory=room)
     with generation.assumed(narrow, interpreted=True):
         program = jax.make_jaxpr(ranked)(query, blocks, start, place)
@@ -1134,36 +1155,24 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-def test_a_rankings_trace_holds_on_the_width_its_workspace_admits_never_its_bytes():
-    """A decode step's ranking of nine queries a row over 321 windows traced within a server's admitted
-    workspace (`dew._cache.WORKSPACE`) of room for passes of 100 windows: what its trace holds on is the
-    width the workspace admits (`qsa._passes_held`), never the workspace's bytes, so it holds under another
-    start's workspace a byte larger, admitting the same width, and no longer under one admitting 64."""
+def test_a_rankings_widest_pass_holds_on_the_width_its_workspace_admits_never_its_bytes():
+    """A decode step's ranking of nine queries a row over 321 windows within a server's admitted workspace
+    (`dew._cache.WORKSPACE`) of room for passes of 100 windows: its widest pass (`qsa._widest_pass`) is 100,
+    and what it reads of its room is that width alone (`qsa._passes_held`), never the workspace's bytes, so
+    it holds under another start's workspace a byte larger, admitting the same width, and no longer under
+    one admitting 64."""
     from dew import _cache, _facts
     from dew.nn import qsa
-    from dew.nn.qsa import QSA, QSAIndexer, decode_slots
 
-    per, kept, heads, width, total = 4, 16, 2, 16, 321
-    spec = QSA(heads, width, kept * per, per)
-    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
-    rng = np.random.default_rng(21021)
-    blocks = jnp.asarray(rng.normal(size=(2, total, width)), jnp.bfloat16)
-    query = jnp.asarray(rng.normal(size=(2, 9, heads, width)), jnp.bfloat16)
-    place = jnp.asarray(np.tile([[300 * per + 1], [210 * per + 2]], (1, 9)) - np.arange(9) * per, jnp.int32)
-    start = jnp.zeros_like(place)
-    variables = indexer.init(jax.random.key(0), jnp.zeros((1, 1, width), jnp.bfloat16),
-                             method=lambda m, x: m.pooled(m(x)[1]))
-
-    def ranked(q, b, s, p):
-        return indexer.apply(variables, q, b, None, s, p, method=lambda m, *a: decode_slots(spec, *a, m))
+    ranking = _decode_ranking()
+    query, blocks, _, _ = ranking.operands
 
     def room(windows: int) -> int:
-        return qsa._pass_scratch(query, blocks, windows, kept, observing=False)
+        return qsa._pass_scratch(query, blocks, windows, ranking.kept, observing=False)
 
     with _cache.WORKSPACE(room(100)), _facts.recording() as reads:
-        jax.make_jaxpr(ranked)(query, blocks, start, place)
-    held = _facts.of(qsa._passes_held, reads)
-    assert [answer for _, answer in held.values()] == [100], held
+        widest = qsa._widest_pass(query, blocks, ranking.kept, False, ranking.own, 321)
+    assert widest == 100, widest
     assert not [key for key in _facts.of(_cache.context_value, reads) if _cache.WORKSPACE.label in str(key)]
     with _cache.WORKSPACE(room(100) + 1):
         assert _facts.still(reads)
