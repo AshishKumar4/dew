@@ -18,13 +18,16 @@ from test_loop import VOCAB, tiny
 from dew.layout import coordinates
 from dew.nn import attention
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.looping import refined_point
 from dew.nn.flops import attention_flops
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext, PassKV
 from dew.nn.mixers import pass_keys
 from dew.nn.mixers.attention import CausalSelfAttention
+from dew.nn.pass_rules import ResidualReads, TimeReads, bank_point
 from dew.nn.programs import equations
+from dew.nn.protocols import REFINEMENT
 from dew.registry import mixers
 
 ROWS, LENGTH, FEATURES = 2, 12, 64
@@ -894,7 +897,6 @@ def test_a_loop_reading_its_first_passs_keys_trains_alike_on_every_path(path):
     the loop computes unrolled."""
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
-    from dew.nn.pass_rules import ResidualReads, TimeReads
 
     looped = {"like layers recomputed": lambda: _looped(3, layers=4, remat=True),
               "two kinds recomputed": lambda: _kinded(remat=True),
@@ -934,6 +936,35 @@ def test_a_loops_count_holds_each_later_passs_two_sources(causal, window):
     later = (products(causal=True, window=read) + products(causal=True, window=own)
              - products(causal=causal, window=read))
     assert looped.model_flops(lengths) - plain.model_flops(lengths) == 2 * 2 * later
+
+
+@attending("reference")
+def test_a_loop_reading_its_first_passs_keys_answers_its_refined_query_as_its_walk_does():
+    """A residual-read loop by time whose later passes read their first pass's keys (`Loop.pass_kv_window`)
+    answers its forward's refined query at a time (`loop_refining`, its block's one more evaluation reading
+    the publications its later passes read) as its separate query (`refined`, the field a refinement term
+    regresses) answers it from the point between its walk's ends, reading the publications the walk sowed
+    (`REFINEMENT`'s `store`): on par (check 1)."""
+    looped = _looped(1, rule=ResidualReads(1, TimeReads(2)))
+
+    def estimate(model):
+        def run(variables, ids):
+            walk = model.apply(variables, ids, train=False, loop_refining=0.25, mutable=[REFINEMENT])[1]
+            return walk[REFINEMENT]["estimate"][0]
+        return jax.jit(run)
+
+    def queried(model):
+        def run(variables, ids):
+            ends = model.apply(variables, ids, train=False, mutable=[REFINEMENT])[1][REFINEMENT]
+            point = jax.tree.map(lambda first, last: refined_point(first, last, jnp.full(ids.shape, 0.25)),
+                                 ends["first"][0], ends["last"][0])
+            return bank_point(model.apply(variables, ends["anchor"][0], point, 0.25, ids, method="refined",
+                                          store=ends["store"][0]))
+        return jax.jit(run)
+
+    assert_as_exact(estimate(looped), dew_path(queried(looped)), model_draw(looped, (ROWS, LENGTH), VOCAB),
+                    "a refined query over a loop's first pass's keys", seeds=FEWEST_SEEDS,
+                    truth_fn=queried(looped.clone(dtype=jnp.float64)))
 
 
 def test_a_loop_reading_its_first_passs_keys_is_refused_where_it_cannot():
