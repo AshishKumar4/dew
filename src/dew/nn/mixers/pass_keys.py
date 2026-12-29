@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
+from jax.experimental import checkify
 
 from dew._rime import composites
 from dew.layout import counted_back, counted_whole, prefix_sum
@@ -387,10 +388,17 @@ def windowed(seen: jax.Array, prior: jax.Array, width: int, real: jax.Array | No
     visible = seen & prefix
     if real is not None:
         visible = visible & jnp.broadcast_to(real, (seen.shape[0], keys))[:, None, None, :]
-    # Each key's count of the keys its query sees from it to its own: its window counted over what it sees.
-    ahead = jnp.flip(jnp.cumsum(jnp.flip(visible, -1), -1, dtype=jnp.int32), -1)
     early = prior & prefix if first is None else prior & prefix & first[:, None, None, :]
-    return jnp.concatenate([early, visible & (ahead <= width + 1)], axis=-1)
+    return jnp.concatenate([early, in_window(visible, width)], axis=-1)
+
+
+def in_window(visible: jax.Array, width: int) -> jax.Array:
+    """Of the keys each query sees `visible` `[..., Q, K]` (its own and earlier, in their places' order),
+    those of its window: the last `width + 1` it sees, each key's count of the keys the query sees from it
+    to its own at most `width + 1`. A later pass's one rule for its own keys, counted over what its query
+    sees whatever a caller's mask, runs or forks hide (`windowed`; over a cache, `cached`)."""
+    ahead = jnp.flip(jnp.cumsum(jnp.flip(visible, -1), -1, dtype=jnp.int32), -1)
+    return visible & (ahead <= width + 1)
 
 
 def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | OwnWindow | None,
@@ -410,7 +418,9 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
     width = module.ctx.pass_kv_window or 0
     runs, documents, groups = masking.runs, masking.documents, masking.groups
     if isinstance(shared, OwnWindow):
-        return cached(masking, shared, width, mask_kernel, module.ctx.attn_logit_softcap)
+        stated = metadata is not None and any(given is not None for given in (
+            metadata.pairwise_mask, metadata.key_runs, metadata.key_valid))
+        return cached(masking, shared, width, mask_kernel, module.ctx.attn_logit_softcap, stated=stated)
     real = real_tokens(metadata, segment_ids)
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None
@@ -431,25 +441,34 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
 
 
 def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl],
-           softcap: float | None) -> _Masking:
+           softcap: float | None, *, stated: bool = False) -> _Masking:
     """`masking` of a later pass's cached call over its first pass's store (`opened`), its queries reading one
     softmax over that store's keys of their causal prefix as their first pass's queries see them and their
-    own keys of their window (`own`): those a query sees at their places in the store, the last `width + 1`
-    places up to its own (a cache's places count a row's real tokens). A key of its own is the first pass's
-    at the same place, of the same token, so it lies where that one does to every query (its document,
-    groups), its window aside. A step's query keeps its first pass's store's cursor and reads its own keys
-    as the softmax's state before that store's first key (`carried`): its decode reads the store where it
-    lies, the two sources apart (`_attended`'s plain step); any other call reads both laid one after the
-    other."""
+    own keys of their window (`own`): of the store's slots a query sees, the last `width + 1` up to its own
+    (`in_window`, as its uncached call counts them, `windowed`; a cache's places count a row's real tokens),
+    each at its place. A key of its own is the first pass's at the same place, of the same token, so it lies
+    where that one does to every query (its document, groups), its window aside. `own` holds the call's keys
+    and its ring's, its row's last `width + 1` places before the call: every key of a window whose query sees
+    each of those (a step, a chunk, a padding hole, a document's start, a caller's mask over the call's own
+    tokens, a tree's forks). A caller's visibility over its cache's slots (`stated`: a pairwise mask, runs or
+    key validity) may hide some of them, its window then reaching places the ring no longer holds: refused
+    where the caller's program is checked (`checkify.debug_check`, as Dew's generation and serving run). A
+    step's query keeps its first pass's store's cursor and reads its own keys as the softmax's state before
+    that store's first key (`carried`): its decode reads the store where it lies, the two sources apart
+    (`_attended`'s plain step); any other call reads both laid one after the other."""
     rows, queries, keys = own.keys.shape[0], masking.query.shape[1], masking.key.shape[-3]
     asked = own.places[:, -queries:]
     # The first pass's keys of the query's causal prefix alone, whatever later keys its blocks show it.
     seen = _seen(masking)[0] & (jnp.arange(keys) <= asked[..., None])[:, None]
+    window = in_window(seen, width)
     at = jnp.clip(own.places, 0, keys - 1)
-    mine = jnp.take_along_axis(seen, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
-                               axis=-1)
-    back = asked[:, :, None] - own.places[:, None, :]
-    mine = mine & ((own.places >= 0)[:, None, :] & (back >= 0) & (back <= width))[:, None]
+    mine = jnp.take_along_axis(window, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
+                               axis=-1) & (own.places >= 0)[:, None, None, :]
+    if stated:
+        # Each held place is one slot (the ring's before the call's), so a window wholly held counts as many
+        # keys of its own as slots.
+        held = jnp.all(jnp.sum(window, -1) == jnp.sum(mine, -1))
+        checkify.debug_check(held, WINDOW_EVICTED.format(width + 1))
     places = jnp.broadcast_to(masking.key_places, (rows, keys))
     key = jnp.concatenate([masking.key, own.keys], axis=-3)
     laid = _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
@@ -459,6 +478,13 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     if queries > 1 or masking.mask is not masking.cursor:
         return laid
     return laid._replace(carried=carried(masking.query, own, mine, softcap))
+
+
+WINDOW_EVICTED = ("a later pass's cached call reads its own keys of its window from a ring of its row's "
+                  "last {} places, and a caller's visibility over its cache shows a query older keys of its "
+                  "window, which the ring no longer holds: state no visibility over earlier calls' slots, or "
+                  "run the call uncached")
+"""`cached`'s refusal of a window reaching places its ring no longer holds, the ring's size its argument."""
 
 
 def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | None) -> composites.Carried:

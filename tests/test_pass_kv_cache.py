@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from kernel_matrix import traced_routes
-from model_support import allocated_cache, called_outputs, decode_steps, model_draw
+from model_support import TINY_DECODER, allocated_cache, called_outputs, decode_steps, model_draw
 from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
 from test_cache_opening import assert_opens_as_it_decodes
 from test_loop import VOCAB, tiny
@@ -172,6 +172,69 @@ def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole():
                     dew_path(lambda variables, ids: forward(variables, ids)[:, -1]),
                     model_draw(looped, (ROWS, 3), VOCAB), "a later pass's window across a padding hole",
                     seeds=FEWEST_SEEDS, truth_fn=lambda variables, ids: wide(variables, ids)[:, -1])
+
+
+HIDDEN = {"one call": ([(0, 6)], ((5, 4),)),
+          "a later call hiding its own tokens": ([(0, 4), (4, 7)], ((6, 5),)),
+          "a later call hiding an earlier call's key its ring holds": ([(0, 4), (4, 5)], ((4, 3),))}
+"""A caller's mask over a cached row (`attention_pairwise_mask`), causal but for the keys it hides: its calls
+`(lo, hi)`, and each hidden pair `(query, key)` by place. A window of one (two keys) holds its ring's last two
+places before each call, so every key a window counts is held."""
+
+
+def _hiding(hidden) -> jax.Array:
+    """The causal mask `[ROWS, max_seq_len, max_seq_len]` over a row's places, its `hidden` pairs hidden."""
+    places = TINY_DECODER["max_seq_len"]
+    mask = np.tril(np.ones((places, places), bool))
+    for query, key in hidden:
+        mask[query, key] = False
+    return jnp.asarray(np.broadcast_to(mask, (ROWS, places, places)))
+
+
+@pytest.mark.parametrize("case", list(HIDDEN))
+def test_a_later_passs_cached_window_counts_the_keys_a_callers_mask_shows(case):
+    """A cached later pass under a caller's mask that hides a key from a query (`HIDDEN`): its own keys of
+    its window are the last two the query sees, its window reaching past the hidden one as its uncached
+    call's does (`pass_keys.in_window`), never the last two places: each call's logits on par with its
+    uncached forward's under the same mask (check 1)."""
+    calls, hidden = HIDDEN[case]
+    looped, mask = _looped(1), _hiding(hidden)
+    cached = _calls(looped, calls, sliced={"attention_pairwise_mask": mask})
+
+    def uncached(model):
+        forward = jax.jit(model.apply)
+        return lambda variables, ids: called_outputs(lambda length: forward(
+            variables, ids[:, :length], attention_pairwise_mask=mask[:, :length, :length]), calls)
+
+    length = calls[-1][1]
+    assert_as_exact(cached, dew_path(uncached(looped)), model_draw(looped, (ROWS, length), VOCAB),
+                    f"a later pass's cached window under a caller's mask, {case}", seeds=FEWEST_SEEDS,
+                    truth_fn=uncached(looped.clone(dtype=jnp.float64)))
+
+
+def test_a_later_passs_cached_window_reaching_past_its_ring_is_refused():
+    """A cached later pass whose second call's caller mask hides from its query the last two keys of the
+    call before (`attention_pairwise_mask` over the cache's slots): the query's window of two reaches a place
+    the ring of two no longer holds, its checked program refused naming it (`pass_keys.WINDOW_EVICTED`);
+    hiding one of them, the window held, nothing is refused."""
+    from jax.experimental import checkify
+
+    from dew.nn.mixers.pass_keys import WINDOW_EVICTED
+
+    looped = _looped(1)
+    made, step = decode_steps(looped, compiled=lambda fn, **_: fn)
+    variables, ids = model_draw(looped, (ROWS, 5), VOCAB)(0)
+    checked = jax.jit(checkify.checkify(step, errors=checkify.user_checks))
+
+    def refused(hidden) -> str | None:
+        mask = _hiding(hidden)
+        cache = made(variables, ROWS)
+        _, (_, cache) = checked(variables, cache, ids[:, :4], attention_pairwise_mask=mask[:, :4])
+        error, _ = checked(variables, cache, ids[:, 4:], attention_pairwise_mask=mask[:, 4:5])
+        return error.get()
+
+    assert refused(((4, 3),)) is None
+    assert WINDOW_EVICTED.format(2) in (refused(((4, 3), (4, 2))) or ""), refused(((4, 3), (4, 2)))
 
 
 SHARED = {"a sharer and its provider in the block": {"num_layers": 2, "kv_shared_layers": (1,)},
