@@ -37,8 +37,9 @@ ROWS = Memory(tuple({"id": np.int32(index)} for index in range(8)))
 """Eight records a resumed function step reads."""
 
 
-def read_step(step, *, read: str = "indexed", resume: str = "exact", identity: str | None = None):
-    pipeline = Pipeline(ROWS).map(step, **({} if identity is None else {"identity": identity}))
+def read_step(step, *, read: str = "indexed", resume: str = "exact", identity: str | None = None,
+              through: Callable[..., Pipeline] = Pipeline.map):
+    pipeline = through(Pipeline(ROWS), step, **({} if identity is None else {"identity": identity}))
     return compile(pipeline.shuffle(0).repeat().batch(2), read=read, loading=READ,
                    resume=resume).train(DataPartition())
 
@@ -444,6 +445,25 @@ def hinted(row):
     return converted(row, typing.get_type_hints(RowSchema))
 
 
+def defaulted(row, *, schema=RowSchema):
+    # What a row holds is asked anything: it leads to no step.
+    return converted({**row, "id": row["id"].__array__()}, typing.get_type_hints(schema))
+
+
+def drawn(row, rng=None, schema=RowSchema, *, times=1):
+    made = converted(row, typing.get_type_hints(schema))
+    return made if times == 1 else drawn(made, rng, schema=schema, times=times - 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class Taking:
+    def __call__(self, row, schema=RowSchema):
+        return converted(row, schema.__annotations__)
+
+
+taking = Taking()
+
+
 def held(row):
     schema = RowSchema
     return converted(row, schema.__annotations__)
@@ -503,8 +523,9 @@ def scaled(row):
     return {**row, "id": TIMES(row["id"]) * scale, "static": static}
 """
 """A module of the user's whose steps convert a row by the annotations of another module's class (`SCHEMA`),
-each reading them its own way, by a name it computes among them, or by a function's (`signed`) or a
-wrapper's own (`unwrapped`, `specified`), or by its class's own class (`Converter`), the hint an alias a
+each reading them its own way, by a name it computes among them, of a default its read hands nothing in place
+of (`defaulted`, `drawn`, `taking`), or by a function's (`signed`) or a wrapper's own (`unwrapped`,
+`specified`), or by its class's own class (`Converter`), the hint an alias a
 third holds (`KINDS`), `then` what the class's module does to it once made; one (`stored`) that reads
 those the class itself holds; and one (`scaled`) reaching a class whose annotations nothing may ask, by a
 lookup that makes none among others, and calling an object no set holds."""
@@ -531,6 +552,7 @@ class Edited:
     identity: str | None = None
     script: bool = False
     names: str = "code."
+    through: Callable[..., Pipeline] = Pipeline.map
 
 
 BOTH = ("indexed", "memory")
@@ -579,8 +601,10 @@ EDITED = {
         (KINDS, SCHEMA, CONVERTING), lambda *files, name=name: getattr(files[-1], name),
         {"kind": "int", "then": ""},
         ({"kind": "float"}, *({"then": then} for then in ASSIGNED)),
-        tuple({"then": then} for then in READ_BEFORE), reads=BOTH, names="annotations.")
-       for name in ("hinted", "held", "asked", "inspected", "computed")},
+        tuple({"then": then} for then in READ_BEFORE), reads=BOTH, names="annotations.", through=through)
+       for name, through in (*((name, Pipeline.map) for name in (
+           "hinted", "held", "asked", "inspected", "computed", "defaulted", "taking")),
+           ("drawn", Pipeline.random_map))},
     "a function's signature": Edited((KINDS, SCHEMA, CONVERTING), lambda *files: files[-1].signed,
                                      {"kind": "int", "then": ""}, ({"kind": "float"},),
                                      tuple({"then": then} for then in ASSIGNED), names="annotations."),
@@ -645,7 +669,8 @@ def test_an_exact_resume_holds_the_code_a_users_step_reaches(name, read, written
                 if isinstance(held, type):
                     monkeypatch.setattr(held, "__module__", "__main__")
             monkeypatch.setitem(sys.modules, "__main__", modules[-1])
-        return read_step(edited.step(*modules), read=read, resume=resume, identity=edited.identity)
+        return read_step(edited.step(*modules), read=read, resume=resume, identity=edited.identity,
+                         through=edited.through)
 
     def missed() -> list[object]:
         """What a changed step's resume does amiss: an exact one taken, or a relaxed one, which reads on,
@@ -989,8 +1014,74 @@ def get_annotations(row):
     return {"__annotations__": row}
 
 
-def named(row, schema=RowSchema):
-    return {**row, "fields": len(typing.get_type_hints(schema))}
+class Child:
+    id: str
+    of: int
+
+
+def again(row, *, schema=RowSchema):
+    made = {**row, "fields": len(typing.get_type_hints(schema))}
+    return made if "fields" in row else again(made, schema=Child)
+
+
+def lent(row, schema=RowSchema):
+    return {**row, "fields": len(typing.get_type_hints(schema)) + sum(borrowing(row["id"] - 1))}
+
+
+def borrowing(count):
+    return [] if count < 0 else [lent({"id": 0}, Child)["fields"]]
+
+
+def found(row, *, schema=RowSchema):
+    made = {**row, "fields": len(typing.get_type_hints(schema))}
+    return made if "fields" in row else globals()["found"](made, schema=OTHERS[bool(made)])
+
+
+OTHERS = {True: Child}
+
+
+@dataclasses.dataclass(frozen=True)
+class Renewed:
+    def __call__(self, row, schema=RowSchema):
+        made = {**row, "fields": len(typing.get_type_hints(schema))}
+        return made if "fields" in row else type(self).__call__(self, made, OTHERS[bool(made)])
+
+
+@dataclasses.dataclass(frozen=True)
+class Aliased:
+    def __call__(self, row, schema=RowSchema):
+        made = {**row, "fields": len(typing.get_type_hints(schema))}
+        return made if "fields" in row else self.others(made, Child)
+
+    others = __call__
+
+
+@dataclasses.dataclass(frozen=True)
+class Local:
+    def __call__(self, row, schema=RowSchema):
+        made = {**row, "fields": len(typing.get_type_hints(schema))}
+        return made if "fields" in row else vars()["self"](made, Child)
+
+
+@dataclasses.dataclass(frozen=True)
+class Boxed:
+    def __call__(self, row, schema=RowSchema):
+        made = {**row, "fields": len(typing.get_type_hints(schema))}
+        return made if "fields" in row else FINDS["names"]()["self"](made, Child)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Delegating:
+    __other: object = None
+
+    def __call__(self, row, schema=RowSchema):
+        made = {**row, "fields": len(typing.get_type_hints(schema))}
+        return made if self.__other is None else self.__other(made, Child)
+
+
+FINDS = {"names": vars}
+renewed, aliased, local, boxed = Renewed(), Aliased(), Local(), Boxed()
+delegating = Delegating(Delegating())
 
 
 def called(row):
@@ -1095,16 +1186,22 @@ def told(row):
 
 
 @pytest.mark.parametrize("step", [
-    "named", "called", "passed", "looked", "registered", "helped", "defaulted",
+    "called", "passed", "looked", "registered", "helped", "defaulted", "again", "lent", "found", "renewed",
+    "aliased", "local", "boxed", "delegating",
     # Python 3.14's class holds what makes its annotations, which a lookup that makes none may find.
     *(["statically"] if sys.version_info >= (3, 14) else [])])
 def test_a_step_reading_annotations_of_a_value_its_code_does_not_name_resumes_relaxed_alone(step, written):
-    """A step that reads the annotations of what a caller hands it, of what it computes, by any name for them
-    or one it computes (from a registry, in a helper, or of what a row holds or a default for it), or through
-    a reader it hands on, names no class a plan could hold them of: an exact resume is refused, and a relaxed
-    one, or a step that declares its identity, reads on."""
+    """A step that reads the annotations of what it computes, by any name for them or one it computes (from a
+    registry, in a helper, or of what a row holds or a default for it), through a reader it hands on, or of a
+    default of its own that the code it reaches calls it again without (by its name or another, its class, its
+    module's or its code's own namespace, or another of its kind it holds), names no class a plan could hold
+    them of: an exact resume is refused, whether the class it is called again with changed or not, and a
+    relaxed one, or a step that declares its identity, reads on."""
     (user,) = written((UNNAMED,))({})
     state = saved_after_one(lambda: read_step(getattr(user, step), resume="relaxed"))
+    with pytest.raises(PlanChanged):
+        resumed_changes(read_step(getattr(user, step)), state)
+    user.Child.__annotations__["id"] = float
     with pytest.raises(PlanChanged):
         resumed_changes(read_step(getattr(user, step)), state)
     assert resumed_changes(read_step(getattr(user, step), resume="relaxed"), state) == ()

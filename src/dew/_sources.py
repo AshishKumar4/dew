@@ -12,6 +12,7 @@ import dis
 import enum
 import functools
 import importlib.metadata
+import importlib.util
 import inspect
 import site
 import sys
@@ -76,11 +77,27 @@ def own_source(name: str | None) -> bool:
     if held is not None and held[0] is module:
         return held[1]
     path = recorded(name)
-    placed = path is not None and within(path, installed())
-    own = path is not None and not (placed and owners(name.partition(".")[0])) and (
-        placed or not within(path, standard()))
+    own = path is not None and _own_place(path, name.partition(".")[0])
     _OWN[name] = (module, own)
     return own
+
+
+def _own_place(path: Path, package: str) -> bool:
+    """Whether the file `path` of the top-level `package` is a user's: no distribution's, no library's."""
+    placed = within(path, installed())
+    return not (placed and owners(package)) and (placed or not within(path, standard()))
+
+
+def own_import(name: str) -> bool:
+    """Whether importing the module `name` gives a user's own (`own_source`), told of one nothing has loaded
+    by where its top-level package is found, which loads nothing."""
+    package = name.partition(".")[0]
+    if package in sys.modules:
+        return own_source(name if name in sys.modules else package)
+    spec = importlib.util.find_spec(package)
+    places = () if spec is None else (*([spec.origin] if spec.has_location and spec.origin else ()),
+                                      *(spec.submodule_search_locations or ()))
+    return any(_own_place(Path(place).resolve(), package) for place in places)
 
 
 _OWN: dict[str, tuple[object, bool]] = {}

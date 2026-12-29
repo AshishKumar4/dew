@@ -1280,7 +1280,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         from dew.training._candidates import forget_unplanned
 
         forget_unplanned([candidate.lowered])  # A miss's MLIR holds each kernel's module: GBs.
-        self.lowered[key] = candidate = dataclasses.replace(candidate, program=None, commit=None)
+        candidate = dataclasses.replace(candidate, program=None, commit=None, prepare=None)
+        self.lowered[key] = candidate
         self.held_alone(split, candidate)
         if self.resumed is not None:
             _log.warning("the step does not fit the devices at the rung its checkpoint trained on (%s); from "

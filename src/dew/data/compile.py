@@ -486,7 +486,7 @@ def _member_steps(train: Pipeline, build: _Build, host: Sequence[HostStep]
     def own(stages: Sequence[Stage]) -> Iterator[StepIdentity]:
         return (_identity(stage) for stage in written(stages) if not isinstance(stage, (Workers, Prefetch)))
 
-    members = {"": (*own(train.stages), *map(StepIdentity.of, host))}
+    members = {"": (*own(train.stages), *map(functools.partial(StepIdentity.of, handed=1), host))}
     for key, child in zip(_member_keys(_members(source.pipelines)), source.pipelines, strict=True):
         members[key] = (*(_identity(stage) for _, read in _leaves(child) for stage in _written(read, ())),
                         *own(tuple(_steps(child))))
@@ -1143,7 +1143,7 @@ def _compiled(
     plan = Plan(
         "global" if global_order else "per-share",
         _manifest({"sources": [source.fingerprint() for source in sources]}, sources,
-                  (*map(_identity, described), *map(StepIdentity.of, host))),
+                  (*map(_identity, described), *map(functools.partial(StepIdentity.of, handed=1), host))),
         # A named chain's own key, which its shuffles draw by (`_own_key`, plan version 9), so a position
         # saved under another name is refused, as another permutation of its records; one that shuffles
         # nothing reads alike under any name.

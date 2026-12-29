@@ -222,6 +222,41 @@ def test_a_stored_bank_is_read_onto_the_devices_that_hold_each_layer_asked_of_it
                         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(stored_leaf))
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_stored_banks_layer_its_template_does_not_place_lies_as_the_bank_was_saved(tmp_path):
+    """A bank of three layers saved split over FSDP, read by a template that places the middle one, whole on
+    two other devices, and neither other: those lie as a leaf no template places does, where the bank was
+    saved, over all its devices (row 21094: on each process's first one, a part of a pool's run on each of its
+    processes), in the plane codec and in Orbax's own format alike."""
+    import orbax.checkpoint as ocp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.checkpoints import _read
+    from dew.checkpoints._handlers import _handler
+    from dew.checkpoints._legacy import banked_read
+    from dew.checkpoints._state_trees import _item_metadata
+
+    drawn = np.random.default_rng(0)
+    bank = {"kernel": drawn.normal(size=(3, 128, 64)).astype(np.float32),
+            "scale": drawn.normal(size=(3, 8)).astype(np.float32)}
+    saved, asking = (MeshSpec(fsdp=2).build(jax.devices()[at:at + 2]) for at in (0, 2))
+    where = {0: None, 1: NamedSharding(asking, P()), 2: None}
+    template = {f"layers_{layer}": {name: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype, sharding=on)
+                                    for name, leaf in bank.items()} for layer, on in where.items()}
+    with ocp.Checkpointer(_handler()) as checkpointer:
+        checkpointer.save(tmp_path / "bank", args=ocp.args.PyTreeSave(
+            {"layers_0_2": jax.device_put(bank, NamedSharding(saved, P(None, "fsdp")))}))
+        stored = dict(_item_metadata(checkpointer.metadata(tmp_path / "bank")))
+        asked, laid = banked_read(template, stored)
+        layers = laid(checkpointer.restore(tmp_path / "bank", args=ocp.args.PyTreeRestore(
+            item=stored, restore_args=jax.tree.map(lambda want: _read(want, want.dtype), asked))))
+    for layer, on in where.items():
+        for name, leaf in layers[f"layers_{layer}"].items():
+            expected = NamedSharding(saved, P("fsdp")) if on is None else on
+            assert leaf.sharding.is_equivalent_to(expected, leaf.ndim), (layer, name, leaf.sharding)
+            np.testing.assert_array_equal(np.asarray(leaf), bank[name][layer])
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_run_places_bank_by_bank_and_again_on_the_programs_it_compiled(tmp_path):
     """A stack of two runs of two layers each: each bank the source places is its layers of the

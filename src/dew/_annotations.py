@@ -14,21 +14,28 @@ of a module or a class) and nothing of any other. A read of a value it does not 
 where the value has any. Taken so from a value nothing names (`getattr(SCHEMAS[row["kind"]], field)`), they
 may be any class's, and the read is told apart too, but from a data step's rows and what they hold, which are
 data and no class (`rows_of`), and from what a method is called on (`getattr(self, name)`), where the
-statement reaches it by the class it is called on (`Receiver`)."""
+statement reaches it by the class it is called on (`Receiver`). A parameter of the step the read hands nothing
+holds the step's own default, which is a value the code names (row 21091)."""
 
 from __future__ import annotations
 
 import builtins
+import collections
 import dis
 import functools
+import gc
+import importlib
 import inspect
 import operator
+import pkgutil
 import sys
 import types
 import typing
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
+
+from dew import _sources
 
 ANNOTATIONS = "__annotations__"
 
@@ -66,6 +73,24 @@ _WHOLE: tuple[Callable, ...] = (inspect.getmembers, inspect.getmembers_static)
 
 _LOOKS: tuple[Callable, ...] = (*_BY_NAME, *_WHOLE, vars, globals)
 """Those that look an attribute up, or give every one, of anything they are handed."""
+
+_FINDS = (
+    sys.modules, vars(sys).get("_getframe"), importlib.import_module, importlib.reload, pkgutil.resolve_name,
+    __import__, eval, exec, locals, inspect.currentframe, inspect.stack, inspect.trace, gc.get_objects,
+    gc.get_referrers)
+"""What finds a module, a frame or an object by itself, handed none that holds it."""
+
+_ABOUT = frozenset(("__name__", "__qualname__", "__module__", "__doc__", "__class__", "__dict__"))
+"""The names Python keeps for itself by which a step, its class or an instance says what it is."""
+
+_OUT = frozenset((
+    "__globals__", "__builtins__", "__closure__", "__self__", "__func__", "__wrapped__", "__subclasses__",
+    "__getattribute__", "__traceback__", "tb_frame", "gi_frame", "cr_frame", "ag_frame", "f_back",
+    "f_globals", "f_locals"))
+"""The names by which a function, a class or a frame leads to what it runs in, binds or is held by."""
+
+_ASKS = (isinstance, issubclass)
+"""Those that say something of what they are handed and keep none of it."""
 
 _OF_ROWS = ("items", "keys", "values", "get", "copy")
 """The methods of a mapping that answer with what it holds, or with a default they are given."""
@@ -127,27 +152,136 @@ or what it holds (`_ROW`), a lookup in one (`_ROW_METHOD`), or a value it comput
 
 _NULL, _ROW, _ROW_METHOD = _Mark(), _Mark(), _Mark()
 
-type Rows = Mapping[types.CodeType, tuple[str, ...]]
-"""The parameters that take a data step's rows, by their function's code (`rows_of`)."""
 
-_TAKE_ROWS = ("__call__", "map", "random_map", "filter", "flat_map", "map_with_index",
-              "random_map_with_index")
-"""The methods a data step's rows are handed to, Dew's steps' and Grain's transforms'."""
+class Taken(NamedTuple):
+    """What the parameters of a data step's function take as its read calls it (`rows_of`): `rows`, those
+    handed its rows, in order; and, where what the function reads of annotations is found by a default alone,
+    `defaults`, those handed nothing, which hold their own, with the ones a read is found by (`found_by`). Of
+    a method, its `name` and the class its read finds it on (`kind`)."""
+
+    rows: tuple[str, ...] = ()
+    defaults: Mapping[str, object] = types.MappingProxyType({})
+    found_by: tuple[str, ...] = ()
+    kind: type | None = None
+    name: str = ""
 
 
-def rows_of(step: Callable | type) -> Rows:
-    """The parameters of the data step `step`, a function or a class, that the read running it hands its rows
-    to: a function's that have no default, or those of the methods that take rows (`_TAKE_ROWS`) past the
-    first."""
-    def takes(function: types.FunctionType) -> tuple[str, ...]:
-        count = function.__code__.co_argcount - len(function.__defaults__ or ())
-        return function.__code__.co_varnames[:count]
+type Rows = Mapping[types.CodeType, Taken]
+"""What a data step's parameters take, by their function's code (`rows_of`)."""
+
+NO_STEPS: Rows = types.MappingProxyType({})
+UNTAKEN = Taken()
+
+_TAKE_ROWS = {"map": 1, "random_map": 2, "filter": 1, "flat_map": 1, "map_with_index": 2,
+              "random_map_with_index": 3}
+"""The methods of Dew's steps and Grain's transforms that take a data step's rows, with how many values a read
+hands each; `__call__` takes them too, as many as its stage hands its step (`dew.data.pipeline.Runs`)."""
+
+
+def rows_of(step: Callable | type, handed: int | None = None, instance=None) -> Rows:
+    """What the parameters of the data step `step`, a function or a class, take: a function's, or those past
+    the first of the methods that take rows (`_TAKE_ROWS`). A read hands the step it runs `handed` values, by
+    position, so its other parameters hold their defaults, where nothing within the step's own `instance`
+    could call it otherwise. Of a function other code calls (None), and of a method another overrides, which
+    its own code calls, those of no default take the rows, and what the others take is not known."""
+    def taken(function: types.FunctionType, handed: int | None, kind: type | None, name: str) -> Taken:
+        code, defaults = function.__code__, function.__defaults__ or ()
+        places = code.co_varnames[kind is not None:code.co_argcount]
+        held = Taken(places[:max(handed or 0, len(places) - len(defaults))], kind=kind, name=name)
+        own = dict(zip(code.co_varnames[code.co_argcount - len(defaults):code.co_argcount], defaults,
+                       strict=True))
+        kept = {name: value for name, value in {**own, **(function.__kwdefaults__ or {})}.items()
+                if name not in held.rows}
+
+        def told(defaults: Mapping[str, object]) -> bool:
+            try:
+                annotation_reads(function, _sources.closed_over(function),
+                                 receiver=None if kind is None else Receiver(kind, instance=True),
+                                 taken=held._replace(defaults=defaults))
+            except Unattributed:
+                return False
+            return True
+
+        if handed is None or told({}) or any(_holds(each, code, held) for each in _within(instance)):
+            return held
+        return held._replace(defaults=kept, found_by=tuple(name for name in kept if not told(
+            {other: value for other, value in kept.items() if other != name})))
 
     if isinstance(step, types.FunctionType):
-        return {step.__code__: takes(step)}
-    return {member.__code__: takes(member)[1:] for kind in (step.__mro__ if isinstance(step, type) else ())
-            for name, member in vars(kind).items()
-            if name in _TAKE_ROWS and isinstance(member, types.FunctionType)}
+        return {step.__code__: taken(step, handed, None, "")}
+    held: dict[types.CodeType, Taken] = {}
+    if not isinstance(step, type):
+        return held
+    counts: dict[str, int | None] = {} if handed is None else {**_TAKE_ROWS, "__call__": handed}
+    for kind in step.__mro__:
+        for name, member in vars(kind).items():
+            if name in ("__call__", *_TAKE_ROWS) and isinstance(member, types.FunctionType):
+                held[member.__code__] = taken(member, counts.pop(name, None), step, name)
+    return held
+
+
+def _is_step(value, code: types.CodeType, taken: Taken) -> bool:
+    """Whether `value` is the data step whose read runs `code`: its function, bound or not; or, of a method, a
+    class it is found on, or an instance of one."""
+    if isinstance(value, types.MethodType):
+        value = value.__func__
+    if isinstance(value, types.FunctionType):
+        return value.__code__ is code
+    found = None if taken.kind is None else inspect.getattr_static(
+        value if isinstance(value, type) else type(value), taken.name, None)
+    return isinstance(found, types.FunctionType) and found.__code__ is code
+
+
+def _within(value):
+    """What code handed `value` may take out of it: what a container, a binding, a library's wrapper, or a
+    class, a module or an object of the user's holds. A user's function is walked for itself, its closure and
+    defaults with it."""
+    if isinstance(value, Mapping):
+        return (*value, *value.values())
+    if isinstance(value, list | tuple | set | frozenset | collections.deque):
+        return tuple(value)
+    if isinstance(value, functools.partial):
+        return (value.func, *value.args, *value.keywords.values())
+    if isinstance(value, types.MethodType):
+        return (value.__self__,)
+    if isinstance(value, staticmethod | classmethod):
+        return (value.__func__,)
+    if isinstance(value, type | types.ModuleType):
+        name = value.__module__ if isinstance(value, type) else value.__name__
+        return tuple(vars(value).values()) if _sources.own_source(name) else ()
+    if isinstance(value, types.FunctionType):
+        named = () if _sources.own_source(value.__module__) else (
+            *_sources.closed_over(value).values(), *(value.__defaults__ or ()),
+            *(value.__kwdefaults__ or {}).values())
+        return (*named, *vars(value).values())
+    if _sources.own_source(type(value).__module__) or isinstance(value, types.SimpleNamespace):
+        return _attributes(value)
+    return (vars(value).get("__wrapped__"),) if type(value).__dictoffset__ else ()
+
+
+def _attributes(value):
+    """What an object holds, by its own namespace and by the slots its classes made, each by the name Python
+    keeps it under, a private one's mangled."""
+    slots = [member.__name__ for kind in type(value).__mro__ if "__slots__" in vars(kind)
+             for member in vars(kind).values() if isinstance(member, types.MemberDescriptorType)]
+    own = vars(value) if type(value).__dictoffset__ else {}
+    return (*own.values(), *(getattr(value, name, None) for name in slots))
+
+
+def _holds(value, code: types.CodeType, taken: Taken) -> bool:
+    """Whether `value`, or anything within it (`_within`), is the data step whose read runs `code`, or finds
+    one by itself (`_FINDS`, or what gives the names of the code that calls it: `vars`, `globals`)."""
+    met: set[int] = set()
+    left = [value]
+    while left:
+        each = left.pop()
+        if id(each) in met:
+            continue
+        met.add(id(each))
+        if _is_step(each, code, taken) or any(each is finds for finds in (*_FINDS, vars, globals)):
+            return True
+        left += _within(each)
+    return False
 
 
 _TAKES: Mapping[str, Callable[[int], tuple[int, int]]] = {
@@ -210,12 +344,20 @@ def _stores(instructions: Sequence[dis.Instruction]) -> Counter[str]:
 class _Walk:
     """One walk of a code object's instructions (`annotation_reads`), over the names its function reads,
     `strict` where a read by a computed name of a value nothing names is told apart; `received` says whether
-    any was of what a method is called on."""
+    any was of what a method is called on.
+
+    The data `steps` the code is reached from that read annotations by their own defaults are followed too,
+    from where the code names one or a value that holds it (`_named_again`): called again with another value
+    for such a default, one would read annotations no read here names. So its function is called by its name
+    alone, each argument held to the parameter it takes (`_called_again`); its class, and an instance of it,
+    are not called, and are asked for what is no way to it (`_leads_out`); and any other use of them, or of
+    what finds one by itself (`_FINDS`), is told apart."""
 
     def __init__(self, code: types.CodeType, globals_: Mapping[str, object], cells: Mapping[str, object],
-                 given: Mapping[str, _Slot], *, strict: bool):
+                 given: Mapping[str, _Slot], *, strict: bool, steps: Rows):
         self.code, self.globals, self.cells = code, globals_, cells
         self.strict, self.received = strict, False
+        self.steps = {step: taken for step, taken in steps.items() if taken.found_by}
         self.stack: list[_Slot] = []
         self.reads: list[Read] = []
         self.readers = _readers()
@@ -293,6 +435,8 @@ class _Walk:
         reads = (*self.readers, *(_LOOKS if self.strict else ()))
         if isinstance(slot, _Known) and self._among(slot.value, reads):
             raise Unattributed(f"{slot.spelled} handed on rather than called")
+        if self._leads_again(slot):
+            raise Unattributed(f"{_spelled(slot)}, which leads to the step, handed on")
         if isinstance(slot, _Lookup):
             slot = slot.names
         if isinstance(slot, _Namespace):
@@ -314,7 +458,7 @@ class _Walk:
             self.stack += [*empty, self._global(each.argval)]
         elif name == "LOAD_DEREF":
             known = each.argval in self.cells
-            self.stack.append(_Known(self.cells[each.argval], each.argval) if known else
+            self.stack.append(self._named_again(_Known(self.cells[each.argval], each.argval)) if known else
                               self.locals.get(each.argval))
         elif name.startswith("LOAD_FAST"):
             names = (each.argval,) if isinstance(each.argval, str) else each.argval
@@ -326,8 +470,13 @@ class _Walk:
         elif name == "PUSH_NULL":
             self.stack.append(_NULL)
         elif name == "IMPORT_NAME":
-            self._popped(), self._popped()
-            module = sys.modules.get(each.argval if self._from(each) else each.argval.partition(".")[0])
+            _, level = self._popped(), self._popped()
+            # A relative import names no module by itself.
+            beside = not isinstance(level, _Known) or level.value != 0
+            module = None if beside else sys.modules.get(
+                each.argval if self._from(each) else each.argval.partition(".")[0])
+            if module is None and self.steps and (beside or _sources.own_import(each.argval)):
+                raise Unattributed(f"{each.argval}, a module of the user's this does not read")
             self.stack.append(None if module is None else _Known(module, each.argval))
         elif name == "IMPORT_FROM":
             self.stack.append(self._held(self.stack[-1] if self.stack else None, each.argval))
@@ -354,16 +503,24 @@ class _Walk:
             self.stack = [None] * max(0, left)
             return
         takes, leaves = shape(each.arg or 0)
+        if each.opname == "LOAD_SUPER_ATTR" and self.steps:
+            self._above(each.argval)
+            self.stack[len(self.stack) - takes:] = [None] * takes
+        sets = each.opname in ("STORE_ATTR", "DELETE_ATTR")
+        if sets and self.stack and isinstance(self.stack[-1], Receiver):
+            # An instance whose own attribute is set is handed to nothing.
+            self.stack[-1] = None
         subscript = each.opname == "BINARY_SUBSCR" or (each.opname == "BINARY_OP" and each.argrepr == "[]")
         if subscript or each.opname == "CONTAINS_OP":
             # `names[key]`, or `key in names`.
             above, below = self._popped(), self._popped()
             names, key = (below, above) if subscript else (above, below)
+            found = _ROW if names is _ROW else None
             if isinstance(names, _Namespace):
-                self._looked(names, key)
+                found = self._looked(names, key)
             else:
                 self._used(names), self._used(key)
-            self.stack.append(_ROW if subscript and names is _ROW else None)
+            self.stack.append(found if subscript else None)
             return
         if (each.opname in ("GET_ITER", "FOR_ITER", "UNPACK_SEQUENCE") and self.stack
                 and self.stack[-1] is _ROW):
@@ -383,10 +540,70 @@ class _Walk:
         after = self.instructions[self.instructions.index(each) + 1]
         return after.opname == "IMPORT_FROM"
 
-    def _global(self, name: str) -> _Known | None:
+    def _global(self, name: str) -> _Slot:
         if name in self.globals:
-            return _Known(self.globals[name], name)
-        return _Known(getattr(builtins, name), name) if hasattr(builtins, name) else None
+            return self._named_again(_Known(self.globals[name], name))
+        if hasattr(builtins, name):
+            return self._named_again(_Known(getattr(builtins, name), name))
+        if self.steps:
+            raise Unattributed(f"{name}, which names nothing yet")
+        return None
+
+    def _named_again(self, slot: _Known) -> _Known:
+        """`slot`, a value the code names, told apart where it holds a step (`steps`) or what finds one by
+        itself (`_holds`): but a step's function or class, a module of the user's, `vars` and `globals`, whose
+        every use is told instead."""
+        value = slot.value
+        used = isinstance(value, types.FunctionType | type | types.ModuleType) and self._leads_again(slot)
+        if not used and value is not vars and value is not globals and any(
+                _holds(value, code, taken) for code, taken in self.steps.items()):
+            raise Unattributed(f"{slot.spelled}, which may call the step with values of its own")
+        return slot
+
+    def _leads_again(self, slot: _Slot) -> bool:
+        """Whether `slot` is a step (`steps`), its class, an instance of it, or a module that may hold it."""
+        held = _value(slot)
+        if isinstance(held, types.ModuleType):
+            return bool(self.steps) and _sources.own_source(held.__name__)
+        return any(_is_step(held, code, taken) for code, taken in self.steps.items())
+
+    def _leads_out(self, slot: _Slot, name: str) -> bool:
+        """Whether the attribute `name` of `slot` may be a step (`steps`) or lead to one: of its function,
+        its class or an instance, any that is one or holds it, and Python's own but what says what it is
+        (`_ABOUT`); of anything else but a row, what leads out of it (`_OUT`)."""
+        if not self.steps or slot is _ROW:
+            return False
+        held = _value(slot)
+        if isinstance(held, types.ModuleType) or not self._leads_again(slot):
+            return name in _OUT
+        if name.startswith("__") and name.endswith("__"):
+            return name not in _ABOUT
+        found = inspect.getattr_static(held, name, None)
+        return any(_holds(found, code, taken) for code, taken in self.steps.items())
+
+    def _called_again(self, step: _Known, positional: Sequence[_Slot], named: Mapping[str, _Slot]) -> None:
+        """A call of a step's function by its name (`steps`), told apart where it hands a parameter whose
+        default the step's reads are found by another value, but a row, or a plain one, which has none."""
+        assert isinstance(step.value, types.FunctionType)
+        code = step.value.__code__
+        taken = self.steps[code]
+        handed = {**dict(zip(code.co_varnames[:code.co_argcount], positional, strict=False)), **named}
+        for name in taken.found_by:
+            slot = handed.get(name, _ROW)
+            if not (slot is _ROW or _plain(slot) or (
+                    isinstance(slot, _Known) and slot.value is taken.defaults[name])):
+                raise Unattributed(f"{name}, which {step.spelled} is called again with")
+
+    def _above(self, name: str) -> None:
+        """What `super()` finds by `name`, past the class it is given (below the instance on the stack), told
+        apart where that may be a step's method, by that name or another."""
+        past = _value(self.stack[-2]) if len(self.stack) > 1 else None
+        for code, taken in self.steps.items():
+            order = () if taken.kind is None else taken.kind.__mro__
+            after = order[order.index(past) + 1:] if past in order else order
+            found = next((vars(kind)[name] for kind in after if name in vars(kind)), None)
+            if _holds(found, code, taken):
+                raise Unattributed(f"super().{name}, which may be the step")
 
     def _stores(self, each: dis.Instruction) -> None:
         for name in _stored(each):
@@ -402,6 +619,8 @@ class _Walk:
         """The attribute `name` of `slot`, but its annotations: its attributes by name, its class, or, of a
         module or a class the code names, what stands there."""
         spelled = f"{_spelled(slot)}.{name}"
+        if self._leads_out(slot, name):
+            raise Unattributed(f"{spelled}, which may lead to the step")
         if name == "__dict__":
             return self._namespace(slot, spelled)
         if name == "__class__":
@@ -413,7 +632,7 @@ class _Walk:
         found = inspect.getattr_static(slot.value, name, None)
         if found is None or (isinstance(slot.value, type) and isinstance(found, _Descriptor)):
             return None
-        return _Known(found, spelled, slot.received)
+        return self._named_again(_Known(found, spelled, slot.received))
 
     @staticmethod
     def _kind(slot: _Slot, spelled: str) -> _Known | None:
@@ -430,11 +649,12 @@ class _Walk:
                 self._used(held)
         elif name in _NAMES:
             self._read(held, f"{_spelled(held)}.{name}", name, getattr)
-        elif name == "__getattribute__":
+        elif name == "__getattribute__" and not self._leads_out(held, name):
             # Of a class, called with what it looks in and the name (`type.__getattribute__(X, name)`).
             found = _Known(getattr, f"{_spelled(held)}.{name}")
         else:
-            self._used(held)
+            if not self._leads_again(held):
+                self._used(held)
             found = _ROW_METHOD if held is _ROW and name in _OF_ROWS else self._held(held, name)
         # Called at once, it leaves a second place for the object it is a method of, or an empty one.
         self.stack += [found, _NULL] if each.arg is not None and each.arg & 1 else [found]
@@ -460,6 +680,8 @@ class _Walk:
         self.received |= _received(slot)
         if slot is _ROW:
             return
+        if self._leads_again(slot):
+            raise Unattributed(f"{spelled}, by a name it computes, which may be the step")
         if isinstance(slot, Receiver):
             if (held := _own_annotations(slot.kind)) is not None:
                 self.reads.append(Read(f"{spelled}, by any name", lambda: held))
@@ -482,29 +704,44 @@ class _Walk:
             holds = not (slot is _ROW or isinstance(slot, Receiver))
         return _Namespace(slot if isinstance(slot, _Known) else None, spelled) if holds else None
 
-    def _looked(self, names: _Namespace, key: _Slot) -> None:
-        """`key` looked up in `names`: the annotations as the namespace holds them, which makes none."""
+    def _looked(self, names: _Namespace, key: _Slot) -> _Known | None:
+        """`key` looked up in `names`: the annotations as the namespace holds them, which makes none; or what
+        stands there, where that may be a step."""
         name = _named(key)
         if not isinstance(key, _Known):
             self._taken(names.of, f"{names.spelled}[...]", _held_by)
         elif name in _NAMES:
             self._read(names.of, f"{names.spelled}[{name!r}]", str(name), _held_by)
+        elif self.steps and names.of is not None and name is not None:
+            return self._named_again(_Known(_held_by(names.of.value, name), f"{names.spelled}[{name!r}]"))
+        return None
 
     def _called(self, count: int, keywords: tuple[str, ...]) -> None:
         arguments = [self._popped() for _ in range(count)][::-1]
         places = [self._popped(), self._popped()]
         function = next((slot for slot in places if slot is _ROW_METHOD
                          or isinstance(slot, _Known | _Lookup)), None)
+        asked = isinstance(function, _Known) and self._among(function.value, (vars, type, *_BY_NAME, *_ASKS))
         for slot in arguments:
-            self._used(slot)
+            # Asked for what it is, or for what it holds by a name, it is handed to nothing.
+            if not (asked and self._leads_again(slot)):
+                self._used(slot)
         positional = arguments[:count - len(keywords)]
+        if self.steps:
+            for slot in filter(self._leads_again, places):
+                if not (isinstance(slot, _Known) and isinstance(slot.value, types.FunctionType)):
+                    raise Unattributed(f"{_spelled(slot)}, called again on an instance")
+                self._called_again(slot, positional,
+                                   dict(zip(keywords, arguments[len(positional):], strict=True)))
+            if isinstance(function, _Known) and function.value is vars and not arguments:
+                raise Unattributed("vars() of the code's own names, which may hold the step")
         first, second, *_ = [*positional, None, None]
         found = None
         if function is _ROW_METHOD:
             # What a row holds, or a plain default it is given.
             found = _ROW if all(slot is _ROW or _plain(slot) for slot in arguments) else None
         elif isinstance(function, _Lookup):
-            self._looked(function.names, first)
+            found = self._looked(function.names, first)
         elif not isinstance(function, _Known):
             pass
         elif function.value is vars and arguments:
@@ -512,6 +749,8 @@ class _Walk:
         elif function.value is globals:
             module = sys.modules.get(str(self.globals.get("__name__")))
             own = module is not None and vars(module) is self.globals
+            if self.steps and not own:
+                raise Unattributed("globals() of a module nothing loaded")
             found = _Namespace(_Known(module, "its module") if own else None, "globals()")
         elif function.value is type and len(arguments) == 1:
             found = self._kind(first, f"type({_spelled(first)})")
@@ -544,6 +783,8 @@ class _Walk:
                        functools.partial(_or_none, function.value))
         elif function.value is getattr and known is not None:
             return self._held(held, known)
+        elif function.value is not hasattr and self._leads_out(held, str(known)):
+            raise Unattributed(f"{spelled}, which may lead to the step")
         return None
 
     def _answered(self, function: _Known, arguments: list[_Slot], keywords: tuple[str, ...]) -> None:
@@ -616,6 +857,11 @@ def _own_annotations(kind: type):
     return next((vars(each)[ANNOTATIONS] for each in kind.__mro__ if ANNOTATIONS in vars(each)), None)
 
 
+def _value(slot: _Slot):
+    """The value `slot` is, or the class of the instance a method is called on; None of any other."""
+    return slot.kind if isinstance(slot, Receiver) else slot.value if isinstance(slot, _Known) else None
+
+
 def _plain(slot: _Slot) -> bool:
     """Whether `slot` is a value the code names of a plain kind, which no class is."""
     return isinstance(slot, _Known) and type(slot.value) in (str, bytes, int, float, bool, type(None))
@@ -658,28 +904,34 @@ def _nested(code: types.CodeType, given: Mapping[str, _Slot]
 
 
 def _walks(function: types.FunctionType, cells: Mapping[str, object], receiver: Receiver | None,
-           rows: tuple[str, ...] = (), *, strict: bool) -> Iterator[_Walk]:
+           taken: Taken = UNTAKEN, steps: Rows = NO_STEPS, *, strict: bool) -> Iterator[_Walk]:
     """The walk of `function`'s code, then of each nested in it, given what its parameters take: a method's
-    first what it is called on, and `rows` a data step's."""
-    given: dict[str, _Slot] = dict.fromkeys(rows, _ROW)
+    first what it is called on, and a data step's what its read hands it (`taken`)."""
+    given: dict[str, _Slot] = {**{name: _Known(value, name) for name, value in taken.defaults.items()},
+                               **dict.fromkeys(taken.rows, _ROW)}
     if receiver is not None and function.__code__.co_argcount:
         given[function.__code__.co_varnames[0]] = (
             receiver if receiver.instance else _Known(receiver.kind, "itself", received=True))
     for code, named in _nested(function.__code__, given):
         held = {name: cells[name] for name in code.co_freevars
                 if name in function.__code__.co_freevars and name in cells}
-        yield _Walk(code, function.__globals__, held, named, strict=strict)
+        yield _Walk(code, function.__globals__, held, named, strict=strict, steps=steps)
 
 
 def annotation_reads(function: types.FunctionType, cells: Mapping[str, object], *,
-                     receiver: Receiver | None = None, rows: tuple[str, ...] = (),
+                     receiver: Receiver | None = None, taken: Taken = UNTAKEN, steps: Rows = NO_STEPS,
                      strict: bool = True) -> list[Read]:
     """Each read of annotations `function`'s code, and the code nested in it, makes, in their order, its
     closure's `cells` by name (`dew._sources.closed_over`), what it is called on `receiver`, where it is
-    reached as a method, and its parameters `rows` a data step's (`rows_of`); raised `Unattributed` where one
-    is of a value the code does not name. Where not `strict`, one that may be only by a name the code
-    computes, of a value nothing names, is none: a library's code, which its version states."""
-    return [read for walk in _walks(function, cells, receiver, rows, strict=strict) for read in walk.walk()]
+    reached as a method, and its parameters as a data step's read hands them (`taken`), one of the `steps` it
+    is reached from (`rows_of`); raised `Unattributed` where one is of a value the code does not name. Where
+    not `strict`, one that may be only by a name the code computes, of a value nothing names, is none: a
+    library's code, which its version states."""
+    for default in (*(function.__defaults__ or ()), *(function.__kwdefaults__ or {}).values()):
+        if any(_holds(default, code, step) for code, step in steps.items() if step.found_by):
+            raise Unattributed("a parameter whose default may call the step with values of its own")
+    walks = _walks(function, cells, receiver, taken, steps, strict=strict)
+    return [read for walk in walks for read in walk.walk()]
 
 
 def reads_receiver(function: types.FunctionType, cells: Mapping[str, object], receiver: Receiver) -> bool:
@@ -742,9 +994,6 @@ def mapping_orders(value, met: set[int] | None = None) -> Iterator[tuple]:
     elif isinstance(value, list | tuple):
         held = value
     else:
-        declared = [vars(kind).get("__slots__", ()) for kind in type(value).__mro__]
-        slots = [name for names in declared for name in ((names,) if isinstance(names, str) else names)]
-        own = vars(value) if type(value).__dictoffset__ else {}
-        held = (*own.values(), *(getattr(value, name, None) for name in slots))
+        held = _attributes(value)
     for each in held:
         yield from mapping_orders(each, met)
