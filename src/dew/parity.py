@@ -2191,8 +2191,8 @@ def judged_weighed(undecided: Inconclusive, label: str, judged: Callable[[], Non
 def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding]) -> list[Finding]:
     """Of a weighed check's undecided findings (`weighed`), those on leaves the unweighted check under `label`
     left undecided too (`undecided`), each whole or a class of one (`Weighed.classed`: its path, then its
-    class; no leaf of a tree is another's prefix), every one where either check left the site itself so, and
-    every one not under the weighed check's label (`conditioned`): a finding it cannot place stays undecided."""
+    class; no leaf of a tree is another's prefix), every one where either check left the site itself so,
+    and every one not under the weighed check's label (`conditioned`): one it cannot place stays undecided."""
     left, weighed_label = {finding.leaf.removeprefix(label) for finding in undecided}, conditioned(label)
     named = [(finding, finding.leaf.removeprefix(weighed_label)) for finding in weighed]
     return [finding for finding, name in named if "" in left or not name or name == finding.leaf
