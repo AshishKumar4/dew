@@ -618,7 +618,7 @@ def _qwen35_family(family: str) -> "WrapperFamily":
     Dew writes the type (`_QWEN35_ARCHITECTURES`)."""
     architecture = _QWEN35_ARCHITECTURES.get(family)
     return WrapperFamily(_qwen35_wrapper, None if architecture is None else WrapperLayout(
-        architecture, _QWEN35_KEYS, tied_default=False,
+        architecture, _QWEN35_KEYS,
         # The merger's output width, which Qwen 3.5's vision_config states (`merger_projector`).
         vision_keys=ConfigLayout(ConfigField("out_hidden_size", "out_hidden_size",
                                              value=_projected("out_width"))),

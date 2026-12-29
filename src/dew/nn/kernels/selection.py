@@ -78,6 +78,10 @@ class Requirement[C]:
         """Whether `case` meets the requirement."""
         return self.analysis(case) is None
 
+    def asked(self, forced: bool) -> bool:
+        """Whether a call is asked it: forcing a kernel passes over what its targets measured."""
+        return not (forced and self.kind == 'measured')
+
     def check(self, case: C) -> Refusal | None:
         """The refusal `case` gets, under the requirement's kind and its row where the analysis's refusal
         names none (one it forwards from another op's kernel names that kernel's), or None when it holds."""
@@ -118,32 +122,41 @@ class Kernel[C]:
     portable: bool = False
     rime: bool = False
 
-    def failing(self, case: C, forced: bool = False) -> Iterator[tuple[Refusal, int]]:
-        """The refusals `case` gets of the kernel's requirements, in their order, each beside where the
-        requirements after its own begin (`supports`), still unasked: one is evaluated only as the next
-        refusal is asked for, since it may plan the call its predecessors admit; forcing passes over measured
-        preferences. A kernel in one of XLA's kernel languages is refused first where XLA does not compile
-        the program."""
+    @functools.cached_property
+    def requirements(self) -> tuple[Requirement[C], ...]:
+        """What the kernel needs of a call, in the order a refusal names it: `supports`, after XLA compiling
+        the program where the kernel is in one of XLA's kernel languages."""
+        if self.portable or self.rime:
+            return self.supports
         from . import generation
 
-        if not (self.portable or self.rime) and not generation.xla_lowers():
-            yield Refusal('compiler', "Rime's PJRT plugin compiles the program: it lowers Rime's composites "
-                          "and JAX's operations, and none of XLA's kernel languages (Pallas, Triton, cuDNN, "
-                          "CUTLASS)", generation.INHERENT), 0
-        for after, requirement in enumerate(self.supports, 1):
-            if forced and requirement.kind == 'measured':
-                continue
-            if (refusal := requirement.check(case)) is not None:
-                yield refusal, after
+        compiled = Requirement[C](
+            'compiler', lambda _: generation.xla_lowers(),
+            "Rime's PJRT plugin compiles the program: it lowers Rime's composites and JAX's operations, and "
+            "none of XLA's kernel languages (Pallas, Triton, cuDNN, CUTLASS)", generation.INHERENT)
+        return (compiled, *self.supports)
 
-    def refusals(self, case: C, forced: bool = False) -> Iterator[Refusal]:
-        """The refusals `case` gets, in their order (`failing`). A selector asks for the first (`refused`)."""
-        return (refusal for refusal, _ in self.failing(case, forced))
+    def refusing(self, case: C, forced: bool = False, after: int = 0) -> tuple[Refusal, int] | None:
+        """The first refusal `case` gets of the requirements from `after` on, beside where those after its own
+        begin, none of them evaluated; None where every one it is asked holds."""
+        for at in range(after, len(self.requirements)):
+            requirement = self.requirements[at]
+            if requirement.asked(forced) and (refusal := requirement.check(case)) is not None:
+                return refusal, at + 1
+        return None
+
+    def refusals(self, case: C, forced: bool = False, after: int = 0) -> Iterator[Refusal]:
+        """The refusals `case` gets of the requirements from `after` on, in their order, each requirement
+        evaluated only as the next refusal is asked for, since it may plan the call its predecessors admit
+        (`refusing`)."""
+        while (found := self.refusing(case, forced, after)) is not None:
+            refusal, after = found
+            yield refusal
 
     def refused(self, case: C, forced: bool = False) -> Refusal | None:
-        """The first refusal `case` gets (`refusals`), no requirement after it evaluated; None where every
-        requirement holds."""
-        return next(self.refusals(case, forced), None)
+        """The first refusal `case` gets, no requirement after it evaluated; None where every one holds."""
+        found = self.refusing(case, forced)
+        return None if found is None else found[0]
 
 
 @runtime_checkable
@@ -243,7 +256,7 @@ class KernelRefused(ValueError):
     `refusals` reads them; None where no requirement follows the first's."""
 
     def __init__(self, choice: str, kernel: str, first: Refusal,
-                 later: Callable[[], list[Refusal]] | None = None) -> None:
+                 later: Callable[[], Iterator[Refusal]] | None = None) -> None:
         super().__init__(f"{choice} kernel {kernel!r} was chosen and does not take this call: "
                          f"{first.code}: {first.detail}")
         self.choice, self.kernel, self.first = choice, kernel, first
@@ -262,7 +275,7 @@ class KernelRefused(ValueError):
         return found
 
 
-def _asked_here(asks: Callable[[], list[Refusal]]) -> Callable[[], list[Refusal]]:
+def _asked_here(asks: Callable[[], Iterator[Refusal]]) -> Callable[[], list[Refusal]]:
     """The refusals `asks` gives, asked when called, later and wherever that is, as they would be asked here:
     of this trace's target, meshes, kernel choices, numerics and settings, which a requirement reads as it
     plans the call. Each reader asks in a copy of this context, which only one thread may run in at a time,
@@ -282,7 +295,7 @@ def _asked_here(asks: Callable[[], list[Refusal]]) -> Callable[[], list[Refusal]
         with _facts.detached(), tuning.call_apart(), meshes(), carried():
             yield
 
-    return lambda: context.copy().run(interrupts_let_within, here(), asks)
+    return lambda: context.copy().run(interrupts_let_within, here(), lambda: list(asks()))
 
 
 def forced(choice: Choice) -> str | None:
@@ -375,21 +388,16 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
     first = candidates[0]
     refusal = None
     for kernel in candidates:
-        failed, after = next(kernel.failing(case, forced=kernel is first), (None, 0))
-        if failed is None:
+        if (found := kernel.refusing(case, forced=kernel is first)) is None:
             return kernel, first.name, refusal, insisted
+        failed, after = found
         if kernel is first:
             refusal = failed
             if insisted is not None and failed.kind != "handoff":
-                unasked = tuple(each for each in kernel.supports[after:] if each.kind != 'measured')
-                raise KernelRefused(op.choice, kernel.name, failed,
-                                    functools.partial(_failed, unasked, case) if unasked else None)
+                follow = any(each.asked(forced=True) for each in kernel.requirements[after:])
+                raise KernelRefused(op.choice, kernel.name, failed, functools.partial(
+                    kernel.refusals, case, forced=True, after=after) if follow else None)
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
-
-
-def _failed[C](requirements: tuple[Requirement[C], ...], case: C) -> list[Refusal]:
-    """The refusals `case` gets of `requirements`, in their order."""
-    return [refusal for each in requirements if (refusal := each.check(case)) is not None]
 
 
 def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:

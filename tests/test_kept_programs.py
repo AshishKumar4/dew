@@ -165,3 +165,63 @@ def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
     digests = [program_digest(each) for each in lowered]
     assert digests[0] != digests[1] and digests[0] == digests[2]
 
+
+
+SERVED_KEPT = """
+import json
+import sys
+
+import jax
+import numpy as np
+
+from dew.nn.kernels.options import owned_program
+from dew.telemetry.compiles import Compiles
+from dew.training.ahead import kept, keeping
+
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+# The persistent cache's reads: each program served from it, and each it had none of.
+events = []
+jax.monitoring.register_event_listener(lambda event, **_: events.append(event))
+
+
+def mixed(x):
+    return jax.numpy.tanh(x @ x.T) * 2.0 + 1.0
+
+
+drawn = np.arange(64 * 64, dtype=np.float32).reshape(64, 64) / 4096
+mode, path = sys.argv[1], sys.argv[2]
+with Compiles(None) as compiles:
+    if mode == "cache":
+        out = owned_program(mixed)(drawn)
+    elif mode == "keep":
+        with keeping() as programs:
+            out = owned_program(mixed)(drawn)
+        programs.save(path)
+    else:
+        with kept(path):
+            out = owned_program(mixed)(drawn)
+print(json.dumps({"ok": bool(np.allclose(np.asarray(out), np.tanh(drawn @ drawn.T) * 2.0 + 1.0, atol=1e-5)),
+                  "hits": sum(event == "/jax/compilation_cache/cache_hits" for event in events),
+                  "misses": sum(event == "/jax/compilation_cache/cache_misses" for event in events),
+                  "compiled": len(compiles.seconds)}))
+"""
+"""A CPU program, in a process of its own sharing one cache: compiled into the persistent cache (`cache`),
+kept by `keeping` and saved to `path` (`keep`), or run from the file (`run`); whether it answered, how many
+programs its cache served and had none of, and how many it compiled (`Compiles`)."""
+
+
+def test_a_cpu_process_keeps_a_program_its_cache_serves_and_another_runs_it_compiling_nothing(tmp_path):
+    """A block keeping its programs (`ahead.keeping`) reads JAX's persistent cache on a CPU as on a GPU: a
+    program the cache serves is kept and saved whole, its kernels among it, and a third process handed the
+    file runs it, answering as it compiled, and compiling nothing (row 20835: a CPU's served executable lost
+    its kernels before JAX 0.12.2.post53, so a CPU block compiled each again, by the process's default
+    backend, not the program's devices)."""
+    from process_support import fresh
+
+    path = str(tmp_path / "served.dew-aot")
+    assert fresh(SERVED_KEPT, "cache", path, cache_dir=tmp_path / "cache", platforms="cpu")["ok"]
+    keep = fresh(SERVED_KEPT, "keep", path, cache_dir=tmp_path / "cache", platforms="cpu")
+    run = fresh(SERVED_KEPT, "run", path, cache_dir=tmp_path / "other", platforms="cpu")
+    assert keep["ok"] and keep["hits"] and not keep["misses"], keep
+    assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run

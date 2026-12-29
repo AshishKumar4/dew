@@ -11,6 +11,7 @@ B300, Rime leaves to XLA as it compiles, unless the call names Rime. The product
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable
@@ -644,12 +645,20 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
                        derived=derived or gradient, explicit=named)
 
 
+def route_scope(selected: generation.Route | None):
+    """Bind a reused route's forced product choice so stage admission, selection, and XLA passthrough
+    emission honor `selected.forced` identically to `generation.chosen`."""
+    if selected is None or selected.forced is None:
+        return contextlib.nullcontext()
+    return generation.chosen(grouped_matmul=selected.forced)
+
+
 def _with_selected_pin(case: GroupedCase, selected: generation.Route | None) -> GroupedCase:
-    """Carry a reused `Route.forced == 'rime'` pin onto `case` so planning and emission stay explicit
-    even outside the `generation.chosen` scope where `selected` was resolved."""
-    if selected is not None and selected.forced == RIME.name and not case.explicit:
-        return dataclasses.replace(case, explicit=True)
-    return case
+    """Carry a reused `Route.forced` explicit flag onto `case` without rewriting stage requirements."""
+    if selected is None or selected.forced is None:
+        return case
+    explicit = selected.forced == RIME.name
+    return dataclasses.replace(case, explicit=explicit) if case.explicit != explicit else case
 
 
 def row_programs(case: GroupedCase, rows: int, *,
@@ -657,11 +666,12 @@ def row_programs(case: GroupedCase, rows: int, *,
     """Translate hooks on the logical product, then plan each shard at its own row count.
     Both the probe and the launch run the same program. A named kernel's refusal carries
     the reason for the shard, where the launch would actually run."""
-    case = _with_selected_pin(case, selected)
-    with _cache.trial():
-        logical = dataclasses.replace(case, extents=(rows, *case.extents[1:]))
-        local = dataclasses.replace(case, bound=logical.programs)
-        return local.programs if _chosen(local, selected=selected).kernel == RIME.name else None
+    with route_scope(selected):
+        case = _with_selected_pin(case, selected)
+        with _cache.trial():
+            logical = dataclasses.replace(case, extents=(rows, *case.extents[1:]))
+            local = dataclasses.replace(case, bound=logical.programs)
+            return local.programs if _chosen(local, selected=selected).kernel == RIME.name else None
 
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
@@ -669,9 +679,11 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
              derived: bool = False, bound: HookPrograms | None = None):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
     (`case_launch`, its case made here)."""
-    case = grouped_case(launches, arguments, options, product=product, whole=whole, stages=stages,
-                        derived=derived)
-    return case_launch(case if bound is None else dataclasses.replace(case, bound=bound), selected=selected)
+    with route_scope(selected):
+        case = grouped_case(launches, arguments, options, product=product, whole=whole, stages=stages,
+                            derived=derived)
+        return case_launch(case if bound is None else dataclasses.replace(case, bound=bound),
+                           selected=selected)
 
 
 def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
@@ -679,16 +691,17 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
     where it takes the call, `APART` where a paired call's products run apart, or None where XLA's program
     takes it. `selected`, the route a caller's own selection of this call found unreported (a reverse pass's
     one launch for several products), taken and reported as it is, the call selected once (row 8735)."""
-    case = _with_selected_pin(case, selected)
-    route = generation.published(_chosen(case, selected=selected))
-    if route.kernel == APART.name:
-        return APART
-    if route.kernel == RIME.name:
-        # The selector chose Rime's GEMMs only where its plan takes the call (the `rime` need).
-        admitted = case.rime
-        assert isinstance(admitted, RimeLaunch), admitted
-        return functools.partial(admitted.launch, *admitted.operands)
-    return None
+    with route_scope(selected):
+        case = _with_selected_pin(case, selected)
+        route = generation.published(_chosen(case, selected=selected))
+        if route.kernel == APART.name:
+            return APART
+        if route.kernel == RIME.name:
+            # The selector chose Rime's GEMMs only where its plan takes the call (the `rime` need).
+            admitted = case.rime
+            assert isinstance(admitted, RimeLaunch), admitted
+            return functools.partial(admitted.launch, *admitted.operands)
+        return None
 
 
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
@@ -701,7 +714,7 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
     if selected is None or (selected.kernel == RIME.name and RIME.refused(case) is not None):
         selected = selection.decided(GROUPED, case, named=None if selected is None else selected.forced)
     stage = next(iter(case.required), None)
-    if stage is None or selected.kernel == RIME.name or selected.forced == XLA.name or generation.draws():
+    if stage is None or selected.kernel == RIME.name or generation.draws():
         return selected
     reason = selected.refusal or selection.Refusal(
         'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)

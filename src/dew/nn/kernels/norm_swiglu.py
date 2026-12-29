@@ -32,36 +32,42 @@ import numpy as np
 from jax.custom_derivatives import SymbolicZero
 
 from dew._rime import composites, rows_dispatch as _rime_rows
+from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 
 from ..precision import declares_fp32_products, exact_float32
 from ..sharding import (
-    automatic_axes,
     excess_axes,
     explicit_spec,
     manual_map,
     on_shards,
     reduced_by,
     spec_partitions,
+    split_axes,
     summed_to,
     typed_mesh,
     widened_whole,
 )
 from . import generation
 from .generation import INHERENT, Choice
-from .row_maps import shard_spec, whole_rows
+from .row_maps import mesh_anchor, shard_spec, whole_rows
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select
 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
 
-def _selected[C](op: Op[C], case: C, implementation: str) -> str:
-    """The kernel `op` runs for `case`, reported as the target's route (`selection.select`): the one a
-    per-call `implementation` names, as the call's preference, a refused one handing the call to XLA
-    with its refusal; for 'auto', the one `chosen` names, else the target's preference."""
+def _routed[C](op: Op[C], case: C, implementation: str) -> generation.Route:
+    """The route `op` runs `case` by, reported as the target's (`selection.select`): the kernel a per-call
+    `implementation` names, as the call's preference, a refused one handing the call to XLA with its
+    refusal; for 'auto', the one `chosen` names, else the target's preference."""
     named(op, implementation)
     preference = {'auto': (), 'xla': ('xla',)}.get(implementation, (implementation, 'xla'))
-    return select(op, case, preference=preference).kernel
+    return select(op, case, preference=preference)
+
+
+def _selected[C](op: Op[C], case: C, implementation: str) -> str:
+    """The kernel `op` runs for `case` (`_routed`)."""
+    return _routed(op, case, implementation).kernel
 
 
 def named(op: Op, implementation: str) -> str:
@@ -103,10 +109,9 @@ def _dtype_requirements[C: _Typed](name: str, case_type: type[C]) -> tuple[Requi
 def rows_placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh `spec` places them (`shard_spec`
     or `_packed_specs`), each map's shard its whole rows however the mesh splits them (`whole_rows`). Its mesh
-    the context's, else the one its first operand's type places it on (`sharding.typed_mesh`), as its launch
-    maps it (row 17924)."""
-    with typed_mesh(operands[0]):
-        return not automatic_axes() or spec is not None
+    the context's, else the one an Explicit operand's type places it on (`sharding.typed_mesh`, row 17924)."""
+    with typed_mesh(mesh_anchor(*operands)):
+        return not split_axes(*operands) or spec is not None
 
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
@@ -144,10 +149,12 @@ def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: in
     17924); its rows and outputs `reduced` as its rows' types all are, on the map and placed back alike
     (`sharding.reduced_by`, rows 17929 and 17979), its public dispatch taking partial sums
     (`sharding.sums_first`)."""
-    with typed_mesh(operands[0]):
-        if not automatic_axes():
+    with typed_mesh(mesh_anchor(*operands)):
+        if not split_axes(*operands):
             return local(*operands)
-        first, entries, placed = whole_rows(operands[0], axes, whole)
+        peers = tuple((op, 0) for pos, op in enumerate(operands[1:], start=1)
+                      if op is not None and not replicated[pos])
+        first, entries, placed = whole_rows(operands[0], axes, whole, *operands[1:], peers=peers)
         kept = whole if kept is None else kept
         weights = {index for index, replicated in enumerate(replicated) if replicated}
         reduced = reduced_by(*(operand for index, operand in enumerate(operands) if index not in weights))
@@ -170,8 +177,8 @@ def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: in
         return jax.tree.map(lambda each: jax.sharding.reshard(each, back(kept)), outputs)
 
 
-def _norm_whole(x, scale, inject) -> int:
-    """The last dimensions of a norm's rows `x` each shard holds whole (`_per_shard`'s `whole`): its
+def _norm_whole(scale, inject) -> int:
+    """The last dimensions of a norm's rows each shard holds whole (`_per_shard`'s `whole`): its
     features; a periodic weight's rows too, each period of rows whole on a shard, its residues the weight's
     rows; an injected branch's groups, each shard's branch a row of its whole groups."""
     return 2 if inject is not None else 1 if scale is None else max(1, scale.ndim)
@@ -253,7 +260,10 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
             x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
-        placed=rows_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
+        placed=rows_placed((x, scale, branch, gate, inject),
+                           shard_spec(axes, x, scale, branch, gate, inject,
+                                      peers=tuple((op, 0) for op in (branch, gate, inject)
+                                                  if op is not None))),
         fp32_statistics=fp32_statistics, activation=activation,
         collapsed=collapsed,
         static_epsilon=not dynamic_eps or dynamic_total,
@@ -368,20 +378,24 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, b
 def supplied_total_refused(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
                            dynamic_epsilon: bool = False) -> Refusal | None:
     """Why the norm's resolved kernel reads no sum of squares a GEMM supplies, None where Rime's launch reads
-    it (`has_total`), its first pass skipped. A norm named onto a launch that does not take it answers with
-    that refusal, its code and row kept and its norm named: the choice asking is another's
-    (`fused_gemm.StoredLaunch`), and the norm's own call raises its refusal."""
+    it (`has_total`), its first pass skipped. Where that launch refuses the norm, whether its call falls back
+    to XLA or, `chosen`, raises, the answer is that refusal, its code and row kept: the choice asking is
+    another's (`fused_gemm.StoredLaunch`)."""
     unread = Refusal('consumer', "the norm after the projection reads no supplied sum of squares")
     explicit = generation.kernel_named(Choice.RMS_NORM)
     if (implementation if explicit is None else explicit) not in ('auto', RIME_NORM.name):
         return unread
     eps = jax.ShapeDtypeStruct((), jnp.float32) if dynamic_epsilon else None
+    case = norm_case(x, scale, dtype, None, fp32_statistics=fp32_statistics, supplied_total=True, epsilon=eps)
     try:
-        kernel = rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True,
-                            epsilon=eps)
+        route = _routed(NORM, case, implementation)
     except KernelRefused as refused:
-        return dataclasses.replace(refused.first, detail=str(refused))
-    return None if kernel == RIME_NORM.name else unread
+        found = refused.first
+    else:
+        if route.kernel == RIME_NORM.name:
+            return None
+        found = route.refusal
+    return unread if found is None else dataclasses.replace(found, detail=f"{unread.detail}: {found.detail}")
 
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
@@ -448,7 +462,8 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     shape_fits = gate.shape == up.shape and bool(gate.shape) and gate.size > 0
     rows = (math.prod(gate.shape[:-1]), gate.shape[-1]) if shape_fits else None
     case = SwigluCase(dtypes=dts, shape_fits=shape_fits,
-                      placed=rows_placed((gate, up), shard_spec(axes, gate)), packed=False,
+                      placed=rows_placed((gate, up), shard_spec(axes, gate, up, peers=((up, 0),))),
+                      packed=False,
                       launch=None if rows is None else composites.launch(
                           _swiglu_launches, *(jax.ShapeDtypeStruct(rows, each) for each in dts)))
     return _selected(SWIGLU, case, implementation)
@@ -628,7 +643,7 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                            meaning=_Stored(portable, norm, len(operands) - 1)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
-                      _norm_whole(x, scale, inject))
+                      _norm_whole(scale, inject))
 
 
 def collapsed_weights(streams, pre):
@@ -744,7 +759,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
         local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=dyn_meaning),
                      _realized(dyn_forward, _typed(dyn_backward, parameters=2 if eps_whole else 1)))
         whole_flags = (False, False, eps_whole, True) if has_side else (False, eps_whole, True)
-        return _per_shard(local, axes, operands, whole_flags, _norm_whole(x, scale, None))
+        return _per_shard(local, axes, operands, whole_flags, _norm_whole(scale, None))
 
     operands = (x, total, scale) if projected else (x, scale) if gate is None else (x, gate, scale)
 
@@ -769,7 +784,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
-                      _norm_whole(x, scale, None))
+                      _norm_whole(scale, None))
 
 
 def swiglu(gate, up, portable, *, axes=None, implementation=None):
@@ -826,7 +841,7 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
     with typed_mesh(gate_up):
-        if not automatic_axes():
+        if not split_axes(gate_up):
             return local(gate_up)
         if specs is None:
             raise ValueError("a mesh splits the packed SwiGLU's operands without named logical axes or an "
@@ -948,7 +963,9 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
                   and rate.shape == (*rows, size) and total.shape == lanes.shape[1:])
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
                      shape_fits=shape_fits,
-                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)), size=size,
+                     placed=rows_placed((total, lanes, mixing, rate),
+                                        shard_spec(axes, total, lanes, mixing, rate,
+                                                   peers=((lanes, 1), (mixing, 0), (rate, 0)))), size=size,
                      launch=(composites.launch(_blend_launches, lanes, mixing, rate, total) if shape_fits
                              else None))
     return _selected(MEMORY_BLEND, case, implementation)
@@ -991,16 +1008,26 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
-    with typed_mesh(total):
-        if not automatic_axes():
+    with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
+        if not split_axes(lanes, mixing, rate, total):
             return local(lanes, mixing, rate, total)
-        # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them),
-        # the lanes' own axis and the features whole; the blend placed back as its lanes were given.
-        # Every operand a token's own, the map and the blend placed back `reduced` as they all are.
+        # Each operand placed by the joint row placement across `total`, `lanes` (row dims at offset 1),
+        # `mixing`, and `rate`, keeping the lanes axis and features whole with zero full-lane gather.
         P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(lanes, mixing, rate, total))
-        total, leading, _ = whole_rows(total, axes, 1)
+        total, leading, joint_total = whole_rows(total, axes, 1, lanes, mixing, rate,
+                                                 peers=((lanes, 1), (mixing, 0), (rate, 0)))
         specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
         blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
     placed = explicit_spec(lanes)
-    return blended if placed is None else jax.sharding.reshard(blended, jax.sharding.NamedSharding(
-        placed.mesh, placed.spec.update(reduced=specs[0].reduced)))
+    anchor = joint_total if joint_total is not None else placed
+    if anchor is None:
+        return blended
+    mesh = anchor.mesh
+    joint_parts = ((None,) * total.ndim if joint_total is None
+                   else spec_partitions(joint_total.spec, total.ndim))
+    lanes_lead = None if placed is None else spec_partitions(placed.spec, lanes.ndim)[0]
+    used_joint = spec_axes(jax.sharding.PartitionSpec(*joint_parts))
+    stream_axis = None if set(mesh_axes(lanes_lead)) & used_joint else lanes_lead
+    target_spec = jax.sharding.PartitionSpec(stream_axis, *joint_parts, reduced=specs[0].reduced)
+    return blended if target_spec == specs[0] else jax.sharding.reshard(
+        blended, jax.sharding.NamedSharding(mesh, target_spec))

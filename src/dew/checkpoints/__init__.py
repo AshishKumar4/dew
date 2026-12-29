@@ -406,7 +406,7 @@ def _read(want, dtype) -> ocp.ArrayRestoreArgs:
     if want is None or jax.dtypes.canonicalize_dtype(dtype) != np.dtype(dtype):
         return ocp.ArrayRestoreArgs(restore_type=np.ndarray)
     if isinstance(want, BankRows):
-        return RowsRestore.of(want, dtype)
+        return RowsRestore(dtype=dtype, bank=want)
     return ocp.ArrayRestoreArgs(sharding=getattr(want, 'sharding', None), dtype=dtype,
                                 global_shape=getattr(want, 'shape', None), strict=False)
 
@@ -431,7 +431,7 @@ def _placed(tree, template, keys: Mapping[str, str]):
             return _keyed(leaf, want, keys)
         if leaf is want or isinstance(want, BankRows) or (
                 isinstance(leaf, jax.Array) and leaf.dtype == want.dtype):
-            return leaf  # A staged bank as it is read: its rows are cast and laid by `rows_of`.
+            return leaf  # A bank as it is read: its rows are cast and laid by `rows_of`.
         sharding = getattr(want, 'sharding', None)
         if isinstance(leaf, np.ndarray) and sharding is not None:
             # A host leaf cast on the host and put where it is wanted, no other device holding it on the way.
@@ -1659,16 +1659,15 @@ class Checkpoints:
                 template = None if template is None else asked(template, legacy)
                 # A template may ask for part of the collection, one layer of a frozen base, say; the part is
                 # read through the same partial restore a step's own leaves take, and only a whole read can
-                # check the content against the digest the step recorded, a bank's by its stages' rows.
+                # check the content against the digest the step recorded, a bank's by its every row.
                 # By paths, as Orbax's metadata lists a tuple's elements (`ocp.tree.serialize_tree`).
-                whole, written, banks = True, stored, {}
+                whole, written = True, stored
                 if template is not None:
                     requested, source = ocp.tree.to_flat_dict(template), ocp.tree.to_flat_dict(stored)
                     _refuse_lacking({"/".join(key) for key in requested.keys() - source.keys()},
                                      f"{path} ({name})")
-                    whole = requested.keys() == source.keys()
-                    banks = {key: want for key, want in requested.items()
-                             if isinstance(want, BankRows) and not on_host}
+                    whole = requested.keys() == source.keys() and (on_host or all(
+                        want.whole for want in requested.values() if isinstance(want, BankRows)))
                     check_packed(template, custom, root=(*owner, name))
                     with HeldRows.read().under((name,)).reading():
                         _refuse_reshaped(template, stored, f"{path} ({name})")
@@ -1685,7 +1684,7 @@ class Checkpoints:
                     before = tree if paths is not None or template is None else digest_records(tree, written)
                     direct = template is None or on_host or not tables.entries
                     recorded = tables.source if direct and tables.source is not None else tables
-                    found = _digest(before, recorded, paths=paths, banks=banks)
+                    found = _digest(before, recorded, paths=paths)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")

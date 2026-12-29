@@ -23,7 +23,7 @@ from jax import lax
 
 from dew.mesh import LogicalAxes
 from dew.nn.dropout import kept
-from dew.nn.expert_routes import Gathered, Groups, _landed, _rows_at
+from dew.nn.expert_routes import Gathered, Groups, _landed, _rows_at, exchanged
 from dew.nn.sharding import LOW_RANK_FACTORS, factor_axes
 
 type Product = Callable[..., jax.Array]
@@ -31,13 +31,18 @@ type Product = Callable[..., jax.Array]
 count each group's, each output row at its slot where `scatter` is given."""
 
 
-def bank_axes(kernel: LogicalAxes, factor: str, ndim: int, *, whole: bool) -> LogicalAxes:
+def bank_axes(kernel: LogicalAxes, factor: str, ndim: int, *, whole: bool,
+              grouped: bool = False) -> LogicalAxes:
     """The logical axes of a bank's low-rank `factor` of `ndim` dimensions under its kernel's `kernel`
-    (`factor_axes`), () under a kernel that names none: of its every expert where `whole`, else of some
-    alone, a batch no mesh splits, as a set's variants after them are."""
+    (`factor_axes`), () under a kernel that names none: of its every expert where `whole`; when `grouped`
+    (shared factors across contiguous expert blocks, `group_size > 1`), kept replicated `('groups', None,
+    None)` so FSDP does not all-gather small grouped factor banks before local slicing; else of some experts
+    alone (`'groups'` leading axis)."""
     axes = factor_axes(kernel, factor, 3, batch=1)
     if not axes:
         return ()
+    if grouped:
+        return ('groups', *('groups',) * (ndim - 3), None, None)
     return (axes[0] if whole else 'groups', *('groups',) * (ndim - 3), *axes[1:])
 
 
@@ -51,6 +56,9 @@ class LowRankSite:
     scale: float | tuple[float, ...]
     rate: float = 0.0
     groups: Groups | None = None
+    group_size: int = 1
+    """Contiguous experts sharing each adapter pair (`LoRA.expert_groups`): 1 for per-expert LoRA,
+    `num_experts // expert_groups` for grouped expert LoRA."""
 
     def bound(self, held: Iterator[jax.Array]) -> LowRank:
         """The update over its next leaves of the dispatch's parameters (`LowRank.leaves`)."""
@@ -75,9 +83,11 @@ class LowRank:
 
     def axes(self, kernel: LogicalAxes | None) -> tuple[LogicalAxes, ...]:
         """Each of `leaves`' logical axes under a bank declared `kernel`: each factor the bank's on its side
-        of the rank (`factor_axes`), its variants and some experts' alone (`LowRankSite.groups`) axes no mesh
-        splits, the key whole."""
-        a, b = (bank_axes(kernel or (), factor, leaf.ndim, whole=self.site.groups is None)
+        of the rank (`factor_axes`), grouped shared factors (`group_size > 1`) replicated whole to avoid
+        per-layer FSDP factor gathers, and subset/variant axes unsharded, the key whole."""
+        grouped = self.site.group_size > 1
+        whole = self.site.groups is None and not grouped
+        a, b = (bank_axes(kernel or (), factor, leaf.ndim, whole=whole, grouped=grouped)
                 for factor, leaf in zip(LOW_RANK_FACTORS, (self.a, self.b), strict=True))
         return (a, b) if self.key is None else (a, b, ())
 
@@ -91,16 +101,21 @@ class LowRank:
         """The update over a dispatch of `groups` alone, one of `ids` a group, of whose dispatch the caller
         holds `own` groups: their factors where this holds them, None where it holds none of theirs."""
         held = self.site.groups
+        group_size = self.site.group_size
         reached = [at for at, group in enumerate(groups.ids) if held is None or group in held.ids]
         if not reached:
             return None
-        rows = (groups.local(own)[0] if held is None else
-                jnp.asarray([held.ids.index(groups.ids[at]) for at in reached], jnp.int32))
+        if group_size > 1:
+            rows = jnp.asarray([groups.ids[at] // group_size for at in reached], jnp.int32)
+        else:
+            rows = (groups.local(own)[0] if held is None else
+                    jnp.asarray([held.ids.index(groups.ids[at]) for at in reached], jnp.int32))
         scale = self.site.scale
         site = LowRankSite(
             tuple(scale[group % len(scale)] for group in groups.ids) if isinstance(scale, tuple) else scale,
             self.site.rate,
-            None if len(reached) == len(groups.ids) else Groups(tuple(reached), len(groups.ids)))
+            None if len(reached) == len(groups.ids) else Groups(tuple(reached), len(groups.ids)),
+            group_size=1)
         a, b = self.banks
         return LowRank(site, a[rows], b[rows], self.key)
 
@@ -110,7 +125,8 @@ class LowRank:
         the update of the same rows added, each output row where `scatter` places the product's (a
         permutation of its rows: a combine into their tokens sums the updated rows after,
         `moe.adapted_rows`). An update of some groups alone multiplies their rows alone, every other row's
-        delta zero (a product's row past its groups)."""
+        delta zero (a product's row past its groups). Under grouped expert LoRA (`group_size > 1`), contiguous
+        expert counts collapse into group counts with zero row permutation."""
         rows = x if self.key is None else self._dropped(x, self.key)
         (a, b), landed = self.banks, scatter
         counts = sizes
@@ -118,6 +134,28 @@ class LowRank:
             count = (rows.rows if isinstance(rows, Gathered) else out).shape[0]
             order, counts = self.site.groups.parted(sizes, count)[1]
             rows, landed = _rows_at(rows, order), order if scatter is None else scatter[order]
+        elif self.site.group_size > 1:
+            group_size = self.site.group_size
+            own = sizes.shape[0]
+            axes = exchanged()
+            first_local = jnp.int32(0) if not axes else jax.lax.axis_index(axes) * own
+            total_groups = a.shape[0]
+            if own % group_size == 0:
+                k = own // group_size
+                g0 = first_local // group_size
+                counts = sizes.reshape(k, group_size).sum(axis=1)
+            elif group_size % own == 0:
+                k = 1
+                g0 = first_local // group_size
+                counts = jnp.sum(sizes, keepdims=True)
+            else:
+                k = min(total_groups, (own - 1) // group_size + 2)
+                g0 = jnp.minimum(first_local // group_size, total_groups - k)
+                rel_g = (first_local + jnp.arange(own, dtype=jnp.int32)) // group_size - g0
+                counts = jnp.zeros((k,), sizes.dtype).at[rel_g].add(sizes)
+            if k < total_groups:
+                a = jax.lax.dynamic_slice_in_dim(a, g0, k, axis=0)
+                b = jax.lax.dynamic_slice_in_dim(b, g0, k, axis=0)
         delta = product(product(rows, a, counts), b, counts, landed)
         return out + (self._scale(delta, sizes, scatter) * delta).astype(out.dtype)
 

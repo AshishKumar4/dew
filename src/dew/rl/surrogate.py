@@ -431,8 +431,7 @@ def gmpo_terms(log_probs: jax.Array, old_log_probs: jax.Array, advantages: jax.A
     return terms, aux
 
 
-def reinforce_terms(log_probs: jax.Array, advantages: jax.Array,
-                    mask: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
+def reinforce_terms(log_probs: jax.Array, advantages: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
     """REINFORCE's per-token terms, `-A * log pi`, with no ratio to the sampler's policy: RLOO's
     estimator (arXiv:2402.14740, equation 6) on each token's log-likelihood, a constant reduction of
     one token summing them into the sequence's."""

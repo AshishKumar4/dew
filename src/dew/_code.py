@@ -102,11 +102,20 @@ REVIEWED = {
         "a module already imported, by its name or a record-named class's: whether it is, or its namespace, "
         "which a class's annotations are evaluated among, as `dew.registry:imported:module`"),
     **dict.fromkeys((
+        "dew._annotations:<module>:sys.modules", "dew._annotations:<module>:importlib.import_module",
+        "dew._annotations:<module>:__import__"),
+        "what finds a module by name, held to compare what a step's code names with, never looked up here"),
+    "dew._annotations:_global:getattr(builtins, name)":
+        "one of Python's builtins by the name the code a statement reads loads it by (`dew._annotations`)",
+    **dict.fromkeys((
+        "dew._annotations:_called:sys.modules", "dew._annotations:_readers:sys.modules",
+        "dew._annotations:_stepped:sys.modules",
         "dew._cache:unintercepted:sys.modules", "dew._devices:_seen:sys.modules",
         "dew._devices:backend_open:sys.modules", "dew._devices:flags_hold:sys.modules",
         "dew._code:_tied:sys.modules",
         "dew._sources:file_of:sys.modules", "dew._sources:function_reads:sys.modules",
-        "dew._sources:generated_fields:sys.modules", "dew._sources:own_source:sys.modules",
+        "dew._sources:generated_fields:sys.modules", "dew._sources:own_import:sys.modules",
+        "dew._sources:own_source:sys.modules",
         "dew._sources:recorded:sys.modules", "dew._sources:source_file:sys.modules",
         "dew._stated:_coded:sys.modules", "dew._stated:_converter:sys.modules",
         "dew._stated:_named:sys.modules", "dew._stated:_record_fields:sys.modules",

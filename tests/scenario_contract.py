@@ -295,12 +295,15 @@ def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root:
     save a step's cadence makes in place of a stop's. The run pauses before its end, and resumed ends at the
     uninterrupted run's step holding everything its final checkpoint holds (`checkpointed`), bit for bit; and
     its process, to its end (its final validation and checkpoint too), compiles no program the runs before it
-    did not: it writes nothing to the cache (`written`), and found programs there. A checkpoint that holds an
-    average (`TrainState.ema`) restores it from its difference to the weights, a program the save that wrote
-    it compiles (`dew.checkpoints._state_trees.decoded_ahead`): the run resumed a second time from the same
-    pause, its own copy of the paused run in a fresh process beside the first, is held alike, both against
-    the cache the runs before them left, and each ends where the uninterrupted run ends. The uninterrupted
-    run's directory, which a claim of `prepared`'s trained run reads after (a sampling's,
+    did not: it writes nothing to the cache (`written`), and found programs there. One resumed in a copy of
+    its directory is another run by its name, and writes the step it took, alone, for its own next process
+    (`dew.training.kept_steps`), which compiles none. A checkpoint that holds an average (`TrainState.ema`)
+    restores it from its difference to the weights, a program the save that wrote it compiles
+    (`dew.checkpoints._state_trees.decoded_ahead`): the run resumed a second time from the same pause, its
+    own copy of the paused run in a fresh process beside the first, is held alike, each against its own copy
+    of the cache the runs before them left, so what each writes is told apart, and each ends where the
+    uninterrupted run ends. The uninterrupted run's directory, which a claim of `prepared`'s trained run
+    reads after (a sampling's,
     `assert_samples_from_its_cached_programs`). The resumed run's process starts beside the runs it resumes
     (`Recorded.process`), its imports run while they train, as the paused run's do while the uninterrupted
     run trains."""
@@ -317,15 +320,16 @@ def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root:
         end = Checkpoints(str(whole)).latest
         assert end is not None and 0 < Checkpoints(str(paused)).latest < end
         if Checkpoints(str(paused)).stored().get("ema") is not None:
-            again = dataclasses.replace(resumed_phase, name=f"{resumed_phase.name}-again")
+            again = dataclasses.replace(resumed_phase, name=f"{resumed_phase.name}-again",
+                                        cache=f"{cache}-again")
             shutil.copytree(paused, paused.with_name(again.name))
+            shutil.copytree(cache, str(again.cache))
             resumes.append((again, processes.enter_context(prepared.process())))
         held = checkpointed(whole)
-        before = written(cache)
+        before = written(cache)  # The second resume's copy of it holds the same.
         # Side by side, as the uninterrupted and paused runs are: each its own copy of the paused run.
         with concurrent.futures.ThreadPoolExecutor(len(resumes)) as pool:
             finished = list(pool.map(lambda resume: prepared.trained(*resume), resumes))
-    compiled = written(cache) - before
     for (phase, _), (resumed, counts) in zip(resumes, finished, strict=True):
         assert Checkpoints(str(resumed)).latest == end, phase.name
         ran = checkpointed(resumed)
@@ -336,8 +340,12 @@ def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root:
         # cache holds writes no new file (its LRU leaves the key as it is) but counts a miss.
         missed, hit = counts["train/cache_misses"], counts["train/cache_hits"]
         assert missed == 0 and hit > 0, (phase.name, counts)
-    # Nothing written after the last logged step either, which its counts do not reach.
-    assert not compiled, sorted(compiled)
+        # Nothing written after the last logged step either, which its counts do not reach, but the step a run
+        # resumed in a copy of the directory, another by its name, keeps for its own next process.
+        copied = not pauses or phase is not resumed_phase
+        compiled = {path for path in written(Path(str(phase.cache))) - before
+                    if not (copied and Path(path).name.startswith(("dew-step-", "dew-start-")))}
+        assert not compiled, (phase.name, sorted(compiled))
     return whole
 
 

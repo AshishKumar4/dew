@@ -84,9 +84,8 @@ def _interleaved(terms: tuple[jax.Array, ...], per: int) -> jax.Array:
 def _restored(codes: jax.Array, scales: jax.Array) -> jax.Array:
     """The values a term's `codes` and scale bytes stand for (each code times its block's E4M3 scale),
     blocked along the last axis: what the next term codes the rest of (`bits.nvfp4_slices`' `restore`)."""
-    shifts = jax.lax.broadcasted_iota(jnp.uint32, (*codes.shape, 2), codes.ndim) * jnp.uint32(4)
-    nibbles = (codes.astype(jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
-    blocks = bits.decoded(nibbles.reshape(*codes.shape[:-1], -1, NVFP4.depth), bits.E2M1)
+    nibbles = bits.unpacked(codes, bits.E2M1).reshape(*codes.shape[:-1], -1, NVFP4.depth)
+    blocks = bits.decoded(nibbles, bits.E2M1)
     return (blocks * bits.scales_decoded(scales)[..., None]).reshape(*codes.shape[:-1], -1)
 
 
