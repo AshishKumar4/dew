@@ -1370,6 +1370,81 @@ def test_an_exchange_that_may_overflow_holds_across_its_layers_what_one_that_can
     assert overflowing < 1.25 * bounded, (overflowing, bounded)
 
 
+def test_an_overflowing_exchanges_rounds_add_their_kernel_gradients_as_rimes_launch_forms_them():
+    """An expert exchange whose routing may overflow (`expert_exchange.overflow_rounds`: no capacity, a
+    device's every slot one shard's) over four B300s (sm103, compile-only), its experts' bf16 banks each a
+    grouped product of Rime's (`gemm.gemm`), its step's gradient lowered: each round's kernel gradient
+    (`rime.grouped_tgmm`) is formed in fp32 over its bank's widened value (`copies.WideCopy`) and added into
+    the rounds' sum as it is made, no 16-bit gradient widened after it nor a barrier between them
+    (`derivatives.deferred_gradient_barrier`), so Rime's launch accumulates into the sum in place."""
+    from jax.extend.mlir import ir
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.nn.moe import _exchange_shard
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
+
+    shards, count, top_k, width, features, experts = 4, 128, 8, 256, 256, 16
+
+    def project(rows, sizes, ids, banks):
+        up, down = banks
+        hidden = jax.nn.relu(gemm.gemm(rows, up, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16))
+        return gemm.gemm(hidden, down, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16), ()
+
+    def exchanged(x, indices, ups, downs):
+        out = _exchange_shard(project, x, indices, (ups, downs), None, num_experts=experts, axes=("expert",),
+                              output_dtype=x.dtype, capacity=None)[0]
+        return jnp.mean(out, axis=1)
+
+    mapped = jax.shard_map(exchanged, in_specs=(P("expert"),) * 4, out_specs=P("expert"))
+
+    def loss(x, indices, ups, downs):
+        return jnp.sum(jnp.square(mapped(x, indices, ups, downs).astype(jnp.float32)))
+
+    shapes = (jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16),
+              jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32),
+              jax.ShapeDtypeStruct((experts, width, features), jnp.bfloat16),
+              jax.ShapeDtypeStruct((experts, features, width), jnp.bfloat16))
+    with generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default"):
+        lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm103",
+                              Expected((("expert", shards),), (P("expert"),) * 4, frozenset()))
+        compiled = lowered.compile()
+
+    def kernel_gradient(operation):
+        if rime_launch(operation) != "rime.grouped_tgmm":
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        return (ir.StringAttr(stated["output_dtype"]).value,
+                tuple(use.owner.name for use in operation.results[0].uses))
+
+    made = reached_operations(lowered, kernel_gradient)
+    assert len(made) == 2 and set(made) == {("f32", ("stablehlo.add",))}, made
+
+    # Compiled sm103 HLO: each weight-gradient launch fuses into native in-place f32 accumulation
+    # aliasing its loop-carried f32 accumulator (zero bf16 round-trip or temp buffer).
+    module, = hlo.compiled_modules(compiled)
+    by_comp: dict[str, dict[str, hlo.Instruction]] = {}
+    for op in hlo.instructions(module):
+        by_comp.setdefault(op.computation, {})[op.name] = op
+    bank_shape = (experts // shards, width, features)
+    tgmms = [op for ops in by_comp.values() for op in ops.values()
+             if op.custom_call_target == "__rime$kernel"
+             and tuple(op.proto.shape.dimensions) == bank_shape]
+    assert len(tgmms) == 2, [(op.name, tuple(op.proto.shape.dimensions), element_type(op.proto.shape))
+                             for op in tgmms]
+    for op in tgmms:
+        assert element_type(op.proto.shape) == "f32", (op.name, element_type(op.proto.shape))
+        ops = by_comp[op.computation]
+        aliased = [ops[op.operands[a.operand_index]] for a in op.proto.output_operand_aliasing]
+        assert any(element_type(src.proto.shape) == "f32"
+                   and tuple(src.proto.shape.dimensions) == bank_shape for src in aliased), (
+            op.name, [(src.name, tuple(src.proto.shape.dimensions), element_type(src.proto.shape))
+                      for src in aliased])
+
+
 @pytest.mark.parametrize("dispatch", ["rows", "combined"])
 def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_may_take(dispatch):
     """Four layers of an expert exchange (`moe._exchange_shard`, or `moe._exchange_combined`) over eight B300s

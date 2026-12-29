@@ -474,7 +474,9 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
     none fused a recurrence gradient's sums apart from its host's compile of it (row 9609). Its CUDA runtime
     and compile-time toolkit versions from the installed CUDA plugin (`cuda_toolkit`): XLA's
     `GemmRewriter` requires runtime >= 12.0.0 to emit `__cublas$lt$matmul$f8`, and a compile-only sm90 stating
-    none (`0.0.0`) widened FP8 dots to fp16 `__cublas$lt$matmul` (rows 12983, 12984)."""
+    none (`0.0.0`) widened FP8 dots to fp16 `__cublas$lt$matmul` (rows 12983, 12984). And the cuDNN that
+    plugin loads (`dew._cache.cuda_libraries`), without which XLA plans no cuDNN attention for it ("Deviceless
+    cuDNN compilation requires cuDNN >= 9.8")."""
     generation = target.generation
     version = capability(generation)
     shared, multiprocessors = target.shared_limit, target.multiprocessors
@@ -488,9 +490,13 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
     major, minor = version
     multiprocessor = target.multiprocessor
     l2 = "" if target.l2_bytes is None else f"\n  l2_cache_size: {target.l2_bytes}"
+    from dew._cache import cuda_libraries
+
     toolkit = cuda_toolkit()
     versions = ("" if toolkit is None else
                 f'\n  runtime_version: "{toolkit}"\n  compile_time_toolkit_version: "{toolkit}"')
+    if (cudnn := dict(cuda_libraries()).get("cudnn")) is not None:
+        versions += f'\n  dnn_version: "{cudnn // 100}.{cudnn % 100}.0"'
     return f"""gpu_device_info {{
   threads_per_block_limit: {multiprocessor.block_threads}
   threads_per_warp: {multiprocessor.warp_threads}
@@ -1321,7 +1327,6 @@ def gpu_placed() -> bool:
     return assumption() is None and jax.default_backend() == 'gpu' and placed_platform() == 'gpu'
 
 
-@_fact
 @functools.cache
 def host_memory_share() -> int:
     """A CPU device's share of the memory this process can hold, in bytes (`dew._devices.host_memory_bytes`),
@@ -1333,14 +1338,13 @@ def host_memory_share() -> int:
     return host_memory_bytes() // max(1, jax.local_device_count('cpu'))
 
 
-@_fact
 def device_memory() -> int | None:
-    """The bytes one device a call is chosen for holds: the least allocator limit of the devices this
-    process places it on (`placed_devices`; `bytes_limit` as `dew._devices.device_memory` states it, what an
-    allocation fails against: an attached device's allocator under the process's memory fraction, a
-    compile-only GPU's stated memory at its share, none for one whose memory no one stated); an assumed and
-    absent accelerator's stated memory (`GpuTarget.memory`) and a CPU's share of the process's
-    (`host_memory_share`). None where the target states no capacity."""
+    """The bytes one device a call is chosen for holds, a figure to tell: a choice asks `device_holds`. It is
+    the least allocator limit of the devices this process places the call on (`placed_devices`; `bytes_limit`
+    as `dew._devices.device_memory` states it, what an allocation fails against: an attached device's
+    allocator under the process's memory fraction, a compile-only GPU's stated memory at its share, none for
+    one whose memory no one stated); an assumed and absent accelerator's stated memory (`GpuTarget.memory`)
+    and a CPU's share of the process's (`host_memory_share`). None where the target states no capacity."""
     platform = backend()
     if platform == 'cpu':
         return host_memory_share()
@@ -1360,6 +1364,16 @@ def device_memory() -> int | None:
                   if 'bytes_limit' in (stats := _devices.device_memory(device))]
         return min(limits, default=None)
     return gpu_target().memory
+
+
+@_fact
+def device_holds(size: int) -> bool:
+    """Whether `size` bytes fit the device a call is chosen for (`device_memory`), as any do where the target
+    states no capacity: the one fact a trace reads of its device's memory. How many bytes it holds is none:
+    a host whose hypervisor adds and takes memory as it is used states another figure at each start, and a
+    pool restarted there traced every kept program again though none of its choices had moved."""
+    memory = device_memory()
+    return memory is None or size <= memory
 
 
 def placed_devices() -> list:
