@@ -127,7 +127,7 @@ def _rows_dtype(B, C, channels, axes: frozenset[str]) -> np.dtype:
 def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int] | None,
           spec: P | None = None) -> SelectiveCase:
     # A forked call's walk reads its table's loads, never its documents' starts. Split as the walk's plan
-    # splits it (`_plan`), or as the rule table does inside an enclosing map.
+    # splits it (`channel_plan` of `_named`), or as the rule table does inside an enclosing map.
     tokens = channel_spec(x, dt) if spec is None else spec
     local, = shard_shapes((x,), (tokens,))
     axes = varying(x, dt, A, B, C, starts, *operands)
@@ -142,7 +142,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
     """Mamba's selective scan (`dew.nn.mixers.mamba.selective_scan`'s operands, `state` `[B, D, N]` or None)
     on the kernel its selector gives each product (`SELECTIVE`, `_per_product`): Rime's walk (`_rime_scan`)
     or `portable(x, dt, A, B, C, D, state, starts)`, the portable math, either over each shard of the walk's
-    rows and channels (`_plan`, `channel_walk`: B and C serve every channel). A forked call (`loads`,
+    rows and channels (`_named`, `channel_walk`: B and C serve every channel). A forked call (`loads`,
     `stores`, `held`, as `Chunk.loads` takes them, `state` `[B, S', D, N]` its table's given states) walks
     each document in place, taking its state up at its first token (Rime's forked walk through its tokens'
     slots, `Forked.tokens`, or the portable math's, `portable`'s `forked`); its final state is the row's
@@ -177,10 +177,10 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
         return portable(x, step, A, B, C, D, state, starts, **({} if table is None else {'forked': table}))
 
     table = () if forked is None else forked.walked
-    given = [operand for operand in (state, starts, dt_bias, *table) if operand is not None]
+    named = _named(x, dt, A, B, C, D, dt_bias, state, starts, table, forked=forked is not None)
 
     def chosen_walk():
-        plan = _plan(x, dt, A, B, C, D, dt_bias, state, starts, table, forked=forked is not None)
+        plan = channel_plan(x, dt, *named)
         rows, _, channels = plan
 
         def run(kernel, x, dt, A, B, C, D, *rest):
@@ -226,15 +226,16 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
                             *((dt_bias,) if biased else ()), state, starts, *table,
                             parameters=(2, 5, 6) if biased else (2, 5))
 
-    return on_operands_mesh(chosen_walk, x, dt, *given)
+    # On the mesh of whichever operand the plan reads an Explicit split of.
+    return on_operands_mesh(chosen_walk, *(operand for operand, _ in named))
 
 
-def _plan(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> P:
-    """The selective walk's rows and channels from every operand (`channel_plan`): the inputs and steps by
-    row, token and channel, the rates `[D, N]`, skip and step bias by channel, B and C (every channel's) by
-    row and token, the state entering by row and channel (a forked call's table of given states `[B, S', D,
-    N]` by row and channel too), the documents by row and token, and a forked call's walk tables by row:
-    the one plan its choice and either route read."""
+def _named(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> list:
+    """Each of the selective walk's operands beside its axes' walk dimensions (`channel_plan`): the inputs
+    and steps by row, token and channel, the rates `[D, N]`, skip and step bias by channel, B and C (every
+    channel's) by row and token, the state entering by row and channel (a forked call's table of given states
+    `[B, S', D, N]` by row and channel too), the documents by row and token, and a forked call's walk tables
+    by row: what its plan, its choice and either route read, and whose mesh they run on."""
     along = ("rows", "time", "channels")
     carried = ("rows", None, "channels", None) if forked else ("rows", "channels", None)
     named = [(x, along), (dt, along), (A, ("channels", None)), (B, along[:2] + (None,)),
@@ -243,7 +244,7 @@ def _plan(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> P:
              *(() if state is None else ((state, carried),)),
              *(() if starts is None else ((starts, along[:2]),)),
              *((each, ("rows",) + (None,) * (each.ndim - 1)) for each in table)]
-    return channel_plan(x, dt, *named)
+    return named
 
 
 def _forks(forked: Forked, length: int) -> jax.Array:

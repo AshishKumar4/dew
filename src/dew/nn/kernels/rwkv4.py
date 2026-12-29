@@ -115,11 +115,12 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         *_, state, dtype = _parameters(time_decay, time_first, key, value, state)
         return jnp.zeros(key.shape, dtype), state
 
+    named = _named(time_decay, time_first, key, value, state, starts)
     given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
 
     def chosen_walk():
         # One plan of rows and channels for the choice and either route (`channel_plan`).
-        plan = _plan(time_decay, time_first, key, value, state, starts)
+        plan = channel_plan(key, value, *named)
 
         def run(kernel, time_decay, time_first, key, value, state, starts):
             return _walked(_walk if kernel == 'rime' else _portable_walk, plan, time_decay, time_first, key,
@@ -129,16 +130,17 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
         return _per_product(chosen, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
 
-    return on_operands_mesh(chosen_walk, key, value, *given)
+    return on_operands_mesh(chosen_walk, *(operand for operand, _ in named))
 
 
-def _plan(time_decay, time_first, key, value, state, starts) -> P:
-    """The walk's rows and channels from every operand (`channel_plan`): keys and values by row, token and
-    channel, the decay and bonus by channel, a carry by row and channel, the documents by row and token."""
+def _named(time_decay, time_first, key, value, state, starts) -> list:
+    """Each of the walk's operands beside its axes' walk dimensions (`channel_plan`): keys and values by row,
+    token and channel, the decay and bonus by channel, a carry by row and channel, the documents by row and
+    token; what its plan reads and whose mesh it runs on."""
     along, carried = ("rows", "time", "channels"), ("rows", None, "channels")
-    return channel_plan(key, value, (key, along), (value, along), (time_decay, along[2:]),
-                        (time_first, along[2:]), *(() if state is None else ((state, carried),)),
-                        *(() if starts is None else ((starts, along[:2]),)))
+    return [(key, along), (value, along), (time_decay, along[2:]), (time_first, along[2:]),
+            *(() if state is None else ((state, carried),)),
+            *(() if starts is None else ((starts, along[:2]),))]
 
 
 def _walked(walker, plan: P, time_decay, time_first, key, value, state, starts):
@@ -164,10 +166,10 @@ def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
     walk means it (`composites.wkv4_meaning`), in at least fp32 (float64 where the inputs are): `wkv4`'s
     portable route, operands and results as its, each shard of the walk's rows and channels walked on its
     own (`_walked`) on its operands' mesh."""
-    given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
+    named = _named(time_decay, time_first, key, value, state, starts)
 
     def walked():
-        plan = _plan(time_decay, time_first, key, value, state, starts)
-        return _walked(_portable_walk, plan, time_decay, time_first, key, value, state, starts)
+        return _walked(_portable_walk, channel_plan(key, value, *named), time_decay, time_first, key, value,
+                       state, starts)
 
-    return on_operands_mesh(walked, key, value, *given)
+    return on_operands_mesh(walked, *(operand for operand, _ in named))

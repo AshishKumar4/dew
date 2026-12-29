@@ -207,10 +207,11 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
 
     given = [operand for operand in (state, starts) if operand is not None]
     along = ("rows", "time", "channels")
+    named = [(x, along), (g, along), *(() if state is None else ((state, along[::2]),)),
+             *(() if starts is None else ((starts, along[:2]),))]
 
     def chosen_walk():
-        plan = channel_plan(x, g, (x, along), (g, along), *(() if state is None else ((state, along[::2]),)),
-                            *(() if starts is None else ((starts, along[:2]),)))
+        plan = channel_plan(x, g, *named)
 
         def run(kernel, x, g, state, starts):
             native = kernel == 'rime'
@@ -228,7 +229,7 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts, spec=plan))
         return _per_product(chosen, run, x, g, state, starts, parameters=())
 
-    return on_operands_mesh(chosen_walk, x, g, *given)
+    return on_operands_mesh(chosen_walk, *(operand for operand, _ in named))
 
 
 def _rime_scan(x, g, state, starts, span_tokens: int):
