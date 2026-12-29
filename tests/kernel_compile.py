@@ -119,22 +119,13 @@ generations it was compiled for (`on`), and by where each was traced and what it
 how many on each, one named on none of them launching none there (`fused_launches.py` writes it)."""
 
 
-def _arrays(shape) -> list[str]:
-    """The element type of each array of an instruction's `shape` (`xla.ShapeProto`), a tuple's in order."""
-    from dew.telemetry import hlo
-
-    if shape.tuple_shapes:
-        return [each for part in shape.tuple_shapes for each in _arrays(part)]
-    return [hlo.element_types()[shape.element_type]]
-
-
 def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     """A compiled program's launches of Rime's GEMMs that do more than their product, by the whole name JAX
     traced each under, its module's path in it, below the function compiled (`jit(...)`, which a program's
-    wrapper names), without the scope of the composite each was planned as (`instrumentation.traced_site`),
+    wrapper names), without the scope of the composite each was planned as (`instrumentation.Launched.site`),
     and by the arrays each reads, in no order, and writes, by their types
-    (`bf16 bf16 s32 s32 -> f32`). One does more where its plan says it computes more (Rime's
-    `describe_custom_call_attributes`), or where it reads an integer array beside a grouped product's
+    (`bf16 bf16 s32 s32 -> f32`). One does more where its plan says it computes more
+    (`Launched.fused`), or where it reads an integer array beside a grouped product's
     offsets: its rows through a combine's table, which no plan says yet (row 21180; row 21170: a mixture's
     combine dropped from its down projection's derivative left every launch a plan calls fused). A scaled
     product's scales are no such array: it is a plain one, as Rime may leave to XLA. What a launch does
@@ -142,25 +133,14 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     so one that lost a part and kept another is another launch here, and one left plain is none (row 21023),
     whether its product is then XLA's or a launch of its own. A part that reads nothing (an activation), lost
     beside one that does, is the one no launch's arrays tell (row 21180)."""
-    import rime
-
-    from dew.telemetry import hlo
-    from dew.telemetry.instrumentation import traced_site
+    from dew.telemetry.instrumentation import launched_calls
 
     found: dict[str, Counter[str]] = {}
-    for module in hlo.compiled_modules(program):
-        arrays: dict[tuple[str, str], list[str]] = {}
-        for op in hlo.instructions(module):
-            written = arrays[op.computation, op.name] = _arrays(op.proto.shape)
-            if op.custom_call_target != "__rime$kernel":
-                continue
-            config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
-            fused = rime.describe_custom_call_attributes(config["attributes"])["fused"]
-            read = sorted(each for operand in op.operands for each in arrays[op.computation, operand])
-            if fused or (fused is not None and read.count("s32") > 1):
-                site = traced_site(op.proto.metadata.op_name).partition("/")[2]
-                launches = found.setdefault(site, Counter())
-                launches[f"{' '.join(read)} -> {' '.join(written)}"] += 1
+    for launch in launched_calls(program):
+        integers = launch.reads.count("s32")
+        if launch.kind == "rime" and (launch.fused or (launch.fused is not None and integers > 1)):
+            launches = found.setdefault(launch.site or "", Counter())
+            launches[f"{' '.join(sorted(launch.reads))} -> {' '.join(launch.writes)}"] += 1
     return found
 
 
