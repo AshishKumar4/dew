@@ -402,6 +402,27 @@ def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_poo
     _reads_through_its_table(step_compiled(server, target), 1024 // 16, 4, 128)
 
 
+@pytest.mark.parametrize("named", ["xla", "flash"])
+def test_a_servers_admitting_step_under_a_kernel_named_besides_rimes_takes_that_kernels_own_route(named):
+    """A server's admitting step over 16-key pages compiled for an A100 under a run naming an attention kernel
+    besides Rime's (`generation.chosen`): no Rime work list reads its pool, the call's own masked route
+    deciding the kernel, XLA's taking the step and FlashAttention-2 refused there by its own requirements of
+    the masked call."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    decoder = wide_decoder(num_heads=8, num_kv_heads=2, head_dim=64, max_seq_len=1024)
+    server = bf16_server(decoder, 4, capacity=1024, admission=1,
+                         cache=PagedKV(page_size=16, prefix_cache=False))
+    with generation.chosen(attention=named):
+        if named == "xla":
+            assert _table_reads(step_compiled(server, "sm80"), 1024 // 16) == []
+        else:
+            with pytest.raises(KernelRefused) as refused:
+                step_compiled(server, "sm80")
+            assert refused.value.kernel == "flash", refused.value
+            assert "mask" in {each.code for each in refused.value.refusals}, refused.value.refusals
+
+
 def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_stored():
     """A bf16 server's programs opened for a B300, as a server opens them (`Programs.open`), under
     `grouped_matmul="rime"`: the step that admits a prompt takes each dense matrix in the order a checkpoint

@@ -2224,8 +2224,10 @@ class CausalSelfAttention(nn.Module):
         """Whether `query` can run as one work list via `store.attend_rows` from the `sinks` it launches with
         (a head's, or each query's own by their shape; None without any), its rows by `groups` where they are
         a mixed call's pieces (`PieceTiles`), a relative bias scoring its logits over `band_width` columns."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap, sinks, groups=groups,
-                                  band_width=band_width):
+        named = chosen_attention()
+        # A kernel the run names besides Rime's runs the call's own route, which validates it.
+        if named not in ('auto', 'rime') or not store.attends_rows(
+                query, self.ctx.attn_logit_softcap, sinks, groups=groups, band_width=band_width):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
@@ -2234,7 +2236,7 @@ class CausalSelfAttention(nn.Module):
         # dense rows refuses, FlashAttention-2 where it is a GPU's dense default among them).
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,
                               force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=chosen_attention(),
+                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=named,
                               query_slots=jax.ShapeDtypeStruct(query.shape[:2], jnp.int32), planned=False)
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
