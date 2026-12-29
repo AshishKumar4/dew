@@ -61,7 +61,7 @@ class WideCopy:
 
     def read_wide(self) -> jax.Array:
         """`master` read in `copy`'s dtype differentiated directly into `master.dtype` without a barrier."""
-        return _wide_read(self.master, self.copy)
+        return compute_read(self.master, self.copy, barrier=False)
 
     def __getitem__(self, key) -> jax.Array:
         return self.__jax_array__()[key]
@@ -106,13 +106,14 @@ class WideCopy:
         return +self.__jax_array__()
 
 
-def compute_read(master: jax.Array, copy: jax.Array) -> jax.Array:
+def compute_read(master: jax.Array, copy: jax.Array, *, barrier: bool = True) -> jax.Array:
     """`master` read in `copy`'s dtype as `copy`, the cast `master.astype(copy.dtype)` a step stored ahead:
     its value the copy's bits, its derivative the cast's, the cotangent widened to the master's dtype where it
-    is read. The copy is no operand to differentiate."""
+    is read (or directly without a narrow barrier when `barrier=False`). The copy is no operand to
+    differentiate."""
     if copy.shape != master.shape:
         raise ValueError(f"a compute copy of shape {copy.shape} reads no master of shape {master.shape}")
-    return _compute_read(master, copy)
+    return (_compute_read if barrier else _wide_read)(master, copy)
 
 
 def _cast(master: jax.Array, copy: jax.Array) -> jax.Array:

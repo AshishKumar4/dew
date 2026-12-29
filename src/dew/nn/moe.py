@@ -772,6 +772,14 @@ class AcceptsMxFp8[Parameters](Protocol):
                  parameters: Parameters) -> "Projected": ...
 
 
+@runtime_checkable
+class AcceptsWideCopy(Protocol):
+    """An expert projection callback whose kernels and factors accept explicit `WideCopy` pairs during
+    multi-round overflowing exchanges so grouped GEMM backward accumulates directly in `master.dtype`."""
+
+    accepts_wide_copy: ClassVar[bool]
+
+
 _PACKED_EXPERTS = (formats.NvFp4, formats.MxFp8Bank)
 type _ExpertKernel = jax.Array | formats.NvFp4 | formats.MxFp8Bank
 
@@ -1910,7 +1918,8 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
     (`overflow_rounds`), a wire's rows in each form `project` takes (`AcceptsMxFp8`, `MxFp8Only`)."""
-    leaves, wide, read = _read_wide(parameters, deferred=most > share)
+    accepts_wide = isinstance(project, AcceptsWideCopy) and project.accepts_wide_copy
+    leaves, wide, read = _read_wide(parameters, deferred=most > share, accepts_wide=accepts_wide)
 
     def read_projected(rows, leaves, wide, runs):
         return projected(rows, read(leaves, wide), runs)
