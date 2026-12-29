@@ -89,7 +89,7 @@ from dew.training.memory import (
     unlimited,
 )
 from dew.training.policy import Remat
-from dew.training.repricing import Priced, Updated, unpipelined, update_seconds, updated
+from dew.training.repricing import Priced, Updated, faster, unpipelined, update_seconds, updated
 from dew.training.rollout import rows_split
 from dew.training.stages import gathering_planned
 
@@ -1552,8 +1552,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         effort where the fit's is XLA's effort (`unpipelined`), then a coarser split at the heavier remat its
         miss there reads as fitting (`by_shortfall`), then finer splits at the lighter remats that keep a
         recurrence the fit replays (`lighter`); each compiled only where its update's roofline is below the
-        fit's (`Priced`), every process alike, the first taken that fits. A GPU's step alone, its weight
-        gathers read and each on the stated FSDP link (`repricing.updated`); after fits."""
+        fit's (`Priced`), every process alike, the first that fits taken only where its own update at most
+        is below the fit's at fewest (`repricing.faster`). A GPU's step alone, its weight gathers read and
+        each on its axis's link (`repricing.updated`); after fits."""
         from dew.nn.kernels.generation import device_target
 
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
@@ -1583,12 +1584,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         read = self.update_priced(split, target)
         if not all(self.gather(read is not None)) or read is None:
             return split
-        priced = Priced(target, split, read.most(split), read.exposed[1] + read.hideable[1])
-        # The fit at its fewest seconds, all its hideable gathers hidden (`Updated.least`), against which a
-        # place at the default effort is taken only where its most is less (`unpipelined`); the coarser and
-        # finer places priced against its most, none where that is unbounded (a gather's link unpriced).
-        taken = (None if not defaulted else unpipelined(
-            self, defaulted, split, named, priced._replace(seconds=read.least(split))))
+        priced = Priced(target, split, read.most(split), read.exposed[1] + read.hideable[1],
+                        read.least(split))
+        taken = None if not defaulted else unpipelined(self, defaulted, split, named, priced)
+        # The coarser and finer places screened by the fit's most, none where that is unbounded (a gather's
+        # link or runs unread).
         if taken is None and not all(self.gather(math.isfinite(priced.seconds))):
             return split
         if taken is None and coarse is not None:
@@ -1638,7 +1638,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """`coarse`, the next coarser split than the fit's, at a `heavier` remat, at the fit's head and
         options: from the one its miss there reads as fitting (`by_shortfall`: the lightest whose named drops
         cover the shortfall), each heavier in turn while it updates faster (`cheaper`); the first that fits
-        taken, None where none is read, priced so or fits."""
+        taken where its own update is surely faster (`repricing.faster`), None where none is read, priced
+        so, fits or is."""
         fit = self.rung_now()
         miss, live = self.misses.get((self.rung(), coarse)), self.live.get((self.rung(), coarse))
         missed = None if miss is None or live is None else (miss.shortfall, live)
@@ -1654,7 +1655,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 self.asked.append(place)
                 named.append(self.rung())
             if self.fits_here(coarse):
-                return coarse
+                if faster(self, coarse, priced):
+                    return coarse
+                break
         self.at(fit)
         return None
 
@@ -1664,7 +1667,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         values the fit recomputes (`keeping.RECURRENT`), whose replay reads memory more than it computes:
         each, lightest first, at the fit's head and options, over the finer splits from the coarsest, each
         miss's forecast naming the next (`after`), while it updates faster (`cheaper`); the first that fits
-        taken."""
+        taken where its own update is surely faster (`repricing.faster`), the place left where it is not."""
         fit = self.rung_now()
         for place in (dataclasses.replace(fit, modules=place.modules) for place in lighter):
             self.at(place)
@@ -1674,7 +1677,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     self.asked.append(place)
                     named.append(self.rung())
                 if self.fits_here(finer[index]):
-                    return finer[index]
+                    if faster(self, finer[index], priced):
+                        return finer[index]
+                    break
                 index = self.after(finer, index)
         self.at(fit)
         return split

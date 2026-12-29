@@ -42,12 +42,15 @@ def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float
 
 class Priced(NamedTuple):
     """A fit's update as the search prices others against it (`FitSearch.repriced`): its device's `target`,
-    `split`, `seconds` (`update_seconds` with its gathers) and each microbatch's FSDP gather (`gathered`)."""
+    `split`, its most `seconds` (`Updated.most`), a microbatch's gathers at most (`gathered`), which a place
+    is screened by before it compiles (`FitSearch.cheaper`), and its `fewest` seconds (`Updated.least`), which
+    a place that fits is taken only where its own most is below (`faster`)."""
 
     target: GpuTarget
     split: int
     seconds: float
     gathered: float
+    fewest: float
 
 
 class Updated(NamedTuple):
@@ -86,6 +89,15 @@ def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, t
     gathered = gathered_weights(executable, step_weights(executable))
     if seconds is None or gathered is None:
         return None
+    return Updated(seconds, *priced_gathers(gathered, mesh, rates))
+
+
+def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rates: Mapping[str, float | None]
+                   ) -> tuple[tuple[float, float], tuple[float, float]]:
+    """A microbatch's weight gathers' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`):
+    each gather at its fewest and most runs over the link of the axis its device groups lie within, at that
+    link's rate (`rates`), each device taking the shards its group's others hold; one over devices of no one
+    axis, or of an axis of no rate, none at fewest and unbounded at most."""
     links = [(axis_groups(mesh, axis), rate) for axis, rate in rates.items()
              if rate and mesh.shape.get(axis, 1) > 1]
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
@@ -99,7 +111,7 @@ def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, t
         if widest > 1:  # Each device takes the shards its group's others hold.
             once = each.bytes * (widest - 1) / widest / rate
             held[0], held[1] = held[0] + once * each.runs[0], held[1] + once * each.runs[1]
-    return Updated(seconds, (exposed[0], exposed[1]), (hideable[0], hideable[1]))
+    return (exposed[0], exposed[1]), (hideable[0], hideable[1])
 
 
 def axis_groups(mesh: Mesh, axis: str) -> list[frozenset[int]]:
@@ -116,6 +128,20 @@ def within(gather: WeightGather, links: Sequence[frozenset[int]], devices: int) 
     return all(any(set(group) <= link for link in links) for group in groups)
 
 
+def faster(search: FitSearch, split: int, priced: Priced) -> bool:
+    """Whether the step that fit at the place `search` stands on, at `split` microbatches, updates in fewer
+    seconds at most, its own compile's gathers each on its link (`FitSearch.update_priced`, `Updated.most`),
+    than the fit it is priced against at fewest (`Priced.fewest`), every process alike: bounds that overlap
+    tell no faster place, a compile-only search timing none, and the fit stands."""
+    read = search.update_priced(split, priced.target)
+    cost = None if read is None else read.most(split)
+    if all(search.gather(cost is not None and cost < priced.fewest)):
+        return True
+    _log.info("the step fits at %s at %d microbatches but updates in up to %s s, the fit in no less "
+              "than %.3g s", search.rung(), split, "unread" if cost is None else f"{cost:.3g}", priced.fewest)
+    return False
+
+
 def unpipelined(search: FitSearch, lighter: Sequence[Rung], split: int, named: list[str], priced: Priced
                 ) -> int | None:
     """`split` at the lightest of `lighter`, the places lighter than `search`'s fit at XLA's effort, each at
@@ -130,19 +156,14 @@ def unpipelined(search: FitSearch, lighter: Sequence[Rung], split: int, named: l
     while rungs:
         place = rungs.pop(0)
         search.at(place)
-        if not search.cheaper(split, priced._replace(gathered=0.0)):
+        if not search.cheaper(split, priced._replace(seconds=priced.fewest, gathered=0.0)):
             break
         if place not in search.asked:
             search.asked.append(place)
             named.append(search.rung())
         if search.fits_here(split):
-            read = search.update_priced(split, priced.target)
-            cost = None if read is None else read.most(split)
-            if all(search.gather(cost is not None and cost < priced.seconds)):
+            if faster(search, split, priced):
                 return split
-            _log.info("the step fits at %s at %d microbatches but updates in up to %s s, the fit at XLA's "
-                      "effort in no less than %.3g s", search.rung(), split,
-                      "unread" if cost is None else f"{cost:.3g}", priced.seconds)
             break
         _, read, measured = search.by_shortfall(rungs, search.short(search.rung()))
         if read is not None:

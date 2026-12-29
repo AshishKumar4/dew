@@ -268,13 +268,15 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
 @pytest.mark.mesh(devices=8)
 def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     """On a mesh of FSDP and tensor axes, a weight gather's device groups (by device index in the mesh's
-    order) name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the FSDP
-    link's; within the tensor axis's, the tensor link's (`StepCompiler.links`, stated or measured); across
-    both, or over every device (no groups stated), no one link's (row 21048: the tensor axis alone refused
-    every gather's pricing)."""
+    order) name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the
+    FSDP link's; within the tensor axis's, the tensor link's (`StepCompiler.links`, stated or measured);
+    across both, or over every device (no groups stated), no one link's. A microbatch's gathers are priced
+    each on its own link at its rate, at its fewest and most runs, the exposed apart from those a launch may
+    hide; one on no link of a rate none at fewest and unbounded at most (row 21048: the FSDP link alone was
+    priced, every other gather refused)."""
     from dew.mesh import FSDP_AXIS, TENSOR_AXIS
     from dew.telemetry.instrumentation import WeightGather
-    from dew.training.repricing import axis_groups, within
+    from dew.training.repricing import axis_groups, priced_gathers, within
 
     mesh = jax.make_mesh((4, 2), (FSDP_AXIS, TENSOR_AXIS), devices=jax.devices()[:8])
     fsdp, tensor = axis_groups(mesh, FSDP_AXIS), axis_groups(mesh, TENSOR_AXIS)
@@ -287,6 +289,19 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert on(fsdp, (0, 2, 4, 6), (1, 3, 5, 7)) and on(fsdp, (0, 4), (2, 6), (1, 5), (3, 7))
     assert on(tensor, (0, 1), (2, 3), (4, 5), (6, 7)) and not on(fsdp, (0, 1), (2, 3), (4, 5), (6, 7))
     assert not any(on(links, (0, 1, 2, 3), (4, 5, 6, 7)) or on(links) for links in (fsdp, tensor))
+
+    def gather(runs: tuple[float, float], groups: list[frozenset[int]], *, hidden: bool = False
+               ) -> WeightGather:
+        return WeightGather("forward", 1024, runs, hidden=hidden,
+                            groups=tuple(tuple(sorted(group)) for group in groups))
+
+    # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
+    gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
+    rates = {FSDP_AXIS: 256.0, TENSOR_AXIS: 1024.0}
+    assert priced_gathers(gathered, mesh, rates) == ((3.0, 4.0), (9.0, 9.0))
+    assert priced_gathers(gathered, mesh, {FSDP_AXIS: 256.0}) == ((3.0, math.inf), (9.0, 9.0))
+    across = gather((1.0, 1.0), [frozenset(range(8))], hidden=True)
+    assert priced_gathers([*gathered, across], mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
