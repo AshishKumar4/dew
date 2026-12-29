@@ -63,7 +63,8 @@ def steps_room(devices: Sequence[Device], *, capacity: int, state) -> int:
     memory = [device_memory(device) for device in devices]
     if stated(memory):
         lying = device_bytes(held, devices, memory="device")
-        return min(limit["bytes_limit"] - lying[device] for device, limit in zip(devices, memory, strict=True))
+        return min(limit["bytes_limit"] - lying[device]
+                   for device, limit in zip(devices, memory, strict=True))
     return capacity // len(devices) - placed_bytes(held)
 
 
