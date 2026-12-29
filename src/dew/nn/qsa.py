@@ -36,8 +36,8 @@ import contextlib
 import dataclasses
 import functools
 import operator
-from collections.abc import Callable, Iterator
-from typing import NamedTuple
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -83,6 +83,9 @@ from .sparse_selection import (
     top_k_chosen,
     top_k_keys,
 )
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.launches import Mixed
 
 RANK_TILE = 64
 """The windows a pass of a query's ranking scores lays its widths in (`_pass_widths`): the least tile of keys
@@ -619,11 +622,8 @@ def _chunk_width(spec: QSA, indexer: QSAIndexer, operands: tuple, *, total: int,
     its routes trace it (`launches.mixed_seconds`: its scores' and merge's launches as Rime's planner quotes
     them, the XLA work around them, Rime's or XLA's as the call's selectors take them), a pass narrower than
     the table as the loop runs it, from a carry of its types and its rows' live windows taken beside it
-    (`_ranking_pass`), the whole table as its one pass does, no merge (`_full_table`); a width whose launches
-    Rime's planner declines passed over. A pass whose launches or work state no price at one width states
-    none at another (Rime's planner prices no scores or top-k launch yet), so none is traced past it, and the
-    widest is taken where none is priced (fewer passes, each a launch and a merge reading the winners
-    again)."""
+    (`_ranking_pass`), the whole table as its one pass does, no merge (`_full_table`): the cheapest
+    (`_cheapest_width`)."""
     from dew.nn.kernels import launches
 
     ratio, kept = spec.indexer_compress_ratio, spec.blocks
@@ -633,21 +633,31 @@ def _chunk_width(spec: QSA, indexer: QSAIndexer, operands: tuple, *, total: int,
     carry = jax.eval_shape(functools.partial(_no_winners, kept=kept), specs[0])
     widths = _pass_widths(total, widest)
 
-    def priced(width: int) -> launches.Mixed:
+    def priced(width: int) -> Mixed:
         if width >= total:
             whole = functools.partial(_full_table, spec, indexer, total=total, observing=observing)
             return launches.mixed_seconds(("qsa full table", total, kept, observing), whole, *specs, live)
         ranking = functools.partial(_ranking_pass, spec, indexer, width, total=total, observing=observing)
         return launches.mixed_seconds(("qsa rank pass", width, kept, observing), ranking, *specs, live, carry)
 
-    known: dict[int, float] = {}
     with _planned():
-        for width in widths:
-            found = priced(width)
-            if found.seconds is not None:
-                known[width] = found.seconds * -(-total // width)
-            elif found.declined is None and width < total:
-                break
+        return _cheapest_width(widths, total, priced)
+
+
+def _cheapest_width(widths: Sequence[int], total: int, priced: Callable[[int], Mixed]) -> int:
+    """Of `widths` (widest first) a ranking over `total` windows may pass in, the one of least time over the
+    table, each pass of a width `priced` as its routes trace it (`launches.mixed_seconds`), a width whose
+    launches Rime's planner declines passed over. A pass whose launches or work state no price at one width
+    states none at another (Rime's planner prices no scores or top-k launch yet), so none is priced past
+    it; the widest where none is priced (fewer passes, each a launch and a merge reading the winners
+    again)."""
+    known: dict[int, float] = {}
+    for width in widths:
+        found = priced(width)
+        if found.seconds is not None:
+            known[width] = found.seconds * -(-total // width)
+        elif found.declined is None and width < total:
+            break
     return min(known, key=lambda width: (known[width], -width)) if known else widths[0]
 
 

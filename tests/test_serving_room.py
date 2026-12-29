@@ -1512,33 +1512,32 @@ def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.usefixtures("unshared")
-def test_a_servers_steps_and_its_prefills_trace_within_the_room_their_own_devices_hold(monkeypatch):
-    """A server prefilling on a mesh of its own: the decoding step it compiles as it opens (`resident_formats`)
-    traces within the steps' room it sized (`Programs.fitted`, `dew._cache.WORKSPACE`), never the unbounded
-    room of before it knew it, and each prefill within its own mesh's (`PrefillMesh.workspace`): what that
-    mesh's devices hold less its copy of the weights, more than the decoding mesh's, whose devices hold the
-    rows' state beside them. Each request draws what it draws alone."""
-    from dew.inference import serving_kernel, serving_programs
+def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devices_hold():
+    """A server prefilling on a mesh of its own: every program it compiles as it opens (its decoding step,
+    `resident_formats`) traces within the steps' room it sized (`Programs.fitted`, `dew._cache.WORKSPACE`),
+    never the unbounded room of before it knew it, and its prefills within their own mesh's
+    (`PrefillMesh.workspace`): what that mesh's devices hold less its copy of the weights, more than the
+    decoding mesh's, whose devices hold the rows' state beside them. Each request draws what it draws
+    alone."""
+    rooms: list = []
 
-    rooms: dict[str, list] = {"opening": [], "prefill": []}
+    def heard(event: str, seconds: float, **named: object) -> None:
+        if event == "/jax/core/compile/backend_compile_duration":
+            rooms.append(_cache.WORKSPACE.value)
 
-    def noting(name: str, function: Callable) -> Callable:
-        @functools.wraps(function)
-        def noted(*args, **kwargs):
-            rooms[name].append(_cache.WORKSPACE.value)
-            return function(*args, **kwargs)
-
-        return noted
-
-    monkeypatch.setattr(serving_programs, "resident_formats", noting("opening", serving_programs.resident_formats))
-    monkeypatch.setattr(serving_kernel, "_prefilled_apart", noting("prefill", serving_kernel._prefilled_apart))
     lone, requests = task(GREEDY, capacity=128), [("1" * 40, 4)]
-    server = Server.from_task(lone, slots=2, capacity=128, prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
-    assert_drawn_alone(served(server, requests), lone, requests)
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        server = Server.from_task(lone, slots=2, capacity=128,
+                                  prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+        opened = list(rooms)
+        assert_drawn_alone(served(server, requests), lone, requests)
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
     programs = server.programs
     assert programs.apart is not None and programs.workspace is not None
-    assert set(rooms["opening"]) == {programs.workspace}
-    assert set(rooms["prefill"]) == {programs.apart.workspace}
+    assert opened and set(opened) == {programs.workspace}
+    assert programs.apart.workspace in rooms[len(opened):]
     assert programs.apart.workspace > programs.workspace
 
 

@@ -307,8 +307,7 @@ class Server:
         self._rows: dict[int, Row] = {}
         self._pending: _InFlight | None = None
         """The call in flight, whose draws the next step reads (`_settle`)."""
-        self.rows = rows
-        self.grammar = grammar
+        self.rows, self.grammar = rows, grammar
         self.prefix_hits = 0
         """The number of prompt tokens served from shared prefix pages instead of prefilled."""
         self.preempted = 0
