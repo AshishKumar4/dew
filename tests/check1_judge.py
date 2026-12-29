@@ -22,6 +22,7 @@ from dew.parity import (
     _exact,
     _judgement,
     _verdict,
+    judged_weighed,
     site_tails,
     staged_site,
 )
@@ -298,8 +299,9 @@ def judged_from_records(test: str) -> bool:
             continue
         try:
             _judged_pooled(label, verdict)
-        except Inconclusive:
+        except Inconclusive as undecided:
             if verdict.defers_to is None:
                 raise
-            _judged_pooled(verdict.defers_to, verdicts[verdict.defers_to])
+            judged_weighed(undecided, label, verdict.defers_to,
+                           functools.partial(_judged_pooled, verdict.defers_to, verdicts[verdict.defers_to]))
     return True
