@@ -1618,7 +1618,8 @@ class Server:
         placement = self.rows.placement
         later = {row.seat for waiting in pending for _, row in waiting} if (
             placement.plan is not None and placement.mixed) else set()
-        return {row.seat: self.sizes.iterations(size) for row in self._rows.values()
+        drawn = self.sizes.iterations(size)
+        return {row.seat: drawn for row in self._rows.values()
                 if row.prefilled == len(row.prompt) and row.seat not in later}
 
     def _finished_said(self) -> JSON:
