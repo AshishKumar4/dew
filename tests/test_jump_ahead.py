@@ -524,7 +524,7 @@ HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 102
 
 
 def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, layers: int = 2,
-           routed: tuple[int, ...] = (1,)) -> Trainer:
+           routed: tuple[int, ...] = (1,), devices: int = 1) -> Trainer:
     """A bf16 decoder of gated delta net layers, each fourth layer (the last of two) an attention layer, whose
     feed-forwards at `routed` route 32 experts, two a token, on a compile-only B300: its experts' weights,
     which each microbatch reads whole, outweigh its activations."""
@@ -543,7 +543,7 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, l
                          mixture={"experts": 32, "top_k": 2, "layers": routed},
                          **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
     return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                   mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
+                   mesh=MeshSpec(fsdp=devices).build(gpus("sm103", devices, limit=limit)), split=split)
 
 
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
@@ -570,6 +570,29 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}
              if isinstance(remat, str) else remat)
     assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
+
+
+def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figure(tmp_path, monkeypatch):
+    """The hybrid above over two GPUs' FSDP mesh, its run stating no FSDP link: as its search prices its fit
+    against the coarser split's remat (`FitSearch.repriced`), it asks the FSDP link's figure for the placement
+    its gathers span (`FitSearch.update_priced` reading `StepCompiler.link_rate`: a resumed run's, by
+    `link_topology`), and not before (row 21108: only a stated rate priced them, every default run's search
+    keeping its incumbent)."""
+    from dew.distributed.placement import link_topology
+    from dew.mesh import FSDP_AXIS
+    from dew.nn.kernels.generation import chosen
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
+        whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
+                         for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
+        trainer = hybrid(max(whole4, kept2), devices=2)
+        compiler, mesh = trainer._compiler, trainer.device_mesh
+        compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
+        assert (mesh, FSDP_AXIS) not in compiler._bandwidths
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+        planned(trainer, HYBRID_TEXT)
+    assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
 
 
 CONTEXT = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"

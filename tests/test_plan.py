@@ -305,27 +305,21 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert priced_gathers(crossings([*gathered, across], mesh), mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
 
 
-def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure():
-    """A run over two GPUs' FSDP mesh stating no FSDP link, its fit at XLA's effort priced against a lighter
-    place at the default effort (`FitSearch.repriced`), prices its fit's weight gathers over the FSDP
-    devices at that link's figure for the placement they span (`FitSearch.update_priced` asking
-    `StepCompiler.link_rate`: the one a resumed run's rung records, `link_topology`), asked as the gathers
-    are priced and not as the search is made (row 21108: only a stated rate priced them, every default
-    run's search keeping its incumbent)."""
-    from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune, need_ahead
+@pytest.mark.mesh(devices=2)
+def test_a_link_stated_nowhere_is_read_at_its_placements_figure():
+    """An FSDP link a run states nowhere is read at its figure for the placement it spans
+    (`StepCompiler.link_rate`: a resumed run's by `link_topology`), and a stated one as stated."""
+    from test_compile_ahead import fine_tune
 
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
-    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import Link
 
-    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 80 * 2**30))
-    trainer = fine_tune(mesh)
-    compiler = trainer._compiler
-    compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
-    assert (mesh, FSDP_AXIS) not in compiler._bandwidths
-    rows = np.arange(BATCH * (SEQ_LEN + 1)).reshape(BATCH, SEQ_LEN + 1) % VOCAB
-    need_ahead(trainer, {"text": rows.astype(np.int32)})
-    assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    resumed = fine_tune(mesh)._compiler
+    resumed._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
+    stated = fine_tune(mesh, links={FSDP_AXIS: Link(1.0e11, None)})._compiler
+    assert (resumed.link_rate(mesh, FSDP_AXIS), stated.link_rate(mesh, FSDP_AXIS)) == (2.0e9, 1.0e11)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
