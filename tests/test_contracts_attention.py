@@ -80,7 +80,7 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group)
 @pytest.mark.parametrize("blocks", [False, True], ids=["causal", "bidirectional blocks"])
 def test_an_attention_over_an_explicit_sequence_axis_of_one_device_computes_its_sequences_whole(blocks):
     """An attention call whose operands and positions an Explicit mesh of one device types split over its
-    sequence axis (`sequence_shards` 1): its kernel reads each sequence whole (`sharding.sequence_whole`), XLA
+    sequence axis (`sequence_shards` 1): its kernel reads each sequence whole (`dew.mesh.sequence_whole`), XLA
     refusing the queries' and keys' logits split twice over the axis, and computes what the call off any
     mesh does, bit for bit, causal or over bidirectional blocks."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec

@@ -280,6 +280,24 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
     return x if target is None else jax.sharding.reshard(x, target)
 
 
+def sequence_whole[T](tree: T) -> T:
+    """`tree`'s arrays with each dimension the sequence axis (`SEQUENCE_AXIS`) splits made whole
+    (`whole_along`): what a call of whole sequences (`dew.nn.sharding.sequence_shards` 1: one device on the
+    axis, or under `whole`) runs its kernel over where an Explicit mesh typed its operands split over the
+    axis, whose products XLA refuses as typed (queries' and keys' logits split twice over it); free over
+    one device. Each other array as it is."""
+    def whole(x):
+        placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+        if placed is None:
+            return x
+        for axis, entry in enumerate(spec_partitions(placed.spec, x.ndim)):
+            if SEQUENCE_AXIS in mesh_axes(entry):
+                x = whole_along(x, axis)
+        return x
+
+    return jax.tree.map(whole, tree)
+
+
 def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding.NamedSharding | None:
     """The placement `whole_along` reshards `x` to, read from its type alone (`x` an array or its abstract
     value, `jax.ShapeDtypeStruct`): None where no Explicit axis splits dimension `axis`, nothing to move."""

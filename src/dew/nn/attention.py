@@ -28,6 +28,7 @@ from jax.typing import DTypeLike
 from dew import _cache, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
+from dew.mesh import sequence_whole
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
@@ -104,7 +105,7 @@ from .precision import (
     sums_in_float64,
 )
 from .precision_values import asks_default_precision, effective_precision
-from .sharding import SCORES, concatenated, sequence_shards, sequence_whole, typed_mesh, varying_like
+from .sharding import SCORES, concatenated, sequence_shards, typed_mesh, varying_like
 from .visibility import window_sides
 
 if TYPE_CHECKING:

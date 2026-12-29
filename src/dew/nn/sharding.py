@@ -498,24 +498,6 @@ def sequence_shards() -> int:
     return mesh.shape.get(SEQUENCE_AXIS, 1)
 
 
-def sequence_whole[T](tree: T) -> T:
-    """`tree`'s arrays with each dimension the sequence axis (`SEQUENCE_AXIS`) splits made whole
-    (`whole_along`): what a call of whole sequences (`sequence_shards` 1: one device on the axis, or under
-    `whole`) runs its kernel over where an Explicit mesh typed its operands split over the axis, whose
-    products XLA refuses as typed (queries' and keys' logits split twice over it); free over one device.
-    Each other array as it is."""
-    def whole(x):
-        placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-        if placed is None:
-            return x
-        for axis, entry in enumerate(spec_partitions(placed.spec, x.ndim)):
-            if SEQUENCE_AXIS in mesh_axes(entry):
-                x = whole_along(x, axis)
-        return x
-
-    return jax.tree.map(whole, tree)
-
-
 def split_positions(x: jax.Array, head_shape: tuple[int, int],
                     project: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]],
                     values: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
