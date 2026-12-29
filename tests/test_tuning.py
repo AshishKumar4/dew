@@ -155,15 +155,18 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     with tuning.pinned({kind: _Other(1)}), pytest.raises(tuning.Unpinnable) as refused:
         taken(64)
     assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
-    # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch's config.
+    # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch with a
+    # relief its next config (one it takes as a pin, never its heuristic), each other launch its heuristic.
     timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
+    chosen = {type(launch.op): relief(launch)[min(1, len(relief(launch)) - 1)] for launch in found}
     picks = pick_store.dumps_picks(jax.devices()[0].device_kind, tuple(
-        (launch.keyed, tuning.Timings({launch.config: timing})) for launch in found))
+        (launch.keyed, tuning.Timings({chosen[type(launch.op)]: timing})) for launch in found))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
     stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
-    assert stored == heuristics and tuned is True
+    assert stored == {op.__name__: list(dataclasses.astuple(config)) for op, config in chosen.items()}
+    assert stored[kind.__name__] != heuristics[kind.__name__] and tuned is True
     assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
     repeatable, settled, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
     assert repeatable == heuristics and settled is False
