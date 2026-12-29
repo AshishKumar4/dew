@@ -343,8 +343,8 @@ def test_a_server_of_a_quantized_loop_packs_none_of_its_merges():
     looped = decoder("attention", steps=2)
     variables, ids = gated_draw(looped)(0)
     assert set(looped.served_tables()(variables)) == {SERVED_MERGES}
-    quantized, stored = quantize_for_serving(looped, variables, Quantization(), ids)
-    assert not quantized.served_tables()(stored)
+    quantized, _ = quantize_for_serving(looped, variables, Quantization(), ids)
+    assert quantized.served_tables() is None
 
 
 def _traced(fn, **_):

@@ -103,15 +103,16 @@ def linear_head(decoder: CausalTransformer) -> bool:
 
 def served_tables(decoder: CausalTransformer, *, drafts: bool = True) -> Callable[[Mapping], dict] | None:
     """What a server derives once a snapshot of `decoder`'s weights (`DerivesServedTables`): a looped
-    decoder's cross-pass merges packed a layer (`cross_pass.served_merge_tables`, `SERVED_MERGES`), none where
-    a quantization owns their products, whose calls read their own parameters (`served_messages`); and, where
+    decoder's cross-pass merges packed a layer (`cross_pass.served_merge_tables`, `SERVED_MERGES`); and, where
     the server `drafts`, a Markov block drafter's readout folded into a linear head's rows
     (`BlockDrafter.hold_folded`, `MARKOV_FOLDED`), in the dtype its drafted states take, which an abstract
     evaluation of a drafted block reads as the function is traced (no array made), none where the head scores
-    no such readout. None where the decoder has neither."""
+    no such readout. None where the decoder has neither, or a quantization owns its products, whose calls read
+    their own parameters (`served_messages`, `linear_head`): its class enters each method in its scope, this
+    one too, where an adapted model's enters it in `apply` alone, which finds none to derive."""
     drafts = drafts and decoder.block_draft is not None
     merges = decoder.loop is not None and decoder.loop.messages is not None
-    if not (drafts or merges):
+    if owned() or not (drafts or merges):
         return None
 
     def derived(held: Mapping) -> dict:

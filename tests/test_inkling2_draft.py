@@ -208,10 +208,14 @@ def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
         np.testing.assert_array_equal(np.asarray(held[name]), folded.astype(np.float32).astype(bf16))
 
 
-def test_a_tpus_server_folds_the_drafts_readout_in_no_float64(source):
+def test_a_tpus_server_folds_the_drafts_readout_in_no_float64(source, monkeypatch):
     """A TPU has no float64, which XLA writes there as pairs of float32 for some operations alone: a server's
-    tables derived for one sum in none, where any other's fold does."""
+    tables derived for one sum in none, where any other's fold does, each read apart from the float64 this
+    suite's own arithmetic sums a CPU's products in (`WIDE_CPU_ARITHMETIC`)."""
+    from dew.nn.precision import WIDE_CPU_ARITHMETIC
     from dew.nn.programs import equations
+
+    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, '0')
 
     def doubles(device: str | None) -> bool:
         with contextlib.nullcontext() if device is None else generation.assumed(device):
