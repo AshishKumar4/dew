@@ -77,6 +77,18 @@ _log = logging.getLogger(__name__)
 programs.register_call(marked_call_p)
 
 
+@dataclasses.dataclass(eq=False)
+class _Framed:
+    """What a marked call's body's transforms read (`_framed`): `shared` where its first read no rule in a
+    module of its own, one transform then serving every call; else `frames`, its transforms by the module
+    each is taken in, the body itself (None) the first one's, an equal body each other's, none of them the
+    body's own key; None while its first is traced, which `lock` holds every other call of it to."""
+
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    shared: bool = False
+    frames: dict | None = None
+
+
 def _framed(rule: Callable) -> Callable:
     """`rule`, JAX's JVP, linearization or transpose of a marked call (`marked_call_p`'s, a call primitive's),
     taking the call's body as JAX caches its transform: by the body (`call_jaxpr`), one trace for every
@@ -86,28 +98,30 @@ def _framed(rule: Callable) -> Callable:
     apart; elsewhere one serves every call, as for any call primitive."""
     from dew.nn import qwix_rules
 
-    # Each body's transforms by the module they are taken in: none for a body whose transform read no rule
-    # in a module of its own; the body itself (None) for the module its first transform was taken in, an
-    # equal body for each other. No entry holds its own body, so one JAX's caches drop is dropped here too.
-    framed: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    framed: weakref.WeakKeyDictionary[object, _Framed] = weakref.WeakKeyDictionary()
     lock = threading.Lock()
 
     def transformed(*args, call_jaxpr, **params):
-        key = qwix_rules.frame_key()
         with lock:
-            frames = framed.get(call_jaxpr)
-        if frames is None:
-            with qwix_rules.watched() as read:
-                made = rule(*args, call_jaxpr=call_jaxpr, **params)
-            with lock:
-                # A first transform that read one keeps the body framed, whatever another first one published.
-                frames = framed.setdefault(call_jaxpr, {})
-                if read:
-                    frames.setdefault(key, None)
-            return made
-        if not frames:
+            state = framed.get(call_jaxpr) or framed.setdefault(call_jaxpr, _Framed())
+        if state.shared:
             return rule(*args, call_jaxpr=call_jaxpr, **params)
-        with lock:
+        with state.lock:
+            if state.frames is None and not state.shared:
+                # Its first transform, every other waiting on what it reads: the body itself its module's.
+                key = qwix_rules.frame_key()
+                with qwix_rules.watched() as read:
+                    made = rule(*args, call_jaxpr=call_jaxpr, **params)
+                if read:
+                    state.frames = {key: None}
+                else:
+                    state.shared = True
+                return made
+            frames = state.frames
+        if frames is None:
+            return rule(*args, call_jaxpr=call_jaxpr, **params)
+        key = qwix_rules.frame_key()
+        with state.lock:
             if key not in frames:
                 frames[key] = call_jaxpr.replace()
             body = frames[key]
