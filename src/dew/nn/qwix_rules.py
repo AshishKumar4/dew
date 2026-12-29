@@ -11,9 +11,12 @@ import contextvars
 import dataclasses
 import sys
 from collections.abc import Hashable, Iterator
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from dew import _cache, _facts
+
+if TYPE_CHECKING:
+    from qwix import QuantizationRule
 
 _RULED = ("dot_general", "einsum", "dot")
 """Every op of JAX's a quantized site reads Qwix's rule of (`qwix_rule`, `_REACHED`)."""
@@ -38,7 +41,7 @@ class _Tree:
 class _Captured(Protocol):
     """The providers' rules as Qwix captured them (`qwix.pallas.CapturedRules`)."""
 
-    def rule_at(self, op_name: str, module_path: tuple[str, ...]) -> object: ...
+    def rule_at(self, op_name: str, module_path: tuple[str, ...]) -> QuantizationRule | None: ...
 
 
 @dataclasses.dataclass(frozen=True)

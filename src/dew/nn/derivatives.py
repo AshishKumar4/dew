@@ -42,11 +42,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util, util as jax_util
-from jax._src.interpreters import ad
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.api_util import resolve_kwargs
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
+from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray, Tracer, eval_context
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
