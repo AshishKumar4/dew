@@ -225,9 +225,10 @@ def _pairwise_aligned(x, queries: set[str], keys: set[str]):
     with its queries' positions, where it holds them, on none but the axes `queries` names and its keys' on
     none but those of `keys`: the logits' own placement."""
     def aligned(entries: tuple) -> tuple:
-        trailing = ((queries, entries[-2]), (keys, entries[-1]))[max(0, 2 - len(entries)):]
-        return (*entries[:len(entries) - len(trailing)],
-                *(_without(entry, allowed.__contains__) for allowed, entry in trailing))
+        allowed = (queries, keys)[max(0, 2 - len(entries)):]
+        rest = len(entries) - len(allowed)
+        return (*entries[:rest], *(_without(entry, axes.__contains__)
+                                   for axes, entry in zip(allowed, entries[rest:], strict=True)))
 
     return _repartitioned(x, aligned)
 
