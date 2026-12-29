@@ -70,7 +70,7 @@ from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
-from dew._cache import cuda_libraries, outside_pricing, plugin_builds, rime_build, topology_digest, uncached
+from dew._cache import cuda_libraries, outside_pricing, plugin_builds, rime_build, topology_digest
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
@@ -1292,15 +1292,12 @@ def keeping() -> Iterator[Keeping]:
         programs.save("scoring.dew-aot")
 
     A later process of the same target hands them back (`kept`). A program compiled before the block, or
-    taken within it, is not among them. On a CPU the block compiles with JAX's persistent cache off
-    (`dew._cache.uncached`): an executable XLA:CPU loaded from that cache serializes without its kernels (it
-    then loads and fails at its first call, "Function ... not found"; plain JAX, 2026-11-09), so each kept
-    one is compiled here. A GPU's served from the cache serializes whole, its Pallas kernels among it (row
-    6641: served, saved and run in a third process), so a GPU process keeping its
-    programs reads the cache as any compile does, where it compiled each again."""
+    taken within it, is not among them. The block reads JAX's persistent cache as any compile does: an
+    executable the cache serves serializes whole, a CPU's kernels among it from JAX 0.12.2.post53 as a
+    GPU's Pallas kernels (rows 6641 and 20835: served, saved and run in a third process), and one that ran
+    a sort as well from post54."""
     kept = Keeping()
-    served_whole = jax.default_backend() != "cpu"
-    with contextlib.nullcontext() if served_whole else uncached(), options.keeping(kept.heard):
+    with options.keeping(kept.heard):
         yield kept
 
 
