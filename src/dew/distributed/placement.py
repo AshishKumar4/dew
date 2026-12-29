@@ -11,7 +11,7 @@ import dataclasses
 import fnmatch
 import json
 import math
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import jax
@@ -467,10 +467,20 @@ class Validation:
     """Each logical axis the variables declare that no rule names, with the leaves that
     declare it. A leaf keeps the dimensions it names whole on every device where a rule
     places another of its names, and takes the shape heuristic where none does (`shardings`)."""
-    by_shape: tuple[str, ...] = ()
-    """Every parameter the shape heuristic placed (`parameter_spec`), by its path: one its module declared
-    no logical axes for, and one whose axes no rule names (`unbound`). The layout keeps it so (training.md,
-    the layout), and names it."""
+    by_shape: dict[str, LogicalAxes | None]
+    """Every parameter the shape heuristic placed (`parameter_spec`), by its path, with the logical axes its
+    module declared, none of which a rule names, or None where it declared none. The layout keeps it so
+    (training.md, the layout), and names it."""
+
+    def shaped(self) -> Iterator[str]:
+        """What a run's log says of the parameters placed by shape (`by_shape`), apart by why."""
+        declared = {path: axes for path, axes in self.by_shape.items() if axes is not None}
+        names = sorted({name for axes in declared.values() for name in axes if name is not None})
+        for why, paths in (("their modules declaring no axes", self.by_shape.keys() - declared.keys()),
+                           (f"no rule naming their axes ({', '.join(names)})", declared.keys())):
+            if paths:
+                yield (f"the layout placed {len(paths)} parameters by their shape, {why}: "
+                       f"{', '.join(sorted(paths))}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -886,10 +896,12 @@ class Layout:
         with also_boxed(boxed_axes(state), boxed_dispatches(state)):
             stated = [self._axes(path, leaf.ndim) if _within_variables(path) is not None else None
                       for path, leaf in flat]
-            by_shape = tuple(_variable_path(inner.path) for path, leaf in flat
-                             if (inner := _within_variables(path)) is not None
-                             and _variable_path(inner.path[:1]) == "params"
-                             and self._axes(path, leaf.ndim, self.axis_rules) is None)
+            # Each named once, whichever trees hold it (the variables, their EMA).
+            by_shape = {_variable_path(inner.path): axes
+                        for (path, leaf), axes in zip(flat, stated, strict=True)
+                        if (inner := _within_variables(path)) is not None
+                        and _variable_path(inner.path[:1]) == "params"
+                        and self._axes(path, leaf.ndim, self.axis_rules) is None}
             banks = {index: (axes.index(EXPERTS), declared_dispatch(path))
                      for index, ((path, _), axes) in enumerate(zip(flat, stated, strict=True))
                      if axes and EXPERTS in axes}
