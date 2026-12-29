@@ -1495,7 +1495,7 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
     """One field of the dataclass `member`, walked against its own annotation;
     or one argument of the function or constructor `member`, a record or a
     JSON list read against its parameter's annotation, a dtype's name the
-    dtype and a scalar its parameter reads as another member (`_spelling`), any
+    dtype and a scalar its parameter reads as another member (`_spelled`), any
     other value, a scalar or a value the caller built, as given."""
     held = record_class(member)
     if held is not None:
@@ -1513,8 +1513,7 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
     if not dtype and isinstance(value, str | int | float) and not isinstance(value, bool | Enum):
         # A scalar is kept as given but where its parameter reads it as another member, as a field's own
         # annotation reads it (`_rebuilt`): an enum's member by its value, a duration by its text (row 21204).
-        spelled = _spelling(parameters(member)[0], name, value)
-        return value if spelled is None else _rebuilt(spelled, value, dtypes=dtypes, name=name)
+        return _spelled(parameters(member)[0], name, value, dtypes=dtypes)
     if not (isinstance(value, (Mapping, list)) or dtype):
         return value
     named = parameters(member)[0]
@@ -1522,22 +1521,25 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
                     name=name)
 
 
-def _spelling(named: Mapping[str, tuple], name: str, value: str | int | float) -> Annotation | None:
-    """The annotation of parameter `name` of `named` (`parameters`) where it reads the scalar `value` a
-    record holds as a member other than the text or number it is (`_rebuilt`): an enum's member, by its
-    value, or a duration, by its text (`_records.recorded_duration`), declared alone, optional or beside data
-    (`_sole_valued`: `Mapping[str, JSON] | Mode` reads `"fast"` as `Mode.FAST`). None where it reads `value`
-    as written: a scalar's own parameter, one undeclared, `str | Mode`, which either spells, or one whose
-    annotation names what its module does not import at runtime, whose argument is passed as given."""
+def _spelled(named: Mapping[str, tuple], name: str, value: str | int | float, *, dtypes: bool) -> Configured:
+    """The scalar `value` of parameter `name` of `named` (`parameters`) as it reads, read against its
+    annotation (`_rebuilt`) where that reads a scalar a record holds as a member other than the text or
+    number it is: an enum's member, by its value, or a duration, by its text (`_records.recorded_duration`),
+    declared alone, optional or beside data (`_sole_valued`: `Mapping[str, JSON] | Mode` reads `"fast"` as
+    `Mode.FAST`). Any other is the argument as written: a scalar's own parameter, one undeclared,
+    `str | Mode`, which either spells, or one whose annotation names what its module does not import at
+    runtime."""
     if name not in named:
-        return None
+        return value
     try:
         declared = parameter_type(named[name][1], name)
     except ValueError:
         # An annotation no record is read against (`parameter_type`): the scalar is the argument as written.
-        return None
+        return value
     member = _sole_valued(declared, value)
-    return declared if isinstance(member, type) and issubclass(member, (Enum, datetime.timedelta)) else None
+    if isinstance(member, type) and issubclass(member, (Enum, datetime.timedelta)):
+        return _rebuilt(declared, value, dtypes=dtypes, name=name)
+    return value
 
 
 def argument_records(member: type | Callable[..., Configured], fields: Mapping[str, object]

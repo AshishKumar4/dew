@@ -267,10 +267,12 @@ def test_a_factorys_scalar_argument_reads_as_the_member_its_parameter_declares()
     declared alone, optional or not, the member (row 21204: a function's text was passed as written but where
     it declared a duration, `"fast"` handed to a `Mapping[str, JSON] | Mode` parameter as the text). A union
     of two members either text spells keeps it as written."""
+    from dew._records import recorded_duration
     from dew.registry import from_record
 
+    five = datetime.timedelta(minutes=5)
     made = {"_moded_by": (_Moded, "fast", _Mode.FAST), "_mode_by": (_Moded, "fast", _Mode.FAST),
-            "_timed_by": (_Timed, "0:05:00", datetime.timedelta(minutes=5)),
+            "_timed_by": (_Timed, recorded_duration(five), five),
             "_spelled_by": (_Spelled, "fast", "fast")}
     for factory, (built, argument, held) in made.items():
         record = {"class": f"{__name__}:{factory}", "fields": {"held": argument}}
