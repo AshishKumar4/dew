@@ -547,6 +547,23 @@ def test_muon_steps_the_write_and_transition_matrices_and_adamw_their_vectors():
         assert numbers[("loop_transition", name)] is not None, name
 
 
+def test_a_refined_querys_count_holds_its_write_control_at_each_knot_it_contracts():
+    """A refined query's count holds its write control's products once for a pass's or a scalar time, one
+    mixture of its knots' tables, and once a knot at a token's own time (`token_time`, a numbered pack's),
+    which contracts every knot's table a token apart (`pass_rules.weighed_rows`): the count with write
+    control less the count without it is, at a token's own time, as many of the first as the reads' rows."""
+    rule = dataclasses.replace(RULE, read_at=dataclasses.replace(RULE.read_at, knots=8))
+    lengths = np.full((ROWS,), LENGTH)
+
+    def control(*, token_time: bool) -> float:
+        counted = [_hybrid(dataclasses.replace(LOOP, rule=dataclasses.replace(rule, write_control=write)))
+                   .refined_flops(lengths, token_time=token_time) for write in (True, False)]
+        return counted[0] - counted[1]
+
+    once, every = control(token_time=False), control(token_time=True)
+    assert once > 0 and every == rule.read_at.rows * once, (once, every, rule.read_at.rows)
+
+
 def test_a_pass_transition_reads_bfloat16_inputs_in_float32():
     """A pass transition encodes a bfloat16 summary and step in float32 and reads them out in float32: its
     outputs over bfloat16 inputs are its outputs over those inputs widened, bit for bit, at a token's
@@ -890,7 +907,7 @@ def test_write_control_over_explicit_tensor_parallel_heads_is_its_one_device_cal
     heads, whole = NamedSharding(mesh, P(None, None, "tensor", None)), NamedSharding(mesh, P())
 
     def written(context, prior, tables, weights):
-        return control_attention_write(context, WriteSlot(prior, tables, weights, 1e-6))[0]
+        return control_attention_write(context, WriteSlot((prior,), (tables,), weights), None)[0]
 
     def split(context, prior, tables, weights, cotangent):
         with jax.set_mesh(mesh):
