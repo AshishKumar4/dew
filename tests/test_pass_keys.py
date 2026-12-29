@@ -600,7 +600,8 @@ def test_a_later_pass_over_forks_on_rows_and_sequences_of_h100s_keeps_its_rows_a
         compiled = jax.jit(pulled).trace(*arguments).lower().compile()
     attended = [route for route in routes if route.choice == generation.Choice.ATTENTION]
     assert attended and all(route.kernel == route.preferred for route in attended), attended
-    moved = {(kind, axes) for kind, axes in collective_axes(compiled, mesh) if kind in MOVES and "data" in axes}
+    moved = {(kind, axes) for kind, axes in collective_axes(compiled, mesh)
+             if kind in MOVES and "data" in axes}
     assert not moved, moved
 
 
