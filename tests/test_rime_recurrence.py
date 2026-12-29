@@ -884,6 +884,56 @@ def test_the_native_wkv4_walk_runs_the_rows_its_operands_split_on_each_device(sp
     assert call.operands[0] == (rows // 2, length, width), call.operands
 
 
+@pytest.mark.parametrize("split", ["whole", "values", "documents"])
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_channel_walks_routes_type_their_results_alike(kind, split):
+    """A channel walk on Rime's walk and on the portable route over two compile-only H100s, its operands whole
+    beside a rule splitting their channels over an Explicit axis, or its values or packed documents alone
+    split by rows: both routes read the walk's one plan (`diagonal.channel_plan`), so its forward's and its
+    jvp's results are typed alike, as the portable tangent of the walk's product reads the portable route's
+    types for the native's (`recurrence_chunk._per_product`; row 21118: the portable route rediscovered its
+    placement and left whole what the native split)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, split=False, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+
+    rows, length, width = 4, 64, 256
+    starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
+    tokens = placed(rows, length, width), placed(rows, length, width, split=split == "values")
+    if kind == "wkv4":
+        operands = (placed(width), placed(width), *tokens)
+
+        def walk(starts, *operands):
+            return wkv4(*operands, starts=starts)
+    else:
+        operands = tokens[1], placed(rows, length, width)
+
+        def walk(starts, *operands):
+            return diagonal_scan(*operands, starts=starts)
+
+    def tangent(starts, *pairs):
+        return jax.jvp(functools.partial(walk, starts), pairs[:len(operands)], pairs[len(operands):])
+
+    def typed(route: str) -> list[tuple]:
+        rules = (("activation_heads", "parts"),) if split == "whole" else ()
+        with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: route}),
+              nn.logical_axis_rules(rules)):
+            infos = jax.tree.leaves([jax.jit(walk).trace(starts, *operands).out_info,
+                                     jax.jit(tangent).trace(starts, *operands, *operands).out_info])
+        return [spec_partitions(info.sharding.spec, len(info.shape)) for info in infos]
+
+    assert typed("rime") == typed("xla")
+
+
 @pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])
 @pytest.mark.parametrize("split", ["tokens", "values", "documents", "time"])
 def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(split, given):

@@ -32,6 +32,7 @@ from .diagonal import (
     channel_walk,
     checkpoint_stride,
     on_operands_mesh,
+    walked_as,
 )
 from .generation import Choice
 from .recurrence_chunk import _per_product
@@ -126,7 +127,15 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
 
         def run(kernel, time_decay, time_first, key, value, state, starts):
             if kernel == 'xla':
-                return recurrent_wkv4(time_decay, time_first, key, value, state, starts)
+                # The portable walk on the plan's rows and channels, typed as the native map's results.
+                time_decay, time_first, key, value, *documents = walked_as(
+                    plan, (time_decay, along[2:]), (time_first, along[2:]), (key, along), (value, along),
+                    *(() if starts is None else ((starts, along[:2]),)))
+                out, final = recurrent_wkv4(time_decay, time_first, key, value, state,
+                                            documents[0] if documents else None)
+                if state is not None:
+                    return walked_as(plan, (out, along))[0], final
+                return tuple(walked_as(plan, (out, along), (final, carried)))
             decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
             channel = P(plan[2])
             operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
