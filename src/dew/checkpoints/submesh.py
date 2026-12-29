@@ -147,8 +147,9 @@ def _sharding_record(sharding: jax.sharding.Sharding) -> str | None:
     """`sharding` as Orbax's sharding record holds it (`SHARDINGS`); none for a kind Orbax records none of."""
     if isinstance(sharding, jax.sharding.NamedSharding):
         return ocp.metadata.NamedShardingMetadata.from_jax_sharding(sharding).to_serialized_string()
-    if isinstance(sharding, jax.sharding.SingleDeviceSharding):
-        return ocp.metadata.SingleDeviceShardingMetadata.from_jax_sharding(sharding).to_serialized_string()
+    if jax.sharding.is_single_device_sharding(sharding):
+        [device] = sharding.device_set
+        return ocp.metadata.SingleDeviceShardingMetadata(device_str=str(device)).to_serialized_string()
     return None
 
 
