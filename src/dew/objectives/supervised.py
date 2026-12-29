@@ -164,9 +164,9 @@ class Supervised(Objective[Ratio]):
             assert self.refinement is not None
             rows = losses.shape[0]
 
-            def query(_site, anchor, at, tau):
+            def query(_site, anchor, at, tau, store):
                 def asked(module, *point):
-                    return module.refined(*point, train=True, **progress)
+                    return module.refined(*point, train=True, store=store, **progress)
                 return estimate(self.model.apply(variables, anchor, at, tau, batch[self.field],
                                                  rngs=query_rngs(step.key), method=asked), at)
 

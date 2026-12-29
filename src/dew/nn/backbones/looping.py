@@ -829,21 +829,22 @@ def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array
     return first + tau * (last - first)
 
 
-def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, **inputs):
+def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, store=None, **inputs):
     """Evaluate the residual block at the given offsets and time. The offsets carry
     a leading block dimension. Times may be global, per row, or per packed document.
-    A training query reads the same placement as the pass that produced its anchor."""
+    A training query reads the same placement as the pass that produced its anchor, and the publications
+    its block's later passes read (`store`: the prelude's and its first pass's, as the walk sowed them,
+    `REFINEMENT`'s `store`), where its layers read any (`opens_store`)."""
     loop = model.loop
     refuse_refined(loop)
     reads = residual_reads(loop)
     assert reads is not None
-    if model.opens_store:
-        raise ValueError("a refined query runs the block alone, its layers reading no publication the "
-                         "prelude left: a decoder whose layers publish keys, values or selections is refused")
+    if model.opens_store and store is None:
+        raise ValueError("a refined query of a block whose layers read publications reads the ones its walk "
+                         "sowed (REFINEMENT's 'store'): pass them as store")
     held = _block_reader(model, decode=False) if train else None
 
     def query(module, x, inputs, store, tau, segments):
-        del store  # The block alone runs, reading no publication.
         point = offsets
         if held is not None:
             # Each offset lies as the anchor's tokens; replicated as a scalar time it copied every shard's.
@@ -851,11 +852,12 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
             placed = jax.sharding.PartitionSpec(None, *spec.partitions)
             point = jax.tree.map(lambda leaf: jax.sharding.reshard(leaf, placed), offsets)
         weights = _read_weights_at(reads, tau, segments)
-        stack = functools.partial(module.stack, train=train, decode=False, kv_store=None, **inputs)
+        stack = functools.partial(module.stack, train=train, decode=False,
+                                  kv_store=None if store is None else dict(store), **inputs)
         written = _evaluated(module, reads, x, point, weights, loop.span(module.num_layers), stack)[1]
         return written if isinstance(point, MemoryBank) else bank_point(written)
 
-    return _placed_passes(model, query, anchor, inputs, None, (tau, segments), held, train=train)
+    return _placed_passes(model, query, anchor, inputs, store, (tau, segments), held, train=train)
 
 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
@@ -1225,10 +1227,9 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
     """Refuse a forward's refined query (`run_loop`'s `refining`) of a loop that answers none
     (`answers_refined`), or outside a call of its one block's own passes that sows it."""
     refuse_refined(model.loop)
-    if decode or driven is not None or model.loop.blocks is not None or model.opens_store:
-        raise ValueError("a forward's refined query runs the one block's own passes, its layers reading no "
-                         "publication: not in decode, under driven passes, a loop of blocks or a decoder "
-                         "whose layers publish keys, values or selections")
+    if decode or driven is not None or model.loop.blocks is not None:
+        raise ValueError("a forward's refined query runs the one block's own passes: not in decode, under "
+                         "driven passes or a loop of blocks")
     if not model.is_initializing() and not model.is_mutable_collection(REFINEMENT):
         raise ValueError("a forward's refined query sows its estimate into REFINEMENT, which the call opens "
                          "none of (mutable=[REFINEMENT])")
@@ -1530,6 +1531,8 @@ class _Passes:
                 module.sow(REFINEMENT, name, jax.tree.map(jax.lax.stop_gradient, value))
 
         keep("anchor", self.injected)
+        # The publications a later pass reads, which a refined query of the walk reads as it does (`refined`).
+        keep("store", self.prelude or None)
         keep("first", self.first_offsets)
         keep("last", bank)
         keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
@@ -1651,7 +1654,8 @@ class _Passes:
         weights = reads.row_weights(tau=jnp.asarray(self.refining, jnp.float32))
         weights = weights[:, None] if weights.ndim == 2 else weights
         unwritten = nn.map_variables(self.run_block, mapped_collections=True, init=False, mutable=False)
-        _, estimate, _ = unwritten(module, anchor, (point, weights), **self.inputs)
+        # Reading the publications a later pass reads (`hand_selections`): the prelude's and the first pass's.
+        _, estimate, _ = unwritten(module, anchor, (point, weights), store=self.prelude, **self.inputs)
         return bank_point(estimate)
 
     def sampled(self, module, x, first, count: int | None = None):

@@ -155,15 +155,15 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     packed = {"documents": jnp.zeros((2, 2, 2)), "segments": jnp.array([[1, 2], [1, 2]]),
               "model": decoder(Loop(3, step_norm=False, rule=LOOP.rule))}
     # Three time-one steps add three. A query at time zero returns zero, travel to the endpoint is 25.
-    found = refinement_terms(lambda site, anchor, at, tau: at + jnp.max(tau), {"": walk}, step(2), rows=2,
-                             query_times=jnp.zeros((2, 3)), term=policy, best=best, **packed)
+    found = refinement_terms(lambda site, anchor, at, tau, store: at + jnp.max(tau), {"": walk}, step(2),
+                             rows=2, query_times=jnp.zeros((2, 3)), term=policy, best=best, **packed)
     np.testing.assert_array_equal(found, np.array([0, 1 / 25, 1, 1], np.float32))
     # A walk that drew one pass, whose first is its last, halts at neither however its scores tie: two passes
     # past it read the times the walk's second and third would, 0 then 1, adding one and two, so each
     # document's query at a quarter of the way to 3 (2) errs by one over its travel of nine. Read at time
     # one twice and halted, its term was none.
     drawn = Ends(start[0], start, start, total_passes=jnp.int32(1))
-    found = refinement_terms(lambda site, anchor, at, tau: at + jnp.max(tau) + 1, {"": drawn}, step(2),
+    found = refinement_terms(lambda site, anchor, at, tau, store: at + jnp.max(tau) + 1, {"": drawn}, step(2),
                              rows=2, query_times=jnp.full((2, 3), 0.25), best=jnp.zeros(4, jnp.int32),
                              term=RefinementLoss(1, target="endpoints", extra_target_passes=2), **packed)
     np.testing.assert_array_equal(found, np.full(4, 1 / 9, np.float32))
@@ -176,7 +176,7 @@ def walked_terms(first: np.ndarray, last: np.ndarray, segments: np.ndarray,
     function of the point and the time, as one forward's query is of each place's."""
     ends = {"": Ends(jnp.zeros(first.shape[1:]), jnp.asarray(first), jnp.asarray(last))}
 
-    def query(_site, anchor, at, tau):
+    def query(_site, anchor, at, tau, _store):
         return at * 1.5 + 0.25
 
     return np.asarray(refinement_terms(query, ends, step(first.shape[1]), rows=first.shape[1],
@@ -414,7 +414,7 @@ def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
               "the passes' losses")
         _, (drawn, documents, segments), _ = objective._query(variables, objective._text(batch), batch, at)
 
-        def query(_site, anchor, point, tau):
+        def query(_site, anchor, point, tau, _store):
             return trunk.apply(variables, anchor, point, tau, inputs, train=True, method="refined")
 
         first, final = (refinement_terms(query, walks(scores.refinement), at, rows=1, documents=documents,

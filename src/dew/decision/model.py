@@ -416,18 +416,20 @@ class DecisionModel(HeadedModel):
 
     def refined(self, variables: Variables, anchor: jax.Array, offsets: FieldPoint,
                 tau: jax.Array | TimedStep, inputs: DecisionInputs, *, train: bool = False,
-                rngs: dict[str, jax.Array] | None = None, progress: Progress = END) -> FieldPoint:
+                rngs: dict[str, jax.Array] | None = None, progress: Progress = END,
+                store: Mapping | None = None) -> FieldPoint:
         """The backbone's one query of its residual-read loop by time (its `refined`) at `offsets` and `tau`
-        from `anchor`, over a window's rows read as their states are (`_layout`), at the run's `progress`:
-        its offsets and any memory lanes. An image is already in the anchor. A separate context pass is
-        refused because the query cannot replay its conditioning."""
+        from `anchor`, over a window's rows read as their states are (`_layout`), at the run's `progress`,
+        reading the publications its walk sowed (`store`): its offsets and any memory lanes. An image is
+        already in the anchor. A separate context pass is refused because the query cannot replay its
+        conditioning."""
         if inputs.context is not None:
             raise ValueError("a refinement query reads a row's tokens once, and these rows carry a context, "
                              "which its conditioning reads in another pass")
         given = {**progressed(self.backbone, progress), **self._layout(inputs)}
 
         def query(module, *point):
-            return module.refined(*point, train=train, **given)
+            return module.refined(*point, train=train, store=store, **given)
 
         with component("backbone"), stored_at("backbone"):
             applied = self.backbone.apply(thaw(part(variables, "backbone")), anchor, offsets, tau,

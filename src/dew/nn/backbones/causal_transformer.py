@@ -1692,7 +1692,7 @@ class CausalTransformer(LinearProducts):
 
     def refined(self, anchor, offsets, tau, tokens, *, train: bool = False, positions=None, segment_ids=None,
                 attention_mask=None, right_padded: bool = False, coordinates: Coordinates | None = None,
-                **call):
+                store=None, **call):
         """One evaluation of the loop's block by its residual reads by time (`looping.refined`), at the point
         `offsets` (`[blocks, B, S, D]`) and time `tau` from its input `anchor`, as the walk's `REFINEMENT`
         sows them, over the call `tokens` and its own inputs, exactly those the forward took (its layout,
@@ -1700,13 +1700,14 @@ class CausalTransformer(LinearProducts):
         (`_prepared`): its sub-blocks' offsets in at least float32, the field a training objective regresses
         (one core query, `refined_flops`). `tau` a scalar, one a row `[B]`, or one a packed example
         `[B, slots]` read at each token's document (its slot the call's `Coordinates.segments`); a call's
-        own streams (`rngs`) its dropout's."""
+        own streams (`rngs`) its dropout's; the publications its block's later passes read as the walk sowed
+        them (`store`, `REFINEMENT`'s), where its layers read any."""
         coordinates = token_coordinates(tokens.shape[:2], coordinates, segments=segment_ids,
                                         valid=attention_mask, positions=positions, right_padded=right_padded)
         _, ple, attention_metadata = self._prepared(tokens, train, decode=False, coordinates=coordinates,
                                                     **call)
         segments = None if coordinates is None else coordinates.segments
-        return refined(self, anchor, offsets, tau, segments=segments, train=train,
+        return refined(self, anchor, offsets, tau, segments=segments, train=train, store=store,
                        attention_metadata=attention_metadata, per_layer_input=ple)
 
     @nn.nowrap
