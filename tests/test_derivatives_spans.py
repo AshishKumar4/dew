@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 
 
 @pytest.fixture
@@ -144,6 +145,28 @@ def _ruled(x, body: str):
     return _scaled(x)
 
 
+class _Leaf(nn.Module):
+    """A leaf scaling its input as `_scaled` does, each evaluation told as `child`'s where `told`
+    (`_ruled`)."""
+
+    told: bool
+
+    @nn.compact
+    def __call__(self, x):
+        return _ruled(x, "child") if self.told else _scaled(x)
+
+
+class _Fresh(nn.Module):
+    """A model of one leaf named `leaf` (`_Leaf`), which a span applies afresh: made at the module's level, so
+    a span applying it is stated (a class made inside a function is no statement's)."""
+
+    told: bool = True
+
+    @nn.compact
+    def __call__(self, x):
+        return _Leaf(told=self.told, name="leaf")(x)
+
+
 def _ruled_derivative(body: str):
     """`_scaled` as a declared derivative (`derivatives.declared_derivative`): its forward `_ruled`'s, its
     backward the cotangent `_scaled`, the rule read where JAX traces it, past the call (at transposition) as
@@ -184,8 +207,6 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     reads the rule, differentiated: its forward, traced within its call, reads it live where it runs, its
     backward, traced past the call, the rules the call held, read through their fact as it was made."""
     pytest.importorskip("qwix")
-    from flax import linen as nn
-
     from dew import _cache
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
@@ -233,30 +254,14 @@ def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_c
     at the call (`HeldRules`, `dew.nn.qwix_rules._here`), in the fresh model's leaf too, none, alike
     wherever they are taken, the span shared by both modules as its calls' answers are."""
     qwix = pytest.importorskip("qwix")
-    from flax import linen as nn
-
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra, Protected
 
-    class Leaf(nn.Module):
-        traced: bool
-
-        @nn.compact
-        def __call__(self, x):
-            return _ruled(x, "child") if self.traced else _scaled(x)
-
-    class Child(nn.Module):
-        traced: bool = True
-
-        @nn.compact
-        def __call__(self, x):
-            return Leaf(self.traced, name="leaf")(x)
-
     def applied(x):
-        return Child(traced=False).apply({}, x)
+        return _Fresh(told=False).apply({}, x)
 
     def told(x):
-        return Child(traced=True).apply({}, x)
+        return _Fresh(told=True).apply({}, x)
 
     body = derivatives.declared_derivative(
         Protected(), applied, lambda x: (told(x), None),
@@ -288,8 +293,6 @@ def _pulled_in_parent(declared: Callable, module_path: str):
     once the child returned, both under a rule matching `module_path` (int8) that Qwix quantizes them by
     directly; and the pullbacks taken, for one applied again outside every module."""
     import qwix
-    from flax import linen as nn
-
     pulled = []
 
     class Child(nn.Module):
@@ -330,8 +333,6 @@ def test_a_pullback_applied_in_its_callers_module_reads_its_calls_rule_in_a_help
     the child's, which the rule selects, through the suspension's holding the rules too; never the helper's
     own, `helper`, which it does not."""
     pytest.importorskip("qwix")
-    from flax import linen as nn
-
     from dew import _cache
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Protected
@@ -351,7 +352,6 @@ def test_a_pullback_applied_in_its_callers_module_reads_its_calls_rule_in_a_help
 
 def _applying():
     """A module applying a pullback it is handed to a cotangent within its own call."""
-    from flax import linen as nn
 
     class Apply(nn.Module):
         @nn.compact
@@ -365,8 +365,6 @@ def _helped_span(afresh: bool = False):
     """A marked span over a declared derivative whose backward enters a helper (`helper`) of the module its
     pullback is applied in, or, `afresh`, applies a model of its own whose leaf (`leaf`) is one, the helper
     scaling the cotangent as `_scaled` does where it runs."""
-    from flax import linen as nn
-
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra, Protected
 
@@ -395,8 +393,6 @@ def test_a_held_span_staging_a_declared_derivative_reads_each_siblings_call_in_i
     rule in the helper (`dew.nn.qwix_rules._here`): the left none, the right int8, never the helper's own
     (`right/helper`, which the rule does not select)."""
     qwix = pytest.importorskip("qwix")
-    from flax import linen as nn
-
     span = _helped_span()
 
     class Sibling(nn.Module):
@@ -426,8 +422,6 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_al
     siblings', which a rule matching `left|right` selects, never the helpers' (`first/helper`); and so in the
     leaf of a model the backward applies afresh (`leaf`, which the rule does not select)."""
     qwix = pytest.importorskip("qwix")
-    from flax import linen as nn
-
     span = _helped_span(afresh)
     pulled = []
 
@@ -461,8 +455,6 @@ def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_its_ca
     each transform JAX makes once of its body reads alike wherever it is applied, the helped one its call's
     rule (`dew.nn.qwix_rules._here`), int8 in both, never the helpers' own, which the rule does not select."""
     qwix = pytest.importorskip("qwix")
-    from flax import linen as nn
-
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
 
@@ -495,8 +487,6 @@ def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whi
     reads the call's rule in both trees it is called from (`dew.nn.qwix_rules._here`), int8, never its own
     (`kept`), which the rule does not select, one transform of the span serving both."""
     qwix = pytest.importorskip("qwix")
-    from flax import linen as nn
-
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra, Protected
 
