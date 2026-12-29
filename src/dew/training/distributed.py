@@ -201,7 +201,9 @@ def link_probe(mesh: Mesh, axis: str, size: int, memory: Sequence[Mapping[str, i
     on the local devices' allocators as `memory` and `grows` read them: compiled, and its argument, outputs
     and temporaries as its executable states them given in turn (`_admitted`), every process alike. Where
     they are not, compiled again at the size room gives beside the temporaries it states, and admitted
-    alike. Its source is placed only once the executable it runs is admitted; None where none is."""
+    alike. Its communicators are admitted beside XLA's pool as a step's are (`_pooled`; row 21221: a sized
+    pool of several processes gathered without). Its source is placed only once the executable it runs is
+    admitted; None where none is."""
     ways, sharding = mesh.shape[axis], NamedSharding(mesh, P(axis))
     program = owned_program(jax.shard_map(
         lambda shard: jax.lax.all_gather(shard, axis, tiled=True), mesh=mesh,
@@ -224,11 +226,26 @@ def link_probe(mesh: Mesh, axis: str, size: int, memory: Sequence[Mapping[str, i
         if not count:
             return None
         executable, fits, _ = admitted(count)
-    if not fits:
+    if not fits or not _pooled(executable, mesh):
         return None
     source = jax.make_array_from_callback(
         (count,), sharding, lambda index: np.zeros(sharding.shard_shape((count,)), np.float32))
     return LinkProbe(executable, source, count * 4)
+
+
+def _pooled(executable: jax.stages.Compiled, mesh: Mesh) -> bool:
+    """Whether every process admits `executable`'s communicators beside XLA's pool: a sized pool of several
+    processes's inside one agreement, as a step's are (`communicators.admit_pool_program`,
+    `memory.fits_everywhere`), a refusal on any process the pool's; a program a compile admitted already
+    (`communicators.admit`) where the pool is unsized or one process's."""
+    from dew.communicators import admit_pool_program
+    from dew.training.memory import fits_everywhere
+
+    def admit() -> int:
+        admit_pool_program(executable, mesh)
+        return 0
+
+    return fits_everywhere(admit, [])[0]
 
 
 def link_bandwidth(mesh: Mesh, axis: str) -> float | None:
@@ -238,8 +255,8 @@ def link_bandwidth(mesh: Mesh, axis: str) -> float | None:
     median of five gathers, after two that warm the collective. Every
     process takes the pool's lowest figure, so every process decides from
     the same number and compiles the same program; the slowest group bounds
-    the step anyway. None where no device holds room for the gather
-    (`link_probe`).
+    the step anyway. None where no device holds room for the gather or
+    its communicators (`link_probe`), every process alike.
 
     `dew.nn.sharding.down_projection` reads the tensor axis's to decide
     whether a down-projection of the residual runs on each tensor shard's
