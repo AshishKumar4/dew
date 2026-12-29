@@ -116,7 +116,7 @@ def served_tables(decoder: CausalTransformer, *, drafts: bool = True) -> Callabl
 
     def derived(held: Mapping) -> dict:
         packs = merges and not decoder.apply(held, method=lambda module: owned())
-        tables = served_merge_tables(thaw(held)['params'], decoder.dtype) if packs else {}
+        tables = served_merge_tables(thaw(held)['params']) if packs else {}
         if drafts:
             states = jax.eval_shape(lambda weights: decoder.apply(weights, method=_drafted_states), held)
             if states is not None:

@@ -316,9 +316,11 @@ def test_a_server_decodes_over_its_packed_merges_as_the_full_passes_compute(form
     for them and its feed-forward) what its full passes over each prefix compute from the merges' own
     parameters, its logits on par with theirs in float64 (check 1): its layers a scan's or each its own, its
     controllers on the passes' clock, and its depth residuals' cached state written in place where the full
-    passes join it. Tables of other weights decode otherwise, so the decode reads them."""
+    passes join it. The tables are a bf16 decoder's of the same weights, which holds them as stored: over a
+    residual kept in fp32 (`residual_in_fp32`) its merges multiply in fp32 too. Tables of other weights
+    decode otherwise, so the decode reads them."""
     looped = decoder(form, steps=3, messages=messages)
-    steps, derive = decode_steps(looped), looped.served_tables()
+    steps, derive = decode_steps(looped), looped.clone(dtype="bfloat16").served_tables()
 
     def served(variables, ids, tables=None):
         held = {**variables, **derive(variables if tables is None else tables)}

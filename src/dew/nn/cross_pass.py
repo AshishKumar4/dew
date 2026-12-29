@@ -367,18 +367,18 @@ class CrossPassMerge(nn.Module):
         return merged_sites((self,), read, bank, messages)[0]
 
 
-def served_merge_tables(params: Mapping, dtype) -> dict:
+def served_merge_tables(params: Mapping) -> dict:
     """`{SERVED_MERGES: ...}` of `params`' merges, each layer's packed under the names of its own modules, the
     leading axes of a stacked layer kept: the sites that merge the bank into one sublayer's input
     (`_merge_groups`) hold, under the first's name, `down` `[sites, 2D, r]`, each site's input and message
-    down projections, and `up` `[sites, r, n * D]`, its gain, forget and (additive) added ones, both in
-    `dtype`, the decoder's compute dtype, which their products multiply in (None: as stored); and under the
-    layer's first name `queries` `[D, sites]`, every site's depth query, in at least fp32 as a merge forms its
+    down projections, and `up` `[sites, r, n * D]`, its gain, forget and (additive) added ones, both as
+    stored: a merge multiplies in its read's dtype, a wide residual's in fp32 whatever the decoder computes
+    in, and casts them there as it casts its own (`_merged_served`, `_merged`); and under the layer's first
+    name `queries` `[D, sites]`, every site's depth query, in at least fp32 as a merge forms its
     own (`merged_sites`). Empty where `params` holds no merge."""
     def joined(sites: Sequence[Mapping], names: Sequence[str], axis: int) -> jax.Array:
-        stacked = jnp.stack([jnp.concatenate([site[name] for name in names], axis=axis) for site in sites],
-                            axis=-3)
-        return stacked if dtype is None else stacked.astype(dtype)
+        return jnp.stack([jnp.concatenate([site[name] for name in names], axis=axis) for site in sites],
+                         axis=-3)
 
     def packed(node: Mapping) -> dict:
         found = {name: child for name, value in node.items() if isinstance(value, Mapping)
