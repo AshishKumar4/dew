@@ -492,9 +492,9 @@ def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
 
 def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
     """The cotangent is the only permitted fp32 buffer the size of the full bf16 streams."""
+    from cold_compiles import uncached
     from kernel_compile import lowered_for
 
-    from dew._cache import uncached
     from dew.nn.hyper_connections import stream_mixes
     from dew.training.live_buffers import assignment_of
 

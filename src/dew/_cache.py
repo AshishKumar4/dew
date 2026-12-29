@@ -234,9 +234,9 @@ def keep(path: Path, record: JSON, what: str, *, once: bool = False) -> None:
 _LOCAL_CACHE_LIMIT: int | None = None
 
 
-_UNCACHED = threading.RLock()
-"""Held while the process's cache is set up again (`enable_compilation_cache`) or turned off for a while
-(`uncached`), so neither restores a setting the other made; one thread may do both, nested."""
+_CACHE_SETUP = threading.RLock()
+"""Held while the process's cache is set up (`enable_compilation_cache`) or its settings are read to decide
+it, so neither meets a setting the other is making; one thread may do both, nested."""
 
 
 def enable_compilation_cache(path: str):
@@ -280,7 +280,7 @@ def enable_compilation_cache(path: str):
     if not is_uri(path):
         os.makedirs(path, exist_ok=True)
     global _LOCAL_CACHE_LIMIT
-    with _UNCACHED:
+    with _CACHE_SETUP:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
         if (root := _environment.read('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
             # Retention is a maintenance operation, never a concurrent reader/writer's eviction.
@@ -407,34 +407,6 @@ def keep_lowerings(path: str | None = None) -> None:
             _LOWERING_DIRECTORY = directory
             if _LOWERING_STORE is not None:
                 _LOWERING_STORE(directory)
-
-
-UNCACHED = ("jax_enable_compilation_cache",)
-"""The settings of JAX's that `uncached` turns off for its block: whether a compile reads and writes the
-persistent cache, which no program reads."""
-
-
-@contextlib.contextmanager
-def uncached() -> Iterator[None]:
-    """Compile with JAX's persistent cache neither read nor written: each program within the block built
-    anew, as a reading of what a fresh compile alone states takes it (an XLA:GPU executable's buffer
-    assignment, which one the cache serves does not hold).
-
-    JAX settles whether a process uses its cache at its first compile and keeps that; its
-    `reset_cache` forgets it, so the compiles inside settle it again with the cache turned off, and
-    the next one after with the setting as it was. Compiles on other threads meanwhile go without the
-    cache, and calls on two threads take turns, so neither restores the setting the other made."""
-    from jax.experimental.compilation_cache import compilation_cache
-
-    with _UNCACHED:
-        enabled = jax.config.jax_enable_compilation_cache
-        jax.config.update('jax_enable_compilation_cache', val=False)
-        compilation_cache.reset_cache()
-        try:
-            yield
-        finally:
-            jax.config.update('jax_enable_compilation_cache', val=enabled)
-            compilation_cache.reset_cache()
 
 
 def rime_build(device) -> str | None:
@@ -1045,13 +1017,14 @@ class _TraceState(Protocol):
 
 def _named_states() -> Iterator[tuple[str, _TraceState]]:
     """`trace_states`' states, each by a name every process states alike: a context of Dew's by its place
-    among them (`_registered`'s label), a setting of JAX's by its own."""
+    among them (`_registered`'s label), a setting of JAX's by its own, but whether a compile reads and writes
+    the persistent cache, which no program reads."""
     from jax._src import config
 
     yield from ((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
                 if context not in RECORDING)
     yield from ((name, state) for name, state in list(config.config._value_holders.items())
-                if isinstance(state, config.State) and name not in UNCACHED)
+                if isinstance(state, config.State) and name != "jax_enable_compilation_cache")
 
 
 @functools.cache
@@ -1505,7 +1478,7 @@ def persist_compilations() -> None:
 
     # One decision per pool. The decision itself can change the local settings on only some ranks.
     # Keying the round by those settings made just those ranks repeat it on entry to fit.
-    with _UNCACHED:
+    with _CACHE_SETUP:
         local = _cache_settings()
         directory, enabled, named = local
         refused = _implicit_refused(local if pool_size() == 1 else None)

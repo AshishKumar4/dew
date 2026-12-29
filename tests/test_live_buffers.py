@@ -23,12 +23,12 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
+from cold_compiles import uncached
 from generation_support import COMPILES_ON_CPU
 from jax import ad_checkpoint
 from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
 
-from dew._cache import uncached
 from dew.nn.kernels import generation
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_module, kernel_launch

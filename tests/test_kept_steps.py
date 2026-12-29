@@ -149,12 +149,12 @@ def test_a_run_whose_groups_each_pool_a_window_takes_its_step_when_resumed(ran, 
     assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
 
 
-def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(ran, tmp_path):
+def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_those_jaxs_cache_served(ran, tmp_path):
     """A run over two phases of batches of one shape, started afresh: each phase finds the step its own trace
     left, where the two went by one name and the first phase traced again. Where JAX's cache holds the run's
-    executables and its kept steps are gone, the second phase's step, loaded on the thread that plans it as
-    the first phase runs, is none the loop built, and the loop keeps none, as a CPU's serializes without its
-    kernels once loaded: the run resumed in that phase took one whose first call failed (row 19776)."""
+    executables and its kept steps are gone, the run loads its steps from that cache and keeps them as if it
+    had built them, and a run resumed in the second phase takes that phase's and steps it (rows 19776,
+    20835)."""
     phased = functools.partial(ran, accumulation=1, phased=True)
     phased("built", 4)
     built = checkpointed(tmp_path / "built")
@@ -164,8 +164,7 @@ def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(r
         for held in (tmp_path / "kept").glob(f"dew-{kind}-*"):
             held.unlink()
     phased("loaded", 4)
-    (resumed,) = phased("loaded", 6)
-    assert not resumed["missed"], resumed["missed"]
+    assert_taken(*phased("loaded", 6))
 
 
 def test_a_cpu_step_that_sorts_is_kept_before_it_first_runs_and_its_next_process_takes_it(ran):
@@ -217,7 +216,7 @@ def test_a_pools_processes_take_the_step_its_first_process_kept(ran, tmp_path):
     assert all("step" in report["traced"] for report in first), first
     assert_taken(*ran("run", 4, processes=2, share="0.8"))
     assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
-    # The write in a cache of its own: a CPU's step that JAX's cache holds is loaded, and none is kept.
+    # The write in a cache of its own, which holds no step the run would take and write none.
     raised = {failing: [each.get("raised") for each in ran(name, 6, kept=kept, processes=2, failing=failing)]
               for name, kept, failing in (("run", "kept", "get"), ("unwritten", "unwritten", "replace"))}
     assert raised == {"get": ["PeerFailure", "OSError"], "replace": ["OSError", "PeerFailure"]}
