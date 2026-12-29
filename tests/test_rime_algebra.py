@@ -17,7 +17,6 @@ import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
-from dew import algebra
 from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
@@ -134,7 +133,7 @@ def test_native_algebra_product_work_sums_and_scan_schedule():
     def price(target):
         return linear_scan.derive(
             linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1), corrects=True,
-            schedule=rime_facts.Fused(target), precision=None, saturation=algebra.SATURATION, checked=True,
+            schedule=rime_facts.Fused(target), precision=None, checked=True,
         ).price.value
 
     h100, a100 = price(target_h100), price(target_a100)

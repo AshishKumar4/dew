@@ -31,7 +31,7 @@ from map_judge import marked_seeds, sharded
 from reference_error import assert_as_exact
 from ssd_support import stepwise_scan
 
-from dew.algebra import SATURATION, scan
+from dew.algebra import scan
 from dew.nn.kernels import (
     diagonal,
     generation,
@@ -573,7 +573,7 @@ def _derived_delta(per_key: bool):
     axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"),
             "g": ("time", "key") if per_key else ("time",), "beta": ("time",)}
     return scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
-                                      state=((keys_, values), jnp.float32)), saturation=SATURATION)
+                                      state=((keys_, values), jnp.float32)))
 
 
 def _tokenwise(q, k, v, g, beta):
