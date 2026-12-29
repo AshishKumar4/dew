@@ -182,7 +182,9 @@ def whole_sequence_operands(query, key, value, mask, bias, **ids) -> tuple:
     taking its own queries' rows over the axes they alone split, a dense mask or bias placed as the logits
     then are, and every id, read at queries and keys alike, with its positions whole, its rows and heads
     kept (`visibility_axes`)."""
-    query, key, value, mask, bias, ids = sequence_whole((query, key, value, mask, bias, ids))
+    # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
+    names = tuple(ids)
+    query, key, value, mask, bias, held = sequence_whole((query, key, value, mask, bias, tuple(ids.values())))
     if shared := _token_axes(query) & _token_axes(key):
         def positions_unshared(entries: tuple) -> tuple:
             return entries[0], _without(entries[1], lambda axis: axis not in shared), *entries[2:]
@@ -190,9 +192,9 @@ def whole_sequence_operands(query, key, value, mask, bias, **ids) -> tuple:
         query, key, value = (_repartitioned(each, positions_unshared) for each in (query, key, value))
         queries, keys = _token_axes(query), _token_axes(key)
         mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
-        ids = {name: held if held is None else jax.tree.map(
-            _rows_and_heads_kept, held, visibility_axes(name, held)) for name, held in ids.items()}
-    return query, key, value, mask, bias, *ids.values()
+        held = tuple(each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
+                     for name, each in zip(names, held, strict=True))
+    return query, key, value, mask, bias, *held
 
 
 def _repartitioned(x, edit):
