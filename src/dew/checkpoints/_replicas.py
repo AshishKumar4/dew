@@ -239,8 +239,8 @@ class _Wire[T](NamedTuple):
 _COUNT = _Wire[int](lambda count: count, lambda sent: integer(sent, "a holder's count"))
 """A count, its own JSON."""
 
-_FLAG = _Wire[bool](lambda flag: flag, lambda sent: boolean(sent, "a holder's flag"))
-"""A flag, its own JSON."""
+_FLAG = _Wire[bool](lambda held: held, lambda sent: boolean(sent, "a holder's flag"))
+"""Whether a holder read a thing so, its own JSON."""
 
 _TABLE = _Wire[dict[str, np.ndarray] | None](
     lambda table: None if table is None else _table_record(table),
