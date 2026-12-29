@@ -829,12 +829,12 @@ def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
     return lambda: atexit.unregister(finish)
 
 
-def _in_each_forked_child(handler: Callable[[], None]) -> None:
-    """`handler` run in each child this process forks, where processes fork: Windows' `os` registers nothing
-    at fork, and a process there, which forks none, imports this module as any other does (Dew's kernels and
-    its programs among its importers)."""
+def _in_each_forked_child(anew: Callable[[], None]) -> None:
+    """`anew`, which makes a state of the parent's afresh, run in each child this process forks, where
+    processes fork: Windows' `os` registers nothing at fork, and a process there, which forks none, imports
+    this module as any other does (Dew's kernels and its programs among its importers)."""
     if hasattr(os, "register_at_fork"):
-        os.register_at_fork(after_in_child=handler)
+        os.register_at_fork(after_in_child=anew)
 
 
 _WORKING: dict[Callable[[], None], threading.Thread] = {}
