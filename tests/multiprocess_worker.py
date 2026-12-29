@@ -727,7 +727,7 @@ def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) ->
     unfit = dataclasses.replace(template, step=jax.ShapeDtypeStruct(
         (2,), template.step.dtype, sharding=template.step.sharding))
     refused(checkpoints, unfit if rank == 1 else template, 1, 1, ValueError, "checkpoint restore")
-    refused(checkpoints, template, None, holder, OSError, "this process's local steps", "latest_step")
+    refused(checkpoints, template, None, holder, OSError, "this process's local steps", "all_steps")
     refused(checkpoints, template, 1, holder, OSError, "checkpoint restore", "restore")
     with Checkpoints(checkpoints.directory) as persistent:
         refused(persistent, template, 1, 1, OSError, "checkpoint restore", "metadata")

@@ -21,7 +21,7 @@ from dew.checkpoints._published import generation
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
-from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded, StepLaunched
+from dew.telemetry.records import CheckpointRequested, FitEnded, StepLaunched
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
@@ -91,9 +91,6 @@ def saved_checkpoint[L, E](
             # room where a step mid-run is skipped, as a save in flight before it that landed short is.
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
-            for skipped in checkpoints.unsaid():
-                skip = CheckpointSkipped(checkpoints.directory, skipped, checkpoints.needed[skipped])
-                trainer._report(skip, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
             if saved == [True] and linked is not None and scores:
@@ -105,6 +102,8 @@ def saved_checkpoint[L, E](
             trainer._report(event, step,
                             functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
             run.last_local_saved = step
+        for skipped in checkpoints.unsaid():
+            trainer._report(skipped, step)
     trainer._display.status("")
     return time.perf_counter() - began
 

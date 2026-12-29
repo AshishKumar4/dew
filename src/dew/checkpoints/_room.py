@@ -5,13 +5,14 @@ the directory then holds less room than the save's own bytes beside a margin for
 (`os.statvfs`'s room an unprivileged writer may take), or no inode: the second reads a failure Orbax or
 TensorStore wrapped, whatever it says. Every process agrees whether any process's save failed so, so every
 process recovers together and none waits at Orbax's barrier for a peer that left it. Recovering, the save's
-partial write is cleared (its `.orbax-checkpoint-tmp` directories), then the committed steps strictly older
-than the last known-good one are deleted, oldest first, one at a time, the save tried after each until it
-lands, as only the write states the encoded bytes it takes; the last known-good step, a newer one, and the
-frozen store the steps share are never touched. A save still short of room is skipped mid-run, the run
-training on; a run's last save waits for room instead, bounded, tried again as room appears, on SIGUSR1, or
-on Enter where its input is a terminal. A save in flight that lands short of room is skipped wherever the run
-next waits for it (`landed`)."""
+partial write is cleared (`cleared`: its step's and its frozen collections'), then the committed steps
+strictly older than the last known-good one are deleted, oldest first, one at a time, the save tried after
+each until it lands, as only the write states the encoded bytes it takes; the last known-good step, a newer
+one, and the frozen collections the steps share are never touched. A save still short of room is skipped
+mid-run, the run training on; a run's last save waits for room instead, bounded, tried again as room appears,
+on SIGUSR1, or on Enter where its input is a terminal. A save in flight that lands short of room is skipped
+wherever the run next waits for it (`landed`), and the next save is landed before the run goes on, so it makes
+its own room (`written`)."""
 
 from __future__ import annotations
 
@@ -29,10 +30,13 @@ from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
+import orbax.checkpoint as ocp
 from etils import epath
 
 from dew._coordination import broadcast_from_process_zero, from_every_process
 from dew.checkpoints._payloads import RESUME
+from dew.checkpoints._step_files import FROZEN_STORE
+from dew.telemetry.records import CheckpointSkipped
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -106,11 +110,15 @@ def agreed_short(checkpoints: Checkpoints, error: BaseException | None, size: in
 
 
 def cleared(directory: str) -> None:
-    """The partial writes of failed saves in `directory` (`*.orbax-checkpoint-tmp*`) removed, by process 0,
-    which writes the steps' directories, while no save is in flight."""
-    if jax.process_index() != 0:
-        return
-    for entry in epath.Path(directory).glob("*.orbax-checkpoint-tmp*"):
+    """The partial writes in `directory` of saves that failed, or whose process was killed, removed while no
+    save is in flight, by the process that writes the directory: each step's, and each frozen collection's a
+    save stores beside them (`FROZEN_STORE`), one under its own name with no commit marker among them, as a
+    store that renames nothing (a bucket) holds it."""
+    root = epath.Path(directory)
+    store = root / FROZEN_STORE
+    frozen = [entry for entry in store.iterdir()
+              if not ocp.utils.is_checkpoint_finalized(entry)] if store.exists() else []
+    for entry in [*root.glob("*.orbax-checkpoint-tmp*"), *frozen]:
         entry.rmtree() if entry.is_dir() else entry.unlink()
 
 
@@ -143,18 +151,18 @@ def settled(checkpoints: Checkpoints, failed: BaseException | None,
     if lacking is None:
         return
     checkpoints._staged.pop(step, None)
-    cleared(checkpoints.directory)
+    if jax.process_index() == 0:
+        cleared(checkpoints.directory)
     skip(checkpoints, step, size, lacking, say)
 
 
 def skip(checkpoints: Checkpoints, step: int, size: int, failed: BaseException,
          say: Callable[[str], None]) -> None:
-    """Step `step`'s save, `size` bytes still to write, skipped for room (`Checkpoints.skipped`, its bytes in
-    `Checkpoints.needed`), said; raised where the checkpoints' `faults` is "raise"."""
+    """Step `step`'s save, `size` bytes still to write, skipped for room (`Checkpoints.skips`), said; raised
+    where the checkpoints' `faults` is "raise"."""
     if checkpoints.faults == "raise":
         raise failed
-    checkpoints.skipped.append(step)
-    checkpoints.needed[step] = size
+    checkpoints.skips.append(CheckpointSkipped(checkpoints.directory, step, size))
     checkpoints._lacking.add(step)
     say(f"The checkpoint of step {step} finds {checkpoints.directory} full ({_free(checkpoints)} bytes free "
         f"of the {size} it needs): skipped, the last known-good step as it was, and the run trains on")
@@ -168,10 +176,12 @@ def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, f
     time, oldest first, the save tried and landed after each (`pruned`), so no step goes that the save, as it
     writes, did not need gone; still short, a step mid-run is skipped (`skip`, False) and a run's last
     (`final`, landed before it returns) waits for room (`waited`), unless the checkpoints' `faults` is
-    "raise" or they allow no wait."""
+    "raise" or they allow no wait. A disk that fills under the write itself is known once the save lands, past
+    this call: the next save, the newest one short of room and older steps there to delete, lands here too."""
     checkpoints._open()
     landed(checkpoints, say)
-    failed = attempted(checkpoints, step, write, landed=final)
+    failed = attempted(checkpoints, step, write, landed=final or (
+        fell_short(checkpoints) and bool(older_steps(checkpoints))))
     if failed is None:
         return True
     if checkpoints.faults == "raise":
@@ -215,7 +225,8 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     if lacking is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
-        cleared(checkpoints.directory)
+        if jax.process_index() == 0:
+            cleared(checkpoints.directory)
     elif landed:
         # Waited for and agreed by the pool: its one outcome, which no later wait settles again (`landed`).
         checkpoints._unlanded = None
@@ -232,9 +243,7 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     barrier)."""
     checkpoints._deleted()
     good = checkpoints._newest(RESUME, None)
-    older = broadcast_from_process_zero([] if good is None else [
-        held for held in checkpoints.committed() if held < good])
-    for step in older:
+    for step in older_steps(checkpoints):
         known = checkpoints.room.held(checkpoints.directory) is not None
         if broadcast_from_process_zero(known and holds(checkpoints, size)):
             return
@@ -244,6 +253,22 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
         say(f"The checkpoint of step {step}, older than the last known-good step {good}, is deleted for room "
             f"in {checkpoints.directory}")
         yield step
+
+
+def fell_short(checkpoints: Checkpoints) -> bool:
+    """Whether the newest save the checkpoints settled was skipped for room (`Checkpoints._lacking`), no step
+    past it committed since."""
+    if not checkpoints._lacking:
+        return False
+    newest = checkpoints._newest(None, None)
+    return newest is None or max(checkpoints._lacking) > newest
+
+
+def older_steps(checkpoints: Checkpoints) -> list[int]:
+    """The committed steps strictly older than the last known-good one (`pruned`), as process 0 lists them."""
+    good = checkpoints._newest(RESUME, None)
+    return broadcast_from_process_zero([] if good is None else [
+        held for held in checkpoints.committed() if held < good])
 
 
 def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],

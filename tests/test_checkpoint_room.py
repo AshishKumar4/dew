@@ -16,7 +16,17 @@ import pytest
 from affine_run import BATCH, Counting, Regression
 from process_support import run_pool
 from recording import RecordingTracker
-from room_support import Landing, Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
+from room_support import (
+    Landing,
+    LocalFull,
+    Quota,
+    Quoted,
+    Stated,
+    nospace,
+    quota,
+    scheduled,
+    wrapped,
+)
 
 from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, need
@@ -231,8 +241,9 @@ def test_a_save_short_of_room_is_sized_by_what_it_writes_not_by_a_stored_frozen_
 def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write(tmp_path):
     """A run whose first save fails with no space as it stores its mebibyte frozen base, before its own
     arrays: the skip it reports (`CheckpointSkipped.needed`) is every byte that save had still to write, the
-    base and the step's arrays, which a retry writes, not the base's alone; its next save stores the base
-    and lands."""
+    base and the step's arrays, which a retry writes, not the base's alone, and the part of the base it wrote
+    takes no room past it; its next save stores the base and lands. A run whose process was killed as it
+    stored its base, or a step, leaves neither part behind a later run's saves."""
     tracker = RecordingTracker()
     checkpoints = Quoted(str(tmp_path / "run"), scheduled({1: 1}), nospace, at="frozen",
                          room=Stated(1 << 60), keep=10)
@@ -243,6 +254,61 @@ def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write
     (skip,) = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
     assert (skip.step, checkpoints.refused, checkpoints.committed()) == (1, [1], [2])
     assert skip.needed > base, (skip.needed, base)
+
+    def left() -> list[str]:
+        root = Path(checkpoints.directory)
+        return [str(path.relative_to(root)) for path in root.rglob("*.orbax-checkpoint-tmp*")]
+
+    assert left() == []
+    (stored,) = (Path(checkpoints.directory) / "frozen").iterdir()
+    for killed in (stored.with_name("0f.orbax-checkpoint-tmp"), stored.parents[1] / "9.orbax-checkpoint-tmp"):
+        killed.mkdir()
+    later = Trainer(Based(), optax.sgd(0.01), key=jax.random.key(0),
+                    checkpoints=Checkpoints(checkpoints.directory, keep=10))
+    later.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=3, checkpoint_every=1)
+    assert left() == [] and stored.exists()
+
+
+def test_a_run_whose_disk_fills_under_a_saves_write_makes_room_at_its_next_save(tmp_path):
+    """A disk that fills as a save's arrays are written, past its call, as a real one does, and stays short:
+    the save is skipped where the run next waits for it, and the save after it makes its own room, deleting
+    the oldest step and landing before the run goes on, so no later save is lost with older steps there to
+    give up. With none to give up (one step kept), each is skipped as it lands and the run trains on."""
+    def fitted(name: str, failing: set[int], **options) -> Landing:
+        checkpoints = Landing(str(tmp_path / name), failing, room=Stated(0), **options)
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=6, checkpoint_every=1)
+        return checkpoints
+
+    made = fitted("made", {4, 5}, keep=10)
+    assert (made.skipped, made.committed()) == ([4], [2, 3, 5, 6])
+    alone = fitted("alone", {2, 3}, keep=1)
+    assert (alone.skipped, alone.committed()) == ([2, 3], [6])
+
+
+def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trains_on(tmp_path):
+    """A run copying every step to its host's own disk, which fills under step 2's copy: that copy is skipped
+    and reported, the one before it kept until the next lands, and the run ends holding its last two. Under
+    `faults="raise"` the run ends at it, the step before it still there to resume from."""
+    def fitted(name: str, **options):
+        tracker = RecordingTracker()
+        checkpoints = LocalFull(str(tmp_path / name), 2, local_directory=str(tmp_path / f"{name}-local"),
+                                local_every=1, **options)
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                          tracker=tracker)
+        steps = Loader(lambda partition: Counting(), None, None, BATCH)
+        return checkpoints, tracker, lambda: trainer.fit(steps, steps=4, checkpoint_final=False)
+
+    checkpoints, tracker, fit = fitted("run")
+    assert int(fit().step) == 4 and checkpoints.latest == 4
+    skips = [(at, record.directory, record.step) for at, record in tracker.artifacts
+             if isinstance(record, CheckpointSkipped)]
+    assert skips == [(3, checkpoints.local_directory, 2)] and checkpoints.skipped == []
+    assert checkpoints.held_beside == {1: [], 2: [1], 3: [1], 4: [3]}
+    raising, _, fit = fitted("raising", faults="raise")
+    with pytest.raises(OSError):
+        fit()
+    assert raising.latest == 1
 
 
 @pytest.mark.parametrize("failure", [

@@ -40,8 +40,12 @@ the replicas that hold it, as Orbax's emergency manager restores a slice from a 
 shard such a process held has a copy on a process that still holds the newest local step (the data-parallel
 replicas of a layout whose fsdp axis stays within hosts), the newest local step is still the pool's
 (`_local_latest`), the others restore it from their disks, and each shard reaches the process that lost it
-from one replica, over the mesh's own collectives (`_from_replicas`). A layout whose shards have no replica on
-another host sends the pool to the persistent checkpoint, as before.
+from one replica, over the mesh's own collectives (`_from_replicas`).
+
+A layout whose shards have no replica on another host reads the local step before it: each process keeps that
+one until every process's newest has committed (`_local_room`), so a run that ends while some have written a
+step and others have not, as its disk fills or its host dies, still resumes from local disks. Only where a
+host's disk is lost with both does the pool go to the persistent checkpoint.
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ import copy
 import dataclasses
 import datetime
 import json
+import logging
 import math
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
@@ -143,7 +148,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Room, landed, need, written
+from dew.checkpoints._room import Room, cleared, landed, need, short, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -208,6 +213,7 @@ from dew.nn.finite import refuse_non_finite
 from dew.nn.precision import at_least_fp32
 from dew.registry import from_record, to_record
 from dew.telemetry.profile import region
+from dew.telemetry.records import CheckpointSkipped
 
 if TYPE_CHECKING:
     import optax
@@ -218,6 +224,8 @@ if TYPE_CHECKING:
     from dew.distributed.host import HostPlacement
     from dew.interop.weights import Storage
     from dew.state import Accumulation, TrainState
+
+_log = logging.getLogger(__name__)
 
 # One field of the train state as a checkpoint holds it: a scalar array, a
 # tree of arrays, or one of the records the state carries beside them. The
@@ -762,9 +770,10 @@ class Checkpoints:
     reported. A save without metrics can never become the best step.
 
     `local_directory` names a path on every host's own disk where the run
-    keeps one more checkpoint, the latest, which `fit` writes every
-    `local_every` steps, or at each share of the run it names, such as `5%`,
-    as `fit` resolves its other cadences (`dew.training.budget.every_step`).
+    keeps its latest step, which `fit` writes every `local_every` steps, or at
+    each share of the run it names, such as `5%`, as `fit` resolves its other
+    cadences (`dew.training.budget.every_step`), and the one before it, until
+    the next is to be written: every process then holds the latest.
     Each process writes the shards its devices hold under its own
     subdirectory, so the same path works for a pod and for one host running
     several processes. `latest` is the newest step every process can
@@ -777,7 +786,8 @@ class Checkpoints:
     partial write and deletes the steps older than the last known-good one until what it writes fits, then
     tries once more; still short, a step mid-run is skipped (`skipped`, the run training on) and a run's last
     waits up to `wait` seconds for room, process 0 keeping the pool's clock, tried again as room grows, on
-    SIGUSR1 to process 0 or on Enter. `faults="raise"` ends the run at the first such failure.
+    SIGUSR1 to process 0 or on Enter. A local step a host's disk has no room for is skipped alike, the one
+    before it kept. `faults="raise"` ends the run at the first such failure.
     """
 
     codec: CompressionSpec | PlaneCodec = CODEC
@@ -802,14 +812,13 @@ class Checkpoints:
         self.codec: CompressionSpec | PlaneCodec = type(self).codec if codec is None else codec
         # A save its directory has no room for (`dew.checkpoints._room`): "continue" recovers it, a step
         # mid-run skipped and a run's last waited for up to `wait` seconds; "raise" ends the run. `room`
-        # reads the directory's room; `skipped` holds the steps whose saves were skipped, in order.
+        # reads a directory's room; `skips` holds the saves skipped, in order, on either tier.
         self.faults, self.wait_seconds, self.room = faults, wait, room or Room()
-        self.skipped: list[int] = []
-        self.needed: dict[int, int] = {}
+        self.skips: list[CheckpointSkipped] = []
         self._said = 0
         # The steps whose saves last settled skipped for room: the one outcome every wait, recovery and
         # published score reads (`_room.landed`, `lost`), a step leaving it as a save of it is made again,
-        # where `skipped` is the history a run reports.
+        # where `skips` is the history a run reports.
         self._lacking: set[int] = set()
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
@@ -844,7 +853,8 @@ class Checkpoints:
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, str, _StepFacts, dict] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
-        self._local_written: tuple[int, str] | None = None
+        # The local save this process wrote last, its step, save id and bytes.
+        self._local_written: tuple[int, str, int] | None = None
         self._recovery: _Recovery | None = None
         # The digests the save still in flight records, which no kept step lists yet.
         self._frozen_pending: set[str] = set()
@@ -1183,8 +1193,9 @@ class Checkpoints:
             registry = _local_types(self.codec)
             # orbax creates no directory for a manager over a subset of the pool.
             epath.Path(self.local_path).mkdir(parents=True, exist_ok=True)
+            # The steps it keeps are deleted by what the pool holds of them (`_local_room`).
             options = ocp.CheckpointManagerOptions(
-                max_to_keep=1, create=False, cleanup_tmp_directories=True,
+                create=False, cleanup_tmp_directories=True,
                 enable_async_checkpointing=True, multiprocessing_options=multiprocessing,
                 async_options=ORDERED_DIRECTORIES)
             self._local_manager = ocp.CheckpointManager(
@@ -1196,33 +1207,32 @@ class Checkpoints:
         return self._local_manager
 
     def _local_latest(self, *, pinned: int | None = None) -> int | None:
-        """Find holders of the pinned step, or of the newest local step for a fresh selection."""
+        """The newest local step the pool can read, or `pinned` where it still can: one every process holds,
+        or one whose holders hold a copy of every shard (`_covered`), which the others recover from them."""
         if self._reading_resume is not None:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
 
-        def own() -> int | None:
+        def own() -> list[int]:
             if self._local_manager is None and not epath.Path(self.local_path).is_dir():
-                return None
-            local = self._open_local()
-            return local.latest_step() if pinned is None else pinned if pinned in local.all_steps() else None
+                return []
+            return [step for step in self._open_local().all_steps() if pinned is None or step == pinned]
 
-        _, told = _coordination.agreed_values("this process's local steps", own, lambda step: step)
-        steps = _coordination.by_rank([
-            None if step is None else _records.integer(step, "a process's local step") for step in told])
         self._recovery = None
-        if len(held := set(steps.values())) == 1:
-            return held.pop()
-        newest = max(step for step in held if step is not None)
-        holders = frozenset(rank for rank, step in steps.items() if step == newest)
-        recorded = self._from_holder(holders, lambda: _grids_recorded(
-            self._header(newest, local=True).custom_metadata or {}))
-        grids = tuple(from_record(Grid, grid) for grid in recorded) if isinstance(recorded, list) else None
-        if grids is None or not _covered(grids, holders):
-            return None
-        self._recovery = _Recovery(newest, holders, grids)
-        return newest
+        _, told = _coordination.agreed_values("this process's local steps", own, lambda steps: steps)
+        held = _coordination.by_rank([_records.integers(steps, "a process's local steps") for steps in told])
+        for step in sorted(set().union(*held.values()), reverse=True):
+            holders = frozenset(rank for rank, steps in held.items() if step in steps)
+            if len(holders) == len(held):
+                return step
+            recorded = self._from_holder(holders, lambda step=step: _grids_recorded(
+                self._header(step, local=True).custom_metadata or {}))
+            grids = [from_record(Grid, grid) for grid in recorded] if isinstance(recorded, list) else None
+            if grids is not None and _covered(grids, holders):
+                self._recovery = _Recovery(step, holders, tuple(grids))
+                return step
+        return None
 
     def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
         """Share the first holder's read or its failure with those that share this process's agreements."""
@@ -1495,6 +1505,9 @@ class Checkpoints:
         if jax.process_index() == 0 and self._complete(newest):
             steps = set(persistent.all_steps())
             swept(self, steps)
+            if not self._swept:
+                # What a process killed as it saved left of its steps, no save of this one in flight.
+                cleared(self.directory)
             for step, needed in roles.items():
                 if not needed or step not in steps or not self._complete(step):
                     continue
@@ -1563,7 +1576,8 @@ class Checkpoints:
                 frozen = _frozen_held(self._custom(kept.step).get('frozen') or {}, self._payloads(kept.step))
                 referenced.update(v for values in frozen.values() for v in values.values())
             for path in root.iterdir():
-                if path.name not in referenced and ocp.utils.is_checkpoint_finalized(path):
+                # A collection whose write a killed process left unfinished is stored anew, no step's to read.
+                if path.name not in referenced or not ocp.utils.is_checkpoint_finalized(path):
                     path.rmtree()
         listed = root.exists() and jax.process_index() == 0
         stored = set(broadcast_from_process_zero([path.name for path in root.iterdir()] if listed else []))
@@ -1787,10 +1801,11 @@ class Checkpoints:
         as `save` takes it (`_Laid`): a save of its own, one with its step's persistent save where they share
         its id (`_save`, `dew.training._written`'s paired writes, `local_save`; row 16520).
 
-        The new step replaces the previous local step. As with `save`, a state with arrays in pinned host
-        memory is written before this returns. The placement is saved with the state, which a pool's resume is
-        held to (`_check_placement`). A non-finite state is refused before the previous local step is touched
-        (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
+        The step before it stays until the next local save, past which every process holds this one
+        (`_local_room`). As with `save`, a state with arrays in pinned host memory is written before this
+        returns. The placement is saved with the state, which a pool's resume is held to (`_check_placement`).
+        A non-finite state is refused before an earlier local step is touched (`refuse_non_finite`): a local
+        copy is the one a restarted node reads first."""
         snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
         rows, apart = laid_out(state)
         written = placement(snapshot.tree)
@@ -1802,32 +1817,66 @@ class Checkpoints:
                 lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
         identity = _save or generation()
         local = self._open_local()
-        for stale in [held for held in local.all_steps() if held >= step]:
-            local.delete(stale)
-        self._local_written = (step, identity)
+        self._local_room(step)
+        self._local_written = (step, identity, need(state_tree))
         self._metadata = None
         profiles = _profiles_at(snapshot.tree)
         profile_metadata = _profile_metadata(snapshot.tree, profiles)
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
+        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
+                                profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
+                                tables=rows),
+                  "profiles": profile_metadata, "processes": jax.process_count(), "placement": written,
+                  "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
         with region("checkpoint.submit_local"):
-            local.save(
-                step,
-                args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
-                force=True,
-                custom_metadata={
-                    **step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                  profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
-                                  tables=rows),
-                    "profiles": profile_metadata,
-                    "processes": jax.process_count(),
-                    "placement": written,
-                    "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
-                },
-            )
+            self._local_landed(lambda: local.save(
+                step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
+                force=True, custom_metadata=custom))
         if _in_place(state_tree):
             # Pinned-host state is written before returning (`_in_place` says why).
             with region("checkpoint.write_in_place"):
-                interrupts_let(local.wait_until_finished)
+                self._local_landed()
+
+    def _local_landed(self, write: Callable[[], object] | None = None) -> None:
+        """This process's local write in flight waited for, or `write` handed to its writer: where its disk
+        has no room for the step (`short`), its partial write cleared and the step before it left as it was,
+        as `faults` allows, its peers told at the next local save (`_local_room`); any other failure
+        raised."""
+        written = self._local_written
+        try:
+            if write is None:
+                interrupts_let(self._open_local().wait_until_finished)
+            else:
+                write()
+        except Exception as failed:
+            if self.faults == "raise" or written is None or not short(
+                    failed, lambda: self.room.held(self.local_path), written[2]):
+                raise
+            cleared(self.local_path)
+            _log.warning("the local checkpoint of step %d finds %s full: skipped, the one before it kept",
+                         written[0], self.local_path)
+
+    def _local_room(self, step: int) -> None:
+        """Make room for a local save of `step`: the one before it landed on every process, which keeps the
+        newest step before `step` that every process holds, or where they hold none alike (a disk lost) its
+        own newest, and deletes every other. So as a step is written each disk holds that one and one whole
+        step beside it, which the pool resumes from where the run ends before every process's has committed.
+        A step one process skipped for room (`_local_landed`) is every process's skip (`skips`)."""
+        local, written = self._open_local(), self._local_written
+
+        def landing() -> list[int]:
+            self._local_landed()
+            return [held for held in local.all_steps() if held < step]
+
+        own, told = _coordination.agreed_values("the local step before it", landing, lambda held: held)
+        shared = set(own).intersection(*(_records.integers(held, "a process's local steps") for held in told))
+        if written is not None and written[0] < step and written[0] not in shared:
+            assert self.local_directory is not None
+            self.skips.append(CheckpointSkipped(self.local_directory, written[0], written[2]))
+        kept = max(shared or own, default=None)
+        for held in local.all_steps():
+            if held != kept:
+                local.delete(held)
 
     def _stage_item(self, step: int, state: TrainState, saved: bytes | None, share: DataPartition | None,
                     rollout: Mapping[str, object] | None, laid: _Laid, *, weights_only: bool = False
@@ -2446,7 +2495,7 @@ class Checkpoints:
         opened = [writer for writer in (self._manager, self._local_manager) if writer is not None]
         local = self._local_manager
         waits = [*([("Checkpoint wait", lambda: landed(self))] if self._manager is not None else []),
-                 *([("Checkpoint wait", local.wait_until_finished)] if local is not None else [])]
+                 *([("Checkpoint wait", self._local_landed)] if local is not None else [])]
 
         def detached():
             self._manager, self._local_manager, self._pending, self._unlanded = None, None, None, None
@@ -2467,7 +2516,7 @@ class Checkpoints:
             # skipped, every process alike (`_room.landed`); the local writer's and the compiles' raised.
             local = self._local_manager
             try:
-                attempted([*([("Checkpoint wait", local.wait_until_finished)] if local is not None else []),
+                attempted([*([("Checkpoint wait", self._local_landed)] if local is not None else []),
                            ("Checkpoint compiles ahead", ahead_done)])
             finally:
                 landed(self)
@@ -2481,10 +2530,15 @@ class Checkpoints:
         last (`final`) waited for, the save in flight before it settled first."""
         return written(self, step, write, final=final, say=say)
 
-    def unsaid(self) -> list[int]:
-        """The steps whose saves were skipped (`skipped`) since this was last read: those a run reports
-        (`dew.telemetry.records.CheckpointSkipped`), a save in flight's among them once a wait settled it."""
-        unsaid, self._said = self.skipped[self._said:], len(self.skipped)
+    @property
+    def skipped(self) -> list[int]:
+        """The steps whose persistent saves were skipped for room, in order (`skips`)."""
+        return [skip.step for skip in self.skips if skip.directory == self.directory]
+
+    def unsaid(self) -> list[CheckpointSkipped]:
+        """The saves skipped (`skips`) since this was last read, those a run reports, a save in flight's among
+        them once a wait settled it."""
+        unsaid, self._said = self.skips[self._said:], len(self.skips)
         return unsaid
 
     def lost(self, step: int) -> bool:
