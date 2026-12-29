@@ -874,8 +874,8 @@ class CausalSelfAttention(nn.Module):
                 rows = None if shared and axes == KV_HEADS else module.rows(heads.dtype, weight, axes)
                 if rows is None:
                     heads, weight = constrain(module(heads, axes=axes), axes), None
-            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
-                                                   weight=weight, scale=scale)))
+            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, tokens, norm=rows, weight=weight,
+                                                   scale=scale)))
         (query, query_hook), (key, key_hook) = hooks
         return query, key, (query_hook, key_hook)
 
@@ -1740,7 +1740,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         ratio = self.qsa.indexer_compress_ratio
         raw = store.entries(INDEX_KEYS, window_slots(self.qsa, firsts), rows)
-        means = window_means(self.qsa, raw.reshape(*firsts.shape, ratio, -1))
+        means = window_means(raw.reshape(*firsts.shape, ratio, -1))
         return window_keys(self.indexer, means, firsts, turn, traced=traced)
 
     @property

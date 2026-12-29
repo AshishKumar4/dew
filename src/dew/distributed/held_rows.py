@@ -35,9 +35,9 @@ from dew.distributed.regions import bounds, host_read, joined, local_parts, loca
 from dew.nn.kernels.options import program
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import (
+    also_boxed,
     boxed,
     boxed_axes,
-    current_boxes,
     declared_axes,
     looked_up,
     parameter_path,
@@ -114,7 +114,7 @@ class HeldRows:
         """The draw's vocabulary extents, including a device-resident receiver's unpadded ones."""
         entries, ranks = [], []
         # The model declares its logical rows even where no layout rule splits them.
-        with boxed({**current_boxes(), **boxed_axes(shapes)}):
+        with also_boxed(boxed_axes(shapes)):
             for group in table_groups(shapes):
                 path, leaf = group[0]
                 axes = declared_axes(path, len(np.shape(leaf))) or ()

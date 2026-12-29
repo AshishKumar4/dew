@@ -325,7 +325,7 @@ class SkyRace:
         body = drawn_body(sky.quadrotor, next(keys), ramp)
         rates = jax.random.uniform(next(keys), (3,), minval=-0.1, maxval=0.1)
         speeds = sky.quadrotor.top_speed * jax.random.uniform(next(keys), (4,), minval=0.25, maxval=0.5)
-        flight = dataclasses.replace(hovering(sky.quadrotor, body, position, orientation), speed=speeds,
+        flight = dataclasses.replace(hovering(body, position, orientation), speed=speeds,
                                      angular_velocity=rates, measured=rates)
         rate_limit = racing.rate_limit * (1 + ramp * racing.rate_spread
                                           * jax.random.uniform(next(keys), (), minval=-1.0, maxval=1.0))

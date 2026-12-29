@@ -2168,11 +2168,10 @@ class GatedDeltaNet(nn.Module):
         if self.householders == 1:
             rows, keys, values = (self._split_heads(part, width) for part, width in
                                   zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
-            ported = (S > 1 and not steps_tokens
-                      and kernel_routed(rows, keys, values, g, beta))
+            ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g)
             if admitted is not None:
                 # Its pieces' conv rounds for the kernel that takes them; its rows' as a decode's.
-                ported = pieces_routed(admitted, rows, keys, values, g, beta)
+                ported = pieces_routed(admitted, rows, keys, values, g)
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
         # The chunked op forms the gates from their pre-activations and, where the layer has made its

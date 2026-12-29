@@ -20,11 +20,10 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
 from dew._rime.composites.attention import LOG2E, stored_output_dtype
-from dew._rime.rows_dispatch import target_facts, target_sm
+from dew._rime.rows_dispatch import on_device, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
 from dew.nn.kv_formats import KVDtype, format_of
-from dew.nn.programs import meshless
 from dew.nn.residuals import Residual
 
 from .attention_masks import KeySpans
@@ -420,19 +419,21 @@ def _query_pulled(statics: Statics, parts: Parts, query: jax.Array, norm: jax.Ar
     return dquery, None if norm is None else dweight[0].astype(norm.dtype)
 
 
-@functools.lru_cache(maxsize=512)
-def decode_plans(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                 value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
-                 accurate: bool) -> tuple[int, str | None]:
+@on_device
+def decode_plans(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
+                 kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, *, softcap: bool,
+                 sinks: bool, ids: bool, accurate: bool) -> tuple[int, str | None]:
     """The splits Rime's plan takes a decode step's keys in on `sm` (`codegen_plan_attention_launch`'s
     `kv_splits`, the count left to it), and why it declines them (its verdict's reason, None where it takes
     them). A split's sinks join at its merge (`attention_decode_merge`, `decode`), so its parts are planned
     without them; one split is the direct launch, which takes them itself, as its own plan admits."""
+    sms, shared = facts
+
     def planned(kind: str, has_sinks: bool):
         return _rime.codegen_plan_attention_launch(
             sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind=kind, dtype=dtype,
             page_size=page_size, mask="full", softcap=softcap, has_sinks=has_sinks, has_doc_ids=ids,
-            accurate=accurate, requested_splits=0)
+            accurate=accurate, requested_splits=0, sm_count=sms, smem_per_block_optin=shared)
 
     split = planned("decode_split", has_sinks=False)
     if not split["admitted"]:
@@ -458,15 +459,18 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
     return splits
 
 
-@functools.lru_cache(maxsize=512)
-def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int, value_dim: int,
-                dtype: str, page_size: int, *, softcap: bool, sinks: bool) -> int:
+@on_device
+def decode_tile(sm: str, facts: tuple[int, int], queries: int, keys: int, heads: int, kv_heads: int,
+                head_dim: int, value_dim: int, dtype: str, page_size: int, *, softcap: bool,
+                sinks: bool) -> int:
     """The queries of a row, at most its `queries`, that one tile of Rime's decode takes on `sm`: its plan's
     rows fit as many whole packs of query heads (`gqa_group_tile`) as possible, leaving unused rows
     where another pack would not fit. Vector kernels and unplanned calls take all the queries."""
+    sms, shared = facts
     plan = _rime.codegen_plan_attention_launch(
         sm, 1, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind="decode_direct",
-        dtype=dtype, page_size=page_size, mask="full", softcap=softcap, has_sinks=sinks)
+        dtype=dtype, page_size=page_size, mask="full", softcap=softcap, has_sinks=sinks,
+        sm_count=sms, smem_per_block_optin=shared)
     if not plan["admitted"] or not plan["uses_tensor_core"]:
         return queries
     return min(queries, plan["block_q"] // plan["gqa_group_tile"])
@@ -487,21 +491,20 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
     and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
     another. None where it takes them."""
-    return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
+    return _decode_declined(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim,
                             dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
                             spans, sources, in_key, quantized, query_sinks, precision, band_width)
 
 
-@functools.lru_cache(maxsize=512)
+@on_device
 def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
                      kv_heads: int, head_dim: int, value_dim: int, dtype: str, value_dtype: str,
                      page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
                      in_key: bool,
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
                      band_width: int | None) -> str | None:
-    """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
-    reads, and by the run's forms (`accurate`) its launches state. Two devices of one SM tag can admit
-    different launches."""
+    """`decode_declined`'s verdict on the device whose `facts` its launches' plans read (`decode_plans`,
+    `composites.common._plan_of`), in the run's forms (`accurate`) its launches state."""
     _, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype, page_size,
                              softcap=softcap, sinks=sinks, ids=False, accurate=accurate)
     if reason is not None:
@@ -535,8 +538,7 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
-    with meshless():
-        return composites.declined(sm, launch, *operands)
+    return generation.unplaced(lambda: composites.declined(sm, launch, *operands))
 
 
 def furthest(ends: jax.Array) -> jax.Array:

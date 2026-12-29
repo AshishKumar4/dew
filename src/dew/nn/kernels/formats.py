@@ -83,16 +83,6 @@ class WindowLayout:
         """The uint32 words a group holds a column: its bytes' then its nibbles' (one block)."""
         return self.byte_words + self.block_words
 
-    @property
-    def weight_bytes(self) -> float:
-        """The bytes a weight costs, its group's words and meta over its depths."""
-        return 4 * (self.words + self.meta_words) / self.group
-
-    @property
-    def base_half(self) -> int:
-        """The 16-bit half of a group's meta (`Bf16Window.meta_halves`) its base is."""
-        return 2 * self.base_word
-
     def byte_depth(self, group, word, code):
         """The depth the byte plane gives word `word`'s byte `code` (`0..3`) of its `byte_block`-deep
         `group`: each byte's sixteen-depth slice holds the group's words in order, as a stage decode reads
@@ -138,6 +128,35 @@ def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) 
     groups, within = np.divmod(np.arange(depth), group)
     word, code = np.divmod(within, 32 // code_width)
     return depth_fn(groups, word, code)
+
+
+@dataclasses.dataclass(frozen=True)
+class NaturalWordLayout:
+    """Natural little-endian packed word layout for block-scaled codes (code `i` at bits `i * width`)."""
+
+    group: int
+    width: int
+    word_bits: int = 32
+
+    @property
+    def codes_per_word(self) -> int:
+        return self.word_bits // self.width
+
+    @property
+    def words_per_group(self) -> int:
+        return self.group // self.codes_per_word
+
+    @property
+    def mask(self) -> int:
+        return (1 << self.width) - 1
+
+    def shifts(self, xp=jnp):
+        return self.width * xp.arange(self.codes_per_word, dtype=xp.uint32)
+
+
+NVFP4_LAYOUT = NaturalWordLayout(formats_of.NVFP4.depth, bits.E2M1.width)
+"""The single natural-order word layout shared by `NvFp4` encoding, reference decoding, and Rime's packed
+operand descriptor (`gemm.NVFP4_PACKING`)."""
 
 
 def form_version(encoder: str, order: np.ndarray) -> bytes:
@@ -429,12 +448,13 @@ def _e2m1_values(codes: jax.Array) -> jax.Array:
 
 
 def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32) -> jax.Array:
-    """Each word's eight E2M1 codes (`[..., words]` uint32 along a K-major row, code `i` at bits `4i`) as
-    their values in `dtype`, `[..., 8 * words]`, a word's codes its consecutive depths: the one word-to-code
-    decode (row 8718), which reads the words where they lie."""
-    shifts = 4 * jnp.arange(8, dtype=jnp.uint32)
-    nibbles = (jnp.asarray(words, jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
-    return _e2m1_values(nibbles.reshape(*nibbles.shape[:-2], 8 * nibbles.shape[-2])).astype(dtype)
+    """Each word's packed E2M1 codes (`[..., words]` uint32 along a K-major row, `NVFP4_LAYOUT`) as
+    their values in `dtype`, `[..., codes_per_word * words]`, a word's codes its consecutive depths:
+    the one word-to-code decode (row 8718), which reads the words where they lie."""
+    nibbles = (jnp.asarray(words, jnp.uint32)[..., None] >> NVFP4_LAYOUT.shifts()) & jnp.uint32(
+        NVFP4_LAYOUT.mask)
+    return _e2m1_values(nibbles.reshape(
+        *nibbles.shape[:-2], NVFP4_LAYOUT.codes_per_word * nibbles.shape[-2])).astype(dtype)
 
 
 @functools.cache
@@ -518,10 +538,11 @@ def _staged_words(codes, xp=jnp):
         fp32 = codes.astype(xp.float32)
         words = fp32.view(np.uint32) if xp is np else jax.lax.bitcast_convert_type(fp32, jnp.uint32)
         nibbles = bits.encoded(words, bits.E2M1, xp)
-    # OCP's natural order: eight consecutive depths a word, code `i` at bits `4i`.
+    # OCP's natural order (`NVFP4_LAYOUT`): `codes_per_word` consecutive depths per uint32 word.
     *lead, depth, width = nibbles.shape
-    grouped = nibbles.reshape(*lead, depth // 8, 8, width)
-    shifts = (4 * xp.arange(8, dtype=xp.uint32))[:, None]
+    codes_per_word = NVFP4_LAYOUT.codes_per_word
+    grouped = nibbles.reshape(*lead, depth // codes_per_word, codes_per_word, width)
+    shifts = NVFP4_LAYOUT.shifts(xp)[:, None]
     return (grouped << shifts).sum(axis=-2, dtype=xp.uint32)
 
 
@@ -1504,15 +1525,6 @@ class Bf16Window(_Packed):
         """Words and exponent metadata both travel with their column."""
         planes = column_axes(axes)
         return {"words": planes, "meta": planes}
-
-    @property
-    def meta_halves(self) -> jax.Array:
-        """Its meta words as their 16-bit halves, low half first (`[..., width, depth // 16]` uint16: a
-        group's base, a zero, its four escapes' bits and two zeros), the stream a stage decode reads beside
-        its words, a 256-deep step's a 32-byte row (`packed.weight_format('window')`)."""
-        meta = jnp.asarray(self.meta, jnp.uint32)
-        halves = jnp.stack([meta & 0xFFFF, meta >> 16], axis=-1).astype(jnp.uint16)
-        return halves.reshape(*meta.shape[:-1], 2 * meta.shape[-1])
 
     def columns(self, spans: Sequence[tuple[int, int]]) -> "Bf16Window":
         """Its output columns in `spans` (`[start, end)` each, side by side) as a window of their own: each

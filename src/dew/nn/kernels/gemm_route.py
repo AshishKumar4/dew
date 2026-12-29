@@ -150,9 +150,8 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     if epilogue is not None or prologued:
         # Prove shard locality and bake whole-domain constants once through the live translated logical
         # program, never retracing shape-dependent user Python at a device's narrower shard.
-        held, summed = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
-                                    jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
-                                    out_dtype=out_dtype)
+        held, summed = _bound_whole(lhs, rhs, (prologue, prologue_arrays, prologue_axes), epilogue,
+                                    epilogue_sides, out_dtype=out_dtype)
         shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
                   for name, split in splits.items()}
         if prologued:
@@ -240,15 +239,14 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
     return hooks, sides, (fn, axes, broadcast, parts)
 
 
-def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
-                 epilogue_sides: tuple, *, out_dtype) -> tuple[Hooks, jnp.dtype]:
+def _bound_whole(lhs, rhs, prologue: tuple, epilogue: Callable | None, epilogue_sides: tuple, *,
+                 out_dtype) -> tuple[Hooks, jnp.dtype]:
     """A kernel gradient's hooks and summation dtype before restricting them to a device's cells (its
     `grouped_matmul.tgmm_call`'s hooks: `transposed_hooks`, its prologue's ranges the gradient's depth), every
     operand abstract (its shape and dtype alone: nothing formed to bind them)."""
     def abstract(value, dtype=None):
         return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
 
-    del gather
     prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
     compute = product_dtype(lhs.dtype, rhs.dtype)

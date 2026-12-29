@@ -889,7 +889,7 @@ class GRPOObjective(TokenScorer):
             return gmpo_terms(terms.policy, terms.old, terms.advantages, mask, terms.segments,
                               self.epsilon_low, self.epsilon_high)
         if self.policy_loss == "reinforce":
-            return reinforce_terms(terms.policy, terms.advantages, mask)
+            return reinforce_terms(terms.policy, terms.advantages)
         if self.policy_loss == "gspo":
             ratio = sequence_log_ratio(terms.policy, terms.old, mask, terms.segments)
             per_token, aux = clipped_surrogate_terms(ratio, terms.advantages, mask,

@@ -659,9 +659,9 @@ def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind)
     with generation.assumed(generation.gpu_target("sm90").replace(multiprocessors=114)), jax.set_mesh(mesh):
         lowered = jax.jit(trained).trace(*operands).lower()
         walk = case.walk("sm_90a")
-    assert walk is not None and walk.multiprocessors == 114
+    assert walk is not None and walk.facts[0] == 114
     device = walk.span()
-    catalog = dataclasses.replace(walk, multiprocessors=0).span()
+    catalog = dataclasses.replace(walk, facts=(0, 0)).span()
     assert device != catalog
     calls = [call for call in kernel_calls(lowered) if call.kind == "rime"]
     forward, = [call for call in calls if call.name == f"{kind}_scan"]

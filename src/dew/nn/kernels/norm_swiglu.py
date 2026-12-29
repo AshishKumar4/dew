@@ -55,13 +55,18 @@ from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
 
-def _selected[C](op: Op[C], case: C, implementation: str) -> str:
-    """The kernel `op` runs for `case`, reported as the target's route (`selection.select`): the one a
-    per-call `implementation` names, as the call's preference, a refused one handing the call to XLA
-    with its refusal; for 'auto', the one `chosen` names, else the target's preference."""
+def _routed[C](op: Op[C], case: C, implementation: str) -> generation.Route:
+    """The route `op` runs `case` by, reported as the target's (`selection.select`): the kernel a per-call
+    `implementation` names, as the call's preference, a refused one handing the call to XLA with its
+    refusal; for 'auto', the one `chosen` names, else the target's preference."""
     named(op, implementation)
     preference = {'auto': (), 'xla': ('xla',)}.get(implementation, (implementation, 'xla'))
-    return select(op, case, preference=preference).kernel
+    return select(op, case, preference=preference)
+
+
+def _selected[C](op: Op[C], case: C, implementation: str) -> str:
+    """The kernel `op` runs for `case` (`_routed`)."""
+    return _routed(op, case, implementation).kernel
 
 
 def named(op: Op, implementation: str) -> str:
@@ -170,8 +175,8 @@ def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: in
         return jax.tree.map(lambda each: jax.sharding.reshard(each, back(kept)), outputs)
 
 
-def _norm_whole(x, scale, inject) -> int:
-    """The last dimensions of a norm's rows `x` each shard holds whole (`_per_shard`'s `whole`): its
+def _norm_whole(scale, inject) -> int:
+    """The last dimensions of a norm's rows each shard holds whole (`_per_shard`'s `whole`): its
     features; a periodic weight's rows too, each period of rows whole on a shard, its residues the weight's
     rows; an injected branch's groups, each shard's branch a row of its whole groups."""
     return 2 if inject is not None else 1 if scale is None else max(1, scale.ndim)
@@ -368,20 +373,24 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, b
 def supplied_total_refused(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
                            dynamic_epsilon: bool = False) -> Refusal | None:
     """Why the norm's resolved kernel reads no sum of squares a GEMM supplies, None where Rime's launch reads
-    it (`has_total`), its first pass skipped. A norm named onto a launch that does not take it answers with
-    that refusal, its code and row kept and its norm named: the choice asking is another's
-    (`fused_gemm.StoredLaunch`), and the norm's own call raises its refusal."""
+    it (`has_total`), its first pass skipped. Where that launch refuses the norm, whether its call falls back
+    to XLA or, `chosen`, raises, the answer is that refusal, its code and row kept: the choice asking is
+    another's (`fused_gemm.StoredLaunch`)."""
     unread = Refusal('consumer', "the norm after the projection reads no supplied sum of squares")
     explicit = generation.kernel_named(Choice.RMS_NORM)
     if (implementation if explicit is None else explicit) not in ('auto', RIME_NORM.name):
         return unread
     eps = jax.ShapeDtypeStruct((), jnp.float32) if dynamic_epsilon else None
+    case = norm_case(x, scale, dtype, None, fp32_statistics=fp32_statistics, supplied_total=True, epsilon=eps)
     try:
-        kernel = rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True,
-                            epsilon=eps)
+        route = _routed(NORM, case, implementation)
     except KernelRefused as refused:
-        return dataclasses.replace(refused.first, detail=str(refused))
-    return None if kernel == RIME_NORM.name else unread
+        found = refused.first
+    else:
+        if route.kernel == RIME_NORM.name:
+            return None
+        found = route.refusal
+    return unread if found is None else dataclasses.replace(found, detail=f"{unread.detail}: {found.detail}")
 
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
@@ -628,7 +637,7 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                            meaning=_Stored(portable, norm, len(operands) - 1)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
-                      _norm_whole(x, scale, inject))
+                      _norm_whole(scale, inject))
 
 
 def collapsed_weights(streams, pre):
@@ -744,7 +753,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
         local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=dyn_meaning),
                      _realized(dyn_forward, _typed(dyn_backward, parameters=2 if eps_whole else 1)))
         whole_flags = (False, False, eps_whole, True) if has_side else (False, eps_whole, True)
-        return _per_shard(local, axes, operands, whole_flags, _norm_whole(x, scale, None))
+        return _per_shard(local, axes, operands, whole_flags, _norm_whole(scale, None))
 
     operands = (x, total, scale) if projected else (x, scale) if gate is None else (x, gate, scale)
 
@@ -769,7 +778,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
-                      _norm_whole(x, scale, None))
+                      _norm_whole(scale, None))
 
 
 def swiglu(gate, up, portable, *, axes=None, implementation=None):

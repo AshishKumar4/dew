@@ -899,7 +899,7 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
         def probe(q, k, v, g, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
             forked = Forked(firsts, loads, stores, (e_key, e_val, e_weight), held)
             for product in ("forward", "training"):
-                routed[product] = scan_kernel(q, k, v, g, beta, state, chunk_size=chunk_size,
+                routed[product] = scan_kernel(q, k, v, g, state, chunk_size=chunk_size,
                                               product=product, forked=forked)
             return jnp.zeros(())
 
@@ -927,7 +927,7 @@ def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
 
         def probe(q, k, v, g, beta):
             with generation.chosen(**named):
-                routed.append(scan_kernel(q, k, v, g, beta, chunk_size=MIN_CHUNK // 2, product=product))
+                routed.append(scan_kernel(q, k, v, g, chunk_size=MIN_CHUNK // 2, product=product))
             return jnp.zeros(())
 
         with generation.assumed("v5e"):
