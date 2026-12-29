@@ -26,18 +26,27 @@ def interception_token():
     return None if qwix is None else qwix.active_interception_token()
 
 
+class _Tree:
+    """The module tree a declared call stood in, as its held rules carry it (`HeldRules.root`): an identity
+    alone, holding nothing of the tree (a Linen scope, an nnx model, their parameters), which a cached
+    program's rule context would keep alive."""
+
+    __slots__ = ()
+
+
 @dataclasses.dataclass(frozen=True)
 class HeldRules:
     """Qwix's rules as a declared call held them (`held_rules`): its providers' `get_rule_at` handlers
     captured (`qwix.pallas.captured_rules`, None where none intercepted), which answer at any module
-    whenever they are asked, and the module the call stood in (`root`, `path`), where a read its rule makes
-    in no module of its own is placed (`_here`). Equal, and hashed, by their statement (`dew._facts.stated`):
-    each op's rule a quantized site reads (`_RULED`) at the call and the providers' dispatch keys (`_stack`),
-    which decide every answer, so a trace's key holds them."""
+    whenever they are asked, and the module the call stood in (`root`, an identity of its tree holding none
+    of it, `_Tree`; `path`), where a read its rule makes in no module of its own is placed (`_here`). Equal,
+    and hashed, by their statement (`dew._facts.stated`): each op's rule a quantized site reads (`_RULED`) at
+    the call and the providers' dispatch keys (`_stack`), which decide every answer, so a trace's key holds
+    them."""
 
     statement: Hashable
     captured: object | None = dataclasses.field(compare=False)
-    root: object = dataclasses.field(compare=False)
+    root: _Tree | None = dataclasses.field(compare=False)
     path: tuple | None = dataclasses.field(compare=False)
     stack: Hashable = dataclasses.field(compare=False)
 
@@ -60,10 +69,7 @@ def deferred() -> Iterator[None]:
     """Within the block, a declared call's rule traced past its call (`dew.nn.derivatives._InContext`): the
     module it is entered in, whoever's (a caller's taking the pullback, none at transposition), stands for
     the call's own (`_here`)."""
-    qwix_pallas = sys.modules.get("qwix.pallas")
-    frame = None if qwix_pallas is None else (qwix_pallas.current_module_root(),
-                                               qwix_pallas.current_module_path())
-    entered = _ENTERED.set(frame)
+    entered = _ENTERED.set(None if "qwix.pallas" not in sys.modules else _frame())
     try:
         yield
     finally:
@@ -80,17 +86,24 @@ def _here(token) -> tuple | None:
     held = _rules_held(token)
     if (token if held is None else held.captured) is None:
         return None
-    from qwix import pallas as qwix_pallas
-
-    root, path = qwix_pallas.current_module_root(), qwix_pallas.current_module_path()
+    frame = _frame()
     if held is None:
-        return root, path
-    entered = _ENTERED.get()
-    if root is None:
+        return frame
+    if frame is None:
         return held.root, held.path
+    (root, path), entered = frame, _ENTERED.get()
     if entered is not None and root is entered[0] and path[:len(entered[1])] == entered[1]:
         return held.root, (*held.path, *path[len(entered[1]):])
-    return root, path
+    return frame
+
+
+def _frame() -> tuple | None:
+    """The current module's root and path as Qwix's providers match their rules against it
+    (`qwix.pallas.current_module_root`, `current_module_path`), None outside every module."""
+    from qwix import pallas as qwix_pallas
+
+    root = qwix_pallas.current_module_root()
+    return None if root is None else (root, qwix_pallas.current_module_path())
 
 
 def _path(token) -> tuple | None:
@@ -134,7 +147,9 @@ def held_rules() -> HeldRules:
     else:
         captured = None
     stack = _providers()
-    return HeldRules(_facts.stated((rules, stack)), captured, root, path, stack)
+    # A tree's own identity, never the tree: the call's held one where it stood in that.
+    tree = root if root is None or isinstance(root, _Tree) else _Tree()
+    return HeldRules(_facts.stated((rules, stack)), captured, tree, path, stack)
 
 
 def _scope() -> tuple:
