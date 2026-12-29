@@ -1750,6 +1750,16 @@ cond {
   ROOT lt = pred[] compare(i, n), direction=LT
 }
 
+gathering {
+  b = f32[2,8] parameter(0)
+  ROOT g = f32[4,8] all-gather(b), replica_groups={{0,1}}, dimensions={0}
+}
+
+idle {
+  b = f32[2,8] parameter(0)
+  ROOT twice = f32[4,8] concatenate(b, b), dimensions={0}
+}
+
 ENTRY e {
   w0 = f32[4,8] parameter(0)
   w1 = f32[2,8] parameter(1)
@@ -1762,6 +1772,8 @@ ENTRY e {
   between = f32[2,8] add(x, x)
   behind = f32[4,8] all-gather-done(ahead)
   rows = f32[4,8] all-gather(x), replica_groups={{0,1}}, dimensions={0}
+  flag = pred[] parameter(4)
+  chosen = f32[4,8] conditional(flag, w2, w2), true_computation=gathering, false_computation=idle
   zero = s32[] constant(0)
   state = (s32[], f32[2,8]) tuple(zero, w1)
   loop = (s32[], f32[2,8]) while(state), condition=cond, body=body
@@ -1769,9 +1781,9 @@ ENTRY e {
 }
 """
 """Three weights' gathers in a scheduled module: the first's (256 bytes) run as one op, the second's (128
-bytes) started and completed with nothing between, the third's (128 bytes) with a launch between, and a loop
-of three trips gathering the second, which it carries unchanged (128 bytes a trip); a batch's input's
-(parameter 2) gathered as one op."""
+bytes) started and completed with nothing between, the third's (128 bytes) with a launch between, the third
+again in one branch of a conditional (128 bytes, at fewest never), and a loop of three trips gathering the
+second, which it carries unchanged (128 bytes a trip); a batch's input's (parameter 2) gathered as one op."""
 
 
 @pytest.mark.mesh(devices=2)
@@ -1784,9 +1796,10 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     argument was read as a weight before; the constant shifted every argument's parameter past the one it
     held, read through JAX's private kept indices). Read with the arguments' origins unknown, the weight's
     gathers are unread, never none. Read in a scheduled module (`gathered_weights`, `GATHERED`): a gather in
-    a loop's body of a weight the loop carries unchanged counts once a trip, and only a gather started apart
-    from its completion with a launch between is one a launch may hide (row 21049: one completed as it
-    started counted as hidden; row 21046: a loop's gathers counted none); a batch's input counts in none."""
+    a loop's body of a weight the loop carries unchanged counts once a trip, one in a conditional's branch at
+    fewest never and at most once, and only a gather started apart from its completion with a launch between
+    is one a launch may hide (row 21049: one completed as it started counted as hidden; row 21046: a loop's
+    and a branch's gathers counted none); a batch's input counts in none."""
     from dew.telemetry.instrumentation import entry_weights, gathered_weights, weight_gathers
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
@@ -1822,9 +1835,10 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     gathered = gathered_weights(GATHERED, weights)
     assert gathered is not None
     assert [(each.bytes, each.runs, each.hidden) for each in gathered] == [
-        (256, 1.0, False), (128, 1.0, False), (128, 1.0, True), (128, 3.0, False)], gathered
+        (256, (1.0, 1.0), False), (128, (1.0, 1.0), False), (128, (1.0, 1.0), True), (128, (0.0, 1.0), False),
+        (128, (3.0, 3.0), False)], gathered
     assert {each.groups for each in gathered} == {((0, 1),)}, gathered
-    assert weight_gathers(GATHERED, weights) == {"forward": 896, "backward": 0, "unknown": 0}
+    assert weight_gathers(GATHERED, weights) == {"forward": 896, "backward": 0, "unknown": 128}
 
 
 def a_fused_attention_counts_the_pairs_its_mask_computes(window):

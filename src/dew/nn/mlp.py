@@ -18,7 +18,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.mesh import TENSOR_AXIS
 from dew.nn.dense import Dense, _promoted
 from dew.nn.dropout import Dropout
-from dew.nn.residuals import Residual, chain_names
+from dew.nn.residuals import Residual, chain_names, gate_up_apart
 
 from .activations import (
     UNGATED,
@@ -273,8 +273,9 @@ class GatedMLP(nn.Module):
             if fused is not None:
                 return fused if self.down_multiplier == 1.0 else scaled(fused, self.down_multiplier)
         # A SiTU, the clamp, the gate's top-k and nGPT's gains take the halves apart.
+        # A rung placing the gate and up apart reads the halves below, each under its own name.
         if (isinstance(activation, str) and self.swiglu_limit is None and not self.activation_sparsity
-                and self.ngpt is None):
+                and self.ngpt is None and not gate_up_apart()):
             gate_up = self._gate_up(x)
             if gate_up is not None and self.gate_multiplier != 1.0:
                 # The gate half scaled as the halves apart scale it (`scaled`), the up half as it is.

@@ -1616,8 +1616,8 @@ def _reads_arguments(computations: Mapping[str, _Computation], computation: _Com
     """Whether `name` in `computation` (its parameters' origins `bound`: the module's own at its entry
     computation, its caller's operands' in a callee) reads a model's variables alone, `element` of it where
     it is a tuple: through the ops that carry a weight (`_CARRIES`), a tuple's element, a concatenation of
-    weights, or a fusion's root through its parameters (`weight_gathers`); False where it reads anything
-    else, None where it reads variables and arguments of unknown origin alone."""
+    weights, or a fusion's or a call's root through its parameters (`weight_gathers`); False where it reads
+    anything else, None where it reads variables and arguments of unknown origin alone."""
     instruction = computation.instructions.get(name)
     if instruction is None:
         return False
@@ -1634,10 +1634,10 @@ def _reads_arguments(computations: Mapping[str, _Computation], computation: _Com
     if op == "concatenate":
         read = [_reads_arguments(computations, computation, each, bound) for each in operands]
         return False if False in read else None if None in read else True
-    if op == "fusion" and element is None and instruction.called:
+    if (op == "call" or (op == "fusion" and element is None)) and instruction.called:
         body = computations[instruction.called[0]]
         return body.root is not None and _reads_arguments(
-            computations, body, body.root, _bound(computations, computation, operands, bound))
+            computations, body, body.root, _bound(computations, computation, operands, bound), element)
     return False
 
 
@@ -1673,28 +1673,31 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
     gather's each by the names of the tuple element that reads its result; `unknown` where none says (XLA's
     combiner joins gathers of both phases under one name) or the operand's origin is unknown, which a
     reader takes as unread, never as none. A gather in a loop counts once a trip (`gathered_weights`); one
-    in a loop whose trips its module states none counts once, `unknown`. None for a module of no entry
-    computation."""
+    whose runs its module bounds but does not state (a loop's trips bounded or unstated, a conditional's
+    branch) counts once, `unknown`. None for a module of no entry computation."""
     gathered = gathered_weights(source, weights)
     if gathered is None:
         return None
     found = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
     for each in gathered:
-        found["unknown" if each.runs is None else each.phase] += each.bytes * (each.runs or 1.0)
+        fewest, most = each.runs
+        found[each.phase if fewest == most else "unknown"] += each.bytes * (fewest if fewest == most else 1.0)
     return found
 
 
 class WeightGather(NamedTuple):
     """One weight operand an optimized module all-gathers (`gathered_weights`): its phase (`forward`,
-    `backward`, or `unknown`, `weight_gathers`'), its gathered bytes a run, the runs one call makes of it
-    (its loops' trips; None where a loop it runs in states none), whether the launches its schedule places
-    between its start and completion may hide it (`collective_overlap`: an asynchronous gather with a launch
-    between; neither one run as one op nor one completed as it starts), and its device groups
-    (`hlo.collective_groups`, every device where it states none)."""
+    `backward`, or `unknown`, `weight_gathers`'), its gathered bytes a run, the fewest and most runs one call
+    makes of it (its loops' trips, as stated or counted; a loop bounded by its counter beside another
+    predicate, or a conditional's branch, at fewest none; a loop whose trips are unread at most infinitely
+    many), whether the launches its schedule places between its start and completion may hide it
+    (`collective_overlap`: an asynchronous gather with a launch between; neither one run as one op nor one
+    completed as it starts), and its device groups (`hlo.collective_groups`, every device where it states
+    none)."""
 
     phase: str
     bytes: int
-    runs: float | None
+    runs: tuple[float, float]
     hidden: bool
     groups: tuple[tuple[int, ...], ...]
 
@@ -1703,9 +1706,10 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
                      ) -> list[WeightGather] | None:
     """Each weight operand one call of an optimized module all-gathers (`WeightGather`, `weight_gathers`):
     read in its entry computation and every computation it runs there, a fusion's, a call's, a generic async
-    op's and a loop's body, whose parameter's elements the loop carries unchanged hold what its operand's
-    do (`_looped`), each gather of a body run as many times as its loops' trips (`_call_counts`). None for a
-    module of no entry computation."""
+    op's, a conditional's branches (each bound to its own operand) and a loop's body, whose parameter's
+    elements the loop carries unchanged hold what its operand's do (`_looped`), each gather of a body run as
+    many times as its loops' trips (`_call_counts`, `_bounded_calls`). None for a module of no entry
+    computation."""
     source = source if isinstance(source, str | jax.stages.Compiled) else "\n".join(source)
     computations, entry = _read(source)
     if entry is None:
@@ -1732,7 +1736,7 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
                 "unknown" if weighed is None else phase(named) if len(operands) == 1
                 else phase(said[0]) if said else "unknown", size, *told))
 
-    def walk(name: str, bound: Origins, runs: float | None) -> None:
+    def walk(name: str, bound: Origins, runs: tuple[float, float]) -> None:
         computation = computations[name]
         read = _users(computation)
         # An asynchronous op's result is its `-done`'s, whose tuple elements read it.
@@ -1762,13 +1766,27 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
                 # operands its own.
                 walk(instruction.called[0], _bound(computations, computation, instruction.operands, bound),
                      runs)
+            elif instruction.op == "conditional" and instruction.called:
+                # Each branch at most as often as the conditional runs, at fewest never; its parameter its
+                # own operand, past the predicate.
+                for number, branch in enumerate(instruction.called, 1):
+                    walk(branch, _bound(computations, computation, instruction.operands[number:number + 1],
+                                        bound), (0.0, runs[1]))
             elif instruction.op == "while" and instruction.called:
-                trips = _call_counts(instruction, computation, computations)[_body(instruction)]
-                walk(_body(instruction), _looped(computations, computation, instruction, bound),
-                     None if runs is None or not math.isfinite(trips) else runs * trips)
+                body = _body(instruction)
+                trips = _call_counts(instruction, computation, computations)[body]
+                exact = math.isfinite(trips) and body not in _bounded_calls(instruction, computation,
+                                                                            computations)
+                walk(body, _looped(computations, computation, instruction, bound),
+                     (_times(runs[0], trips if exact else 0.0), _times(runs[1], trips)))
 
-    walk(entry, weights, 1.0)
+    walk(entry, weights, (1.0, 1.0))
     return found
+
+
+def _times(runs: float, trips: float) -> float:
+    """`runs` times `trips`, none where either is (an infinite count of none none)."""
+    return 0.0 if runs == 0.0 or trips == 0.0 else runs * trips
 
 
 def _looped(computations: Mapping[str, _Computation], caller: _Computation, loop: _Instruction,

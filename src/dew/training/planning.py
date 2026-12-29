@@ -15,6 +15,7 @@ import functools
 import gc
 import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -1579,11 +1580,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         read = self.update_priced(split, target)
         if not all(self.gather(read is not None)) or read is None:
             return split
-        priced = Priced(target, split, read.most(split), read.exposed + read.hideable)
+        priced = Priced(target, split, read.most(split), read.exposed[1] + read.hideable[1])
         # The fit at its fewest seconds, all its hideable gathers hidden (`Updated.least`), against which a
-        # place at the default effort is taken only where its most is less (`unpipelined`).
+        # place at the default effort is taken only where its most is less (`unpipelined`); the coarser and
+        # finer places priced against its most, none where that is unbounded (a gather's link unpriced).
         taken = (None if not defaulted else unpipelined(
             self, defaulted, split, named, priced._replace(seconds=read.least(split))))
+        if taken is None and not all(self.gather(math.isfinite(priced.seconds))):
+            return split
         if taken is None and coarse is not None:
             taken = self.coarser(coarse, heavier, split, named, priced)
         return taken if taken is not None else self.lighter(finer, lighter, split, named, priced)

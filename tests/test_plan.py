@@ -13,6 +13,7 @@ import gc
 import itertools
 import json
 import logging
+import math
 import struct
 import types
 import weakref
@@ -224,14 +225,14 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
 
     # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s exposed and 0.5 s
     # hideable, at fewest 0.2 s beside the longer of 0.8 s and 1 s.
-    fitted = Updated(0.8, 0.1, 0.5)
+    fitted = Updated(0.8, (0.1, 0.1), (0.5, 0.5))
 
     def asked(reads, roofline=0.4, gathers=(0.2, 0.0)):
         named, compiled = [], []
         fake.asked, fake.current = [], fit
         # Each place's roofline and a microbatch's gathers its compile reads, exposed and hideable.
         fake.cheaper = lambda split, priced: roofline + split * priced.gathered < priced.seconds
-        fake.update_priced = lambda split, target: Updated(roofline, *gathers)
+        fake.update_priced = lambda split, target: Updated(roofline, *((each, each) for each in gathers))
         # The lightest's miss reads the last as the lightest fitting, past the one between, or prices them
         # and reads none, or prices none.
         fake.by_shortfall = lambda rungs, missed: Shortfall(rungs, rungs[-1] if reads == "last" else None,
@@ -242,7 +243,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2), fitted.exposed + fitted.hideable)
+        priced = Priced(None, 2, fitted.least(2), fitted.exposed[1] + fitted.hideable[1])
         return unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")
@@ -258,7 +259,8 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     assert asked("last", gathers=(0.0, 0.3))[0] == 2
     # At fewest 1 s, its 0.5 s hideable hidden, but at most 1.4 s: the bounds overlap, the search stands at
     # the fit, as where its exposed gathers leave it slower.
-    for gathers in ((0.0, 0.5), (0.5, 0.0)):
+    # A gather on a link of no stated rate, unbounded at most, alike.
+    for gathers in ((0.0, 0.5), (0.5, 0.0), (0.0, math.inf)):
         assert asked("last", gathers=gathers) == (None, ["minimal_with_scan_and_conv", "minimal"],
                                                   ["minimal_with_scan_and_conv", "minimal"], fit)
 
@@ -278,7 +280,7 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert sorted(map(sorted, links)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
 
     def priced(*groups: tuple[int, ...]) -> bool:
-        return within(WeightGather("forward", 64, 1.0, hidden=False, groups=groups), links, mesh.size)
+        return within(WeightGather("forward", 64, (1.0, 1.0), hidden=False, groups=groups), links, mesh.size)
 
     assert priced((0, 2, 4, 6), (1, 3, 5, 7)) and priced((0, 4), (2, 6), (1, 5), (3, 7))
     assert not priced((0, 1), (2, 3), (4, 5), (6, 7)) and not priced()

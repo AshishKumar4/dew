@@ -762,6 +762,7 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'minimal': _MINIMAL,
     'minimal_with_context': _MINIMAL_WITH_CONTEXT,
     'minimal_with_context_offload_q_proj': _offloaded(_MINIMAL_WITH_CONTEXT, Residual.Q_PROJ),
+    'minimal_with_context_offload_gate': _offloaded(_MINIMAL_WITH_CONTEXT, Residual.GATE_PROJ),
     'minimal_with_context_offload_mlpwi': _offloaded(
         _MINIMAL_WITH_CONTEXT, Residual.GATE_PROJ, Residual.UP_PROJ),
     'minimal_with_context_offload_all': _offloaded(_MINIMAL_WITH_CONTEXT, *_MINIMAL_WITH_CONTEXT.save),
@@ -788,8 +789,9 @@ context and recomputes only the norms (`Residual.NORMED`, `Residual.MIXER_NORMED
 it keeps, and its sibling that keeps the MLP's gate and up projections' outputs in pinned host memory in place
 of the device (`..._offload_mlpwi`: a host whose link to the device hides the copies, an NVLink-C2C one, takes
 it by name; no rung, as a PCIe link's copies stall a step an in-device rung runs without them). Each host
-preset moves the names it holds on the host from its device preset's saves (`_offloaded`), the gate and up
-projections together: a packed feed-forward's one value carries both names, which one placement holds,
+preset moves the names it holds on the host from its device preset's saves (`_offloaded`); one moving the
+gate's alone splits a packed feed-forward's value, each half where the preset places it
+(`residuals.gate_up_apart`),
 `minimal_with_mixer_normed_delta_proj_scan_and_conv`, which keeps a mixer's own norm's output
 (`Residual.MIXER_NORMED`) beside the next one's saves,
 `minimal_with_normed_delta_proj_scan_and_conv`, which keeps each pre-norm's output (`Residual.NORMED`)

@@ -5,6 +5,7 @@ compile runs, each on the link its device groups cross."""
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -52,45 +53,51 @@ class Priced(NamedTuple):
 
 class Updated(NamedTuple):
     """A fitted step's update (`updated`): the seconds its roofline updates in (`update_seconds`, which
-    prices no link) and a microbatch's weight gathers' seconds over the FSDP link, those no launch can hide
-    (`exposed`: run as one op, or completed as they start) and those its schedule starts apart from their
-    completion with launches between (`hideable`, `WeightGather.hidden`)."""
+    prices no link) and a microbatch's weight gathers' seconds, `(fewest, most)` each, those no launch can
+    hide (`exposed`: run as one op, or completed as they start) and those its schedule starts apart from
+    their completion with launches between (`hideable`, `WeightGather.hidden`): a gather at its fewest and
+    most runs (`WeightGather.runs`) over its link, one on a link the run states no rate of none at fewest and
+    unbounded at most."""
 
     seconds: float
-    exposed: float
-    hideable: float
+    exposed: tuple[float, float]
+    hideable: tuple[float, float]
 
     def least(self, split: int) -> float:
-        """The fewest seconds it updates in at `split` microbatches: its exposed gathers beside the longer of
-        its roofline and its hideable gathers, those at best all hidden."""
-        return split * self.exposed + max(self.seconds, split * self.hideable)
+        """The fewest seconds it updates in at `split` microbatches: its fewest exposed gathers beside the
+        longer of its roofline and its fewest hideable gathers, those at best all hidden."""
+        return split * self.exposed[0] + max(self.seconds, split * self.hideable[0])
 
     def most(self, split: int) -> float:
-        """The seconds it updates in at `split` microbatches with none of its gathers hidden."""
-        return self.seconds + split * (self.exposed + self.hideable)
+        """The most seconds it updates in at `split` microbatches: its most gathers, none hidden."""
+        return self.seconds + split * (self.exposed[1] + self.hideable[1])
 
 
 def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
             rate: float | None) -> Updated | None:
     """The update of `candidate`'s step at `split` microbatches (`Updated`), its weight gathers its compile's
-    (`gathered_weights`, each run as often as its loops' trips) at the FSDP link's `rate` (none where the run
-    states no link), each device taking the shards its group's others hold; None where its roofline is
-    unread, a gather's trips are, or a gather crosses devices of another link than FSDP's (`fsdp_links`),
-    whose rate the run states none of."""
+    (`gathered_weights`), each on the FSDP link at its `rate` where its device groups lie within FSDP's
+    (`fsdp_links`), each device taking the shards its group's others hold; a gather on any other link, or
+    where the run states no FSDP rate, priced none at fewest and unbounded at most. None where its roofline
+    is unread."""
     from dew.training._candidates import step_weights
 
     seconds = update_seconds(candidate, split, target)
-    gathered = gathered_weights(executable, step_weights(executable)) if rate else []
+    gathered = gathered_weights(executable, step_weights(executable))
     if seconds is None or gathered is None:
         return None
-    links, exposed, hideable = fsdp_links(mesh), 0.0, 0.0
+    links = fsdp_links(mesh)
+    exposed, hideable = [0.0, 0.0], [0.0, 0.0]
     for each in gathered:
-        if each.runs is None or rate is None or not within(each, links, mesh.size):
-            return None
+        held = hideable if each.hidden else exposed
+        if rate is None or not within(each, links, mesh.size):
+            held[1] = math.inf  # A link of no stated rate: none at fewest, unbounded at most.
+            continue
         widest = max(map(len, each.groups), default=mesh.size)
-        taken = each.bytes * each.runs * (widest - 1) / widest / rate
-        exposed, hideable = (exposed, hideable + taken) if each.hidden else (exposed + taken, hideable)
-    return Updated(seconds, exposed, hideable)
+        if widest > 1:  # Each device takes the shards its group's others hold.
+            once = each.bytes * (widest - 1) / widest / rate
+            held[0], held[1] = held[0] + once * each.runs[0], held[1] + once * each.runs[1]
+    return Updated(seconds, (exposed[0], exposed[1]), (hideable[0], hideable[1]))
 
 
 def fsdp_links(mesh: Mesh) -> list[frozenset[int]]:
@@ -114,8 +121,9 @@ def unpipelined(search: FitSearch, lighter: Sequence[Rung], split: int, named: l
                 ) -> int | None:
     """`split` at the lightest of `lighter`, the places lighter than `search`'s fit at XLA's effort, each at
     XLA's default effort, that fits and updates surely faster than the fit at its fewest seconds (`priced`,
-    `Updated.least`): asked while its roofline alone is faster (`FitSearch.cheaper`), taken where its update
-    with none of its gathers hidden is (`Updated.most`); bounds that overlap claim no speedup. The lightest
+    `Updated.least`): asked while its roofline alone is faster (`FitSearch.cheaper`), taken where its most
+    seconds are fewer (`Updated.most`). Bounds that overlap tell no faster place, a compile-only search
+    timing none: the fit stands, as where a gather's link or runs are unread. The lightest
     first, then the lightest its miss's live set reads as fitting (`FitSearch.by_shortfall`), in the ladder's
     order where some process's miss prices them not; None, the search put back at the fit, otherwise
     (`FitSearch.repriced`)."""

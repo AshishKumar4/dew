@@ -1799,13 +1799,13 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
 
 @pytest.mark.shared_setup("spanned_chunks")
 def test_an_offloading_spanned_chunk_computes_the_unchunked_rungs_gradients(spanned_chunks):
-    """A `spanned_local` rung of uneven replay chunks of three that offloads its feed-forward's gate and up
-    projections (`minimal_with_context_offload_mlpwi`) computes the unchunked rung's logits and gradients
+    """A `spanned_local` rung of uneven replay chunks of three that offloads its context and gate
+    (`minimal_with_context_offload_gate`) computes the unchunked rung's logits and gradients
     (`spanned_chunks`), check 1 in BF16 against float64, each row held to its own value (`terms=False`)."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
 
     offloading = CausalTransformer(**spanned_chunks["config"], dtype=jnp.bfloat16, remat=dataclasses.replace(
-        REMAT_POLICIES["minimal_with_context_offload_mlpwi"], spanned_local=True, spanned_chunk=3))
+        REMAT_POLICIES["minimal_with_context_offload_gate"], spanned_local=True, spanned_chunk=3))
     assert_as_exact(_chunk_step(offloading), spanned_chunks["reference"], spanned_chunks["draw"],
                     "spanned_chunk=3 offload bf16", seeds=8, truth_fn=spanned_chunks["truth"], terms=False)
 
