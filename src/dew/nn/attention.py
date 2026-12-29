@@ -1440,8 +1440,9 @@ def _scaled_dot_product_attention_body(
             # that axis off both, each device still taking its own queries' rows over the axes they alone
             # split; every id, read at queries and keys alike, its positions whole, its rows and heads kept.
             query, key, value = (_tokens_without(each, shared) for each in (query, key, value))
-            mask, bias = (whole_along(whole_along(each, -1), -2) if isinstance(each, jax.Array) else each
-                          for each in (mask, bias))
+            # A dense mask or bias placed as the logits are, the queries' and keys' axes their own.
+            queries, keys = _token_axes(query), _token_axes(key)
+            mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
             (segment_ids, key_segment_ids, block_groups, image_groups, key_valid, key_runs, places,
              query_slots) = (_positions_whole(name, held) for name, held in (
                     ("segment_ids", segment_ids), ("key_segment_ids", key_segment_ids),
@@ -1518,6 +1519,23 @@ def _tokens_without(x: jax.Array, axes: set[str]) -> jax.Array:
     entries = list(spec_partitions(placed.spec, x.ndim))
     position = jax.sharding.PartitionSpec(entries[1])
     entries[1] = kept_axes(position, lambda axis: axis not in axes).partitions[0]
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, with_partitions(
+        placed.spec, tuple(entries))))
+
+
+def _pairwise_aligned(x, queries: set[str], keys: set[str]):
+    """A dense mask or bias `x` `[..., Q, K]` with its queries' positions on none but the axes `queries`
+    names and its keys' on none but those of `keys` (the logits' own placement, `mesh.kept_axes`), every
+    other placement as it was; itself where it holds no other (a mask of another form, one placed nowhere)."""
+    placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+    if placed is None:
+        return x
+    entries = list(spec_partitions(placed.spec, x.ndim))
+    for dim, allowed in ((-2, queries), (-1, keys)):
+        position = jax.sharding.PartitionSpec(entries[dim])
+        entries[dim] = kept_axes(position, allowed.__contains__).partitions[0]
+    if tuple(entries) == tuple(spec_partitions(placed.spec, x.ndim)):
+        return x
     return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, with_partitions(
         placed.spec, tuple(entries))))
 
