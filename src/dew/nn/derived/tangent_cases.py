@@ -167,85 +167,55 @@ def _unit_rows_0(x1, x2, x3, x4):
     return (v11, v15)
 
 
-_compensated_pair_sum_forms = _generated.Forms(single=True, cases={
+_compensated_pair_sum_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32',) * 5,)):
         _compensated_pair_sum_0,
     ('accurate', 'sm90', (*('float32',) * 5,)):
         _compensated_pair_sum_0,
-}, shaped=False, ranked=False)
+}, ranked=False)
 
 
-def compensated_pair_sum(*operands, policy: str = 'default', target: str = 'sm90'):
-    """compensated_pair_sum's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_compensated_pair_sum_forms, operands, policy, target)
-
-
-_compensated_sum_forms = _generated.Forms(single=True, cases={
+_compensated_sum_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32',) * 3,)):
         _compensated_sum_0,
     ('accurate', 'sm90', (*('float32',) * 3,)):
         _compensated_sum_0,
-}, shaped=False, ranked=False)
+}, ranked=False)
 
 
-def compensated_sum(*operands, policy: str = 'default', target: str = 'sm90'):
-    """compensated_sum's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_compensated_sum_forms, operands, policy, target)
-
-
-_exp_forms = _generated.Forms(single=True, cases={
+_exp_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32[1]',) * 3,)):
         _exp_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
         _exp_0,
-}, shaped=False)
+})
 
 
-def exp(*operands, policy: str = 'default', target: str = 'sm90'):
-    """exp's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_exp_forms, operands, policy, target)
-
-
-_exp2_forms = _generated.Forms(single=True, cases={
+_exp2_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32[1]',) * 3,)):
         _exp2_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
         _exp2_0,
-}, shaped=False)
+})
 
 
-def exp2(*operands, policy: str = 'default', target: str = 'sm90'):
-    """exp2's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_exp2_forms, operands, policy, target)
-
-
-_gelu_exact_forms = _generated.Forms(single=True, cases={
+_gelu_exact_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32[1]',) * 3,)):
         _gelu_exact_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
         _gelu_exact_0,
-}, shaped=False)
+})
 
 
-def gelu_exact(*operands, policy: str = 'default', target: str = 'sm90'):
-    """gelu_exact's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_gelu_exact_forms, operands, policy, target)
-
-
-_largest_peak_forms = _generated.Forms(single=True, cases={
+_largest_peak_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32',) * 3,)):
         _largest_peak_0,
     ('accurate', 'sm90', (*('float32',) * 3,)):
         _largest_peak_0,
-}, shaped=False, ranked=False)
+}, ranked=False)
 
 
-def largest_peak(*operands, policy: str = 'default', target: str = 'sm90'):
-    """largest_peak's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_largest_peak_forms, operands, policy, target)
-
-
-_logistic_forms = _generated.Forms(single=True, cases={
+_logistic_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32[1]',) * 3,)):
         _logistic_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
@@ -254,28 +224,18 @@ _logistic_forms = _generated.Forms(single=True, cases={
         _logistic_0,
     ('accurate', 'sm90', (*('float64[1]',) * 3,)):
         _logistic_1,
-}, shaped=False)
+})
 
 
-def logistic(*operands, policy: str = 'default', target: str = 'sm90'):
-    """logistic's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_logistic_forms, operands, policy, target)
-
-
-_softplus_forms = _generated.Forms(single=True, cases={
+_softplus_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32[1]',) * 3,)):
         _softplus_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
         _softplus_0,
-}, shaped=False)
+})
 
 
-def softplus(*operands, policy: str = 'default', target: str = 'sm90'):
-    """softplus's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_softplus_forms, operands, policy, target)
-
-
-_squash_forms = _generated.Forms(single=True, cases={
+_squash_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32[1]',) * 3,)):
         _squash_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
@@ -284,15 +244,10 @@ _squash_forms = _generated.Forms(single=True, cases={
         _squash_0,
     ('accurate', 'sm90', (*('float64[1]',) * 3,)):
         _squash_0,
-}, shaped=False)
+})
 
 
-def squash(*operands, policy: str = 'default', target: str = 'sm90'):
-    """squash's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_squash_forms, operands, policy, target)
-
-
-_unit_rows_forms = _generated.Forms(single=False, cases={
+_unit_rows_forms = _generated.Forms(cases={
     ('default', 'sm90', (*('float32',) * 4,)):
         _unit_rows_0,
     ('accurate', 'sm90', (*('float32',) * 4,)):
@@ -301,9 +256,4 @@ _unit_rows_forms = _generated.Forms(single=False, cases={
         _unit_rows_0,
     ('accurate', 'sm90', (*('float64',) * 4,)):
         _unit_rows_0,
-}, shaped=False, ranked=False)
-
-
-def unit_rows(*operands, policy: str = 'default', target: str = 'sm90'):
-    """unit_rows's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_unit_rows_forms, operands, policy, target)
+}, ranked=False)

@@ -16,7 +16,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
-from low_precision_support import grouped_truth, nvfp4, nvfp4_quantized, routed
+from low_precision_support import grouped_truth, nvfp4, routed
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
@@ -60,19 +60,26 @@ def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.
     return bank, np.stack([values for _, values in matrices])
 
 
+def _nibbles(words) -> np.ndarray:
+    """Each of `words`' (`[..., n]` uint32) eight 4-bit codes, code `i` at bits `4i`: `[..., 8 n]`."""
+    words = np.asarray(words)
+    return ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
+
+
 def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
-    """`formats.NvFp4.quantized` against the tile's own codes (`bits.nvfp4_coded`, packed): its codes, block
-    scales and tensor scale, words K-major in OCP's natural order (word w holds depths 8w..8w+7:
-    `formats.staged_rows` each depth its own), `NvFp4.codes` reading back in depth order."""
+    """`formats.NvFp4.quantized` against the tile's own codes (`bits.nvfp4_coded`): its block scales and
+    tensor scale, its words K-major in OCP's natural order (word w's code i the depth 8w + i, at bits 4i),
+    and `NvFp4.codes` their values in depth order."""
     x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
     matrix = formats.NvFp4.quantized(x)
-    words, scales, scale = nvfp4_quantized(x)
-    natural = bits.nvfp4_decoded(words, jnp.full(scales.shape, bits.NVFP4_OWED, jnp.float8_e4m3fn))
-    np.testing.assert_array_equal(np.asarray(matrix.codes()), np.asarray(natural, np.float32))
+    codes, scales, scale = bits.nvfp4_coded(x)
+    codes = np.asarray(codes, np.uint8)
+    np.testing.assert_array_equal(np.asarray(matrix.codes()),
+                                  codes.view(ml_dtypes.float4_e2m1fn).astype(np.float32))
+    np.testing.assert_array_equal(_nibbles(matrix.words), codes.T)
     np.testing.assert_array_equal(np.asarray(matrix.scales.T, np.float32), np.asarray(scales, np.float32))
     assert float(matrix.scale) == float(scale)
     assert matrix.words.shape == (64, 256 // 8)
-    np.testing.assert_array_equal(formats.staged_rows(256), np.arange(256))
 
     # NVFP4, ternary, and window packings share Rime's single validated Packing codec (row 20652).
     import rime as _rime
@@ -474,9 +481,8 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
 
 
 def test_e8m0_bit_form_is_exact():
-    """`E8M0_SCALE_FORM` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal
+    """`bits.e8m0_decoded` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal
     `0x00` and `0xFF` NaN across fp32 and fp64 (row 9040)."""
-    # Exhaustive check of branchless E8M0_SCALE_FORM across all 256 bytes and high-byte noise.
     all_bytes = np.arange(256, dtype=np.uint32)
     exp_normal = np.ldexp(np.ones(254, dtype=np.float32), np.arange(1, 255) - 127)
     for high in (0, 0xAB00, 0xFFFF00, 0x12345600):
@@ -531,19 +537,15 @@ class _EarlierBank:
 
 
 def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
-    """`formats.NvFp4`'s form version, `formats.FORM` (the encoder's digest, `bits.BitForm.version`;
-    algebra.md 7.4, row 6101), held beside its words (`formats.stored`), checked by `formats.restored`."""
+    """`formats.NvFp4`'s form version, `formats.FORM` (`formats.form_version`, row 6101), held beside its
+    words (`formats.stored`), checked by `formats.restored`."""
     bank, _ = nvfp4_bank(3, 2, 256, 128)
     assert bank.form == formats.FORM
     stacked = jax.tree.map(lambda *layers: jnp.stack(layers), bank, bank)
     assert stacked.layer(jnp.int32(1)).form == formats.FORM
-    reordered = formats.form_version(bits.NVFP4_BFLOAT16_FORM.version,
-                                     formats.staged_rows(formats.NVFP4_STAGE)[::-1])
-    assert reordered != formats.FORM
     other = dataclasses.replace(bank, form=bytes(8))
-    for refused in (dataclasses.replace(bank, form=reordered), other):
-        with pytest.raises(ValueError):
-            refused.checked()
+    with pytest.raises(ValueError):
+        other.checked()
     _saved(tmp_path / "same", {"bank": bank})
     restored = _restore(tmp_path / "same", _template({"bank": bank}))["bank"]
     np.testing.assert_array_equal(np.asarray(restored.words), np.asarray(bank.words))
@@ -573,22 +575,30 @@ def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
             np.testing.assert_array_equal(np.asarray(restored.scales), np.asarray(stacked.scales))
 
 
+STAGED_WORD = (
+    0x4000100, 0x8000202, 0x4040401, 0x2800080, 0x1000000, 0x2000000, 0x4000000, 0x8000002,
+    0x4040001, 0x20000808, 0x4010000, 0x8020002, 0x4000001, 0x8000000, 0x4040005, 0x20000008,
+    0x40001000, 0x80002020, 0x40404010, 0x20080008, 0x10000000, 0x20000000, 0x40000000, 0x80000020,
+    0x40400010, 0x2008080, 0x40100000, 0x80200020, 0x40000010, 0x80000000, 0x40400050, 0x2000080)
+"""How an earlier Dew wrote an NVFP4 word: its bit `j` the parity of its codes' natural word's bits here."""
+
+
 def test_a_bank_an_earlier_dew_packed_in_its_staged_form_restores_in_natural_order(tmp_path):
     """A pre-cutover checkpoint's NVFP4 bank with no source weights beside it, its words an earlier Dew's
-    staged, bit-scrambled form (`formats.STAGED_FORM`: `bits.NVFP4_BFLOAT16_FORM`'s words of its codes in
-    the staged depth order, `formats.staged_depth`): `formats.restored` repacks each code at its own depth in
+    staged, bit-scrambled form (`STAGED_WORD` of its codes, word `w`'s code `c` of 128 depths the depth
+    `16c + w`, under the digest that Dew stored): `formats.restored` repacks each code at its own depth in
     this Dew's natural order (`formats.FORM`), its block and tensor scales as stored, so the restored bank is
     the one its codes make now."""
     bank, _ = nvfp4_bank(3, 2, 256, 128)
     words = np.asarray(bank.words)
-    # Its codes at their own depths (`[..., width, depth]` nibbles), then each staged position's depth's.
-    nibbles = ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
-    staged = formats.staged_form_rows(nibbles.shape[-1])
-    earlier = np.asarray(bits.packed(nibbles[..., staged].astype(np.uint32), bits.E2M1, np))
+    staged = _nibbles(words).reshape(*words.shape[:-1], -1, 8, 16).swapaxes(-1, -2)
+    scrambled = np.bitwise_or.reduce(staged << (4 * np.arange(8, dtype=np.uint32)), axis=-1)
+    parities = np.bitwise_count(scrambled[..., None] & np.asarray(STAGED_WORD, np.uint32)) & 1
+    earlier = np.packbits(parities, axis=-1, bitorder="little").view("<u4").reshape(words.shape)
     assert not np.array_equal(earlier, words)
     _saved(tmp_path / "staged", {"bank": _EarlierBank(
         jnp.asarray(earlier), jnp.asarray(bank.scales), jnp.asarray(bank.scale),
-        jnp.asarray(np.frombuffer(formats.STAGED_FORM, np.uint8)))})
+        jnp.asarray(np.frombuffer(bytes.fromhex("74c8719c0677ae08"), np.uint8)))})
     restored = _restore(tmp_path / "staged", _template({"bank": bank}))["bank"]
     assert isinstance(restored, formats.NvFp4) and restored.form == formats.FORM
     np.testing.assert_array_equal(np.asarray(restored.words), words)
