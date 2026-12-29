@@ -20,7 +20,7 @@ from dew.nn import attention
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.looping import refined_point
 from dew.nn.flops import attention_flops
-from dew.nn.inputs import AttentionMetadata, MixerCall
+from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext, PassKV
 from dew.nn.mixers import pass_keys
@@ -275,6 +275,43 @@ def test_a_later_pass_reads_none_of_the_keys_its_first_pass_hid(pairwise):
 
     assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(joined)), draw,
                     "a later pass past the keys its first pass hid", seeds=FEWEST_SEEDS)
+
+
+class _TwoPasses(nn.Module):
+    """Two passes of one attention layer over a row (`layer`, its `pass_kv` set): the first's over `x`,
+    publishing its keys and values, then a later one's over `x` and the first's output, reading them beside
+    its own of its window; each under a caller's causal pairwise mask beside its call's visibility where
+    `pairwise`."""
+
+    layer: CausalSelfAttention
+    pairwise: bool = False
+
+    @nn.compact
+    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+        if self.pairwise and call.metadata is not None:
+            rows, length = x.shape[:2]
+            causal = jnp.broadcast_to(jnp.tril(jnp.ones((length, length), bool)), (rows, length, length))
+            call = dataclasses.replace(call, metadata=dataclasses.replace(call.metadata, pairwise_mask=causal))
+        store = {}
+        first = self.layer(x, dataclasses.replace(call, kv_store=store))
+        return self.layer(x + first, dataclasses.replace(call, kv_store=store))
+
+
+@attending("reference")
+@pytest.mark.parametrize("pairwise", [False, True], ids=["its forks' runs", "beside a pairwise mask"])
+def test_a_later_pass_over_forks_reads_each_documents_window_as_its_own_row_does(pairwise):
+    """A later pass over a row of forks (`dew.layout.Forks`: documents continuing another's) reads its own
+    keys of the last `pass_kv_window + 1` tokens its query sees, its ancestry's (`pass_keys._run_backs` over
+    its forks' runs, `pass_keys.windowed` over a caller's pairwise mask beside them), and its first pass's
+    keys of its causal prefix, as each document's own row of its ancestors and itself reads them: outputs
+    and gradients on par (check 1, `forks_support`), a document laid after a sibling of its parent counting
+    none of that sibling's tokens in its window."""
+    from forks_support import assert_forks_as_own_rows
+
+    module = _TwoPasses(_layer(2), pairwise=pairwise)
+    variables = jax.jit(module.init)(jax.random.key(0), jnp.ones((1, 4, FEATURES)))
+    assert_forks_as_own_rows(module, variables, FEATURES, "permuted", "a later pass's windows over forks",
+                             gradient_seeds=FEWEST_SEEDS)
 
 
 def _later_under_cudnn(later: AttentionMetadata | None):
