@@ -37,7 +37,7 @@ from jax.typing import DTypeLike
 from .. import _cache
 from .._records import ADDED, scoped
 from ..batch import FROZEN
-from ..mesh import whole_along
+from ..mesh import LOOP_ROWS, whole_along
 from .activations import logistic, silu
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
@@ -646,19 +646,19 @@ class PassTransition(nn.Module):
         self.bottleneck = hidden
         self.proj = self.param(
             'proj',
-            declared(nn.initializers.normal((2 * width) ** -0.5), ('groups', 'embed', None)),
+            declared(nn.initializers.normal((2 * width) ** -0.5), (LOOP_ROWS, 'embed', None)),
             (self.rows, 2 * width, 5 * hidden),
             jnp.float32,
         )
         self.scale_out = self.param(
             'scale_out',
-            declared(nn.initializers.zeros, ('groups', None, 'embed')),
+            declared(nn.initializers.zeros, (LOOP_ROWS, None, 'embed')),
             (self.rows, hidden, width),
             jnp.float32,
         )
         self.shift_out = self.param(
             'shift_out',
-            declared(nn.initializers.zeros, ('groups', None, 'embed')),
+            declared(nn.initializers.zeros, (LOOP_ROWS, None, 'embed')),
             (self.rows, hidden, width),
             jnp.float32,
         )
@@ -846,8 +846,8 @@ class WriteController(nn.Module):
         feat = 3 * heads
         gate_r = write_gate_rank(heads, width)
         self.gate_rank = gate_r
-        axes = ('groups', None, None)
-        vec_axes = ('groups', None)
+        axes = (LOOP_ROWS, None, None)
+        vec_axes = (LOOP_ROWS, None)
         self.w_beta = self.param('w_beta', declared(nn.initializers.zeros, axes),
                                  (self.rows, feat, heads), jnp.float32)
         self.b_beta = self.param('b_beta', declared(nn.initializers.zeros, vec_axes),
