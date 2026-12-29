@@ -7,7 +7,7 @@ every intermediate within it. Its one rounding into the format is its landing
 The construct serves the forms whose terms' factors span more than the format (a recurrence's scaled reads,
 a scaled contraction's bands). Each value carries the bound its
 exponent is proven within (`Scaled.reach`), from its operands' as it is formed; a form whose bound passes
-`REACH` is refused (`forms.Refused`), never emitted.
+`REACH` is refused (ValueError), never emitted.
 
 The construct is values alone: no program differentiates through a scaled value. A float tangent of a
 scaled value is lost wherever it leaves the format (read in its significand's units, `dx 2^-e` overflowed
@@ -35,7 +35,6 @@ from jax.extend import core
 from jax.interpreters import batching, mlir
 
 from dew import _facts
-from dew.algebra.forms import Refused
 from dew.nn import float_bits
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import power2, two_product
@@ -112,10 +111,10 @@ class Scaled:
 
 
 def _held(reach: int) -> int:
-    """`reach`, refused past `REACH` (`forms.Refused`): the bound every exponent the form computes is proven
+    """`reach`, refused past `REACH` (ValueError): the bound every exponent the form computes is proven
     within, beyond which their int32 sums would no longer be exact."""
     if reach > REACH:
-        raise Refused(f"a scaled form's exponents reach 2^{reach}, past the {REACH} their int32 sums hold "
+        raise ValueError(f"a scaled form's exponents reach 2^{reach}, past the {REACH} their int32 sums hold "
                       f"exactly")
     return reach
 

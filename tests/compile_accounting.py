@@ -233,21 +233,7 @@ class CompileAccounting:
                       "cpu_during_miss_s": self.miss_cpu / 1e9,
                       "cpu_during_unattributed_s": (self.unknown_cpu + end_cpu) / 1e9,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}
-        # The exact extractions' solves by their verdicts' outcome (`dew.telemetry.derivations.verdicts`): a
-        # warm store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
         algebra_records = sys.modules.get("dew.telemetry.derivations")
-        verdicts = algebra_records.verdicts(process=True) if algebra_records is not None else {}
-        held, solved, refused, unkeyable, write_failed = (
-            verdicts.get(outcome, 0)
-            for outcome in ("held", "solved", "refused", "unkeyable", "write_failed"))
-        result.update(oracle_held=held, oracle_solved=solved, oracle_refused=refused,
-                      oracle_unkeyable=unkeyable, oracle_write_failed=write_failed)
-        suffix = f", {write_failed} write_failed" if write_failed else ""
-        print(
-            f"oracle verdicts: {held} held, {solved} solved, "
-            f"{refused} refused, {unkeyable} unkeyable{suffix}",
-            flush=True,
-        )
         # The marked spans that fell short of being shared (`dew.telemetry.derivations.spans`): each traced
         # afresh.
         spans = algebra_records.spans(process=True) if algebra_records is not None else {}

@@ -125,9 +125,8 @@ class KimiDeltaAttention(nn.Module):
     @property
     def declared(self) -> dict:
         """What the layer declares of the chunked rule's operands at every call of it (`recurrence.Hooks`):
-        its write gates a sigmoid's, at most one, of keys the conv l2-normalized, each of at most unit norm
-        (`write_bound`), and its least log decay a token (`decay_bound`)."""
-        return {"write_bound": 1.0, "decay_bound": self.lower_bound}
+        its least log decay a token (`decay_bound`)."""
+        return {"decay_bound": self.lower_bound}
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:

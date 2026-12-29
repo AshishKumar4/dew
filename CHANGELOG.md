@@ -27,12 +27,16 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   an integer's bits in the carry's dtype: pass the carry on as it is. fla's `[B, 3, C]` is still read, as a
   key of no age.
 
-- `dew.algebra.rules` is gone. Rime owns every rule set (its rules, their compilation and their proofs), and
-  a derivation of Dew's names only the carried split's set, which now lives in `dew.algebra.carry` (`CARRIED`;
-  a timing arm leaves it out with `carry.left_out()`). `register`, `Rules.declared`, `admitted`,
-  `enabling_dev`, `leaving_out`, `leavable` and `engine.split_native_rulesets` went with the registry: no
-  derivation read the sets they selected. A timing arm is now "every" or "without carried"; any other name
-  (the old "without linear") is refused, since it timed the same program as "every".
+- `dew.algebra` is gone, with the e-graph derivation of a recurrence's chunk forms it ran. The portable
+  route builds a chunk's forms directly from its token's affine update, the compact WY form fla's kernels
+  compute (`dew.nn.kernels.recurrence_forms`, a coupled momentum's `recurrence_coupled.forms`), at the same
+  cost; a chunk's decays and decayed pairs are `dew.nn.kernels.decays` and the scaled values `dew.nn.scaled`.
+  Its `rules`, `carry` (`CARRIED`, `left_out`), `engine`, `extract`, `linear_scan`, `scan` and
+  `coupled_scan` went with it, as did the `_cache.ALGEBRA` and `_cache.INLINE_DEFAULT` settings, the
+  derivation records' rewrites and verdicts (`dew.telemetry.derivations` keeps its spans), the timing cases'
+  algebra arms, and `recurrence.Hooks.inverse_bound` with the write gate's bound it read: `Hooks.write_bound`
+  and `chunk_gated_delta_rule`'s `write_bound` are gone, a call passing one refused. Drop it; a coupled
+  momentum no longer needs one.
 
 - A relative-position bias (`RelativeBias`) that Rime's attention reads as a band holds `extent` columns a
   query, in training, prefill and decode. It held 1,280 at an extent of 256, because every 768 queries shared

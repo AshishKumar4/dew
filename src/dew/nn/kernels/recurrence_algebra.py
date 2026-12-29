@@ -4,9 +4,9 @@ token updates and reads, per head over a state `S` `[Dk, Dv]`,
 
     S' = (I - delta beta k k^T) Gamma S + iota k v^T,    o = S'^T q
 
-(`recurrence.update` is its one-token form). The portable route is the same forms derived from that update
-(`dew.algebra.scan`, run by the plain-JAX mainloop, `recurrence_mainloop.xla_mainloop`), which issue their
-products through `portable` and read a chunk's memory through `remembered`. Across a sequence's shards,
+(`recurrence.update` is its one-token form). The portable route is the same forms written from that update's
+affine map (`recurrence_forms`, run by the plain-JAX mainloop, `recurrence_mainloop.xla_mainloop`), which
+issue their products through `issued`. Across a sequence's shards,
 `compose(first, second)` joins two spans' transitions `S -> T S + W` (`Span`) associatively, and
 `entering(span, axis)` gives the memory each shard of a sequence enters its span with, their exclusive prefix
 across the mesh axis. Packed documents restart the decays at each document's first position (varlen).
@@ -59,7 +59,7 @@ def state_precision() -> jax.lax.PrecisionLike:
     HIGH, TF32 on a GPU, whose reads of the recurrent state round it to 10 bits where fla's chunk kernels
     round it to bf16's 8 before every product that reads it; under the accurate forms IEEE float32; under a
     configured precision above the default the configured one (the test lane's 'highest', where the template's
-    forms are held to it), so a form derived at one (`dew.algebra.scan._derived_form`) is never another's. A
+    forms are held to it). A
     `Precision`, not a dot algorithm derived for it (`dew.nn.kernels.dot_precisions.product_precision`): XLA
     routes a dot to an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row
     5473)."""
@@ -75,9 +75,13 @@ def exp2(x) -> jax.Array:
     return accurate_exp(x, base2=True)
 
 
-EXACT_ON_GPU = frozenset({"readout_memory", "readout_local", "merge"})
+READOUTS = frozenset({"readout_memory", "readout_local"})
+"""A chunk form's readouts (`issued`): the memory a chunk entered read through its decayed readers, and its
+corrected values through its scores."""
+
+EXACT_ON_GPU = READOUTS | {"merge"}
 """The portable math's products a GPU takes at IEEE float32 (`portable`), those fla's forward kernels take
-exactly: its readouts (`dew.algebra.carry.EMIT_ROLES`, the memory a chunk entered read through its decayed
+exactly: its readouts (`READOUTS`, the memory a chunk entered read through its decayed
 queries and its corrected values through its scores), fla's output kernel's at its `ieee` (`fla_gdn`'s
 chunk_fwd_o); and its inverse's merges (`doubled`), whose levels within a 16-row block fla's solve takes as
 fp32 forward substitution. Their gradients' products (`remembered`'s transposes) take the run's, as fla's
@@ -251,6 +255,16 @@ def remembered(decayed, entered, issue: Issue = portable, name: str = "memory"):
     return linear_map(lambda entered, decayed: read(decayed, entered),
                       functools.partial(_remembered_left, issue=issue, name=gradient, shape=decayed.shape),
                       entered, decayed)
+
+
+def issued(name: str, left, right):
+    """A chunk form's product as the portable math issues it (`portable`, `name` picking its precision): a
+    readout (`READOUTS`) read through `remembered`, its gradient in what it reads summed from the chunk's
+    last token (row 4466: from the first, the entering memory's gradient past the portable math's distance
+    from float64)."""
+    if name in READOUTS:
+        return remembered(left, right, portable, name)
+    return portable(name, left, right)
 
 
 def _remembered_transpose(decayed, cotangent, issue: Issue, name: str):

@@ -57,7 +57,6 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.algebra.scan import RESET_DECAY
 from dew.mesh import SEQUENCE_AXIS
 from dew.nn.activations import silu
 from dew.nn.blocks import normal_kernel
@@ -65,6 +64,7 @@ from dew.nn.dense import Dense, intercepting, observed
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels import recurrence, recurrence_algebra
+from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk

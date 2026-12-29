@@ -14,28 +14,28 @@ template algebra. Dew instead holds every equivalent form of a computation in an
 until no new form appears (equality saturation), and extracts the cheapest form whose error meets the precision
 policy. Today saturation also stops at limits derived from the region's size (§6.6). Extraction uses
 Rime's greedy DAG extractor under Dew's model, checked against exact extraction where the oracle is on
-(§6.5). A derivation admits each rule set by its static rounding class. For declared derivatives (§1.3), the
-dev-time generator measures candidates' error (§1.5) and emits reviewed Python. A walk's and a recurrence's
-forms are derived as a program traces; the program a user composed is compiled as traced. Nothing runs at
-runtime.
+(§6.5). For declared derivatives (§1.3), the dev-time generator measures candidates' error (§1.5) and emits
+reviewed Python. A recurrence's chunk forms are written from its token's affine map (§6.9); the program a
+user composed is compiled as traced. Nothing of the engine runs at trace time or at runtime but its prices
+(§1.6).
 
-## 1. The engine: `dew.algebra`
+## 1. The engine: Rime's algebra, at dev time
 
 ### 1.1 When it runs
 
 **The dev-time mode** (§6.11) derives the tangents Dew's numerics bind (§1.3) and writes them as checked-in
-code, which production runs. Production derives a recurrence's chunk forms at trace time.
+code, which production runs.
 
 | Mode | When | Input | Rule sets | Output |
 |---|---|---|---|---|
 | Dev time | `python -m tools.algebra.generate` | declared derivatives (`TangentForm`) | every set Rime holds, each candidate's error sampled (§1.5) | one checked-in module, held by an accuracy and regeneration suite |
-| Trace time | a recurrence's first trace at a chunk | a declaration (`scan.Scan`) | the derivation's own (§6.9) and the carried split's (`carry.CARRIED`) | the chunk's forms, held in process (§6.9) |
-| Runtime | never | — | — | — |
+| Trace time, runtime | never | — | — | — |
 
 - **Dev time** searches each declared derivative's forms and writes the chosen ones to
   `dew.nn.derived.tangent_cases`, which `dew.nn.derived.tangents` reads by name.
-- **Runtime** runs nothing of the engine: a compiled program is ordinary XLA, and a generated module is ordinary
-  Python. Dew compiles a composed program as it is traced: the e-graph derives forms alone (§2).
+- **Trace time and runtime** run nothing of the engine but its prices (`dew._rime.pricing`, §1.6): a compiled
+  program is ordinary XLA, and a generated module is ordinary Python. Dew compiles a composed program as it is
+  traced (§2).
 
 ### 1.2 Language, leaves and regions
 
@@ -61,9 +61,8 @@ code, which production runs. Production derives a recurrence's chunk forms at tr
     `compensated_difference`; `compensated_sum` with its site's declaration, row 4026; `widened_reduction`'s
     widened path, a span of its own whatever its caller's)
     and the numerics bodies of custom derivatives (§1.3). A dev-time region holds one as a leaf, which no rule
-    touches. A trace-time derivation opens its declaration's calls and keeps whole only a span that states
-    the operation it computes (`Protected.computes`: Dew's one logistic). The generator searches the forms of
-    declared derivatives apart (§1.5), whose results land only as reviewed generated code.
+    touches. The generator searches the forms of declared derivatives apart (§1.5), whose results land only
+    as reviewed generated code.
   - `Surrogate`: a declared surrogate gradient's forward or backward body (§1.3), which no rule relates to
     anything outside it.
   - `KernelGlue`: the XLA glue of a kernel's custom derivative around its launches. A launch the binder binds
@@ -74,10 +73,8 @@ code, which production runs. Production derives a recurrence's chunk forms at tr
     reaches the meaning whatever kernel its body runs.
   - `Activation`: an activation's gated or ungated product, which a product's epilogue reads.
   - `Algebra`: a derivative written only to restructure algebra (§1.3).
-- **Calls and control flow:** a declaration is traced with each call opened in place, and each choice by the
-  platform a program lowers for taken as its default branch (`forms.inlined`). A `scan`, a `while` and any
-  other `cond` are outside the language, so leaves. A recurrence's loop is never traced: its declaration
-  states one token (§6.9).
+- **Calls and control flow:** a declaration is traced with each call opened in place. A `scan`, a `while` and
+  any `cond` are outside the language, so leaves.
 
 Reassociation would cancel exactly the residual the error-free transforms exist to keep: `compensated_add`'s low
 word, or the compensated sum that holds Mamba's D gradient inside check 1 (a plain sum puts it past the gate's
@@ -133,7 +130,7 @@ and binds its static arguments (`bound_span`).
   broadcast's laid axes, no price reads a link, and a rule set states its rounding class (§6.4).
   Error is measured per candidate, never held as a fact (§1.5).
 - **Rules,** in declared sets in one place, each set tagged with the modes it runs in:
-  - **linear algebra** (trace time and dev time): join sums of floating counts when their partial
+  - **linear algebra** (dev time): join sums of floating counts when their partial
     counts fit the dtype exactly (`joined`); keep ordinary rounded reductions separate (row 13161).
     Hoist a laid factor out of a sum, distribute, or factor a shared operand out of two products.
     A scalar power of two crossing a contraction needs a proof that the reordered intermediates
@@ -148,7 +145,7 @@ and binds its static arguments (`bound_span`).
     (row 13172): every integer partial sum fits, and the shift stays normal for each nonzero term.
     The enclosing proof follows literal scales through broadcasts and selection. Arbitrary scales,
     unproven modes and explicit/manual placements do not take this transposed rewrite.
-  - **identities** (trace time and dev time): commutativity, two float32 negations, and a proved
+  - **identities** (dev time): commutativity, two float32 negations, and a proved
     float16 or bfloat16 round trip through float32.
     Both casts must preserve the original abstract value and carry no explicit or manual placement.
     The narrow value must be known to contain only zeros or normal magnitudes (including infinities),
@@ -190,8 +187,8 @@ and binds its static arguments (`bound_span`).
     c`), a scale along a contraction moved to the other operand (§1.5's dV case), and a narrow float's sum
     added in float32 (widened sums: bfloat16's and float16's, `terms.WIDENED`). Each is measured before it is
     taken (§1.5);
-  - **linear scans** (dev time; §6.9), built as the derivation's own sets; **error-free transforms** (dev
-    time; §6.9), applied by the compensated candidate's printer. TwoSum writes a sum or difference as
+  - **error-free transforms** (dev time; §1.5), applied by the compensated candidate's printer. TwoSum
+    writes a sum or difference as
     a rounded word and residual, TwoProduct does the same for a float32 or float64 multiply read directly
     by an elementwise sum, difference, or sum reduction. A compensated reduction takes an existing residual
     with its value into the same accumulator, before either word has to be rounded into the other.
@@ -200,15 +197,12 @@ and binds its static arguments (`bound_span`).
     The transforms use the protected operations of `dew.nn.precision` and are admitted on the case's
     measured range by Check 1. Residuals are not alternate terms in the real-valued e-graph: there they
     are mathematically zero, so extraction would erase the rounding information.
-  - **contracted** (trace time and dev time): a multiply its add or subtract reads first, as the fused
+  - **contracted** (dev time): a multiply its add or subtract reads first, as the fused
     multiply-add the compiler makes of the pair, a pricing aid that rounds as the form it replaces.
 - **Rounding:** a rewrite that rounds identically (`exact`) always applies. One that reorders rounding
-  (`reorders`: linearity, hoisting, distributivity) applies in a trace-time derivation under default numerics
-  and never under the accurate numerics (`precision="accurate"`). A derivation measures no error as it traces:
-  a `reorders` rule is admitted on the strength of its own gate, the default form's contract for its rounding
-  class (§3), and the derived forms are held to check 1 by the suite. At dev time a reordering form is admitted
-  under accurate numerics only where its sampled error meets the declared accuracy (§1.5), and it lands as
-  reviewed code.
+  (`reorders`: linearity, hoisting, distributivity) is admitted on the strength of its own gate, the default
+  form's contract for its rounding class (§3), and under accurate numerics only where its sampled error meets
+  the declared accuracy (§1.5); it lands as reviewed code.
 
 ### 1.5 Error-aware extraction
 
@@ -237,7 +231,6 @@ as Herbie weighs error against cost for floating-point expressions:
   time (§1.6) of the uncompensated ones, else a compensated one, tried in the price order of the uncompensated
   forms they compensate (`Candidate.seconds` is the uncompensated form's price). A candidate that misses it is
   never chosen, however cheap.
-- **At trace time no candidate is measured;** admission is by rounding class alone (§1.4).
 - **Stable rewrites** come mostly from dev time: `log(1 + x)` to `log1p(x)`, a KL in log space, a compensated or
   widened sum, `a − b` rearranged where `a` and `b` are near-equal sums. Two equal forms whose choice is decided by
   error alone, from the derived attention backward (check 1 against float64):
@@ -290,12 +283,9 @@ fitted to them, and a rule set ships only with measured receipts.
 
 ## 2. Where it applies
 
-- **Recurrence algebra (trace time):** a recurrence's chunk forms, forward and backward, are derived from its
-  token update as a program traces it (§6.9). Attention's launches are Rime's, their walk derived there.
-
-  The hand-written algebra modules are the reference a generated form is held to. It need not equal them. It
-  replaces one when it meets both bars §4 states.
 - **Derived tangents (dev time):** §1.3 and §1.5.
+- A recurrence's chunk forms are written from its token's affine map (§6.9), the engine running none of them;
+  attention's and the chunked recurrences' launches are Rime's, their walks derived there.
 
 ## 3. Verification
 
@@ -328,8 +318,6 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   The decoupling rules are checked through the forms they derive (`tests/algebra_laws.py`).
 - **Generated modules:** each ships its gate sites and its stability suite (testing.md's fast and accurate
   forms); `generate --check` holds the checked-in output to the generator's.
-- **Report:** each derived region's rule sets that fired go in the one kernel report
-  (`dew.nn.kernels.report`: `derivations.rewrites`; §6.8).
 
 ## 4. What it replaces, and what it leaves
 
@@ -371,12 +359,13 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
 Every part of the work builds against this section, so a change to it is a change to the design. The engine
 runs Rime's typed relational e-graph (`rime-algebra`) and its in-process HiGHS solver (`rime-highs`), both in
 the `rime` wheel `pyproject.toml` pins. Python writes a region's terms and facts out once and reads the chosen
-form back (`dew._rime.algebra`, `dew.algebra.engine`).
+form back (`dew._rime.algebra`).
 
 ### 6.1 Modules
 
-The engine is `dew.algebra`; below it, so every model module can import it, `dew.nn.derivatives` holds the
-marker primitive and the custom-derivative declarations. Each module's docstring says what it holds.
+The engine is Rime's, which Dew reaches through `dew._rime` (`terms`, `pricing`, `cost`) and runs at dev time
+(`tools.algebra`); below every model module, `dew.nn.derivatives` holds the marker primitive and the
+custom-derivative declarations. Each module's docstring says what it holds.
 
 ### 6.2 Terms
 
@@ -424,8 +413,7 @@ class Term(AlgebraNode):
 - The error-free transformations (`two_sum`, `two_product`, the correctly rounded divide's significand) are
   `Protected` spans (§6.10): one leaf of the region each, no rule touching them, rather than a `semantic`
   constructor. An `iota`, a prefix sum (`cumsum`, `cummax`) and every other primitive outside the language are
-  leaves; a recurrence's prefix is the scan derivation's (`linear_scan`, §6.9), which reads the token update,
-  not a prefix term.
+  leaves; a recurrence's prefix is its chunk forms' (§6.9), not a prefix term.
 - The language's operations are declared, one declaration an operation, on JAX's primitive objects
   (`terms.OPERATIONS`, an `Operation` each): its symbol in the language, the term it is written as,
   and what its value proves of its operand's magnitude and sign (§6.3); its cost is the kernels' counter's
@@ -466,13 +454,13 @@ The fact rules propagate them through equivalent forms, including new elementwis
 the operands and parameter type facts; missing evidence does not select a measured fp32 form.
 Not built, and read by nothing: constant axes (a hoisting rule reads a broadcast's laid axes),
 sharded axes (no price reads a link, §1.6), a walked axis,
-per-token, decay and structure facts (`linear_scan`'s affine forms hold them), and a rounding class per value
+per-token, decay and structure facts (a recurrence's chunk forms state them, §6.9), and a rounding class per value
 (each rule set states its own, §6.4).
 
 The magnitude bound (`log2_bound`, `terms.Magnitude`): a number, `|x| <= 2**log2`, proved from the program's
 constants, its declared ranges and its equations, or none. The region states it as it traces a program (`terms.Region.magnitudes`). A
 constant's bound is its largest element's magnitude (a complex one's modulus), and a declared operand's is its
-range (`scan.Scan.ranges`, by input, the program's constants apart: l2-normalised
+range (by input, the program's constants apart: l2-normalised
 keys 1, a sigmoid's gate 1, a recurrence's decays 1). An operand with no declared range, and an equation
 outside the language, has none. Each equation in the language composes its operands' bounds (today those whose
 transfer is stated here do; the others prove none, and a comparison or a bounded function
@@ -529,8 +517,8 @@ whose rounding no source states (FP8 fast accumulation). The mode is read once (
 JAX's own lowering of a preset, `dew.nn.programs.dot_arithmetic`), for a traced product's bound and for every
 product a rule makes: a product's parameters state their mode's power (`mode_power`), which
 `contracted_length` holds beside a traced product's length's and which the rules that bound a new
-product from its operand's shape add (a scale lifted out of a product, the carried set's associations,
-distributions and factorings); a product of a mode with no stated rounding states neither, nor that it is
+product from its operand's shape add (a scale lifted out of a product, an association, a distribution
+or a factoring); a product of a mode with no stated rounding states neither, nor that it is
 plain or a matrix product, so no rule factors it or makes another in its mode.
 
 The dominance rule decides which reorderings fire. Its contract is the default form's (testing.md's fast and
@@ -543,26 +531,21 @@ overflows: `0.5 x + 0.5 y` at `x = y = 3e38` is finite, and `0.5 (x + y)` is not
 held too, as it rounds what it factors before the product: float32's `a x + a y` at `a = (2**24 - 4) 2**104`,
 `x = 1`, `y = 3 2**-24` rounds to the largest, where `a (x + y)` rounds `x + y` to `1 + 2**-22` and overflows,
 so distributivity is admitted only where `a`'s bound and the sum's, `max(x, y) + 1`, add to at most the reach
-(a row scalar out of a sum, a scale lifted out of a product and the carried set's distributed sum alike). Each
+(a row scalar out of a sum, a scale lifted out of a product and a distributed sum alike). Each
 rule computes its new intermediates' bounds from its operands' (`log2_bound`) and states them for the rules
 after it
 (`made`); a new reduction bounds its new sum of terms and itself, its length's power above them
 (`sum_length`): `sum(x) + sum(y)` of `x = [2**126, 2**126]` and `y = [2**126 - 2**102, 2**126 - 2**103]`
-is float32's largest, while `sum(x + y)` overflows. A scan's solve inverse, a prepared operand, is bounded by
-`(1 + a)^(C - 1)` over a chunk of `C` tokens, `a` an overlap's bound: the corrections' elementwise bounds'
-product times the keys' count it contracts (two tokens of 16 unit keys overlap by 16), or a declared overlap
-(unit-norm keys under a write gate at most `b`: `b`); a bound past float64's range is none.
+is float32's largest, while `sum(x + y)` overflows.
 
 So `a*x + a*y -> a*(x + y)` fires only where `x` and `y` carry declared ranges that keep their sum under what
-the program reaches. The delta rule's carry does not distribute its solve over `U - W h`, which is fla's WY
-form (two state products a chunk where the derivation keeps three): the values have no declared range, so
-`L U` is no number bound. A dequant scale folds out of a matrix product where its codes are declared (FP8's
+the program reaches. A dequant scale folds out of a matrix product where its codes are declared (FP8's
 448), and not over unbounded operands. Error-aware extraction then checks precision against float64 (§1.5).
 
 Notes on the table:
 - Every fact is invariant under equality, as congruence requires. Error is not: it is measured per candidate
   (§1.5, §6.5).
-- The inputs' facts come from the traced avals and a declaration's roles (§6.9); a sharding is no fact of a
+- The inputs' facts come from the traced avals and a declaration's ranges; a sharding is no fact of a
   value here (it keys the trace's context alone).
 
 A reduction names its monoid in the language (`Term.reduce`'s name), from the closed set the language holds
@@ -575,19 +558,12 @@ about the monoid).
 Rime owns every rule set: its rules as data, their compilation into the engine's join plans, and their proofs
 (`smt_cert`). Dew names the sets a saturation runs, and holds no registry of its own.
 
-- At trace time a derivation of Dew's names one set: the carried split's (`dew.algebra.carry.CARRIED`), beside
-  the fact closure every region's saturation runs. A scan's derivation runs Rime's scan sets alone (§6.9),
-  which no caller names.
 - At dev time a candidate's saturation runs every term set Rime holds (`tools.algebra.error.term_sets`), and
   the declared accuracy (§1.5) decides which forms extraction may take: each candidate is measured against
   its float64 truth before it is taken.
 - A rewrite's rounding class is its set's; no term or family carries one (§6.3).
 - Each rule of every set Rime holds is checked at its admissible shapes (§3,
   `tests/test_algebra_rules_sound.py`).
-- A receipt's arm may run the carried split without its set ("without carried", `carry.left_out`,
-  `_cache.ALGEBRA`'s `carried`), which then extracts its traced forms; every derivation keys on it
-  (`setting.context`), so arms share none. A derivation's defining set (a scan's own identities) makes its
-  forms, which no arm has without it, so no arm names it.
 
 ### 6.5 Cost and extraction
 
@@ -611,10 +587,9 @@ actual capacity still governs which compiler and training plans fit; it is not c
 
 - Each node states its own work. Rime sums bytes and FLOPs across the chosen DAG, counting each shared
   e-class once. The peak of a cost level is the largest span of any chosen node. When the length of a path
-  matters, the derivation computes that length (the critical path of a `linear_scan` candidate).
+  matters, the extraction computes that length (a candidate's critical path).
   Converting the combined work to seconds once keeps the span in units of time.
-- At trace time the cheapest extraction is taken: every rule set it drew on is admitted (§6.4). At dev time
-  `tools.algebra.error.choose` proposes candidates cheapest first (the form as written, the cheapest and the most
+- At dev time `tools.algebra.error.choose` proposes candidates cheapest first (the form as written, the cheapest and the most
   stable extractions, and each root's variants) and takes the first its caller's `admits(candidate,
   reference)` passes, the gate's check of the two against the float64 truth (§1.5): under default numerics
   against the form as written, which is always a candidate. Under accurate numerics the same gate first
@@ -651,13 +626,12 @@ actual capacity still governs which compiler and training plans fit; it is not c
   used class takes one node, a used node's child classes are used, and an order over each cyclic class keeps the
   choice a DAG. The nodes and their prices are the greedy extractor's own. Over the
   algebra's and the templates' test derivations it priced no template's form below greedy's and took twice its
-  time, so greedy stays the default. The test suite holds each derivation's greedy choice to the exact optimum
-  (`dew._cache.Passes.checked`); a chunk greedy prices dearer is refused there.
+  time, so greedy stays the default.
 - Rime compares the levels of an `ExactCost` in order. Each level is the larger of its
   pieces, each a sum over the chosen nodes, and its nodes' largest peak (a span), plus what the nodes add
   beside it. A schedule's seconds are exactly such a level (`Schedule.pieces`, `spanned`), and its tiebreak
   the next. Each level is solved in turn with the ones before it held at their optimum; a level whose
-  additions are infinite on every DAG (a reading the derivation left) ties, as its prices compare.
+  additions are infinite on every DAG (a reading the extraction left) ties, as its prices compare.
 - `fired` counts each set's rule matches, summed over its runs.
 - The facts are the owners' (§1.6): `gpu_target()` for bandwidth, peaks by precision and latencies, so every
   process prices with the same numbers. A fact no owner holds is
@@ -683,10 +657,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   of no accelerator prices as the interpreted templates' H100 (or the device an interpreted check assumes), a GPU no row names by its family's and its
   runtime's facts (`setting.target`):
   - XLA's fusion (`facts.Fused`), for an XLA program a launch is weighed against (`pricing.priced`),
-    error-aware extraction, a scan's chunk form and its carry split (`carry.split`, whose carry runs as a loop
-    XLA lowers, a chunk an iteration, its work that reads the state spanning that loop's one iteration, priced
-    at the loop's step,
-    `GpuTarget.step_seconds`). A program's operands are read from device memory once, however many
+    and error-aware extraction. A program's operands are read from device memory once, however many
     reductions read them (XLA's fusion reads a sibling reduction's inputs once), and elementwise work fuses
     into its consumer. Each unit's work runs at the whole device's rate, in series with the memory traffic.
     Each reduction and each product is a kernel of its own, a fusion's root.
@@ -726,8 +697,8 @@ actual capacity still governs which compiler and training plans fit; it is not c
   would make the same rewrite the result is the same. Commutativity only aids saturation, changing no form on
   its own.
 - A term keys a dictionary by its identity (`terms.key`), never its text.
-- Extraction for a template's interface (`derive`) prices candidates through the tile walk; a scan's chunk form
-  and its carry split are priced through XLA's fusion. Each shared term is priced once either way.
+- Extraction for a template's interface (`derive`) prices candidates through the tile walk; a dev-time
+  candidate through XLA's fusion. Each shared term is priced once either way.
 - The tile walk reads no registers or rings when pricing a candidate: both are properties of a whole chosen DAG
   at a tile size the derivation does not yet know. The template's derivation sizes its tiles to the form
   chosen, its registers as kernel-templates.md §7 holds them.
@@ -736,9 +707,8 @@ actual capacity still governs which compiler and training plans fit; it is not c
 
 Rime makes a fresh e-graph for each saturation. Dew supplies the terms, facts and rule sets.
 Rime saturates the graph within the limits below, prices the forms and extracts them.
-`dew.algebra.engine` records the result of each saturation in an `AlgebraReport`
-(`dew.telemetry.derivations`, §6.8). Runtime derivations and dev-time proposals
-(`tools.algebra.error.proposed`) use the same engine.
+Dev-time proposals (`tools.algebra.error.proposed`) and runtime prices (`dew._rime.pricing`, unsaturated)
+use the same engine.
 
 The limits are Rime's own (`rime-algebra`'s `DEFAULT_SATURATION`), which Dew passes no copy of:
 
@@ -748,208 +718,82 @@ The limits are Rime's own (`rime-algebra`'s `DEFAULT_SATURATION`), which Dew pas
   that has run its iterations, stops there, so one iteration may pass the count before it is read.
 - `growth` and `depth` (64 and 4) sit above what the registered sets reach at their fixpoint, and are measured
   again when a set changes.
-- A scan's two derivations stop at the same limits: nodes at `growth` times the
-  equations their e-graph holds as registered, iterations at `depth` times their longest chain, the token
-  programs' affine form and the chunk's forms each saturating within them. Measured over the shipped scans' declarations (the scan,
-  join, recurrence and Kimi Linear tests' derivations, as this sizing landed): the fullest graph and the longest
-  run each reached under half their limit, and none stopped. A token program a limit stops before its affine form is refused, the refusal
-  naming the limits; a chunk graph a limit stops is extracted as it stands, each form in it the chunk's own.
 - A region a limit stops keeps the cheapest form found so far (as extraction prices the forms it holds,
-  §6.5), and the report says so; one that reaches its
-  fixpoint first was not stopped by a limit.
+  §6.5), and says so; one that reaches its fixpoint first was not stopped by a limit.
 - Sets run in registry order, one iteration each, until no set changes the graph or a limit is reached.
 - The e-graph runs with one thread and is built in equation order, so the same input gives the same output in any
   process (§3).
-- Each saturation (a derivation's, a carry's, a price's) runs on a fresh
+- Each saturation (a dev-time proposal's, a price's) runs on a fresh
   per-job native `NativeEGraph` holding no term or fact of another. Built-in rulesets compile once into
   immutable process-wide integer-indexed join plans (`OnceLock`), so each job pays zero rule-compilation
   overhead without reusing mutable solver state across jobs.
 
-### 6.8 The report
+### 6.9 Recurrence chunk forms
 
-`AlgebraReport` joins the one kernel report (`dew.telemetry.derivations.rewrites`), beside the kernels'
-misses, as each program traces, recorded by the algebra (`dew.telemetry.derivations`), whose records the report reads
-and scopes; a relowering's rewrites join it only where its replacement compiles. A compiled
-step records its search's rewrites with its kernels (`StepCompiled.plan`'s `kernels`: its `rewrites`). It is
-one record a region a derivation read (`derivations.rewrites`), each holding:
-- the count of the region's equations;
-- the price of the forms taken, a missing price missing, never zero;
-- the rule sets admitted and each one's matches;
-- the saturation's iterations and node count, its limits, and whether a limit stopped it;
-- the seconds its derivation took, and whether its forms were read from the store.
+A recurrence's chunk forms are written from its token's affine map (`dew.nn.kernels.recurrence_forms`), never
+derived: the walk's operands state the map (`Transition`: the keys, values, log decays and write gates, a
+correction's or an erase's own vector, a decay along the values, the readout's scale and where it reads), so
+nothing is traced, saturated or extracted to find it. A token's update and readout are
 
-### 6.9 Derived scan forms
+    h_t = (I - s_t B_t C_t^T) D_t h_{t-1} E_t + B_t U_t^T,    o_t = Q_t^T h_t + R_t,
 
-A recurrence's chunk forms are derived at trace time from its token update (`scan.Scan`), and split by
-extraction (`carry.py`). The chunk function, traced at one chunk, enters
-the e-graph with the values that read the state marked. The products' linear algebra saturates over them: a
-transposed operand's product as a plain product of its transpose, a product distributed over a sum that reads
-the state, two products associated so the state is last, two products of one operand factored. The carried
-outputs are extracted under a two-part price, the work that reads the state first and the rest second, so the
-carry reads the state through the fewest products (what is minimized is the modeled seconds of the work that
-reads the state, which is the fewest products where its products are of one size); the emitted outputs take the program's cost. The forms'
-largest terms that read no state are the walk's prepared values (`Derived.prepare`), computed for every chunk
-at once; the carry alone runs in sequence. The delta rule's carry is one product of the state by a matrix the
-chunk prepared, its solve against the state off the carry.
+`D_t = exp(z_t)` a head's scalar or each key's, `E_t` along the values (two-sided GLA's), `B = beta k`,
+`U = v`, `C = k` and `s = 1` under the delta rule (an untied erase's `C` its own correction, GLA's and
+Mamba-2's `s = 0`), the readout along the keys or along the values (`o_t = h_t Q_t + R_t`, Oja's transposed
+state), of the state entering the token (RWKV-6's) or after its decay apart from its group's writes (Mamba-3's
+ranks), `R_t` a token's own write weighed a key (RWKV-6's bonus). An additive erase (RWKV7's) corrects along a
+vector of its own `A` from the state the token enters, before its decay: `h_t = D_t h_{t-1} - s_t A_t (C_t^T
+h_{t-1})^T + B_t U_t^T`. A coupled momentum's pair (`recurrence_coupled.forms`) has its own map below.
 
-The chunk function's algorithm is derived by rules (`linear_scan.py`); nothing of its form is written (its
-algebraic form: how its decays' pairs and its compensated prefixes are evaluated is written arithmetic, the
-representations the template keeps, below). The
-token's update and readout, traced at one token, enter an e-graph as their algebra over the state
-(`Token`): scalars, vectors along the keys or the values laid as columns or rows, products, sums,
-exponentials, and a vector's contraction with a matrix over the keys. A value free of the state whose
-equation the language has no constructor for is a leaf. The algebra's identities saturate: products and
-sums commute and associate, products distribute and factor, and a contraction is linear in each operand.
-Where the update is affine, its class then holds the form: a decay `exp(z)` (or `exp2`) on the state, a
-scalar's or each key's, a rank-one input `B U^T`, and corrections along `B` that read the decayed state
-(`Affine.decayed`, `corrected`: `D h + B (U + X^T D h)^T`) or the state the token enters (`corrected_before`:
-`D h + B (U + X^T h)^T`, whose decay a read after it would take twice), or an erase along a vector of its own
-beside the write, reading the state the token enters (`erased_before`: `D h + A (X^T h)^T + B U^T`, RWKV7's),
-`X` the reader each traces.
-The pre-decay forms' WY system reads each earlier write and the entering state through the decays a token
-back, to the token before the reader's (`entering_before`, `between_before`: `entering` and `between` shifted
-a row, never a token's exponent taken away), cut at a document's start alone (a key whose decay vanishes at
-the reader is read whole, as the recurrence reads it); where a decay a head's commutes into the read, the
-after-decay form is the cheaper and is extracted. One sign convention holds every corrected form: the reader the update
-traces, `X` (`U + X^T D h`, `A (X^T h)^T`), is negated into the solve's `C = -X` at strength `s = 1`, so the
-transitions are `(I - s B C^T) D`, `D - s B C^T` and `D - s A C^T`. The erase's system solves for its erased
-values alone, `W_i = s_i C_i^T h_{i-1}` of the state each token enters, its writes known:
-`(I + diag(s) strictly_lower(gram(C, A))) W = diag(s) ((C * gamma') h_in + strictly_lower(gram(C, B)) U)`,
-`gamma'` and the pairs' decays a token back; its outputs are `(Q * gamma) h_in + lower(gram(Q, B)) U -
-lower(gram(Q, A)) W + R` and its state `gamma_last h_in + sum_j (B_j * exp(G_last - G_j)) U_j^T - sum_j
-(A_j * exp(G_last - G_j)) W_j^T`, the writes' less the erases'. The readout's form is a contraction of the
-state with a vector plus a free part, over the keys
-(`Affine.readout`, `reader^T h + free`, a vector along the values) or over the values (`Affine.applied`,
-`h reader + free`, a vector along the keys). An update or readout that reaches no such form is refused. The affine update then
-enters a second e-graph as its chunk's token loop, and the identities of affine scans hold every equal
-chunk algorithm side by side:
-- `wy`: the corrections' loop is a plain loop over the inputs that a unit lower-triangular system solves;
-- `dual`: a plain loop is its outputs' masked quadratic form plus its state's decayed sum;
-- a solve is its inverse by doubling or a forward substitution;
-- a solve is linear in its given values, so the part of the system that reads the state is off it.
+Over a chunk, with `G` the exponents' inclusive prefix and `Gamma[i, j] = exp(G_i - G_j)` (`decays.chunk_decays`),
+the compact WY form: the inputs each token's correction leaves, `W`, solve the unit lower-triangular system
 
-The cheapest under the work-span model is the chunk's form, which `scan.py` evaluates and `carry.py`
-splits; a forward substitution of values that read the entering state is priced past every form, its row
-walk over the state no equation of the program's language and so no split's, so the linearity's two solves
-are taken (a 128-wide gated delta net's chunk on an A10, an L4, a T4 or a B300, whose pricing had made the
-state's substitution the cheapest and its split refused). At a kernel's chunk on an A100 or an H100 (64 tokens, 128 keys and values) the extraction is the
-compact WY form with its inverse by doubling, the hand-written chunk's form. Both rule sets are proven
-sound over the reals from their declarations (tests/test_linear_scan.py), at every chunk size by
-induction: each identity holds exactly at a symbolic chunk of three tokens (so at one, two and three, each
-output reading its own and earlier tokens alone), and each right side as declared, evaluated blockwise
-with each constructor's meaning at symbolic sizes, composes as its loop does over two blocks of `m` and `n`
-tokens (the dual form, along the state's keys or its values, and the WY form, the chunk's decays factoring
-at the split), so a chunk of any size is its loop. The inverse
-by doubling is proven from the template's own implementation (`recurrence_algebra.doubled`, evaluated over
-SymPy at two, four and eight rows) and its level's join at every block size (the block inverse over
-symbolic sizes), so at every chunk size.
+    (I + diag(s) strictly_lower(sum_k C_ik B_jk Gamma_ijk)) W = U - diag(s) (C * gamma) h_in,
+    o = (Q * gamma) h_in + lower(sum_k Q_ik B_jk Gamma_ijk) W + R,
+    h_out = gamma_last h_in + sum_j (B_j * exp(G_last - G_j)) W_j^T,
 
-The recurrence computes by its derived forms, check 1 holding them to XLA's reference. The plain-JAX path runs `derive_scan`'s chunk forms with their carry split
-  (`recurrence_mainloop.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
-  token update's replay (reverse mode the forms' `backward`, forward mode and every higher order their
-  `replay`, below; never the forms' own derivative), its
-  carries typed as every operand varies, each span's decay sum its own within a segment that ends at a token
-  whose decay vanishes in its dtype (`dew.nn.precision.vanishing`, `scan.vanished`: a span through it is zero,
-  and no later span's sum holds its exponent: a sum of -2**127 twice is -inf, one of -2**70 loses a later -1),
-  a pair no decay joins selected away before its decay multiplies it. On a GPU the chunked
-  launches are Rime's (`dew._rime.composites`).
+its inverse by doubling (`recurrence_algebra.doubled`), Mamba-2's state-space dual where no token corrects
+(`W = U`). The solve is linear in the entering state, so its inverse applies to each part apart: `W = Ũ - P
+h_in`, `Ũ` and `P` a chunk's prepared values. What reads no state is formed for every chunk at once
+(`Forms.prepare`), the carry alone runs in sequence (`Forms.step`: `W` and `h_out`, fla's chunk_fwd_h, two
+products of the state a chunk), and the outputs read `W` again from the state entering each chunk at once
+(`Forms.mapped`, fla's chunk_fwd_o). An additive erase's erased values solve their own system through the
+decays a token back (`entering_before`, `between_before`: `entering` and `between` shifted a row, cut at a
+document's start alone):
+`(I + diag(s) strictly_lower(gram(C, A)')) X = diag(s) ((C * gamma') h_in + strictly_lower(gram(C, B)') U)`,
+its outputs `(Q * gamma) h_in + lower(gram(Q, B)) U - lower(gram(Q, A)) X + R` and its state
+`gamma_last h_in + sum_j (B_j * exp(G_last - G_j)) U_j^T - sum_j (A_j * exp(G_last - G_j)) X_j^T`.
 
-The representations the recurrence keeps are written by hand rather than derived: the compensated prefix,
-the inverse by doubling, the launch structure. Those are rounding and representation choices the fast class
-does not make. The replacement rule holds:
-a derived form replaces a hand-written one only where it states the walk, passes check 1 and is no slower.
+The representations it keeps are written arithmetic (`dew.nn.kernels.decays`): each span's decay sum its own
+float32 sum (one masked cumsum of the span's terms, as transformers' Mamba-2 `segment_sum` takes them), never a
+difference of two prefixes, which loses a span's sum to its prefixes' magnitude, about 1e-6 of a deep decay
+(ledger 2098); a span through a token whose decay vanishes in its dtype (`dew.nn.precision.vanishing`,
+`decays.vanished`) zero, and no later span's sum holding its exponent; a pair's decayed contraction a dot of
+its decayed factors (`decays.paired`), a key-wise decay's factored around each sub-chunk's reference, a
+nonfinite dot taking the exact sum, a pair no decay joins selected away before its decay multiplies it. A
+token a reset marks (`recurrence_forms.RESET`, a packed document's first) takes the finite exponent
+`decays.RESET_DECAY`, so every decay spanning it is zero and every other its own.
 
-**Drift to fix.**
-- The chunk's decays (`scan._decays_value`: each span's sum and its exponential) and a gram's evaluation by
-  decay kind (`scan._paired`) are written, not extracted. Each span's sum is its own float32 sum
-  (`scan._spans`: one masked cumsum of the span's terms, as transformers' Mamba-2 `segment_sum` takes them),
-  never a difference of two prefixes, in both forms. That is the declaration's numerics, not a candidate: a
-  difference of plain prefixes (fla's arithmetic) loses a span's sum to its prefixes' magnitude, about 1e-6
-  of a deep decay, which no price weighs (Mamba-2 3.0x past transformers' bar, a 256-token chunk 8.7x,
-  Mamba-3, Gated Oja and the packed delta rule 1.6-2.3x), and the per-span sums hold every bar a compensated
-  prefix held at its accuracy and speed. Every derivative of the decays is JAX's through them, a reverse
-  cumsum of the spans' cotangents; a broadcast summed back is the same kind of map
-  (`precision.broadcast_summed`).
-Production derives these forms at trace time (`scan.derive_scan`), a declaration's latest `FORMS_HELD` held
-in its process. A declaration states semantics only: token functions along a walked axis. It never states a
-hand-written form.
+The plain-JAX path (`recurrence_mainloop.xla_mainloop`) walks these forms, differentiated at every order by
+the token update's replay (`Forms.replay`, `Forms.backward`): from each chunk's entering state, a checkpoint a
+chunk, its tokens walked by the map's parts and differentiated, each token's state cotangent erased before its
+decay's is formed; reverse mode the replay's adjoint, forward mode and every higher order its tangent, never
+the forms' own derivative, which cancelled independently rounded inverse, decay and readout paths (row 1966).
+Its carries are typed as every operand varies. On a GPU the chunked launches are Rime's
+(`dew._rime.composites`).
 
-```python
-@dataclass(frozen=True)
-class Scan:                          # a recurrence
-    update: Callable                 # (h, **token) -> h, read as h <- A_t h + B_t U_t^T by rules; a pair's
-                                     # ((h, m), **token) -> (h, m), read as the coupled map (§6.9)
-    readout: Callable                # (h, **token) -> o_t, the token's operands by name; a pair's of (h, m)
-    operands: Mapping[str, Axes]
-    walked: str                      # "time"
-    state: State | tuple[State, State]   # the state's shape (keys by values) and dtype, or a coupled
-                                     # pair's two of one shape and dtype (`coupled_scan`)
-    reset: str | None = None         # an operand whose tokens start a document: each takes the finite
-                                     # exponent `scan.RESET_DECAY` for its own (the state entering it
-                                     # decays to exactly 0 in fp32), the replaced exponent given no gradient
-    ranges: Mapping[str, float | tuple[float, float]] = {}   # bounds, "state" and "overlap" among them
-    reads: Literal["after", "before", "apart"] = "after"   # the state after the token, entering it (RWKV-6),
-                                     # or after its decay less its group's writes (Mamba-3's ranks)
-    group: int = 1                   # the tokens a readout "apart" reads none of the writes of
-    readout_stride: int = 1          # every m-th update row emits an output (readout-only operands of length
-                                     # T // m along walked; DeltaProduct substeps, untied erase, row 9715)
-
-class Derived(NamedTuple):           # dew.algebra.forms
-    init: Callable                   # shapes -> the empty state
-    step: Callable                   # (state, prepared) -> (state, kept), kept what its chunk solved for its
-                                     # outputs (a pair's inputs, else None)
-    merge: Callable                  # two states of disjoint walks joined (a coupled pair's refused: its walks
-                                     # are walked whole)
-    finish: Callable                 # (state, operands) -> the outputs the walk reduces
-    mapped: Callable                 # (prepared, state, kept) -> the chunk's outputs
-    report: Mapping                  # what the derivation decoupled and its rounding class
-    backward: Callable | None = None # the chunk's adjoint, its replay's derivative
-    prepare: Callable = ...          # a chunk's values that read no state, for every chunk at once
-    replay: Callable | None = None   # the chunk walked token by token: (outputs, state leaving) from (chunk, h)
-
-def derive_scan(declaration: Scan) -> Derived: ...
-```
-
-- A scan derives its update and readout from the operand types of one token, including JAX weak types.
-  The walked length affects chunk geometry and the coupled range bound, not the token program.
-  A rotating state uses the [recurrence template's document frames](kernel-templates.md#appendix-b-coverage-linear-recurrence)
-  (`recurrence.Hooks.turns`), outside the scan declaration.
-- The hand-written forms (`recurrence_algebra`) are adapted to the same coarse interface.
-- A generated form replaces the hand-written one when it meets both bars of §4, its efficiency and its
-  accuracy. Its internals need not decompose into the hand-written functions. The replacement deletes
-  what it replaces in the same change: no switch keeps a hand form beside its derived one.
-- A coupled pair's fast forms (the default) hold a chunk's values as floats (`coupled_scan._prepared`):
-  running products, matrix products and one triangular solve, as fla's `chunk_momentum_delta_rule` computes
-  them. Its accurate forms (`Numerics.accurate`) keep them scaled, past float32's range: there the coupled
-  walk keeps its ordinary local dot when finite, and where that dot exceeds the format, its scaled readout
-  carries the score's exponent through the chunk weight and corrected value before landing.
-  A static reader scale multiplies the reader before its reads, a subnormal one as a reference's does.
-- Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
-  splits on different dimensions survive together; without an Explicit split, the decay keeps its own
-  shape until it meets the value. Scaled arithmetic widens operands before taking pending sums: a float32
-  partial sum uses float64 so its collective cannot overflow before the decay or scale reduces it.
-  The casts use the operands' bits so a subnormal scale or rounded result is not flushed; JAX transposes
-  the reshardings outside the nonlinear derivative, back to the original operands.
-- The rule sets derivation needs beside §6.4's:
-  - `linear_scan`: a token's algebra over its state and its affine forms; the chunk's identities, compact
-    WY, the state-space dual, a solve's inverse by doubling or its substitution, and a solve's linearity.
-    A scan's adjoint is its token update's, replayed per chunk: from each chunk's
-    entering state, a checkpoint a chunk, its tokens walked by the update's affine parts and differentiated,
-    each token's state cotangent erased before its decay's is formed. Forward mode and every higher order
-    take the same replay; the forward's value stays the forms'. The forms' own derivative cancelled
-    independently rounded inverse, decay and readout paths (row 1966).
-    A decay is one exponential and a pair one dot of its decayed factors, as a reference's: a decay past the
-    format's least normal flushes what it multiplies. A pair's nonfinite dot takes the exact sum.
-  - no `error_free` set: the e-graph's equality is the reals', in which a transform's error term is zero, so
-    extraction would cancel what a rule wrote. A scan's compensated sums are its written representations
-    (above); a dev-time form's is the chooser's error-free derivation (`error.compensated`, §1.4),
-    each candidate's sums compensated, measured as every candidate is.
+A coupled pair's fast forms (the default) hold a chunk's values as floats (`recurrence_coupled._prepared`):
+running products, matrix products and one triangular solve, as fla's `chunk_momentum_delta_rule` computes them.
+Its accurate forms (`Numerics.accurate`) keep them scaled, past float32's range (§6.12): there the coupled walk
+keeps its ordinary local dot when finite, and where that dot exceeds the format, its scaled readout carries the
+score's exponent through the chunk weight and corrected value before landing. A static reader scale multiplies
+the reader before its reads, a subnormal one as a reference's does. Scaled sums align broadcast operands
+through `dew.nn.sharding.placed_alike` on Explicit meshes.
 
 ### 6.10 Marked regions and custom derivatives
 
 `dew.nn.derivative_kinds` holds the kinds and `marked_call_p` with its transform rules, below the declaring
-functions (`declared_derivative`, `declared_tangent`, `surrogate`) in `dew.nn.derivatives`, both below
-`dew.algebra`. Every custom derivative in `src/dew` is declared through them (the slop check's SLOP026).
+functions (`declared_derivative`, `declared_tangent`, `surrogate`) in `dew.nn.derivatives`. Every custom derivative in `src/dew` is declared through them (the slop check's SLOP026).
 
 ```python
 class Protected: ...                  # error-free transforms and numerics bodies (§1.2, §1.3)
@@ -1055,7 +899,7 @@ def generate(*, check: bool = False) -> Path: ...
 ### 6.12 Scaled values and the convex mean
 
 A form whose terms' factors span more than its format's range, where its value does not, is written over
-**scaled values** (`dew.algebra.scaled`): a float carried as its significand in [1, 2) (zero for zero), of its
+**scaled values** (`dew.nn.scaled`): a float carried as its significand in [1, 2) (zero for zero), of its
 own format (float32, or float64 where a truth runs the same form, `Format`), and its int32 exponent. A product
 or quotient multiplies or divides the significands (within [1, 4) or (1/2, 2)) and adds or subtracts the
 exponents; a sum aligns its operands to the larger exponent by an exact power of two, at most the format's
@@ -1073,7 +917,7 @@ overflowed where a tangent passed its primal by the format's range and flushed w
 value's a coefficient's tangent flushed beside the terms it cancels against (the degenerate sweep found the
 class at about thirty cells an operation). A form over scaled values (a recurrence's scaled read, a scaled
 contraction's bands) states its derivatives apart. The algebra's own derivative meanings are plain formulas
-JAX differentiates, as references do: a decay's (`scan.scaled_exp`), a contraction's (`contraction`), a
+JAX differentiates, as references do: a decay's (`decays.scaled_exp`), a contraction's (`contraction`), a
 pair's dot (its nonfinite entries alone rescued by each factor's rows taken by their largest's power of two),
 the central moments' walks.
 

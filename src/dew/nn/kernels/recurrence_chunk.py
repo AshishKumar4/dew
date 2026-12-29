@@ -6,8 +6,8 @@ Per head, over a state `S` `[Dk, Dv]`, a token updates and reads
     S' = (I - delta beta k k^T) Gamma S + iota k v^T,    o = S'^T q (+ D v)
 
 as the decode step does (`recurrence.step`), its form the same `recurrence.Hooks`. Within a chunk of
-`C` tokens the dependencies resolve in matrix form, the forms derived from the token update
-(`dew.algebra.scan`: the decays between positions, the delta rule's corrections one strictly lower inverse,
+`C` tokens the dependencies resolve in matrix form, the forms written from the token map
+(`recurrence_forms`: the decays between positions, the delta rule's corrections one strictly lower inverse,
 fla's WY form), and only the memory crosses chunks. Without the delta rule (`delta=False`, R = 0, Mamba2's
 SSD and the gated linear attentions) the inverse is the identity and nothing is corrected.
 
@@ -88,8 +88,7 @@ def held_chunk(chunk_size: int, key_width: int) -> int:
 
 
 def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: int = recurrence.CHUNK_SIZE, *,
-                           starts=None, max_segments: int | None = None,
-                           write_bound: float | None = None, decay_bound: float | None = None,
+                           starts=None, max_segments: int | None = None, decay_bound: float | None = None,
                            firsts=None, loads=None, stores=None, held: int = 0,
                            output: norms.OutputNorm | None = None, z=None, weight=None, dtype=None,
                            valid=None):
@@ -108,19 +107,16 @@ def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: i
     `starts` `[B, S]` marks packed documents' first tokens, each starting from a zero memory (`state`
     continues a row's first document), at most `max_segments` a row (`Coordinates.max_segments`): the port
     runs each document as a sequence of its own (`fla_rule`), its kernels' grids sized by that bound, and the
-    portable math resets its recurrence at each start, which needs none. `write_bound` is the largest write
-    gate the layer declares of keys it l2-normalized (`recurrence.Hooks.write_bound`), which the portable
-    math's range facts read (`recurrence.Hooks.inverse_bound`), and `decay_bound` the least log decay a token
-    the layer proves (`recurrence.Hooks.decay_bound`), which a decay a key dimension's port prefix reads
-    (`fla_gdn.prefix_limbs`). `loads`, `stores` and `held` are a forked call's
-    (`Chunk.loads`). `output`, where given, is the mixer's gated norm after the
-    rule (`recurrence.Hooks.output`), its gate `z` `[B, S, Hv, Dv]` and `weight` `[Dv]`, the output then
-    normed in `dtype` (`chunk`'s epilogue): a gated delta
-    net's or Kimi delta attention's own. `valid` `[B, S]`, where given, marks the tokens present, a padded one
-    keeping the memory (`Chunk.valid`).
+    portable math resets its recurrence at each start, which needs none. `decay_bound` is the least log decay
+    a token the layer proves (`recurrence.Hooks.decay_bound`), which a decay a key dimension's port prefix
+    reads (`fla_gdn.prefix_limbs`). `loads`, `stores` and `held` are a forked call's (`Chunk.loads`).
+    `output`, where given, is the mixer's gated norm after the rule (`recurrence.Hooks.output`), its gate `z`
+    `[B, S, Hv, Dv]` and `weight` `[Dv]`, the output then normed in `dtype` (`chunk`'s epilogue): a gated
+    delta net's or Kimi delta attention's own. `valid` `[B, S]`, where given, marks the tokens present, a
+    padded one keeping the memory (`Chunk.valid`).
     """
     hooks = recurrence.Hooks(decay='vector' if g.ndim == 4 else 'scalar', scale=key.shape[-1] ** -0.5,
-                             write_bound=write_bound, decay_bound=decay_bound, output=output)
+                             decay_bound=decay_bound, output=output)
     return chunk(hooks, Chunk(query, key, value, log_decay=g, beta=beta, state=state, starts=starts,
                               firsts=firsts, loads=loads, stores=stores, held=held, z=z, weight=weight,
                               valid=valid),
@@ -197,7 +193,7 @@ class Chunk(recurrence.Gated):
 def _erases_laid(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict, starts, firsts):
     """A call erasing with vectors of its own (`recurrence.Hooks.erase` 'read', 'untied' or 'additive'): an
     additive one (RWKV7's) as it is, one token a token of the algebra's erase along its own vector reading the
-    state the token enters (`_delta_forms` with `a`, `D h + a (c^T h)^T + beta k v^T`, reader
+    state the token enters (`recurrence_forms`' erased form, `D h + a (c^T h)^T + beta k v^T`, reader
     `c = -b`); a read one so too, its keys' write corrected along its read (`corrected_by` 'after', `D h +
     beta k (v + c^T D h)^T`); an untied one (GDN-2's, Comba's) as two such a token: the decay and erase, keys
     `a`, values zero, gate `beta`, reader `c = -b`, then the write, keys `k`, values `v`, gate `beta`, no
@@ -722,7 +718,7 @@ _PORT_PRECISION = ("a product precision the run declares that the port's product
 READOUT_HANDOFF = ("a readout of the state entering its token, weighing its token's own write "
                    "(`recurrence.Hooks.reads`, `Hooks.own_weight`: RWKV6's), or apart from its group's "
                    "writes (Mamba-3 MIMO's, `Hooks.apart`), which the port's kernels form none of and the "
-                   "portable math's forms derive (`scan.Scan.reads`)")
+                   "portable math's forms write (`recurrence_forms.forms`)")
 """Why a kernel of the chunked op hands a call of another readout over to the portable math."""
 
 TURN_HANDOFF = ("a state that turns its key pairs (`recurrence.Hooks.turns`: Mamba-3's rotating basis), "
@@ -733,7 +729,7 @@ TURN_HANDOFF = ("a state that turns its key pairs (`recurrence.Hooks.turns`: Mam
 
 TRANSITION_HANDOFF = ("an erase of its own or a decay along the values (`recurrence.Hooks.erase`: GDN-2's, "
                       "Comba's, RWKV7's or Oja's; `Hooks.value_decay`: two-sided GLA's), whose chunk forms "
-                      "the portable math derives from its token update (`scan.derive_scan`) and the "
+                      "the portable math writes from its token map (`recurrence_forms.forms`) and the "
                       "port's kernels do not form")
 """Why a kernel of the chunked op hands a call of another transition over to the portable math."""
 
@@ -846,7 +842,7 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "a transition of its own other than the delta rule's erase along reads or vectors of its "
                 "own (a read erase's reads, an untied one's laid tokens): RWKV7's additive erase, Oja's "
                 "along the values or a decay along the values (two-sided GLA's), whose chunk forms the "
-                "portable math derives from its token update (`scan.derive_scan`), which Rime's chunked "
+                "portable math writes from its token map (`recurrence_forms.forms`), which Rime's chunked "
                 "launches do not compute", row=INHERENT, kind='handoff'),
     _varying(),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
@@ -1017,7 +1013,7 @@ def _portable(hooks: recurrence.Hooks, chunk_size: int, query, key, value, g, be
         correction = jnp.repeat(correction, value.shape[2] // correction.shape[2], axis=2)
     if hooks.erase == 'values':
         # Oja's rule: on the transposed memory the delta rule of keys `v`, values `k` and a decay along its
-        # keys, read along its values (`_delta_forms`' `values_read`), each key head's over its value heads.
+        # keys, read along its values (`Transition.values_read`), each key head's over its value heads.
         dtype, work, query, key = grouped(query, key, value, dtype)
         if forked is not None and forked.entry is not None:
             # A document's entry write `w sum_r k_r v_r^T` on the transposed memory, `w sum_r v_r k_r^T`.
@@ -1030,7 +1026,7 @@ def _portable(hooks: recurrence.Hooks, chunk_size: int, query, key, value, g, be
                                   readout_stride=readout_stride)
         return out, jnp.swapaxes(final, -1, -2)
     return xla_mainloop(tiles, query, key, value, g, beta, state, starts, scale=scale,
-                        delta=hooks.delta, dtype=dtype, bound=hooks.inverse_bound, forked=forked,
+                        delta=hooks.delta, dtype=dtype, forked=forked,
                         reads=hooks.reads, own=own, group=group, correction=correction, erase_left=erase_left,
                         across=across, readout_stride=readout_stride)
 

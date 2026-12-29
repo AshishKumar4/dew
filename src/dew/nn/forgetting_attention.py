@@ -9,11 +9,10 @@ out), whose gradients are the prefix sum's cotangents, which XLA transposes (doc
 import jax
 import jax.numpy as jnp
 
-from dew.algebra import scan
 from dew.layout import document_starts
 from dew.nn.attention import AttentionImpl, SeparableBias, scaled_dot_product_attention
 from dew.nn.documents import within_documents
-from dew.nn.kernels import generation
+from dew.nn.kernels import decays, generation
 from dew.nn.precision import softplus, widened
 from dew.nn.sharding import placed_like
 
@@ -25,7 +24,7 @@ def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None
     earlier document's gates of -2^30 rounded every later prefix to theirs, the later documents' `G_i - G_j`
     to 0 (row 7609's arithmetic). In the run's fast forms (`generation.numerics`) a plain sum, as FoX's
     reference takes it (an fp32 `cumsum`, a document's own `within_documents`); in its accurate forms
-    compensated (`scan.compensated`), each prefix rounded once, as the attention reading it is."""
+    compensated (`decays.compensated`), each prefix rounded once, as the attention reading it is."""
     wide = widened(forget_logits)
     gates = -softplus(-wide)
     # Each document's first token, placed as the gates' tokens are: whole ids met rows an Explicit axis
@@ -35,7 +34,7 @@ def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None
     if generation.numerics().accurate:
         restarts = None if begins is None else placed_like(jnp.broadcast_to(begins[..., None], gates.shape),
                                                            gates)
-        high, low = scan.compensated(gates, axis=1, restarts=restarts)
+        high, low = decays.compensated(gates, axis=1, restarts=restarts)
         # The pair rounded once: the separable bias reads one value a token.
         return (high + low).transpose(0, 2, 1)
     summed = jnp.cumsum(gates, axis=1) if begins is None else within_documents(gates, begins)

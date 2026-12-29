@@ -33,7 +33,6 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax import lax
 
-from dew.algebra import scan
 from dew.layout import document_firsts, real_bounds
 from dew.mesh import LayoutRefused
 from dew.nn.activations import logistic, silu
@@ -41,6 +40,7 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
+from dew.nn.kernels import decays
 from dew.nn.kernels.recurrence import Hooks, skip_added
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
@@ -308,9 +308,9 @@ def step_mamba3(x, dt, A, B, C, lam, theta, carried: Carried, valid=None, begins
     again = jnp.einsum('bhrp,bhrn->bhpn', carried.value, carried.key)
     written = jnp.einsum('brhp,brhn->bhpn', x, key)
     # The carried state with its token's writes again, turned by this token's turn (`Hooks.turns`, `e^{-i
-    # turn}` on its key pairs, `scan.turned`), decayed, then this token's own writes.
+    # turn}` on its key pairs, `decays.turned`), decayed, then this token's own writes.
     entering = carried.state + ((1 - lam) * dt)[..., None, None] * again
-    state = (alpha[..., None, None] * scan.turned(entering, turn[:, :, None, :])
+    state = (alpha[..., None, None] * decays.turned(entering, turn[:, :, None, :])
              + (lam * dt)[..., None, None] * written)
     out = jnp.einsum('bhpn,brhn->brhp', state, query)
     key, x = (jnp.swapaxes(t, 1, 2) for t in (key, x))

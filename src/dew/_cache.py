@@ -665,40 +665,16 @@ program and its kernels' names hold; counted in a price's context, a tuned cold
 start kept every body under names its warm restart never read (a B300 step walking
 its 450 bodies again before each compile-cache hit)."""
 
-@dataclasses.dataclass(frozen=True)
-class Passes:
-    """Algebra settings for a trace. The target supplies device facts. Checked extraction
-    compares Rime's greedy solution with the exact HiGHS oracle. Rime owns the feasibility
-    tolerances and slack. A timing arm may run the carried split without its rule set
-    (`carried`, `dew.algebra.carry.left_out`).
-    """
-    target: str | None = None
-    checked: bool = False
-    carried: bool = True
-    oracle: tuple[tuple[str, float | bool], ...] = (
-        ("mip_rel_gap", 0.0),
-        ("mip_abs_gap", 0.0),
-        ("mip_feasibility_tolerance", 1e-8),
-        ("presolve", False),
-    )
-
-ALGEBRA = _context(Passes())
-"""The algebra's derivation settings (`Passes`), keyed on as `KERNEL_TUNES` is: a program traced under one is
-never run under another."""
-
-INLINE_DEFAULT = _context(default_value=False)
-"""An algebra declaration whose platform choices `forms.inlined` resolves to their default arms.
-Keep its nested traces separate from calls that execute the CPU wide sums."""
-
 BARRIERED = _context(default_value=False)
 """Whether precision's error-free transforms hold their operands behind an optimization barrier where the
 running jaxlib marks their arithmetic uncontracted instead (`dew.nn.precision.rounding_alone`), keyed on as
-`ALGEBRA` is: the suite runs the barrier path on a lane whose jaxlib marks (row 8378), and a program traced
-on one path is never run on the other."""
+`KERNEL_TUNES` is: the suite runs the barrier path on a lane whose jaxlib marks (row 8378), and a program
+traced on one path is never run on the other."""
 
 WHOLE = _context(default_value=False)
-"""Whether a model runs its layer stack and sequences whole (`dew.nn.sharding.whole`), keyed on as `ALGEBRA`
-is: a trace reads it, so JAX's trace context holds it, and a program traced whole is never run staged."""
+"""Whether a model runs its layer stack and sequences whole (`dew.nn.sharding.whole`), keyed on as
+`BARRIERED` is: a trace reads it, so JAX's trace context holds it, and a program traced whole is never run
+staged."""
 
 RULES_BOUND = _context(default_value=False)
 """Whether the layout rules in context are a layout's (`dew.mesh.bound_rules`), an empty table among them,
@@ -1304,7 +1280,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
     cache's own bound. Two threads missing one key at once each make it, the later kept: a held value is a
     function of its key and its facts, so either is the same. The one owner of what a process decides and
     derives once and the facts it read (rows 7167, 12296: a held value its facts did not hold kept a choice
-    an enclosing trace's key alone answered): a scan's forms and carry splits (`dew.algebra.scan`), a marked
+    an enclosing trace's key alone answered): a marked
     span (`dew.nn.derivatives`), a launch's derived config and its decision (`templates.base`,
     `projections`), a module's counted work (`dew.nn.flops`) and a keyed objective's traced work
     (`objectives.base.traced_update_flops`). A value whose facts answer otherwise here is kept beside the one

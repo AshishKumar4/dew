@@ -570,16 +570,15 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
 
     monkeypatch.delenv("DEW_CODE_ID", raising=False)
     targets_mods = _code.closure("dew.nn.kernels.targets")[0]
-    # The algebra's and its Rime bridge's modules a scan's derivation runs, apart from the kernels it reaches.
-    scan_mods = [m for m in _code.closure("dew.algebra.linear_scan")[0]
-                 if m.startswith(("dew.algebra.", "dew._rime."))]
+    # The Rime bridge's modules a traced region's pricing runs, apart from the kernels it reaches.
+    pricing_mods = [m for m in _code.closure("dew._rime.pricing")[0] if m.startswith("dew._rime.")]
     pure_mods = _code.closure("dew._records")[0]
     parts = _code._rime_parts()
 
     def moved(name: str) -> list[bool]:
         def digests() -> list[str]:
             _code.whole_digest.cache_clear()
-            return [*map(_code._digest, (targets_mods, scan_mods, pure_mods)), _code.whole_digest()]
+            return [*map(_code._digest, (targets_mods, pricing_mods, pure_mods)), _code.whole_digest()]
 
         before = digests()
         with monkeypatch.context() as released:
@@ -590,7 +589,7 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
 
     assert _code.code_digest("dew.nn.kernels.targets") == _code._digest(targets_mods)
     assert moved("TargetHandle") == [True, True, False, True]
-    assert moved("native_algebra_derive_scan_chunk") == [False, True, False, True]
+    assert moved("native_algebra_price_traced_region") == [False, True, False, True]
     assert moved("inspect_cubin_bytes") == [False, False, False, True]
 
 

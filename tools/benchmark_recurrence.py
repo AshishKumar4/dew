@@ -409,24 +409,20 @@ def _lightning_parts(shape: Shape, given: dict) -> tuple:
 
 
 def gated_hooks(shape: Shape):
-    """A gated delta rule's or KDA's shape's hooks as its layer declares them (`GatedDeltaNet.declared`,
-    `KimiDeltaAttention.declared`: a sigmoid's write gates; Kimi's unit queries and least log decay a token),
-    so an arm times the program its layer runs.
+    """A gated delta rule's or KDA's shape's hooks as its layer declares them: a gated delta net's nothing
+    beyond its shape, Kimi's its least log decay a token (`KimiDeltaAttention.declared`), so an arm times the
+    program its layer runs.
     Built here, the gated delta nets' arms timed unit queries their layers never declare and Kimi's no
     decay bound, its clamped prefix (row 12263)."""
-    from dew.nn import kda, linear
+    from dew.nn import kda
     from dew.nn.kernels import recurrence
 
-    features = shape.value_heads * shape.value_width
-    if shape.kind == 'kda':
-        layer = kda.KimiDeltaAttention(emb_features=features, num_heads=shape.value_heads,
-                                       head_dim=shape.key_width)
-    else:
-        layer = linear.GatedDeltaNet(emb_features=features, num_k_heads=shape.key_heads,
-                                     num_v_heads=shape.value_heads, head_k_dim=shape.key_width,
-                                     head_v_dim=shape.value_width)
-    return recurrence.Hooks(decay='vector' if shape.kind == 'kda' else 'scalar',
-                            scale=shape.key_width ** -0.5, **layer.declared)
+    scale = shape.key_width ** -0.5
+    if shape.kind != 'kda':
+        return recurrence.Hooks(decay='scalar', scale=scale)
+    layer = kda.KimiDeltaAttention(emb_features=shape.value_heads * shape.value_width,
+                                   num_heads=shape.value_heads, head_dim=shape.key_width)
+    return recurrence.Hooks(decay='vector', scale=scale, **layer.declared)
 
 
 def _gated_parts(shape: Shape, given: dict) -> tuple:

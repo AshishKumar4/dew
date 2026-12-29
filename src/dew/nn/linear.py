@@ -41,11 +41,11 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
 from dew._rime import rows_dispatch as _rime_rows
-from dew.algebra.scan import RESET_DECAY
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, mesh_axes
 from dew.nn.dense import Dense, column_product, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
+from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kv_cache import (
     AdmittedRows,
     Opened,
@@ -1818,13 +1818,6 @@ class GatedDeltaNet(nn.Module):
         return self.key_features + self.householders * (self.key_features + self.value_features)
 
     @property
-    def declared(self) -> dict:
-        """What the layer declares of the chunked rule's operands at every call of it (`recurrence.Hooks`):
-        its write gates a sigmoid's, at most one (`write_bound`), as `KimiDeltaAttention.declared` states
-        its own."""
-        return {"write_bound": 1.0}
-
-    @property
     def per_v(self) -> int:
         return self.num_v_heads // self.num_k_heads
 
@@ -2097,12 +2090,11 @@ class GatedDeltaNet(nn.Module):
     def _chunk_hooks(self, operand, normed: bool) -> recurrence.Hooks:
         """The sequence's chunked op (`chunk`) on the decode token's hooks (`_fused_hooks`), the conv and the
         l2 norm before it (the conv's pieces, `held_scan`): the gates from their pre-activations (a
-        DeltaProduct's formed, `Hooks.substeps`) and, where `normed`, the gated norm in its epilogue, under
-        the layer's declared bounds (`declared`)."""
+        DeltaProduct's formed, `Hooks.substeps`) and, where `normed`, the gated norm in its epilogue."""
         fused = self._fused_hooks(operand)
         return dataclasses.replace(fused, conv=None, l2norm=False, scale=self.head_k_dim ** -0.5,
                                    output=fused.output if normed else None, substeps=self.householders,
-                                   gates=fused.gates if self.householders == 1 else None, **self.declared)
+                                   gates=fused.gates if self.householders == 1 else None)
 
     def _fused_token(self, operand):
         """A decode token's conv, gates, update and gated norm in one launch (`fused_token`), `held_scan`'s
@@ -2216,8 +2208,7 @@ class GatedDeltaNet(nn.Module):
             raise NotImplementedError(f"a DeltaProduct's {self.householders} updates a token over forks or a "
                                       "split sequence: its chunked op takes the call's rows whole")
         if shards > 1:
-            rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
-                                     **self.declared)
+            rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments)
             # Each shard's rule gates and norms its output in its epilogue, as the unsplit op does.
             out = sequence_delta_rule(mixed, self.conv1d()[0], g, beta, tokens, valid, shards=shards,
                                       key_heads=self.num_k_heads, widths=widths, parts=heads,

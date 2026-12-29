@@ -25,9 +25,6 @@ from dew.telemetry.compiles import BACKEND, EVENTS, Compiles
 from dew.training import MeshSpec, Trainer
 from dew.training.planning import PlanRefused
 
-pytestmark = pytest.mark.greedy_extraction
-"""A fit search's jumps, its kernels' derivations extracted greedily as a run's are."""
-
 SEQ, ROWS, VOCAB, ROOMY = 512, 32, 32768, 2**36
 TEXT = {"text": (np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7 % VOCAB).astype(np.int32)}
 """A batch whose whole logits (16384 tokens by 32768 columns, 2 GiB) and whose four layers' activations each
@@ -708,14 +705,13 @@ def test_a_step_lowered_beside_a_compile_raises_what_its_lowering_raised_only_wh
     finer split no kernel admits): the compile beside it never raises that, a start that fits never reads it,
     and the ask of that step raises it; a step lowered whole owes its work to its first ask alone, and its
     lowering, which asks its step itself, reads nothing held for it until it settles."""
-    from dew.telemetry.derivations import Recorded
     from dew.training.candidate import ProbeCosts
     from dew.training.ladder import Beside
 
-    beside, work = Beside(), (ProbeCosts(), Recorded())
+    beside, work = Beside(), ProbeCosts()
     refused = ValueError("no kernel admits the split's shape")
 
-    def refusing() -> tuple[ProbeCosts, Recorded]:
+    def refusing() -> ProbeCosts:
         raise refused
 
     assert (beside.hold((2, "finer"), refusing), beside.hold((4, "finest"), lambda: work)) == (False, True)

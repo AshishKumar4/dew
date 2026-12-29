@@ -85,7 +85,7 @@ DEW_GROUPS: list[tuple[str, list[str]]] = [
                 "dew.nn.expert_low_rank", "dew.nn.kept_slices",
                 "dew.nn.autoencoders", "dew.nn.vision", "dew.nn.categorical", "dew.nn.inputs", "dew.nn.flops",
                 "dew.nn.mixers.attention", "dew.nn.mlp", "dew.nn.protocols", "dew.nn.kernels",
-                "dew.nn.kernels.targets", "dew.algebra",
+                "dew.nn.kernels.targets",
                 "dew.nn.sharding",
                 "dew.nn.wrapping", "dew.nn.scatter", "dew.nn.precision", "dew.nn.derivatives", "dew.nn.nested",
                 "dew.lora", "dew.nn.norms", "dew.kernels"]),
