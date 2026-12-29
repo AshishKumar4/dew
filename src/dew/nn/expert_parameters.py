@@ -71,7 +71,7 @@ def expert_kernel(path: tuple[str, ...]) -> bool:
     return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in BANK_AXES and path[-3] == 'experts'
 
 
-def recipe_takes_experts(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool:
+def recipe_takes_experts(matrix: jax.Array | WideCopy | formats.NvFp4 | formats.MxFp8Bank) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
     experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
     bank's, its checkpoint's own codes, frozen, its product the packed one under any recipe."""

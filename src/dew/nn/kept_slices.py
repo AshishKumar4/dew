@@ -27,7 +27,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew import _cache
 from dew.mesh import LogicalAxes
 
-from .expert_low_rank import LowRank, LowRankSite
+from .expert_low_rank import Factor, LowRank, LowRankSite
 from .expert_parameters import Layered, recipe_takes_experts
 from .expert_routes import Gathered, Groups, RowRun, Variants, _rows_at, _scattered
 from .kernels import formats, projections
@@ -310,7 +310,7 @@ def stated_updates(sites: tuple[LowRankSite | None, ...]) -> tuple[LowRankSite |
     return sites if any(site is not None for site in sites) else ()
 
 
-def _scaled_whole(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool:
+def _scaled_whole(matrix: Factor | formats.NvFp4 | formats.MxFp8Bank) -> bool:
     """Whether the run's recipe takes experts of `matrix`'s widths under one scale a tensor
     (`projections.Recipe.tensor_scaled`: NVFP4's), which every expert's values and every row's share."""
     held = recipe_role()
@@ -364,7 +364,7 @@ class BankReads:
         """The experts kept apart and each projection's own of them (`KeptSite.of`); None for none."""
         return KeptSite.of(self.kept, self.count, self.each)
 
-    def leaves(self) -> tuple[jax.Array, ...]:
+    def leaves(self) -> tuple[Factor, ...]:
         """The dispatch's parameters after the kernels and their scales: each update's factors, then the kept
         experts' matrices."""
         return (*(leaf for update in self.updates if update is not None for leaf in update.leaves()),
