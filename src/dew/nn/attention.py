@@ -28,7 +28,14 @@ from jax.typing import DTypeLike
 from dew import _cache, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
-from dew.mesh import explicit_placement, mesh_axes, sequence_whole, spec_partitions, whole_along
+from dew.mesh import (
+    explicit_placement,
+    mesh_axes,
+    sequence_whole,
+    spec_partitions,
+    whole_along,
+    with_partitions,
+)
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
@@ -1429,13 +1436,15 @@ def _scaled_dot_product_attention_body(
              key_valid, key_runs, places, query_slots))
         if _token_axes(query) & _token_axes(key):
             # Queries' and keys' positions split over one axis besides, which their logits would hold twice:
-            # each sequence whole, as every query reads every key.
-            query, key, value, segment_ids, key_segment_ids, block_groups, image_groups, key_valid, places = (
-                None if each is None else whole_along(each, 1) for each in (
-                    query, key, value, segment_ids, key_segment_ids, block_groups, image_groups, key_valid,
-                    places))
+            # each sequence whole, as every query reads every key; every id's rows and heads kept.
+            query, key, value = (whole_along(each, 1) for each in (query, key, value))
             mask, bias = (whole_along(whole_along(each, -1), -2) if isinstance(each, jax.Array) else each
                           for each in (mask, bias))
+            (segment_ids, key_segment_ids, block_groups, image_groups, key_valid, key_runs, places,
+             query_slots) = (_positions_whole(name, held) for name, held in (
+                    ("segment_ids", segment_ids), ("key_segment_ids", key_segment_ids),
+                    ("block_groups", block_groups), ("image_groups", image_groups), ("key_valid", key_valid),
+                    ("key_runs", key_runs), ("places", places), ("query_slots", query_slots)))
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
@@ -1495,6 +1504,26 @@ def _token_axes(x: jax.Array) -> set[str]:
     """The mesh axes an Explicit placement splits `x`'s positions `[B, S, ...]` over, none off one."""
     placed = explicit_placement(jax.typeof(x))
     return set() if placed is None else set(mesh_axes(spec_partitions(placed.spec, x.ndim)[1]))
+
+
+def _positions_whole(name: str, held):
+    """Visibility id `name`'s `held` (a tree of arrays, or None) with every dimension whole but those its
+    rows and query heads lie on (`visibility_axes`: a `[K]` validity's one dimension, a `[B, H, K]`
+    validity's keys, a run list's queries and runs, packed bits' words and queries all whole; rows and heads
+    as placed): what a call of whole sequences reads where its queries' and keys' positions share an axis."""
+    def whole(leaf, logical: tuple):
+        placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
+        if placed is None:
+            return leaf
+        entries = spec_partitions(placed.spec, leaf.ndim)
+        kept = tuple(entry if axis is not None else None
+                     for entry, axis in zip(entries, logical, strict=True))
+        if kept == tuple(entries):
+            return leaf
+        return jax.sharding.reshard(leaf, jax.sharding.NamedSharding(placed.mesh, with_partitions(
+            placed.spec, kept)))
+
+    return None if held is None else jax.tree.map(whole, held, visibility_axes(name, held))
 
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:

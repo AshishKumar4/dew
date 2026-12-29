@@ -288,20 +288,12 @@ def sequence_whole[T](tree: T) -> T:
     keys' logits split twice over it); free over one device. Each other array as it is."""
     def whole(x):
         placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-        entries = () if placed is None else spec_partitions(placed.spec, x.ndim)
-        if not any(SEQUENCE_AXIS in mesh_axes(entry) for entry in entries):
+        if placed is None or SEQUENCE_AXIS not in spec_axes(placed.spec):
             return x
-        kept = tuple(_without(entry, SEQUENCE_AXIS) for entry in entries)
-        target = jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, kept))
-        return jax.sharding.reshard(x, target)
+        kept = kept_axes(placed.spec, lambda axis: axis != SEQUENCE_AXIS)
+        return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, kept))
 
     return jax.tree.map(whole, tree)
-
-
-def _without(entry: MeshAxes, axis: str) -> MeshAxes:
-    """Partition `entry` without mesh axis `axis`, its others kept in order."""
-    names = tuple(name for name in mesh_axes(entry) if name != axis)
-    return None if not names else names[0] if len(names) == 1 else names
 
 
 def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding.NamedSharding | None:

@@ -117,6 +117,37 @@ def test_an_attention_over_a_sequence_axis_of_one_device_computes_its_sequences_
         assert "all-gather" not in compiled
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("validity", ["every row's", "each head's"])
+def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity_whole(validity):
+    """An attention call whose queries' and keys' positions an Explicit mesh splits over its sequence axis of
+    one device and a tensor axis of two beside it, with a key validity placed as the keys' positions: every
+    row's `[K]`, or each query head's own `[B, H, K]`. Its kernel reads every sequence whole, the validity's
+    keys among them by its own rank (`attention_parallel.visibility_axes`: a `[K]` validity's one dimension,
+    a `[B, H, K]` one's last), and computes what the call off any mesh does, bit for bit."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(21065)
+    query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.bfloat16) for _ in range(3))
+    valid = (jnp.asarray(rng.random(64) < 0.75) if validity == "every row's"
+             else jnp.asarray(rng.random((2, 2, 64)) < 0.75)).at[..., 0].set(True)
+
+    def attended(query, key, value, valid):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, key_valid=valid,
+                                                      implementation='xla')
+
+    alone = jax.jit(attended)(query, key, value, valid)
+    mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(1, 2), ("sequence", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Explicit))
+    positions = ("sequence", "tensor")
+    with jax.set_mesh(mesh):
+        placed = [jax.device_put(each, NamedSharding(mesh, PartitionSpec(None, positions)))
+                  for each in (query, key, value)]
+        keys = PartitionSpec(positions) if validity == "every row's" else PartitionSpec(None, None, positions)
+        found = jax.jit(attended)(*placed, jax.device_put(valid, NamedSharding(mesh, keys)))
+    np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
+
+
 def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):
     """`kv_cache.rime_paged` holds every derivative order, over 16-key pages in fp32 (CPU) and 64-key pages
     in bf16 (a GPU's cell)."""
