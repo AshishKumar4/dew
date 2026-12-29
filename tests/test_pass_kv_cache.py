@@ -308,9 +308,11 @@ def _carried_merged(query, keys, values, lengths, carried):
     natural statistics, `[rows, 1, heads, Dv]` values): the keys' own softmax state and the carried one
     merged as a split's merge joins them (`means.merged_state`), each written out."""
     from dew.nn import means
+    from dew.nn.precision import at_least_fp32
 
+    # At least fp32, a float64 call's own: the gate's truth widens every operand.
     heads, width = query.shape[1:]
-    groups, wide = heads // keys.shape[2], jnp.float32
+    groups, wide = heads // keys.shape[2], at_least_fp32(query.dtype)
     logits = jnp.einsum("rhd,rkhd->rhk", query.astype(wide),
                         jnp.repeat(keys, groups, axis=2).astype(wide)) * jnp.asarray(width ** -0.5, wide)
     logits = jnp.where((jnp.arange(keys.shape[1])[None] < lengths[:, None])[:, None], logits, -jnp.inf)
