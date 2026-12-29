@@ -327,15 +327,17 @@ def _carried_merged(query, keys, values, lengths, carried):
     return means.merged_state(outputs, totals, anchors, means.Units(), axis=2)[0].astype(query.dtype)
 
 
-def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
+@pytest.mark.parametrize("order", ["outputs", "gradients"])
+def test_rimes_decode_from_a_carried_state_is_the_carried_meaning(order):
     """Rime's decode from a carried state (`attention_rime.decode`'s `carried`, the direct launch's meaning
     on a host, which a paged decode's gathered meaning reads, `kv_cache._gathered_attention`) computes what
     the store's rows from that state mean: the softmax over the carried keys and the cache's, merged
-    (`_carried_merged`, check 1)."""
+    (`_carried_merged`, check 1), and its gradients with respect to the query, the cache and every part of
+    the carried state (its running maximum, total and values) are that meaning's."""
     rows, heads, kv_heads, width, capacity = 2, 4, 2, 16, 12
 
     def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 6)
+        keys = jax.random.split(jax.random.key(seed), 7)
         query = jax.random.normal(keys[0], (rows, heads, width), jnp.bfloat16)
         cache = [jax.random.normal(key, (rows, capacity, kv_heads, width), jnp.bfloat16)
                  for key in keys[1:3]]
@@ -343,7 +345,8 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
         carried = (jax.random.normal(keys[3], (rows, heads, 1)),
                    jnp.exp(jax.random.normal(keys[4], (rows, heads, 1))),
                    jax.random.normal(keys[5], (rows, 1, heads, width)))
-        return query, *cache, lengths, carried
+        drawn = (query, *cache, lengths, carried)
+        return drawn if order == "outputs" else (*drawn, jax.random.normal(keys[6], query.shape))
 
     def rime(query, key, value, lengths, carried):
         spans = key_spans(1, capacity, rows, lengths=lengths)
@@ -353,8 +356,19 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
     def meaning(query, key, value, lengths, carried):
         return _carried_merged(query, key, value, lengths, composites.Carried(*carried))
 
-    assert_as_exact(jax.jit(rime), dew_path(jax.jit(meaning)), draw, "Rime's decode from a carried state",
-                    seeds=FEWEST_SEEDS)
+    def ordered(decode):
+        if order == "outputs":
+            return jax.jit(decode)
+
+        def gradients(query, key, value, lengths, carried, cotangent):
+            def loss(query, key, value, carried):
+                out = decode(query, key, value, lengths, carried)
+                return jnp.sum(out.astype(cotangent.dtype) * cotangent)
+            return jax.grad(loss, argnums=(0, 1, 2, 3))(query, key, value, carried)
+        return jax.jit(gradients)
+
+    assert_as_exact(ordered(rime), dew_path(ordered(meaning)), draw,
+                    f"Rime's decode from a carried state, {order}", seeds=FEWEST_SEEDS)
 
 
 ROUTED = {"a caller's key validity": ({}, {"attention_key_valid": np.arange(64) != 1}, set()),
