@@ -1032,7 +1032,8 @@ def saved_identity(identity: str) -> str:
     """A plan's identity (`Plan.identity`) a position saved (a phases' position's finished phases,
     `dew.data.dataset.StepPhases`), as this Dew states it: a class an earlier Dew kept elsewhere, where its
     order's descriptions name it, by the path it has now (`dew._records.earlier_described_fields`), its
-    parts' digests hashing the path it had (`fingerprint`)."""
+    parts' digests hashing the path it had (`fingerprint`), and none of the rules a plan is identified
+    without (`SINCE`), which the first Dew to record one identified it by."""
     order, separator, parts = identity.rpartition(" under plan ")
     try:
         held = json.loads(parts) if separator else None
@@ -1043,6 +1044,10 @@ def saved_identity(identity: str) -> str:
     stages = json.loads(order)
     if (moved := earlier_described_fields(stages, spelled=MOVED_PATHS.get)) != stages:
         order = json.dumps(moved, sort_keys=True)
+    rules = record(held.get("rules", {}), "a saved identity's rules")
+    if rules.keys() & set(SINCE):
+        kept = {name: rule for name, rule in rules.items() if name not in SINCE}
+        parts = json.dumps({**held, "rules": kept}, sort_keys=True)
     return f"{order}{separator}{parts}"
 
 
@@ -1105,11 +1110,30 @@ def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None
                           f"next (docs/design/data.md, the rules): {_RESUMED}")
 
 
-def lowered(plan: Mapping[str, object], noted: Mapping[str, str]) -> Mapping[str, object]:
-    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`)."""
-    if not noted:
+def lowered(plan: Mapping[str, object], noted: Mapping[str, str], unnamed: frozenset[str] = frozenset()
+            ) -> Mapping[str, object]:
+    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`) and
+    none of those the position it was restored to names none of (`unnamed`)."""
+    if not (noted or unnamed):
         return plan
-    return {**plan, "rules": {**record(plan.get("rules", {}), "data plan rules"), **noted}}
+    rules = record(plan.get("rules", {}), "data plan rules")
+    held = {name: rule for name, rule in rules.items() if name not in unnamed}
+    return {**plan, "rules": {**held, **noted}}
+
+
+SINCE = ("balance_work",)
+"""The rules a position names only since Dew came to record them, each a way of reading beside an earlier one
+a read still takes: a balance's work of the windows a step lays out (`dew.data.pipeline.WorkBalance.LAID`). A
+read restored to a position naming none (`unnamed`) reads on to its end as the Dew that saved it did, and
+saves positions that name none; one naming another way is refused as any rule's is. A plan is identified
+without them (`Plan.parts`), as a saved run's finished phases were before Dew recorded them."""
+
+
+def unnamed(saved: Mapping[str, object] | None) -> frozenset[str]:
+    """The rules (`SINCE`) `saved`, a saved plan, names none of; none where a position holds no plan."""
+    if saved is None:
+        return frozenset()
+    return frozenset(SINCE) - record(saved.get("rules", {}), "saved data plan rules").keys()
 
 
 def _block_starts(lengths: Sequence[int | None], pinned: Sequence[int | None], end: int) -> list[int | None]:
@@ -1243,13 +1267,14 @@ class Plan:
     def parts(self) -> dict[str, JSON]:
         """A digest of each part of the plan but its order, its environment, its format's version and the
         share this process reads, which only the position it saves keeps: the manifest's parts each apart,
-        and a list's entries, such as each source's content and each step's identity, one by one. What its
-        steps' code reads of annotations is among them where any reads some, and the modules it imports where
+        and a list's entries, such as each source's content and each step's identity, one by one. The rules a
+        read restored to an earlier position goes on without are no part of it (`SINCE`). What its steps' code
+        reads of annotations is among them where any reads some, and the modules it imports where
         any imports one: a plan of none is identified as it was before Dew recorded them, as a saved run's
         finished phases are (`dew.data.dataset.StepPhases`)."""
         topology = {name: value for name, value in self.topology.items() if name != "share"}
-        recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
-                                     **self._facts(topology)}
+        rules: dict[str, JSON] = {name: rule for name, rule in self.rules.items() if name not in SINCE}
+        recorded: dict[str, JSON] = {"rules": rules, "lowering": self.lowering, **self._facts(topology)}
         parts = {**{name: _digests(value) for name, value in recorded.items()},
                  **{f"manifest {name}": _digests(value)
                     for name, value in self.manifest.semantic().items()}}
@@ -1519,9 +1544,11 @@ class Plan:
     def _rules_alike(self, saved: Mapping[str, object]) -> None:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
-        compares itself (`dew.data.readers._PerShare.set_state`), and those a reader's lowering takes
-        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here."""
-        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", *LOWERED})
+        compares itself (`dew.data.readers._PerShare.set_state`), those a reader's lowering takes
+        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, and those `saved` was written
+        before Dew recorded (`SINCE`), which the reader reads on without, are not compared here."""
+        apart = {"grain", *LOWERED, *(name for name in SINCE if name not in saved)}
+        differ = [name for name in sorted((set(saved) | set(self.rules)) - apart)
                   if saved.get(name) != self.rules.get(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).

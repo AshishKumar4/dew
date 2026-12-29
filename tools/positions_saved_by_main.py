@@ -2,8 +2,8 @@
 
     python tools/positions_saved_by_main.py tests/fixtures/positions/v20 [name ...]
 
-Run at the saving revision with its `tests/saved_positions_support.py` and `tests/saved_steps.py`.
-Without names, write all the positions.
+Run at the saving revision with its `tests/saved_positions_support.py`, `tests/saved_steps.py`,
+`tests/saved_balances.py` and `tests/saved_balance_steps.py`. Without names, write all the positions.
 """
 
 import contextlib
@@ -18,6 +18,7 @@ from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader
 
 def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
     """Each read whose position a test resumes, and the steps it reads before it is saved."""
+    import saved_balances
     import saved_code
     from saved_positions_support import SAVED
     from test_decision_packing import packed_read, phased_read
@@ -25,7 +26,8 @@ def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
 
     # A plan holds a step's bytecode, so this Python's positions are its own.
     version = ".".join(map(str, sys.version_info[:2]))
-    return {**SAVED, "decision_packed": (packed_read, 1), "decision_phases": (phased_read, 3),
+    return {**SAVED, **saved_balances.SAVED,
+            "decision_packed": (packed_read, 1), "decision_phases": (phased_read, 3),
             **{f"{name}-{version}": (load, 1) for name, load in saved_code.SAVED.items()},
             "reused_unnamed_phases": (
                 lambda: compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ), 3)}

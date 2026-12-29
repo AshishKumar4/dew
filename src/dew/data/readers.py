@@ -29,7 +29,7 @@ from dew.data.dataset import (
 )
 from dew.data.mixing import CorpusCounts, data_metrics, state_counts
 from dew.data.pipeline import HostStep, Map
-from dew.data.plan import COUNTERS, DataResume, Plan, PlanChanged, lowered, lowered_alike
+from dew.data.plan import COUNTERS, DataResume, Plan, PlanChanged, lowered, lowered_alike, unnamed
 from dew.data.shared import SharedMapping
 from dew.data.storage import MIRRORED, Mirrored, PositionText, carried_mirrors
 
@@ -238,7 +238,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
 
     def __init__(
         self,
-        open_reader: Callable[[], Lowered],
+        open_reader: Callable[[int, frozenset[str]], Lowered],
         plan: Plan,
         resume: DataResume,
         *,
@@ -263,6 +263,9 @@ class _PerShare(Forwarding, Iterator[Batch]):
         # The record its positions name: its plan's, naming the rules the read it reads took as its
         # lowering made it (`dew.data.plan.lowered`), which a restore compares before it restores the read.
         self._named_record: Mapping[str, object] = self._plan_record
+        # The rules the position it was restored to names none of (`dew.data.plan.SINCE`), which it reads on
+        # and saves its own positions without.
+        self._unnamed: frozenset[str] = frozenset()
         self._position_text = PositionText()
 
     def _forwarded(self) -> pygrain.DatasetIterator[Batch] | None:
@@ -287,7 +290,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         before the first read (a resume's fresh state, `dew.training._fit.resumed_on`) starts none, so a
         replacement whose saved plan `set_state` refuses never started its prefetch (data.md §10)."""
         if self._read is None:
-            made = self._open()
+            made = self._open(0, self._unnamed)
             self._name(made.rules)
             self._read = iter(made.read)
             self._started = False
@@ -322,9 +325,10 @@ class _PerShare(Forwarding, Iterator[Batch]):
                                    else {_position.SHARE_READ: 1, **saved})
 
     def _name(self, rules: Mapping[str, str]) -> None:
-        """Its positions naming `rules`, the rules its read's lowering took (`dew.data.plan.lowered`)."""
-        self._named_record = self._plan_record if not rules else SharedMapping.of(
-            dict(lowered(dict(self._plan_record), rules)))
+        """Its positions naming `rules`, the rules its read's lowering took, and none it reads on without
+        (`dew.data.plan.lowered`)."""
+        self._named_record = self._plan_record if not (rules or self._unnamed) else SharedMapping.of(
+            dict(lowered(dict(self._plan_record), rules, self._unnamed)))
 
     def set_state(self, state: bytes) -> None:
         # Read whole before its kind is compared with this read's: a damaged position is damage, never the
@@ -345,7 +349,8 @@ class _PerShare(Forwarding, Iterator[Batch]):
                 ".elastic() on the chain")
         self._plan.check(written, resume=self._resume)
         rules = record(written.get("rules", {}), "saved data plan rules")
-        made = self._open()
+        without = unnamed(written)
+        made = self._open(0, without)
         # The rules its read takes as it is made, compared before the read restores anything; refused, the
         # reader reads on as it stood.
         lowered_alike(written, made.rules)
@@ -353,6 +358,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         # Every check passed: the read and its position taken together.
         self.close()
         self._statistics.publish(None)
+        self._unnamed = without
         self._name(made.rules)
         self._read, self._started, self._saved = read, False, saved
 

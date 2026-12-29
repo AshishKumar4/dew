@@ -1328,7 +1328,7 @@ def stitched_data(batch: int) -> Loader:
     """The order `indexed_data` compiles, read straight off plain Grain at `batch` records a step, behind a
     position that counts records and so carries on at another batch."""
     def train(partition: DataPartition) -> GlobalStream:
-        def open_at(offset: int):
+        def open_at(offset: int, _: frozenset[str]):
             order = pygrain.MapDataset.source(Indexed(1, RECORDS)).seed(SEED).shuffle(SEED).repeat(None)
             mine = order[offset + partition.index::partition.count]
             return Lowered(mine.to_iter_dataset(pygrain.ReadOptions(1, 8)).batch(partition.rows(batch)), {})
