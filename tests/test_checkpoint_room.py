@@ -28,7 +28,7 @@ from room_support import (
     wrapped,
 )
 
-from dew.checkpoints import Checkpoints
+from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._room import MARGIN, need
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointSkipped
@@ -282,7 +282,7 @@ def test_a_run_whose_disk_fills_under_a_saves_write_makes_room_at_its_next_save(
 
     made = fitted("made", {4, 5}, keep=10)
     assert (made.skipped, made.committed()) == ([4], [2, 3, 5, 6])
-    alone = fitted("alone", {2, 3}, keep=1)
+    alone = fitted("alone", {2, 3}, keep=Keep(latest=1, ranked=False))
     assert (alone.skipped, alone.committed()) == ([2, 3], [6])
 
 

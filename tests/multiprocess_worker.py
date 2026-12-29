@@ -612,6 +612,7 @@ def mode_fit(args) -> dict:
     assert checkpoints is not None
     # Where the checkpoint on disk left this run, read before fit trains past it.
     restored_step, restored = restored_state(trainer)
+    restored_from = None if restored_step is None else checkpoints.source(restored_step)
     rows = BATCH // args.processes
     if args.replicated:
         open_train = replicated_loader(args.records, args.workers)
@@ -680,7 +681,7 @@ def mode_fit(args) -> dict:
         "split_between_processes": any(not leaf.is_fully_addressable and not leaf.is_fully_replicated
                                        for leaf in jax.tree.leaves(state.variables)),
         "restored_dataset_state": restored,
-        "restored_from": None if restored_step is None else checkpoints.source(restored_step),
+        "restored_from": restored_from,
         "checkpoint_path": checkpoints.directory,
         "written_steps": sorted(int(step) for step in checkpoints._open().all_steps()),
         "local_path": None if args.local_dir is None else checkpoints.local_path,
