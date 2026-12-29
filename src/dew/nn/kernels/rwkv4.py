@@ -23,7 +23,7 @@ from jax.sharding import PartitionSpec as P
 from dew._rime import composites
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import placed_like, varying_like
+from dew.nn.sharding import varying_like
 
 from .diagonal import (
     channel_case,
@@ -32,7 +32,6 @@ from .diagonal import (
     channel_walk,
     checkpoint_stride,
     on_operands_mesh,
-    walked_as,
 )
 from .generation import Choice
 from .recurrence_chunk import _per_product
@@ -117,33 +116,14 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         return jnp.zeros(key.shape, dtype), state
 
     given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
-    along, carried = ("rows", "time", "channels"), ("rows", None, "channels")
 
     def chosen_walk():
-        # One plan of rows and channels for the choice, the native map and the portable walk (`channel_plan`).
-        plan = channel_plan(key, value, (key, along), (value, along), (time_decay, along[2:]),
-                            (time_first, along[2:]), *(() if state is None else ((state, carried),)),
-                            *(() if starts is None else ((starts, along[:2]),)))
+        # One plan of rows and channels for the choice and either route (`channel_plan`).
+        plan = _plan(time_decay, time_first, key, value, state, starts)
 
         def run(kernel, time_decay, time_first, key, value, state, starts):
-            if kernel == 'xla':
-                # The portable walk on the plan's rows and channels, its entering carry among them, typed as
-                # the native map's results; a given carry's final placed as it was given.
-                time_decay, time_first, key, value, *rest = walked_as(
-                    plan, (time_decay, along[2:]), (time_first, along[2:]), (key, along), (value, along),
-                    *(() if state is None else ((state, carried),)),
-                    *(() if starts is None else ((starts, along[:2]),)))
-                entering = None if state is None else rest.pop(0)
-                out, final = recurrent_wkv4(time_decay, time_first, key, value, entering,
-                                            rest[0] if rest else None)
-                if state is not None:
-                    return walked_as(plan, (out, along))[0], placed_like(final, state)
-                return tuple(walked_as(plan, (out, along), (final, carried)))
-            decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
-            channel = P(plan[2])
-            operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
-            specs = (plan, plan, channel, channel, plan, P(plan[0], None))
-            return channel_walk(_walk, operands, specs, (plan, plan), state)
+            return _walked(_walk if kernel == 'rime' else _portable_walk, plan, time_decay, time_first, key,
+                           value, state, starts)
 
         case = channel_case(key, value, *given, starts=starts, wkv4=True, spec=plan)
         chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
@@ -152,11 +132,42 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     return on_operands_mesh(chosen_walk, key, value, *given)
 
 
+def _plan(time_decay, time_first, key, value, state, starts) -> P:
+    """The walk's rows and channels from every operand (`channel_plan`): keys and values by row, token and
+    channel, the decay and bonus by channel, a carry by row and channel, the documents by row and token."""
+    along, carried = ("rows", "time", "channels"), ("rows", None, "channels")
+    return channel_plan(key, value, (key, along), (value, along), (time_decay, along[2:]),
+                        (time_first, along[2:]), *(() if state is None else ((state, carried),)),
+                        *(() if starts is None else ((starts, along[:2]),)))
+
+
+def _walked(walker, plan: P, time_decay, time_first, key, value, state, starts):
+    """`walker` over each shard of `plan`'s rows and channels (`channel_walk`), its decay, bonus and entering
+    carry in the working dtype (`_parameters`): the one boundary where the operands are placed and a given
+    carry's final placed back as it was given, its body reading local operands alone (row 21146)."""
+    decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
+    channel = P(plan[2])
+    operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
+    specs = (plan, plan, channel, channel, plan, P(plan[0], None))
+    return channel_walk(walker, operands, specs, (plan, plan), state)
+
+
+def _portable_walk(key, value, decay, bonus, state, *given):
+    """One shard of complete rows on the portable route: the walk's meaning a token at a time
+    (`composites.wkv4_meaning`), as Rime's walk takes the shard (`_walk`)."""
+    starts = jnp.asarray(given[0], jnp.int32) if given else None
+    return composites.wkv4_meaning(key, value, decay, bonus, state, starts, span_tokens=1)[:2]
+
+
 def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """`wkv4`'s recurrence a token at a time as fla's kernel steps it (fused_recurrent.py:94-114) and Rime's
     walk means it (`composites.wkv4_meaning`), in at least fp32 (float64 where the inputs are): `wkv4`'s
-    portable route, operands and results as its. A given carry's final comes back placed as it was given,
-    as the native walk's does (`diagonal.channel_walk`); a fresh one's as the walk placed it."""
-    decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
-    out, final = composites.wkv4_meaning(key, value, decay, bonus, carry, starts, span_tokens=1)[:2]
-    return out, final if state is None else placed_like(final, state)
+    portable route, operands and results as its, each shard of the walk's rows and channels walked on its
+    own (`_walked`) on its operands' mesh."""
+    given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
+
+    def walked():
+        plan = _plan(time_decay, time_first, key, value, state, starts)
+        return _walked(_portable_walk, plan, time_decay, time_first, key, value, state, starts)
+
+    return on_operands_mesh(walked, key, value, *given)
