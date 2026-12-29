@@ -993,14 +993,14 @@ class DiffusionObjective(Objective[Ratio]):
             held = conditions.get("conditioning")
             context = held.context if isinstance(held, DenoisingCondition) else None
 
-            def at_site(site, anchor, at, tau):
+            def at_site(site, anchor, at, tau, _store):
                 def asked(module, *point):
                     return module.refined(*point, context, site=site)
                 return estimate(self.model.apply(variables, anchor, at, tau, method=asked), at)
             return at_site
         given = {name: conditions[name] for name in ("textcontext", "duration") if name in conditions}
 
-        def query(_site, anchor, at, tau):
+        def query(_site, anchor, at, tau, _store):
             def asked(module, *point):
                 return module.refined(*point, temb=time, train=True, **given)
             return estimate(self.model.apply(variables, anchor, at, tau, rngs=query_rngs(step.key),

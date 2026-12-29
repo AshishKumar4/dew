@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import itertools
 import json
+from pathlib import Path
 from typing import ClassVar
 
 import grain.experimental as gx
@@ -15,8 +16,9 @@ import grain.python as pygrain
 import jax
 import numpy as np
 import pytest
+import saved_balances
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
-from resumed_support import resumed_pass
+from resumed_support import positioned, resumed_pass
 
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
@@ -852,10 +854,10 @@ def bounded(chain: Pipeline):
 
 
 NAMED = {
-    "a laid window's work, unstated": (
+    "a laid window's work, another": (
         lambda: compile(Pipeline(Memory(rows(drawn(40, 2)))).map(Laid()).batch(
             4, balance=WorkBalance(steps=3)), read="streamed", loading=READ).train, "rules", "balance_work",
-        None),
+        "first-document"),
     "a balance's dealing, unstated": (
         lambda: compile(Memory(rows(drawn(40, 2))).batch(4, balance=WorkBalance(steps=3)), read="streamed",
                         loading=READ).train, "rules", "balance", None),
@@ -898,6 +900,34 @@ def test_a_position_read_by_another_rule_is_refused_by_the_rules_name(case):
         assert any(name in differs for differs in refusal(running, restated(state, field, name, value)))
         assert running.get_state() == stood
         assert [value_of(batch) for batch in itertools.islice(running, 4)] == whole[1:]
+
+
+@pytest.mark.parametrize("name", saved_balances.SAVED)
+def test_a_balance_of_laid_windows_a_main_saved_reads_on_as_that_main_dealt_it(name):
+    """A balanced read of windows a step lays out, saved by a main that read each as one document and named no
+    work in its positions (`saved_balances`: one global order, a share's own stream, phases of one order and
+    of streams of their own, a grouped decision run's), reads on exactly the batches that main read next, and
+    saves positions that name none and read on alike. Phases of one corpus follow what the earlier trained by
+    the work it was dealt by, so no window of the pass is lost or trained twice; a phase the saved run had not
+    begun is a new read. A new read is dealt by the documents, which its positions name (row 21133: every such
+    position was refused)."""
+    make, steps = saved_balances.SAVED[name]
+    expected = saved_balances.NEXT[name]
+    # The batches of the phase it stands in; those of a phase it had not begun are a new read's.
+    own = 1 if name == "balanced_phases" else len(expected)
+    saved = (Path(__file__).parent / f"fixtures/positions/v20/{name}.position").read_bytes()
+    with positioned(make().train, state=saved) as reader:
+        first, held = saved_balances.told(next(reader)), reader.get_state()
+        rest = [saved_balances.told(batch) for batch in itertools.islice(reader, len(expected) - 1)]
+    given = [first, *rest]
+    assert given[:own] == expected[:own] and "balance_work" not in stated(held)
+    assert sorted(itertools.chain(*given)) == sorted(itertools.chain(*expected))
+    with positioned(make().train, state=held) as again:
+        assert [saved_balances.told(batch) for batch in itertools.islice(again, len(rest))] == rest
+    with positioned(make().train) as fresh:
+        dealt = [saved_balances.told(batch) for batch in itertools.islice(fresh, steps + len(expected))]
+        assert dealt[steps:][:own] != expected[:own]
+        assert stated(fresh.get_state())["balance_work"] == WorkBalance.LAID
 
 
 def value_of(batch) -> list:

@@ -59,7 +59,7 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
     if (position := _position.stored(position)) is None:
         raise ValueError("a cooldown branch reads on from the run's data position, and this stream "
                          "keeps none")
-    assert run.partition is not None and run.notice is not None
+    assert run.partition is not None
     began, at, held = time.perf_counter(), state.step, held_rates(rated(state))
     trainer._display.note(f"Cooldown branch from step {run.current}: {steps} steps")
     moving, frozen = apart(state)
@@ -86,7 +86,7 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
                 # Only a schedule's stages and its end read the branch's committed tokens (`_scheduled`).
                 if ends is not None:
                     plan.committed(counted, branched.clock, cooled)
-                if schedule_ended(ends, lambda: branched.clock.read) or (cut := run.notice.reached()):
+                if schedule_ended(ends, lambda: branched.clock.read) or (cut := run.boundary()):
                     break
                 trainer._scheduled(plan, branched)
                 read = read_batch(branched, counted, cooled, trainer.rollout, trainer.device_mesh, run.marked,

@@ -142,6 +142,25 @@ def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(lo
         looped.export()
 
 
+def test_an_adapter_over_a_wrappers_looped_language_model_trains_the_loops_own_leaves():
+    """An adapter over a media wrapper whose language model runs a loop its checkpoint holds none of
+    (`LoRA.trained`): `loop_transition` names the pass transition's leaves under the wrapper's language
+    model (`params/language_model/loop_transition`), each trained whole under its whole path, as an
+    adapter over the language model alone trains its own."""
+    from dew.lora import LoRA
+
+    source = Pretrained.load(Path(__file__).parent / "fixtures" / "hf" / "qwen35-tiny-mm", dtype="float32")
+    language = source.model.language_model
+    reads = dataclasses.replace(READS, adapter_rank=0, pass_transition=True)
+    looped = source.with_model(source.model.clone(language_model=language.clone(
+        loop=Loop(3, step_norm=False, layers=(1, language.num_layers), rule=reads))), key=3)
+    adapted = looped.adapt(LoRA(rank=2, modules=("q_proj",), trained=("loop_transition",)), key=0)
+    held = {("params", *path) for path in flatten_dict(dict(looped.variables["params"]))
+            if path[:2] == ("language_model", "loop_transition")}
+    assert held, flatten_dict(dict(looped.variables["params"])).keys()
+    assert {path for layout in adapted.adapter.trained.values() for path in layout.paths} == held
+
+
 def test_a_wrappers_loop_loads_back_with_its_language_model_read_alone(tmp_path):
     """A media wrapper whose language model loops by residual reads saves its loop under the language model's
     prefix (`model.language_model.`); a load of the language model alone (`text_only`) reads it under the

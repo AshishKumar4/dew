@@ -39,21 +39,21 @@ its draws' log ratios spread 0.71 (check 1 asks for larger inputs there, not mor
 
 
 def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: str, *, gradient_seeds: int,
-                             rows: int = FORKED_ROWS, **kernels: str) -> None:
+                             rows: int = FORKED_ROWS, positioned: bool = False, **kernels: str) -> None:
     """`module` over `rows` rows `LAYOUTS[layout]` lays out gives each document's tokens, and the gradients
     of a drawn cotangent on them with respect to the row and the parameters, what its own row of its chain of
     ancestors and itself gives (check 1, its outputs at `FORKED_SEEDS` and its gradients at the user's own
-    `gradient_seeds` for the layout); padding comes back zero. Only the forked arm runs the named
-    kernels. The independent rows and their float64 twin choose their own arithmetic."""
+    `gradient_seeds` for the layout); padding comes back zero. Where `positioned`, each forked token is at
+    its place along its chain, as its own row places it (what a positional layer, attention's rotation,
+    reads). Only the forked arm runs the named kernels. The independent rows and their float64 twin choose
+    their own arithmetic."""
     placed, enters, padding = LAYOUTS[layout]
     documents = np.concatenate([*(np.full(length, number, np.int32) for number, length in placed),
                                 np.zeros(padding, np.int32)])
     valid = documents > 0
     laid = np.tile(documents, (rows, 1))
-    tokens = coordinates(valid=jnp.asarray(laid > 0), segments=jnp.asarray(laid), max_segments=len(enters))
     parents = np.asarray([enters] * rows, np.int32)
     forks = Forks(jnp.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
-    call = MixerCall(AttentionMetadata(coordinates=dataclasses.replace(tokens, forks=forks)))
     begins = dict(zip((number for number, _ in placed), np.cumsum([0, *(length for _, length in placed)]),
                       strict=False))
     lengths = dict(placed)
@@ -80,6 +80,11 @@ def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: 
         return above[::-1]
 
     shared_of = {number: sum(lengths[above] for above in chain(number)) for number, _ in placed}
+    places = np.concatenate([*(shared_of[number] + np.arange(length) for number, length in placed),
+                             np.zeros(padding, np.int64)]).astype(np.int32)
+    tokens = coordinates(valid=jnp.asarray(laid > 0), segments=jnp.asarray(laid), max_segments=len(enters),
+                         positions=jnp.asarray(np.tile(places, (rows, 1))) if positioned else None)
+    call = MixerCall(AttentionMetadata(coordinates=dataclasses.replace(tokens, forks=forks)))
     longest = max(shared_of[number] + length for number, length in placed)
     owned = np.arange(longest)[None, :] < np.asarray([[shared_of[n] + length] for n, length in placed])
     owned = np.repeat(owned, rows, axis=0)

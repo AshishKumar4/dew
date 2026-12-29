@@ -411,8 +411,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     read_in = None if hooks.output is None else hooks.output.read_in
     narrow = read_in is not None and jnp.dtype(read_in) == operand
     epilogue = (hooks.output is not None and not narrow) or (hooks.output is None and dtype != operand)
-    # The output wide where an epilogue or the caller reads it so, or the delta rule's skip adds to it.
-    wide_out = epilogue or (hooks.delta and hooks.skip)
+    # The output wide where an epilogue or the caller reads it so, or a skip adds to it in `work`
+    # (`recurrence.skipped`): rounded to the operands' dtype first, it loses what that sum keeps.
+    wide_out = epilogue or hooks.skip
     transition, reads = _transition(hooks, correction)
     # The least log decay a token the layer proves, which a decay a key dimension's port prefix reads
     # (`fla_gdn.prefix_limbs`).

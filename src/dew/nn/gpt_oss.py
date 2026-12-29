@@ -40,6 +40,7 @@ from dew.nn.moe import (
     weighs_one,
 )
 from dew.nn.numerics import projection_role
+from dew.nn.parameters import stored_param
 from dew.nn.precision import exact_float32, float32_dot_general, widened
 from dew.nn.residuals import Residual, gate_up_apart
 from dew.nn.sharding import declared
@@ -127,20 +128,20 @@ class GptOssExperts(nn.Module):
             1.0, "fan_in", "truncated_normal", in_axis=-2, out_axis=-1, batch_axis=(0,))
         # A served checkpoint's packed banks stand in for the matrices where the module's collection holds
         # them (`dew.nn.dense.packed_matrix`: a 4-bit checkpoint's experts as their codes, row 4516).
-        gate_up = packed_matrix(self, "gate_up_proj", lambda: self.param(
-            "gate_up_proj", declared(initializer, FUSED_EXPERT_AXES["gate_up_proj"], self.dispatch),
+        gate_up = packed_matrix(self, "gate_up_proj", lambda: stored_param(
+            self, "gate_up_proj", declared(initializer, FUSED_EXPERT_AXES["gate_up_proj"], self.dispatch),
             (self.num_local_experts, self.hidden_size, 2 * self.intermediate_size)))
-        gate_bias = self.param("gate_up_proj_bias",
-                               declared(nn.initializers.zeros, FUSED_EXPERT_AXES["gate_up_proj_bias"],
-                                        self.dispatch),
-                               (self.num_local_experts, 2 * self.intermediate_size))
-        down = packed_matrix(self, "down_proj", lambda: self.param(
-            "down_proj", declared(initializer, FUSED_EXPERT_AXES["down_proj"], self.dispatch),
+        gate_bias = stored_param(self, "gate_up_proj_bias",
+                                 declared(nn.initializers.zeros, FUSED_EXPERT_AXES["gate_up_proj_bias"],
+                                          self.dispatch),
+                                 (self.num_local_experts, 2 * self.intermediate_size))
+        down = packed_matrix(self, "down_proj", lambda: stored_param(
+            self, "down_proj", declared(initializer, FUSED_EXPERT_AXES["down_proj"], self.dispatch),
             (self.num_local_experts, self.intermediate_size, self.hidden_size)))
-        down_bias = self.param("down_proj_bias",
-                               declared(nn.initializers.zeros, FUSED_EXPERT_AXES["down_proj_bias"],
-                                        self.dispatch),
-                               (self.num_local_experts, self.hidden_size))
+        down_bias = stored_param(self, "down_proj_bias",
+                                 declared(nn.initializers.zeros, FUSED_EXPERT_AXES["down_proj_bias"],
+                                          self.dispatch),
+                                 (self.num_local_experts, self.hidden_size))
         # One compute dtype for every operand, inferred from the stored ones; each bank it narrows cast
         # before the dispatch, through the step's copy where it holds one, as `ExpertMLP`'s are
         # (`moe.narrowed_before_dispatch`), its biases added in their own dtype.

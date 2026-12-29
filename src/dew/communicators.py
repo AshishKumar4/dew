@@ -64,6 +64,7 @@ from dew._devices import (
     pool_bound,
     write_share,
 )
+from dew._interrupts import interrupts_held
 from dew._isolated import Isolated, IsolatedFailure
 from dew.runtime_calls import RuntimeProbe, program_calls, runtime_probe, runtime_started
 from dew.telemetry.instrumentation import hlo_instructions
@@ -414,7 +415,7 @@ class Resident:
     def watch(self, key: int, executable: jax.stages.Compiled) -> None:
         """Forget the program `key` names once `executable` is released (`released`), which loads nothing
         more and whose communicators an executable not run never makes."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self._forget_released()
             if key in self.watched:
                 return
@@ -458,7 +459,7 @@ class Resident:
             **prior, processes: max(_at(prior, processes), measured)})
         local = len(assignment) // processes
         groups = frozenset(assignment[column::local] for column in range(local))
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.held |= Collectives(groups=groups)
         needed = needs.needed(everything(sizing.room, processes), sizing.room, runtime=True)
         return dataclasses.replace(sizing, needs=needs, needed=needed)
@@ -483,7 +484,7 @@ class Resident:
         program's admission was refused for it)."""
         if key not in self.pending:
             return
-        with self.lock:
+        with interrupts_held(), self.lock:
             self._forget_released()
             pending = self.pending.pop(key, None)
             self.settled.add(key)
@@ -504,7 +505,7 @@ class Resident:
         communicator and runtime. Free memory already excludes the communicators that ran, but must
         still cover pending groups and outstanding code loads. Release drops a pending charge if a
         program is discarded before dispatch."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self._forget_released()
             gpus = () if loaded is None else loaded.gpus
             waiting, loads, every = self.ahead(gpus, None if loaded is None else loaded.key)

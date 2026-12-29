@@ -17,7 +17,6 @@ import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
-from dew import algebra
 from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
@@ -134,7 +133,7 @@ def test_native_algebra_product_work_sums_and_scan_schedule():
     def price(target):
         return linear_scan.derive(
             linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1), corrects=True,
-            schedule=rime_facts.Fused(target), precision=None, saturation=algebra.SATURATION, checked=True,
+            schedule=rime_facts.Fused(target), precision=None, checked=True,
         ).price.value
 
     h100, a100 = price(target_h100), price(target_a100)
@@ -314,6 +313,31 @@ def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
     assert priced.work.kernels == expected.work.kernels, (priced.work, expected.work)
     assert priced.work.device_bytes == expected.work.device_bytes, (priced.work, expected.work)
     assert priced.value == expected.value, (priced.work, expected.work)
+
+
+@pytest.mark.parametrize("taking", ["gather", "dynamic slice"])
+def test_a_take_from_an_input_is_priced_by_what_it_takes_not_the_whole(taking):
+    """XLA's work around a launch (`pricing.segments_priced`) taking 8 rows of 256 from an input, as a paged
+    pool's pages are gathered through its table, or a dynamic slice of them: priced by the rows it takes and
+    its indices (`pricing._leaf_reads`), alike from an input of 1,024 rows and one of a million, never the
+    input whole, nor unpriced."""
+    from dew.nn.kernels import launches
+
+    target = setting.target("sm90")
+
+    def take(pool, at):
+        if taking == "gather":
+            return jnp.take(pool, at, axis=0, mode="clip") * 2
+        return jax.lax.dynamic_slice_in_dim(pool, at[0], 8) * 2
+
+    def priced(rows: int) -> float:
+        closed = jax.make_jaxpr(take)(ShapedArray((rows, 256), jnp.bfloat16), ShapedArray((8,), jnp.int32))
+        flat = pricing.flattened_live(closed.jaxpr, launches._opened_for_pricing)
+        found = pricing.segments_priced(flat, target, launches._opened_for_pricing, lambda equation: False)
+        assert found is not None
+        return found[0]
+
+    assert priced(1024) == priced(1 << 20) > 0
 
 
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():

@@ -14,8 +14,9 @@ from collections.abc import Callable, Hashable, Iterator
 import jax
 
 from dew import _cache, _facts, _records
-from dew._coordination import Produced, begun_behind, interrupts_let
+from dew._coordination import Produced, begun_behind
 from dew._facts import Facts
+from dew._interrupts import interrupts_let_compiling
 from dew.nn.kernels.options import OuterProgram, compiler_policy, pallas_backends_imported, taken
 
 _log = logging.getLogger(__name__)
@@ -55,10 +56,10 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
 
     pallas_backends_imported()
     # Dew's program's trace, the launches it refused and the facts it read, its lowering taken by (`_holds`).
-    traced, refused, reads = interrupts_let(
+    traced, refused, reads = interrupts_let_compiling(
         lambda: program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
         else (program.trace(*args, **kwargs), None, {}))
-    lowered = interrupts_let(traced.lower)
+    lowered = interrupts_let_compiling(traced.lower)
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())
     policy = compiler_policy(compiling.overrides(lowered, None))

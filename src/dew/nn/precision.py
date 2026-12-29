@@ -2221,11 +2221,14 @@ def bf16_held_product(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, whol
     return jax.lax.platform_dependent(lhs, rhs, **on_cuda(written), default=rounded)
 
 
-def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.Array:
+def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *,
+                     trailing_batch_k: bool = False) -> jax.Array:
     """Multiply bf16 values and accumulate in fp32. Both transposes round the cotangent to bf16 once
     and return gradients in the original operand dtype. On CPUs use an fp32 dot over the already
     rounded inputs. Use explicit casts on accelerators too. An algorithm hint alone can miss ties
-    for vector operands and small GEMMs, including one-token decode and the last vocabulary tile."""
+    for vector operands and small GEMMs, including one-token decode and the last vocabulary tile.
+    With `trailing_batch_k`, 3D leading-batch contractions normalize both operands to trailing
+    contracting dimension (`(((2,), (2,)), ((0,), (0,)))`) across forward and transposes."""
 
     (lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch) = dimension_numbers
     numbers = ((tuple(lhs_contracting), tuple(rhs_contracting)), (tuple(lhs_batch), tuple(rhs_batch)))
@@ -2233,6 +2236,15 @@ def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.A
     def typed(lhs, rhs, numbers):
         from .sharding import contracted_alike
 
+        if (trailing_batch_k and lhs.ndim == 3 and rhs.ndim == 3
+                and numbers[1] == ((0,), (0,))
+                and len(numbers[0][0]) == 1 and len(numbers[0][1]) == 1):
+            (c_l,), (c_r,) = numbers[0]
+            if c_l == 1:
+                lhs = jnp.swapaxes(lhs, 1, 2)
+            if c_r == 1:
+                rhs = jnp.swapaxes(rhs, 1, 2)
+            numbers = (((2,), (2,)), ((0,), (0,)))
         # A contraction Explicit axes split on both operands, forward and in either transpose, lands its sum
         # where JAX asks to be told (`contracted_alike`, row 12225).
         lhs, rhs, placed = contracted_alike(lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), numbers)

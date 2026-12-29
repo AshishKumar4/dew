@@ -414,6 +414,48 @@ def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back()
         np.testing.assert_array_equal(d_query[:, :, head], d_alone[:, :, head], strict=True)
 
 
+_HEAD_VALIDITY = {
+    "each head's bits": (2, 2, 2, "bits"), "four heads' bits over two": (4, 2, 4, "bits"),
+    "one head's bits": (4, 2, 1, "bits"), "four heads' validity": (4, 2, 4, None),
+    "four heads' validity beside runs": (4, 2, 4, "runs"), "the rows' shared bits": (4, 2, 0, "bits"),
+}
+"""Each key validity a call states, by its query heads, key heads, the heads its validity holds (none: the
+rows' shared `[B, K]`) and what it is read beside: run bits, runs or neither."""
+
+
+@pytest.mark.parametrize("held", list(_HEAD_VALIDITY))
+def test_rimes_launch_takes_each_query_heads_key_validity_forward_and_back_on_a_b300(held):
+    """A call on Rime's launch over a key validity of each query head's own (`[B, H, K]`, one head's broadcast
+    to every head, or the rows' shared `[B, K]`), beside run bits, runs or neither, its query heads as many as
+    its key heads or twice, compiled for a B300 forward and back: Rime plans, emits and differentiates it,
+    declining none of its launches, and the executable runs Rime's native attention forward and backward
+    (`kernel_compile.native_kernels` of its assembled launches)."""
+    from kernel_compile import lowered_for, native_kernels
+
+    from dew.nn.kernels import assembled
+    from dew.telemetry.instrumentation import declined_launches
+
+    heads, kv_heads, valid_heads, beside = _HEAD_VALIDITY[held]
+    shape = jax.ShapeDtypeStruct
+    query, key = shape((1, 64, heads, 64), jnp.bfloat16), shape((1, 64, kv_heads, 64), jnp.bfloat16)
+    valid = shape((1, valid_heads, 64) if valid_heads else (1, 64), jnp.bool_)
+    words = shape((1, 2, 64), jnp.int32)
+
+    def pulled(query, key, value, valid, words, cotangent):
+        runs = (attention_masks.KeyBits(words, reads=2) if beside == "bits" else
+                jnp.asarray([[35, 36], [5, 6]], jnp.int32) if beside == "runs" else None)
+        out, pull = jax.vjp(lambda *operands: attention.scaled_dot_product_attention(
+            *operands, implementation="rime", key_valid=valid, key_runs=runs), query, key, value)
+        return out, *pull(cotangent)
+
+    with generation.routes() as routes:
+        compiled = lowered_for(pulled, (query, key, key, valid, words, query), "sm103").compile()
+    assert any(r.choice == generation.Choice.ATTENTION and r.kernel == "rime" for r in routes), routes
+    assert not declined_launches(compiled)
+    native = native_kernels(assembled.binaries(compiled))
+    assert any("_attn_fwd" in each for each in native) and any("_attn_bwd" in each for each in native), native
+
+
 def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wide():
     """An int8 Qwix model's call of bf16 queries and keys over fp32 values: its output and its
     straight-through pullback in the values' dtype (`attention_quantized`), so a query whose window holds its
@@ -623,19 +665,96 @@ def _routed(implementation: str, query, key, **facts) -> str:
         return refused.kernel
 
 
-@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width"), [
-    ("sm90", jnp.bfloat16, 4, 1024, 128), ("sm100", jnp.bfloat16, 8, 2048, 128),
-    ("sm80", jnp.bfloat16, 4, 1024, 64), ("sm90", jnp.float32, 4, 1, 128),
-], ids=["h100 bf16", "b200 bf16", "a100 bf16", "h100 decode"])
-def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(target, dtype, rows,
-                                                                                        queries, width):
+@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width", "taken"), [
+    ("sm90", jnp.bfloat16, 4, 1024, 128, "rime"), ("sm100", jnp.bfloat16, 8, 2048, 128, "rime"),
+    ("sm80", jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", jnp.float32, 4, 1024, 64, "rime"),
+    ("sm90", jnp.float32, 4, 1, 128, "rime"),
+], ids=["h100 bf16", "b200 bf16", "a100 bf16", "a100 fp32", "h100 decode"])
+def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(
+        target, dtype, rows, queries, width, taken):
+    """An auto call's route: Rime's launch, but before sm90 (an A100), where Rime's is measured behind
+    FlashAttention-2 (`attention_kernels._attention_preferred`), FlashAttention's where it takes the call
+    (bf16), Rime's where it refuses it (fp32)."""
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
     facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
              else {"causal": True})
     with generation.assumed(target):
-        assert _routed("auto", query, key, **facts) == "rime"
+        assert _routed("auto", query, key, **facts) == taken
+
+
+def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
+    """A bf16 call on an A100 whose values (128 wide) are wider than its queries and keys (64), as a model
+    of a wider `value_head_dim` makes: no fused kernel takes it, each refusing by its values' width
+    (`attention_kernels.VALUE_WIDTH`, its one head width the one its logits are scaled by), a call naming
+    FlashAttention refused so; its auto route another's (Rime's), which lowers it."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.selection import KernelRefused
+
+    query = jax.ShapeDtypeStruct((4, 1024, 16, 64), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((4, 1024, 16, 128), jnp.bfloat16)
+    with generation.assumed("sm80"):
+        with pytest.raises(KernelRefused) as refused:
+            attention.resolve_implementation("flash", query, query, value=value, causal=True,
+                                             published=False)
+        assert _routed("auto", query, query, value=value, causal=True) == "rime"
+    assert refused.value.first.code == "value_width", refused.value
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    lowered_for(attended, (query, query, value), "sm80")
+
+
+def test_a_padded_sliding_call_of_wider_values_takes_a_route_keeping_them():
+    """A bf16 sliding-window call (128) on an A100 over right-padded rows (`local_attention`'s banded and
+    masked paths), its values (128 wide) wider than its queries and keys (64): its early, local and
+    materialized-mask selectors read the call's own values (`attention.mask_kernel`'s `value`), so no fused
+    kernel a value's width refuses is chosen where the dispatch would refuse it: its routes Rime's, and it
+    lowers."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.local_attention import local_attention
+
+    query = jax.ShapeDtypeStruct((4, 1024, 16, 64), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((4, 1024, 16, 128), jnp.bfloat16)
+    valid = jax.ShapeDtypeStruct((4, 1024), jnp.bool_)
+
+    def attended(q, k, v, real):
+        return local_attention(q, k, v, window=128, valid=real, right_padded=True)
+
+    with generation.routes() as routes:
+        lowered_for(attended, (query, query, value, valid), "sm80")
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken == {"rime"}, routes
+
+
+def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them():
+    """An attention layer of 128-wide values over 64-wide heads in bf16 on an A100, its call stating its
+    visibility as a caller's pairwise mask (its mask kernel, `CausalSelfAttention._mask_kernel`, bound to the
+    call's own values): no fused kernel its values' width refuses is chosen, and it lowers."""
+    from kernel_compile import lowered_for
+
+    from dew.layout import coordinates
+    from dew.nn.inputs import AttentionMetadata, MixerCall
+
+    layer = CausalSelfAttention(ctx=MixerContext(emb_features=512, num_heads=8, num_kv_heads=8, head_dim=64,
+                                                 value_head_dim=128, max_seq_len=256, dtype=jnp.bfloat16))
+    inputs = jax.ShapeDtypeStruct((2, 256, 512), jnp.bfloat16)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
+    seen = jnp.tril(jnp.ones((256, 256), bool))[None].repeat(2, axis=0)
+    metadata = AttentionMetadata(coordinates=coordinates(positions=jnp.arange(256)[None].repeat(2, axis=0)),
+                                 pairwise_mask=seen)
+
+    def attended(variables, x):
+        return layer.apply(variables, x, MixerCall(metadata=metadata))
+
+    with generation.routes() as routes:
+        lowered_for(attended, (variables, inputs), "sm80")
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken and not taken & {"flash", "cudnn", "triton", "xla"}, routes
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])

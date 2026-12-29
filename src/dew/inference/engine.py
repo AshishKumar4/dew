@@ -17,12 +17,13 @@ import contextlib
 import contextvars
 import functools
 import hashlib
+import itertools
 import logging
 import math
 import sys
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from typing import NamedTuple, Protocol
@@ -43,6 +44,8 @@ from dew._coordination import (
     participants,
     stop_at_exit,
 )
+from dew._interrupts import interrupts_held, interrupts_held_but, interrupts_let
+from dew._waits import Notice
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
 from dew.distributed.regions import (
@@ -626,6 +629,17 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     return begun_behind(functools.partial(carried.run, compiled), name=name, waiting=said), settled_by
 
 
+_STREAMS: defaultdict[tuple[str, tuple[int, ...]], Iterator[int]] = defaultdict(itertools.count)
+"""The servers made over several processes, by the work they compile behind their steps, each made on every
+one, so its number is the same on each: what names its stream of agreements (`stream_behind`)."""
+
+
+def stream_behind(name: str, processes: tuple[int, ...]) -> str | None:
+    """The stream of its own the work `name`d of a server made over `processes` agrees in as it compiles
+    behind the server's steps (`compiled_behind`); None over one process, which agrees nothing."""
+    return f"{name}/{next(_STREAMS[name, processes])}" if len(processes) > 1 else None
+
+
 class Waiting[T]:
     """A kind's waiting requests, oldest first, and the failure that stopped it: a submission appends
     unless the kind failed, and a failure sweeps what waits, under one lock, so no request queues past
@@ -640,14 +654,14 @@ class Waiting[T]:
 
     def append(self, request: T) -> None:
         """Queue `request`; refused once the kind failed."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             self.check()
             self.queue.append(request)
 
     def returned(self, request: T) -> None:
         """Queue `request` first, under the lock a submission appends under: one a step took and gave back (a
         row a full pool preempted, `dew.inference.Server`), older than every request waiting."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             self.queue.appendleft(request)
 
     def check(self) -> None:
@@ -658,7 +672,7 @@ class Waiting[T]:
     def withdrawn(self, named: Callable[[T], bool]) -> list[T]:
         """Take every waiting request `named` gives, under the lock a submission appends under: the requests a
         withdrawal retires before they seat (`dew.inference.Server.cancel`)."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             taken = [request for request in self.queue if named(request)]
             if taken:
                 kept = [request for request in self.queue if not named(request)]
@@ -669,7 +683,7 @@ class Waiting[T]:
     def failed(self, failure: BaseException, *held: T) -> list[T]:
         """Record `failure` and return every request it settles, `held` (those a step took) and those
         waiting, each once, the queue left empty."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             self.failure = failure
             # Each once by identity: a request taken into a step may wait for the rest of its rows too.
             waiting = list({id(request): request for request in (*held, *self.queue)}.values())
@@ -733,7 +747,7 @@ class Engine:
                              "stepped on each of them together, by its own run")
         self.kinds = kinds
         self.name = name
-        self._arrived = threading.Event()
+        self._arrived = Notice()
         # Reentrant, so a request's callback may reload from inside its kind's step.
         self._stepping = threading.RLock()
         """Held for each step and each `reload`, which a kind serializes with its steps."""
@@ -753,7 +767,7 @@ class Engine:
             kind.admitting = self._admitting
 
     def start(self) -> None:
-        with self._lifecycle:
+        with interrupts_held(), self._lifecycle:
             if self._thread is not None:
                 raise RuntimeError("the engine is serving already")
             with self._admission:
@@ -767,14 +781,15 @@ class Engine:
         serving, one is started, closed from its first turn, to answer what was queued before the close
         (row 17508: a request submitted before the engine's first start, which a close won, was left
         unanswered as the close ended no thread)."""
-        with self._lifecycle:
-            with self._admission:
-                self._closed = True
-                waiting = any(kind.busy for kind in self.kinds)
-            if self._thread is None and waiting:
-                self._serving()
-            thread = self._thread
-        self._ended(thread)
+        with interrupts_held():
+            with self._lifecycle:
+                with self._admission:
+                    self._closed = True
+                    waiting = any(kind.busy for kind in self.kinds)
+                if self._thread is None and waiting:
+                    self._serving()
+                thread = self._thread
+            self._ended(thread)
 
     def _serving(self) -> None:
         """Start the serving thread, under `_lifecycle` with none serving: a stop before it halts none of
@@ -791,7 +806,7 @@ class Engine:
     @contextlib.contextmanager
     def _admitting(self) -> Iterator[None]:
         """A submission's queuing (`Kind.admitting`), refused once the engine closes."""
-        with self._admission:
+        with interrupts_held(), self._admission:
             if self._closed:
                 raise RuntimeError(f"{self.name} is closing and admits no request")
             yield
@@ -799,15 +814,16 @@ class Engine:
     def stop(self) -> None:
         """Stop serving after the step in progress; what waits is left to its kind's owner: the thread serving
         as it stops, as `close` reads it."""
-        with self._lifecycle:
-            self._halt()
-            thread = self._thread
-        self._ended(thread)
+        with interrupts_held():
+            with self._lifecycle:
+                self._halt()
+                thread = self._thread
+            self._ended(thread)
 
     def reload(self, reloading: Callable[[], None]) -> None:
-        """Run `reloading`, a kind's reload, between two steps."""
-        with self._stepping:
-            reloading()
+        """Run `reloading`, a kind's reload, between two steps, an interrupt let in as it runs."""
+        with interrupts_held_but() as let, self._stepping:
+            let(reloading)
 
     def _halt(self) -> None:
         self._stopped = True
@@ -816,10 +832,11 @@ class Engine:
     def _ended(self, thread: threading.Thread | None) -> None:
         """Wake `thread`, the one a close or a stop ended, and wait for it to end, unless this is the thread,
         whose own callback closed it: it ends once its turn returns, and its end clears what its start set
-        (`_left`)."""
+        (`_left`). An interrupt is let in as it waits alone, the thread told by then, so one leaves the engine
+        closing, never closed to its callers and serving on."""
         self._arrived.set()
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            interrupts_let(thread.join)
 
     def _left(self) -> None:
         """The thread's last act: the exit hook withdrawn and the engine free to start again, so

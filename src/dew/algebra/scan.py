@@ -54,7 +54,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._rime import facts, terms
-from dew.algebra import carry, engine, linear_scan
+from dew.algebra import carry, linear_scan
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
@@ -145,8 +145,7 @@ class Scan:
     readout_stride: int = 1
 
 
-def _decomposed(declaration: Scan, names: tuple[str, ...], saturation: engine.Saturation,
-                extract: Callable) -> Callable:
+def _decomposed(declaration: Scan, names: tuple[str, ...], extract: Callable) -> Callable:
     """Trace update and readout together once for each token type and derivation context."""
     decomposed: collections.OrderedDict = collections.OrderedDict()
     states = declaration.state
@@ -165,7 +164,7 @@ def _decomposed(declaration: Scan, names: tuple[str, ...], saturation: engine.Sa
         def made():
             with jax.disable_jit():
                 update, readout = trace(declaration.update), trace(declaration.readout)
-            return extract(update, readout, saturation, tokens)
+            return extract(update, readout, tokens)
 
         return _cache.holding(decomposed, (tokens, setting.context()), made, FORMS_HELD)
 
@@ -189,12 +188,10 @@ def _token_types(declaration: Scan, names: Sequence[str], chunk: Mapping) -> tup
     return tuple(map(token, names))
 
 
-def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
-                splits_held: int = FORMS_HELD) -> Derived:
+def derive_scan(declaration: Scan) -> Derived:
     """`declaration`'s chunk forms (the module's account), split into what every chunk computes at once and
-    what its carry computes in sequence (`carry.split`, under `saturation`'s limits, the latest `splits_held`
-    contexts' and shapes' splits kept: the bound `FORMS_HELD` sets a declaration's forms, given apart
-    only so a test reaches eviction without 65 derivations, never a knob to tune): `init(shapes)` a zero state
+    what its carry computes in sequence (`carry.split`, within Rime's saturation limits, the latest
+    `FORMS_HELD` contexts' and shapes' splits kept): `init(shapes)` a zero state
     and no decay, `prepare(chunk)` a chunk's values that read no state (`Prepared`), `step(state, prepared)`
     the state after the chunk, `mapped(prepared, state)` the chunk's outputs from the state entering it,
     `merge(a, b)` two consecutive walks' states joined (the later walk's from zero), `finish(state, operands)`
@@ -227,12 +224,11 @@ def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
             raise Refused("a coupled pair's scan does not support readout_stride > 1")
         from dew.algebra.coupled_scan import derive_coupled
 
-        return derive_coupled(declaration, saturation=saturation)
+        return derive_coupled(declaration)
     names = tuple(name for name in declaration.operands if name != declaration.reset)
     shape, dtype = _keyed_state(declaration)
 
-    affine_of = _decomposed(declaration, names, saturation,
-                            lambda update, readout, limits, _: linear_scan.parts(update, readout, limits))
+    affine_of = _decomposed(declaration, names, lambda update, readout, _: linear_scan.parts(update, readout))
 
     # A walk's decay and state carried in its chunks' accumulation (`parts`' float32 at least; a float64
     # state's, float64), the state rounded to its declared dtype once, at the finish: a 16-bit state carried
@@ -251,8 +247,8 @@ def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
     splits: collections.OrderedDict = collections.OrderedDict()  # the least recently prepared first
 
     def prepare(chunk, issue=None, transition: bool = False, window=None):
-        return _prepare_chunk(declaration, names, shape, carried, affine_of(chunk), chunk, saturation,
-                              splits, splits_held, issue, transition, window)
+        return _prepare_chunk(declaration, names, shape, carried, affine_of(chunk), chunk, splits, issue,
+                              transition, window)
 
     def mapped(prepared, state, kept=None, issue=None):
         # Dew's products where no mainloop issues them (`_issued`): the portable math's; `kept` None.
@@ -282,8 +278,7 @@ def _scan_forms(declaration: Scan, names, dtype, rounding, init, step, merge, ma
 
 
 def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, int], carried, affine, chunk,
-                   saturation: engine.Saturation, splits: collections.OrderedDict, splits_held: int,
-                   issue, transition: bool, window) -> Prepared:
+                   splits: collections.OrderedDict, issue, transition: bool, window) -> Prepared:
     """Prepare one chunk (or `window` segment) into its carry split and optional transition."""
     read = declaration if window is None else _unreset(declaration)
     parts = _token_parts(read, names, affine, chunk)
@@ -300,7 +295,7 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
                                   affine.values_read, apart, affine.across is not None, affine.before,
                                   affine.erase is not None, readout_stride=stride)
     corrected = affine.correction is not None
-    form = _form(extents, corrected, saturation)
+    form = _form(extents, corrected)
     # The largest values that read no state: operands of the function the carry reads.
     held = _prepared(form, tokens, decays, issue or _issued)
     given = (*tuple(decays), *(tokens[name] for name in TOKENS), *held.values())
@@ -309,7 +304,7 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
     key = (setting.context(), affine.update, affine.readout, extents, avals)
     split = _cache.holding(splits, key, lambda: _split(
         declaration, names, chunk, affine, form, tuple(held), avals,
-        jax.ShapeDtypeStruct(shape, carried), extents.tokens, saturation), splits_held)
+        jax.ShapeDtypeStruct(shape, carried), extents.tokens), FORMS_HELD)
     across = _walked(tokens["E"], affine.base2) if extents.across else None
     prepared = Prepared((natural, split.prepare(*given, issue=issue or _issued)), split, corrected,
                         entering=entering, values_read=affine.values_read, across=across)
@@ -835,27 +830,25 @@ exponents along the state's values (`linear_scan.Parts.across`), zero where its 
 erase's own vector (`linear_scan.Parts.erase`), zero where its corrections run along "B"."""
 
 
-def _form(extents: linear_scan.Extents, corrected: bool,
-          saturation: engine.Saturation) -> linear_scan.Form:
-    """The chunk's form at its extents, derived by the identities of affine scans within `saturation`'s limits
-    and extracted by the
-    work-span model under XLA's schedule (`linear_scan.derive`) on the target the trace compiles for, which
-    prices the forms (`targets.pricing_key`, `op_work.product_work`): different prices require a new
-    derivation. Its products are priced at the precision they run at, the portable math's (`_portable`'s, read
-    at the call: `recurrence_algebra.state_precision`), a fact of the form."""
+def _form(extents: linear_scan.Extents, corrected: bool) -> linear_scan.Form:
+    """The chunk's form at its extents, derived by the identities of affine scans within Rime's saturation
+    limits and extracted by the work-span model under XLA's schedule (`linear_scan.derive`) on the target the
+    trace compiles for, which prices the forms (`targets.pricing_key`, `op_work.product_work`): different
+    prices require a new derivation. Its products are priced at the precision they run at, the portable math's
+    (`_portable`'s, read at the call: `recurrence_algebra.state_precision`), a fact of the form."""
     from dew.nn.kernels import recurrence_algebra
 
     return _derived_form(extents, corrected, targets.pricing_key(setting.target()), ALGEBRA.value.checked,
-                         saturation, recurrence_algebra.state_precision())
+                         recurrence_algebra.state_precision())
 
 
 @functools.cache
 def _derived_form(extents: linear_scan.Extents, corrected: bool, target, checked: bool,
-                  saturation: engine.Saturation, precision: jax.lax.PrecisionLike) -> linear_scan.Form:
+                  precision: jax.lax.PrecisionLike) -> linear_scan.Form:
     """`_form`'s, once for each of its facts, `checked` whether the extractor oracle holds its extraction
     (`Passes.checked`), its products at the portable math's `precision`."""
     return linear_scan.derive(extents, corrects=corrected, schedule=facts.Fused(target), precision=precision,
-                              saturation=saturation, checked=checked)
+                              checked=checked)
 
 
 def _magnitude(bound: float | tuple[float, float] | None) -> float | None:
@@ -864,8 +857,7 @@ def _magnitude(bound: float | tuple[float, float] | None) -> float | None:
 
 
 def _split(declaration: Scan, names: Sequence[str], chunk: Mapping, affine, form: linear_scan.Form,
-           held: tuple, avals: tuple, state: jax.ShapeDtypeStruct, chunk_size: int,
-           saturation: engine.Saturation) -> carry.Split:
+           held: tuple, avals: tuple, state: jax.ShapeDtypeStruct, chunk_size: int) -> carry.Split:
     """The chunk function's split (`carry.split`) at its operand types, its decays, tokens and the form's
     values that read no state (`held`, prepared), its operands bounded as the declaration ranges them
     (`_ranges`), a solve's inverse by its bound."""
@@ -876,9 +868,7 @@ def _split(declaration: Scan, names: Sequence[str], chunk: Mapping, affine, form
     ranges.update({DECAYS + len(TOKENS) + place: bound for place, node in enumerate(held)
                    if bound is not None and linear_scan.inverse(node)})
     return carry.split(functools.partial(_chunk, form, held, affine.values_read, affine.base2), state, avals,
-                       (1,),
-                       saturation=saturation, ranges=ranges,
-                       state_range=_magnitude(declaration.ranges.get("state")))
+                       (1,), ranges=ranges, state_range=_magnitude(declaration.ranges.get("state")))
 
 
 def _looped_split(form: linear_scan.Form, held: tuple, values_read: bool, base2: bool) -> carry.Split:

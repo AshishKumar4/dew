@@ -704,14 +704,14 @@ def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) ->
     """Each part of a restore a rank does on its own, failed on one of two: its template unfit, its scan of
     its local steps, `holder`'s own shards of the local one, and the persistent step's metadata. Both raise,
     the failing rank its own error and the other where that part is agreed, before what they do together. An
-    interrupt past that is the interrupted rank's alone."""
+    interrupt past that ends both once they have read the step together (row 21033)."""
     from unittest import mock
 
     import orbax.checkpoint as ocp
     import pytest
 
     from dew import _coordination
-    from dew._coordination import PeerFailure
+    from dew._coordination import PeerCancelled, PeerFailure
 
     rank = jax.process_index()
 
@@ -731,11 +731,11 @@ def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) ->
     refused(checkpoints, template, 1, holder, OSError, "checkpoint restore", "restore")
     with Checkpoints(checkpoints.directory) as persistent:
         refused(persistent, template, 1, 1, OSError, "checkpoint restore", "metadata")
-        # An interrupt landing as rank one agrees is handed on once it has read the step with the other.
-        interrupted, landed = ((an_interrupt_at(0, _coordination.agree_process_phase),
-                                pytest.raises(KeyboardInterrupt)) if rank == 1
-                               else (contextlib.nullcontext(), contextlib.nullcontext()))
-        with interrupted, landed:
+        # An interrupt landing as rank one agrees is handed on once it has read the step with the other,
+        # which hears it there.
+        interrupted = (an_interrupt_at(0, _coordination.agree_process_phase) if rank == 1
+                       else contextlib.nullcontext())
+        with interrupted, pytest.raises(KeyboardInterrupt if rank == 1 else PeerCancelled):
             persistent.restore(template, 1)
 
 
@@ -1608,8 +1608,11 @@ def mode_rollout(args) -> dict:
 
 
 def mode_inference_pipeline(args) -> dict:
-    """Load diffusion and LM runs on the mesh with process-local prompts and results."""
+    """Load diffusion and LM runs on the mesh with process-local prompts and results, and serve the first."""
+    from reference_error import assert_rows_near
+
     import dew
+    from dew.inference import ImageRequest, ScoringServer, TextToImage
     from dew.sampling import Sampling
 
     rank = jax.process_index()
@@ -1627,6 +1630,16 @@ def mode_inference_pipeline(args) -> dict:
     generated = text(requests, key=5, sampling=Sampling(temperature=0, eos_token_ids=255))
     default_images = dew.pipeline(args.run_dir)(prompts, steps=3, key=5).host().images
     np.testing.assert_allclose(default_images, drawn.host().images, atol=2e-5, rtol=2e-5)
+
+    def served(count: int) -> list[Images]:
+        """`count` requests alike, answered in one pass of a server of the image task."""
+        assert isinstance(images, TextToImage)
+        server = ScoringServer(*images.scoring(steps=3))
+        asked = [server.submit(ImageRequest(prompts, key=5)) for _ in range(count)]
+        server.run()
+        return [each.result() for each in asked]
+
+    assert_rows_near(served(1)[0].host().images, drawn.host().images, "served", scaled=2e-5)
     rejected = []
     if args.processes > 1:
         from jax.experimental import multihost_utils
@@ -1645,6 +1658,8 @@ def mode_inference_pipeline(args) -> dict:
             "request_kind": lambda: images(prepared if rank == 1 else prompts, steps=3, key=5),
             "budget": lambda: dataclasses.replace(text, max_new_tokens=None if rank == 1 else 4)(requests,
                                                                                                  key=5),
+            # Alike requests, one on one rank and two on the other: a walk, and one mapped over two.
+            "served": lambda: served(rank + 1),
         }
         for name, call in calls.items():
             try:

@@ -305,12 +305,14 @@ def anchor_mesh_scope(
     if not ambient.empty:
         return contextlib.nullcontext(), ambient
     placed = explicit_placement(jax.typeof(anchor))
+    sh = None if isinstance(anchor, jax_core.Tracer) else getattr(anchor, "sharding", None)
+    if isinstance(sh, jax.sharding.NamedSharding) and isinstance(sh.mesh, jax.sharding.Mesh):
+        if jax_core.trace_state_clean():
+            return jax.set_mesh(sh.mesh), sh.mesh
+        abstract = sh.mesh.abstract_mesh
+        return jax.sharding.use_abstract_mesh(abstract), abstract
     if placed is None:
         return contextlib.nullcontext(), None
-    if jax_core.trace_state_clean():
-        sh = getattr(anchor, "sharding", None)
-        if isinstance(sh, jax.sharding.NamedSharding) and isinstance(sh.mesh, jax.sharding.Mesh):
-            return jax.set_mesh(sh.mesh), sh.mesh
     abstract = placed.mesh.abstract_mesh
     return jax.sharding.use_abstract_mesh(abstract), abstract
 

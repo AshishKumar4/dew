@@ -95,12 +95,15 @@ def section(model) -> Mapping[str, object]:
 class _Field:
     """One field a section states (`SECTION`): its `name`, the model's value of it the writer states
     (`of`), its reading of a section's value (`read`, `_records`' reader of its type, the field named
-    in its refusal), and the names a field naming one takes (`options`, none where it names none)."""
+    in its refusal), the names a field naming one takes (`options`, none where it names none), and the
+    value a release written before the field holds it at (`legacy`), which a section leaves unstated and its
+    reading takes where the section states none; None for a field every section states."""
 
     name: str
     of: Callable[[nn.Module], int | float | bool | str]
     read: Callable[[object, str], int | float | bool | str]
     options: tuple[str, ...] = ()
+    legacy: int | float | bool | str | None = None
 
     def value(self, section: Mapping[str, object]) -> int | float | bool | str:
         """The `section`'s value of this field as its type, one of its `options` where it names one."""
@@ -108,7 +111,7 @@ class _Field:
         return _one_of(value, self.options, self.name) if isinstance(value, str) and self.options else value
 
 
-_SECTION_FIELDS = (
+_ALL_FIELDS = (
     _Field("loop_start", lambda model: model.loop.span(model.num_layers)[0], _records.integer),
     _Field("loop_end", lambda model: model.loop.span(model.num_layers)[1], _records.integer),
     _Field("block_size", lambda model: model.loop.rule.block_size, _records.integer),
@@ -125,36 +128,25 @@ _SECTION_FIELDS = (
     _Field("router_deltas", lambda model: model.loop.router_deltas, _records.boolean),
     _Field("scaled", lambda model: model.loop.rule.scaled, _records.boolean),
     _Field("norm_eps", lambda model: model.norm_eps, _records.number),
+    _Field("pass_transition", lambda model: model.loop.rule.pass_transition, _records.boolean, legacy=False),
+    _Field("transition_rank", lambda model: model.loop.rule.transition_rank, _records.integer, legacy=0),
+    _Field("write_control", lambda model: model.loop.rule.write_control, _records.boolean, legacy=False),
 )
-_OPTIONAL_FIELDS = (
-    _Field("pass_transition", lambda model: model.loop.rule.pass_transition, _records.boolean),
-    _Field("transition_rank", lambda model: model.loop.rule.transition_rank, _records.integer),
-    _Field("write_control", lambda model: model.loop.rule.write_control, _records.boolean),
-)
-_OPTIONAL_DEFAULTS: Mapping[str, int | bool] = {
-    "pass_transition": False,
-    "transition_rank": 0,
-    "write_control": False,
-}
-_ALL_FIELDS = (*_SECTION_FIELDS, *_OPTIONAL_FIELDS)
 """Every field a section states, the one statement its writer (`_stated`), its reader (`looped`) and its
 refusal of a field past them read, each exactly once."""
 
-FIELDS = tuple(field.name for field in _SECTION_FIELDS)
+FIELDS = tuple(field.name for field in _ALL_FIELDS if field.legacy is None)
 """Required fields a section states (`_stated`) and its reading reads (`looped`)."""
 
 ALL_FIELDS = tuple(field.name for field in _ALL_FIELDS)
 
 
 def _stated(model) -> Mapping[str, object]:
-    """The section `model`'s residual-read loop by time states (`section`), emitting the optional fields only
-    when non-default so releases written before them stay unchanged."""
-    out: dict[str, object] = {field.name: field.of(model) for field in _SECTION_FIELDS}
-    for field in _OPTIONAL_FIELDS:
-        value = field.of(model)
-        if value != _OPTIONAL_DEFAULTS[field.name]:
-            out[field.name] = value
-    return out
+    """The section `model`'s residual-read loop by time states (`section`): a field added after releases were
+    written stated only away from the value those hold it at (`_Field.legacy`), so they stay unchanged."""
+    stated = {field.name: field.of(model) for field in _ALL_FIELDS}
+    return {field.name: stated[field.name] for field in _ALL_FIELDS
+            if field.legacy is None or stated[field.name] != field.legacy}
 
 
 def looped(stated: Mapping[str, object], decoder) -> Loop:
@@ -170,9 +162,8 @@ def looped(stated: Mapping[str, object], decoder) -> Loop:
         raise ValueError(f"{SECTION} lacks {missing}, which the residual-read loop checkpoint extension "
                          "reads")
     # Each value as its field's reader read it, its type that reader's.
-    read: dict[str, Any] = {field.name: field.value(held) for field in _SECTION_FIELDS}
-    for field in _OPTIONAL_FIELDS:
-        read[field.name] = field.value(held) if field.name in held else _OPTIONAL_DEFAULTS[field.name]
+    read: dict[str, Any] = {field.name: field.value(held) if field.name in held else field.legacy
+                            for field in _ALL_FIELDS}
     if read["norm_eps"] != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
                          f"{norm_eps}")
@@ -245,6 +236,12 @@ def released_config(config: Mapping[str, object], model) -> Mapping[str, object]
 def decoder_of(model: nn.Module) -> nn.Module:
     """The decoder `model` runs: a media wrapper's language model, else itself."""
     return model.language_model if isinstance(model, MediaWrapper) else model
+
+
+def decoder_root(model: nn.Module) -> tuple[str, ...]:
+    """Where `model`'s decoder's parameters lie in its variables: under `params`, at the field a wrapper holds
+    it in (`WrapsDecoder.wraps`), or `params` itself."""
+    return ("params", model.wraps) if isinstance(model, WrapsDecoder) else ("params",)
 
 
 def _with_decoder(model: nn.Module, decoder: nn.Module) -> nn.Module:
@@ -397,7 +394,7 @@ def loaded(model: nn.Module, variables: Variables, stated: Mapping[str, object],
     decoder = decoder_of(model)
     at = prefix(release)
 
-    root = ("params", model.wraps) if isinstance(model, WrapsDecoder) else ("params",)
+    root = decoder_root(model)
     held = {}
     for name in loop_tensors(tensors, at):
         parts = name.removeprefix(at).split(".")

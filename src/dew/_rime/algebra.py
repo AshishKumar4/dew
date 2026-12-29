@@ -28,6 +28,7 @@ import numpy as np
 import rime as _rime
 from jax.extend import core as jcore
 
+from dew._interrupts import interrupts_held
 from dew._rime import algebra_proofs as _rime_proofs, op_work as _rime_op_work
 from dew._rime.facts import Work
 from dew.nn.kernels.targets import GpuTarget
@@ -198,7 +199,10 @@ class AlgebraNode:
                 f"constructor {op!r} belongs to sort {expected_sort!r}, not {cls.__name__!r}"
             )
         cache_key = (cls, op, tuple(_arg_key(arg) for arg in args))
-        with _INTERN_LOCK:
+        # A node made before is read with no lock, as most are; one made here is made under it, once.
+        if isinstance(existing := _INTERN.get(cache_key), cls):
+            return existing
+        with interrupts_held(), _INTERN_LOCK:
             existing = _INTERN.get(cache_key)
             if isinstance(existing, cls):
                 return existing

@@ -46,8 +46,10 @@ def test_closed_programs_are_one_program_by_their_captured_constants_bits_and_li
     assert not _keys.same_closed_program(nested(live), nested(other))
 
 
-def test_a_plain_key_probe_does_not_cache_a_partial_digest_of_a_callback():
-    """A nested callback needs its local identity. The full digest must still see the work after it."""
+def test_a_program_that_calls_the_host_has_no_statement_and_its_digest_reads_past_the_call():
+    """A nested callback is this process's own, so no statement holds a program that makes one, before its
+    digest is read or after. The digest still sees the work after the call. A program that makes none is
+    stated alike by each of its traces and apart from another."""
     seen = []
 
     @jax.jit
@@ -65,8 +67,11 @@ def test_a_plain_key_probe_does_not_cache_a_partial_digest_of_a_callback():
     assert identities and digest != _keys.jaxpr_digest(second)[0]
     with pytest.raises(_stated.Unestablished):
         _stated.stated(first, "the program after a full digest")
-    pure = jax.make_jaxpr(lambda value: value * 2)(1.0)
-    assert _keys.stated_program(pure) == _keys.parameter_key(pure)
+
+    def stated(factor):
+        return _stated.stated(jax.make_jaxpr(lambda value: value * factor)(1.0), "a program of its own")
+
+    assert stated(2) == stated(2) != stated(3)
 
 
 def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
