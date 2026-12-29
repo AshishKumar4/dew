@@ -1545,9 +1545,9 @@ def _judged(plan: Speculative, drafted: _Drafted, logits: jax.Array, verified: j
     """The block's `proposed` tokens tested against the target's distributions, that of its first slot by the
     state's `logits` and the rest by the `verified` ones (arXiv 2211.17192, algorithm 1), and the token after
     those kept drawn in the rows that `draws` says, by how many each keeps, draw one."""
-    if isinstance(drafted.opening, _Best):
-        return _judged_by_best(drafted, drafted.opening, verified, proposed, walking, recorded_head(transform))
     count_head = recorded_head(transform)
+    if isinstance(drafted.opening, _Best):
+        return _judged_by_best(drafted, drafted.opening, verified, proposed, walking, count_head)
     scored, heads = [], []
     for at, token in enumerate(drafted.candidates):
         raw = (logits if at == 0 else verified[:, at - 1]).astype(jnp.float32)
@@ -1674,6 +1674,11 @@ class Survival:
     rejected: np.ndarray
     bonus: int
     emitted: int
+
+    @classmethod
+    def none(cls, block: int) -> Survival:
+        """Of no blocks yet, each at most `block` wide."""
+        return cls.of(block, np.zeros(0, np.int32), np.zeros(0, np.int32), 0)
 
     @classmethod
     def of(cls, block: int, offered: np.ndarray, matched: np.ndarray, emitted: int) -> Survival:
