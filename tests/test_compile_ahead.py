@@ -2277,7 +2277,8 @@ def _cpu_fit(path, count, *, build):
 @pytest.mark.mesh(devices=2)
 def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists_first(monkeypatch, tmp_path):
     """Verify target selection and run a file with the persistent cache disabled in another process."""
-    from dew._cache import uncached
+    from cold_compiles import uncached
+
     from dew.training.ahead import AheadPrograms, BuildTarget, Executable
 
     host = jax.devices("cpu")

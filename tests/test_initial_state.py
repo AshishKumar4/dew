@@ -21,7 +21,8 @@ def test_a_state_built_outside_a_trace_is_one_program_its_frozen_tree_the_held_a
     model's draw compiled alone (row 8682); a held base's frozen tree is the held arrays themselves and its
     moving tree buffers of its own, which the step's donation may free; a second build compiles nothing, its
     program the one kept (row 8731: it traced and compiled again)."""
-    from dew._cache import uncached
+    from cold_compiles import uncached
+
     from dew.batch import FROZEN
     from dew.lora import LoRA
 
