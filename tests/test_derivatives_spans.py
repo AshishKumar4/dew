@@ -284,7 +284,7 @@ def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
     """A child a rule selects calls a declared derivative whose backward reads the quantized attention's rule,
     and its parent, which the rule does not select, applies the pullback once the child returned, within
     its own call: the backward reads the rule at the child's module, where its call stood (the parent's,
-    the module its rule is entered in, stands for it: `dew.nn.qwix_rules.deferred`), so it scales by the
+    the module its rule is entered in, stands for it: `dew.nn.qwix_rules.entered`), so it scales by the
     child's int8 rule, never the parent's none; and so does the pullback applied outside every module."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
@@ -309,6 +309,49 @@ def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
     out, inside = model.apply({}, jnp.ones((4,), jnp.float32))
     (outside,) = pulled[-1](jnp.ones_like(out))
     for each in (out, inside, outside):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_pullback_applied_in_its_callers_module_places_a_helpers_suspended_read_beneath_its_call():
+    """The child's pullback applied within the parent's call (the parent's module standing for the
+    child's), its backward entering a helper there that reads the rule with Qwix's dispatch suspended
+    around it (`dew._cache.unintercepted`, as a quantized attention's launch runs): the helper is placed
+    beneath the child once, `child/helper`, which the rule selects, where the suspension binds its rules
+    with the helper's own module (`dew.nn.qwix_rules.entered`); never the parent's `helper` nor
+    `child/helper/helper`, which it does not."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _cache.unintercepted(_scaled)(x)
+
+    declared = derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None),
+        lambda saved, cotangent: (Helper(name="helper")(cotangent),))
+    pulled = []
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return out
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out = Child(name="child")(x)
+            return out, pulled[-1](jnp.ones_like(out))[0]
+
+    rule = qwix.QtRule(module_path="child|child/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 

@@ -61,26 +61,28 @@ def _rules_held(token) -> HeldRules | None:
 
 
 _ENTERED: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("dew_qwix_rule_entered", default=None)
-"""The module a declared call's rule traced past the call was entered in (`deferred`): its root and path."""
+"""The module the rules held now were bound in (`entered`): its root and path, live while they are."""
 
 
 @contextlib.contextmanager
-def deferred() -> Iterator[None]:
-    """Within the block, a declared call's rule traced past its call (`dew.nn.derivatives._InContext`): the
-    module it is entered in, whoever's (a caller's taking the pullback, none at transposition), stands for
-    the call's own (`_here`)."""
-    entered = _ENTERED.set(None if "qwix.pallas" not in sys.modules else _frame())
+def entered() -> Iterator[None]:
+    """Within the block, the rules held as it begins (`dew._cache.QWIX_RULES`) answer for the module it is
+    entered in, whoever's, as for the module they were held at (`_here`): a declared call's rule traced past
+    the call (a caller's module taking the pullback, none at transposition), a suspended dispatch's call
+    (its own module). Bound with every binding of held rules, so a module entered within is placed beneath
+    theirs once."""
+    bound = _ENTERED.set(None if "qwix.pallas" not in sys.modules else _frame())
     try:
         yield
     finally:
-        _ENTERED.reset(entered)
+        _ENTERED.reset(bound)
 
 
 def _here(token) -> tuple | None:
     """The calling module's root and path as Qwix's providers match their rules against it
     (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
     (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
-    in the module its rule was entered in (`deferred`), or in none, is the call's own module's (`HeldRules`),
+    in the module its rules were bound in (`entered`), or in none, is the call's own module's (`HeldRules`),
     a module the rule enters beneath it beneath the call's, and one of a model it applies afresh its own;
     None where none answers."""
     held = _rules_held(token)

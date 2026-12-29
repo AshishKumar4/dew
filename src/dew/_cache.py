@@ -1357,9 +1357,9 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
 
     @functools.wraps(function)
     def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        from dew.nn.qwix_rules import held_rules, interception_token
+        from dew.nn.qwix_rules import entered, held_rules, interception_token
 
-        with QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()):
+        with QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()), entered():
             return disabled(*args, **kwargs)
 
     return held
