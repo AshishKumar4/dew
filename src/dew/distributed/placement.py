@@ -467,17 +467,18 @@ class Validation:
     """Each logical axis the variables declare that no rule names, with the leaves that
     declare it. A leaf keeps the dimensions it names whole on every device where a rule
     places another of its names, and takes the shape heuristic where none does (`shardings`)."""
-    by_shape: dict[str, LogicalAxes | None]
-    """Every parameter the shape heuristic placed (`parameter_spec`), by its path, with the logical axes its
-    module declared, none of which a rule names, or None where it declared none. The layout keeps it so
-    (training.md, the layout), and names it."""
+    by_shape: tuple[str, ...] = ()
+    """Every parameter the shape heuristic placed (`parameter_spec`), by its path, once whichever trees hold
+    it. The layout keeps it so (training.md, the layout), and names it."""
+    unruled: Mapping[str, LogicalAxes] = dataclasses.field(default_factory=dict)
+    """The logical axes the module of each of `by_shape` declared, none of which a rule names; one whose
+    module declared none is absent."""
 
     def shaped(self) -> Iterator[str]:
         """What a run's log says of the parameters placed by shape (`by_shape`), apart by why."""
-        declared = {path: axes for path, axes in self.by_shape.items() if axes is not None}
-        names = sorted({name for axes in declared.values() for name in axes if name is not None})
-        for why, paths in (("their modules declaring no axes", self.by_shape.keys() - declared.keys()),
-                           (f"no rule naming their axes ({', '.join(names)})", declared.keys())):
+        names = sorted({name for axes in self.unruled.values() for name in axes if name is not None})
+        for why, paths in (("their modules declaring no axes", {*self.by_shape} - self.unruled.keys()),
+                           (f"no rule naming their axes ({', '.join(names)})", self.unruled.keys())):
             if paths:
                 yield (f"the layout placed {len(paths)} parameters by their shape, {why}: "
                        f"{', '.join(sorted(paths))}")
@@ -937,7 +938,8 @@ class Layout:
             rows = batch_axes(mesh)
         paths = [path for path, _ in flat]
         return Validation(leaves, device_bytes, limits, rows, _implied_collectives(mesh, rows, split),
-                          self._unbound(paths, stated), by_shape)
+                          self._unbound(paths, stated), tuple(by_shape),
+                          {path: axes for path, axes in by_shape.items() if axes is not None})
 
     def _unbound(self, paths: list[KeyPath], stated: list[LogicalAxes | None]) -> dict[str, tuple[str, ...]]:
         """The logical axes the variables at `paths` declare (`stated`) that no rule names, each with the
