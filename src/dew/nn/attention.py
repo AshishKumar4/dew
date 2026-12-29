@@ -28,15 +28,6 @@ from jax.typing import DTypeLike
 from dew import _cache, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
-from dew.mesh import (
-    explicit_placement,
-    kept_axes,
-    mesh_axes,
-    sequence_whole,
-    spec_partitions,
-    whole_along,
-    with_partitions,
-)
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
@@ -81,6 +72,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_axes,
     visibility_refused,
+    whole_sequence_operands,
 )
 from .attention_tpu import compact_mask, splash_grid, splash_inputs, tpu_attention, tpu_visibility
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
@@ -1429,25 +1421,12 @@ def _scaled_dot_product_attention_body(
     mask = compact_mask(mask)
     shards = sequence_shards()
     if shards == 1:
-        # Whole sequences, which an Explicit mesh may have typed split over its sequence axis (one device on
-        # it, or under `whole`): that axis off every operand, its other axes kept.
+        # Whole sequences, which an Explicit mesh may have typed split over its sequence axis.
         (query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups, key_valid,
-         key_runs, places, query_slots) = sequence_whole((
-             query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups,
-             key_valid, key_runs, places, query_slots))
-        if shared := _token_axes(query) & _token_axes(key):
-            # Queries' and keys' positions split over an axis besides, which their logits would hold twice:
-            # that axis off both, each device still taking its own queries' rows over the axes they alone
-            # split; every id, read at queries and keys alike, its positions whole, its rows and heads kept.
-            query, key, value = (_tokens_without(each, shared) for each in (query, key, value))
-            # A dense mask or bias placed as the logits are, the queries' and keys' axes their own.
-            queries, keys = _token_axes(query), _token_axes(key)
-            mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
-            (segment_ids, key_segment_ids, block_groups, image_groups, key_valid, key_runs, places,
-             query_slots) = (_positions_whole(name, held) for name, held in (
-                    ("segment_ids", segment_ids), ("key_segment_ids", key_segment_ids),
-                    ("block_groups", block_groups), ("image_groups", image_groups), ("key_valid", key_valid),
-                    ("key_runs", key_runs), ("places", places), ("query_slots", query_slots)))
+         key_runs, places, query_slots) = whole_sequence_operands(
+            query, key, value, mask, bias, segment_ids=segment_ids, key_segment_ids=key_segment_ids,
+            block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+            places=places, query_slots=query_slots)
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
@@ -1501,64 +1480,6 @@ def _scaled_dot_product_attention_body(
                      query_slots=query_slots, dropout_rate=rate, dropout_seed=words,
                      output_hook=output_hook, context_named=context_named)
     return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
-
-
-def _token_axes(x: jax.Array) -> set[str]:
-    """The mesh axes an Explicit placement splits `x`'s positions `[B, S, ...]` over, none off one."""
-    placed = explicit_placement(jax.typeof(x))
-    return set() if placed is None else set(mesh_axes(spec_partitions(placed.spec, x.ndim)[1]))
-
-
-def _tokens_without(x: jax.Array, axes: set[str]) -> jax.Array:
-    """`x` `[B, S, ...]` with its positions on none of the mesh `axes` (`mesh.kept_axes`), every other
-    placement as it was; itself where they split none of its positions (a value placed on no mesh, or
-    replicated, beside queries and keys an Explicit mesh splits)."""
-    if not _token_axes(x) & axes:
-        return x
-    placed = explicit_placement(jax.typeof(x))
-    entries = list(spec_partitions(placed.spec, x.ndim))
-    position = jax.sharding.PartitionSpec(entries[1])
-    entries[1] = kept_axes(position, lambda axis: axis not in axes).partitions[0]
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, with_partitions(
-        placed.spec, tuple(entries))))
-
-
-def _pairwise_aligned(x, queries: set[str], keys: set[str]):
-    """A dense mask or bias `x`, broadcast to the logits `[..., Q, K]` (a scalar, `[K]`, `[Q, K]` and on),
-    with its queries' positions, where it holds them, on none but the axes `queries` names and its keys' on
-    none but those of `keys` (the logits' own placement, `mesh.kept_axes`), every other placement as it was;
-    itself where it holds no other (a mask of another form, one placed nowhere)."""
-    placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-    if placed is None:
-        return x
-    entries = list(spec_partitions(placed.spec, x.ndim))
-    for dim, allowed in ((-2, queries), (-1, keys))[max(0, 2 - x.ndim):]:
-        position = jax.sharding.PartitionSpec(entries[dim])
-        entries[dim] = kept_axes(position, allowed.__contains__).partitions[0]
-    if tuple(entries) == tuple(spec_partitions(placed.spec, x.ndim)):
-        return x
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, with_partitions(
-        placed.spec, tuple(entries))))
-
-
-def _positions_whole(name: str, held):
-    """Visibility id `name`'s `held` (a tree of arrays, or None) with every dimension whole but those its
-    rows and query heads lie on (`visibility_axes`: a `[K]` validity's one dimension, a `[B, H, K]`
-    validity's keys, a run list's queries and runs, packed bits' words and queries all whole; rows and heads
-    as placed): what a call of whole sequences reads where its queries' and keys' positions share an axis."""
-    def whole(leaf, logical: tuple):
-        placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
-        if placed is None:
-            return leaf
-        entries = spec_partitions(placed.spec, leaf.ndim)
-        kept = tuple(entry if axis is not None else None
-                     for entry, axis in zip(entries, logical, strict=True))
-        if kept == tuple(entries):
-            return leaf
-        return jax.sharding.reshard(leaf, jax.sharding.NamedSharding(placed.mesh, with_partitions(
-            placed.spec, kept)))
-
-    return None if held is None else jax.tree.map(whole, held, visibility_axes(name, held))
 
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
