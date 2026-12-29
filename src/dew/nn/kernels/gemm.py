@@ -210,10 +210,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
                            several, paired=paired, first=first, beside=beside, scatter=scatter)
         return tuple(out[residuals:]) if residuals else out
 
-    selected_value = _grouped_bound(value, selected=selected)
+    from dew.nn.kernels import grouped_matmul
 
-    def forward(*operands):
-        return held_outputs(selected_value(*operands), named, several, residuals)
     retained = applied_name if applied is not None else None
     call = _Call(before, prologue_axes, after, epilogue_axes, dtypes, several, compute, plain,
                  kept_outputs(named, residuals), retained is not None)
@@ -222,15 +220,23 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         given = (None,) * residuals + tuple(cotangent) if residuals else cotangent  # none a residual's
         return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), given, live, saved)
 
-    primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
-              if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`).
-    pulled = _grouped_bound(backward, selected=selected)
-    differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, zero_cotangents=True,
-        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
-    outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
-                          scatter, _held_applied(applied, retained), beside, gathered)
+    with grouped_matmul.route_scope(selected):
+        selected_value = _grouped_bound(value)
+
+        def forward(*operands):
+            return held_outputs(selected_value(*operands), named, several, residuals)
+
+        primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
+                  if isinstance(after, Residualized) and residuals else None)
+        # Bound by its meaning inside `route_scope` so canonical capture covers primal, JVP tangent,
+        # and VJP pullback with one forced product choice (`21042`, `21076`).
+        pulled = _grouped_bound(backward)
+        differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable),
+                              Realization(selected_value, launch=True, forward=forward, pulled=pulled,
+                                          zero_cotangents=True, unread=(9,) if retained is None else (),
+                                          nested=not any(named), primal=primal))
+        outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
+                              scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
 
 
@@ -300,14 +306,12 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
     return held if name is None else checkpoint_name(held, name)
 
 
-def _grouped_bound(function, *, selected: generation.Route | None = None):
-    """Preserve the named product (including a reused `Route.forced` pin) and prologue pullback when a
-    primal, forward or pullback runs later."""
+def _grouped_bound(function):
+    """Preserve the ambient named product and prologue pullback when a primal, forward or pullback runs."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels._gemm import pulled
 
-    with grouped_matmul.route_scope(selected):
-        return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
+    return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
 
 
 @dataclasses.dataclass(frozen=True)
