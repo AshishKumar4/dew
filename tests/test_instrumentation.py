@@ -952,9 +952,9 @@ def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_cont
 def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_mesh_standing(monkeypatch):
     """A call run on a mesh of its own with a GPU assumed in it (`programs.meshless` and its `within`), a
     pricing trace there (`launches.priced_trace`: `generation.unplaced`'s target and the pricing flag), a
-    host's compile-time evaluation (`programs.on_host`), and a certification's lowering on another device
-    (`replay.lowered_on`), interrupted at each point they swap the meshes, the axes, the target, the flag and
-    the default device and put them back: the caller's stand as they did, its handler too, and the calls
+    host's compile-time evaluation (`programs.on_host`), and a certification's lowering on a device of its
+    own (`replay.lowered_on`), interrupted at each point they swap the meshes, the axes, the target, the flag
+    and the default device and put them back: the caller's stand as they did, its handler too, and the calls
     uninterrupted run on their own (row 21075: one landing between the swaps left a certification's thread
     on its launch's mesh)."""
     from jax._src import core as jax_core, mesh as mesh_lib
@@ -975,9 +975,8 @@ def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_m
                 jax_core.get_axis_env(), generation.assumption(), kernel_names._PRICING.get(),
                 jax.config.jax_default_device)
 
-    own, ran = mesh("own"), []
-    caller, lowering = jax.local_devices()[0], jax.local_devices()[-1]
-    assert caller != lowering
+    # The caller's default device unset, which a lowering onto any one sets.
+    own, ran, lowering = mesh("own"), [], jax.local_devices()[0]
     operand = jax.ShapeDtypeStruct((2,), jnp.float32)
     traced = jax.jit(lambda value: value + 1).trace(operand)
 
@@ -1000,7 +999,7 @@ def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_m
              inspect.unwrap(programs.on_host), inspect.unwrap(generation.assumed),
              inspect.unwrap(_records.scoped))
     landing = 0
-    with jax.set_mesh(mesh("caller")), jax.default_device(caller):
+    with jax.set_mesh(mesh("caller")), jax.default_device(None):
         stood = standing()
         while True:
             with an_interrupt_at(landing, *sweep) as events:
