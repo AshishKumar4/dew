@@ -267,8 +267,8 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
 
 @pytest.mark.mesh(devices=8)
 def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
-    """On a mesh of FSDP and tensor axes, a weight gather's device groups (by device index in the mesh's order)
-    name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the FSDP
+    """On a mesh of FSDP and tensor axes, a weight gather's device groups (by device index in the mesh's
+    order) name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the FSDP
     link's; within the tensor axis's, the tensor link's (`StepCompiler.links`, stated or measured); across
     both, or over every device (no groups stated), no one link's (row 21048: the tensor axis alone refused
     every gather's pricing)."""
