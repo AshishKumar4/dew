@@ -464,32 +464,48 @@ def test_a_later_pass_reads_its_first_passs_keys_within_the_documents_each_pass_
                     "a later pass over a first pass packed otherwise", seeds=FEWEST_SEEDS)
 
 
+FORKED = np.array([[1] * 4 + [2] * 4 + [3] * 4, [1] * 5 + [2] * 4 + [0] * 3])
+"""Two rows of forks (`dew.layout.Forks`): the first's documents 2 and 3 each continuing its document 1, the
+second's document 2 its document 1, then padding."""
+FORKED_PARENTS = np.array([[0, 1, 1], [0, 1, 0]], np.int32)
+FORKED_PLACES = np.array([[*range(4), *range(4, 8), *range(4, 8)], [*range(9), 0, 0, 0]])
+"""Each forked token's place along its chain of ancestors and itself."""
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("blocks", [False, True], ids=["its runs", "bidirectional blocks"])
-def test_a_later_pass_runs_on_an_explicit_sequence_mesh_as_on_one_device(blocks):
-    """A later pass of a window of two over packed rows, the second ending in padding (`SEGMENTS`), its
-    tokens and their coordinates (and its bidirectional blocks) split over an Explicit sequence axis of two
-    as a step lays them: on its runs, its windows count each row's real tokens back along the whole row
-    (`layout.counted_back`: the row whole on each device, the result placed back as the counts lay), where
-    JAX refused a search of the split counts; under bidirectional blocks, its pairwise visibility of either
-    source and the counts' differences read their operands whole beside the queries' sequence
-    (`attention_masks.whole_beside`), where both sides split placed them on the axis twice. Either computes
-    and differentiates as on one device."""
+@pytest.mark.parametrize("laid", ["its runs", "bidirectional blocks", "forks"])
+def test_a_later_pass_runs_on_an_explicit_sequence_mesh_as_on_one_device(laid):
+    """A later pass of a window of two over packed rows, the second ending in padding (`SEGMENTS`; forks,
+    `FORKED`), its tokens and their coordinates (and its bidirectional blocks) split over an Explicit sequence
+    axis of two as a step lays them: on its runs, its windows count each row's real tokens back along the
+    whole row (`layout.counted_back`: the row whole on each device, the result placed back as the counts
+    lay), where JAX refused a search of the split counts; over forks, each run's window reads those counts
+    whole too (`layout.counted_whole`, `pass_keys._run_backs`); under bidirectional blocks, its pairwise
+    visibility of either source and the counts' differences read their operands whole beside the queries'
+    sequence (`attention_masks.whole_beside`), where both sides split placed them on the axis twice. Each
+    computes and differentiates as on one device."""
     from jax.sharding import NamedSharding, PartitionSpec
 
+    from dew.layout import Forks
     from dew.mesh import MESH_AXES
     from dew.training import MeshSpec
 
+    blocks, forked = laid == "bidirectional blocks", laid == "forks"
     layer = CausalSelfAttention(ctx=_layer(2).ctx, bidirectional_blocks=blocks)
     variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
     mesh = MeshSpec(sequence=2, explicit=MESH_AXES).build(jax.devices()[:2])
-    segments, places = jnp.asarray(SEGMENTS), jnp.asarray(_places(SEGMENTS))
+    segments, places = ((jnp.asarray(FORKED), jnp.asarray(FORKED_PLACES)) if forked
+                        else (jnp.asarray(SEGMENTS), jnp.asarray(_places(SEGMENTS))))
     groups = jnp.asarray(np.arange(LENGTH)[None, :] // 4 + 1).repeat(ROWS, axis=0) if blocks else None
+    forks = (Forks(jnp.asarray(FORKED_PARENTS), depth=Forks.depth_of(FORKED_PARENTS),
+                   held=Forks.held_of(FORKED_PARENTS)) if forked else None)
 
     @jax.jit
     def pulled(variables, first, later, segments, places, groups, cotangent):
+        tokens = coordinates(segments=segments, positions=places,
+                             max_segments=FORKED_PARENTS.shape[1] if forked else None)
         call = MixerCall(metadata=AttentionMetadata(
-            coordinates=coordinates(segments=segments, positions=places), block_groups=groups))
+            coordinates=dataclasses.replace(tokens, forks=forks), block_groups=groups))
 
         return with_gradients(_passes_under(layer, call))(variables, first, later, cotangent)
 
@@ -506,8 +522,7 @@ def test_a_later_pass_runs_on_an_explicit_sequence_mesh_as_on_one_device(blocks)
         return pulled(variables, first, later, segments, places, groups, cotangent)
 
     assert_as_exact(as_given(on_the_mesh), alone, _drawn(variables),
-                    f"a later pass on {'its runs' if not blocks else 'bidirectional blocks'} on an Explicit "
-                    "sequence mesh", seeds=FEWEST_SEEDS)
+                    f"a later pass on {laid} on an Explicit sequence mesh", seeds=FEWEST_SEEDS)
 
 
 def test_a_later_passs_bidirectional_blocks_on_a_sequence_axis_of_one_h100_compile_forward_and_back():

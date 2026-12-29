@@ -8,7 +8,6 @@ ring (`ringed`, `kv_rings.ring_written`), which its queries read beside that sto
 from __future__ import annotations
 
 import dataclasses
-import functools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -17,7 +16,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew._rime import composites
-from dew.layout import counted_back, prefix_sum
+from dew.layout import counted_back, counted_whole, prefix_sum
 from dew.mesh import whole_along
 from dew.nn.attention import AttentionImpl
 from dew.nn.attention_masks import KeyBits, visibility_mask, whole_beside
@@ -311,20 +310,20 @@ def _run_backs(real: jax.Array | None, starts: jax.Array, ends: jax.Array, by: i
     """Each run's first slot `[B, S, R]` of the last `by + 1` real tokens its query sees over its runs (slots
     `starts` to `ends`, in order, the query's last): a window counted over what the query sees, its visible
     ancestry, so a slot the row holds between two of its runs (a fork's sibling's) widens none of it. The
-    row's real tokens `real` `[B, S]` (`counted`), every slot one where None."""
-    rows = starts.shape[0]
-    total = None if real is None else jnp.concatenate([jnp.zeros((rows, 1), jnp.int32), counted(real)], -1)
+    row's real tokens `real` `[B, S]` (`counted`), every slot one where None; each row's count read whole
+    (`layout.counted_whole`), its answers placed as the runs lie where an Explicit axis splits the
+    sequence."""
+    total = None if real is None else counted_whole(counted(real))
 
     def before(at: jax.Array) -> jax.Array:
         # The real tokens before each slot `at`.
-        return at if total is None else jnp.take_along_axis(total, at.reshape(rows, -1), -1).reshape(at.shape)
+        return at if total is None else total.before(at)
 
     taken = jnp.maximum(before(ends) - before(starts), 0)
     after = jnp.flip(jnp.cumsum(jnp.flip(taken, -1), -1), -1) - taken
     # A run's share of the window: what its later runs leave of it, from the first slot that many lie after.
     goal = before(ends) - jnp.maximum(by + 1 - after, 0)
-    found = goal if total is None else jax.vmap(functools.partial(jnp.searchsorted, side="left"))(
-        total, goal.reshape(rows, -1)).reshape(goal.shape).astype(jnp.int32)
+    found = goal if total is None else total.reaching(goal)
     return jnp.clip(found, starts, ends)
 
 
