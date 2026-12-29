@@ -172,7 +172,8 @@ def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole(ca
     (`pass_keys.in_window`): every real token's logits on par (check 1)."""
     calls, valid = PADDED[case]
     looped, mask = _looped(1), jnp.asarray([valid] * ROWS)
-    real = np.flatnonzero(valid)
+    # The real tokens' places as 32-bit indices, which index alike in both widths a check's arms trace at.
+    real = np.flatnonzero(valid).astype(np.int32)
     cached = _calls(looped, calls, sliced={"attention_mask": mask})
 
     def uncached(model):
