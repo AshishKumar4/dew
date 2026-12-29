@@ -1524,14 +1524,15 @@ def _tokens_without(x: jax.Array, axes: set[str]) -> jax.Array:
 
 
 def _pairwise_aligned(x, queries: set[str], keys: set[str]):
-    """A dense mask or bias `x` `[..., Q, K]` with its queries' positions on none but the axes `queries`
-    names and its keys' on none but those of `keys` (the logits' own placement, `mesh.kept_axes`), every
-    other placement as it was; itself where it holds no other (a mask of another form, one placed nowhere)."""
+    """A dense mask or bias `x`, broadcast to the logits `[..., Q, K]` (a scalar, `[K]`, `[Q, K]` and on),
+    with its queries' positions, where it holds them, on none but the axes `queries` names and its keys' on
+    none but those of `keys` (the logits' own placement, `mesh.kept_axes`), every other placement as it was;
+    itself where it holds no other (a mask of another form, one placed nowhere)."""
     placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
     if placed is None:
         return x
     entries = list(spec_partitions(placed.spec, x.ndim))
-    for dim, allowed in ((-2, queries), (-1, keys)):
+    for dim, allowed in ((-2, queries), (-1, keys))[max(0, 2 - x.ndim):]:
         position = jax.sharding.PartitionSpec(entries[dim])
         entries[dim] = kept_axes(position, allowed.__contains__).partitions[0]
     if tuple(entries) == tuple(spec_partitions(placed.spec, x.ndim)):

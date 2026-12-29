@@ -151,12 +151,15 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("biased", ["[Q, K] over the data axis", "[K] replicated"])
 @pytest.mark.parametrize("values", ["placed as the keys", "on no mesh"])
-def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keeps_their_rows_on_it(values):
+def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keeps_their_rows_on_it(
+        values, biased):
     """An attention call on an Explicit mesh of a sequence axis of one device, a data axis of two and a
     tensor axis of two, its queries' positions split over all three and its keys' over the sequence and
     tensor axes, its values placed as the keys or on no mesh (a jit's closure's), with a dense bias `[Q, K]`
-    its queries' positions split over the data axis: the tensor axis, which their logits would hold twice,
+    its queries' positions split over the data axis, or `[K]` replicated (broadcast to the logits, its
+    keys' positions alone): the tensor axis, which their logits would hold twice,
     comes off both, and the data axis, which the queries alone split, stays on them and on the bias, each
     device taking its own queries' rows, a value placed nowhere as it is; it computes what the call off any
     mesh does, bit for bit, its output split over the data axis as its queries are, the bias never
@@ -167,7 +170,8 @@ def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keep
     rng = np.random.default_rng(21065)
     query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.bfloat16) for _ in range(3))
     segments = jnp.asarray(np.repeat([[1] * 40 + [2] * 24], 2, axis=0), jnp.int32)
-    bias = jnp.asarray(rng.normal(size=(64, 64)), jnp.float32)
+    dense = biased == "[Q, K] over the data axis"
+    bias = jnp.asarray(rng.normal(size=(64, 64) if dense else (64,)), jnp.float32)
 
     def attended(query, key, value, segments, bias):
         return attention.scaled_dot_product_attention(query, key, value, causal=True, segment_ids=segments,
@@ -182,7 +186,7 @@ def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keep
         held = (jax.device_put(query, queries), jax.device_put(key, keys),
                 None if values == "on no mesh" else jax.device_put(value, keys),
                 jax.device_put(segments, keys),
-                jax.device_put(bias, NamedSharding(mesh, PartitionSpec("data"))))
+                jax.device_put(bias, NamedSharding(mesh, PartitionSpec("data" if dense else None))))
         step = jax.jit(lambda query, key, value_held, segments, bias: attended(
             query, key, value if value_held is None else value_held, segments, bias))
         found = step(*held)
