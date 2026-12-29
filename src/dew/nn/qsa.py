@@ -36,8 +36,8 @@ import contextlib
 import dataclasses
 import functools
 import operator
-from collections.abc import Callable
-from typing import NamedTuple
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -84,10 +84,13 @@ from .sparse_selection import (
     top_k_keys,
 )
 
+if TYPE_CHECKING:
+    from dew.nn.kernels.launches import Mixed
+
 RANK_TILE = 64
-"""The windows a chunk of a query's ranking scores lays its width in where its budget holds one
-(`_chunk_width`): the least tile of keys Rime's scores launch plans (`rime.indexer_scores`, 64 or 128 keys a
-tile), so a chunk ends where a launch's tile does."""
+"""The windows a pass of a query's ranking scores lays its widths in (`_pass_widths`): the least tile of keys
+Rime's scores launch plans (`rime.indexer_scores`, 64 or 128 keys a tile), so a pass ends where a launch's
+tile does, but where the room a shard is admitted holds less."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -531,18 +534,213 @@ def _chunk_obs_stats(c_scores, c_agr, comp, score_dtype) -> tuple[jax.Array, jax
     return max_s, zero_gap, max_agr
 
 
-def _chunk_width(query: jax.Array, blocks: jax.Array | PagedEntries, total: int, observing: bool) -> int:
-    """The windows one pass of a shard's ranking scores (`_rank_local_windows`), of its own operands: as many
-    as the keys it ranks hold their scores in their bytes (a score a query and window, or one of each head's
-    where its agreements are written, `sums_in_launch`), every window where they hold all (a decode step's
-    few queries, one pass), in whole tiles of the scores' launch where they hold one (`RANK_TILE`). The keys'
-    storage bounds it: each pass merges its winners into the running ones however few windows it scores."""
+def _held_whole(query: jax.Array, blocks: jax.Array | PagedEntries, observing: bool) -> bool:
+    """Whether a shard's ranking scores take no more room than the window keys they are made of (a score a
+    query and window, or one of each head's where its agreements are written, `sums_in_launch`): a decode
+    step's few queries, a verified block's, which rank the table in one pass and no branch, whose end a GPU
+    would read back on the host (row 19031), where that pass's scratch fits the room the step is admitted
+    (`_rank_local_windows`)."""
     stored = blocks.pool if isinstance(blocks, PagedEntries) else blocks
     tables = query.shape[1] * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
-    held = total * stored.shape[-1] * stored.dtype.itemsize // (tables * at_least_fp32(query.dtype).itemsize)
-    if held >= total:
-        return total
-    return held // RANK_TILE * RANK_TILE if held >= RANK_TILE else max(held, 1)
+    scores = tables * at_least_fp32(query.dtype).itemsize
+    return stored.shape[-1] * stored.dtype.itemsize >= scores
+
+
+def _pass_widths(total: int, widest: int | None = None) -> list[int]:
+    """The windows a pass of a ranking over `total` may score, widest first: the least whole tiles of the
+    scores' launch (`RANK_TILE`) that take the table in each count of passes, the table's own width where
+    one pass takes it (its tail no tile's), each width a count of passes' boundary; those no wider than the
+    widest pass the shard's room admits (`widest`, `_widest_pass`; None where its room is unbounded), and
+    that width itself, a tile's or not, where it is narrower than the table: the room bounds a pass, the
+    tiles rank the passes it admits (`_chunk_width`). The narrowest tile's where the room admits no window
+    (`widest` below 1), its compile's peak the judge."""
+    tiles = -(-total // RANK_TILE)
+    tiled = {min(total, -(-tiles // passes) * RANK_TILE) for passes in range(1, tiles + 1)}
+    if widest is None:
+        return sorted(tiled, reverse=True)
+    fitting = {width for width in tiled if width <= widest} | ({widest} if 0 < widest < total else set())
+    return sorted(fitting or {min(tiled)}, reverse=True)
+
+
+def _pass_scratch(query: jax.Array, blocks: jax.Array | PagedEntries, width: int, kept: int,
+                  observing: bool) -> int:
+    """The bytes a ranking pass of `width` windows holds on a shard beside its operands: its scores (a score
+    a query and window, each head's where its agreements are written, `sums_in_launch`), and its merge's
+    candidates, the `kept` running winners and the pass's (`merge_top_k_windows`: each a score, its validity,
+    its first slot, its choice and its order in the compaction, `compact_selected_entries`), the winners held
+    beside the merged ones."""
+    queries = query.shape[0] * query.shape[1]
+    score = at_least_fp32(query.dtype).itemsize
+    tables = query.shape[2] if observing or not sums_in_launch(query, blocks) else 1
+    entry = score + jnp.dtype(jnp.bool_).itemsize + jnp.dtype(jnp.int32).itemsize
+    candidate = entry + jnp.dtype(jnp.uint8).itemsize + jnp.dtype(jnp.int32).itemsize
+    return queries * (width * tables * score + (kept + width) * candidate + kept * entry)
+
+
+def _widest_pass(query: jax.Array, blocks: jax.Array | PagedEntries, kept: int, observing: bool,
+                 room: int) -> int:
+    """The most windows a ranking pass may score on a shard within `room` bytes beside its operands
+    (`_pass_scratch`, which grows by as much with each window): below 1 where its winners alone pass it."""
+    least = _pass_scratch(query, blocks, 0, kept, observing)
+    return (room - least) // (_pass_scratch(query, blocks, 1, kept, observing) - least)
+
+
+def _workspace(*operands) -> int | None:
+    """The bytes a shard's ranking passes may hold on its device: its caller's admitted workspace
+    (`dew._cache.WORKSPACE`, a server's steps' room), else, on its own, its device's memory beside its own
+    `operands` (`generation.device_memory`, the assumed GPU's facts' where one is assumed); None where no
+    device states its memory."""
+    from dew import _cache
+    from dew.nn.kernels import generation
+
+    if (held := _cache.WORKSPACE.value) is not None:
+        return held
+    memory = generation.device_memory()
+    own = sum(leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(operands))
+    return None if memory is None else memory - own
+
+
+@contextlib.contextmanager
+def _planned() -> Iterator[None]:
+    """Within the block, Rime's planner asked as on the GPU a ranking's passes are sized for: the assumed
+    one's facts where its kernels run interpreted on this process's platform (`generation.assumed`'s
+    `interpreted`, whose lowering target is none), the plan alone, its execution staying interpreted."""
+    from dew.nn.kernels import generation
+
+    found = generation.assumption()
+    if found is None or not found.interpreted:
+        yield
+        return
+    with generation.assumed(found.target or found.generation):
+        yield
+
+
+def _chunk_width(spec: QSA, indexer: QSAIndexer, operands: tuple, *, total: int, observing: bool,
+                 widest: int | None) -> int:
+    """The windows a chunked ranking's pass scores (`_rank_local_windows`): of the widths a pass may take
+    within the shard's room (`_pass_widths`, `widest`), the one of least time over the table, each priced as
+    its routes trace it (`launches.mixed_seconds`: its scores' and merge's launches as Rime's planner quotes
+    them, the XLA work around them, Rime's or XLA's as the call's selectors take them), a pass narrower than
+    the table as the loop runs it, from a carry of its types and its rows' live windows taken beside it
+    (`_ranking_pass`), the whole table as its one pass does, no merge (`_full_table`): the cheapest
+    (`_cheapest_width`)."""
+    from dew.nn.kernels import launches
+
+    ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    # Each pass priced at its shard's types alone, never under the map that runs it.
+    specs = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), operands)
+    live = jax.eval_shape(functools.partial(_live_windows, ratio=ratio), specs[4])
+    carry = jax.eval_shape(functools.partial(_no_winners, kept=kept), specs[0])
+    widths = _pass_widths(total, widest)
+
+    def priced(width: int) -> Mixed:
+        if width >= total:
+            whole = functools.partial(_full_table, spec, indexer, total=total, observing=observing)
+            return launches.mixed_seconds(("qsa full table", total, kept, observing), whole, *specs, live)
+        ranking = functools.partial(_ranking_pass, spec, indexer, width, total=total, observing=observing)
+        return launches.mixed_seconds(("qsa rank pass", width, kept, observing), ranking, *specs, live, carry)
+
+    with _planned():
+        return _cheapest_width(widths, total, priced)
+
+
+def _cheapest_width(widths: Sequence[int], total: int, priced: Callable[[int], Mixed]) -> int:
+    """Of `widths` (widest first) a ranking over `total` windows may pass in, the one of least time over the
+    table, each pass of a width `priced` as its routes trace it (`launches.mixed_seconds`), a width whose
+    launches Rime's planner declines passed over. A pass whose launches or work state no price at one width
+    states none at another (Rime's planner prices no scores or top-k launch yet), so none is priced past
+    it; where none is priced, the widest the planner takes (fewer passes, each a launch and a merge reading
+    the winners again), and the widest of all where it declines every one, whose trace states why."""
+    known: dict[int, float] = {}
+    taken: int | None = None
+    for width in widths:
+        found = priced(width)
+        if found.declined is not None:
+            continue
+        taken = width if taken is None else taken
+        if found.seconds is not None:
+            known[width] = found.seconds * -(-total // width)
+        elif width < total:
+            break
+    if known:
+        return min(known, key=lambda width: (known[width], -width))
+    return widths[0] if taken is None else taken
+
+
+def _live_windows(place, ratio: int) -> jax.Array:
+    """Each row's live windows `[B]`: those its last query's place closes (`place` `[B, Q]`, -1 none)."""
+    return jnp.maximum(jnp.int32(0), (jnp.max(place, axis=1) + 1) // ratio)
+
+
+def _complete(c_firsts, start, place, ratio: int) -> jax.Array:
+    """Whether each query `[B, Q]` at `place` of a document from `start` sees each window of first slots
+    `c_firsts` `[B, C]` whole, `[B, Q, C]`."""
+    first = c_firsts[:, None, :]
+    opened = first - start[..., None]
+    return ((place >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
+            & (first + ratio <= place[..., None] + 1))
+
+
+def _unseen(query: jax.Array) -> tuple[jax.Array, ...]:
+    """A ranking's statistics over `query`'s shard where no window was seen (`[B, Q]`: the largest rejected
+    score, the largest score, the least zero gap, the largest agreement), each its operation's identity."""
+    rows, score = query.shape[:2], at_least_fp32(query.dtype)
+    return (jnp.full(rows, -jnp.inf, score), jnp.zeros(rows, score), jnp.full(rows, jnp.inf, score),
+            jnp.zeros(rows, score))
+
+
+def _no_winners(query: jax.Array, kept: int) -> tuple[jax.Array, ...]:
+    """A chunked ranking's carry before its first pass (`_ranking_pass`) over `query`'s shard: its offset 0,
+    `kept` winners of none (`[B, Q, kept]`: scores, validity, first slots -1), and its statistics where no
+    window was seen (`_unseen`)."""
+    held = (*query.shape[:2], kept)
+    return (jnp.int32(0), jnp.zeros(held, at_least_fp32(query.dtype)), jnp.zeros(held, jnp.bool_),
+            jnp.full(held, -1, jnp.int32), *_unseen(query))
+
+
+def _ranking_pass(spec: QSA, indexer: QSAIndexer, width: int, query, blocks, firsts, start, place, live,
+                  carry: tuple, *, total: int, observing: bool) -> tuple[jax.Array, ...]:
+    """One pass of a chunked ranking `width` windows wide over `query`'s shard, from `carry` (`_no_winners`'
+    layout: its offset, the running winners and their statistics) and its rows' live windows `live` taken
+    once beside the loop (`_live_windows`): its scores' launch and its merge's, and the carry they leave. The
+    loop's body (`_rank_local_windows`) and what `_chunk_width` prices a pass by."""
+    ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    offset, best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr = carry
+    c_scores, c_agr = _scores(spec, query, blocks, indexer, live=live, offset=offset, window_count=width)
+    c_firsts = _chunk_firsts(firsts, offset, width, total, live, ratio)
+    comp = _complete(c_firsts, start, place, ratio)
+    entries = jnp.broadcast_to(c_firsts[:, None, :], comp.shape)
+    after = offset + jnp.int32(width)
+    if not observing:
+        new_s, new_v, new_f = merge_top_k_windows(best_s, best_v, best_f, c_scores, comp, entries, kept)
+        return after, new_s, new_v, new_f, next_s, max_s, zero_gap, max_agr
+    assert c_agr is not None
+    new_s, new_v, new_f, rej_s = merge_top_k_windows(best_s, best_v, best_f, c_scores, comp, entries, kept,
+                                                     return_rejected=True)
+    c_ms, c_zg, c_ma = _chunk_obs_stats(c_scores, c_agr, comp, c_scores.dtype)
+    return (after, new_s, new_v, new_f, jnp.maximum(next_s, rej_s), jnp.maximum(max_s, c_ms),
+            jnp.minimum(zero_gap, c_zg), jnp.maximum(max_agr, c_ma))
+
+
+def _full_table(spec: QSA, indexer: QSAIndexer, query, blocks, firsts, start, place, live, *, total: int,
+                observing: bool) -> tuple[jax.Array, ...]:
+    """A ranking of `query`'s shard taking its whole table in one pass, no merge: its winners `(scores,
+    validity, first slots)` `[B, Q, kept]`, its statistics `[B, Q]` as `_unseen` lays them (where not
+    `observing`, theirs where no window was seen), and which windows it chose `[B, Q, total]`. What
+    `_rank_local_windows` runs where a pass takes the table and `_chunk_width` prices that width by."""
+    ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    c_scores, c_agr = _scores(spec, query, blocks, indexer, live=live)
+    c_firsts = _chunk_firsts(firsts, 0, total, total, live, ratio)
+    comp = _complete(c_firsts, start, place, ratio)
+    picked = top_k_chosen(c_scores, comp, kept) != 0
+    best_s, valid, win_f = compact_selected_entries(
+        picked, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+    if not observing:
+        return best_s, valid, win_f, *_unseen(query), picked
+    assert c_agr is not None
+    score = c_scores.dtype
+    next_s = jnp.max(jnp.where(comp & ~picked, c_scores, jnp.asarray(-jnp.inf, score)), axis=-1)
+    return best_s, valid, win_f, next_s, *_chunk_obs_stats(c_scores, c_agr, comp, score), picked
 
 
 def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, indexer: QSAIndexer, *,
@@ -550,17 +748,22 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
     """Per-shard bounded live-window ranking (`_windows_winners`): returns `(win_f, win_c)` or, when
     `observing`, `(win_f, win_c, kept_min, rejected_max, max_score, zero_gap, max_agreement)` (`[B, Q]`)."""
     ratio, kept = spec.indexer_compress_ratio, spec.blocks
-    chunk = _chunk_width(q_l, blocks_l, total, observing)
-    b_l, q_len = place_l.shape
+    operands = (q_l, blocks_l, firsts_l, start_l, place_l)
+    with _planned():
+        room = _workspace(*operands)
+    # A step's few queries take no branch and no loop whose end a GPU reads back on the host (row 19031): one
+    # pass where its scratch fits the room it is admitted, else as many passes as the table takes.
+    steady = _held_whole(q_l, blocks_l, observing)
+    widest = None if room is None else _widest_pass(q_l, blocks_l, kept, observing, room)
+    one_pass = steady and (widest is None or widest >= total)
+    chunk = total if one_pass else _chunk_width(spec, indexer, operands, total=total, observing=observing,
+                                                widest=widest)
     score_dtype = at_least_fp32(q_l.dtype)
-    live_l = jnp.maximum(jnp.int32(0), (jnp.max(place_l, axis=1) + 1) // ratio)
+    live_l = _live_windows(place_l, ratio)
     max_live = jnp.minimum(jnp.max(live_l), jnp.int32(total))
 
     def complete_of(c_firsts):
-        first = c_firsts[:, None, :]
-        opened = first - start_l[..., None]
-        return ((place_l >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
-                & (first + ratio <= place_l[..., None] + 1))
+        return _complete(c_firsts, start_l, place_l, ratio)
 
     def finish(best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr, chosen=None):
         win_c = jnp.sum(best_v if chosen is None else chosen, axis=-1, dtype=jnp.int32)
@@ -572,76 +775,42 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
         span = min(total, kept)
         c_firsts = _chunk_firsts(firsts_l, 0, span, total, live_l, ratio)
         comp = complete_of(c_firsts)
+        next_s, max_s, zero_gap, max_agr = _unseen(q_l)
         if observing:
             c_scores, c_agr = _scores(spec, q_l, blocks_l, indexer, live=live_l, offset=0, window_count=span)
             assert c_agr is not None
             max_s, zero_gap, max_agr = _chunk_obs_stats(c_scores, c_agr, comp, score_dtype)
         else:
             c_scores = jnp.zeros(comp.shape, score_dtype)
-            max_s = jnp.zeros((b_l, q_len), score_dtype)
-            zero_gap = jnp.full((b_l, q_len), jnp.inf, score_dtype)
-            max_agr = jnp.zeros((b_l, q_len), score_dtype)
         best_s, valid, win_f = compact_selected_entries(
             comp, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
-        return finish(best_s, valid, win_f, jnp.full((b_l, q_len), -jnp.inf, score_dtype),
-                      max_s, zero_gap, max_agr)
+        return finish(best_s, valid, win_f, next_s, max_s, zero_gap, max_agr)
 
     def scored_path():
         if total <= chunk:
-            c_scores, c_agr = _scores(spec, q_l, blocks_l, indexer, live=live_l)
-            c_firsts = _chunk_firsts(firsts_l, 0, total, total, live_l, ratio)
-            comp = complete_of(c_firsts)
-            picked = top_k_chosen(c_scores, comp, kept) != 0
-            best_s, valid, win_f = compact_selected_entries(
-                picked, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
-            if observing:
-                assert c_agr is not None
-                next_s = jnp.max(
-                    jnp.where(comp & ~picked, c_scores, jnp.asarray(-jnp.inf, score_dtype)), axis=-1)
-                max_s, zero_gap, max_agr = _chunk_obs_stats(c_scores, c_agr, comp, score_dtype)
-            else:
-                next_s = jnp.full((b_l, q_len), -jnp.inf, score_dtype)
-                max_s = jnp.zeros((b_l, q_len), score_dtype)
-                zero_gap = jnp.full((b_l, q_len), jnp.inf, score_dtype)
-                max_agr = jnp.zeros((b_l, q_len), score_dtype)
             # Counted where they were chosen, so a caller observing none places their first slots alone.
-            return finish(best_s, valid, win_f, next_s, max_s, zero_gap, max_agr, chosen=picked)
-
-        init = (
-            jnp.int32(0), jnp.zeros((b_l, q_len, kept), score_dtype),
-            jnp.zeros((b_l, q_len, kept), jnp.bool_), jnp.full((b_l, q_len, kept), -1, jnp.int32),
-            jnp.full((b_l, q_len), -jnp.inf, score_dtype), jnp.zeros((b_l, q_len), score_dtype),
-            jnp.full((b_l, q_len), jnp.inf, score_dtype), jnp.zeros((b_l, q_len), score_dtype),
-        )
+            return finish(*_full_table(spec, indexer, q_l, blocks_l, firsts_l, start_l, place_l, live_l,
+                                       total=total, observing=observing))
+        init = _no_winners(q_l, kept)
 
         def body(carry):
-            off, best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr = carry
-            c_scores, c_agr = _scores(spec, q_l, blocks_l, indexer, live=live_l, offset=off,
-                                      window_count=chunk)
-            c_firsts = _chunk_firsts(firsts_l, off, chunk, total, live_l, ratio)
-            comp = complete_of(c_firsts)
-            if observing:
-                assert c_agr is not None
-                new_s, new_v, new_f, rej_s = merge_top_k_windows(
-                    best_s, best_v, best_f, c_scores, comp,
-                    jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept, return_rejected=True)
-                c_ms, c_zg, c_ma = _chunk_obs_stats(c_scores, c_agr, comp, score_dtype)
-                return (off + jnp.int32(chunk), new_s, new_v, new_f, jnp.maximum(next_s, rej_s),
-                        jnp.maximum(max_s, c_ms), jnp.minimum(zero_gap, c_zg), jnp.maximum(max_agr, c_ma))
-            new_s, new_v, new_f = merge_top_k_windows(
-                best_s, best_v, best_f, c_scores, comp,
-                jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
-            return off + jnp.int32(chunk), new_s, new_v, new_f, next_s, max_s, zero_gap, max_agr
+            return _ranking_pass(spec, indexer, chunk, q_l, blocks_l, firsts_l, start_l, place_l, live_l,
+                                 carry, total=total, observing=observing)
 
-        # Below `total` too, which `max_live` never passes: the most chunks a step's FLOP count reads.
-        _, final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma = jax.lax.while_loop(
-            lambda c: (c[0] < max_live) & (c[0] < total), body, init)
+        if steady:
+            # A step's passes as many as the table takes, those past its rows' live windows masked
+            # (`_chunk_firsts`): a trip count of their own, which XLA knows, no predicate read back.
+            final = jax.lax.fori_loop(0, -(-total // chunk), lambda _, carry: body(carry), init)
+        else:
+            # Below `total` too, which `max_live` never passes: the most chunks a step's FLOP count reads.
+            final = jax.lax.while_loop(lambda c: (c[0] < max_live) & (c[0] < total), body, init)
+        _, final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma = final
         return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
 
-    # One pass over the table takes no branch either: a GPU reads its predicate back on the host. A row of no
-    # more live windows than it keeps takes them all unranked, an observer scoring them within the chunk's
-    # budget alone: past it, the chunked passes state its statistics.
-    if total <= chunk or (observing and min(total, kept) > chunk):
+    # A decode step's passes take no branch: a GPU reads its predicate back on the host. Else a row of no
+    # more live windows than it keeps takes them all unranked, an observer scoring them within a pass's
+    # width alone: past it, the chunked passes state its statistics.
+    if steady or (observing and min(total, kept) > chunk):
         return scored_path()
     return jax.lax.cond(max_live <= kept, short_path, scored_path)
 

@@ -18,6 +18,7 @@ import jax
 from flax import linen as nn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 
+from dew import _cache
 from dew._coordination import spanned
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows
@@ -57,6 +58,12 @@ class PrefillMesh:
         mesh holds at its own multiple of their rows (`on_mesh`)."""
         self.program = Dispatched(apart_program(), varying=Dispatched.APART)
         self.variables = self.copied(variables)
+        self.workspace: int | None = None
+        """The bytes its devices hold for a prefill's temporaries beside what the server keeps on them (its
+        copy of the weights, and the decoding mesh's arrays on a device the meshes share), the least of every
+        process's (`Programs.fitted`, `steps_room`), which every prefill traces under (`running`,
+        `dew._cache.WORKSPACE`): its devices' own, which may be smaller GPUs than the decoding mesh's; None
+        before the server sizes it."""
         self._narrow: dict[tuple[int, int], tuple] = {}
         """The shapes a dense cache's rows are cut to as they are lent, by their slots and their count."""
 
@@ -84,9 +91,9 @@ class PrefillMesh:
 
     def running(self) -> contextlib.AbstractContextManager:
         """The mesh's context: each weight whole on it (`FORWARD`), whether or not the decode has a mesh of
-        its own."""
+        its own, and its own room for a prefill's temporaries (`workspace`), never the decoding mesh's."""
         stack = contextlib.ExitStack()
-        for context in (jax.set_mesh(self.mesh), whole(), placing(FORWARD)):
+        for context in (jax.set_mesh(self.mesh), whole(), placing(FORWARD), _cache.WORKSPACE(self.workspace)):
             stack.enter_context(context)
         return stack
 

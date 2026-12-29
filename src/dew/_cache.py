@@ -618,6 +618,12 @@ def _context(default_value=None, *, priced: bool = True, portable: bool = True, 
     return context
 
 
+def fact_contexts() -> tuple:
+    """Dew's contexts read only through a fact of their value (`FactContext`, `FACT_STATES`): what the key of
+    a trace held with the facts it read leaves out, a restart's among them (`dew.nn.kernels.restarts`)."""
+    return tuple(context for context in _CONTEXTS if STATE_INDEX[context] in FACT_STATES)
+
+
 def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
     """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
     return FactContext(_context(default_value, priced=priced))
@@ -1437,6 +1443,15 @@ read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): 
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
+WORKSPACE = _fact_context(None, priced=False)
+"""The bytes one device holds for a program's temporaries as its caller admits it: a server's steps' room,
+what its devices hold as stated beside its weights and state (`dew.inference.serving_room.steps_room`,
+agreed among its processes), the same at every start, since a JAX trace cache keys on it (a user context:
+a value that changes with each start's live spare traced a restarted server's steps again); None
+where a call runs on its own, which sizes its scratch by its device's memory beside its own operands
+(`dew.nn.qsa`'s ranking passes). Read through a fact of its value (`FactContext`), so a program reading none
+of it holds under every value; registered after `STAGE_SITES` so existing labels never shift."""
+
 QWIX_RULES = _context(None, priced=False, scoping=True)
 """Qwix's rules as a declared derivative's call held them (`dew.nn.qwix_rules.held_rules`: its providers'
 handlers captured, answering at any module): carried with the call to a rule JAX traces past it
@@ -1444,7 +1459,7 @@ handlers captured, answering at any module): carried with the call to a rule JAX
 call was under, at the modules it runs, through their facts (`qwix_rule`), never a launch's price or name,
 which a refusal or a tuning names it by; read only as the scope those facts answer within
 (`dew.nn.qwix_rules._scope`, `SCOPE_STATES`), so a span reading no rule is held alike within and outside a
-call's held rules; registered after `STAGE_SITES` so existing labels never shift."""
+call's held rules; registered after `WORKSPACE` so existing labels never shift."""
 
 QWIX_AROUND = _context(None, priced=False, portable=False, scoping=True)
 """The providers of Qwix's a declared derivative's rule began within (`dew.nn.qwix_rules.interception_token`):

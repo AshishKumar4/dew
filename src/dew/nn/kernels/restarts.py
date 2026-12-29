@@ -355,12 +355,15 @@ def _context() -> list:
     setting of JAX's but `_APART`, those it keys no trace on among them (a lowering reads some); the states
     JAX and Dew key a trace on, each by its name (`_cache.Carried.traced`), but the count of picks changed,
     which no other process shares (`tuning.picks_held` says which are held); a judge's; the mesh; the
-    parameters' placement; and every context variable set, by its name."""
+    parameters' placement; and every context variable set, by its name. Those read only as facts are no
+    part of it (`trace_context`'s `facts_apart`, `_cache.fact_contexts`): a record holds the facts its trace
+    read for the next process to ask again (`facts_told`), so a program reading none of a server's
+    workspace (`_cache.WORKSPACE`, its pool's room in each process) holds under every one."""
     from .options import trace_context
 
-    _, mesh, placement, variables, *rest = trace_context()
+    _, mesh, placement, variables, *rest = trace_context(facts_apart=True)
     settings = {name: value for name, value in jax.config.values.items() if name not in _APART}
-    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES), mesh,
+    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES, *_cache.fact_contexts()), mesh,
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 
