@@ -13,7 +13,7 @@ import functools
 import importlib
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, get_args, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -258,8 +258,6 @@ class RouteBias(Protocol):
     def band(self) -> BandBias: ...
 
     def dense(self, keys: int) -> jax.Array: ...
-
-    def placed(self, queries: Placing, keys: Placing) -> Self: ...
 
 
 def dense_bias(bias, keys: int | None = None):

@@ -257,42 +257,41 @@ def _token_axes(x) -> set[str]:
 
 type Placing = Callable[[jax.Array, int], jax.Array]
 """`(x, dimension) -> x` with `x`'s `dimension` on none but the mesh axes the queries' or the keys' positions
-lie on (`_placed_along`)."""
+lie on (`_logits_aligned`'s, `_placed_dimensions`)."""
 
 
 @runtime_checkable
 class PlacedBias(Protocol):
-    """A compact bias (`dew.nn.attention.SeparableBias`, `BandBias`, a `RouteBias`), which states its own
-    terms' positions: itself with its queries' positions placed by `queries` and its keys' by `keys`, every
-    other placement as it was (`whole_sequence_operands`), before any route writes it out or launches it."""
+    """A compact bias that states its own terms' positions (`dew.nn.attention.SeparableBias`, `BandBias`,
+    `dew.nn.attention_terms.RelativeTerms`): itself with its queries' positions placed by `queries` and its
+    keys' by `keys`, every other placement as it was (`whole_sequence_operands`), before any route writes it
+    out or launches it. A capability apart from the form a route takes it in (`RouteBias`)."""
 
     def placed(self, queries: Placing, keys: Placing) -> Self: ...
 
 
-def _placed_along(axes: set[str]) -> Placing:
-    """`Placing` onto the mesh `axes`: `x` with `dimension` on none but them (`mesh.kept_axes`)."""
-    def placed(x, dimension: int):
-        def edited(entries: tuple) -> tuple:
-            at = dimension % len(entries)
-            return tuple(_without(entry, axes.__contains__) if index == at else entry
-                         for index, entry in enumerate(entries))
+def _placed_dimensions(x, placements: dict[int, set[str]]):
+    """`x` with each dimension `placements` names on none but its mesh axes (`mesh.kept_axes`), in one
+    reshard (`_repartitioned`), every other placement as it was."""
+    def edited(entries: tuple) -> tuple:
+        kept = {dimension % len(entries): axes for dimension, axes in placements.items()}
+        return tuple(_without(entry, kept[index].__contains__) if index in kept else entry
+                     for index, entry in enumerate(entries))
 
-        return _repartitioned(x, edited)
-
-    return placed
+    return _repartitioned(x, edited)
 
 
 def _logits_aligned(x, queries: set[str], keys: set[str]):
     """A mask or bias read beside the logits `[..., Q, K]` placed as they lie: a compact bias by its own terms
-    (`PlacedBias`); a dense one, broadcast to the logits (a scalar, `[K]`, `[Q, K]` and on), with its
-    queries' positions, where it holds them, on none but the axes `queries` names and its keys' on none but
-    those of `keys`; any other form as it is."""
-    on_queries, on_keys = _placed_along(queries), _placed_along(keys)
+    (`PlacedBias`, each term placed on its own dimension); a dense one, broadcast to the logits (a scalar,
+    `[K]`, `[Q, K]` and on), with its queries' positions, where it holds them, on none but the axes `queries`
+    names and its keys' on none but those of `keys`, in one reshard; any other form as it is."""
     if isinstance(x, PlacedBias):
-        return x.placed(on_queries, on_keys)
+        return x.placed(lambda term, dimension: _placed_dimensions(term, {dimension: queries}),
+                        lambda term, dimension: _placed_dimensions(term, {dimension: keys}))
     if not isinstance(x, jax.Array) or x.ndim == 0:
         return x
-    return on_keys(x, -1) if x.ndim == 1 else on_keys(on_queries(x, -2), -1)
+    return _placed_dimensions(x, {-1: keys} if x.ndim == 1 else {-2: queries, -1: keys})
 
 
 def _rows_and_heads_kept(leaf, logical: tuple):
