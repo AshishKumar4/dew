@@ -291,7 +291,8 @@ class _TwoPasses(nn.Module):
         if self.pairwise and call.metadata is not None:
             rows, length = x.shape[:2]
             causal = jnp.broadcast_to(jnp.tril(jnp.ones((length, length), bool)), (rows, length, length))
-            call = dataclasses.replace(call, metadata=dataclasses.replace(call.metadata, pairwise_mask=causal))
+            metadata = dataclasses.replace(call.metadata, pairwise_mask=causal)
+            call = dataclasses.replace(call, metadata=metadata)
         store = {}
         first = self.layer(x, dataclasses.replace(call, kv_store=store))
         return self.layer(x + first, dataclasses.replace(call, kv_store=store))
