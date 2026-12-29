@@ -328,6 +328,13 @@ def planned(trainer: Trainer, batch: dict) -> dict:
     return record(compile_ahead(trainer, batch).plan, "plan")
 
 
+def planned_need(trainer: Trainer, batch: dict) -> int:
+    """The bytes `trainer`'s step at its stated split and remat holds where its search compiles it first
+    (`planned`), on devices that hold it."""
+    plan = planned(trainer, batch)
+    return plan["pool"]["limit"] - plan["probes"][0]["headroom"]
+
+
 def reducing(trainer: Trainer, batch: dict):
     """The pre-placement search, plus the reductions its actual executable runs."""
     from dew.telemetry.instrumentation import hlo_instructions
@@ -647,8 +654,10 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_slow_fsdp_
     the fast run searches its own, never the slow run's record, and the slow run again starts at its own
     (row 21137: records were kept under the run's stated FSDP rate alone, none here). Its devices hold its
     step at two microbatches at each remat from 'minimal_with_scan_and_conv' up the ladder, whichever the
-    pricing reads of its miss as fitting: a routed expert's derivative held at a heavier rung more than at a
-    lighter one (`DECODER_REMAT`), whose rooms a room fit to one alone left the rest short of."""
+    pricing reads of its miss as fitting, each measured as its search compiles it (`planned`, at XLA's
+    effort its two GPUs' collectives take): a routed expert's derivative holds more at 'full' than at
+    'minimal', and a step whole in one program (`need_ahead`) less than its search's, a room fit to which
+    left the remat its search jumped to short."""
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import chosen
@@ -656,7 +665,7 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_slow_fsdp_
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     recomputing = DECODER_REMAT[DECODER_REMAT.index(REMAT_POLICIES["minimal_with_scan_and_conv"]):]
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
-        whole4, *kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
+        whole4, *kept2 = (planned_need(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
                           for remat, split in ((None, 4), *((policy, 2) for policy in recomputing)))
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         plans = []
