@@ -1454,6 +1454,16 @@ def killed_pool(directory: Path, processes: int = 2, **flags) -> Path:
     return directory
 
 
+def relabelled(directory: Path, process: int, *, save: str, later: int = 0) -> None:
+    """`process`'s last local step in `directory` as another save's, `save` its id, `later` places past its
+    own among the pool's local saves."""
+    header = directory / "local" / f"process{process}" / str(LAST_LOCAL_STEP) / "_CHECKPOINT_METADATA"
+    written = json.loads(header.read_text())
+    custom = written["custom_metadata"]
+    custom.update(save=save, order=custom.get("order", 0) + later)
+    header.write_text(json.dumps(written))
+
+
 @pytest.fixture(scope="module")
 def killed_local_pool(tmp_path_factory):
     """The killed pool run (`killed_pool`), fsdp within each process and data across them."""
@@ -1592,15 +1602,19 @@ def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_toget
 
 @pytest.mark.distributed
 @pytest.mark.shared_setup("whole_local_pool")
-@pytest.mark.parametrize("lost", [False, True], ids=["both-present", "lost-replica"])
+@pytest.mark.parametrize("copies", ["both-present", "lost-replica", "written-anew"])
 def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_local_pool, whole_local_pool,
-                                                               lost):
-    """Both local copies, or the surviving replica alone, restore the exact cursor and all parameters.
-    The final save must preserve the older persistent checkpoints byte for byte."""
-    directory = tmp_path / "killed"
+                                                               copies):
+    """Both local copies, the surviving replica alone, or the one a run that went back to an earlier step
+    wrote anew, its peer killed with the step's first save still on its disk, restore the exact cursor and
+    all parameters. The final save must preserve the older persistent checkpoints byte for byte."""
+    directory, lost = tmp_path / "killed", copies != "both-present"
     shutil.copytree(killed_local_pool, directory)
-    if lost:
+    if copies == "lost-replica":
         shutil.rmtree(directory / "local" / "process1")
+    elif copies == "written-anew":
+        relabelled(directory, 0, save="0" * 16, later=1)
+        relabelled(directory, 1, save="f" * 16)
     persistent = worker.checkpoint_dir(directory / "run", "local")
     assert committed_steps(persistent) == [SAVE_EVERY, 2 * SAVE_EVERY]
     before = persistent_bytes(persistent)
@@ -1659,10 +1673,7 @@ def test_a_survivors_newer_local_step_gives_way_to_the_one_its_resumed_pool_writ
     flags, before = {"fsdp_size": MESH_DEVICES}, LAST_LOCAL_STEP - LOCAL_EVERY
     cut, mixed, lost = (shutil.copytree(killed, tmp_path / name) for name in ("cut", "mixed", "lost"))
     shutil.rmtree(cut / "local" / "process1" / str(LAST_LOCAL_STEP))
-    header = mixed / "local" / "process1" / str(LAST_LOCAL_STEP) / "_CHECKPOINT_METADATA"
-    written = json.loads(header.read_text())
-    written["custom_metadata"]["save"] = "0" * 16
-    header.write_text(json.dumps(written))
+    relabelled(mixed, 1, save="0" * 16)
     shutil.rmtree(lost / "local" / "process1")
     whole, *resumed = run_pools(
         ("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run", **flags)),

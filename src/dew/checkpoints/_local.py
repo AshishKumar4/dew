@@ -3,8 +3,9 @@ own disk and commits alone, so a disk that fills, a process killed as it writes 
 pool's disks holding unlike steps. One rule says which step the pool can read (`readable`): the newest save
 every process holds, or one whose holders hold a copy of every shard, which the others recover from them. A
 resume reads that step, and the next local save leaves it, on whichever processes hold it, until it has landed
-itself (`made_room`), so the pool holds one at every moment. A save is known by its step and its id, never its
-step alone."""
+itself (`made_room`), so the pool holds one at every moment. A save is known by its step, its place in the
+order of the pool's local saves and its id, never its step alone: a run that went back and wrote a step anew
+leaves the save before on the disk of a process killed before it deleted it."""
 
 from __future__ import annotations
 
@@ -15,11 +16,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 from etils import epath
 
-from dew._coordination import agreed_values, by_rank
+from dew._coordination import agreed, agreed_values, by_rank
 from dew._interrupts import interrupts_let
 from dew._records import JSON, integer, integers, json_value, listed
 from dew.checkpoints._replicas import Grid, _covered
-from dew.checkpoints._room import cleared, short
+from dew.checkpoints._room import cleared, says_full
 from dew.checkpoints._step_records import step_header
 from dew.registry import from_record
 from dew.telemetry.records import CheckpointSkipped
@@ -42,12 +43,28 @@ class Recovery(NamedTuple):
         return jax.process_index() not in self.holders
 
 
-class LocalSave(NamedTuple):
-    """A local save the pool can read (`readable`): its step, its save's id, and where some processes hold no
-    copy of it, those they recover it from."""
+class Copy(NamedTuple):
+    """A process's committed copy of a local save, as it tells the pool (`held`): the save's step, its place
+    past every local save the pool held as it was made (`made_room`; 0 for one an earlier Dew wrote, which
+    states none) and its id (`generation`; None for one written before saves had them)."""
 
     step: int
+    order: int
     save: str | None
+
+    @classmethod
+    def told(cls, entry: JSON, key: str) -> Copy:
+        match entry:
+            case [step, order, None | str() as save]:
+                return cls(integer(step, key), integer(order, key), save)
+        raise ValueError(f"{key}={entry!r}: this field is a save's step, order and id")
+
+
+class Readable(NamedTuple):
+    """The local save a pool reads (`readable`), and where some processes hold no copy of it, those they
+    recover it from."""
+
+    copy: Copy
     recovery: Recovery | None
 
 
@@ -68,57 +85,68 @@ def grids_recorded(written: Mapping[str, JSON]) -> JSON:
     return None if written.get("grid") is None else [written["grid"]]
 
 
-def _held_step(entry: JSON, key: str) -> tuple[int, str | None]:
-    """A local step and its save's id, as a process tells its pool the steps it holds (`held`)."""
-    match entry:
-        case [step, None | str() as save]:
-            return integer(step, key), save
-    raise ValueError(f"{key}={entry!r}: this field is a step and its save's id")
-
-
-def held(checkpoints: Checkpoints, wanted: Callable[[int], bool] = lambda _: True
-         ) -> dict[int, dict[int, str | None]]:
-    """The `wanted` local steps each process holds committed, by its rank, each with its save's id
-    (`generation`, None for a step an earlier Dew wrote without one). Two processes that list a step hold one
-    save of it only where the ids are one: a process killed before it deleted a step its peers were writing
-    anew still holds the save before."""
+def held(checkpoints: Checkpoints) -> dict[int, frozenset[Copy]]:
+    """The local saves each process holds committed, by its rank."""
     root = epath.Path(checkpoints.local_path)
 
     def own() -> list[JSON]:
         if checkpoints._local_manager is None and not root.is_dir():
             return []
         # A step still being written has no header yet.
-        headers = {step: step_header(root / str(step))
-                   for step in checkpoints._open_local().all_steps() if wanted(step)}
-        return [[step, json_value((header.custom_metadata or {}).get("save"), "a local step's save")]
-                for step, header in headers.items() if header is not None]
+        headers = {step: step_header(root / str(step)) for step in checkpoints._open_local().all_steps()}
+        records = {step: header.custom_metadata or {}
+                   for step, header in headers.items() if header is not None}
+        return [json_value([step, custom.get("order", 0), custom.get("save")], "a local save")
+                for step, custom in records.items()]
 
-    _, told = agreed_values("this process's local steps", own, lambda steps: steps)
-    return by_rank([dict(listed(steps, "a process's local steps", read=_held_step,
-                                what="a list of steps and their saves")) for steps in told])
+    _, told = agreed_values("this process's local saves", own, lambda copies: copies)
+    return by_rank([frozenset(listed(copies, "a process's local saves", read=Copy.told,
+                                     what="a list of saves")) for copies in told])
 
 
-def readable(checkpoints: Checkpoints, steps: Mapping[int, Mapping[int, str | None]]) -> LocalSave | None:
-    """The newest save of `steps` (`held`) the pool can read: one every process holds, or one whose holders
-    hold a copy of every shard (`_covered`), which the others recover from them."""
-    saves = {(step, save) for own in steps.values() for step, save in own.items()}
-    for step, save in sorted(saves, key=lambda found: (found[0], str(found[1])), reverse=True):
-        holders = frozenset(rank for rank, own in steps.items() if (step, save) in own.items())
-        if len(holders) == len(steps):
-            return LocalSave(step, save, None)
-        recorded = checkpoints._from_holder(holders, lambda step=step: grids_recorded(
+def readable(checkpoints: Checkpoints, copies: Mapping[int, frozenset[Copy]],
+             wanted: Callable[[Copy], bool] = lambda _: True) -> Readable | None:
+    """The newest `wanted` save of `copies` (`held`) the pool can read: one every process holds, or one whose
+    holders hold a copy of every shard (`_covered`), which the others recover from them. Of a step's two
+    saves the later by the pool's order; two of one place, both an earlier Dew's, say nothing of which came
+    later, so neither is read."""
+    saves = sorted({copy for own in copies.values() for copy in own if wanted(copy)},
+                   key=lambda copy: copy[:2], reverse=True)
+    for copy in saves:
+        if sum(copy[:2] == other[:2] for other in saves) > 1:
+            continue
+        holders = frozenset(rank for rank, own in copies.items() if copy in own)
+        if len(holders) == len(copies):
+            return Readable(copy, None)
+        recorded = checkpoints._from_holder(holders, lambda step=copy.step: grids_recorded(
             checkpoints._header(step, local=True).custom_metadata or {}))
         grids = [from_record(Grid, grid) for grid in recorded] if isinstance(recorded, list) else None
         if grids is not None and _covered(grids, holders):
-            return LocalSave(step, save, Recovery(step, holders, tuple(grids)))
+            return Readable(copy, Recovery(copy.step, holders, tuple(grids)))
     return None
 
 
-def lacks_room(checkpoints: Checkpoints, failed: BaseException, size: int) -> bool:
-    """Whether a local save of `size` bytes failed for want of room on this process's disk, by the persistent
-    tier's one rule (`short`), and the checkpoints' `faults` lets the run go on past it."""
-    return checkpoints.faults != "raise" and short(
-        failed, lambda: checkpoints.room.held(checkpoints.local_path), size)
+def lacks_room(checkpoints: Checkpoints, failed: Exception) -> bool:
+    """Whether a local save failed for want of room on this process's disk, by an errno among its causes
+    (`says_full`), and the checkpoints' `faults` lets the run go on past it."""
+    return checkpoints.faults != "raise" and bool(says_full(failed))
+
+
+def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[], object]) -> None:
+    """`save`, this process's local save of `step`, `size` bytes, handed to its writer, on every process or on
+    none: a disk already short of room is settled where the save is waited for (`landed`), any other failure
+    raised on each, before one waits for a save another never began."""
+    def submitting() -> Exception | None:
+        try:
+            save()
+        except Exception as failed:
+            if not lacks_room(checkpoints, failed):
+                raise
+            return failed
+        return None
+
+    lacking = agreed("a local save's submission", submitting)
+    checkpoints._local_unlanded = Unlanded(step, size, lacking)
 
 
 def landed(checkpoints: Checkpoints) -> None:
@@ -138,7 +166,7 @@ def landed(checkpoints: Checkpoints) -> None:
                 interrupts_let(checkpoints._open_local().wait_until_finished)
                 return 0
             except Exception as met:
-                if not lacks_room(checkpoints, met, unlanded.size):
+                if not lacks_room(checkpoints, met):
                     raise
                 failed = met
         cleared(checkpoints.local_path)
@@ -153,16 +181,17 @@ def landed(checkpoints: Checkpoints) -> None:
         checkpoints.skips.append(CheckpointSkipped(checkpoints.local_directory, unlanded.step, needed))
 
 
-def made_room(checkpoints: Checkpoints, step: int) -> None:
-    """Room made for a local save of `step`: the one before it landed and settled, every local step deleted
-    but the newest before `step` that the pool can read (`readable`), on whichever processes hold it. So as a
-    step is written each disk holds one whole step at most beside it, and the pool one it resumes from where
-    the run ends before the write commits."""
+def made_room(checkpoints: Checkpoints, step: int) -> int:
+    """Room made for a local save of `step`, and its place in the order of the pool's local saves (`Copy`),
+    past every one a process holds: the save before it landed and settled, every local step deleted but the
+    newest before `step` that the pool can read (`readable`), on whichever processes hold it. So as a step is
+    written each disk holds one whole step at most beside it, and the pool one it resumes from where the run
+    ends before the write commits."""
     landed(checkpoints)
-    steps = held(checkpoints)
-    kept = readable(checkpoints, {rank: {at: save for at, save in own.items() if at < step}
-                                  for rank, own in steps.items()})
-    own, local = steps[jax.process_index()], checkpoints._open_local()
+    copies = held(checkpoints)
+    kept = readable(checkpoints, copies, lambda copy: copy.step < step)
+    own, local = {copy.step: copy for copy in copies[jax.process_index()]}, checkpoints._open_local()
     for at in local.all_steps():
-        if kept is None or at != kept.step or own.get(at) != kept.save:
+        if kept is None or own.get(at) != kept.copy:
             local.delete(at)
+    return 1 + max((copy.order for every in copies.values() for copy in every), default=0)

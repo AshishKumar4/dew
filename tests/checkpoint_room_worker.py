@@ -7,6 +7,8 @@ backend opens.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 from process_support import serve_mode, worker_parser
 
@@ -66,9 +68,10 @@ def full_disk(args) -> dict:
 
 def one_process_full(args) -> dict:
     """Two processes' run beside a frozen base whose shared directory runs out for one of them alone, in
-    Orbax's own commit: rank 1's writes of the base at step 1 and of step 3's arrays, and rank 0's commit of
-    step 5, every process's writes behind it. Reports the steps each process skipped, those the directory
-    holds, the step the run ended at and the skips reported."""
+    Orbax's own save: rank 1's writes of the base at step 1 and of step 3's arrays, each refused ahead of a
+    write that ends a second later, its submission of step 4, and rank 0's commit of step 5, every process's
+    writes behind it. Reports the steps each process skipped, those the directory holds, the step the run
+    ended at, the skips reported and whether any write was still running as its save was settled."""
     import jax
     import orbax.checkpoint as ocp
     from room_support import nospace
@@ -77,25 +80,37 @@ def one_process_full(args) -> dict:
     from dew.checkpoints import Checkpoints
 
     rank, saving, handler = jax.process_index(), [0], ocp.PyTreeCheckpointHandler
-    write, commit = handler.async_save, handler.finalize
+    write, commit, writing, left = handler.async_save, handler.finalize, set(), []
 
     class Saving(Checkpoints):
         def save(self, step, *args, **options):
+            left.extend(writing)
             saving[0] = step
             super().save(step, *args, **options)
 
-    class Refused:
+    class Refused(ocp.future.NoopFuture):
         """A write under way that finds no space."""
 
         def result(self, timeout=None):
             raise nospace(saving[0])
 
-        def cancel(self):
-            pass
+    class Slow(ocp.future.NoopFuture):
+        """A write under way that ends a second after it began."""
+
+        def __init__(self):
+            writing.add(self)
+            self.thread = threading.Timer(1.0, writing.discard, (self,))
+            self.thread.start()
+
+        def result(self, timeout=None):
+            self.thread.join(timeout)
 
     async def async_save(self, *args, **options):
+        if rank == 1 and saving[0] == 4:
+            raise nospace(4)
         writes = await write(self, *args, **options)
-        return [*(writes or ()), Refused()] if rank == 1 and saving[0] in (1, 3) else writes
+        refused = rank == 1 and saving[0] in (1, 3)
+        return [ocp.future.ChainedFuture([Refused(), Slow()], lambda: None), *writes] if refused else writes
 
     def finalize(self, directory):
         if rank == 0 and saving[0] == 5:
@@ -109,7 +124,7 @@ def one_process_full(args) -> dict:
     finally:
         handler.async_save, handler.finalize = write, commit
     return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
-            "reported": reported}
+            "reported": reported, "left": len(left)}
 
 
 MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_full": one_process_full}

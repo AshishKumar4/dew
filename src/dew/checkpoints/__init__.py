@@ -762,8 +762,8 @@ class Checkpoints:
     partial write and deletes the steps older than the last known-good one until what it writes fits, then
     tries once more; still short, a step mid-run is skipped (`skipped`, the run training on) and a run's last
     waits up to `wait` seconds for room, process 0 keeping the pool's clock, tried again as room grows, on
-    SIGUSR1 to process 0 or on Enter. A local step a host's disk has no room for is skipped alike, the one
-    before it kept. `faults="raise"` ends the run at the first such failure.
+    SIGUSR1 to process 0 or on Enter. A local step whose failure names no space or quota is skipped alike,
+    the one before it kept. `faults="raise"` ends the run at the first such failure.
     """
 
     codec: CompressionSpec | PlaneCodec = CODEC
@@ -1100,9 +1100,7 @@ class Checkpoints:
         self._manager = ocp.CheckpointManager(
             self.directory, options=options,
             item_handlers={name: _handler(self.codec) for name in (*ROLES, ONE_ITEM)})
-        writer = self._manager._checkpointer
-        assert isinstance(writer, ocp.AsyncCheckpointer), "a manager that saves asynchronously"
-        self._commits.over(writer)
+        self._commits.over(_commits.writer_of(self._manager))
         # Each ranking's limit and direction as the run's steps record them, the scores published for their
         # saves among them.
         for step, (_, custom) in published_records(self, self._manager.all_steps()).items():
@@ -1185,21 +1183,24 @@ class Checkpoints:
                     self.codec,
                     use_ocdbt=True, use_zarr3=True, multiprocessing_options=multiprocessing,
                     type_handler_registry=registry))
+            _commits.ended_whole(_commits.writer_of(self._local_manager))
         return self._local_manager
 
-    def _local_latest(self, *, pinned: int | None = None) -> int | None:
-        """The newest local step the pool can read (`_local.readable`), or `pinned` where it still can."""
+    def _local_latest(self, *, pinned: tuple[int, object] | None = None) -> int | None:
+        """The newest local step the pool can read (`_local.readable`), or the one of `pinned`, a step and its
+        save's id, where it still can read that save."""
         if self._reading_resume is not None:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
 
         self._recovery = None
-        found = _local.readable(self, _local.held(self, lambda step: pinned is None or step == pinned))
+        found = _local.readable(self, _local.held(self),
+                                lambda copy: pinned is None or (copy.step, copy.save) == pinned)
         if found is None:
             return None
         self._recovery = found.recovery
-        return found.step
+        return found.copy.step
 
     def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
         """Share the first holder's read or its failure with those that share this process's agreements."""
@@ -1411,9 +1412,9 @@ class Checkpoints:
     def _submit(self, persistent: ocp.CheckpointManager, step: int, payloads: Mapping[str, object],
                 scores: Mapping[str, float], custom: Mapping[str, object], held_apart: bool) -> None:
         """Hand Orbax step `step`'s `payloads` to write, its `scores` and `custom` metadata beside them."""
-        self._commits.submitted(lambda: persistent.save(step, args=ocp.args.Composite(**{
+        persistent.save(step, args=ocp.args.Composite(**{
             name: ocp.args.PyTreeSave(tree, save_args=save_args(tree, held_apart))
-            for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=dict(custom)))
+            for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=dict(custom))
 
     @contextlib.contextmanager
     def _storage(self) -> Iterator[None]:
@@ -1568,8 +1569,7 @@ class Checkpoints:
         """One collection held apart written into the frozen store at `path` (`_frozen`)."""
         with (region("checkpoint.frozen"), self._commits.over(ocp.AsyncCheckpointer(
                 _handler(self.codec), async_options=_commits.OPTIONS)) as checkpointer):
-            self._commits.submitted(lambda: checkpointer.save(
-                path, args=ocp.args.PyTreeSave(value, save_args=save_args(value, held_apart))))
+            checkpointer.save(path, args=ocp.args.PyTreeSave(value, save_args=save_args(value, held_apart)))
 
     def _with_frozen(self, restored: dict, custom: Mapping, held: Mapping[str, Mapping] | None,
                      admitted: Admitted, *, on_host: bool = False) -> dict:
@@ -1787,7 +1787,7 @@ class Checkpoints:
                 lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
         identity = _save or generation()
         local = self._open_local()
-        _local.made_room(self, step)
+        order = _local.made_room(self, step)
         self._local_written = step, identity
         self._metadata = None
         profiles = _profiles_at(snapshot.tree)
@@ -1796,18 +1796,13 @@ class Checkpoints:
         custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
                                 profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
                                 tables=rows),
-                  "profiles": profile_metadata, "processes": jax.process_count(), "placement": written,
+                  "order": order, "profiles": profile_metadata, "processes": jax.process_count(),
+                  "placement": written,
                   "grids": None if grids is None else [to_record(grid, Grid) for grid in grids]}
-        size, lacking = need_here(state_tree), None
         with region("checkpoint.submit_local"):
-            try:
-                local.save(step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
-                           force=True, custom_metadata=custom)
-            except Exception as failed:
-                if not _local.lacks_room(self, failed, size):
-                    raise
-                lacking = failed
-        self._local_unlanded = _local.Unlanded(step, size, lacking)
+            _local.submitted(self, step, need_here(state_tree), lambda: local.save(
+                step, args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
+                force=True, custom_metadata=custom))
         if _in_place(state_tree):
             # Pinned-host state is written before returning (`_in_place` says why).
             with region("checkpoint.write_in_place"):

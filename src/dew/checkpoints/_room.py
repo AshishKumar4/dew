@@ -86,22 +86,27 @@ STORAGE = (ValueError, RuntimeError, OSError)
 of a write's status (`ValueError`, `RuntimeError`), or an `OSError` stating none."""
 
 
-def short(error: BaseException | None, room: Callable[[], tuple[int, int, int] | None], size: int) -> bool:
-    """Whether a save of `size` bytes still to write failed (`error`) for room: an errno among its causes
-    says, no space or quota alone (any other, a permission or a read-only filesystem, is no want of room);
-    where none names one, a storage write's failure (`STORAGE`) of a save that had begun writing (`size`)
-    with its directory's `room` short of the save beside `MARGIN`, or of inodes. Any other failure (a
-    `TypeError` serializing, a save refused before its first write) is none."""
-    if error is None:
-        return False
+def says_full(error: BaseException) -> bool | None:
+    """Whether an errno among `error`'s causes says no space or quota (any other, a permission or a read-only
+    filesystem, is no want of room); None where none of them names one."""
     seen, cause, named = set(), error, []
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         if isinstance(cause, OSError) and cause.errno is not None:
             named.append(cause.errno)
         cause = cause.__cause__ or cause.__context__
-    if named:
-        return any(code in FULL for code in named)
+    return any(code in FULL for code in named) if named else None
+
+
+def short(error: BaseException | None, room: Callable[[], tuple[int, int, int] | None], size: int) -> bool:
+    """Whether a save of `size` bytes still to write failed (`error`) for room: as an errno among its causes
+    says (`says_full`); where none names one, a storage write's failure (`STORAGE`) of a save that had begun
+    writing (`size`) with its directory's `room` short of the save beside `MARGIN`, or of inodes. Any other
+    failure (a `TypeError` serializing, a save refused before its first write) is none."""
+    if error is None:
+        return False
+    if (said := says_full(error)) is not None:
+        return said
     if not isinstance(error, STORAGE) or size <= 0 or (held := room()) is None:
         return False
     free, inodes, files = held
@@ -252,9 +257,6 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     if lacking is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
-        # A peer that failed as it submitted its part ends this process's write too, before it is cleared.
-        with contextlib.suppress(PeerFailure):
-            checkpoints._open().wait_until_finished()
         if jax.process_index() == 0:
             cleared(checkpoints.directory)
     elif landed:
