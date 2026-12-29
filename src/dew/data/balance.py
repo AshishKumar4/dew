@@ -63,10 +63,28 @@ class RowWork:
     laid: bool = False
 
 
-def row_work_of(balance: WorkBalance, pipeline: Pipeline) -> RowWork:
+def row_work_of(balance: WorkBalance, pipeline: Pipeline, unnamed: frozenset[str] = frozenset()) -> RowWork:
     """What a balanced batch reads its rows' work of (`RowWork`): the field it names (`WorkBalance.field`),
-    else what its rows arrive at the batch holding it in (`arriving_work`)."""
-    return RowWork(balance.field) if balance.field is not None else arriving_work(pipeline)
+    else what its rows arrive at the batch holding it in (`arriving_work`); windows a step laid out itself
+    read on from a position that names no such work (`unnamed`, `dew.data.plan.SINCE`), what the Dew that
+    saved it read (`earlier_work`)."""
+    if balance.field is not None:
+        return RowWork(balance.field)
+    arriving = arriving_work(pipeline)
+    return earlier_work(pipeline) if arriving.laid and "balance_work" in unnamed else arriving
+
+
+def earlier_work(pipeline: Pipeline) -> RowWork:
+    """What a Dew before `WorkBalance.LAID` read the work of windows a step laid out itself of: the first
+    token field of the last pack before the batch, else of the packed source's, else the default, its chain's
+    own alone. A window naming its documents only as its step laid them out is one document of it."""
+    packs = [stage for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
+             if isinstance(stage, Pack)]
+    if packs:
+        return RowWork(packs[-1].fields[0])
+    if isinstance(pipeline.source, PackedLayout):
+        return RowWork(pipeline.source.packed_layout()[0].fields[0])
+    return RowWork(TOKEN_FIELDS[0])
 
 
 def arriving_work(pipeline: Pipeline) -> RowWork:
@@ -518,7 +536,7 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     batching = pipeline.fixed_batch
     balance = batching.balance
     assert balance is not None, "a balanced read's batch states its balance"
-    batch, work = partition.rows(batching.size), row_work_of(balance, pipeline)
+    batch, work = partition.rows(batching.size), row_work_of(balance, pipeline, build.unnamed)
     shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
     # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`), in the order its
     # batches are delivered (`delivered`); no ramp reads a share's own stream.
@@ -540,7 +558,7 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     stage = pipeline.fixed_batch
     balance = stage.balance
     assert balance is not None, "a balanced order's batch states its balance"
-    work = row_work_of(balance, pipeline)
+    work = row_work_of(balance, pipeline, build.unnamed)
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
         return dealt_rows(given, rows, balance, work, partition, stage.size)

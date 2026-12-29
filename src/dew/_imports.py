@@ -293,6 +293,12 @@ def resolved(name: str, package: str) -> str:
     return ".".join([*parts[:len(parts) - level + 1], *([name[level:]] if name[level:] else [])])
 
 
+def returned(name: str, found: str, names: Collection[str]) -> str:
+    """The module `__import__` of `name`, in full `found`, returns: that module where it takes `names` from it
+    (`fromlist`), else the package its `name` starts at, below the one a relative import starts from."""
+    return found if names else found[:len(found) - len(name) + len(name.partition(".")[0])]
+
+
 def imported_from(node: ast.ImportFrom, package: str) -> str:
     """The module a `from` statement reads, a relative one resolved from `package` (`resolved`)."""
     return resolved("." * node.level + (node.module or ""), package)
@@ -776,8 +782,7 @@ class _Imports:
         if found is not None and "import_module" in kinds:
             returned.add(found)
         if "__import__" in kinds:
-            builtin = self.builtin(node, found, keywords)
-            found = None if builtin is None else found
+            found, builtin = self.builtin(node, found, keywords) or (None, None)
             returned |= set() if builtin is None else {builtin}
         if found is not None:
             self.read(found)
@@ -789,16 +794,20 @@ class _Imports:
             self.read(dotted.rpartition(".")[0])
         return set()
 
-    def builtin(self, node: ast.Call, found: str | None, keywords: dict[str | None, ast.expr]) -> str | None:
-        """The module `__import__(name, globals, locals, fromlist, level)` returns, `found` its name: with a
-        fromlist the module, each of its names read from it as `from` reads one (`*` its whole table),
-        else its top-level package; None, a site, for a level other than 0 or a fromlist no literal
-        states."""
+    def builtin(self, node: ast.Call, name: str | None, keywords: dict[str | None, ast.expr]
+                ) -> tuple[str, str] | None:
+        """The module `__import__(name, globals, locals, fromlist, level)` imports, and the one it returns
+        (`returned`), each name of its fromlist read from it as `from` reads one (`*` its whole table); None,
+        a site, for a level or a fromlist no literal states, or a relative one from globals that are not the
+        module's own (`globals()`)."""
         level = node.args[4] if len(node.args) > 4 else keywords.get("level")
         fromlist = node.args[3] if len(node.args) > 3 else keywords.get("fromlist")
-        absolute = level is None or (isinstance(level, ast.Constant) and level.value == 0)
-        if found is None or not absolute:
+        held = node.args[1] if len(node.args) > 1 else keywords.get("globals")
+        up = 0 if level is None else level.value if isinstance(level, ast.Constant) else None
+        own = isinstance(held, ast.Call) and isinstance(held.func, ast.Name) and held.func.id == "globals"
+        if name is None or not isinstance(up, int) or (up and not own):
             return None
+        found = resolved("." * up + name, self.package)
         names = [] if fromlist is None else literal(fromlist)
         if not isinstance(names, list):
             return None
@@ -807,7 +816,7 @@ class _Imports:
                 self.whole(found)
             elif (attribute := self.attribute(found, name)) is not None:
                 self.read(attribute)
-        return found if names else found.partition(".")[0]
+        return found, returned(name, found, names)
 
     def selected(self, table: str) -> list[str] | None:
         """The dotted names (`module.function`) the literal table `table` of this module holds, None where
