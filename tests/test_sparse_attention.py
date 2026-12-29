@@ -1093,7 +1093,7 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
 def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(widest):
     """A decode step's ranking of nine queries a row over 321 windows, its kernels interpreted on this CPU for
     an H100 (`generation.assumed(..., interpreted=True)`) and no server's workspace: its passes are sized by
-    the assumed GPU's own memory (`qsa._planned`, `qsa._workspace`), so where it states room for passes of
+    the assumed GPU's own memory (`qsa._planned`, `qsa._passes_held`), so where it states room for passes of
     128 windows at most the program ranks the table in passes no wider, and so where it states room for 40,
     fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
     tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory
@@ -1132,6 +1132,43 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
         whole = ranked(query, blocks, start, place)
     for got, want in zip(passes, whole, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_a_rankings_trace_holds_on_the_width_its_workspace_admits_never_its_bytes():
+    """A decode step's ranking of nine queries a row over 321 windows traced within a server's admitted
+    workspace (`dew._cache.WORKSPACE`) of room for passes of 100 windows: what its trace holds on is the
+    width the workspace admits (`qsa._passes_held`), never the workspace's bytes, so it holds under another
+    start's workspace a byte larger, admitting the same width, and no longer under one admitting 64."""
+    from dew import _cache, _facts
+    from dew.nn import qsa
+    from dew.nn.qsa import QSA, QSAIndexer, decode_slots
+
+    per, kept, heads, width, total = 4, 16, 2, 16, 321
+    spec = QSA(heads, width, kept * per, per)
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(21021)
+    blocks = jnp.asarray(rng.normal(size=(2, total, width)), jnp.bfloat16)
+    query = jnp.asarray(rng.normal(size=(2, 9, heads, width)), jnp.bfloat16)
+    place = jnp.asarray(np.tile([[300 * per + 1], [210 * per + 2]], (1, 9)) - np.arange(9) * per, jnp.int32)
+    start = jnp.zeros_like(place)
+    variables = indexer.init(jax.random.key(0), jnp.zeros((1, 1, width), jnp.bfloat16),
+                             method=lambda m, x: m.pooled(m(x)[1]))
+
+    def ranked(q, b, s, p):
+        return indexer.apply(variables, q, b, None, s, p, method=lambda m, *a: decode_slots(spec, *a, m))
+
+    def room(windows: int) -> int:
+        return qsa._pass_scratch(query, blocks, windows, kept, observing=False)
+
+    with _cache.WORKSPACE(room(100)), _facts.recording() as reads:
+        jax.make_jaxpr(ranked)(query, blocks, start, place)
+    held = _facts.of(qsa._passes_held, reads)
+    assert [answer for _, answer in held.values()] == [100], held
+    assert not [key for key in _facts.of(_cache.context_value, reads) if _cache.WORKSPACE.label in str(key)]
+    with _cache.WORKSPACE(room(100) + 1):
+        assert _facts.still(reads)
+    with _cache.WORKSPACE(room(64)):
+        assert not _facts.still(reads)
 
 
 @pytest.mark.parametrize("way", ["priced", "unpriced", "declined at its widest"])
@@ -1271,7 +1308,7 @@ def _check_sm103_chunked_qsa_compile():
     v_calls = kernel_calls(lowered_p, unrun=True)
     v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
     widths = {out_shape[-1] for c in v_scores for out_shape, _ in c.signature[1]}
-    assert len(widths) == 1 and widths <= set(qsa._pass_widths(4096)) and max(widths) <= 1024, widths
+    assert len(widths) == 1 and widths <= set(qsa._pass_widths(4096, 4096)) and max(widths) <= 1024, widths
     v_pack = [c for c in v_calls if c.kind == "rime" and c.name == "packed_slot_bits"]
     assert v_pack, [c.name for c in v_calls]
     expected_words = key_words(16384)
@@ -1459,7 +1496,7 @@ def _check_observed_live_chunks_and_explicit_slots(
             asked, total = _asked(q_arr, times), blocks_paged.count
             if qsa._held_whole(asked, blocks_paged, observing=False):
                 return [0]
-            widths = qsa._pass_widths(total)
+            widths = qsa._pass_widths(total, total)
             room = _cache.WORKSPACE.value
             chunk = next((width for width in widths
                           if qsa._pass_scratch(asked, blocks_paged, width, kept, observing=False) <= room),

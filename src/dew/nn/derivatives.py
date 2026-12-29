@@ -50,7 +50,7 @@ from jax.core import ShapedArray, Tracer, eval_context
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
 
-from dew import _cache
+from dew import _cache, _records
 from dew._facts import Held
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
@@ -86,6 +86,7 @@ __all__ = [
     "contracted",
     "declared_derivative",
     "declared_tangent",
+    "deferred_gradient_barrier",
     "differentiable",
     "formed_together",
     "held_together",
@@ -103,6 +104,17 @@ __all__ = [
     "zero_cotangent",
     "zero_like",
 ]
+
+
+_DEFER_GRADIENT_BARRIER: contextvars.ContextVar[bool] = _cache.outside_launch(
+    contextvars.ContextVar("defer_gradient_barrier", default=False))
+
+
+def deferred_gradient_barrier():
+    """Within this block, `with_gradients_formed` leaves parameter gradients unbarriered so an
+    accumulating loop can add them directly into its carry before calling `with_gradients_formed`
+    explicitly on the updated carry."""
+    return _records.scoped(_DEFER_GRADIENT_BARRIER, value=True)
 
 
 def with_gradients_formed[Input, Gradients](d_input: Input, gradients: Gradients
@@ -127,7 +139,7 @@ def with_gradients_formed[Input, Gradients](d_input: Input, gradients: Gradients
     one (None) pass through as they are, and where no gradient is a floating array (an unhooked call's, a
     sinkless attention's) there is nothing to form and the cotangents leave as they are, fusing into their
     readers. A launch's rule holds its entry too (`with_cotangent_arrived`, `bind`'s launch arm)."""
-    if not any(_floating(leaf) for leaf in jax.tree.leaves(gradients)):
+    if _DEFER_GRADIENT_BARRIER.get() or not any(_floating(leaf) for leaf in jax.tree.leaves(gradients)):
         return d_input, gradients
     return held_together(d_input, gradients)
 
