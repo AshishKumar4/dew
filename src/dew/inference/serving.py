@@ -156,7 +156,6 @@ from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Lacking, cut_piece, shorter
 from dew.inference.serving_rows import (
-    DenseRows,
     NextPiece,
     PagedRows,
     Row,

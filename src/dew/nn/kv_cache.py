@@ -52,6 +52,7 @@ from dew._records import ADDED, scoped
 from dew._rime import composites, rows_dispatch
 from dew.layout import Forks, prefix_sum
 from dew.mesh import inferred_like
+from dew.nn import attention_rime
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
@@ -184,7 +185,6 @@ def cache_of(module: nn.Module, rows: int) -> CacheSpec:
     """`module`'s decode cache for `rows` rows as it states it (`HoldsCache`), none for a module that keeps
     none."""
     return module.cache_spec(rows) if isinstance(module, HoldsCache) else {}
-
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1421,8 +1421,6 @@ class KVStore:
         layer's `softcap` and from its `sinks`, at most its `T`, which an item of a work list fills
         (`PieceTiles`); all of them where no such launch is planned, or none takes its dtype
         (`_rime_reads`)."""
-        from dew.nn import attention_rime
-
         sm = rows_dispatch.target_sm()
         if sm is None or not _rime_reads(query.dtype, self.layout.storage(self.dtype), self.layout.quantized):
             return query.shape[1]
@@ -1438,8 +1436,6 @@ class KVStore:
         Each shard takes its own batch rows and heads. The page table or a dense source index
         selects the keys. Quantized pools also pass the token or block scales.
         """
-        from dew.nn import attention_rime
-
         paged, shape = self.layout.page_size is not None, (query.shape[0], *query.shape[2:])
         pools, scales, owner, specs = self._on_shards(shape, scaled=self.layout.quantized is not None)
         if sources is not None and owner is not None:
@@ -1752,7 +1748,6 @@ def _rime_reads(query, pool, quantized: KVDtype | None) -> bool:
 def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | None:
     """Why Rime's plan declines a shard's part of `case`'s step on `sm` (`attention_rime.decode_declined`), or
     a work list's (`listed`, each of whose queries reads its own span of its row's keys); None if admitted."""
-    from dew.nn import attention_rime
     from dew.nn.attention import products_precision
 
     return attention_rime.decode_declined(
@@ -1763,7 +1758,6 @@ def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | N
         spans=listed or case.windowed, sources=case.sources, quantized=case.quantized,
         query_sinks=case.query_sinks, precision=products_precision(case.dtype, None),
         band_width=case.band_width, carried=case.carried)
-
 
 
 RIME_READS: tuple[Requirement[PagedCase], ...] = (
@@ -1864,8 +1858,6 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
         keys = dequantize(keys, gather_pages(scales.keys, table, 1), query.dtype)
         values = dequantize(values, gather_pages(scales.values, table, 1), query.dtype)
     if carried is not None:
-        from dew.nn import attention_rime
-
         spans = key_spans(1, keys.shape[1], query.shape[0], lengths=lengths, starts=starts)
         with composites.meaning():
             return attention_rime.decode(query[:, None], composites.DecodeCache(keys, values), spans,
@@ -1913,8 +1905,6 @@ def _rime_forward(query, key, value, table, lengths, starts=None, sinks=None,
     `softcap` and the `sinks` `[heads]` the layer has, a quantized pool's codes dequantized in the walk by
     `scales` (a paged pool's `[KV, P, page]` or block-32 `[KV, P, page, D / 32]`, a dense cache's
     `[rows, KV, capacity]`), from a `carried` state where given (`KVStore.decode`)."""
-    from dew.nn import attention_rime
-
     cache = composites.DecodeCache(key, value, table=table,
                                    scales=None if scales is None else (scales.keys, scales.values))
     spans = key_spans(1, cache.length, query.shape[0], lengths=lengths, starts=starts)
