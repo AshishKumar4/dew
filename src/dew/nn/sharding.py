@@ -70,6 +70,7 @@ from dew.mesh import (
     explicit_placement,
     kept_axes,
     logical_spec,
+    merged_partitions,
     mesh_axes,
     row_axes,
     spec_axes,
@@ -1574,23 +1575,6 @@ def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding
         return None
     padded = spec_partitions(sharding.spec, x.ndim + trailing)
     return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*padded))
-
-
-def merged_partitions(entries: Sequence[tuple[tuple[str, ...], ...]],
-                      whole: Collection[int] = ()) -> jax.sharding.PartitionSpec:
-    """Merge per-operand per-dimension Explicit axis tuples under JAX's broadcasting sharding rule:
-    a dimension with one distinct non-empty axis tuple keeps it (unless in `whole` beside replicated
-    operands), while conflicting splits or duplicate axes across dimensions stay replicated (`None`)."""
-    common: list[tuple[str, ...]] = []
-    used: set[str] = set()
-    for dimension, held in enumerate(zip(*entries, strict=True)):
-        splits = {axes for axes in held if axes}
-        alike = len(set(held)) == 1 or (dimension not in whole and len(splits) == 1)
-        axes = next(iter(splits)) if alike and splits else ()
-        common.append(() if used & set(axes) else axes)
-        used |= set(common[-1])
-    return jax.sharding.PartitionSpec(
-        *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common))
 
 
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
