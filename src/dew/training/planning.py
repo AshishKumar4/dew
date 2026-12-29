@@ -32,7 +32,7 @@ from dew._records import JSON
 from dew.batch import Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, device_bytes
-from dew.mesh import LayoutRefused
+from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels import assembled, compiling, refusals
 from dew.nn.kernels.options import compiler_options
@@ -827,6 +827,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The bytes a second one device receives in an FSDP all-gather, where the run states its FSDP link
     (`TrainerAdvanced(links=...)`): what a microbatch more costs in the weights it gathers again (`lighter`);
     None where unstated, where the search prices a lighter place by its own step alone."""
+    link_rates: Mapping[str, float] = dataclasses.field(default_factory=dict)
+    """The bytes a second of the mesh's tensor and sequence links, stated or measured
+    (`StepCompiler.links`), which a weight gather over their devices is priced on (`repricing.updated`)."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
     none of again (`below`)."""
@@ -1600,7 +1603,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             candidate = dataclasses.replace(candidate, commit=lambda: kept)
         if prepare is not None and (kept_p := prepare.lowered) is not None:
             candidate = dataclasses.replace(candidate, prepare=lambda: kept_p)
-        return updated(candidate, executable, split, target, self.mesh, self.gather_rate)
+        return updated(candidate, executable, split, target, self.mesh,
+                       {**self.link_rates, FSDP_AXIS: self.gather_rate})
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates

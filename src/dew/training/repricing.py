@@ -6,12 +6,11 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from dew.mesh import FSDP_AXIS
 from dew.telemetry.instrumentation import WeightGather, gathered_weights, roofline
 
 if TYPE_CHECKING:
@@ -74,24 +73,27 @@ class Updated(NamedTuple):
 
 
 def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
-            rate: float | None) -> Updated | None:
+            rates: Mapping[str, float | None]) -> Updated | None:
     """The update of `candidate`'s step at `split` microbatches (`Updated`), its weight gathers its compile's
-    (`gathered_weights`), each on the FSDP link at its `rate` where its device groups lie within FSDP's
-    (`fsdp_links`), each device taking the shards its group's others hold; a gather on any other link, or
-    where the run states no FSDP rate, priced none at fewest and unbounded at most. None where its roofline
-    is unread."""
+    (`gathered_weights`), each on the link of the mesh axis its device groups lie within (`axis_groups`) at
+    that link's rate (`rates`, bytes a second by axis: the FSDP link's and the tensor and sequence links',
+    stated or measured), each device taking the shards its group's others hold; a gather over devices of no
+    one axis, or of an axis of no stated or measured rate, priced none at fewest and unbounded at most. None
+    where its roofline is unread."""
     from dew.training._candidates import step_weights
 
     seconds = update_seconds(candidate, split, target)
     gathered = gathered_weights(executable, step_weights(executable))
     if seconds is None or gathered is None:
         return None
-    links = fsdp_links(mesh)
+    links = [(axis_groups(mesh, axis), rate) for axis, rate in rates.items()
+             if rate and mesh.shape.get(axis, 1) > 1]
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
     for each in gathered:
         held = hideable if each.hidden else exposed
-        if rate is None or not within(each, links, mesh.size):
-            held[1] = math.inf  # A link of no stated rate: none at fewest, unbounded at most.
+        rate = next((rate for groups, rate in links if within(each, groups, mesh.size)), None)
+        if rate is None:
+            held[1] = math.inf  # A link of no stated or measured rate: none at fewest, unbounded at most.
             continue
         widest = max(map(len, each.groups), default=mesh.size)
         if widest > 1:  # Each device takes the shards its group's others hold.
@@ -100,14 +102,11 @@ def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, t
     return Updated(seconds, (exposed[0], exposed[1]), (hideable[0], hideable[1]))
 
 
-def fsdp_links(mesh: Mesh) -> list[frozenset[int]]:
-    """The device groups `mesh`'s FSDP axis gathers over, by device index in the mesh's order (an SPMD
-    program's partition ids): every other axis's place fixed; none where the mesh has no FSDP axis."""
-    if FSDP_AXIS not in mesh.axis_names:
-        return []
-    axis = mesh.axis_names.index(FSDP_AXIS)
-    places = np.moveaxis(np.arange(mesh.size).reshape(mesh.devices.shape), axis, -1)
-    return [frozenset(row.tolist()) for row in places.reshape(-1, mesh.shape[FSDP_AXIS])]
+def axis_groups(mesh: Mesh, axis: str) -> list[frozenset[int]]:
+    """The device groups `mesh`'s `axis` gathers over, by device index in the mesh's order (an SPMD
+    program's partition ids): every other axis's place fixed."""
+    places = np.moveaxis(np.arange(mesh.size).reshape(mesh.devices.shape), mesh.axis_names.index(axis), -1)
+    return [frozenset(row.tolist()) for row in places.reshape(-1, mesh.shape[axis])]
 
 
 def within(gather: WeightGather, links: Sequence[frozenset[int]], devices: int) -> bool:

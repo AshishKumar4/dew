@@ -1960,7 +1960,9 @@ class StepCompiler[L, E](Ladder[L, E]):
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, gather_rate=self.gather_rate)
+            frontier=frontier, gather_rate=self.gather_rate,
+            link_rates={axis: link.bytes_per_second for axis, link in self.links(mesh).items()
+                        if link.bytes_per_second is not None})
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).

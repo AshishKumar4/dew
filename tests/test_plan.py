@@ -267,23 +267,26 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
 
 @pytest.mark.mesh(devices=8)
 def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
-    """On a mesh of FSDP and tensor axes, a weight gather whose device groups lie within FSDP's groups (each
-    a tensor place's FSDP devices, by device index in the mesh's order) is priced on the FSDP link, whole or
-    within part of it; one across the tensor axis, or over every device (no groups stated), crosses a link the
-    run states no rate of (row 21048: the tensor axis alone refused every gather's pricing)."""
-    from dew.mesh import FSDP_AXIS
+    """On a mesh of FSDP and tensor axes, a weight gather's device groups (by device index in the mesh's order)
+    name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the FSDP
+    link's; within the tensor axis's, the tensor link's (`StepCompiler.links`, stated or measured); across
+    both, or over every device (no groups stated), no one link's (row 21048: the tensor axis alone refused
+    every gather's pricing)."""
+    from dew.mesh import FSDP_AXIS, TENSOR_AXIS
     from dew.telemetry.instrumentation import WeightGather
-    from dew.training.repricing import fsdp_links, within
+    from dew.training.repricing import axis_groups, within
 
-    mesh = jax.make_mesh((4, 2), (FSDP_AXIS, "tensor"), devices=jax.devices()[:8])
-    links = fsdp_links(mesh)
-    assert sorted(map(sorted, links)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
+    mesh = jax.make_mesh((4, 2), (FSDP_AXIS, TENSOR_AXIS), devices=jax.devices()[:8])
+    fsdp, tensor = axis_groups(mesh, FSDP_AXIS), axis_groups(mesh, TENSOR_AXIS)
+    assert sorted(map(sorted, fsdp)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
+    assert sorted(map(sorted, tensor)) == [[0, 1], [2, 3], [4, 5], [6, 7]]
 
-    def priced(*groups: tuple[int, ...]) -> bool:
+    def on(links, *groups: tuple[int, ...]) -> bool:
         return within(WeightGather("forward", 64, (1.0, 1.0), hidden=False, groups=groups), links, mesh.size)
 
-    assert priced((0, 2, 4, 6), (1, 3, 5, 7)) and priced((0, 4), (2, 6), (1, 5), (3, 7))
-    assert not priced((0, 1), (2, 3), (4, 5), (6, 7)) and not priced()
+    assert on(fsdp, (0, 2, 4, 6), (1, 3, 5, 7)) and on(fsdp, (0, 4), (2, 6), (1, 5), (3, 7))
+    assert on(tensor, (0, 1), (2, 3), (4, 5), (6, 7)) and not on(fsdp, (0, 1), (2, 3), (4, 5), (6, 7))
+    assert not any(on(links, (0, 1, 2, 3), (4, 5, 6, 7)) or on(links) for links in (fsdp, tensor))
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
