@@ -250,9 +250,7 @@ def test_a_later_pass_reads_none_of_the_keys_its_first_pass_hid(pairwise):
                              pairwise_mask=jnp.asarray(mask),
                              rotary_positions=jnp.asarray(np.concatenate([places] * 2, 1)))
 
-    def joined(variables, first, later):
-        both = jnp.concatenate([first, later], axis=1)
-        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:]
+    joined = _joined_under(plain, laid, length)
 
     variables = layer.init(jax.random.key(0), jnp.zeros((1, length, FEATURES)))
 
@@ -322,7 +320,7 @@ def test_cudnn_runs_named_runs_of_keys_as_its_bias():
     """A bf16 call naming cuDNN over a later pass's two sources' runs, on the GPU: its program runs cuDNN's
     fused attention with the mask the runs mean as its bias, forward and back (`__cudnn$fmha` calls of a
     bias), and computes and differentiates as xla's kernel over the same mask, from float64."""
-    import re
+    from dew.telemetry import hlo
 
     def draw(seed):
         query, key, value, runs, documents, cotangent = _sourced(seed, rows=1)
@@ -330,8 +328,9 @@ def test_cudnn_runs_named_runs_of_keys_as_its_bias():
                 cotangent.astype(jnp.bfloat16))
 
     named = jax.jit(_pulled("cudnn", apart=False))
-    program = named.lower(*draw(0)).compile().as_text()
-    emitted = re.findall(r'custom_call_target="(__cudnn\$fmha[^"]*)"', program)
+    (module,) = hlo.compiled_modules(named.lower(*draw(0)).compile())
+    emitted = [op.custom_call_target for op in hlo.instructions(module)
+               if op.custom_call_target.startswith("__cudnn$fmha")]
     assert any("Bias" in each and "Backward" not in each for each in emitted), emitted
     assert any("Bias" in each and "Backward" in each for each in emitted), emitted
     assert_as_exact(named, jax.jit(_pulled("xla", apart=False)), draw, "cuDNN named over runs of keys",
@@ -361,10 +360,7 @@ def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_so
     tokens = coordinates(segments=jnp.asarray(SEGMENTS), positions=jnp.asarray(_places(SEGMENTS)))
     call = MixerCall(metadata=AttentionMetadata(coordinates=tokens, block_groups=blocks))
 
-    def passes(variables, first, later):
-        store = {}
-        layer.apply(variables, first, dataclasses.replace(call, kv_store=store))
-        return layer.apply(variables, later, dataclasses.replace(call, kv_store=store))
+    passes = _passes_under(layer, call)
 
     assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(_joined(_layer(0)))),
                     _drawn(variables), "a later pass under bidirectional blocks", seeds=FEWEST_SEEDS)
@@ -409,9 +405,7 @@ def test_a_later_pass_reads_its_first_passs_keys_within_the_documents_each_pass_
     laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(places)),
                              pairwise_mask=jnp.asarray(mask), rotary_positions=jnp.asarray(places))
 
-    def joined(variables, first, later):
-        both = jnp.concatenate([first, later], axis=1)
-        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:]
+    joined = _joined_under(plain, laid, length)
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 4)
@@ -451,12 +445,7 @@ def test_a_later_pass_runs_on_an_explicit_sequence_mesh_as_on_one_device(blocks)
         call = MixerCall(metadata=AttentionMetadata(
             coordinates=coordinates(segments=segments, positions=places), block_groups=groups))
 
-        def passes(variables, first, later):
-            store = {}
-            layer.apply(variables, first, dataclasses.replace(call, kv_store=store))
-            return layer.apply(variables, later, dataclasses.replace(call, kv_store=store))
-
-        return with_gradients(passes)(variables, first, later, cotangent)
+        return with_gradients(_passes_under(layer, call))(variables, first, later, cotangent)
 
     def on_the_mesh(variables, first, later, cotangent):
         # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
@@ -473,6 +462,27 @@ def test_a_later_pass_runs_on_an_explicit_sequence_mesh_as_on_one_device(blocks)
     assert_as_exact(as_given(on_the_mesh), alone, _drawn(variables),
                     f"a later pass on {'its runs' if not blocks else 'bidirectional blocks'} on an Explicit "
                     "sequence mesh", seeds=FEWEST_SEEDS)
+
+
+def _passes_under(layer: CausalSelfAttention, call: MixerCall):
+    """`layer`'s first pass and then its later one under `call`, each call over one store of its own: the
+    later pass's output."""
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, dataclasses.replace(call, kv_store=store))
+        return layer.apply(variables, later, dataclasses.replace(call, kv_store=store))
+
+    return passes
+
+
+def _joined_under(plain: CausalSelfAttention, laid: AttentionMetadata, length: int):
+    """`plain`, a layer reading no first pass, over both passes' tokens laid one after the other under
+    `laid`: its second half's output, the dense oracle of a later pass."""
+    def joined(variables, first, later):
+        both = jnp.concatenate([first, later], axis=1)
+        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:]
+
+    return joined
 
 
 def _keyed(tree, key):
