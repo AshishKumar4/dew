@@ -4,7 +4,7 @@ with the upstream's, through each kernel its routes name.
 Its cells run generation.CHOICES' `gated_delta_rule` and `ssd`. Each takes the chunked op
 (`recurrence_chunk.chunk`) of a form, forward and backward in one program as a layer's training step takes
 them, with the kernel the cell names (`generation.chosen`): Rime's chunked walks, the portable math
-('xla', the plain-JAX mainloop), or a port of the upstream's kernels ('fla', 'pallas').
+('xla', the plain-JAX mainloop), or the port of fla's kernels ('fla').
 
 Its output, final memory and every operand's gradient are held to its family's independent oracle at the
 cell's dtype (check 1; docs/design/testing.md, kernel-templates.md 9), the recurrence a token at a time in
@@ -244,9 +244,8 @@ def supported(case: dict[str, str]) -> bool:
 
 
 SEEDS = {
-    ('sm90', 'rated scan', 'pallas', 'bfloat16', 'packed'): 8,
+    ('sm90', 'rated scan', 'rime', 'bfloat16', 'packed'): 512,
     ('sm80', 'gated delta net', 'fla', 'bfloat16', 'packed'): 64,
-    ('sm80', 'rated scan', 'pallas', 'bfloat16', 'one'): 8,
     ('sm90', 'gated delta net', 'xla', 'float32', 'one'): 256,
     ('sm80', 'kimi delta attention', 'xla', 'float32', 'packed'): 128,
     ('sm90', 'kimi delta attention', 'fla', 'bfloat16', 'one'): 8,
