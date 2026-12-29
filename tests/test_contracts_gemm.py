@@ -1115,15 +1115,22 @@ def test_a_stored_expert_primal_holds_every_order():
 
 
 def test_a_compute_read_holds_every_order():
-    """A master read through its bf16 compute copy (`copies.compute_read`) differentiates as its cast."""
-    from dew.nn.copies import compute_read
+    """A master read through its bf16 compute copy (`copies.compute_read` / `WideCopy.read_wide`)
+    differentiates as its cast."""
+    from dew.nn.copies import WideCopy, compute_read
 
     def read(master):
         return compute_read(master, master.astype(jnp.bfloat16))
 
+    def read_wide(master):
+        return WideCopy(master, master.astype(jnp.bfloat16)).read_wide()
+
     (cotangent,) = normal_draw(16710, (6, 4))
     assert_contract(read, normal_draw(16708, (6, 4)), normal_draw(16709, (6, 4)), cotangent, "a compute read",
                     plain_fn=lambda master: master.astype(jnp.bfloat16), taking=BOUND_ORDERS)
+    assert_contract(read_wide, normal_draw(16708, (6, 4)), normal_draw(16709, (6, 4)), cotangent,
+                    "a wide copy read", plain_fn=lambda master: master.astype(jnp.bfloat16),
+                    taking=BOUND_ORDERS)
 
 
 def test_a_routers_differentiation_report_holds_every_order():
@@ -1962,3 +1969,119 @@ def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
             ).lower(*specs)
 
     _assert_reused_route_jvp_and_vjp(b300, h100, specs, named_route, xla_route)
+
+
+def _tgmm_output_and_users(lowered) -> list[tuple[str, tuple[str, ...]]]:
+    """Return `(output_dtype, consumer_op_names)` for each `rime.grouped_tgmm` composite in `lowered`."""
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    def inspect_tgmm(op):
+        if rime_launch(op) != "rime.grouped_tgmm":
+            return None
+        attrs = ir.DictAttr(op.attributes["composite_attributes"])
+        out_dt = ir.StringAttr(attrs["output_dtype"]).value if "output_dtype" in attrs else ""
+        users = tuple(use.owner.name for use in op.results[0].uses)
+        return (out_dt, users)
+
+    return reached_operations(lowered, inspect_tgmm)
+
+
+def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
+    """`copies.WideCopy` + `derivatives.deferred_gradient_barrier` let accumulating grouped pullbacks
+    read a bf16 compute copy (never reading `master`'s primal value) while emitting `rime.grouped_tgmm`
+    in `f32` straight into the carry `add` with no barrier between them, keeping default barriers intact."""
+    from dew.nn import derivatives
+    from dew.nn.copies import WideCopy
+
+    rng = np.random.default_rng(21085)
+    x = jnp.asarray(rng.standard_normal((64, 32)), jnp.bfloat16)
+    w1 = jnp.asarray(rng.standard_normal((4, 32, 48)), jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((4, 32, 48)), jnp.bfloat16)
+    ct = jnp.asarray(rng.standard_normal((64, 48)), jnp.bfloat16)
+    sizes = jnp.asarray([16, 16, 16, 16], jnp.int32)
+    unread = jnp.zeros(w1.shape, jnp.float32)
+
+    def ref_single(a, m):
+        return jax.lax.ragged_dot(a, m.astype(jnp.bfloat16), sizes,
+                                  preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    def single_wide(a, m):
+        return gemm.gemm(a, WideCopy(m, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                         interpret_on_cpu=True)
+
+    # Unread all-zero `master` still multiplies `w1` in forward/d_x and produces exact `f32` `d_master`.
+    out_w, pull_w = jax.vjp(single_wide, x, unread)
+    dx_w, dm_w = pull_w(ct)
+    out_r, pull_r = jax.vjp(ref_single, x, w1.astype(jnp.float32))
+    dx_r, dm_r = pull_r(ct)
+    assert dm_w.dtype == jnp.float32 and dx_w.dtype == jnp.bfloat16
+    assert_rows_near(out_w, out_r, "wide_copy_out", scaled=2e-2)
+    assert_rows_near(dx_w, dx_r, "wide_copy_dx", scaled=2e-2)
+    assert_rows_near(dm_w.reshape(-1, 48), dm_r.reshape(-1, 48), "wide_copy_dm", scaled=2e-2)
+
+    dx_t = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
+    dm_t = jnp.asarray(rng.standard_normal(w1.shape), jnp.float32)
+    jp_w, jt_w = jax.jvp(single_wide, (x, unread), (dx_t, dm_t))
+    jp_r, jt_r = jax.jvp(ref_single, (x, w1.astype(jnp.float32)), (dx_t, dm_t))
+    assert_rows_near(jp_w, jp_r, "wide_copy_jvp_primal", scaled=2e-2)
+    assert_rows_near(jt_w, jt_r, "wide_copy_jvp_tangent", scaled=2e-2)
+
+    def paired_wide(a, m1, m2):
+        return gemm.gemm(a, WideCopy(m1, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                         out_dtypes=(jnp.bfloat16, jnp.bfloat16), paired=WideCopy(m2, w2),
+                         interpret_on_cpu=True)
+
+    _, pull_p = jax.vjp(paired_wide, x, unread, unread)
+    dx_p, dm1_p, dm2_p = pull_p((ct, ct))
+    _, pull_pr = jax.vjp(lambda a, m1, m2: (ref_single(a, m1), ref_single(a, m2)),
+                         x, w1.astype(jnp.float32), w2.astype(jnp.float32))
+    dx_pr, dm1_pr, dm2_pr = pull_pr((ct, ct))
+    assert dm1_p.dtype == jnp.float32 and dm2_p.dtype == jnp.float32
+    assert_rows_near(dx_p, dx_pr, "paired_wide_copy_dx", scaled=2e-2)
+    assert_rows_near(dm1_p.reshape(-1, 48), dm1_pr.reshape(-1, 48), "paired_wide_copy_dm1", scaled=2e-2)
+    assert_rows_near(dm2_p.reshape(-1, 48), dm2_pr.reshape(-1, 48), "paired_wide_copy_dm2", scaled=2e-2)
+
+    # Non-`gemm` consumers (indexing, arithmetic, `astype`, `jnp.asarray`) fall back via `__jax_array__`
+    # to `compute_read(master, copy)`, preserving exact primal bits and `f32` master gradients.
+    scales = jnp.asarray(rng.standard_normal((4, 32)), jnp.bfloat16)
+    ids = jnp.asarray([0, 1, 2, 3] * 16, jnp.int32)
+    sc_out, sc_pull = jax.vjp(
+        lambda m: WideCopy(m, scales)[ids] * x + WideCopy(m, scales).astype(jnp.float32)[ids],
+        jnp.zeros(scales.shape, jnp.float32),
+    )
+    (d_sc,) = sc_pull(jnp.ones_like(sc_out))
+    assert d_sc.dtype == jnp.float32 and np.any(np.asarray(d_sc) != 0)
+
+    # Native `sm103` lowering: `deferred_gradient_barrier` emits `rime.grouped_tgmm` in `f32` feeding
+    # `stablehlo.add` directly with no barrier between; default mode keeps `stablehlo.optimization_barrier`.
+    b300 = generation.compile_only_gpus("sm103")[0]
+    x_s = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    w_s = jax.ShapeDtypeStruct((4, 128, 128), jnp.bfloat16)
+    m_s = jax.ShapeDtypeStruct((4, 128, 128), jnp.float32)
+    sz_s = jax.ShapeDtypeStruct((4,), jnp.int32)
+    ct_s = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+
+    def accum_step(a, copy_w, sz, carry, back, *, defer: bool):
+        def proj(tok, master):
+            return gemm.gemm(tok, WideCopy(master, copy_w), sz, compute=jnp.bfloat16,
+                             out_dtype=jnp.bfloat16)
+
+        ctx = derivatives.deferred_gradient_barrier() if defer else contextlib.nullcontext()
+        with ctx:
+            _, pull = jax.vjp(proj, a, jnp.zeros(copy_w.shape, jnp.float32))
+            d_a, d_w = pull(back)
+        next_carry = carry + d_w
+        if defer:
+            d_a, next_carry = derivatives.with_gradients_formed(d_a, next_carry)
+        return d_a, next_carry
+
+    with (generation.assumed("sm103"), jax.default_device(b300),
+          generation.chosen(grouped_matmul="rime")):
+        deferred_low = jax.jit(functools.partial(accum_step, defer=True)).lower(x_s, w_s, sz_s, m_s, ct_s)
+        default_low = jax.jit(functools.partial(accum_step, defer=False)).lower(x_s, w_s, sz_s, m_s, ct_s)
+    deferred_tgmm = _tgmm_output_and_users(deferred_low)
+    default_tgmm = _tgmm_output_and_users(default_low)
+    assert deferred_tgmm == [("f32", ("stablehlo.add",))], deferred_tgmm
+    assert default_tgmm == [("f32", ("stablehlo.optimization_barrier",))], default_tgmm
