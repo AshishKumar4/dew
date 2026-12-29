@@ -10,13 +10,7 @@ import math
 import jax
 
 from dew.mesh import explicit_placement, merged_partitions, mesh_axes, whole_along_placement
-from dew.nn.sharding import (
-    explicit_spec,
-    placed_on_mesh,
-    spec_partitions,
-    split_axes,
-    typed_mesh,
-)
+from dew.nn.sharding import explicit_spec, placed_on_mesh, spec_partitions, split_axes, typed_mesh
 
 type PeerOperand = tuple[jax.Array | jax.ShapeDtypeStruct | None, int]
 
