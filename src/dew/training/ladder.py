@@ -1,6 +1,7 @@
 """The fit ladder's places (`Rung`), the search and compiler that stand the objective at one (`Ladder`), and
 what a place frees of a start's measured schedule (`kept_at`, `priced`, `predicted_short`): the places
-`dew.training.planning.FitSearch` asks, read off their names and measured buffers."""
+`dew.training.planning.FitSearch` asks, read off their names and measured buffers, and the splits it asks of
+one (`walked`)."""
 
 from __future__ import annotations
 
@@ -302,3 +303,25 @@ def _changed(rung: Rung, undone: Callable[[Rung], Rung]) -> tuple[tuple[str, JSO
     back = undone(rung)
     names = ("tile", "fused", "narrow", "xla_defaults", "pipelined")
     return tuple((name, getattr(rung, name)) for name in names if getattr(rung, name) != getattr(back, name))
+
+
+def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
+           after: Callable[[int], int | None], *, coarsest: int | None = None) -> int | None:
+    """Start at the saved or forecast split and follow each measured miss up the ladder.
+
+    A fit can expose a coarser fit because XLA reschedules each shape. Of the splits past the first
+    measured miss or the start's lower bound, the coarsest is asked first: its fit ends the walk in one
+    compile (a 4B step that fit at 4 was compiled at 2 before the 1 it ran at). Past its miss the walk
+    descends to the first that misses. A jump from another rung has no measured lower bound on this rung
+    and sets `coarsest` to zero.
+    """
+    index, missed = first, (first if coarsest is None else coarsest) - 1
+    while index is not None:
+        if fits(candidates[index]):
+            if (coarser := missed + 1) < index and fits(candidates[coarser]):
+                return candidates[coarser]
+            while index - 1 > coarser and fits(candidates[index - 1]):
+                index -= 1
+            return candidates[index]
+        missed, index = index, after(index)
+    return None

@@ -119,9 +119,10 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
     model no compile of the release measured. Neither its nearest place nor its climb asks the copy-free twin
     first: the search asks its options (XLA's defaults) with the copies, then the release, last, before it
     refuses (a cold 4B decision run on an H100 compiled the twin and the twin at XLA's defaults first, each
-    0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred,
-    never ruled out). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no
-    jump nor climb asks again (row 14129)."""
+    0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred). One
+    short by more than the copies could free, all they hold and as much again, asks no release at all (row
+    20727). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no jump nor
+    climb asks again (row 14129)."""
     from dew.telemetry.compiles import Compiles
     from dew.training.planning import PlanRefused
 
@@ -131,20 +132,27 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
         return Trainer(Untiled(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                        mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat="full")
 
-    def asked(dtype: str) -> list[tuple[bool, bool, bool]]:
+    def need(dtype: str) -> int:
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"needs-{dtype}"))
-        whole = need_ahead(stated(ROOMY, dtype), HEAVY_TEXT)
-        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"plan-{dtype}"))
+        return need_ahead(stated(ROOMY, dtype), HEAVY_TEXT)
+
+    def asked(dtype: str, limit: int) -> tuple[list[tuple[bool, bool, bool]], int]:
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"plan-{dtype}-{limit}"))
         with Compiles("step") as built, pytest.raises(PlanRefused) as refused:
-            planned(stated(whole * 3 // 4, dtype), HEAVY_TEXT)
+            planned(stated(limit, dtype), HEAVY_TEXT)
         # The split, head and rematerialization are fixed. Only changing the
         # copies changes the trace, even for a user objective with no cache key.
         traces = sum(program.kind == "traced" for program in built.programs)
         assert traces == len({probe.rung["narrow"] for probe in refused.value.probes})
         return [(probe.fits, probe.rung["narrow"], probe.rung["xla_defaults"])
-                for probe in refused.value.probes]
+                for probe in refused.value.probes], refused.value.probes[0].copies
 
-    copied, whole = asked("bfloat16"), asked("float32")
+    needed = need("bfloat16")
+    far, freed = asked("bfloat16", needed * 3 // 4)
+    assert 0 < freed < needed // 4 and all(narrow for _, narrow, _ in far), (far, freed, needed)
+    # Short by less than the bound and by more than the release frees, which measures half of it.
+    copied, _ = asked("bfloat16", needed - freed * 3 // 4)
+    whole, _ = asked("float32", need("float32") * 3 // 4)
     assert copied[0] == (False, True, False) and copied[-1][1] is False, copied
     assert (False, True, True) in copied[1:-1] and all(narrow for _, narrow, _ in copied[:-1]), copied
     assert whole[0] == (False, True, False) and all(narrow for _, narrow, _ in whole), whole
@@ -264,11 +272,11 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
 
 def refused_at_closest(refused) -> None:
     """`refused` (`PlanRefused`) asked last the place its jump priced nearest fitting where none cleared
-    (`Jump.closest`), its narrow copies as the start held them, then that place at each other options setting
-    the ladder holds (`Jump.defaults`, XLA's default effort among them), each at the split it was priced at
-    alone (row 19658), and no compile fit; its jump records the miss. Its second compile is a jump's place at
-    the start's options, an effort change only past a jump's miss (row 19657: the start at XLA's default
-    effort)."""
+    (`Jump.closest`), its narrow copies as the start held them, then without them where they could free what
+    it missed by (`Probe.copies`), then that place at each other options setting the ladder holds
+    (`Jump.defaults`, XLA's default effort among them), each at the split it was priced at alone (row 19658),
+    and no compile fit; its jump records the miss. Its second compile is a jump's place at the start's
+    options, an effort change only past a jump's miss (row 19657: the start at XLA's default effort)."""
     asked, jump = refused.probes, refused.jump
     assert jump["closest"] and "missed_by" in jump and not any(probe.fits for probe in asked), (asked, jump)
     # The start's copy-free twin, where its schedule priced their release at nothing, asked after them, last,
@@ -277,9 +285,11 @@ def refused_at_closest(refused) -> None:
     assert all(asked[1].rung.get(key) == asked[0].rung.get(key)
                for key in ("pipelined", "xla_defaults")), asked
     twins = jump.get("defaults", [])
-    last = asked[-1 - len(twins):]
-    assert last[0].rung == jump["rung"] and last[0].rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
-    assert [probe.rung for probe in last[1:]] == twins, (asked, jump)
+    last = asked[[probe.rung for probe in asked].index(jump["rung"]):]
+    closest = last[0]
+    assert closest.rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
+    released = [{**closest.rung, "narrow": False}] if -closest.headroom <= closest.copies else []
+    assert [probe.rung for probe in last[1:]] == [*released, *twins], (asked, jump)
     assert not any(twin.get("pipelined") for twin in twins[:1]), (asked, jump)
     assert {probe.split for probe in last} == {jump["split"]}, (asked, jump)
 

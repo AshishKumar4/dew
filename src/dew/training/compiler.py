@@ -1453,14 +1453,14 @@ class StepCompiler[L, E](Ladder[L, E]):
         there. Refused only where the search measured every candidate a search on the placed devices could
         reach: each rung it asked at every split (`PlanRefused.candidates`), none passed over, each lighter
         form of them measured or measured to free nothing (`PlanRefused.variants`,
-        `FitSearch.unmeasured_lighter`), its search begun at the base rung (no record
-        or checkpoint naming one, which a placed search of other shardings may not read,
-        `PlanRefused.recorded_start`), what the start frees known (none where an aliased held array leaves it
-        unknown, `Start.freed`), every miss measured and each beyond that room on some process (a
-        candidate's room is its tightest device's; row 11712: a 4B step on two H100s at its one split, short
-        by 70 GiB of 72.71 free at each of four rungs, searched them all again once its state was placed,
-        1.5 h). Else the placed devices are searched again (`compile`). Every process decides together, each
-        reading its own devices within one agreement (`agreed`)."""
+        `FitSearch.unmeasured_lighter`) or bound to free too little (`PlanRefused.releasable`), its search
+        begun at the base rung (no record or checkpoint naming one, which a placed search of other shardings
+        may not read, `PlanRefused.recorded_start`), what the start frees known (none where an aliased held
+        array leaves it unknown, `Start.freed`), every miss measured and each beyond that room on some
+        process (a candidate's room is its tightest device's; row 11712: a 4B step on two H100s at its one
+        split, short by 70 GiB of 72.71 free at each of four rungs, searched them all again once its state
+        was placed, 1.5 h). Else the placed devices are searched again (`compile`). Every process decides
+        together, each reading its own devices within one agreement (`agreed`)."""
         kept, self._refused = self._refused, None
         # The search's outcome is every process's (`FitSearch.gather`), and so is the batch it was over.
         if kept is None or kept[0] != signature:
@@ -1497,7 +1497,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 if probe.fits or probe.admitted is None:
                     return False
                 margin = ceiling_headroom(devices, *probe.admitted)
-                return margin is not None and -margin > room
+                return margin is not None and -margin - refusal.releasable(probe) > room
 
             return True, [beyond(probe) for probe in probes], room
 

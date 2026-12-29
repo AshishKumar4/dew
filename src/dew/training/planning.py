@@ -54,7 +54,18 @@ from dew.training.candidate import (
 )
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.ladder import Ask, Ladder, Parted, Rung, Tiled, placed, predicted_short, priced, released
+from dew.training.ladder import (
+    Ask,
+    Ladder,
+    Parted,
+    Rung,
+    Tiled,
+    placed,
+    predicted_short,
+    priced,
+    released,
+    walked,
+)
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
@@ -218,25 +229,6 @@ def held_objects() -> Iterator[None]:
                 gc.set_threshold(*_THRESHOLDS)
 
 
-
-def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
-           after: Callable[[int], int | None], *, coarsest: int | None = None) -> int | None:
-    """Start at the saved or forecast split and follow each measured miss up the ladder.
-
-    A fit can expose a coarser fit because XLA reschedules each shape. Descend to the first
-    measured miss or the start's lower bound. A jump from another rung has no measured lower
-    bound on this rung and sets `coarsest` to zero.
-    """
-    index, missed = first, (first if coarsest is None else coarsest) - 1
-    while index is not None:
-        if fits(candidates[index]):
-            while index - 1 > missed and fits(candidates[index - 1]):
-                index -= 1
-            return candidates[index]
-        missed, index = index, after(index)
-    return None
-
-
 SEARCHED = "the step's search compiled %s at a split of %d (%d rows a microbatch) in %.0f s: %s"
 """What the search logs of each compile as it judges it (`FitSearch.fits_here`): the rung, the split, its
 microbatch's rows, the compile's seconds and its `Probe` (a search stopped before its end said nothing of
@@ -273,6 +265,8 @@ class Probe:
     """The separate optimizer commit's headroom. Both it and the step must fit."""
     prepare: int | None = None
     """The batch preparation's headroom (`Candidate.prepare`), compiled where its step fit. Both must fit."""
+    copies: int = 0
+    """The most a release of its narrow copies could free (`Candidate.most_freed`)."""
     weight_gathers: Mapping[str, float] | None = None
     """Weight bytes gathered per microbatch by phase on the offline frontier."""
 
@@ -317,7 +311,8 @@ class Probe:
         beside = None if stats is None else placed_beside(stats, held)
         return cls(split, rows_of(candidate.micro), rung, fit, headroom,
                    None if stats is None else stats.temp, None if stats is None else stats.argument,
-                   beside=beside, weight_gathers=gathers, stopped=stats is not None and stats.stopped)
+                   beside=beside, copies=candidate.most_freed, weight_gathers=gathers,
+                   stopped=stats is not None and stats.stopped)
 
     def regathered(self) -> float | None:
         """The bytes its backward gathers of the step's weights (`weight_gathers`), None where none were read
@@ -384,8 +379,8 @@ class PlanRefused(RuntimeError):
         # What its jump read off the start's schedule, or why it read none (`FitSearch.jump`).
         self.jump = dict(jump or {})
         # The splits the search asked of each rung, and whether a rung it measured has a lighter form it did
-        # not (its Newton-Schulz stacks parted, its narrow copies dropped), which a search on more room may
-        # reach (`FitSearch.unmeasured_lighter`, `dew.training.compiler.StepCompiler.refuse_unplaced`).
+        # not (its Newton-Schulz stacks parted), which a search on more room may reach
+        # (`FitSearch.unmeasured_lighter`, `dew.training.compiler.StepCompiler.refuse_unplaced`).
         self.candidates, self.variants = tuple(candidates), variants
         # Whether the search began at a rung a record or a resumed checkpoint named (`StepCompiler._planned`).
         self.recorded_start = False
@@ -404,6 +399,12 @@ class PlanRefused(RuntimeError):
                      "(Layout(host=('opt_state',))), keep narrower optimizer state, or spread it over more "
                      "devices.")
         super().__init__(unplanned(self.probes) + said)
+
+    def releasable(self, probe: Probe) -> int:
+        """The most `probe`'s rung could free without its narrow copies (`Probe.copies`), where the search
+        compiled no such form of it; 0 where it did, whose own miss says what it freed."""
+        released = json.dumps({**probe.rung, "narrow": False}, sort_keys=True)
+        return 0 if any(each.rung_key == released for each in self.probes) else probe.copies
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1715,15 +1716,22 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                       parted: Parted) -> int:
         """The split a jump to the place priced closest where none cleared (`Jump.closest`) fits at: the
         start's stacks parted first where its miss reads that clearing it, which no schedule prices and which
-        recomputes nothing; then that place, its parting fed that place's own miss, and that place at each
-        other options setting the ladder holds (`Jump.defaults`), each once at the split it was priced at
-        (row 19658: their walks compiled finer splits, which the price had read); a miss of all refuses
+        recomputes nothing; then that place, its parting fed that place's own miss, that place without its
+        narrow copies where they hold what it missed by (`release_covers`), and that place at each other
+        options setting the ladder holds (`Jump.defaults`), each once at the split it was priced at (row
+        19658: their walks compiled finer splits, which the price had read); a miss of all refuses
         (`_NoneFits`; row 19659: a Muon run its parting cleared refused): compiles measured them, where a
         refusal on the price alone would refuse whenever the price erred (row 19633)."""
         if (split := parted(start)) is not None:
             return split
         if (split := self.asked_jump(jump, candidates, named, ask)
                 or parted(jump.rung, jump.first, once=True)) is not None:
+            return split
+        # Priced as freeing the update's casts alone, a release measured to free more (4.5 of a 4B step's
+        # 7.0 GiB): the place that misses by less than the copies hold is asked without them.
+        release = dataclasses.replace(jump.rung, narrow=False)
+        if release not in self.asked and self.release_covers(named[self.asked.index(jump.rung)]) and (
+                split := self.asked_jump(jump._replace(rung=release), candidates, named, ask)) is not None:
             return split
         twins: list[JSON] = []
         for place in jump.defaults:
@@ -1999,11 +2007,20 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.unproven.append(release)
         return deferred
 
+    def release_covers(self, rung: str) -> bool:
+        """Whether releasing `rung`'s narrow copies could clear a miss of it, on every process: the most a
+        release could free there (`Probe.copies`) covers what it missed by."""
+        return all(self.gather(any(probe.rung_key == rung and not probe.fits and probe.headroom is not None
+                                   and 0 < -probe.headroom <= probe.copies for probe in self.probes)))
+
     def unproven_asked(self, ask: Ask, parted: Parted) -> int | None:
-        """The split the first release deferred (`unproven`) fits at, each asked last, once (row 20352)."""
-        return next((split for release in self.unproven if release not in self.asked and (split := ask(
-            release, "no other rung fits the devices; compiling it again without its narrow copies (%s)")
-            or parted(release)) is not None), None)
+        """The split the first release deferred (`unproven`) fits at, each asked last, once (row 20352),
+        where its copies hold what the rung keeping them missed by (`release_covers`)."""
+        return next((split for release in self.unproven if release not in self.asked
+                     and self.release_covers(json.dumps(self.stated_place(dataclasses.replace(
+                         release, narrow=True)), sort_keys=True))
+                     and (split := ask(release, "no other rung fits the devices; compiling it again without "
+                                       "its narrow copies (%s)") or parted(release)) is not None), None)
 
     def without_copies(self, start: Rung, named: list[str], ask: Callable[[Rung, str], int | None],
                        parted: Parted) -> tuple[int | None, bool]:
@@ -2102,19 +2119,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def unmeasured_lighter(self) -> bool:
         """Whether a rung the search measured has a lighter form a search on more room may reach that it did
-        not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies where
-        the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever another
-        rung measured."""
+        not measure, at any split it asked (`PlanRefused.variants`): with its joined Newton-Schulz stacks
+        parted, each rung's own whatever another rung measured. Its form without its narrow copies is no such
+        form: what it could free is bound without its compile (`PlanRefused.releasable`)."""
         measured = {probe.rung_key for probe in self.probes}
-        copies = any(candidate.copies for candidate in self.lowered.values())
         parts = self.parting is not None and (self.parting.estimate > 0 or self.parting.futile)
-        for probe in self.probes:
-            lighter = [*([{**probe.rung, "narrow": False}] if copies and probe.rung.get("narrow") else []),
-                       *([{**probe.rung, "ns_group": 1}] if parts and probe.rung.get("ns_group") != 1
-                         else [])]
-            if any(json.dumps(rung, sort_keys=True) not in measured for rung in lighter):
-                return True
-        return False
+        return parts and any(json.dumps({**probe.rung, "ns_group": 1}, sort_keys=True) not in measured
+                             for probe in self.probes if probe.rung.get("ns_group") != 1)
 
     def parted(self, rung: Rung, parting: Parting, named: list[str], ask: Callable[..., int | None],
                asked_at: int, first: int = 0, *, once: bool = False) -> int | None:

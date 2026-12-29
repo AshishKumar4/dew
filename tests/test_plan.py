@@ -93,6 +93,84 @@ def test_a_plan_no_rung_compiled_for_says_what_its_last_compile_refused(monkeypa
     assert probes[-1].refusal in str(refused.value)
 
 
+def test_a_walk_past_a_fit_asks_the_coarsest_split_first():
+    """A step that fits at the finest split is asked next at the coarsest, whose fit ends the walk: a 4B step
+    that fit at 4 compiled at 2 before the 1 it ran at. Past the coarsest's miss it descends from the fit, so
+    it settles at the coarsest split that fits, each asked once."""
+    from dew.training.planning import walked
+
+    def asked(coarsest_fit: int) -> tuple[int | None, list[int]]:
+        seen: list[int] = []
+
+        def fits(split: int) -> bool:
+            seen.append(split)
+            return split >= coarsest_fit
+
+        return walked((1, 2, 4, 8), 3, fits, lambda index: None, coarsest=0), seen
+
+    assert asked(1) == (1, [8, 1])
+    assert asked(2) == (2, [8, 1, 4, 2])
+    assert asked(4) == (4, [8, 1, 4, 2])
+    assert asked(8) == (8, [8, 1, 4])
+
+
+@pytest.mark.parametrize("held", [7, 1], ids=["covering", "too-few"])
+def test_the_closest_place_is_asked_without_its_copies_where_they_hold_what_it_missed_by(held):
+    """A start short of far more than its narrow copies hold, whose closest place misses by a little: that
+    place is asked without its copies where a release could free the miss, and its start never is, no release
+    clearing it. A 4B step 389 GiB short at no recomputation missed by 4.1 GiB at full, its copies holding
+    7.0: only the start was asked without them, twice, and the run moved its optimizer state to the host."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.training.memory import MemoryMiss
+    from dew.training.planning import FitSearch, Jump, PlanRefused, Probe
+
+    class Stated(FitSearch):
+        """A search whose compiles' verdicts are stated: the start short by 389, full recomputation by 4 with
+        its copies and fitting without them, each rung's copies freeing at most `held`."""
+
+        compiled: list[tuple[int, bool, bool]]
+
+        def fits_here(self, split: int) -> bool:
+            rung = self.rung_now()
+            full, narrow = rung.modules != start.modules, rung.narrow
+            self.compiled.append((split, full, narrow))
+            headroom = 1 if full and not narrow else -4 if full else -389
+            self.probes.append(Probe(split, 4 // split, self.current(), headroom > 0, headroom, 0, 0,
+                                     copies=held if narrow else 0))
+            if headroom < 0:
+                self.misses[(self.rung(), split)] = MemoryMiss(1, 1, -headroom)
+                return False
+            self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None, None)
+            return True
+
+        def kept(self, place, candidate, room, ratio):
+            return []
+
+        def gathered_beside(self, place, split: int) -> int:
+            return split
+
+        def jumped(self, *_):
+            full = dataclasses.replace(start, modules=(model.clone(remat=REMAT_POLICIES["full"]),))
+            self.unproven, self.jump = [dataclasses.replace(start, narrow=False)], {"jumped": True}
+            return Jump(full, 2, 385, 389, 0, closest=True, defaults=())
+
+    trainer = lm(policy="auto")
+    search = Stated(lambda *args, **kwargs: pytest.fail("a stated search lowers nothing"), lambda _: None,
+                    trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=True, ns_group=None,
+                    base=None, resumed=None)
+    search.compiled, start = [], search.rung_now()
+    (model,) = start.modules
+    if held > 4:
+        planned, _ = search.admitted([1, 2, 4], 0)
+        assert planned.split == 1 and not planned.at.narrow and planned.at.modules != start.modules
+        assert search.compiled == [(1, False, True), (4, True, True), (4, True, False), (1, True, False)]
+    else:
+        with pytest.raises(PlanRefused) as refused:
+            search.admitted([1, 2, 4], 0)
+        assert search.compiled == [(1, False, True), (4, True, True)]
+        assert [refused.value.releasable(probe) for probe in refused.value.probes] == [held, held]
+
+
 def test_every_process_keeps_or_drops_the_narrow_copies_together():
     """A rank that sees no saving keeps the copies for the entire pool."""
     from types import SimpleNamespace
