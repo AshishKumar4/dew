@@ -957,16 +957,16 @@ def _check_prepare_code_pretrace_and_streaming(
     streamed host-master `split` preparation."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.kernels import generation
-    from dew.telemetry.instrumentation import StepFlops
+    from dew.telemetry.instrumentation import StepFlops, roofline
     from dew.training import (
         Layout,
         Trainer,
         TrainerAdvanced,
         compiler as compiler_mod,
         memory as memory_mod,
-        planning as planning_mod,
         streaming as streaming_mod,
     )
+    from dew.training.repricing import update_seconds
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
     from dew.training.startup import Startup
@@ -994,12 +994,15 @@ def _check_prepare_code_pretrace_and_streaming(
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     prep_lowered = planned.prepare.lowered
     assert planned.candidate.program is not None and prep_lowered is not None
+    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`).
+    cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered, commit=None)
+    step, prep = (roofline(lowered, h100, planned.candidate.share)
+                  for lowered in (planned.candidate.program, prep_lowered))
+    assert step is not None and prep is not None and prep > 0
+    assert update_seconds(cand_with_prep, 2, h100) == pytest.approx(2 * step + prep)
+    unprepared = dataclasses.replace(cand_with_prep, prepare=None)
+    assert update_seconds(unprepared, 2, h100) == pytest.approx(2 * step)
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(planning_mod, "roofline",
-                   lambda lowered, _t, _s: 0.25 if lowered is prep_lowered else 1.0)
-        cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered)
-        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == 3.25
-        assert planning_mod.update_seconds(dataclasses.replace(cand_with_prep, prepare=None), 2, h100) == 3.0
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
                    else StepFlops(100.0, 100.0))
