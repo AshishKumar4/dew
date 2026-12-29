@@ -1510,7 +1510,10 @@ def _token_axes(x: jax.Array) -> set[str]:
 
 def _tokens_without(x: jax.Array, axes: set[str]) -> jax.Array:
     """`x` `[B, S, ...]` with its positions on none of the mesh `axes` (`mesh.kept_axes`), every other
-    placement as it was."""
+    placement as it was; itself where they split none of its positions (a value placed on no mesh, or
+    replicated, beside queries and keys an Explicit mesh splits)."""
+    if not _token_axes(x) & axes:
+        return x
     placed = explicit_placement(jax.typeof(x))
     entries = list(spec_partitions(placed.spec, x.ndim))
     position = jax.sharding.PartitionSpec(entries[1])

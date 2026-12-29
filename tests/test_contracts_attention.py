@@ -149,13 +149,14 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
 
 
 @pytest.mark.mesh(devices=4)
-def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keeps_their_rows_on_it():
+@pytest.mark.parametrize("values", ["placed as the keys", "on no mesh"])
+def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keeps_their_rows_on_it(values):
     """An attention call on an Explicit mesh of a sequence axis of one device, a data axis of two and a
-    tensor axis of two, its queries' positions split over all three and its keys' and values' over the
-    sequence and tensor axes: the tensor axis, which their logits would hold twice, comes off both, and the
-    data axis, which the queries alone split, stays on them, each device taking its own queries' rows; it
-    computes what the call off any mesh does, bit for bit, its output split over the data axis as its
-    queries are."""
+    tensor axis of two, its queries' positions split over all three and its keys' over the sequence and
+    tensor axes, its values placed as the keys or on no mesh (a jit's closure's): the tensor axis, which
+    their logits would hold twice, comes off both, and the data axis, which the queries alone split, stays
+    on them, each device taking its own queries' rows, a value placed nowhere as it is; it computes what the
+    call off any mesh does, bit for bit, its output split over the data axis as its queries are."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(21065)
@@ -172,8 +173,12 @@ def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keep
     queries = NamedSharding(mesh, PartitionSpec(None, ("sequence", "data", "tensor")))
     keys = NamedSharding(mesh, PartitionSpec(None, ("sequence", "tensor")))
     with jax.set_mesh(mesh):
-        found = jax.jit(attended)(jax.device_put(query, queries), jax.device_put(key, keys),
-                                  jax.device_put(value, keys), jax.device_put(segments, keys))
+        if values == "on no mesh":
+            found = jax.jit(lambda query, key, segments: attended(query, key, value, segments))(
+                jax.device_put(query, queries), jax.device_put(key, keys), jax.device_put(segments, keys))
+        else:
+            found = jax.jit(attended)(jax.device_put(query, queries), jax.device_put(key, keys),
+                                      jax.device_put(value, keys), jax.device_put(segments, keys))
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
     assert found.sharding.spec[1] == "data", found.sharding
 
