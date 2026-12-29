@@ -120,6 +120,31 @@ def test_an_attention_over_a_sequence_axis_of_one_device_computes_its_sequences_
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_cached_calls_slots_over_rows_an_explicit_mesh_splits_are_each_rows_own():
+    """The slots a cached call's tokens are stored at (`inputs.fork_slots`), its rows' validity split over an
+    Explicit mesh's data axis of two: each row's count before its first slot is placed as its tokens are,
+    so the slots compute as off any mesh, split as the rows are."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.layout import coordinates
+    from dew.nn.inputs import AttentionMetadata, fork_slots
+
+    valid = jnp.asarray([[1, 1, 0, 1, 1, 0], [0, 1, 1, 1, 0, 1]], bool)
+    first = jnp.asarray([3, 7], jnp.int32)
+
+    def slots(valid, first):
+        return fork_slots(AttentionMetadata(coordinates=coordinates(valid=valid)), 2, 6, first)
+
+    alone = jax.jit(slots)(valid, first)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh):
+        found = jax.jit(slots)(jax.device_put(valid, NamedSharding(mesh, PartitionSpec("data"))),
+                               jax.device_put(first, NamedSharding(mesh, PartitionSpec("data"))))
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(alone), strict=True)
+    assert found.sharding.spec[0] == "data", found.sharding
+
+
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("validity", ["every row's", "each head's"])
 def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity_whole(validity):
     """An attention call whose queries' and keys' positions an Explicit mesh splits over its sequence axis of
