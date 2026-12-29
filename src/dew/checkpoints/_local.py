@@ -99,7 +99,7 @@ def held(checkpoints: Checkpoints) -> dict[int, frozenset[Copy]]:
         return [json_value([step, custom.get("order", 0), custom.get("save")], "a local save")
                 for step, custom in records.items()]
 
-    _, told = agreed_values("this process's local saves", own, lambda copies: copies)
+    _, told = agreed_values("this process's local steps", own, lambda copies: copies)
     return by_rank([frozenset(listed(copies, "a process's local saves", read=Copy.told,
                                      what="a list of saves")) for copies in told])
 
