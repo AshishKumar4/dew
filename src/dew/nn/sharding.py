@@ -2087,8 +2087,7 @@ class ExpertBox(nn.LogicallyPartitioned):
     parameter's, and the dispatch its mixture states (`expert_routes.EXPERT_DISPATCHES`), which decides with
     the bank's placement whether a step exchanges its experts' rows or gathers the bank whole
     (`expert_routes.exchange_axes`), so a run's memory and its placement read the decision the dispatch
-    takes (row 19577). Unboxed
-    as every box is (`dew.batch.unboxed`, `nn.unbox`): its value alone."""
+    takes (row 19577). Unboxed as every box is (`dew.batch.unboxed`, `nn.unbox`): its value alone."""
 
     dispatch: str = struct.field(default="auto", pytree_node=False)
 
@@ -2206,19 +2205,27 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
           ) -> Iterator[None]:
     """Read `table`'s boxed axes ahead of the suffix table while the block runs, and the expert banks'
     `dispatches` (`declared_dispatch`) where given, else those bound already. The facts read within reach
-    every enclosing recording but the block's own answers, each read of the tables it binds (`boxed_at`'s
-    and `current_boxes`', `dispatched_at`'s and `current_dispatches`' where it binds dispatches), which its
-    tables give, not the context around it: recorded, a trace reading a parameter's axes under its caller's
-    table and again within its own block kept the block's answer alone, and held where the caller's table
-    boxed the parameter as the block did (`dew.nn.kernels.generation.chosen`'s, alike). A table made from
-    the one bound (`current_boxes`, `current_dispatches`) is read where it is made. Each table is bound in a
-    context of JAX's (`dew._cache.BOXED`, `dew._cache.DISPATCHED`), which its caches, a rule's carried
-    context (`dew._cache.captured`) and a worker's shipped launch hold by its digest; an axes-only block
-    inherits dispatches."""
+    every enclosing recording but the block's own answers, each read of a table it binds, which its tables
+    give, not the context around it: recorded, a trace reading a parameter's axes under its caller's table
+    and again within its own block kept the block's answer alone, and held where the caller's table boxed the
+    parameter as the block did. A table made from the one bound (`also_boxed`) is read where it is made. Each
+    is bound in a context of JAX's (`dew._cache.BOXED`, `dew._cache.DISPATCHED`), which its caches, a rule's
+    carried context (`dew._cache.captured`) and a worker's shipped launch hold by its digest."""
     with (_facts.answering(boxed_at, current_boxes, dispatched_at, current_dispatches),
           _cache.BOXED(_cache.Bound(table)),
           contextlib.nullcontext() if dispatches is None else _cache.DISPATCHED(_cache.Bound(dispatches))):
         yield
+
+
+def also_boxed(axes: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] | None = None
+               ) -> contextlib.AbstractContextManager[None]:
+    """`axes`, and the expert banks' `dispatches`, read ahead of the tables bound while the block runs
+    (`boxed`). With none, the tables stay bound as they are: a trace within records each entry it reads of
+    them, never a table whole."""
+    if not axes and not dispatches:
+        return contextlib.nullcontext()
+    return boxed({**current_boxes(), **axes},
+                 {**current_dispatches(), **dispatches} if dispatches else None)
 
 
 ADAPTER_RANK = "adapter_rank"
