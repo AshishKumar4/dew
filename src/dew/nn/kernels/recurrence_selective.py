@@ -246,7 +246,60 @@ def _plan(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> P:
     return channel_plan(x, dt, *named)
 
 
-x.tree.map(lambda a: a.reshape(-1, rows, *a.shape[1:]), inputs)
+def _forks(forked: Forked, length: int) -> jax.Array:
+    """A forked call's forks table as Rime's walk reads it (`WalkSlots`), `[B, S, 2]` int32: each token's
+    table slot loaded and held slot stored (`Forked.tokens`)."""
+    loads, stores, _ = forked.tokens(length)
+    return jnp.stack([loads, stores], axis=-1).astype(jnp.int32)
+
+
+def _rime_scan(x, dt, A, B, C, D, state, bias, starts, forked, walk: _rime_rows.ChannelWalk, *,
+               portable: Callable):
+    """`selective_scan` on Rime's walk, its reverse Rime's backward walk (`rime.selective_scan_bwd`) from the
+    forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `A` `[D,
+    N]`, `D` and `bias` `[D]` fp32 (`bias` None, an unbiased step), `state` `[B, D, N]` fp32, `starts` `[B,
+    S]` int32 or None. Training uses the reverse group's span to save entering states, while inference
+    plans the whole shard. Rates, skip and bias gradients sum every row's and span's contribution.
+    A forked call's (`forked`, `Forked`) `state` is
+    its given states `[B, S', D, N]`, its walk one span a row through its forks table (`_forks`), whose slots
+    hold their states a row of channels each (`[B, S', N, D]`): the binder keeps the forward's held states,
+    and the backward returns the given states' gradient in the state's."""
+    group = walk.reverse_group(x.nbytes + dt.nbytes)
+    rows, span_tokens = group.shape[0], group.span()
+
+    def tabled(state, forked):
+        return state if forked is None else jnp.swapaxes(state, -1, -2)
+
+    def launched(x, dt, A, B, C, D, state, bias, starts, forked, *, stride=span_tokens):
+        forks = None if forked is None else _forks(forked, x.shape[1])
+        out, final, *kept = _rime_composites.selective_scan(x, dt, A, B, C, D, tabled(state, forked), bias,
+                                                            starts, forks, span_tokens=stride,
+                                                            held=0 if forked is None else forked.held)
+        return (out, final), (kept[0] if kept else None)
+
+    def value(*operands):
+        return launched(*operands, stride=walk.span())[0]
+
+    def pulled(kept, operands, cotangents, live):
+        # The walk's cotangents of the live leaves (`live`, of the operands' leaves: the starts and the forks,
+        # integers, never are; an unbiased call has no bias leaf). The held states' gradient, the walk's own
+        # sums, is no operand's.
+        x, dt, A, B, C, D, state, bias, starts, forked = operands
+        dy, dfinal = cotangents
+        forks = None if forked is None else _forks(forked, x.shape[1])
+        entering, held = (kept, None) if forked is None else (tabled(state, forked), kept)
+
+        def reverse(group):
+            x, dt, B, C, entering, dy, dfinal, starts, forks, held = group
+            return _rime_composites.selective_scan_bwd(
+                x, dt, A, B, C, D, entering, dy, dfinal, bias, starts, forks, held, span_tokens=span_tokens)
+
+        inputs = (x, dt, B, C, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32),
+                  starts, forks, held)
+        if rows == x.shape[0]:
+            gradients = reverse(inputs)
+        else:
+            grouped = jax.tree.map(lambda a: a.reshape(-1, rows, *a.shape[1:]), inputs)
             gradients = jax.tree.map(lambda a: a.reshape(-1, *a.shape[2:]), jax.lax.map(reverse, grouped))
         dx, ddt, dA, dB, dC, dD, dstate, *rest = gradients
         dstate = tabled(dstate, forked)
