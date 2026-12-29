@@ -149,12 +149,12 @@ def test_a_run_whose_groups_each_pool_a_window_takes_its_step_when_resumed(ran, 
     assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
 
 
-def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(ran, tmp_path):
+def test_a_run_over_two_phases_takes_each_phases_step_and_one_its_cache_served(ran, tmp_path):
     """A run over two phases of batches of one shape, started afresh: each phase finds the step its own trace
     left, where the two went by one name and the first phase traced again. Where JAX's cache holds the run's
-    executables and its kept steps are gone, the second phase's step, loaded on the thread that plans it as
-    the first phase runs, is none the loop built, and the loop keeps none, as a CPU's serializes without its
-    kernels once loaded: the run resumed in that phase took one whose first call failed (row 19776)."""
+    executables and its kept steps are gone, the second phase's step, loaded from that cache on the thread
+    that plans it as the first phase runs, is kept as one the run built is: the run resumed in that phase
+    takes it, tracing none, and runs it (row 19776: a step kept so failed its first call)."""
     phased = functools.partial(ran, accumulation=1, phased=True)
     phased("built", 4)
     built = checkpointed(tmp_path / "built")
@@ -164,8 +164,7 @@ def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(r
         for held in (tmp_path / "kept").glob(f"dew-{kind}-*"):
             held.unlink()
     phased("loaded", 4)
-    (resumed,) = phased("loaded", 6)
-    assert not resumed["missed"], resumed["missed"]
+    assert_taken(*phased("loaded", 6))
 
 
 def test_a_cpu_step_that_sorts_is_kept_before_it_first_runs_and_its_next_process_takes_it(ran):
