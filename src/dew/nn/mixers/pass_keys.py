@@ -392,13 +392,21 @@ def windowed(seen: jax.Array, prior: jax.Array, width: int, real: jax.Array | No
     return jnp.concatenate([early, in_window(visible, width)], axis=-1)
 
 
-def in_window(visible: jax.Array, width: int) -> jax.Array:
-    """Of the keys each query sees `visible` `[..., Q, K]` (its own and earlier, in their places' order),
-    those of its window: the last `width + 1` it sees, each key's count of the keys the query sees from it
-    to its own at most `width + 1`. A later pass's one rule for its own keys, counted over what its query
-    sees whatever a caller's mask, runs or forks hide (`windowed`; over a cache, `cached`)."""
-    ahead = jnp.flip(jnp.cumsum(jnp.flip(visible, -1), -1, dtype=jnp.int32), -1)
-    return visible & (ahead <= width + 1)
+def in_window(visible: jax.Array, width: int, ring: jax.Array | None = None) -> jax.Array:
+    """Of the keys each query sees `visible` `[..., Q, M]`, those of its window: the last `width + 1` it
+    sees, each key's count of the keys the query sees from its place to its own at most `width + 1`. A later
+    pass's one rule for its own keys, counted over what its query sees whatever a caller's mask, runs or forks
+    hide: an uncached call's over its own keys in their places' order (`windowed`), a cached call's over its
+    ring's keys at the places `ring` `[B, R]` states, in any order, then its own in order (`cached`). A
+    ring key's count is the call's keys it sees and the ring's at its place or later."""
+    held = 0 if ring is None else ring.shape[-1]
+    later = jnp.flip(jnp.cumsum(jnp.flip(visible[..., held:], -1), -1, dtype=jnp.int32), -1)
+    counts = later
+    if ring is not None:
+        after = (ring[:, None, :] >= ring[:, :, None]).astype(jnp.int32)
+        early = jnp.einsum("bhqi,bji->bhqj", visible[..., :held].astype(jnp.int32), after) + later[..., :1]
+        counts = jnp.concatenate([early, later], axis=-1)
+    return visible & (counts <= width + 1)
 
 
 def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | OwnWindow | None,
@@ -449,10 +457,11 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     each at its place. A key of its own is the first pass's at the same place, of the same token, so it lies
     where that one does to every query (its document, groups), its window aside. `own` holds the call's keys
     and its ring's, its row's last `width + 1` places before the call: every key of a window whose query sees
-    each of those (a step, a chunk, a padding hole, a document's start, a caller's mask over the call's own
-    tokens, a tree's forks). A caller's visibility over its cache's slots (`stated`: a pairwise mask, runs or
-    key validity) may hide some of them, its window then reaching places the ring no longer holds: refused
-    where the caller's program is checked (`checkify.debug_check`, as Dew's generation and serving run). A
+    each of those (a step, a chunk, a padding hole, a document's start, a tree's forks, none of which states
+    a visibility over the cache's slots). A caller's visibility over those slots (`stated`: a pairwise mask,
+    runs or key validity) may hide some of them, its window then reaching places the ring no longer holds:
+    its call is a checked one (`checkify.check`, the contract `CausalTransformer.__call__` states, as Dew's
+    generation and serving run), refused where a window reaches such a place, on par wherever it does not. A
     step's query keeps its first pass's store's cursor and reads its own keys as the softmax's state before
     that store's first key (`carried`): its decode reads the store where it lies, the two sources apart
     (`_attended`'s plain step); any other call reads both laid one after the other."""
@@ -460,15 +469,15 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     asked = own.places[:, -queries:]
     # The first pass's keys of the query's causal prefix alone, whatever later keys its blocks show it.
     seen = _seen(masking)[0] & (jnp.arange(keys) <= asked[..., None])[:, None]
-    window = in_window(seen, width)
     at = jnp.clip(own.places, 0, keys - 1)
-    mine = jnp.take_along_axis(window, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
-                               axis=-1) & (own.places >= 0)[:, None, None, :]
+    visible = jnp.take_along_axis(seen, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
+                                  axis=-1) & (own.places >= 0)[:, None, None, :]
+    # A call's own keys hold one run of places, the ring's last `width + 1` before the call's, so a held key's
+    # count never passes a place they lack: counted over them alone, a step reads its window's keys and the
+    # call's, never the store's length.
+    mine = in_window(visible, width, own.places[:, :own.places.shape[1] - queries])
     if stated:
-        # Each held place is one slot (the ring's before the call's), so a window wholly held counts as many
-        # keys of its own as slots.
-        held = jnp.all(jnp.sum(window, -1) == jnp.sum(mine, -1))
-        checkify.debug_check(held, WINDOW_EVICTED.format(width + 1))
+        checkify.check(jnp.all(_held(seen, mine, own.places, width)), WINDOW_EVICTED.format(width + 1))
     places = jnp.broadcast_to(masking.key_places, (rows, keys))
     key = jnp.concatenate([masking.key, own.keys], axis=-3)
     laid = _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
@@ -478,6 +487,15 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     if queries > 1 or masking.mask is not masking.cursor:
         return laid
     return laid._replace(carried=carried(masking.query, own, mine, softcap))
+
+
+def _held(seen: jax.Array, mine: jax.Array, places: jax.Array, width: int) -> jax.Array:
+    """Whether each query's window of its own keys is wholly held `[B, H or 1, Q]`: it sees `width + 1` of
+    its held keys (`mine`), or no slot of the store older than they are (`seen`, the store's `[B, H or 1, Q,
+    K]`), its window then reaching no place the ring has dropped."""
+    lowest = jnp.min(jnp.where(places >= 0, places, seen.shape[-1]), axis=-1)
+    older = jnp.any(seen & (jnp.arange(seen.shape[-1]) < lowest[:, None])[:, None, None, :], axis=-1)
+    return (jnp.sum(mine, axis=-1) >= width + 1) | ~older
 
 
 WINDOW_EVICTED = ("a later pass's cached call reads its own keys of its window from a ring of its row's "

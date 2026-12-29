@@ -39,12 +39,14 @@ def _looped(window: int, **fields):
     return tiny(dtype="float32", loop=Loop(3, step_norm=False, pass_kv_window=window), **fields)
 
 
-def _calls(model, calls, *, sliced=None, **whole):
+def _calls(model, calls, *, sliced=None, checked=False, **whole):
     """`model`'s cached calls over a row's tokens, each `(lo, hi)` its tokens `lo` to `hi` after the call
     before (`decode_steps`), their logits joined along the sequence: `sliced` the call's inputs over the
     whole row (`attention_mask`, `block_groups`), each call its own of them, and `whole` those every call
-    takes as they are (a cache's key validity over its slots, a row's count of passes)."""
-    made, step = decode_steps(model)
+    takes as they are (a cache's key validity over its slots, a row's count of passes); each step a checked
+    call where `checked` (`_thrown`)."""
+    made, step = decode_steps(model, compiled=lambda fn, **_: fn)
+    made, step = jax.jit(made, static_argnums=1), _thrown(step) if checked else jax.jit(step)
 
     def run(variables, ids):
         cache, outputs = made(variables, ids.shape[0]), []
@@ -182,6 +184,21 @@ HIDDEN = {"one call": ([(0, 6)], ((5, 4),)),
 places before each call, so every key a window counts is held."""
 
 
+def _thrown(fn):
+    """`fn` compiled as a checked call (`checkify.checkify`, its user checks), its error thrown on the host:
+    how Dew's generation and serving run a call stating its visibility over a cache's slots."""
+    from jax.experimental import checkify
+
+    checked = jax.jit(checkify.checkify(fn, errors=checkify.user_checks))
+
+    def run(*args, **kwargs):
+        error, out = checked(*args, **kwargs)
+        error.throw()
+        return out
+
+    return run
+
+
 def _hiding(hidden) -> jax.Array:
     """The causal mask `[ROWS, max_seq_len, max_seq_len]` over a row's places, its `hidden` pairs hidden."""
     places = TINY_DECODER["max_seq_len"]
@@ -193,13 +210,14 @@ def _hiding(hidden) -> jax.Array:
 
 @pytest.mark.parametrize("case", list(HIDDEN))
 def test_a_later_passs_cached_window_counts_the_keys_a_callers_mask_shows(case):
-    """A cached later pass under a caller's mask that hides a key from a query (`HIDDEN`): its own keys of
-    its window are the last two the query sees, its window reaching past the hidden one as its uncached
-    call's does (`pass_keys.in_window`), never the last two places: each call's logits on par with its
-    uncached forward's under the same mask (check 1)."""
+    """A cached later pass under a caller's mask that hides a key from a query (`HIDDEN`), its calls checked
+    (`_thrown`, the contract a mask over a cache's slots takes): its own keys of its window are the last two
+    the query sees, its window reaching past the hidden one as its uncached call's does
+    (`pass_keys.in_window`), never the last two places: each call's logits on par with its uncached
+    forward's under the same mask (check 1), no call refused."""
     calls, hidden = HIDDEN[case]
     looped, mask = _looped(1), _hiding(hidden)
-    cached = _calls(looped, calls, sliced={"attention_pairwise_mask": mask})
+    cached = _calls(looped, calls, sliced={"attention_pairwise_mask": mask}, checked=True)
 
     def uncached(model):
         forward = jax.jit(model.apply)
@@ -215,8 +233,10 @@ def test_a_later_passs_cached_window_counts_the_keys_a_callers_mask_shows(case):
 def test_a_later_passs_cached_window_reaching_past_its_ring_is_refused():
     """A cached later pass whose second call's caller mask hides from its query the last two keys of the
     call before (`attention_pairwise_mask` over the cache's slots): the query's window of two reaches a place
-    the ring of two no longer holds, its checked program refused naming it (`pass_keys.WINDOW_EVICTED`);
-    hiding one of them, the window held, nothing is refused."""
+    the ring of two no longer holds, its checked call refused naming it (`pass_keys.WINDOW_EVICTED`);
+    hiding one of them, the window held, nothing is refused. Unchecked (plain `jax.jit`), a call stating a
+    mask over the cache's slots does not compile, held or not, where the same call stating none does: no
+    window it cannot hold is read as one it holds."""
     from jax.experimental import checkify
 
     from dew.nn.mixers.pass_keys import WINDOW_EVICTED
@@ -225,16 +245,20 @@ def test_a_later_passs_cached_window_reaching_past_its_ring_is_refused():
     made, step = decode_steps(looped, compiled=lambda fn, **_: fn)
     variables, ids = model_draw(looped, (ROWS, 5), VOCAB)(0)
     checked = jax.jit(checkify.checkify(step, errors=checkify.user_checks))
+    cache = jax.jit(made, static_argnums=1)(variables, ROWS)
 
     def refused(hidden) -> str | None:
         mask = _hiding(hidden)
-        cache = made(variables, ROWS)
-        _, (_, cache) = checked(variables, cache, ids[:, :4], attention_pairwise_mask=mask[:, :4])
-        error, _ = checked(variables, cache, ids[:, 4:], attention_pairwise_mask=mask[:, 4:5])
+        _, (_, held) = checked(variables, cache, ids[:, :4], attention_pairwise_mask=mask[:, :4])
+        error, _ = checked(variables, held, ids[:, 4:], attention_pairwise_mask=mask[:, 4:5])
         return error.get()
 
     assert refused(((4, 3),)) is None
     assert WINDOW_EVICTED.format(2) in (refused(((4, 3), (4, 2))) or ""), refused(((4, 3), (4, 2)))
+    jax.jit(step)(variables, cache, ids[:, :4])
+    for hidden in (((4, 3),), ((4, 3), (4, 2))):
+        with pytest.raises(ValueError):
+            jax.jit(step)(variables, cache, ids[:, :4], attention_pairwise_mask=_hiding(hidden)[:, :4])
 
 
 SHARED = {"a sharer and its provider in the block": {"num_layers": 2, "kv_shared_layers": (1,)},
@@ -313,14 +337,16 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
     Rime decode its later passes launch from the carried state of their own window's keys
     (`pass_keys.carried`) reads the pool's own pages under its rows' table, and no operation of the step
     makes a cache's rows of keys gathered from the pool, so no later pass reads its first pass's keys
-    through a copy of them. On a host its calls' logits are its uncached forward's, which reads both sources
-    (check 1)."""
+    through a copy of them; nor does any count its own keys of its window over the store's length (no scan
+    of a row's slots, `pass_keys.in_window` over its ring and the call alone). On a host its calls' logits
+    are its uncached forward's, which reads both sources (check 1)."""
     from flax import linen as nn
     from jax.extend.mlir import ir
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
+    from dew.nn.programs import equations
 
     rows, capacity, head_dim = 2, 96, 128
     looped = tiny(dtype="bfloat16", emb_features=1024, num_heads=8, num_kv_heads=2, head_dim=head_dim,
@@ -333,8 +359,12 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
     def step(variables, cache, ids):
         return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
 
+    traced: list = []
     lowered = lowered_for(step, (variables, cache, ids), "sm90",
-                          Expected((("data", 2),), (P(), P(), P("data")), frozenset()))
+                          Expected((("data", 2),), (P(), P(), P("data")), frozenset()), kept=traced)
+    scans = [equation.invars[0].aval.shape for equation in equations(traced[0].jaxpr.jaxpr)
+             if equation.primitive.name.startswith("cum")]
+    assert not [shape for shape in scans if capacity in shape], scans
     # A pool's pages, each of its heads' slots, whichever of its axes its rows split.
     pages = {tuple(leaf.shape[-3:]) for leaf in jax.tree.leaves(cache)
              if leaf.shape[-1] == head_dim and 16 in leaf.shape[-3:-1]}
