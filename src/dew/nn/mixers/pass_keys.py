@@ -397,16 +397,30 @@ def in_window(visible: jax.Array, width: int, ring: jax.Array | None = None) -> 
     sees, each key's count of the keys the query sees from its place to its own at most `width + 1`. A later
     pass's one rule for its own keys, counted over what its query sees whatever a caller's mask, runs or forks
     hide: an uncached call's over its own keys in their places' order (`windowed`), a cached call's over its
-    ring's keys at the places `ring` `[B, R]` states, in any order, then its own in order (`cached`). A
-    ring key's count is the call's keys it sees and the ring's at its place or later."""
-    held = 0 if ring is None else ring.shape[-1]
-    later = jnp.flip(jnp.cumsum(jnp.flip(visible[..., held:], -1), -1, dtype=jnp.int32), -1)
-    counts = later
-    if ring is not None:
-        after = (ring[:, None, :] >= ring[:, :, None]).astype(jnp.int32)
-        early = jnp.einsum("bhqi,bji->bhqj", visible[..., :held].astype(jnp.int32), after) + later[..., :1]
-        counts = jnp.concatenate([early, later], axis=-1)
-    return visible & (counts <= width + 1)
+    ring's keys at the places `ring` `[B, R]` states (`kv_rings.ring_places`: slot `s` its place modulo `R`,
+    the oldest at the slot after the newest) and then its own in order (`cached`). The ring's are laid
+    oldest first for the one count over both, their window laid back in the ring's own order."""
+    if ring is None:
+        return visible & (_counted_back(visible) <= width + 1)
+    size = ring.shape[-1]
+    oldest = (jnp.max(ring, axis=-1) + 1) % size
+    turned = (oldest[:, None] + jnp.arange(size)) % size
+    laid = jnp.concatenate([jnp.take_along_axis(visible[..., :size], _over_queries(turned, visible), axis=-1),
+                            visible[..., size:]], axis=-1)
+    window = laid & (_counted_back(laid) <= width + 1)
+    back = (jnp.arange(size) - oldest[:, None]) % size
+    return jnp.concatenate([jnp.take_along_axis(window[..., :size], _over_queries(back, visible), axis=-1),
+                            window[..., size:]], axis=-1)
+
+
+def _counted_back(visible: jax.Array) -> jax.Array:
+    """Each key's count of the keys its query sees `visible` `[..., M]` from it to the last, in order."""
+    return jnp.flip(jnp.cumsum(jnp.flip(visible, -1), -1, dtype=jnp.int32), -1)
+
+
+def _over_queries(slots: jax.Array, visible: jax.Array) -> jax.Array:
+    """A row's ring slots `slots` `[B, R]` laid over `visible`'s heads and queries `[B, H or 1, Q, R]`."""
+    return jnp.broadcast_to(slots[:, None, None], (*visible.shape[:3], slots.shape[-1]))
 
 
 def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | OwnWindow | None,

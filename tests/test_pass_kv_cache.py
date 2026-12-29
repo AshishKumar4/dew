@@ -160,20 +160,32 @@ def test_a_later_passs_cache_holds_its_windows_places_alone():
     assert all(long[name] > short[name] for name in first), (short, long)
 
 
-def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole():
-    """A row `[1, 0, 1]` (its middle token padding): its last token's own keys of a window of one are its
-    own and the row's first token's, the cache's places counting real tokens alone, as its uncached call's
-    windows count them (`pass_keys.real_tokens`): the last token's logits on par (check 1)."""
-    looped = _looped(1)
-    mask = jnp.asarray([[1, 0, 1]] * ROWS)
-    cached = _calls(looped, [(0, 3)], sliced={"attention_mask": mask})
-    forward = jax.jit(lambda variables, ids, model=looped: model.apply(variables, ids, attention_mask=mask))
-    wide = jax.jit(lambda variables, ids: looped.clone(dtype=jnp.float64).apply(variables, ids,
-                                                                                attention_mask=mask))
-    assert_as_exact(lambda variables, ids: cached(variables, ids)[:, -1],
-                    dew_path(lambda variables, ids: forward(variables, ids)[:, -1]),
-                    model_draw(looped, (ROWS, 3), VOCAB), "a later pass's window across a padding hole",
-                    seeds=FEWEST_SEEDS, truth_fn=lambda variables, ids: wide(variables, ids)[:, -1])
+PADDED = {"one call": ([(0, 3)], (1, 0, 1)),
+          "after its ring wraps": ([(0, 2), (2, 3), (3, 4), (4, 5), (5, 8)], (1, 1, 1, 1, 1, 1, 0, 1))}
+"""Rows of a padding token (0 in their tokens' validity): their calls `(lo, hi)`, and a ring of two slots
+that a token at a time wraps past before the padded call."""
+
+
+@pytest.mark.parametrize("case", list(PADDED))
+def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole(case):
+    """A row holding a padding token: a later real token's own keys of a window of one are its own and the
+    real token before the padding, the cache's places counting real tokens alone, as its uncached call's
+    windows count them (`pass_keys.real_tokens`), its ring laid oldest first however often it wrapped
+    (`pass_keys.in_window`): every real token's logits on par (check 1)."""
+    calls, valid = PADDED[case]
+    looped, mask = _looped(1), jnp.asarray([valid] * ROWS)
+    real = np.flatnonzero(valid)
+    cached = _calls(looped, calls, sliced={"attention_mask": mask})
+
+    def uncached(model):
+        forward = jax.jit(model.apply)
+        return lambda variables, ids: called_outputs(lambda length: forward(
+            variables, ids[:, :length], attention_mask=mask[:, :length]), calls)[:, real]
+
+    assert_as_exact(lambda variables, ids: cached(variables, ids)[:, real], dew_path(uncached(looped)),
+                    model_draw(looped, (ROWS, len(valid)), VOCAB),
+                    f"a later pass's window across a padding hole, {case}", seeds=FEWEST_SEEDS,
+                    truth_fn=uncached(looped.clone(dtype=jnp.float64)))
 
 
 HIDDEN = {"one call": ([(0, 6)], ((5, 4),)),
@@ -359,12 +371,26 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
     def step(variables, cache, ids):
         return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
 
-    traced: list = []
     lowered = lowered_for(step, (variables, cache, ids), "sm90",
-                          Expected((("data", 2),), (P(), P(), P("data")), frozenset()), kept=traced)
-    scans = [equation.invars[0].aval.shape for equation in equations(traced[0].jaxpr.jaxpr)
-             if equation.primitive.name.startswith("cum")]
-    assert not [shape for shape in scans if capacity in shape], scans
+                          Expected((("data", 2),), (P(), P(), P("data")), frozenset()))
+    for window, slots in ((2, capacity), (999, 4096)):
+        # A step's own window counted over its ring and itself alone: no scan of a row's slots, nor of its
+        # ring's pairs, at a window of a model's width too.
+        wide = looped.clone(max_seq_len=slots, loop=Loop(3, step_norm=False, pass_kv_window=window))
+        drawn = jax.eval_shape(lambda model=wide: nn.unbox(model.init(jax.random.key(0),
+                                                                      jnp.zeros((rows, 1), int))))
+        held = jax.eval_shape(lambda drawn, model=wide: allocated_cache(model, drawn, rows), drawn)
+
+        def wide_step(variables, cache, ids, model=wide):
+            return model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+        traced: list = []
+        lowered_for(wide_step, (drawn, held, ids), "sm90",
+                    Expected((("data", 2),), (P(), P(), P("data")), frozenset()), kept=traced)
+        made = [(equation.primitive.name, var.aval.shape) for equation in equations(traced[0].jaxpr.jaxpr)
+                for var in equation.outvars if hasattr(var.aval, "shape")]
+        assert not [shape for name, shape in made if name.startswith("cum") and slots in shape], window
+        assert not [shape for _, shape in made if shape[-2:] == (window + 1, window + 1)], window
     # A pool's pages, each of its heads' slots, whichever of its axes its rows split.
     pages = {tuple(leaf.shape[-3:]) for leaf in jax.tree.leaves(cache)
              if leaf.shape[-1] == head_dim and 16 in leaf.shape[-3:-1]}
