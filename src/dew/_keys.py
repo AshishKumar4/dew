@@ -162,20 +162,6 @@ def plain_key(value, *, sized: bool | None = None) -> Hashable | None:
     return None if opaques else key
 
 
-_PLAIN_PROGRAM = contextvars.ContextVar("plain_program", default=False)
-
-
-def stated_program(program: jcore.Jaxpr) -> Hashable:
-    """A program's portable parameter key. Stop as soon as local identity is required,
-    including inside a nested body. Never cache an incomplete digest."""
-    with _records.scoped(_PLAIN_PROGRAM, value=True):
-        key = plain_key(program)
-    if key is None:
-        # A full digest already in the cache, or a captured value outside the body.
-        raise Unstated("a program with a local dependency")
-    return key
-
-
 _SIZED: contextvars.ContextVar[bool] = contextvars.ContextVar("sized", default=True)
 """Whether a structural key (`parameter_key`, `jaxpr_digest`) states a mesh's axes' sizes and devices; not
 within `unsized`."""
@@ -752,7 +738,6 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     The digest is of one stream (`_Stream`): each part spelled (`_spelled`) with a NUL after it, a literal's
     bytes after its part, and each variable read by its binder's. An equation's part is spelled of its items'
     spellings (`_tupled`), each of its primitive, context and plain abstract values spelled once a body."""
-    plain = not in_process and _PLAIN_PROGRAM.get()
     stream = _Stream()
     feed = stream.feed
     opaques: list[Hashable] = []
@@ -823,10 +808,6 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
         params = (_spelled(_digest_parameters(equation, opaques, in_process, reject_device))
                   if equation.params else b"()")
         effects = effects_key(equation.effects) if equation.effects else b"()"
-        # Stop inside the first nested body that needs a process-local object. Finishing
-        # the enclosing scans and custom derivatives cannot make that object portable.
-        if plain and opaques:
-            raise Unstated("a program with a local dependency")
         primitive = equation.primitive
         if (called := primitives.get(id(primitive))) is None:
             # Like interned equation contexts, the primitive object is held by every equation.
