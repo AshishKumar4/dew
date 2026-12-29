@@ -535,7 +535,8 @@ def _held_whole(query: jax.Array, blocks: jax.Array | PagedEntries, observing: b
     """Whether a shard's ranking scores take no more room than the window keys they are made of (a score a
     query and window, or one of each head's where its agreements are written, `sums_in_launch`): a decode
     step's few queries, a verified block's, which rank the table in one pass and no branch, whose end a GPU
-    would read back on the host (row 19031)."""
+    would read back on the host (row 19031), where that pass's scratch fits the room the step is admitted
+    (`_rank_local_windows`)."""
     stored = blocks.pool if isinstance(blocks, PagedEntries) else blocks
     tables = query.shape[1] * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
     scores = tables * at_least_fp32(query.dtype).itemsize
@@ -597,13 +598,14 @@ def _planned() -> Iterator[None]:
 
 
 def _chunk_width(width_of: Callable[[int], Callable], operands: tuple, total: int, kept: int,
-                 observing: bool) -> int:
+                 observing: bool, room: int | None) -> int:
     """The windows a chunked ranking's pass scores (`_rank_local_windows`'s loop): of the widths a pass may
-    take (`_pass_widths`), those whose scratch fits the shard's workspace (`_pass_scratch`, `_workspace`;
-    the narrowest where none does, its compile's peak the judge), the one of least time over the table, each
-    pass priced as its routes trace it (`launches.mixed_seconds`: its scores' and merge's launches as Rime's
-    planner quotes them, the XLA work around them, Rime's or XLA's as the call's selectors take them), the
-    widest where none is priced (fewer passes, each a launch and a merge reading the winners again)."""
+    take (`_pass_widths`), those whose scratch fits the shard's workspace `room` (`_pass_scratch`,
+    `_workspace`; the narrowest where none does, its compile's peak the judge), the one of least time over
+    the table, each pass priced as its routes trace it (`launches.mixed_seconds`: its scores' and merge's
+    launches as Rime's planner quotes them, the XLA work around them, Rime's or XLA's as the call's
+    selectors take them), the widest where none is priced (fewer passes, each a launch and a merge reading
+    the winners again)."""
     from dew.nn.kernels import launches
 
     query, blocks = operands[0], operands[1]
@@ -611,7 +613,6 @@ def _chunk_width(width_of: Callable[[int], Callable], operands: tuple, total: in
     # Each pass priced at its shard's types alone, never under the map that runs it.
     specs = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), operands)
     with _planned():
-        room = _workspace(*operands)
         fitting = [width for width in widths if room is None
                    or _pass_scratch(query, blocks, width, kept, observing) <= room] or widths[-1:]
         priced = {width: launches.mixed_seconds(("qsa rank pass", width, kept, observing), width_of(width),
@@ -659,11 +660,15 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
     """Per-shard bounded live-window ranking (`_windows_winners`): returns `(win_f, win_c)` or, when
     `observing`, `(win_f, win_c, kept_min, rejected_max, max_score, zero_gap, max_agreement)` (`[B, Q]`)."""
     ratio, kept = spec.indexer_compress_ratio, spec.blocks
-    one_pass = _held_whole(q_l, blocks_l, observing)
     operands = (q_l, blocks_l, firsts_l, start_l, place_l)
+    with _planned():
+        room = _workspace(*operands)
+    # A step's few queries rank the table in one pass where its scratch fits the room it is admitted.
+    one_pass = _held_whole(q_l, blocks_l, observing) and (
+        room is None or _pass_scratch(q_l, blocks_l, total, kept, observing) <= room)
     chunk = total if one_pass else _chunk_width(
         lambda width: functools.partial(_one_pass, spec, indexer, width, total=total, observing=observing),
-        operands, total, kept, observing)
+        operands, total, kept, observing, room)
     b_l, q_len = place_l.shape
     score_dtype = at_least_fp32(q_l.dtype)
     live_l = _live_windows(place_l, ratio)

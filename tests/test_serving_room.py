@@ -541,7 +541,8 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
     two thirds of what their null page leaves of the device's part: three, one where two devices share the
     host, two beside a quarter of it that another leaf takes, and none, which is refused, beside most. A
     server that two processes of one host span takes half of it for each, though neither recorded its share of
-    the host (a pool that JAX's own initialization joined)."""
+    the host (a pool that JAX's own initialization joined); its steps' room is what it may hold less its
+    weights and its state, a megabyte more of weights a megabyte less of room, its pool as many pages."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.distributed.placement import placed_bytes
@@ -553,8 +554,7 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
         pool = [jax.ShapeDtypeStruct((most + 1, size), jnp.uint8, sharding=lies)
                 for size, lies in ((near, here), (far, here.with_memory_kind("pinned_host")))]
         other = jax.ShapeDtypeStruct((beside,), jnp.uint8, sharding=pool[1].sharding)
-        return pages_held(jax.devices()[:devices], most, host=host, capacity=host, pool=pool,
-                          state=(pool, other))[0]
+        return pages_held(jax.devices()[:devices], most, host=host, pool=pool, state=(pool, other))
 
     for near, far in ((1000, 0), (0, 1000), (500, 500)):
         assert (held(1, near, far), held(2, near, far), held(1, near, far, 1500)) == (3, 1, 2)
@@ -583,6 +583,13 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
         assert programs.workspace is not None and 2 * programs.workspace >= rows.count * page
     alone, shared = taken
     assert 3 * 2 * shared <= 2 * available < 3 * 2 * alone
+    ballast, rooms = 1 << 20, []
+    for weights in (server.variables, {**server.variables, "ballast": jnp.zeros((ballast,), jnp.uint8)}):
+        rows.held_to(whole)
+        programs.fitted(server.model, weights)
+        rooms.append((programs.workspace, rows.count))
+    (light, pages), (heavy, heavy_pages) = rooms
+    assert (light - heavy, heavy_pages) == (ballast, pages)
 
 
 @pytest.mark.usefixtures("unshared")

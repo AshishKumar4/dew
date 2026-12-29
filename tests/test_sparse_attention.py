@@ -1097,12 +1097,15 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
+@pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])
+def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks(queries):
     """A long-budget QSA piece (one row of 64 queries, 4 indexer heads of 32, kept 512 of 4096 windows) whose
     caller opens its selections (`SELECTIONS`), within a workspace holding its observed pass of 256 windows
     (`dew._cache.WORKSPACE`, `qsa._pass_scratch`): its pass (256 windows, the widest fitting, no pass priced
     off a GPU) is narrower than its kept windows, and its program forms its agreements a pass at a time,
-    never the 512 windows wide its kept-windows shortcut would."""
+    never the 512 windows wide its kept-windows shortcut would; and so does a decode step's one query, whose
+    scores take less room than its keys (`qsa._held_whole`), which ranks the table in one pass only where
+    that pass fits the room it is admitted."""
     from dew import _cache
     from dew.nn import programs, qsa
     from dew.nn.mla import SELECTIONS
@@ -1115,10 +1118,10 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
         lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
                              method=lambda m, x: m.pooled(m(x)[1])))
     table = jax.ShapeDtypeStruct((1, 256), jnp.int32)
-    held = (jax.ShapeDtypeStruct((1, 64, 4, 32), jnp.bfloat16),
+    held = (jax.ShapeDtypeStruct((1, queries, 4, 32), jnp.bfloat16),
             PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), table, 4, 64),
             PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), table, 4, 64),
-            jax.ShapeDtypeStruct((1, 64), jnp.int32), jax.ShapeDtypeStruct((1, 16384), jnp.int32),
+            jax.ShapeDtypeStruct((1, queries), jnp.int32), jax.ShapeDtypeStruct((1, 16384), jnp.int32),
             jax.ShapeDtypeStruct((1, 16384), jnp.bool_))
 
     def observed(v, *operands):
@@ -1127,7 +1130,7 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
     with _cache.WORKSPACE(qsa._pass_scratch(held[0], held[1], 256, spec.blocks, observing=True)):
         program = jax.make_jaxpr(observed)(variables, *held)
     widths = {shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
-              if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, 64, 4)}
+              if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, queries, 4)}
     assert 256 in widths and not any(width >= 512 for width in widths), widths
 
 
