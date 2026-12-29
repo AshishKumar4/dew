@@ -133,10 +133,11 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     so one that lost a part and kept another is another launch here, and one left plain is none (row 21023),
     whether its product is then XLA's or a launch of its own. A part that reads nothing (an activation), lost
     beside one that does, is the one no launch's arrays tell (row 21180)."""
+    from dew.telemetry import hlo
     from dew.telemetry.instrumentation import launched_calls
 
     found: dict[str, Counter[str]] = {}
-    for launch in launched_calls(program):
+    for launch in (each for module in hlo.compiled_modules(program) for each in launched_calls(module)):
         integers = launch.reads.count("s32")
         if launch.kind == "rime" and (launch.fused or (launch.fused is not None and integers > 1)):
             launches = found.setdefault(launch.site or "", Counter())

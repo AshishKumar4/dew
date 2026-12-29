@@ -1178,7 +1178,8 @@ class Launched(NamedTuple):
     """Where JAX traced it, below the function compiled, whichever composite it was traced within
     (`traced_site`); None where its traced name is unread."""
     reads: tuple[str, ...] = ()
-    """The element type of each array it reads (`bf16`, `s32`), in the order it reads them."""
+    """The element type of each array it reads (`bf16`, `s32`), in the order it reads them: a launch's
+    operands are arrays, as JAX traces the composite or the product it runs, of arrays alone."""
     writes: tuple[str, ...] = ()
     """The element type of each array its custom call writes; none for XLA's own matmul."""
     fused: bool | None = None
