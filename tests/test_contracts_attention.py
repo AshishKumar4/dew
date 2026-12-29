@@ -428,9 +428,11 @@ def test_rimes_launch_takes_each_query_heads_key_validity_forward_and_back_on_a_
     """A call on Rime's launch over a key validity of each query head's own (`[B, H, K]`, one head's broadcast
     to every head, or the rows' shared `[B, K]`), beside run bits, runs or neither, its query heads as many as
     its key heads or twice, compiled for a B300 forward and back: Rime plans, emits and differentiates it,
-    declining none of its launches."""
-    from kernel_compile import lowered_for
+    declining none of its launches, and the executable runs Rime's native attention forward and backward
+    (`kernel_compile.native_kernels` of its assembled launches)."""
+    from kernel_compile import lowered_for, native_kernels
 
+    from dew.nn.kernels import assembled
     from dew.telemetry.instrumentation import declined_launches
 
     heads, kv_heads, valid_heads, beside = _HEAD_VALIDITY[held]
@@ -450,6 +452,8 @@ def test_rimes_launch_takes_each_query_heads_key_validity_forward_and_back_on_a_
         compiled = lowered_for(pulled, (query, key, key, valid, words, query), "sm103").compile()
     assert any(r.choice == generation.Choice.ATTENTION and r.kernel == "rime" for r in routes), routes
     assert not declined_launches(compiled)
+    native = native_kernels(assembled.binaries(compiled))
+    assert any("_attn_fwd" in each for each in native) and any("_attn_bwd" in each for each in native), native
 
 
 def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wide():
