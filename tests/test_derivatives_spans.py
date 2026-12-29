@@ -348,9 +348,10 @@ def test_a_pullback_applied_in_its_callers_module_reads_a_helpers_suspended_rule
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
-def _helped_span():
+def _helped_span(afresh: bool = False):
     """A marked span over a declared derivative whose backward enters a helper (`helper`) of the module its
-    pullback is applied in, which scales the cotangent as `_scaled` does where it runs."""
+    pullback is applied in, or, `afresh`, applies a model of its own whose leaf (`leaf`) is one, the helper
+    scaling the cotangent as `_scaled` does where it runs."""
     from flax import linen as nn
 
     from dew.nn import derivatives
@@ -361,9 +362,17 @@ def _helped_span():
         def __call__(self, x):
             return _scaled(x)
 
+    class Fresh(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Helper(name="leaf")(x)
+
+    def backward(saved, cotangent):
+        del saved
+        return (Fresh().apply({}, cotangent) if afresh else Helper(name="helper")(cotangent),)
+
     return derivatives.marked(Algebra(), derivatives.declared_derivative(
-        Protected(), _scaled, lambda x: (_scaled(x), None),
-        lambda saved, cotangent: (Helper(name="helper")(cotangent),)))
+        Protected(), _scaled, lambda x: (_scaled(x), None), backward))
 
 
 def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_called_it():
@@ -395,16 +404,18 @@ def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_c
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
-def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_each_ones_helper():
+@pytest.mark.parametrize("afresh", [False, True], ids=["a helper of the module", "a model applied afresh"])
+def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_each_ones_helper(afresh):
     """A parent takes both siblings' pullbacks of one held marked span over a declared derivative first, then
     applies each through a module of its own, `first` and `second`, whose helper the backward enters, under
     a rule matching only `second/helper`: the span's one program and JAX's one linearization of it serve
     both, but its transpose read a rule in a module it entered, so it is made for each module it is applied
-    in (`dew.nn.derivatives._framed`): the first applies none, the second int8."""
+    in (`dew.nn.derivatives._framed`): the first applies none, the second int8. And so where the backward
+    applies a model afresh, whose leaf a rule matching `leaf` selects: each applies int8."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
-    span = _helped_span()
+    span = _helped_span(afresh)
     pulled = []
 
     class Sibling(nn.Module):
@@ -426,10 +437,11 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_ea
             ones = jnp.ones_like(left)
             return left, right, Apply(name="first")(pulled[0], ones), Apply(name="second")(pulled[1], ones)
 
-    rule = qwix.QtRule(module_path="second/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    rule = qwix.QtRule(module_path="leaf" if afresh else "second/helper", weight_qtype=jnp.int8,
+                       act_qtype=jnp.int8)
     model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
     outputs = model.apply({}, jnp.ones((4,), jnp.float32))
-    for each, scale in zip(outputs, (2.0, 2.0, 2.0, 3.0), strict=True):
+    for each, scale in zip(outputs, (2.0, 2.0, 3.0 if afresh else 2.0, 3.0), strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 

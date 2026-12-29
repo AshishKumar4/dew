@@ -86,24 +86,32 @@ def _framed(rule: Callable) -> Callable:
     apart; elsewhere one serves every call, as for any call primitive."""
     from dew.nn import qwix_rules
 
+    # Each body's transforms by the module they are taken in: none for a body whose transform read no rule
+    # in a module of its own; the body itself (None) for the module its first transform was taken in, an
+    # equal body for each other. No entry holds its own body, so one JAX's caches drop is dropped here too.
     framed: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
     lock = threading.Lock()
 
     def transformed(*args, call_jaxpr, **params):
+        key = qwix_rules.frame_key()
         with lock:
             frames = framed.get(call_jaxpr)
         if frames is None:
             with qwix_rules.watched() as read:
                 made = rule(*args, call_jaxpr=call_jaxpr, **params)
             with lock:
-                framed[call_jaxpr] = {qwix_rules.frame_key(): call_jaxpr} if read else {}
+                # A first transform that read one keeps the body framed, whatever another first one published.
+                frames = framed.setdefault(call_jaxpr, {})
+                if read:
+                    frames.setdefault(key, None)
             return made
         if not frames:
             return rule(*args, call_jaxpr=call_jaxpr, **params)
-        key = qwix_rules.frame_key()
         with lock:
-            body = frames.get(key) or frames.setdefault(key, call_jaxpr.replace())
-        return rule(*args, call_jaxpr=body, **params)
+            if key not in frames:
+                frames[key] = call_jaxpr.replace()
+            body = frames[key]
+        return rule(*args, call_jaxpr=call_jaxpr if body is None else body, **params)
 
     return transformed
 

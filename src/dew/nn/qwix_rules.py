@@ -103,8 +103,8 @@ def _here(token) -> tuple | None:
     (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
     (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
     in the module its rules were bound in (`entered`), or in none, is the call's own module's (`HeldRules`);
-    one in any other module is that module's own: a model the rule applies afresh, and a module it enters
-    there, whose rule, read where the rule is taken, its transform's trace notes (`watched`). None where
+    one in any other module is that module's own, a module it enters there or a model it applies afresh,
+    which its transform's trace notes (`watched`), as every read Qwix's providers answer live. None where
     none answers."""
     held = _rules_held(token)
     if held is None:
@@ -120,10 +120,9 @@ def _here(token) -> tuple | None:
     if frame is None:
         return located.root, located.path
     entered = _ENTERED.get()
-    if entered is not None and frame[0] is entered[0]:
-        if frame[1] == entered[1]:
-            return located.root, located.path
-        _taken_here(frame)
+    if entered is not None and frame[0] is entered[0] and frame[1] == entered[1]:
+        return located.root, located.path
+    _taken_here(frame)
     return frame
 
 
@@ -145,7 +144,7 @@ _WATCHED: contextvars.ContextVar[tuple[list, ...]] = _cache.untraced(
 def watched() -> Iterator[list]:
     """Within the block, a note (truthy once taken) of whether a rule was read in a module it runs in, as
     that module's own (`_here`): a read Qwix's providers answer live there, or one a held binding answers
-    in a module entered within the one it was bound in. A transform traced within (a marked call's JVP,
+    in any module but the one it was bound in. A transform traced within (a marked call's JVP,
     linearization or transpose, `dew.nn.derivatives._framed`) that took one answers where it is taken."""
     note: list = []
     watching = _WATCHED.set((*_WATCHED.get(), note))
