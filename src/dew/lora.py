@@ -2346,7 +2346,7 @@ def _with_loop_layouts(model: nn.Module, layouts: Mapping[str, WeightLayout],
     merged = dict(layouts)
     for path, leaf in leaves_by_path(unboxed(variables).get("params", {})).items():
         full, own = ("params", *path), path[len(root):]
-        if full in covered or path[:len(root)] != root or not own:
+        if full in covered or path[:len(root)] != root:
             continue
         is_loop = (read_scope(own[0]) or own[-1] == "pass_delta"
                    or own[0] == "loop_theta" or own[0].startswith("loop_rule_"))
