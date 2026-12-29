@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import itertools
 import json
+from typing import ClassVar
 
 import grain.experimental as gx
 import grain.python as pygrain
@@ -23,7 +24,7 @@ from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, orderi
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
-from dew.data.pipeline import Phases, Pipeline, Rejected
+from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
 from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
@@ -61,6 +62,19 @@ def laid(held: dict) -> dict:
     built = coordinates(segments=segments, positions=positions, max_segments=8, right_padded=True, xp=np)
     return {"index": held["index"], "text": held["text"],
             "text_coordinates": jax.tree.map(lambda leaf: leaf[0], built)}
+
+
+@dataclasses.dataclass(frozen=True)
+class Laid(pygrain.MapTransform):
+    """A step laying each window out itself (`dew.data.pipeline.LaysOutWindows`), as a grouped decision
+    window's (`dew.decision.rows.PackedRows`): its documents under `LAID_DOCUMENTS`, no token field's segment
+    ids."""
+
+    lays_out_windows: ClassVar[bool] = True
+
+    def map(self, element: dict) -> dict:
+        return {"index": element["index"], "text": element["text"],
+                LAID_DOCUMENTS: element["text_segment_ids"]}
 
 
 def made(record: dict) -> dict:
@@ -175,8 +189,9 @@ def test_a_balanced_read_resumes_from_any_step_into_the_batches_it_would_have_gi
     """A read batched with a balance and saved after any of its steps, inside a balance window or at its end,
     resumes into the uninterrupted read's batches: a stream from its window's start, an indexed read from its
     place in the order, and a line file's own window shuffle and its balance's windows on one cursor
-    (`dew.data.ordering.Windowed`). Rows laid out as a coordinated batch's are dealt as their flat ones are,
-    by the work of their documents (`dew.layout.token_layout`)."""
+    (`dew.data.ordering.Windowed`). Rows laid out as a coordinated batch's, and windows their own step laid
+    out (`LAID_DOCUMENTS`), are dealt as their flat ones are, by the work of their documents
+    (`dew.layout.token_layout`; row 20922: a grouped decision window's rows read as one document)."""
     lengths = [(index * 5) % 8 + 1 for index in range(40)]
     if read == "lines":
         lines = tmp_path / "rows.jsonl"
@@ -187,10 +202,34 @@ def test_a_balanced_read_resumes_from_any_step_into_the_batches_it_would_have_gi
                                      loading=READ), 12, range(1, 12), ids)
         assert set(itertools.chain(*given)) == set(range(40))
         return
-    flat, coordinated = (
-        resumed_pass(compile(Memory(held).batch(4, balance=WorkBalance(steps=3)), read=read, loading=READ),
-                     9, range(1, 8), ids) for held in (rows(lengths), [laid(each) for each in rows(lengths)]))
-    assert flat == coordinated and sorted(itertools.chain(*flat)) == list(range(36))
+    flat, coordinated, windows = (
+        resumed_pass(compile(chain.batch(4, balance=WorkBalance(steps=3)), read=read, loading=READ),
+                     9, range(1, 8), ids)
+        for chain in (Pipeline(Memory(rows(lengths))),
+                      Pipeline(Memory([laid(each) for each in rows(lengths)])),
+                      Pipeline(Memory(rows(lengths))).map(Laid())))
+    assert flat == coordinated == windows and sorted(itertools.chain(*flat)) == list(range(36))
+
+
+def test_a_mix_of_windows_their_own_steps_lay_out_deals_and_states_them_by_their_documents():
+    """A balanced batch over a mix whose members each lay their windows out (`Laid`: a grouped decision
+    window's rows, their documents under `LAID_DOCUMENTS`, no token field's segment ids) reads each row's
+    work from its documents, as what arrives from its members holds it (`balance.arriving_work`), deals
+    every row once, and its plan states that work beside its dealing (row 21112: the mix's own stages named
+    no step laying windows out, its rows read for token segment ids they lack and its plan stating no
+    `balance_work`)."""
+    lengths = [(index * 5) % 8 + 1 for index in range(40)]
+    members = tuple(Pipeline(Memory(rows(lengths)[part::2])).map(Laid()) for part in (0, 1))
+    mixed = Pipeline(Mixture(members, (1.0, 1.0))).batch(4, balance=WorkBalance(steps=3))
+    assert balance.balance_rules(mixed) == {"balance": WorkBalance.DEALING, "balance_work": WorkBalance.LAID}
+    given = resumed_pass(compile(mixed, read="memory", loading=READ), 9, range(1, 8), ids)
+    assert sorted(itertools.chain(*given)) == list(range(36))
+    # Chains packing the same fields in two orders arrive holding both: their batch reads the default's.
+    documents = [{"text": np.ones(3, np.int32), "labels": np.ones(3, np.int32)}] * 4
+    orders = tuple(Pipeline(Memory(documents)).pack(8, fields=fields)
+                   for fields in (("labels", "text"), ("text", "labels")))
+    assert balance.row_work_of(WorkBalance(steps=3), Pipeline(Mixture(orders, (1.0, 1.0)))) == (
+        balance.RowWork("text"))
 
 
 @pytest.mark.mesh(devices=2)
@@ -813,6 +852,10 @@ def bounded(chain: Pipeline):
 
 
 NAMED = {
+    "a laid window's work, unstated": (
+        lambda: compile(Pipeline(Memory(rows(drawn(40, 2)))).map(Laid()).batch(
+            4, balance=WorkBalance(steps=3)), read="streamed", loading=READ).train, "rules", "balance_work",
+        None),
     "a balance's dealing, unstated": (
         lambda: compile(Memory(rows(drawn(40, 2))).batch(4, balance=WorkBalance(steps=3)), read="streamed",
                         loading=READ).train, "rules", "balance", None),

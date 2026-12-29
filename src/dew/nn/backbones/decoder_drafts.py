@@ -7,7 +7,7 @@ its scope."""
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import jax
@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from dew.batch import COORDINATES_FIELD
 from dew.layout import Coordinates, real_slots
 
-from ..block_draft import Draft, draft as markov_draft, tapped
+from ..block_draft import MARKOV_FOLDED, Draft, draft as markov_draft, tapped
 from ..deepseek_v4 import DeepseekV4Mixer
 from ..dense import watched_or_owned
 from ..dspark import DSparkStage, draft as dspark_draft
@@ -98,6 +98,42 @@ def linear_head(decoder: CausalTransformer) -> bool:
     names = [*decoder_head.head_layer_names(decoder), *(["embed_tokens"] if decoder.tie_embeddings else [])]
     return (table.projection is None or table.projection.input_quantizer is None) and not any(
         watched_or_owned(getattr(decoder, name)) for name in names)
+
+
+def served_tables(decoder: CausalTransformer) -> Callable[[Mapping], dict] | None:
+    """What a server derives once a snapshot of `decoder`'s weights for its drafts to read
+    (`DerivesServedTables`): a Markov block drafter's readout scored by a linear head
+    (`BlockDrafter.hold_folded`, `MARKOV_FOLDED`), in the dtype its drafted states take, which an abstract
+    evaluation of a drafted block reads as the function is traced (no array made), none where the head
+    scores no such readout; None where the decoder drafts by no block drafter."""
+    if decoder.block_draft is None:
+        return None
+
+    def derived(held: Mapping) -> dict:
+        states = jax.eval_shape(lambda weights: decoder.apply(weights, method=_drafted_states), held)
+        if states is None:
+            return {}
+        _, tables = decoder.apply(held, states.dtype, method=_hold_folded, mutable=[MARKOV_FOLDED])
+        return dict(tables)
+
+    return derived
+
+
+def _drafted_states(decoder: CausalTransformer):
+    """A block's drafted states after one anchor over one context slot (`served_tables`, whose dtype it
+    reads); None where the head is not linear in its states or the Markov head's readout is no matrix."""
+    if not linear_head(decoder) or decoder.block_drafter.markov_matrix() is None:
+        return None
+    embedded = decoder.anchor_embeddings(jnp.zeros((1,), jnp.int32))
+    width = len(tap_layers(decoder)) * decoder.emb_features
+    contexts, _ = decoder.block_drafter.contexts(jnp.zeros((1, 1, width), embedded.dtype), None, 1,
+                                                 decode=False)
+    return decoder.block_drafter.states(embedded, contexts)
+
+
+def _hold_folded(decoder: CausalTransformer, narrow) -> None:
+    """The block drafter's readout folded by the decoder's head in `narrow`, held (`served_tables`)."""
+    decoder.block_drafter.hold_folded(decoder.head_scores, narrow)
 
 
 def reach(decoder: CausalTransformer, tokens, dtype):

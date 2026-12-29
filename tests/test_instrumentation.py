@@ -1014,6 +1014,54 @@ def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_m
     assert ran[-2:] == [(("own",), ("own",), "sm90"), ((), (), None)]
 
 
+def test_an_interrupt_at_each_point_of_pricing_a_projection_on_each_device_leaves_the_map_unentered():
+    """A projection priced on each device's rows over a mesh an Explicit axis splits
+    (`projections._gathered_projection`, which `Dense` takes on split rows: `programs.on_each_device`) and a
+    launch's identity read in its call's map (`programs.within_map`, `report.lowered_launch`'s), interrupted
+    at each point they bind the map's axes, its manual mesh and its variance check and put them back: the
+    caller's mesh, axes, check and handler stand as they did, and the calls uninterrupted run in the map (row
+    21119: the map was a generator's block, entered by a call past which an interrupt lands before its exit
+    is armed)."""
+    from jax._src import config as jax_config, core as jax_core
+    from jax.sharding import AxisType, Mesh
+
+    from dew._coordination import interrupts_held, interrupts_let_within
+    from dew.nn import programs
+    from dew.nn.kernels import generation, projections
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+    rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((128, 64), jnp.bfloat16)
+
+    def standing() -> tuple:
+        return jax.sharding.get_abstract_mesh(), jax_core.get_axis_env(), jax_config._check_vma.value
+
+    inside = []
+
+    def calls() -> None:
+        projections._gathered_projection(rows, (matrix,), jnp.bfloat16, None)
+        programs.within_map(lambda: inside.append(jax.sharding.get_abstract_mesh().manual_axes),
+                            jax.sharding.get_abstract_mesh(), ("parts",), check_vma=True)
+
+    sweep = (calls, programs.on_each_device, programs.within_map, interrupts_let_within,
+             inspect.unwrap(interrupts_held), inspect.unwrap(programs._within_map),
+             projections._gathered_projection)
+    landing = 0
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        stood = standing()
+        while True:
+            with an_interrupt_at(landing, *sweep) as events:
+                with contextlib.suppress(KeyboardInterrupt):
+                    calls()
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert standing() == stood, landing
+            if events[0] <= landing:
+                break
+            landing += 1
+    assert landing > 1
+    assert inside[-1] == ("parts",)
+
+
 def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_work():
     """A let within another's work on the same hold (`interrupts_let`: a fit's start, `begun.compiling`,
     within its loop's, `StepCompiler.kept_after`) leaves the hold letting interrupts in as it found it: an
@@ -1925,6 +1973,62 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
     assert held is not None and held.steps == 0
 
 
+GATHERED = """
+HloModule gathers, is_scheduled=true
+
+body {
+  p = (s32[], f32[2,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  w = f32[2,8] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  each = f32[4,8] all-gather(w), replica_groups={{0,1}}, dimensions={0}
+  ROOT t = (s32[], f32[2,8]) tuple(next, w)
+}
+
+cond {
+  p = (s32[], f32[2,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(3)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+gathering {
+  b = f32[2,8] parameter(0)
+  ROOT g = f32[4,8] all-gather(b), replica_groups={{0,1}}, dimensions={0}
+}
+
+idle {
+  b = f32[2,8] parameter(0)
+  ROOT twice = f32[4,8] concatenate(b, b), dimensions={0}
+}
+
+ENTRY e {
+  w0 = f32[4,8] parameter(0)
+  w1 = f32[2,8] parameter(1)
+  x = f32[2,8] parameter(2)
+  w2 = f32[2,8] parameter(3)
+  whole = f32[8,8] all-gather(w0), replica_groups={{0,1}}, dimensions={0}
+  started = (f32[2,8], f32[4,8]) all-gather-start(w1), replica_groups={{0,1}}, dimensions={0}
+  landed = f32[4,8] all-gather-done(started)
+  ahead = (f32[2,8], f32[4,8]) all-gather-start(w2), replica_groups={{0,1}}, dimensions={0}
+  between = f32[2,8] add(x, x)
+  behind = f32[4,8] all-gather-done(ahead)
+  rows = f32[4,8] all-gather(x), replica_groups={{0,1}}, dimensions={0}
+  flag = pred[] parameter(4)
+  chosen = f32[4,8] conditional(flag, w2, w2), true_computation=gathering, false_computation=idle
+  zero = s32[] constant(0)
+  state = (s32[], f32[2,8]) tuple(zero, w1)
+  loop = (s32[], f32[2,8]) while(state), condition=cond, body=body
+  ROOT out = (f32[8,8], f32[4,8], f32[4,8], f32[4,8], f32[2,8]) tuple(whole, landed, behind, rows, between)
+}
+"""
+"""Three weights' gathers in a scheduled module: the first's (256 bytes) run as one op, the second's (128
+bytes) started and completed with nothing between, the third's (128 bytes) with a launch between, the third
+again in one branch of a conditional (128 bytes, at fewest never), and a loop of three trips gathering the
+second, which it carries unchanged (128 bytes a trip); a batch's input's (parameter 2) gathered as one op."""
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     """A step's arguments a weight, an input it gathers whole before its product, and an argument it never
@@ -1934,8 +2038,12 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     input's gathers, of an argument as directly as the weight's, are a batch's and count in neither (every
     argument was read as a weight before; the constant shifted every argument's parameter past the one it
     held, read through JAX's private kept indices). Read with the arguments' origins unknown, the weight's
-    gathers are unread, never none."""
-    from dew.telemetry.instrumentation import entry_weights, weight_gathers
+    gathers are unread, never none. Read in a scheduled module (`gathered_weights`, `GATHERED`): a gather in
+    a loop's body of a weight the loop carries unchanged counts once a trip, one in a conditional's branch at
+    fewest never and at most once, and only a gather started apart from its completion with a launch between
+    is one a launch may hide (row 21049: one completed as it started counted as hidden; row 21046: a loop's
+    and a branch's gathers counted none); a batch's input counts in none."""
+    from dew.telemetry.instrumentation import entry_weights, gathered_weights, weight_gathers
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
     rows = P("fsdp", None)
@@ -1962,6 +2070,18 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
         "forward": 128, "backward": 128, "unknown": 0}
     unknown = weight_gathers(compiled, entry_weights(compiled, [None, None, None]))
     assert unknown is not None and unknown["forward"] == unknown["backward"] == 0 < unknown["unknown"]
+
+    def weights(number: int, element: int | None) -> bool:
+        del element
+        return number in (0, 1, 3)
+
+    gathered = gathered_weights(GATHERED, weights)
+    assert gathered is not None
+    assert [(each.bytes, each.runs, each.hidden) for each in gathered] == [
+        (256, (1.0, 1.0), False), (128, (1.0, 1.0), False), (128, (1.0, 1.0), True), (128, (0.0, 1.0), False),
+        (128, (3.0, 3.0), False)], gathered
+    assert {each.groups for each in gathered} == {((0, 1),)}, gathered
+    assert weight_gathers(GATHERED, weights) == {"forward": 896, "backward": 0, "unknown": 128}
 
 
 def a_fused_attention_counts_the_pairs_its_mask_computes(window):

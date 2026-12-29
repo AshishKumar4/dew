@@ -176,16 +176,17 @@ class PretrainedDecision(Pretrained):
         backbone a decoder bundle (`PretrainedDecoder.from_model`, its LoRA factors merged into their
         kernels), its head and their variables, its layout, calibration, special tokens and tokenizer; the
         inverse of `Decide.released`, which a run's task and a loaded release are both written through.
-        A head no format holds (`dew.decision.formats`), a tokenizer with no files to write, a backbone
-        no decoder family states and one carrying LoRA factors its model binds to no adapter are
-        refused; a backbone with cross-attention is its source's family's, carrying it."""
+        A tokenizer with no files to write, a backbone no decoder family states and one carrying LoRA factors
+        its model binds to no adapter are refused; a backbone with cross-attention is its source's family's,
+        carrying it. A head no format holds (`dew.decision.formats`, a release's own readout of codes:
+        `CodeReadout`) bundles as itself, which a run of it reads back (`from_saved`), its release refused
+        where it is written (`release_plan`, `decision_plan`)."""
         from dew.interop.pretrained import PretrainedDecoder
 
         if not isinstance(task.tokenizer, HFTokenizer):
             raise ValueError("a released checkpoint holds the files of a Hugging Face tokenizer, and this "
                              f"task's is a {type(task.tokenizer).__name__}")
         head = task.model.head
-        decision_format(head.release_format)
         # The backbone's weights split as the task holds them (an adapter's factors training beside its frozen
         # base, `FROZEN`), as a decoder run's bundle holds its run's (`Pretrained.from_saved`): a run started
         # from the bundle trains what the task's run trained, its base frozen (row 15718: thawed, a run

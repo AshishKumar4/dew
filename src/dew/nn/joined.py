@@ -398,8 +398,10 @@ def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
         if after is None:
             return _unstored(Refusal('bias', "the projection's bias is no epilogue of its product",
                                      row=INHERENT))
-    with on_each_device() if shards is not None else contextlib.nullcontext():
-        store = planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
+    def planned():
+        return planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
+
+    store = planned() if shards is None else on_each_device(planned)
     if store is None:
         return None
     operands = prepared(x, leaves)

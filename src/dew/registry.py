@@ -61,6 +61,7 @@ from typing import (
     Any,
     ClassVar,
     Literal,
+    NamedTuple,
     Protocol,
     Self,
     TypeAliasType,
@@ -747,6 +748,14 @@ def _same_key(read: RecordKey, key: RecordKey) -> bool:
 
 
 _MAPPINGS = (dict, Mapping, MutableMapping)
+"""The mapping generics whose type arguments are a key's type and an entry's (`dict[str, int]`), read so."""
+
+
+def _holds_data(annotation: Annotation) -> bool:
+    """Whether a field declared `annotation` holds a mapping as data: a mapping generic or class (`dict`), no
+    dataclass, its entries walked and never a class record read (row 21109)."""
+    held = typing.get_origin(annotation) or annotation
+    return isinstance(held, type) and issubclass(held, Mapping) and not dataclasses.is_dataclass(held)
 
 
 def _admits_function(annotation: Annotation) -> bool:
@@ -754,19 +763,16 @@ def _admits_function(annotation: Annotation) -> bool:
     (`{"function": name}`) is the function it names: not a mapping's entry type itself nor a union of
     data alone (`dew._records.JSON`: scalars, sequences and mappings), where `{"function": ...}` is data
     a JSON round trip keeps as it is."""
-    origin = typing.get_origin(annotation)
-    if origin in _MAPPINGS:
+    if _holds_data(annotation):
         return False
-    if origin in (Union, types.UnionType):
+    if typing.get_origin(annotation) in (Union, types.UnionType):
         scalars = (bool, int, float, str, type(None))
-        containers = (*_MAPPINGS, list, tuple, Sequence)
-        return any(member not in scalars and typing.get_origin(member) not in containers
+        return any(member not in scalars and typing.get_origin(member) not in (list, tuple, Sequence)
                    and _admits_function(member) for member in _union_members(annotation))
     return True
 
 
-def _unnamed(annotation: Annotation, classes: tuple[type, ...], value: Mapping, *,
-             dtypes: bool) -> Configured:
+def _unnamed(annotation: Annotation, fitting: Sequence[type], value: Mapping, *, dtypes: bool) -> Configured:
     """A mapping naming no class (`class_record`) for a field of a union declaring no mapping (`_rebuilt`):
     the record of the one dataclass of the union that reads it as its record (`_holds_record`: its keys
     fields the class records, its required fields among them) and builds from it, its own checks passing
@@ -774,12 +780,7 @@ def _unnamed(annotation: Annotation, classes: tuple[type, ...], value: Mapping, 
     or a Plateau, given `{"fraction": 0.5}` held a dict, and the run never paused; a saved decoder's
     `rope_scaling={"rope_type": "yarn", "factor": 4.0}` is a `YarnScaling`); refused where several
     classes build from it, as nothing says which it is, or none does. A mapping no class reads as its
-    record stays as written, a source's own record its field reads."""
-    # The classes that read the record as written first; one only where a saved record's retired field
-    # left out (`_records.saved_fields`) where none does, so retirement never makes a record ambiguous.
-    fitting = ([member for member in classes if member is not object and _holds_record(member, value)]
-               or [member for member in classes if member is not object
-                   and _holds_record(member, value, saved=True)])
+    record stays as written, a source's own record its field reads (`fitting`: `_fitting`'s)."""
     if not fitting:
         return configured(value)
     built = []
@@ -833,20 +834,10 @@ def _record_fields(member: type) -> tuple[list[str], list[str]]:
 
 
 def _rebuilt(annotation: Annotation, value: object, *, dtypes: bool, name: str = "") -> Configured:
-    """Return `value` as its annotation asks for it: a record becomes the value it
-    describes, and anything already built is left alone.
-
-    This is the one walk from a record to a value, for a module field and a
-    run record alike. A class record, `{"class": ..., "fields": {...}}`
-    (`to_record` writes it), builds the class it names, which must be the
-    field's class, derive from it, belong to its union, or be a function
-    declared to return one of those; a function record is the function; any
-    other mapping is the record of the field's own dataclass. Containers are
-    walked, so a mapping of records and a tuple of records build their values
-    too, a JSON list becomes the tuple a field declares, and a mapping's key
-    becomes the tuple path its key type declares. `dtypes` is as
-    `from_record` reads it, for a field or entry `name`d `dtype`.
-    """
+    """Return `value` as its annotation asks for it: a record becomes the value it describes (`record_read`),
+    and anything already built is left alone. This is the one walk from a record to a value, for a module
+    field and a run record alike. Containers are walked: a JSON list becomes the tuple a field declares.
+    `dtypes` is as `from_record` reads it, for a field or entry `name`d `dtype`."""
     if dtypes and name == "dtype":
         return resolve_dtype(value)
     if annotation is JSON:
@@ -856,8 +847,14 @@ def _rebuilt(annotation: Annotation, value: object, *, dtypes: bool, name: str =
     # as the partial it names, and an Annotated's type read as the type, as its writer reads it
     # (`_admits_partial`).
     annotation = _resolved(annotation)
-    if typing.get_origin(annotation) is functools.partial or annotation is functools.partial:
-        return _bound(value, typing.get_args(annotation))
+    if (kinds := _bound_kinds(annotation)) is not None and not isinstance(value, Mapping):
+        # A bound member given as the partial it is, one of a kind its field names (`Bound._member`).
+        if not isinstance(value, functools.partial):
+            raise ValueError("a bound member is the record that names it, {'class': ..., 'fields': {...}}, "
+                             f"not {value!r}")
+        if kinds and not _of_kind(value.func, kinds):
+            raise ValueError(f"{value!r} binds no {' or '.join(each.__name__ for each in kinds)}")
+        return value
     if isinstance(annotation, type) and issubclass(annotation, Enum):
         # An enum's member is recorded as its value, an IntEnum's its int (`to_record`).
         return annotation(value)
@@ -871,72 +868,130 @@ def _rebuilt(annotation: Annotation, value: object, *, dtypes: bool, name: str =
         # or JAX value, which a module built in Python may hold, is the field's as built.
         _SCALARS[annotation](value, name or annotation.__name__)
         return configured(value)
-    if (isinstance(value, Mapping) and set(value) == {"function"} and isinstance(value["function"], str)
-            and _admits_function(annotation)):
-        return imported(value["function"])
-    if (isinstance(value, Mapping) and annotation not in (None, object)
-            and typing.get_origin(_unwrapped(annotation)) not in _MAPPINGS and _sharing(value) is not None):
-        return _shared(annotation, value, dtypes=dtypes)
+    if isinstance(value, Mapping):
+        return record_read(annotation, value).make(dtypes)
     if typing.get_origin(annotation) in (Union, types.UnionType):
         if value is None:
             return value
         inner = [member for member in _union_members(annotation) if member is not type(None)]
         if len(inner) == 1:
             return _rebuilt(inner[0], value, dtypes=dtypes)
-        # A class record builds one of the union's classes; a JSON union (`dew._records.JSON`) declares
-        # none but scalars and keeps a mapping, a class record among them, as the record it is.
-        classes = tuple(member for member in inner
-                        if isinstance(member, type) and member not in (bool, int, float, str))
-        mappings = [member for member in inner if typing.get_origin(member) in _MAPPINGS]
-        named = class_record(value) if isinstance(value, Mapping) else None
-        if named is not None and (classes or not mappings):
-            if not classes:
-                raise ValueError(f"{annotation} declares no class, so nothing builds the record {value!r}")
-            return _built(_member(named[0], classes), named[1], dtypes=dtypes)
         if isinstance(value, list) and (sequence := _sole_sequence(annotation)) is not None:
             return _rebuilt(sequence, value, dtypes=dtypes)
-        if isinstance(value, Mapping) and not mappings:
-            return _unnamed(annotation, classes, value, dtypes=dtypes)
         return configured(value)
-    if isinstance(value, Mapping):
-        if typing.get_origin(annotation) is Callable or annotation is Callable:
-            # A callable field, such as a Sequential's layers or a loss, takes
-            # a record of a class whose instances are called, whatever class.
-            named = class_record(value)
-            if named is not None:
-                member = _member(named[0], (object,))
-                if not _owned(member, called=True):
-                    raise ValueError(
-                        f"{named[0]!r} names {member!r}; a callable field's class record names a class "
-                        f"whose instances are called, of Dew's or of a trusted package (trust=, --trust), "
-                        f"and a function is the record {{'function': ...}}")
-                return _built(member, named[1], dtypes=dtypes)
-        nominal = nominal_class(annotation)
-        if nominal is not None and nominal is not object:
-            # A field typed with a class, or a generic of one, takes a record of the class itself or
-            # of any class derived from it or function returning it; `object`
-            # declares nothing, and its record stays the record it is.
-            named = class_record(value)
-            if named is not None:
-                return _built(_member(named[0], (nominal,)), named[1], dtypes=dtypes)
-            if dataclasses.is_dataclass(nominal):
-                # A record reads as its kind's own class: a command line's subcommands are its parser's
-                # alone (`RunConfig.cli`, `Bound.flagged`), so a run saved and read back is the run.
-                return _construct(nominal, value, dtypes=dtypes)
-        if typing.get_origin(annotation) in _MAPPINGS:
-            keys, entries = typing.get_args(annotation)
-            return {_key(keys, str(name)): _rebuilt(entries, entry, dtypes=dtypes, name=str(name))
-                    for name, entry in value.items()}
-        # A record with no value class behind it, such as one of the unets'
-        # per-stage attention settings: entries are walked.
-        return {name: _rebuilt(entry, record, dtypes=dtypes, name=str(name))
-                for entry, (name, record) in zip(entry_types(annotation, len(value)), value.items(),
-                                                 strict=True)}
     if isinstance(value, (list, tuple)):
         rebuilt = [_rebuilt(entry, record, dtypes=dtypes)
                    for entry, record in zip(entry_types(annotation, len(value)), value, strict=True)]
         return tuple(rebuilt) if wants_tuple(annotation) else type(value)(rebuilt)
     return configured(value)
+
+
+class RecordRead(NamedTuple):
+    """How the reader reads a mapping a field holds (`record_read`), what it `make`s of it (a dtype's name
+    read or not), and, a record, of what member and fields (`unnamed`: None where no one class holds it)."""
+
+    how: Literal["bound", "built", "called", "constructed", "unnamed", "data", "function", "shared",
+                 "inner", "mapping", "entries"]
+    make: Callable[[bool], Configured]
+    member: Callable[..., Configured] | None = None
+    fields: Mapping[str, object] = NO_RECORD
+    inner: Annotation = None
+
+
+def record_read(annotation: Annotation, value: Mapping[str, object]) -> RecordRead:
+    """How a field declared `annotation` reads a mapping `value` (`RecordRead`), building nothing till it is
+    made: the one dispatch of the reader (`_rebuilt`) and of a comparison of two models (`dew._computing`).
+    A class record (`to_record` writes it) builds the class it names, which must be the field's class, derive
+    from it, belong to its union, or be a function declared to return one; a function record is the function;
+    a mapping a field declares as data is that data, whatever class it names (row 21109); any other mapping
+    is the record of the field's own dataclass, or its entries walked, a key the path its type states."""
+    if annotation is JSON:
+        # Data a record holds as written, whatever it spells (a chat message's `{"function": ...}`).
+        return RecordRead("data", lambda _: configured(value))
+    annotation = _resolved(annotation)
+    named = class_record(value)
+    if (kinds := _bound_kinds(annotation)) is not None:
+        if named is None:
+            raise ValueError(f"a bound member is the record that names it, "
+                             f"{{'class': ..., 'fields': {{...}}}}, not {value!r}")
+        bound = _member(named[0], kinds or (object,))
+        # Read here: a partial a caller calls hands its member its arguments (`Bound.read`).
+        return RecordRead("bound", lambda _: _Bound(bound, **read_arguments(bound, named[1])), bound,
+                          named[1])
+    if set(value) == {"function"} and isinstance(value["function"], str) and _admits_function(annotation):
+        return RecordRead("function", lambda _: imported(str(value["function"])))
+    if (annotation not in (None, object) and not _holds_data(_unwrapped(annotation))
+            and _sharing(value) is not None):
+        return RecordRead("shared", lambda dtypes: _shared(annotation, value, dtypes=dtypes))
+    if typing.get_origin(annotation) in (Union, types.UnionType):
+        inner = [member for member in _union_members(annotation) if member is not type(None)]
+        if len(inner) == 1:
+            return RecordRead("inner", lambda dtypes: _rebuilt(inner[0], value, dtypes=dtypes),
+                              inner=inner[0])
+        # A class record builds one of the union's classes; a union of no class but a mapping (`JSON`'s)
+        # keeps a mapping as the record it is.
+        mappings = [member for member in inner if _holds_data(member)]
+        classes = tuple(member for member in inner if isinstance(member, type)
+                        and member not in (bool, int, float, str, *mappings))
+        if named is not None and (classes or not mappings):
+            if not classes:
+                raise ValueError(f"{annotation} declares no class, so nothing builds the record {value!r}")
+            return _record(_member(named[0], classes), named[1])
+        if mappings:
+            return RecordRead("data", lambda _: configured(value))
+        fitting = _fitting(classes, value)
+        return RecordRead("unnamed", lambda dtypes: _unnamed(annotation, fitting, value, dtypes=dtypes),
+                          fitting[0] if len(fitting) == 1 else None, value)
+    if named is not None and (typing.get_origin(annotation) is Callable or annotation is Callable):
+        # A callable field (a Sequential's layers, a loss) takes a record of a class whose instances run.
+        called = _member(named[0], (object,))
+        if not _owned(called, called=True):
+            raise ValueError(
+                f"{named[0]!r} names {called!r}; a callable field's class record names a class "
+                f"whose instances are called, of Dew's or of a trusted package (trust=, --trust), "
+                f"and a function is the record {{'function': ...}}")
+        return _record(called, named[1], "called")
+    nominal = nominal_class(annotation)
+    if nominal is not None and nominal is not object and not _holds_data(nominal):
+        # A field typed with a class, or a generic of one, takes a record of the class, a class derived from
+        # it or a function returning it; `object` declares nothing, and its record stays the record it is.
+        if named is not None:
+            return _record(_member(named[0], (nominal,)), named[1])
+        if dataclasses.is_dataclass(nominal):
+            # A record reads as its kind's own class (`RunConfig.cli`): a run read back is the run.
+            return RecordRead("constructed", lambda dtypes: _construct(nominal, value, dtypes=dtypes),
+                              nominal, value)
+    if typing.get_origin(annotation) in _MAPPINGS:
+        keys, entries = typing.get_args(annotation)
+        return RecordRead("mapping", lambda dtypes: {
+            _key(keys, str(name)): _rebuilt(entries, entry, dtypes=dtypes, name=str(name))
+            for name, entry in value.items()})
+    # A record with no value class behind it (a unet's per-stage attention settings): entries are walked.
+    return RecordRead("entries", lambda dtypes: {
+        name: _rebuilt(entry, record, dtypes=dtypes, name=str(name))
+        for entry, (name, record) in zip(entry_types(annotation, len(value)), value.items(), strict=True)})
+
+
+def _record(member: Callable[..., Configured], fields: Mapping[str, object],
+            how: Literal["built", "called"] = "built") -> RecordRead:
+    """A class record of `member` over `fields`, `_built` from them."""
+    return RecordRead(how, lambda dtypes: _built(member, fields, dtypes=dtypes), member, fields)
+
+
+def _bound_kinds(annotation: Annotation) -> tuple[type, ...] | None:
+    """The kinds a field declared `annotation` binds a member of (`functools.partial[JepaPredictor]`'s; `Any`
+    names none), None where it holds no bound member."""
+    if typing.get_origin(annotation) is not functools.partial and annotation is not functools.partial:
+        return None
+    return tuple(each for each in typing.get_args(annotation) if isinstance(each, type) and each is not Any)
+
+
+def _fitting(classes: tuple[type, ...], value: Mapping) -> list[type]:
+    """The classes of `classes` that read `value` as their record as written (`_holds_record`), else as saved
+    (`_records.saved_fields`): retirement never makes a record ambiguous (`_unnamed`)."""
+    return ([member for member in classes if member is not object and _holds_record(member, value)]
+            or [member for member in classes if member is not object
+                and _holds_record(member, value, saved=True)])
 
 
 _SCALARS: Mapping[type, Callable[[object, str], object]] = {
@@ -1263,27 +1318,6 @@ def _argument_type(member: type | Callable[..., Configured], name: str) -> Annot
         logging.getLogger(__name__).debug("%s's %s declares no type a record reads: %s", member, name,
                                           str(unresolved))
         return None
-
-
-def _bound(value: object, declared: tuple[Annotation, ...]) -> functools.partial:
-    """A member bound by keyword (`Bound.bound`) from its class record, `{"class": ..., "fields": {...}}`,
-    each field read against the member's own annotation; or the partial given, its arguments as they are.
-    A member the partial's annotation names (`functools.partial[JepaPredictor]`) is one of that class,
-    checked before its arguments are read, a partial given among them; `Any` names none, and any other
-    kind is its record's to check (`Bound._member`)."""
-    held = tuple(each for each in declared if isinstance(each, type) and each is not Any)
-    if isinstance(value, functools.partial):
-        if held and not _of_kind(value.func, held):
-            raise ValueError(f"{value!r} binds no {' or '.join(each.__name__ for each in held)}")
-        return value
-    named = class_record(value) if isinstance(value, Mapping) else None
-    if named is None:
-        raise ValueError(f"a bound member is the record that names it, {{'class': ..., 'fields': {{...}}}}, "
-                         f"not {value!r}")
-    member = _member(named[0], held or (object,))
-    # Read here: a partial a caller calls hands its member the arguments it takes (a config's bound member
-    # holds its records until it is built, `Bound.read`).
-    return _Bound(member, **read_arguments(member, named[1]))
 
 
 def _taken(member: Callable[..., Configured], fields: Mapping[str, object], *,
@@ -1643,36 +1677,6 @@ def constructor_fields(member: type) -> tuple[dataclasses.Field, ...]:
     rebuilding an instance under another class (a wrapper's, `wrapper_layers`) passes on."""
     return tuple(field for field in dataclasses.fields(member)
                  if field.init and field.name not in ("parent", "name"))
-
-
-def computing_fields(member: type | Callable[..., Configured], *, kept: Collection[str] = ()
-                     ) -> tuple[str, ...]:
-    """The fields of `member`, a model's class, that say what it computes (`member_fields`): every one but
-    those it marks `dew._records.RUNS`, which say how it runs or trains (its dtype, precision and kernels,
-    remat, dropout, the initialization loaded weights replace), a field also marked one of the metadata
-    keys `kept` (`_records.NUMBERS`, `_records.ROUNDS`) among them. The one statement of what makes two
-    models one (`computing_differences`)."""
-    held = record_class(member)
-    runs = () if held is None else {field.name for field in constructor_fields(held)
-                                    if field.metadata.get(_records.RUNS)
-                                    and not any(field.metadata.get(key) for key in kept)}
-    return tuple(name for name, _, _ in member_fields(member) if name not in runs)
-
-
-def computing_differences(member: type | Callable[..., Configured], ours: Mapping[str, object],
-                          theirs: Mapping[str, object], *, kept: Collection[str] = ()
-                          ) -> dict[str, tuple[object, object]]:
-    """Each field of `member` that says what a model computes (`_computing.computing_parts`, with `kept`) on
-    which `ours` and `theirs`, two models' fields by name, differ, as its two values, ours first; a field one
-    of them lacks is None there. Empty where the two are one model, whatever runs or trains them: a saved
-    run's weights average with another's (`dew.checkpoints.averaged`), an export reads back as the model
-    (`dew.interop.hf_decoders.refuse_rebuilt`), a run resumes on other devices (`RunConfig.check_resume`,
-    which keeps the numbers it trains in)."""
-    from dew._computing import computing_parts
-
-    mine, other = computing_parts(member, ours, theirs, kept=kept)
-    return {name: (ours.get(name), theirs.get(name)) for name in computing_fields(member, kept=kept)
-            if mine.get(name) != other.get(name)}
 
 
 def rebuilt[Built](member: Callable[..., Built], model: DataclassInstance) -> Built:
