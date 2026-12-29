@@ -199,10 +199,13 @@ def _key(name: str, question: tuple, named: Mapping) -> tuple:
     return name, (question, ()) if not named and _plain(question) else stated((question, named))
 
 
-def _placed(held: Facts, opened: Mapping[Scope, Hashable]) -> dict[Hashable, tuple[Callable[[], Hashable],
-                                                                                 Hashable]]:
+def _placed(held: Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]],
+            opened: Mapping[Scope, Hashable]) -> Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]:
     """`held`, facts a recording read, as a recording opened as `opened` holds them: each fact whose question
-    a recording holds as it was placed (`_LOCATED`) placed for this one, asked again as it places it."""
+    a recording holds as it was placed (`_LOCATED`) placed for this one, asked again as it places it;
+    `held` itself where it holds none such."""
+    if not any(isinstance(key, tuple) and key[0] in _LOCATED for key in held):
+        return held
     placed = {}
     for key, answered in held.items():
         if not (isinstance(key, tuple) and isinstance(key[0], str) and key[0] in _LOCATED):
@@ -325,6 +328,13 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
     return _declared(reader, None)
 
 
+def noted(value: Scope) -> Scope:
+    """Declare `value` one each `recording` notes as it opens (`_Open.opened`), beside the scopes of scoped
+    facts: what a fact's `located` places its question by (a module tree's root, `dew.nn.precision`)."""
+    _SCOPES[value] = None
+    return value
+
+
 def scoped_fact[**Question, Answer](scope: Scope, *, located: Located | None = None
                                     ) -> Callable[[Callable[Question, Answer]], Callable[Question, Answer]]:
     """Declare a reader a fact (`traced_fact`) whose answers hold within the context `scope` names (a
@@ -350,14 +360,20 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
     @functools.wraps(reader)
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
-        if recordings := _reaching(scope):
-            held = stated(answer)
-            placed = [(each.reads, question if located is None else located(question, each.opened))
-                      for each in recordings]
+        if not (recordings := _reaching(scope)):
+            return answer
+        held = stated(answer)
+        if located is None:
+            key, answered = _key(name, question, named), ((lambda: stated(reader(*question, **named))), held)
             with _LOCK:
-                for recorded, asked in placed:
-                    recorded[_key(name, asked, named)] = (
-                        lambda asked=asked: stated(reader(*asked, **named))), held
+                for each in recordings:
+                    each.reads[key] = answered
+            return answer
+        placed = [(each.reads, located(question, each.opened)) for each in recordings]
+        with _LOCK:
+            for recorded, asked in placed:
+                recorded[_key(name, asked, named)] = (
+                    lambda asked=asked: stated(reader(*asked, **named))), held
         return answer
 
     return read

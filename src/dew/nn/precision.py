@@ -1219,7 +1219,7 @@ def qwix_rule(op: str = "dot_general"):
     None, asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on
     what it reads itself, never on the rules the call's provider answers."""
     token = interception_token()
-    rule = _rule_here(op, None if (path := _path(token)) is None else ("at", path))
+    rule = _rule_here(op, None if (path := _path(token)) is None else ("here", path))
     if token is None or _rules_held(token) is not None:
         return rule
     from qwix import pallas as qwix_pallas
@@ -1229,27 +1229,42 @@ def qwix_rule(op: str = "dot_general"):
 
 
 def _placed_path(token, place: tuple | None) -> tuple | None:
-    """The module path `place` names (`_rule_here`'s): `("at", path)` that path, `("within", suffix)` the
-    calling module's path and `suffix` beneath it, None the calling module's (`_path`), as a read where no
-    path answers (outside Qwix's interception, a declared call's held rules) is asked again."""
+    """The module path `place` names (`_rule_here`'s): `("here", path)` the calling module's own, as read,
+    and `("at", path)` that path, `("within", suffix)` the calling module's path and `suffix` beneath it,
+    None the calling module's (`_path`), as a read where no path answers (outside Qwix's interception, a
+    declared call's held rules) is asked again."""
     here = _path(token)
-    if place is None or place[0] == "at":
+    if place is None or place[0] != "within":
         return here if place is None else place[1]
     return None if here is None else (*here, *place[1])
 
 
+@_facts.noted
+def _root():
+    """The root of the calling module's tree where Qwix intercepts (`qwix.pallas.current_module_root`), None
+    elsewhere: an identity each recording notes as it opens, which tells a path read in its own tree from
+    one read in a model applied afresh within it (`_from_begin`), both paths counting from ()."""
+    if interception_token() is None:
+        return None
+    from qwix import pallas as qwix_pallas
+
+    return qwix_pallas.current_module_root()
+
+
 def _from_begin(question: tuple, opened) -> tuple:
-    """`_rule_here`'s question as a recording that opened as `opened` holds it (`dew._facts.Located`): the
-    path read beneath the module the recording began at (`_entry`'s path) as `("within", suffix)`, asked
-    again beneath wherever its value is taken (a held span's sibling); any other path, a child root's a
-    program applies, `("at", path)`, asked there wherever it is taken."""
+    """`_rule_here`'s question as a recording that opened as `opened` holds it (`dew._facts.Located`): a
+    path read in the tree the recording began in (`_root`) beneath the module it began at (`_entry`'s
+    path) as `("within", suffix)`, asked again beneath wherever its value is taken (a held span's
+    sibling); any other, read in a model applied afresh (its own root) or outside where it began, `("at",
+    path)`, asked there wherever it is taken. A question placed `at` stays so."""
     op, place = question
     path = _placed_path(interception_token(), place)
-    if place is None or path is None:
+    if place is None or path is None or place[0] == "at":
         return question
     begun = opened.get(_entry)
     start = None if begun is None else begun[1]
-    if start is None or tuple(path[:len(start)]) != tuple(start):
+    if (start is None or _root() is not opened.get(_root)
+            or tuple(path[:len(start)]) != tuple(start)):
         return op, ("at", tuple(path))
     return op, ("within", tuple(path[len(start):]))
 

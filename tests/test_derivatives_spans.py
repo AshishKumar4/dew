@@ -172,6 +172,51 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     assert traces() == {}
 
 
+def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_wherever_it_is_taken(traces):
+    """One marked span applying a model afresh (`Child().apply`: a root of its own, whose path reads () as
+    the quantized model's root does) that reads the quantized attention's rule, called at the root of a
+    model Qwix quantizes directly by a rule matching roots alone, then from a named module of it: the read
+    is held at the fresh model's root (`dew.nn.precision._from_begin`, told by the tree's root, never by a
+    path's prefix), so the span is traced once and taken again in the named module, both computing as the
+    quantized child, and the whole is taken again with no trace."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import attention_quantized, derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            jax.monitoring.record_event("/test/span", body="child")
+            return x * (2.0 if attention_quantized.owner() is None else 3.0)
+
+    span = derivatives.marked(Algebra(), lambda x: Child().apply({}, x))
+
+    class Named(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x), Named(name="named")(x)
+
+    rule = qwix.QtRule(module_path="^$", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    x = jnp.ones((4,), jnp.float32)
+
+    def applied():
+        for each in jax.jit(lambda x: model.apply({}, x))(x):
+            np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+    applied()
+    assert traces() == {"child": 1}
+    applied()
+    assert traces() == {}
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays
