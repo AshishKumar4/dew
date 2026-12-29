@@ -276,7 +276,7 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     priced, every other gather refused)."""
     from dew.mesh import FSDP_AXIS, TENSOR_AXIS
     from dew.telemetry.instrumentation import WeightGather
-    from dew.training.repricing import axis_groups, priced_gathers, within
+    from dew.training.repricing import axis_groups, crossings, priced_gathers, within
 
     mesh = jax.make_mesh((4, 2), (FSDP_AXIS, TENSOR_AXIS), devices=jax.devices()[:8])
     fsdp, tensor = axis_groups(mesh, FSDP_AXIS), axis_groups(mesh, TENSOR_AXIS)
@@ -298,10 +298,11 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
     gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
     rates = {FSDP_AXIS: 256.0, TENSOR_AXIS: 1024.0}
-    assert priced_gathers(gathered, mesh, rates.get) == ((3.0, 4.0), (9.0, 9.0))
-    assert priced_gathers(gathered, mesh, {FSDP_AXIS: 256.0}.get) == ((3.0, math.inf), (9.0, 9.0))
+    assert priced_gathers(crossings(gathered, mesh), mesh, rates) == ((3.0, 4.0), (9.0, 9.0))
+    assert priced_gathers(crossings(gathered, mesh), mesh, {FSDP_AXIS: 256.0}) == (
+        (3.0, math.inf), (9.0, 9.0))
     across = gather((1.0, 1.0), [frozenset(range(8))], hidden=True)
-    assert priced_gathers([*gathered, across], mesh, rates.get) == ((3.0, 4.0), (9.0, math.inf))
+    assert priced_gathers(crossings([*gathered, across], mesh), mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
 
 
 def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure():

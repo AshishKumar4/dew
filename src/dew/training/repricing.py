@@ -73,19 +73,27 @@ class Updated(NamedTuple):
         return self.seconds + split * (self.exposed[1] + self.hideable[1])
 
 
+type Crossing = tuple[WeightGather, str | None]
+"""A weight gather and the mesh axis whose devices it lies within (`crossings`), None for no one axis."""
+
+
 class Staged(NamedTuple):
     """A fitted step's update as one process reads it before any link is asked (`staged`): its roofline's
-    seconds (`update_seconds`), its weight gathers (`gathered_weights`) and the mesh axes they cross
-    (`crossed`), whose rates every process asks together (`FitSearch.update_priced`)."""
+    seconds (`update_seconds`) and its weight gathers, each with the axis it crosses (`crossings`), whose
+    links every process asks together (`FitSearch.update_priced`)."""
 
     seconds: float
-    gathered: list[WeightGather]
-    axes: tuple[str, ...]
+    crossings: list[Crossing]
+
+    @property
+    def axes(self) -> list[str]:
+        """The axes its gathers cross, each once."""
+        return sorted({axis for _, axis in self.crossings if axis is not None})
 
     def updated(self, mesh: Mesh, rates: Mapping[str, float | None]) -> Updated:
         """Its update (`Updated`), each gather on its axis's link at that link's rate of `rates`
         (`priced_gathers`)."""
-        return Updated(self.seconds, *priced_gathers(self.gathered, mesh, rates))
+        return Updated(self.seconds, *priced_gathers(self.crossings, mesh, rates))
 
 
 def staged(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget,
@@ -98,7 +106,7 @@ def staged(candidate: Candidate, executable: jax.stages.Compiled, split: int, ta
     gathered = gathered_weights(executable, step_weights(executable))
     if seconds is None or gathered is None:
         return None
-    return Staged(seconds, gathered, crossed(gathered, mesh))
+    return Staged(seconds, crossings(gathered, mesh))
 
 
 def unpriced(axis: str) -> float | None:
@@ -106,24 +114,23 @@ def unpriced(axis: str) -> float | None:
     del axis
 
 
-def crossed(gathered: Sequence[WeightGather], mesh: Mesh) -> tuple[str, ...]:
-    """The axes of `mesh` whose devices each of `gathered` lies within (`axis_groups`), each once, in the
-    mesh's order: the links a microbatch's gathers cross."""
-    axes = _axes(mesh)
-    return tuple(axis for axis in axes if any(_on(each, axes, mesh) == axis for each in gathered))
+def crossings(gathered: Sequence[WeightGather], mesh: Mesh) -> list[Crossing]:
+    """Each of `gathered` with the axis of `mesh` whose device groups hold each of its own (`axis_groups`,
+    `within`), None for one over devices of no one axis."""
+    axes = {axis: axis_groups(mesh, axis) for axis, width in mesh.shape.items() if width > 1}
+    return [(each, next((axis for axis, groups in axes.items() if within(each, groups, mesh.size)), None))
+            for each in gathered]
 
 
-def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rates: Mapping[str, float | None]
+def priced_gathers(crossed: Sequence[Crossing], mesh: Mesh, rates: Mapping[str, float | None]
                    ) -> tuple[tuple[float, float], tuple[float, float]]:
     """A microbatch's weight gathers' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`):
-    each gather at its fewest and most runs over the link of the axis its device groups lie within, at that
-    link's rate of `rates`, each device taking the shards its group's others hold; one over devices of no
-    one axis, or of an axis of no rate, none at fewest and unbounded at most."""
-    axes = _axes(mesh)
+    each gather (`crossings`) at its fewest and most runs over its axis's link, at that link's rate of
+    `rates`, each device taking the shards its group's others hold; one over devices of no one axis, or of
+    an axis of no rate, none at fewest and unbounded at most."""
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
-    for each in gathered:
+    for each, axis in crossed:
         held = hideable if each.hidden else exposed
-        axis = _on(each, axes, mesh)
         rate = None if axis is None else rates.get(axis)
         if not rate:
             held[1] = math.inf  # A link of no stated or measured rate: none at fewest, unbounded at most.
@@ -133,16 +140,6 @@ def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rates: Mapping[
             moved = each.bytes * (widest - 1) / widest / rate
             held[0], held[1] = held[0] + moved * each.runs[0], held[1] + moved * each.runs[1]
     return (exposed[0], exposed[1]), (hideable[0], hideable[1])
-
-
-def _axes(mesh: Mesh) -> dict[str, list[frozenset[int]]]:
-    """Each axis `mesh` splits, by its device groups (`axis_groups`), in the mesh's order."""
-    return {axis: axis_groups(mesh, axis) for axis, width in mesh.shape.items() if width > 1}
-
-
-def _on(gather: WeightGather, axes: Mapping[str, Sequence[frozenset[int]]], mesh: Mesh) -> str | None:
-    """The axis whose device groups hold each of `gather`'s (`within`), None for one of no one axis."""
-    return next((axis for axis, groups in axes.items() if within(gather, groups, mesh.size)), None)
 
 
 def axis_groups(mesh: Mesh, axis: str) -> list[frozenset[int]]:

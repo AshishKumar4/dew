@@ -1586,7 +1586,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if prepare is not None and (kept_p := prepare.lowered) is not None:
             candidate = dataclasses.replace(candidate, prepare=lambda: kept_p)
         read = staged(candidate, executable, split, target, self.mesh)
-        axes = sorted(set().union(*self.gather([] if read is None else list(read.axes))))
+        axes = sorted(set().union(*self.gather([] if read is None else read.axes)))
         rates = {axis: self.link_rate(axis) for axis in axes}
         return None if read is None else read.updated(self.mesh, rates)
 
