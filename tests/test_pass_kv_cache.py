@@ -332,11 +332,10 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
     of a row's slots, `pass_keys.in_window` over its ring and the call alone). On a host its calls' logits
     are its uncached forward's, which reads both sources (check 1)."""
     from flax import linen as nn
+    from jax.core import ShapedArray
     from jax.extend.mlir import ir
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
-
-    from jax.core import ShapedArray
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
     from dew.nn.programs import equations
