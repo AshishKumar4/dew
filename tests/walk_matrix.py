@@ -92,8 +92,37 @@ def as_fla(fn):
     return run
 
 
-TRUTHS = {"diagonal_scan": token_by_token, "wkv4": as_fla(rwkv4.recurrent_wkv4)}
-"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4."""
+def fla_rwkv4(time_decay, time_first, key, value, state, starts):
+    """RWKV4's WKV a token at a time as fla's kernel steps it (fla/ops/rwkv4/fused_recurrent.py:94-114), its
+    own and not Dew's walk: the running maximum `eps` decayed by adding `w` each token, not aged from the key
+    that set it, in the inputs' precision and at least fp32. `state` is fla's carry `[B, 3, C]` (alpha, beta,
+    eps), a document's first token (`starts`) entering an empty past; returns the outputs in the inputs'
+    dtype and fla's final carry."""
+    work = jnp.promote_types(jnp.result_type(key, value), jnp.float32)
+    w, u = -jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work)
+    first = jnp.zeros(key.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
+
+    def step(carry, token):
+        k, v, fresh = token
+        k, v = k.astype(work), v.astype(work)
+        alpha, beta = (jnp.where(fresh[:, None], 0.0, part) for part in carry[:2])
+        eps = jnp.where(fresh[:, None], -jnp.inf, carry[2])
+        tau = jnp.maximum(u + k, eps)
+        past, present = jnp.exp(eps - tau), jnp.exp(u + k - tau)
+        out = (past * alpha + present * v) / (past * beta + present)
+        decayed = w + eps
+        eps = jnp.maximum(decayed, k)
+        kept, added = jnp.exp(decayed - eps), jnp.exp(k - eps)
+        return (kept * alpha + added * v, kept * beta + added, eps), out
+
+    entering = tuple(jnp.asarray(state)[:, part].astype(work) for part in range(3))
+    final, out = jax.lax.scan(step, entering, (jnp.moveaxis(key, 1, 0), jnp.moveaxis(value, 1, 0), first.T))
+    return jnp.moveaxis(out, 0, 1).astype(jnp.result_type(key, value)), jnp.stack(final, axis=1)
+
+
+TRUTHS = {"diagonal_scan": token_by_token, "wkv4": fla_rwkv4}
+"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4, each
+fla's own (`as_fla` reads a walk's final carry as fla's)."""
 
 
 def _starts(rng: np.random.Generator, length: int, packed: bool) -> np.ndarray:

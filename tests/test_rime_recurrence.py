@@ -852,6 +852,32 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
 
 
+@pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])
+def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(given):
+    """RWKV4 on its portable route (`wkv4="xla"`) over keys and values whose rows an Explicit axis splits,
+    from no carry or from fla's whole one: its carry enters the token walk split as the steps compute it, so
+    the walk traces (row 21104: a fresh carry entered whole and left split, which JAX's scan refused), a
+    fresh carry comes back split by the rows and a given one placed as it was given, as the native walk's do
+    (`diagonal.channel_walk`)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("rows",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, spec=P()):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec))
+
+    rows, length, width = 4, 16, 128
+    tokens = placed(rows, length, width, spec=P("rows"))
+    entering = (placed(rows, 3, width),) if given else ()
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="xla"):
+        _, final = jax.jit(wkv4).trace(placed(width), placed(width), tokens, tokens, *entering).out_info
+    split = tuple(final.sharding.spec) + (None,) * (final.ndim - len(final.sharding.spec))
+    assert split == ((None,) if given else ("rows",)) + (None, None), final.sharding
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan", "selective_scan"])
 def test_channel_walks_carry_the_cache_through_a_two_token_verify(kind):

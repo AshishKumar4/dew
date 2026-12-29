@@ -17,13 +17,15 @@ scan rounds them in another order, and a near tie goes to another key whole than
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew._rime import composites
+from dew.mesh import explicit_placement
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import varying_like
+from dew.nn.sharding import placed_like, varying_like
 
 from .diagonal import channel_case, channel_op, channel_spec, channel_walk, checkpoint_stride
 from .generation import Choice
@@ -127,6 +129,20 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
 def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """`wkv4`'s recurrence a token at a time as fla's kernel steps it (fused_recurrent.py:94-114) and Rime's
     walk means it (`composites.wkv4_meaning`), in at least fp32 (float64 where the inputs are): `wkv4`'s
-    portable route, operands and results as its."""
-    decay, bonus, state, _ = _parameters(time_decay, time_first, key, value, state)
-    return composites.wkv4_meaning(key, value, decay, bonus, state, starts, span_tokens=1)[:2]
+    portable route, operands and results as its. Its carry is placed as the native walk's
+    (`diagonal.channel_walk`): split as the keys' rows and channels through the walk, which a token's step
+    computes from them, and a given carry's final placed as it was given."""
+    decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
+    out, final = composites.wkv4_meaning(key, value, decay, bonus, _as_rows(carry, key), starts,
+                                         span_tokens=1)[:2]
+    return out, final if state is None else placed_like(final, state)
+
+
+def _as_rows(carry, key):
+    """`carry` `[B, 4, C]` placed as `key` `[B, S, C]` places its rows and channels where an Explicit axis
+    places it (`dew.mesh.explicit_placement`); as it is elsewhere."""
+    placed = explicit_placement(jax.typeof(key))
+    if placed is None:
+        return carry
+    rows, _, channels = (*placed.spec, *(None,) * (key.ndim - len(placed.spec)))
+    return jax.sharding.reshard(carry, NamedSharding(placed.mesh, P(rows, None, channels)))
