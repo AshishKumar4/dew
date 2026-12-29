@@ -33,7 +33,7 @@ import numpy as np
 from arm_arithmetic import drawn_on_the_host
 from generation_support import TOPOLOGY, node_target
 from gpu_flow import Cell, run_cells
-from kernel_compile import left_to_xla
+from kernel_compile import held_fusions, left_to_xla
 from model_support import float64_twin
 from reference_error import as_given, assert_as_exact
 from tier_wire import TRUTHS, preparing, unit_needs
@@ -820,12 +820,16 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
     kind's, each of a flow's prepare's halves within the task's deadline where the whole flow was not
     (train 1540's red block: a user's sinks flow's sm90 prepare at 428 to over 490 s of 490): its arms
     compiled for the node's GPU into the kind's store, Dew's arm's routes held to the ones it is for
-    (`held_routes`), the reference arm's to its reference path; then every draw's truth (`judge`). The
+    (`held_routes`) and its launches to the fused ones stated of it (`held_fusions`; a program left to its
+    GPU, once its run compiles it there: `loaded`), the reference arm's to its reference path; then every
+    draw's truth (`judge`). The
     choices its Dew arm's compile claims on the node's GPU (`claimed`) are published in its store (`CLAIMS`),
     once, for every kind's admission (`unclaimed`). Whether it prepared: none where no kind's published
     claims hold a choice the flow is for and every kind's are published, the flow's skip, whole, which its
     run reads again; a kind whose others have yet to publish prepares, its run deciding. A flow naming a
     route it is for onto the reference path is refused before that (`held_pins`)."""
+    from dew.training.ahead import host_gpus
+
     held_pins(flow)
     held_process(flow)
     target = node_target()
@@ -840,6 +844,9 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
     if unclaimed(flow, target.generation):
         return False
     held_routes(flow, found, target.generation)
+    if dew is not None:
+        on_node = host_gpus(target.generation, os.environ[TOPOLOGY], 1)
+        held_fusions(flow.name, kind, dew.programs[f"{kind} dew"].loaded(on_node), target.generation)
     with generation.chosen(**reference_kernels()):
         reference, found, refused = _compiled(flow, named, "reference", target, kind)
     held_reference(flow, found[kind])
@@ -848,7 +855,8 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
         if programs is not None:
             programs.save(directory / f"{arm}.programs")
     (directory / ON_DEVICE).write_text(json.dumps({
-        "programs": {**on_device, **refused}, "left": left_to_xla(target.generation), "stamp": stamp()}))
+        "programs": {**on_device, **refused}, "left": left_to_xla(target.generation),
+        "target": target.generation, "stamp": stamp()}))
     judge(flow, {}, kind, target)
     programs = need(flow, dew, reference, directory / "truths")
     (directory / NEED).write_text(json.dumps(programs))
@@ -933,6 +941,8 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
             program, shapes = named[name]
             held[name] = jax.jit(functools.partial(_traced_under, program, kernels)).lower(*shapes).compile()
             truths.unprepared(f"{flow.name} {name}: {why}", AT_RUN, site=f"{flow.name} {name}")
+            if name.endswith(" dew"):
+                held_fusions(flow.name, kind, held[name], stated["target"])
     held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")},
                   stated["left"])
     return {name: as_given(lambda params, *inputs, program=program: jax.device_get(
