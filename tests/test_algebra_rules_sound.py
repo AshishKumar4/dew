@@ -19,7 +19,7 @@ from reference_error import assert_as_exact
 from sympy.core.sympify import sympify
 
 from dew._rime import pricing, terms
-from dew._rime.algebra import Term, TypedJobBuilder, func_id, rel_id
+from dew._rime.algebra import Term, TypedJobBuilder
 
 _TERM_METHOD = {op: name for name, op in Term._CONSTRUCTOR_OPS.items()}
 
@@ -296,11 +296,11 @@ class Evaluated:
         return found == other
 
 
-_ALL_AST = {rs["name"]: rs for rs in _rime.algebra_rulesets_ast()}
-_ALL_AST["facts"] = _rime.algebra_facts_ruleset_ast()
-SETS = _ALL_AST
-"""Every rule set Rime holds: the term sets, the fact closure every region's saturation runs, and the carried
-split's."""
+SETS = {rs["name"]: rs for rs in _rime.algebra_rulesets_ast() if rs["name"] not in ("carrying", "carried")}
+SETS["facts"] = _rime.algebra_facts_ruleset_ast()
+"""Every rule set a region's saturation runs: the term sets and the fact closure; Rime's carried-state
+split's none, which no derivation of Dew's runs (its recurrences' chunk forms are written,
+`dew.nn.kernels.recurrence_forms`)."""
 
 
 def _parts(rule: dict) -> tuple:
@@ -617,7 +617,7 @@ def _mode_power(params) -> int:
 def _shape_fact(matched, conditions, actions):
     if matched is None:
         # A value is a matrix exactly when the array has two axes.
-        matrix_rel = rel_id("matrix")
+        matrix_rel = _rime.algebra_schema_ids()["rels"]["matrix"]
         for shape in SHAPES:
             with _rime.RimeNativeSession() as session:
                 builder = TypedJobBuilder()
@@ -663,7 +663,7 @@ def _dtypes(dtype):
     with jax.enable_x64(new_val=True):
         region = terms.region(jax.make_jaxpr(layer)(jax.ShapeDtypeStruct((4, 8), dtype),
                                                     jax.ShapeDtypeStruct((8, 4), dtype)))
-    dtype_func = func_id("dtype")
+    dtype_func = _rime.algebra_schema_ids()["funcs"]["dtype"]
     with _rime.RimeNativeSession() as session:
         builder = TypedJobBuilder()
         for term, _ in region.shapes:
@@ -681,9 +681,7 @@ def _dtypes(dtype):
         session.saturate_term([], 1, 1)
         for term, _ in region.shapes:
             expected = np.dtype(region.dtypes[terms.key(term)]).name
-            h = builder.handle_of(term)
-            assert h is not None
-            assert session.lookup_str(dtype_func, [h]) == expected, (
+            assert session.lookup_str(dtype_func, [builder.bind(term)]) == expected, (
                 dtype, term, expected,
             )
 
@@ -710,11 +708,6 @@ def _magnitude(action: dict, evaluated, matched, conditions):
     for required, powers in zip(proof.output_bounds(), assignments, strict=True):
         stated = _power(action["rhs"], bound, dict(zip(names, powers, strict=True)), evaluated)
         assert required is not None and stated >= required, (stated, required, powers)
-
-
-def _symbols(value):
-    return {symbol for entry in np.asarray(value, dtype=object).flat
-            for symbol in sympify(entry).free_symbols}
 
 
 def _identity(difference):
@@ -811,19 +804,9 @@ def _check_rule(name, index, rule):
     unions = [action for kind, action in actions if kind == "union"]
     stated = [action for kind, action in actions if kind == "set" and _set_name(action) == "log2_bound"]
     label = f"{name}[{index}]"
-    reader = None
-    if name == "carrying":
-        dependency, = conditions
-        left_side, right_side = _sides(dependency)
-        source = left_side if left_side["kind"] == "call" else right_side
-        if source["kind"] != "call" or source["args"][0]["kind"] != "var":
-            raise TypeError(f"no operand of {dependency}")
-        reader = source["args"][0]["name"]
     largest = None
     size = ()
-    for number, (evaluated, value) in enumerate(_instantiations(matched, conditions, symbolic=True)):
-        if reader is not None:
-            assert _symbols(evaluated.arrays[reader]) & _symbols(value), (label, reader, number)
+    for number, (evaluated, _) in enumerate(_instantiations(matched, conditions, symbolic=True)):
         # A tie keeps the first admitted layout in declaration order.
         shape = tuple(x.size * 8 ** x.ndim for x in evaluated.arrays.values())
         if largest is None or shape > size:

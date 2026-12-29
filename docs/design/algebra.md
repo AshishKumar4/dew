@@ -578,7 +578,7 @@ class Schedule(Protocol):            # how a chosen DAG's composed work becomes 
     def __call__(self, done: Work) -> float: ...              # the larger of its pieces and its span
     def tiebreak(self, done: Work) -> float: ...              # what tells two works of one time apart
     def unpriced(self, done: Work) -> tuple[float, ...]: ...  # work at a rate its target states none of
-# Fused(facts) prices XLA fusion. Walk(facts) prices a template's tile walk.
+# Fused(facts) prices XLA fusion.
 ```
 
 Cached forms share a target's pricing facts (`targets.pricing_key`), excluding only the allocator's memory
@@ -681,27 +681,17 @@ actual capacity still governs which compiler and training plans fit; it is not c
     | a row's sum, then a column sum of it; a row's sum and x's column sum; a row's max, then a column sum of x less it | 2 | 2 |
     | a row's sum, a product by it, a row sum of that | 3 | 3 |
     | the row means of x and of x·x, both outputs | 2 | 3 (kInput, kLoop, kLoop) |
-  - `cost.Walk` prices a tile using `dew._rime.facts.walked`. Its units run concurrently, so the
-    slowest unit determines the time. The launch accounts for staging the tile's operands.
-- Either schedule's time is the work-span model's (Brent's): the larger of a form's work at its units'
-  rates and its span, its critical path's dependent steps, at one step's latency. On XLA's path a step is
-  an iteration of a loop XLA lowers, its launches and its predicate (`GpuTarget.step_seconds`, each GPU's
-  measured as the slope of a loop's time over its iterations, its receipt beside it); a token loop's tokens
-  and a substitution's rows are a step each. On the template's path a step is a dependent reduction inside a
-  program, measured as one (`GpuTarget.kernel_step_seconds`: a Pallas program's 128-lane reduction read by the
-  next, its receipt beside it). The algebra's terms state no span of their own, extraction composing a span as
-  its largest node's (the level's peak), so a derived tile form's span is the derivation's to state. A whole
-  launch's step, its tile's load and products where its ring does not hide them, is the launch model's (row
-  4123).
+- The schedule's time is the work-span model's (Brent's): the larger of a form's work at its units' rates
+  and its span, its critical path's dependent steps, at one step's latency: an iteration of a loop XLA
+  lowers, its launches and its predicate (`GpuTarget.step_seconds`, each GPU's measured as the slope of a
+  loop's time over its iterations, its receipt beside it); a token loop's tokens and a substitution's rows
+  are a step each. The algebra's terms state no span of their own, extraction composing a span as its
+  largest node's (the level's peak).
 - Every rule is applied wherever its cost model prices the rewrite cheaper, with no condition on XLA: where XLA
   would make the same rewrite the result is the same. Commutativity only aids saturation, changing no form on
   its own.
 - A term keys a dictionary by its identity (`terms.key`), never its text.
-- Extraction for a template's interface (`derive`) prices candidates through the tile walk; a dev-time
-  candidate through XLA's fusion. Each shared term is priced once either way.
-- The tile walk reads no registers or rings when pricing a candidate: both are properties of a whole chosen DAG
-  at a tile size the derivation does not yet know. The template's derivation sizes its tiles to the form
-  chosen, its registers as kernel-templates.md §7 holds them.
+- A dev-time candidate is priced through XLA's fusion, each shared term once.
 
 ### 6.6 Saturation
 

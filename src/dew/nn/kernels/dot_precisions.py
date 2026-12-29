@@ -65,8 +65,8 @@ def product_precision(rows: int, depth: int, columns: int, dtype, *,
     schedule = facts.Fused(target)
 
     def seconds(preset: jax.lax.DotAlgorithmPreset) -> tuple[float, float]:
-        # Work no rate prices last, as `facts.cheaper_values` weighs it: no seconds price it, so none
-        # makes its algorithm cheaper.
+        # Work no rate prices last, as Rime's comparison of two schedules' seconds weighs it: no seconds
+        # price it, so none makes its algorithm cheaper.
         work = product_modes.product_work(rows, depth, columns, dtype=operand, precision=runs_as[preset],
                                           on=target)
         return sum(schedule.unpriced(work)), schedule(work)

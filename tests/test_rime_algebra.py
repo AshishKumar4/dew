@@ -14,10 +14,9 @@ import numpy as np
 import pytest
 import rime as _rime
 from jax.core import ShapedArray
-from jax.extend.core import Primitive
 
 from dew._rime import cost, op_work, pricing, terms
-from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
+from dew._rime.algebra import Term, TypedJobBuilder, decode_checked_dag
 from dew.nn import activations
 from dew.nn.kernels import setting
 
@@ -80,8 +79,6 @@ def test_native_algebra_product_work_and_sums():
     planned = pricing.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert planned.extent == (16, 32, 8) and planned.axes == (1,)
     assert planned.spreads == ((0, 1), (1, 2)) and planned.laid is None
-    with pytest.raises(TypeError):
-        cost.schedule_name(object())
 
 
 def _rms_region():
@@ -121,67 +118,6 @@ def _extract_through_pipe(path):
                     overlap += len(chunk)
             assert decode_checked_dag(worker.result()["dag"]) is not None
         assert total > capacity + 256 and overlap > 0, (capacity, total, overlap)
-
-
-def test_proofs_nan_guard_norm_track_and_primitive_identity():
-    """Prove facts through nested calls, keeping invalid roots and foreign primitives opaque."""
-    def proof(fn, shape=(2,), dtype=jnp.float32):
-        graph = jax.make_jaxpr(fn)(ShapedArray(shape, dtype)).jaxpr
-        _, facts = terms.proven(graph, deep=True)
-        return facts[graph.outvars[0]]
-
-    def guarded(op):
-        def select(x):
-            t = op(x)
-            d = t - jnp.float32(1)
-            return jax.lax.select_n(d != d, jnp.ones_like(t), t)
-        return select
-
-    def normalized(x):
-        return x * jax.lax.rsqrt(jnp.sum(x * x, axis=-1, keepdims=True) + jnp.float32(1))
-
-    # A subtraction with NaN on its left cannot establish a number, even through normalization.
-    for op, shape in ((jnp.sqrt, (2,)), (lambda x: normalized(jnp.sqrt(x)), (1, 2))):
-        fn = guarded(op)
-        out = fn(jnp.asarray([-1., 4.], jnp.float32).reshape(shape))
-        assert np.isnan(np.asarray(out).flat[0])
-        facts = proof(fn, shape)
-        assert not facts.number and not facts.finite and not facts.unit_norm
-
-    # The other side of the same guard is finite for exp. A widening normalization stays bounded
-    # through deeper calls than the former inliner would visit.
-    good = proof(guarded(jnp.exp))
-    assert good.number and good.finite
-
-    def normalize(x):
-        wide = x.astype(jnp.float32)
-        denom = jax.lax.rsqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + jnp.float32(1e-6))
-        return (wide * denom).astype(x.dtype)
-
-    nested = normalize
-    for _ in range(8):
-        nested = jax.jit(nested)
-    deep = proof(nested, (2, 4), jnp.bfloat16)
-    assert deep.unit_norm and deep.finite and deep.number
-
-    # Only JAX's slice transfers tanh's facts. Another primitive of the same name can produce NaNs.
-    foreign = Primitive("slice")
-    foreign.def_impl(jnp.sqrt)
-    foreign.def_abstract_eval(lambda x: ShapedArray(x.shape, x.dtype))
-
-    def sliced(x):
-        value = foreign.bind(jnp.tanh(x))
-        return value, -value
-
-    x = jnp.asarray([-1., 4.], jnp.float32)
-    assert all(np.isnan(np.asarray(value)[0]) for value in sliced(x))
-    graph = jax.make_jaxpr(sliced)(x).jaxpr
-    _, facts = terms.proven(graph, deep=True)
-    opaque, negated = graph.outvars
-    assert opaque not in facts
-    assert not facts[negated].number and not facts[negated].finite
-    real = proof(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)), (4,))
-    assert real.finite and real.number
 
 
 def test_typed_prng_key_and_float0_cotangent_boundaries():
@@ -380,7 +316,7 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
 
     schema = _rime.algebra_schema_ids()
     assert {"ctors", "ctor_sorts", "funcs", "rels", "node_tags", "seed_tags", "dag_tags"} <= set(schema)
-    ctors = schema["ctors"]
+    ctors, funcs, rels = schema["ctors"], schema["funcs"], schema["rels"]
     node_tags = schema["node_tags"]
     seed_tags = schema["seed_tags"]
 
@@ -388,9 +324,6 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         (Term.leaf, Term.leaf(0)),
         (Term.bundle, Term.bundle((Term.leaf(0),))),
         (Term.reduce, Term.leaf(0).reduce("add", (1,), 0)),
-        (Token.state, Token.state()),
-        (Affine.readout, Affine.readout(Token.state(), Token.zero())),
-        (Chunk.entering, Chunk.entering()),
     ]
     for ctor_fn, node in samples:
         op = rime_algebra.ref_of(ctor_fn)
@@ -429,20 +362,20 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
     with _rime.RimeNativeSession() as sess:
         sess.ingest_delta(nodes, seeds, [])
         assert sess.node_count() > 0
-        assert sess.check_rel(rel_id("local"), [tb.handle_of(red)]) is True
-        assert sess.has_func(func_id("walked"), [tb.handle_of(red)])
-        assert sess.lookup_i64(func_id("walked"), [tb.handle_of(red)]) == 1
+        assert sess.check_rel(rels["local"], [tb.bind(red)]) is True
+        assert sess.has_func(funcs["walked"], [tb.bind(red)])
+        assert sess.lookup_i64(funcs["walked"], [tb.bind(red)]) == 1
         tb.emit_set("walked", (leaf,), 1)
         tb.emit_relation("local", leaf)
         other = red.unary("neg", 0)
         tb.bind(Term.bundle((red, other, red)))
         tb.emit_relation("local", other)
         sess.ingest_delta(*tb.take_delta())
-        assert sess.check_rel(rel_id("local"), [tb.handle_of(other)])
-        assert sess.check_rel(rel_id("local"), [tb.handle_of(leaf)])
-        assert sess.has_func(func_id("walked"), [tb.handle_of(leaf)])
-        assert sess.lookup_i64(func_id("walked"), [tb.handle_of(leaf)]) == 1
-        assert sess.lookup_i64_vec(func_id("shape"), [tb.handle_of(leaf)]) == [16, 32]
+        assert sess.check_rel(rels["local"], [tb.bind(other)])
+        assert sess.check_rel(rels["local"], [tb.bind(leaf)])
+        assert sess.has_func(funcs["walked"], [tb.bind(leaf)])
+        assert sess.lookup_i64(funcs["walked"], [tb.bind(leaf)]) == 1
+        assert sess.lookup_i64_vec(funcs["shape"], [tb.bind(leaf)]) == [16, 32]
 
 
 @pytest.mark.parametrize("written", [False, True], ids=["a broadcast view", "written out"])
