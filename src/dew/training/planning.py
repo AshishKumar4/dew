@@ -1551,9 +1551,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         effort where the fit's is XLA's effort (`unpipelined`), then a coarser split at the heavier remat its
         miss there reads as fitting (`by_shortfall`), then finer splits at the lighter remats that keep a
         recurrence the fit replays (`lighter`); each compiled only where its roofline is below the fit's
-        update at fewest (`Priced`, `cheaper`), every process alike, the first that fits taken only where its own update at most
-        is below the fit's at fewest (`repricing.faster`). A GPU's step alone, its weight gathers read and
-        each on its axis's link (`repricing.updated`); after fits."""
+        update at fewest (`Priced`, `cheaper`), every process alike, the first that fits taken only where its
+        own update at most is below the fit's at fewest (`repricing.faster`). A GPU's step alone, its weight
+        gathers read and each on its axis's link (`repricing.updated`); after fits."""
         from dew.nn.kernels.generation import device_target
 
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
