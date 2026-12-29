@@ -20,8 +20,8 @@ import collections
 import contextlib
 import itertools
 from collections.abc import Callable
-from typing import NamedTuple
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
