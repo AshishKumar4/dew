@@ -339,8 +339,9 @@ class NativeQuote(NamedTuple):
 def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> NativeQuote:
     """Each `EmittedLaunch` priced on `target` once by Rime (`facts_quote_emitted`): their native seconds,
     canonical residual feature inputs and seconds by kernel (row 18914)."""
-    quoted = _rime.facts_quote_emitted(launches, target)
-    assert "by_kernel" in quoted, "Rime's quote states its seconds by kernel unless asked not to"
+    quoted = _rime.facts_quote_emitted(launches, target, by_kernel=True)
+    if TYPE_CHECKING:  # the key it was asked for, which Rime's stub types as one that may be missing
+        assert "by_kernel" in quoted
     return NativeQuote(quoted["total"], tuple(quoted["launch_inputs"]), quoted["by_kernel"])
 
 
