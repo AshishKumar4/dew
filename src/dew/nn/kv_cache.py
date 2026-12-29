@@ -1854,8 +1854,9 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    Dequantizes block-scaled pools when `scales` is supplied, and starts from a `carried` state where given
-    (`carried_attention`). Its backward is the paged kernel's (`_paged_backward`)."""
+    Dequantizes block-scaled pools when `scales` is supplied, and starts from a `carried` state where given,
+    as Rime's decode states it (its decomposition, `composites.meaning`). Its backward is the paged kernel's
+    (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
     keys, values = gather_pages(key, table, 1), gather_pages(value, table, 1)
@@ -1863,9 +1864,12 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
         keys = dequantize(keys, gather_pages(scales.keys, table, 1), query.dtype)
         values = dequantize(values, gather_pages(scales.values, table, 1), query.dtype)
     if carried is not None:
-        from dew.nn.kv_rings import carried_attention
+        from dew.nn import attention_rime
 
-        return carried_attention(query, keys, values, lengths, starts, sinks, carried, softcap=softcap)
+        spans = key_spans(1, keys.shape[1], query.shape[0], lengths=lengths, starts=starts)
+        with composites.meaning():
+            return attention_rime.decode(query[:, None], composites.DecodeCache(keys, values), spans,
+                                         sinks=sinks, softcap=softcap, carried=carried)[:, 0]
     return scaled_dot_product_attention(query[:, None], keys, values, softcap=softcap, sinks=sinks,
                                         key_value_seq_lengths=lengths, key_value_seq_starts=starts)[:, 0]
 
