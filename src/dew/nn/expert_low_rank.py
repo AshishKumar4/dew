@@ -23,12 +23,30 @@ from jax import lax
 
 from dew.mesh import LogicalAxes
 from dew.nn.dropout import kept
-from dew.nn.expert_routes import Gathered, Groups, _landed, _rows_at, exchanged
+from dew.nn.expert_routes import (
+    Gathered,
+    Groups,
+    _combined_with,
+    _inverted,
+    _permute,
+    _rows_at,
+    exchanged,
+    gathered,
+)
+from dew.nn.kernels import formats
+from dew.nn.kernels.combined import Combined
 from dew.nn.sharding import LOW_RANK_FACTORS, factor_axes
 
 type Product = Callable[..., jax.Array]
 """A grouped product of rows through a bank, `product(rows, bank, sizes, scatter=None)`: the rows `sizes`
-count each group's, each output row at its slot where `scatter` is given."""
+count each group's, each output row at its slot where `scatter` is given, or weighed and summed into its
+token after the combine's `initial` (`Combined`)."""
+
+type Rows = jax.Array | Gathered | formats.MxFp8
+"""A dispatch's expert-sorted rows as a product reads them: whole, gathered where they lie, or quantized."""
+
+type Take = Callable[[jax.Array], jax.Array]
+"""The factor rows a device's dispatch reads of a bank (`LowRank._read`): a grouped bank's slice, or all."""
 
 
 def bank_axes(kernel: LogicalAxes, factor: str, ndim: int, *, whole: bool,
@@ -103,7 +121,8 @@ class LowRank:
     @property
     def banks(self) -> tuple[jax.Array, jax.Array]:
         """The factors a group each, `[groups, in, r]` and `[groups, r, out]`."""
-        a, b = (leaf.reshape(-1, *leaf.shape[-2:]) for leaf in (self.a, self.b))
+        a, b = (leaf if leaf.ndim == 3 else leaf.reshape(-1, *leaf.shape[-2:])
+                for leaf in (self.a, self.b))
         return a, b
 
     def among(self, groups: Groups, own: int) -> LowRank | None:
@@ -129,50 +148,124 @@ class LowRank:
         return LowRank(site, a[rows], b[rows], self.key)
 
     def added(self, out: jax.Array, x, product: Product, sizes: jax.Array,
-              scatter: jax.Array | None = None) -> jax.Array:
+              scatter: jax.Array | Combined | None = None) -> jax.Array:
         """`out`, the bank's product of the rows `x`, `sizes` counting each of the dispatch's groups', with
-        the update of the same rows added, each output row where `scatter` places the product's (a
-        permutation of its rows: a combine into their tokens sums the updated rows after,
-        `moe.adapted_rows`). An update of some groups alone multiplies their rows alone, every other row's
-        delta zero (a product's row past its groups). Under grouped expert LoRA (`group_size > 1`), contiguous
-        expert counts collapse into group counts with zero row permutation."""
+        the update of the same rows added, each output row where `scatter` places the product's: a
+        permutation of its rows, or a combine into their tokens (`Combined`, `out` then the tokens' sums).
+        The rows' product through `a` (`_read`), narrow (`[rows, r]`), takes the scale (`_scaled`) before
+        `b`, whose product adds into `out` as it lands (`_landed_on`). An update of some groups alone
+        multiplies their rows alone, every other row's delta zero (a product's row past its groups). Under
+        grouped expert LoRA (`group_size > 1`), contiguous expert counts collapse into group counts with
+        zero row permutation."""
+        rows, order, counts, take = self._read(x, sizes)
+        a, b = self.banks
+        mid = self._scaled(_project_a(rows, take(a), counts, product), sizes, order, counts)
+        return self._landed_on(out, mid, take(b), counts, product, order, scatter)
+
+    def paired(self, other: LowRank, outs: tuple[jax.Array, jax.Array], x, product: Product,
+               sizes: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Two updates of one dispatch's rows `x` (a gated MLP's gate and up projections'), each added to
+        its own of `outs` (`added`): where they read the rows alike (`packs`), through one product of
+        their `a` side by side (`[groups, in, r + r']`), the rows read once; each its own else."""
+        if not self.packs(other):
+            return self.added(outs[0], x, product, sizes), other.added(outs[1], x, product, sizes)
+        rows, order, counts, take = self._read(x, sizes)
+        cat_a = jnp.concatenate([take(self.banks[0]), take(other.banks[0])], axis=-1)
+        mid = _project_a(rows, cat_a, counts, product)
+        rank = self.a.shape[-1]
+        first, second = (
+            update._landed_on(out, update._scaled(part, sizes, order, counts), take(update.banks[1]), counts,
+                              product, order, None)
+            for update, out, part in zip((self, other), outs, (mid[:, :rank], mid[:, rank:]), strict=True))
+        return first, second
+
+    def packs(self, other: LowRank) -> bool:
+        """Whether `other` reads its rows as this does, so one product through both `a` serves them
+        (`paired`): neither drops its input (each draws a mask of its own), and its site, but for its
+        scale, and its factors' groups, depth and dtype this one's."""
+        return (self.key is None and other.key is None and self.a.shape[:-1] == other.a.shape[:-1]
+                and self.a.dtype == other.a.dtype
+                and dataclasses.replace(self.site, scale=0.0) == dataclasses.replace(other.site, scale=0.0))
+
+    def _read(self, x, sizes: jax.Array) -> tuple[Rows, jax.Array | None, jax.Array, Take]:
+        """The rows `x` as the update's products read them (dropped at its rate where it draws a mask), the
+        order they are read in (a permutation of the dispatch's, None for its own), each factor group's
+        count of them and the factor rows the device reads (`Take`)."""
         rows = x if self.key is None else self._dropped(x, self.key)
-        (a, b), landed = self.banks, scatter
-        counts = sizes
+        count = (rows.rows if isinstance(rows, Gathered) else
+                 rows.codes if isinstance(rows, formats.MxFp8) else rows).shape[0]
         if self.site.groups is not None:
-            count = (rows.rows if isinstance(rows, Gathered) else out).shape[0]
             order, counts = self.site.groups.parted(sizes, count)[1]
-            rows, landed = _rows_at(rows, order), order if scatter is None else scatter[order]
-        elif self.site.group_size > 1 and self.site.variants > 1:
+            return _rows_at(rows, order), order, counts, _every
+        if self.site.group_size > 1 and self.site.variants > 1:
             # A set's grouped banks: each row multiplied by its group and variant's factor row, the rows of
             # one sorted together, every row past the dispatch's groups after them.
-            count = (rows.rows if isinstance(rows, Gathered) else out).shape[0]
-            order, counts = self._compacted(sizes, count, a.shape[0])
-            rows, landed = _rows_at(rows, order), order if scatter is None else scatter[order]
-        elif self.site.group_size > 1:
-            group_size = self.site.group_size
-            own = sizes.shape[0]
-            axes = exchanged()
-            first_local = jnp.int32(0) if not axes else jax.lax.axis_index(axes) * own
-            total_groups = a.shape[0]
-            if own % group_size == 0:
-                k = own // group_size
-                g0 = first_local // group_size
-                counts = sizes.reshape(k, group_size).sum(axis=1)
-            elif group_size % own == 0:
-                k = 1
-                g0 = first_local // group_size
-                counts = jnp.sum(sizes, keepdims=True)
-            else:
-                k = min(total_groups, (own - 1) // group_size + 2)
-                g0 = jnp.minimum(first_local // group_size, total_groups - k)
-                rel_g = (first_local + jnp.arange(own, dtype=jnp.int32)) // group_size - g0
-                counts = jnp.zeros((k,), sizes.dtype).at[rel_g].add(sizes)
-            if k < total_groups:
-                a = jax.lax.dynamic_slice_in_dim(a, g0, k, axis=0)
-                b = jax.lax.dynamic_slice_in_dim(b, g0, k, axis=0)
-        delta = product(product(rows, a, counts), b, counts, landed)
-        return out + (self._scale(delta, sizes, scatter) * delta).astype(out.dtype)
+            order, counts = self._compacted(sizes, count, self.banks[0].shape[0])
+            return _rows_at(rows, order), order, counts, _every
+        if self.site.group_size == 1:
+            return rows, None, sizes, _every
+        group_size, own, total_groups = self.site.group_size, sizes.shape[0], self.banks[0].shape[0]
+        axes = exchanged()
+        first_local = jnp.int32(0) if not axes else jax.lax.axis_index(axes) * own
+        if own % group_size == 0:
+            k, g0 = own // group_size, first_local // group_size
+            counts = sizes.reshape(k, group_size).sum(axis=1)
+        elif group_size % own == 0:
+            k, g0 = 1, first_local // group_size
+            counts = jnp.sum(sizes, keepdims=True)
+        else:
+            k = min(total_groups, (own - 1) // group_size + 2)
+            g0 = jnp.minimum(first_local // group_size, total_groups - k)
+            rel_g = (first_local + jnp.arange(own, dtype=jnp.int32)) // group_size - g0
+            counts = jnp.zeros((k,), sizes.dtype).at[rel_g].add(sizes)
+        if k >= total_groups:
+            return rows, None, counts, _every
+        return rows, None, counts, lambda bank: jax.lax.dynamic_slice_in_dim(bank, g0, k, axis=0)
+
+    def _scaled(self, mid: jax.Array, sizes: jax.Array, order: jax.Array | None,
+                counts: jax.Array) -> jax.Array:
+        """The rows' narrow product through `a` (`[rows, r]`, in `order` where read so) times the update's
+        scale, or each row's where its groups' differ (`LowRankSite.scale`): scaled before `b`, at `r`
+        columns a row where after it the scale read every output column. When `counts` holds one group
+        (`k == 1` dense path), zeroes padded tail rows past `counts[0]` so they contribute zero forward and
+        back."""
+        scale = self.site.scale
+        if isinstance(scale, tuple):
+            group = jnp.searchsorted(jnp.cumsum(sizes), jnp.arange(mid.shape[0]), side='right',
+                                     method='scan_unrolled')
+            group = group if order is None else group[order]
+            mid = mid * jnp.asarray(scale, mid.dtype)[group % len(scale)][:, None]
+        else:
+            mid = mid * jnp.asarray(scale, mid.dtype)
+        if counts.shape[0] != 1:
+            return mid
+        active = jnp.arange(mid.shape[0], dtype=jnp.int32) < counts[0]
+        return jnp.where(active[:, None], mid, jnp.zeros((), mid.dtype))
+
+    @staticmethod
+    def _landed_on(out: jax.Array, mid: jax.Array, b: jax.Array, counts: jax.Array, product: Product,
+                   order: jax.Array | None, scatter: jax.Array | Combined | None) -> jax.Array:
+        """`out` with the scaled rows `mid`'s product through `b` added as it lands: a combine's weighed
+        and summed into its tokens after `out` (its `initial`, so a mixture's shared output, already in
+        `out`, adds once), its rows' order and table where `order` reads them anew (`_reordered`); when
+        `counts` holds one group (`k == 1`), combines or permutes the narrow `[rows, r]` rows before one
+        dense product through `b[0]` added directly into `out`; any other's rows at their slots, added to
+        `out`'s."""
+        dense = counts.shape[0] == 1
+        if isinstance(scatter, Combined):
+            placed = scatter if order is None else _reordered(scatter, order)
+            if dense:
+                combined_mid = _combined_with(mid, dataclasses.replace(placed, initial=None, wide=False))
+                return product(combined_mid, b[0], None, prior=out)
+            return product(mid, b, counts, dataclasses.replace(placed, initial=out, wide=False))
+        landed = scatter if order is None else order if scatter is None else scatter[order]
+        if dense:
+            if landed is not None:
+                mid = _permute(mid, _inverted(landed), landed)
+            return product(mid, b[0], None, prior=out)
+        if landed is None:
+            return product(mid, b, counts, prior=out)
+        return out + product(mid, b, counts, landed).astype(out.dtype)
 
     def _compacted(self, sizes: jax.Array, count: int, held: int) -> tuple[jax.Array, jax.Array]:
         """A dispatch's `count` rows, `sizes` each of its groups' (an exchange's device's own, from its
@@ -187,17 +280,6 @@ class LowRank:
         counts = jax.ops.segment_sum(sizes, compact, num_segments=held)
         return jnp.argsort(read, stable=True).astype(jnp.int32), counts.astype(sizes.dtype)
 
-    def _scale(self, delta: jax.Array, sizes: jax.Array, scatter: jax.Array | None) -> jax.Array:
-        """The update's scale, or each row's of `delta` where its groups' differ (`LowRankSite.scale`)."""
-        if not isinstance(self.site.scale, tuple):
-            return jnp.asarray(self.site.scale, delta.dtype)
-        group = jnp.searchsorted(jnp.cumsum(sizes), jnp.arange(delta.shape[0]), side='right',
-                                 method='scan_unrolled')
-        scales = jnp.asarray(self.site.scale, delta.dtype)[group % len(self.site.scale)]
-        if scatter is not None:
-            scales = _landed(scales, scatter)
-        return scales[:, None]
-
     def _dropped(self, rows: jax.Array, key: jax.Array) -> jax.Array:
         """`rows` (whole, `[rows, in]`) dropped at the site's rate, as `dropout.Dropout` drops a layer's
         input, the mask drawn from `key` folded by the device's place over the manual axes it runs in (the
@@ -207,6 +289,29 @@ class LowRank:
         local = jax.random.fold_in(key, jax.lax.axis_index(manual)) if manual else key
         return lax.select(kept(local, keep, rows.shape), rows / jnp.asarray(keep, rows.dtype),
                           jnp.zeros_like(rows))
+
+
+def _project_a(rows: Rows, a: jax.Array, counts: jax.Array, product: Product) -> jax.Array:
+    """`rows` through factor `a` (`[k, in, r]`): when `k == 1`, runs a dense product through `a[0]`
+    (factoring out `Gathered` onto unique tokens before gathering `[rows, r]`), else a grouped product."""
+    if counts.shape[0] != 1:
+        return product(rows, a, counts)
+    a_2d = a[0]
+    if isinstance(rows, Gathered):
+        return gathered(rows._replace(tokens=product(rows.tokens, a_2d, None)))
+    return product(rows, a_2d, None)
+
+
+def _every(bank: jax.Array) -> jax.Array:
+    """Every factor row of `bank` (`Take`)."""
+    return bank
+
+
+def _reordered(combined: Combined, order: jax.Array) -> Combined:
+    """`combined` over its product's rows read in `order` (a permutation of them): each row's route and
+    weight as before, each token's slots where its rows now lie."""
+    return dataclasses.replace(combined, order=combined.order[order], table=_inverted(order)[combined.table],
+                               scales=combined.scales[order])
 
 
 __all__ = ["LowRank", "LowRankSite", "bank_axes"]

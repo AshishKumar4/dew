@@ -340,7 +340,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
     cotangent, saved, read = combined.read(cotangent, saved, scatter, epilogue=epilogue, first=first,
-                                          named=call.named)
+                                           named=call.named, out_dtype=dtypes[0])
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
     wanted = set(live)
