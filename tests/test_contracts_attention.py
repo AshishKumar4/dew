@@ -77,12 +77,17 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group)
                           plain_fn=plain_attention, seeds=seeds, taking=taking)
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("layout", ["one device", "positions over a tensor pair", "rows over a tensor pair"])
 @pytest.mark.parametrize("blocks", [False, True], ids=["causal", "bidirectional blocks"])
-def test_an_attention_over_an_explicit_sequence_axis_of_one_device_computes_its_sequences_whole(blocks):
-    """An attention call whose operands and positions an Explicit mesh of one device types split over its
-    sequence axis (`sequence_shards` 1): its kernel reads each sequence whole (`dew.mesh.sequence_whole`), XLA
-    refusing the queries' and keys' logits split twice over the axis, and computes what the call off any
-    mesh does, bit for bit, causal or over bidirectional blocks."""
+def test_an_attention_over_a_sequence_axis_of_one_device_computes_its_sequences_whole(blocks, layout):
+    """An attention call whose operands and positions an Explicit mesh types split over its sequence axis of
+    one device (`sequence_shards` 1), alone on their positions or with a tensor axis of two beside it, on
+    their positions or on their rows: its kernel reads each sequence whole (`dew.mesh.sequence_whole`: the
+    sequence axis off every operand, its other axes kept), the positions' tensor split gathered as every
+    query reads every key (XLA refuses queries' and keys' logits split twice over one axis), the rows' kept
+    with no gather; each computes what the call off any mesh does, bit for bit, causal or over bidirectional
+    blocks."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(21065)
@@ -95,13 +100,21 @@ def test_an_attention_over_an_explicit_sequence_axis_of_one_device_computes_its_
                                                       block_groups=groups, implementation='xla')
 
     alone = jax.jit(attended)(query, key, value, segments, groups)
-    mesh = Mesh(np.asarray(jax.devices()[:1]), ("sequence",), axis_types=(AxisType.Explicit,))
-    along = NamedSharding(mesh, PartitionSpec(None, "sequence"))
+    tensor = 1 if layout == "one device" else 2
+    mesh = Mesh(np.asarray(jax.devices()[:tensor]).reshape(1, tensor), ("sequence", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Explicit))
+    split = ("sequence", "tensor")
+    along = NamedSharding(mesh, PartitionSpec(split) if layout == "rows over a tensor pair"
+                          else PartitionSpec(None, split))
     with jax.set_mesh(mesh):
         placed = [jax.device_put(each, along) for each in (query, key, value)]
         ids = [None if each is None else jax.device_put(each, along) for each in (segments, groups)]
-        split = jax.jit(attended)(*placed, *ids)
-    np.testing.assert_array_equal(np.asarray(split, np.float32), np.asarray(alone, np.float32))
+        found = jax.jit(attended)(*placed, *ids)
+        compiled = jax.jit(attended).lower(*placed, *ids).compile().as_text()
+    np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
+    if layout == "rows over a tensor pair":
+        assert found.sharding.spec[0] == "tensor", found.sharding
+        assert "all-gather" not in compiled
 
 
 def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):

@@ -281,21 +281,27 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
 
 
 def sequence_whole[T](tree: T) -> T:
-    """`tree`'s arrays with each dimension the sequence axis (`SEQUENCE_AXIS`) splits made whole
-    (`whole_along`): what a call of whole sequences (`dew.nn.sharding.sequence_shards` 1: one device on the
-    axis, or under `whole`) runs its kernel over where an Explicit mesh typed its operands split over the
-    axis, whose products XLA refuses as typed (queries' and keys' logits split twice over it); free over
-    one device. Each other array as it is."""
+    """`tree`'s arrays with the sequence axis (`SEQUENCE_AXIS`) taken off each dimension it splits, every
+    other axis there kept (a tensor axis beside it on the rows, and its sums): what a call of whole
+    sequences (`dew.nn.sharding.sequence_shards` 1: one device on the axis, or under `whole`) reads where an
+    Explicit mesh typed its operands split over the axis, whose products XLA refuses as typed (queries' and
+    keys' logits split twice over it); free over one device. Each other array as it is."""
     def whole(x):
         placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-        if placed is None:
+        entries = () if placed is None else spec_partitions(placed.spec, x.ndim)
+        if not any(SEQUENCE_AXIS in mesh_axes(entry) for entry in entries):
             return x
-        for axis, entry in enumerate(spec_partitions(placed.spec, x.ndim)):
-            if SEQUENCE_AXIS in mesh_axes(entry):
-                x = whole_along(x, axis)
-        return x
+        kept = tuple(_without(entry, SEQUENCE_AXIS) for entry in entries)
+        target = jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, kept))
+        return jax.sharding.reshard(x, target)
 
     return jax.tree.map(whole, tree)
+
+
+def _without(entry: MeshAxes, axis: str) -> MeshAxes:
+    """Partition `entry` without mesh axis `axis`, its others kept in order."""
+    names = tuple(name for name in mesh_axes(entry) if name != axis)
+    return None if not names else names[0] if len(names) == 1 else names
 
 
 def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding.NamedSharding | None:

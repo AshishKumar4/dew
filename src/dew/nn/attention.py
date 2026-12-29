@@ -28,7 +28,7 @@ from jax.typing import DTypeLike
 from dew import _cache, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
-from dew.mesh import sequence_whole
+from dew.mesh import explicit_placement, mesh_axes, sequence_whole, spec_partitions, whole_along
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
@@ -1422,11 +1422,20 @@ def _scaled_dot_product_attention_body(
     shards = sequence_shards()
     if shards == 1:
         # Whole sequences, which an Explicit mesh may have typed split over its sequence axis (one device on
-        # it, or under `whole`): each operand's positions made whole before any kernel reads them.
+        # it, or under `whole`): that axis off every operand, its other axes kept.
         (query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups, key_valid,
          key_runs, places, query_slots) = sequence_whole((
              query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups,
              key_valid, key_runs, places, query_slots))
+        if _token_axes(query) & _token_axes(key):
+            # Queries' and keys' positions split over one axis besides, which their logits would hold twice:
+            # each sequence whole, as every query reads every key.
+            query, key, value, segment_ids, key_segment_ids, block_groups, image_groups, key_valid, places = (
+                None if each is None else whole_along(each, 1) for each in (
+                    query, key, value, segment_ids, key_segment_ids, block_groups, image_groups, key_valid,
+                    places))
+            mask, bias = (whole_along(whole_along(each, -1), -2) if isinstance(each, jax.Array) else each
+                          for each in (mask, bias))
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
@@ -1480,6 +1489,12 @@ def _scaled_dot_product_attention_body(
                      query_slots=query_slots, dropout_rate=rate, dropout_seed=words,
                      output_hook=output_hook, context_named=context_named)
     return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
+
+
+def _token_axes(x: jax.Array) -> set[str]:
+    """The mesh axes an Explicit placement splits `x`'s positions `[B, S, ...]` over, none off one."""
+    placed = explicit_placement(jax.typeof(x))
+    return set() if placed is None else set(mesh_axes(spec_partitions(placed.spec, x.ndim)[1]))
 
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
