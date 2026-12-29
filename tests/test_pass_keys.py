@@ -859,6 +859,25 @@ def test_a_loops_later_passes_attend_their_first_passs_keys_beside_their_own(win
 
 
 @attending("reference")
+def test_a_parallel_layers_attention_branches_each_attend_their_own_first_passs_keys():
+    """A looped block of parallel layers (`ParallelMixer`, Falcon-H1's form) of two attention branches, each
+    publishing its first pass's keys apart (`ParallelMixer.pass_kv_names`) and each later pass reading its
+    own beside its own window's: the decoder computes and differentiates what it does with each branch's
+    later pass's attention the dense oracle over that branch's first pass's input and its own (check 1)."""
+    from dew.nn.mixers.attention import AttentionMixer
+    from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
+
+    parallel = ParallelMixer(branches=(ParallelBranch("attention", AttentionMixer(), 1.0, 1.0),
+                                       ParallelBranch("second", AttentionMixer(), 0.5, 1.0)))
+    looped = tiny(num_layers=2, dtype="float32", mixer=parallel,
+                  loop=Loop(3, pass_kv_window=1, step_norm=False))
+    draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20863)
+    assert_as_exact(_scored(looped), dew_path(_scored(looped, oracle=1)), draw,
+                    "a parallel layer's attention branches over their first pass's keys", seeds=FEWEST_SEEDS,
+                    truth_fn=_scored(looped.clone(dtype=jnp.float64), oracle=1))
+
+
+@attending("reference")
 def test_a_later_passs_relative_bias_scores_its_first_passs_keys_at_their_places():
     """A later pass's relative bias (`RelativeBias`) scores its first pass's keys at their tokens' places
     beside its own pass's: the decoder computes and differentiates what the dense oracle does over the first

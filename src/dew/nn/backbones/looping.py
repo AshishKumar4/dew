@@ -105,7 +105,7 @@ from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_b
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
-from .decoder_stack import PASS_KV, WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
+from .decoder_stack import WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -1605,13 +1605,14 @@ class _Passes:
     def hand_selections(self, passes=None) -> None:
         """Have every later pass enter with what the first left for them (`left`) beside the prelude's
         publications: the selections the passes share (`Loop.share_selection`, `MixerContext.pass_selection`)
-        and the attention layers' keys and values (`Loop.pass_kv_window`, `PASS_KV`), across a backprop cut as
-        the first pass's state (`Loop.backprop_steps`, at the call's count `passes`)."""
+        and the attention layers' keys and values (`Loop.pass_kv_window`, `LayerSpec.pass_kv_names`), across a
+        backprop cut as the first pass's state (`Loop.backprop_steps`, at the call's count `passes`)."""
         loop = self.loop
         if self.left is None:
             return
         names = [*(map(pass_selection, range(*self.span)) if loop.share_selection else ()),
-                 *((PASS_KV,) if loop.pass_kv_window is not None else ())]
+                 *((name for spec in self.model.specs for name in spec.pass_kv_names)
+                   if loop.pass_kv_window is not None else ())]
         handed = {name: self.left[name] for name in names if name in self.left}
         count = loop.steps if passes is None else passes
         stop = loop.backprop_steps is not None and count > loop.backprop_steps

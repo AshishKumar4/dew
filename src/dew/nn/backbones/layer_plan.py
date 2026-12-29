@@ -216,12 +216,15 @@ class LayerSpec:
     it is in a looped block reading them and of a kind that does (`MixerBase.reads_pass_kv`); None for the
     rest. One name for every such layer, its stack holding each layer's row of it (`PassPublished`), so like
     layers stay one scanned run."""
+    pass_kv_names: tuple[str, ...] = ()
+    """The names the layer's mixers publish their first pass's keys under (`MixerBase.pass_kv_names` of
+    `pass_kv`'s): its name, or a parallel layer's attention branches' each beneath it."""
 
     @property
     def pass_names(self) -> tuple[str, ...]:
         """The names the layer's first pass publishes under for its later passes, each layer's row of them
         (`pass_published.PassPublished`)."""
-        return () if self.pass_kv is None else (self.pass_kv[0],)
+        return self.pass_kv_names
 
 
 def scan_plan(specs: Sequence[Hashable], first: int, end: int, *, limit: int | None = None,
