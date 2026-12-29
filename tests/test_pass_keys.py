@@ -310,7 +310,7 @@ def test_a_later_pass_over_forks_reads_each_documents_window_as_its_own_row_does
     module = _TwoPasses(_layer(2), pairwise=pairwise)
     variables = jax.jit(module.init)(jax.random.key(0), jnp.ones((1, 4, FEATURES)))
     assert_forks_as_own_rows(module, variables, FEATURES, "permuted", "a later pass's windows over forks",
-                             gradient_seeds=FEWEST_SEEDS)
+                             gradient_seeds=FEWEST_SEEDS, positioned=True)
 
 
 def _later_under_cudnn(later: AttentionMetadata | None):

@@ -361,6 +361,26 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot(heads
                     truth_fn=jax.jit(uncached(jnp.float64)))
 
 
+def test_a_dense_server_prefills_a_loop_reading_its_first_passs_keys_in_chunks():
+    """A dense server (`DenseKV`) prefilling a looped decoder whose later passes read their first pass's keys
+    (`Loop.pass_kv_window`) in chunks of four tokens, its admitting step a forward of its own (the mixed step
+    takes no such loop, `mixed_attention_refusal`), each chunk going on from its row's slot of the resident
+    cache (`serving_kernel.Dense.prefilled`): it draws what the lone task draws and scores each token on par
+    with a full forward (check 1, `assert_served_as_exact`)."""
+    from model_support import Digits, initialized
+    from serving_support import Served, assert_served_as_exact
+
+    from dew.inference.serving_caches import DenseKV
+    from dew.inference.tasks import RunProcessor, TextGeneration
+    from dew.sampling import Sampling
+
+    model = _looped(1, vocab_size=13, max_seq_len=64)
+    task = TextGeneration(model, initialized(model), RunProcessor(Digits()), sampling=Sampling(temperature=0))
+    assert_served_as_exact(task, (Served(7), Served(10)), "a dense server's chunks over first-pass keys",
+                           serving={"slots": 2, "capacity": 64, "cache": DenseKV(), "chunk": 4},
+                           seeds=(FEWEST_SEEDS, FEWEST_SEEDS))
+
+
 SHIFTED = np.broadcast_to(np.arange(LENGTH, dtype=np.int32) + 5, (ROWS, LENGTH))
 """A row's tokens at places five past their slots."""
 
