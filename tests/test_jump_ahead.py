@@ -2,8 +2,12 @@
 compile-only H100, whose compile states the live intervals of its buffers
 (`dew.training.live_buffers.Assignment.intervals`; a CPU's states none)."""
 
+import contextlib
 import dataclasses
 import json
+import threading
+import time
+from collections.abc import Iterator
 
 import jax
 import jax.numpy as jnp
@@ -17,7 +21,7 @@ from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
-from dew.telemetry.compiles import Compiles
+from dew.telemetry.compiles import BACKEND, EVENTS, Compiles
 from dew.training import MeshSpec, Trainer
 from dew.training.planning import PlanRefused
 
@@ -606,7 +610,8 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     them first, 98 s, then the remat that replaced them). Its kernels XLA's, which the pricing reads as any
     program, to compile in a group's time. While its start compiles, it lowers the step its miss asks next,
     its next split recomputing nothing (`FitSearch.beside_start`; row 20727: a two-B300 start traced and
-    lowered that step for 47 s after its 80 s miss)."""
+    lowered that step for 47 s after its 80 s miss): its compile ends only once this thread traces beside it
+    (`beside_compile`), however soon XLA finishes it."""
     from dew.nn.kernels.generation import chosen
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
@@ -614,7 +619,8 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
         whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
                          for remat, split in ((None, 4), (CONTEXT, 2)))
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
+        with beside_compile():
+            plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
     # Lowered beside its start's compile: its next split, at the start's place.
     assert plan["lowered_beside"]["split"] == 2, (plan["lowered_beside"], asked)
@@ -649,6 +655,31 @@ def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figu
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         planned(trainer, HYBRID_TEXT)
     assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
+
+
+@contextlib.contextmanager
+def beside_compile() -> Iterator[None]:
+    """A compile on the compile point's pool (`compiling.submitted`, its threads `dew-compile`) ends only once
+    the main thread has begun a trace after it began (a step lowered beside it, `FitSearch.beside_start`), or
+    two minutes on: what a search lowers beside its start's compile is lowered whatever XLA's pace, the
+    compile still running when the search reads whether it runs. Heard through JAX's events of a trace and of
+    a backend compile, each timed where it ends (`jax.monitoring`), the tests' persistent cache off."""
+    traced: list[float] = []
+
+    def heard(event: str, duration: float, **_) -> None:
+        now = time.monotonic()
+        if threading.current_thread() is threading.main_thread() and EVENTS.get(event) == "traced":
+            traced.append(now - duration)
+        elif threading.current_thread().name.startswith("dew-compile") and event == BACKEND:
+            begun = now - duration
+            while not any(start >= begun for start in traced) and time.monotonic() < now + 120:
+                time.sleep(0.05)
+
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        yield
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
 
 
 def test_a_step_lowered_beside_a_compile_raises_what_its_lowering_raised_only_where_it_is_asked():
