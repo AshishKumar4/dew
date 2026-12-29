@@ -39,6 +39,8 @@ from jaxlib._jax import PjitFunction
 
 from dew import _keys, _sources
 from dew._annotations import (
+    NO_STEPS,
+    UNTAKEN,
     Read,
     Receiver,
     Rows,
@@ -138,8 +140,7 @@ type Left = dict[tuple[int, Receiver | None], AnnotationReads]
 """What a statement leaves out of what its code reads of annotations (`stated`), by the function that reads
 it, by its identity, and what that is called on."""
 _LEFT: contextvars.ContextVar[Left | None] = contextvars.ContextVar("annotations_left", default=None)
-_ROWS: contextvars.ContextVar[Rows] = contextvars.ContextVar("parameters_of_rows",
-                                                             default=types.MappingProxyType({}))
+_ROWS: contextvars.ContextVar[Rows] = contextvars.ContextVar("parameters_of_rows", default=NO_STEPS)
 _Entry = tuple[type | None, frozenset[str]]
 """The context a value is read in, `(receiver, names)`: a bound method's receiver's class and the names its
 call reaches (`_reached`), by which the walk interns each object apart."""
@@ -462,10 +463,10 @@ def _annotation_fields(function: types.FunctionType, cells: Mapping[str, object]
     """What `function`'s code, called on `receiver` where it is reached as its method, reads of annotations,
     each answer under its place and spelling (`AnnotationReads`); in a statement that leaves them out
     (`stated`'s `left`), none, kept there."""
-    named = f"{function.__module__}.{function.__qualname__}"
+    named, steps = f"{function.__module__}.{function.__qualname__}", _ROWS.get()
     try:
         found = AnnotationReads(named, tuple(annotation_reads(
-            function, cells, receiver=receiver, rows=_ROWS.get().get(function.__code__, ()),
+            function, cells, receiver=receiver, taken=steps.get(function.__code__, UNTAKEN), steps=steps,
             strict=_sources.own_source(function.__module__))), None)
     except Unattributed as unknown:
         found = AnnotationReads(named, (), unknown)
@@ -902,7 +903,7 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     `rows` are handed to (`dew._annotations.rows_of`), and those of a method, `value`, by the `receiver` it is
     bound to."""
     with (scoped(_OWN, own), scoped(_HERE, here), scoped(_PLACED, placed), scoped(_LEFT, left),
-          scoped(_ROWS, rows or {})):
+          scoped(_ROWS, NO_STEPS if rows is None else rows)):
         digest, _ = stated_with_stats(value, at, known, installed=installed, receiver=receiver)
     return digest
 

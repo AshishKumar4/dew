@@ -849,8 +849,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     settles and drops every one but its plan's (`released_unplanned`)."""
     initial: tuple[ProbeCosts, Recorded] | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
-    costs: ProbeCosts = dataclasses.field(default_factory=ProbeCosts)
-    """The backend work of the candidate it measures (`measured`)."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused
@@ -1224,7 +1222,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     _log.info("split %d cannot hold even the queued inputs", split)
                     return False
         ledger, recorded = self.initial or (ProbeCosts(), Recorded())
-        self.initial, self.costs = None, ledger
+        self.initial = None
         with recording(recorded), ledger.measuring():
             if key not in self.lowered:
                 with handed(self.ahead):
@@ -1280,7 +1278,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         from dew.training._candidates import forget_unplanned
 
         forget_unplanned([candidate.lowered])  # A miss's MLIR holds each kernel's module: GBs.
-        self.lowered[key] = candidate = dataclasses.replace(candidate, program=None, commit=None)
+        candidate = dataclasses.replace(candidate, program=None, commit=None, prepare=None)
+        self.lowered[key] = candidate
         self.held_alone(split, candidate)
         if self.resumed is not None:
             _log.warning("the step does not fit the devices at the rung its checkpoint trained on (%s); from "

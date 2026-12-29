@@ -5,6 +5,7 @@ import dataclasses
 import itertools
 import math
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -16,6 +17,9 @@ from dew.nn.kernels.grouped_rows import gather_rows, routed_rows, scattered
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec, rows_taken
+
+if TYPE_CHECKING:
+    from dew.mesh import MeshAxes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,32 +235,98 @@ def _topo_axes(claims: Sequence[tuple[str, ...]]) -> tuple[str, ...] | None:
     return tuple(order) if len(order) == len(nodes) else None
 
 
-def _reconcile_side_splits(base_axes: tuple[str, ...], entries, forbid: set[str],
-                           dim_size: int, mesh, *, cell_only: bool) -> tuple[tuple[str, ...] | None, bool]:
-    """Combine compatible, divisible side axis claims extending `base_axes`; returns `(axes, conflict)`."""
+def _kept_shard_prod(claim: tuple[str, ...], cand_pos: dict[str, int], mesh) -> int:
+    """Maximum shard factor of an ordered subsequence of `claim` appearing in order inside `cand_pos`."""
+    if mesh is None:
+        return 1
+    best = 1
+    # `claim` is bounded by mesh rank (typically 1-4 axes).
+    for r in range(len(claim), 0, -1):
+        for sub in itertools.combinations(claim, r):
+            pos = [cand_pos.get(a, -1) for a in sub]
+            if pos[0] >= 0 and all(p < q for p, q in itertools.pairwise(pos)):
+                best = max(best, math.prod(mesh.shape[a] for a in sub))
+    return best
+
+
+def _reconcile_side_splits(base_axes: tuple[str, ...], entries: dict["MeshAxes", int], forbid: set[str],
+                           dim_size: int, mesh) -> tuple[str, ...] | None:
+    """Combine compatible, divisible side axis claims extending `base_axes`. When all claims cannot
+    coexist due to divisibility or order cycles, search unique legal axis placements extending
+    `base_axes` in order against the full side byte scores to avoid the most side gather traffic."""
     from dew.mesh import mesh_axes
 
     base_set = set(base_axes)
     other_forbid = forbid - base_set
 
-    def fits(axes: tuple[str, ...]) -> bool:
-        return mesh is None or dim_size % math.prod(mesh.shape[a] for a in axes) == 0
+    def shard_prod(axes: tuple[str, ...]) -> int:
+        return 1 if mesh is None else math.prod(mesh.shape[a] for a in axes)
 
-    fitting: list[tuple[str, ...]] = []
-    for entry in entries:
+    def fits(axes: tuple[str, ...]) -> bool:
+        return dim_size % shard_prod(axes) == 0
+
+    side_weights: dict[tuple[str, ...], int] = {}
+    cand_axes: list[str] = []
+    for entry, nbytes in entries.items():
         clean = tuple(a for a in mesh_axes(entry) if a not in other_forbid)
         if not clean or set(clean) <= base_set:
             continue
-        union = tuple(dict.fromkeys((*base_axes, *clean)))
-        if fits(union) and clean not in fitting:
-            fitting.append(clean)
-    if not fitting:
-        return None, False
-    claims = [base_axes, *fitting] if base_axes else fitting
-    ordered = _topo_axes(claims)
-    if ordered is None or not fits(ordered):
-        return None, cell_only
-    return ordered, False
+        side_weights[clean] = side_weights.get(clean, 0) + nbytes
+        for axis in clean:
+            if axis not in base_set and axis not in cand_axes:
+                cand_axes.append(axis)
+    base_prod = shard_prod(base_axes)
+    if not cand_axes or dim_size % base_prod != 0:
+        return None
+    fitting_axes = [a for a in cand_axes if dim_size % (base_prod * shard_prod((a,))) == 0]
+    if not fitting_axes:
+        return None
+    all_claims = [base_axes, *side_weights] if base_axes else list(side_weights)
+    ordered = _topo_axes(all_claims)
+    if ordered is not None and fits(ordered):
+        return ordered
+
+    rank = {axis: pos for pos, axis in enumerate((*base_axes, *fitting_axes))}
+    axis_size = {axis: shard_prod((axis,)) for axis in fitting_axes}
+    best_order: tuple[str, ...] | None = None
+    best_key: tuple[int, int, bool, tuple[int, ...]] | None = None
+
+    def score(cand: tuple[str, ...]) -> tuple[int, int, bool, tuple[int, ...]]:
+        cand_pos = {axis: pos for pos, axis in enumerate(cand)}
+        saved = sum(
+            nbytes - nbytes // _kept_shard_prod(claim, cand_pos, mesh)
+            for claim, nbytes in side_weights.items()
+        )
+        return (
+            saved,
+            shard_prod(cand),
+            cand[:len(base_axes)] == base_axes,
+            tuple(-rank[axis] for axis in cand),
+        )
+
+    def search(cur: list[str], base_idx: int, used_mask: int, cur_prod: int) -> None:
+        nonlocal best_order, best_key
+        if base_idx == len(base_axes) and used_mask:
+            cand = tuple(cur)
+            key = score(cand)
+            if best_key is None or key > best_key:
+                best_key, best_order = key, cand
+        if base_idx < len(base_axes):
+            cur.append(base_axes[base_idx])
+            search(cur, base_idx + 1, used_mask, cur_prod)
+            cur.pop()
+        for axis_pos, axis in enumerate(fitting_axes):
+            bit = 1 << axis_pos
+            if used_mask & bit:
+                continue
+            nxt_prod = cur_prod * axis_size[axis]
+            if dim_size % nxt_prod == 0:
+                cur.append(axis)
+                search(cur, base_idx, used_mask | bit, nxt_prod)
+                cur.pop()
+
+    search([], 0, 0, base_prod)
+    return best_order
 
 
 def gradient_cell_splits(
@@ -278,7 +348,8 @@ def gradient_cell_splits(
                       if name in axes}}
             for name, own in (('rows', 0), ('columns', 1))}
     product: dict[str, dict] = {'rows': {}, 'columns': {}}
-    sided: dict[str, dict] = {'rows': {}, 'columns': {}}
+    sided_ops: dict[str, dict] = {'rows': {}, 'columns': {}}
+    sided_bytes: dict[str, dict[MeshAxes, int]] = {'rows': {}, 'columns': {}}
     for place, operand in enumerate(operands):
         spec = None if operand is None else explicit_spec(operand)
         entries = () if spec is None else spec.spec.partitions
@@ -287,7 +358,12 @@ def gradient_cell_splits(
             return None
         for at, name in dims.items():
             if at < len(entries) and entries[at] is not None:
-                (product if place < 2 else sided)[name].setdefault(entries[at], operand)
+                if place < 2:
+                    product[name].setdefault(entries[at], operand)
+                else:
+                    sided_ops[name].setdefault(entries[at], operand)
+                    nbytes = operand.size * operand.dtype.itemsize
+                    sided_bytes[name][entries[at]] = sided_bytes[name].get(entries[at], 0) + nbytes
     names = ('rows', 'columns')
     if cell_only and any(len(product[name]) > 1 for name in names):
         return None
@@ -306,17 +382,14 @@ def gradient_cell_splits(
     used = set(reserved) | {axis for entry in splits.values() for axis in mesh_axes(entry)}
     for name, op_idx in (('rows', 0), ('columns', 1)):
         forbid = used if dim_reserved is None else used | set(dim_reserved.get(name, ()))
-        merged, conflict = _reconcile_side_splits(
-            mesh_axes(splits[name]), sided[name], forbid, operands[op_idx].shape[1], mesh,
-            cell_only=cell_only,
+        merged = _reconcile_side_splits(
+            mesh_axes(splits[name]), sided_bytes[name], forbid, operands[op_idx].shape[1], mesh,
         )
-        if conflict:
-            return None
         if merged is not None:
             splits[name] = merged[0] if len(merged) == 1 else merged
             used |= set(merged)
     splitting = next((operand for name in names for entry, operand in (*product[name].items(),
-                                                                         *sided[name].items())
+                                                                         *sided_ops[name].items())
                       if set(mesh_axes(entry)) & set(mesh_axes(splits[name]))), None)
     if cell_only and splitting is None:
         return None

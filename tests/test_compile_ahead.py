@@ -748,27 +748,44 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
 
 
 class _NoopDeviceStep(DeviceStep):
-    """Module-scope `DeviceStep` so `Stepping.step_key` stays keyable for pre-trace AOT admission."""
+    """Module-scope `DeviceStep` so `Stepping.step_key` stays keyable for pre-trace AOT admission, telling
+    JAX's monitoring of each trace (`STEP_TRACED`)."""
 
     def __call__(self, batch):
+        jax.monitoring.record_event(STEP_TRACED)
         return {**batch, "text": batch["text"]}
+
+
+STEP_TRACED = "/dew/tests/device_step_traced"
 
 
 @pytest.mark.mesh(devices=2)
 def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them():
     """A step split in two over two FSDP devices whose data steps run on the device, its parts made once by a
     companion program (`prepare`). Lowered for a GPU, the companion states where each part lies and the step
-    takes its part there (row 21056: neither said, so each compiler laid them for itself); compiled here, the
-    two run one after the other."""
+    takes its part there (row 21056: neither said, so each compiler laid them for itself), by the one lowering
+    that then compiles (row 21092: it was traced and lowered again); compiled here, the two run one after the
+    other."""
     from dew.training._candidates import lowered_for
+
+    events: list[str] = []
+
+    def heard(event: str, **_) -> None:
+        events.append(event)
 
     model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
     trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
                       key=jax.random.key(0), split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
     trainer.phase_passes.read(((_NoopDeviceStep(),),))
     batch, state = {"text": np.ones((4, 8), np.int32)}, trainer.place()[0]
-    programs = dict(lowered_for(trainer._stepping(), trainer.objective, state, batch, "sm100",
-                                narrow=True)[0])
+    jax.monitoring.register_event_listener(heard)
+    try:
+        programs = dict(lowered_for(trainer._stepping(), trainer.objective, state, batch, "sm100",
+                                    narrow=True)[0])
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
+    # Once to read a part's shapes, once for the companion's one lowering.
+    assert events.count(STEP_TRACED) == 2
     step, prepare = (programs[name]._lowering.compile_args for name in ("step", "prepare"))
     parts, _ = programs["prepare"].out_tree.unflatten(prepare["out_shardings"])
     # A program's lowering drops the arguments it reads none of.
@@ -2260,7 +2277,8 @@ def _cpu_fit(path, count, *, build):
 @pytest.mark.mesh(devices=2)
 def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists_first(monkeypatch, tmp_path):
     """Verify target selection and run a file with the persistent cache disabled in another process."""
-    from dew._cache import uncached
+    from cold_compiles import uncached
+
     from dew.training.ahead import AheadPrograms, BuildTarget, Executable
 
     host = jax.devices("cpu")

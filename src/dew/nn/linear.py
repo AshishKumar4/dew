@@ -83,10 +83,10 @@ from .sharding import (
     MLP_HIDDEN,
     RESIDUAL,
     LogicalAxes,
-    automatic_axes,
     constrain,
     explicit_placement,
     grouped_heads,
+    launched_whole,
     manual_map,
     on_shards,
     placed_back,
@@ -97,6 +97,7 @@ from .sharding import (
     sequence_heads,
     sequence_shards,
     spec_partitions,
+    split_axes,
     sums_taken,
     typed_mesh,
     whole_along,
@@ -171,7 +172,8 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
-        case = short_conv.ConvCase(whole=not automatic_axes(), shape=x.shape, dtype=jnp.dtype(x.dtype),
+        case = short_conv.ConvCase(whole=launched_whole(x, kernel, bias, valid, segments),
+                                   shape=x.shape, dtype=jnp.dtype(x.dtype),
                                    out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
                                    parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
                                    activation=activation, valid=valid is not None,
@@ -192,7 +194,7 @@ def _row_split(x) -> MeshAxes | None:
     """The mesh axes that split the rows of a conv's `[B, S, D]` operand when no non-row axis splits it
     and no unreduced partial sum enters the nonlinear conv, combining Explicit types with Auto layout on
     mixed meshes (rows 18819, 18980)."""
-    automatic = set(automatic_axes())
+    automatic = set(split_axes(x))
     if not automatic:
         return None
     placed = explicit_placement(jax.typeof(x))

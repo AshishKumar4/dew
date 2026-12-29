@@ -131,7 +131,7 @@ def cut_banks(template: Mapping, stored: Mapping) -> tuple[Mapping, Callable[[Ma
                 and (row := _under(layer, bank, inside=True))}
         if not rows:
             continue
-        held = {_names(path): tuple(leaf.shape) for path, leaf in jax.tree_util.tree_leaves_with_path(bank)}
+        held = {_names(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(bank)}
         asked: dict[Path, dict[int, jax.ShapeDtypeStruct]] = {}
         for at, row in rows.items():
             for path, leaf in jax.tree_util.tree_leaves_with_path(row):

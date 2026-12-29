@@ -434,9 +434,8 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
         with (sharding.boxed({bank: ("embed", "mlp"), **table}, {bank: "exchange"}),
               generation.assumed("sm90")):
             bound = op.bind(*operands, None, chunk=64, exact_sums=False, interpret=False)
-            with meshless(mesh):
-                # The kernels' context where the launch's lowering reads it (`report.lowered_launch`).
-                parent = options.kernel_context().key
+            # The kernels' context where the launch's lowering reads it (`report.lowered_launch`).
+            parent = meshless(lambda: options.kernel_context().key, mesh)
             return parent, lowering_workers._Taken(
                 op, bound, bound.heuristics_config, generation.gpu_target(),
                 lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
@@ -444,8 +443,8 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
 
     def named(axes: dict, dispatch: dict):
         # The kernels' context a launch under these tables lowers in, at its lowering's placement.
-        with sharding.boxed(axes, dispatch), generation.assumed("sm90"), meshless(mesh):
-            return options.kernel_context().key
+        with sharding.boxed(axes, dispatch), generation.assumed("sm90"):
+            return meshless(lambda: options.kernel_context().key, mesh)
 
     for name, table in (("few", {}), ("many", many)):
         held: dict = {}

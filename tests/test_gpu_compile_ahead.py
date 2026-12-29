@@ -771,11 +771,13 @@ def doubled(x):
 
 
 # Drawn on the host and put on the GPU, whichever backend is the process's default, so the only program a
-# process needs is `doubled`'s.
+# process needs is `doubled`'s. Called for that GPU, as a mesh of it would have it: Pallas lowers for the
+# device a call is placed on, not the one its arguments lie on.
+gpu = jax.devices("gpu")[0]
 drawn = np.arange(128 * 128, dtype=np.float32).reshape(128, 128)
-x = jax.device_put(drawn, jax.devices("gpu")[0])
+x = jax.device_put(drawn, gpu)
 mode, path = sys.argv[1], sys.argv[2]
-with Compiles(None) as compiles:
+with jax.default_device(gpu), Compiles(None) as compiles:
     if mode == "cache":
         out = owned_program(doubled)(x)
     elif mode == "keep":
@@ -809,10 +811,11 @@ def test_a_gpu_process_keeps_a_program_its_cache_serves_and_another_runs_it_comp
     run = fresh(SERVED_KEPT, "run", path, cache_dir=tmp_path / "other")
     assert keep["ok"] and keep["hits"] and not keep["misses"], keep
     assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run
-    # Kept by a process whose default backend is its CPU, beside the GPU it compiles for: the file is the
-    # GPU's, its program kept, which a GPU's process runs compiling nothing.
+    # Kept by a process whose default backend is its CPU, beside the GPU it compiles for, which the same cache
+    # serves: the file is the GPU's, its program kept, which a GPU's process runs compiling nothing.
     beside = str(tmp_path / "beside.dew-aot")
-    assert fresh(SERVED_KEPT, "keep", beside, cache_dir=tmp_path / "beside", platforms="cpu,cuda")["ok"]
+    keep = fresh(SERVED_KEPT, "keep", beside, cache_dir=tmp_path / "cache", platforms="cpu,cuda")
+    assert keep["ok"] and keep["hits"] and not keep["misses"], keep
     run = fresh(SERVED_KEPT, "run", beside, cache_dir=tmp_path / "again")
     assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run
 

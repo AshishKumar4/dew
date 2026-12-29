@@ -20,6 +20,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `dew.rl.quadrotor.hovering` its `quadrotor`, and `dew.interop.wrappers.WrapperLayout` its `tied_default`. A
   call that passes one is refused. Drop it, and the result is the same.
 
+- `dew.nn.kernels.wkv4` (RWKV4's WKV) returns a carry of four parts, `[B, 4, C]`: fla's alpha and beta,
+  then its eps as the key it came from and the tokens since, so a sequence split over calls gives the
+  outputs and gradients of one call. Held as one sum, eps was rounded again in the next call and could tie
+  a key the whole walk weighed below it, handing that key the frame and its gradient. The count is held as
+  an integer's bits in the carry's dtype: pass the carry on as it is. fla's `[B, 3, C]` is still read, as a
+  key of no age.
+
 - `dew.algebra.rules` is gone. Rime owns every rule set (its rules, their compilation and their proofs), and
   a derivation of Dew's names only the carried split's set, which now lives in `dew.algebra.carry` (`CARRIED`;
   a timing arm leaves it out with `carry.left_out()`). `register`, `Rules.declared`, `admitted`,

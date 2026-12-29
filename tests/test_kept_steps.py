@@ -216,7 +216,7 @@ def test_a_pools_processes_take_the_step_its_first_process_kept(ran, tmp_path):
     assert all("step" in report["traced"] for report in first), first
     assert_taken(*ran("run", 4, processes=2, share="0.8"))
     assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
-    # The write in a cache of its own: a CPU's step that JAX's cache holds is loaded, and none is kept.
+    # The write in a cache of its own, which holds no step the run would take and write none.
     raised = {failing: [each.get("raised") for each in ran(name, 6, kept=kept, processes=2, failing=failing)]
               for name, kept, failing in (("run", "kept", "get"), ("unwritten", "unwritten", "replace"))}
     assert raised == {"get": ["PeerFailure", "OSError"], "replace": ["OSError", "PeerFailure"]}

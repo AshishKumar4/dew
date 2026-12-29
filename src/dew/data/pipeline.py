@@ -1271,12 +1271,15 @@ factory."""
 
 @dataclasses.dataclass(frozen=True)
 class Runs:
-    """What a stage runs (`runs`): its callable, the identity written for it, and the configured step
-    it was bound from, the one description its plan identity, its cache keyability and `show` read."""
+    """What a stage runs (`runs`): its callable, the identity written for it, the configured step it was
+    bound from, and how many values its read hands it, by position and none by name: a row, a batch or a
+    dataset, and beside a row its generator or its place. The one description its plan identity, its cache
+    keyability and `show` read."""
 
     step: Step
     identity: str | None = None
     configured: Bound | None = None
+    handed: int = 1
 
 
 def runs(stage: Stage) -> Runs | None:
@@ -1284,9 +1287,9 @@ def runs(stage: Stage) -> Runs | None:
     if isinstance(stage, Configured):
         return Runs(stage.factory)
     if isinstance(stage, (Map, RandomMap, FlatMap)):
-        return Runs(stage.step, stage.identity, stage.configured)
+        return Runs(stage.step, stage.identity, stage.configured, 2 if isinstance(stage, RandomMap) else 1)
     if isinstance(stage, (MapWithIndex, MapBatch, Batched)):
-        return Runs(stage.step, stage.identity)
+        return Runs(stage.step, stage.identity, handed=2 if isinstance(stage, MapWithIndex) else 1)
     if isinstance(stage, Filter):
         return Runs(stage.predicate, stage.identity)
     if isinstance(stage, Native):

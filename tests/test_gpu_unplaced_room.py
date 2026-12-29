@@ -28,8 +28,8 @@ def test_a_lora_start_keeping_its_base_compiles_in_the_room_its_admission_reads(
     before admitting the first (row 12882: 4.1 GiB short on 2xH100 with 4 GiB a device of a LoRA base kept;
     on a GH200 at main de1f0c4ed, 24 compiles stopped at their limit)."""
     from affine_run import Replaying
+    from cold_compiles import uncached
 
-    from dew._cache import uncached
     from dew.data.dataset import Loader
 
     # Host arrays, as a loader's source yields them: a device array a batch, its last held by the loader's

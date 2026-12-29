@@ -143,19 +143,19 @@ def _mesh_kind(placed: Placement) -> str:
     return placed.device_kind()
 
 
-@contextlib.contextmanager
-def _placed_in(placed: Placement) -> Iterator[None]:
-    """The placement `placed` in effect, whose GPU a launch traced at it was chosen for: its picks read, its
+def _placed_in[T](placed: Placement, work: Callable[[], T]) -> T:
+    """`work()` at the placement `placed`, whose GPU a launch traced at it was chosen for: its picks read, its
     space and derived config taken there (`Observed.placed`), its concrete mesh's devices' and assumed
     target's own facts among them (`generation.reassumed`: the target `assumed` held as it traced, whatever
     the caller assumes), entered from no mesh but its own (`programs.meshless`: the caller's may be of
     another size, which JAX refuses to swap for it, or a concrete one whose devices
     `generation.placed_device` would read first), then its abstract mesh (`jax.sharding.use_abstract_mesh`);
-    an empty one no mesh at all (a launch traced under none, the default device's)."""
+    an empty one no mesh at all (a launch traced under none, the default device's). All of it set and put
+    back with the meshes, interrupts held (`meshless`'s `within`)."""
     concrete = None if placed.concrete.empty else placed.concrete
-    with (programs.meshless(concrete), jax.sharding.use_abstract_mesh(placed.abstract),
-          generation.reassumed(placed.assumption)):
-        yield
+    return programs.meshless(work, concrete, within=(
+        functools.partial(jax.sharding.use_abstract_mesh, placed.abstract),
+        functools.partial(generation.reassumed, placed.assumption)))
 
 
 def _resource_exhausted(payloads: Mapping[str, bytes]) -> bool:
@@ -918,9 +918,8 @@ def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashabl
     Refine the finalists with nvgpu-lean when available for an off-GPU target."""
     from dew.nn.kernels import silicon_cal
 
-    with _placed_in(placed):
-        target = generation.gpu_target()
-        derived = op.tuning_config(_live_bucket(op, ba).heuristics_config)
+    target, derived = _placed_in(placed, lambda: (
+        generation.gpu_target(), op.tuning_config(_live_bucket(op, ba).heuristics_config)))
     launch_counts = {
         cfg: entry.native.launches
         for cfg, entry in prices.items()
@@ -988,7 +987,8 @@ def _oracle_measured(
     from dew.nn.kernels import silicon_cal
 
     placed = calls[0].placed if calls else Placement.current()
-    with _placed_in(placed):
+
+    def priced() -> tuple:
         target = generation.gpu_target()
         kind, family = target.device_kind, op.resolved_calibration_family
         derived = op.tuning_config(_live_bucket(op, ba).heuristics_config)
@@ -996,6 +996,9 @@ def _oracle_measured(
         space = _space(op, ba, calls)
         timed_by_cfg = {cfg: _timed(op, fill, cfg) for cfg in space}
         prices = {cfg: _priced(timed_by_cfg[cfg], specs) for cfg in space}
+        return target, kind, family, derived, specs, space, timed_by_cfg, prices
+
+    target, kind, family, derived, specs, space, timed_by_cfg, prices = _placed_in(placed, priced)
     if not silicon_cal.oracle_enabled_for(target):
         return _OracleSelection(Timings({}), None)
     sku, cal = _sku(kind), _calibration(kind)
@@ -1091,8 +1094,7 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
             if not (all(_timeable_at(call, config) for call in calls) if calls
                     else _timeable(op, bucket, config)):
                 return None
-            with _placed_in(placed):
-                return config, compiled(config)
+            return _placed_in(placed, lambda: (config, compiled(config)))
 
     return dict(pair for future in compiling.submitted(configs, candidate)
                 if (pair := future.result()) is not None)
@@ -1100,8 +1102,7 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
     """`_timeable` of `call`'s keyed launch at its placement."""
-    with _placed_in(call.placed):
-        return _timeable(call.op, _live_bucket(call.op, call.keyed), config)
+    return _placed_in(call.placed, lambda: _timeable(call.op, _live_bucket(call.op, call.keyed), config))
 
 
 def _device_calibration(
@@ -1198,9 +1199,12 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     space = _space(op, ba, calls)
     specs = [jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays]
     cal, bus_id = _device_calibration(device, kind, read_clock)
-    with _placed_in(placed):
+
+    def priced() -> tuple:
         timed_by_cfg = {config: _timed(op, fill, config) for config in space}
-        prices = {config: _priced(timed_by_cfg[config], specs) for config in space}
+        return timed_by_cfg, {config: _priced(timed_by_cfg[config], specs) for config in space}
+
+    timed_by_cfg, prices = _placed_in(placed, priced)
     ranked, wanted = _shortlist(op, ba, space, prices, placed=placed, kind=kind,
                                 family=family, profile=cal.profile, bus_id=bus_id,
                                 timed_by_cfg=timed_by_cfg, specs=specs)
@@ -1553,8 +1557,7 @@ def _call_signature(observed: Observed) -> str:
 def _placement_facts(placed: Placement) -> str:
     """The facts of the GPU a launch traced at `placed` was chosen for (`_placed_in`: its assumed target's
     and its concrete devices' own), stated as a pool's processes compare them (`_agreed_reach`)."""
-    with _placed_in(placed):
-        return generation.gpu_target()._rime_handle.semantic_key()
+    return _placed_in(placed, lambda: generation.gpu_target()._rime_handle.semantic_key())
 
 
 def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
@@ -1570,25 +1573,22 @@ def _takes(calls: Sequence[Observed], configs: Sequence[Hashable] | None = None)
     """Those of `configs` (the first call's space in its order where None) every one of `calls` takes as its
     pick. Read each key's space at its own placement, intersect them, then check the
     caller's actual arguments for each candidate (`KernelOp.pinnable`)."""
-    spaces = []
-    for call in calls:
-        with _placed_in(call.placed):
-            spaces.append(dict.fromkeys(_live_bucket(call.op, call.keyed).autotuning_configs))
+    spaces = [_placed_in(call.placed, lambda call=call: dict.fromkeys(
+        _live_bucket(call.op, call.keyed).autotuning_configs)) for call in calls]
     return [config for config in (spaces[0] if configs is None else configs)
             if all(config in space for space in spaces) and all(_legal(call, config) for call in calls)]
 
 
 def _legal(call: Observed, config: Hashable) -> bool:
     """Whether `call`'s own arguments take `config` at its placement (`KernelOp.pinnable`)."""
-    with _placed_in(call.placed):
-        return call.op.pinnable(call.arguments, call.op.completed(call.arguments, config))
+    return _placed_in(call.placed, lambda: call.op.pinnable(
+        call.arguments, call.op.completed(call.arguments, config)))
 
 
 def _effective(call: Observed) -> Hashable | None:
     """The pick `call` takes at its placement, as `KernelOp.chosen` reads one (`_pick`, legal by its own
     arguments); None where it takes its own derivation."""
-    with _placed_in(call.placed):
-        return call.op._measured_pick(call.arguments, _pick(call.op, call.keyed))
+    return _placed_in(call.placed, lambda: call.op._measured_pick(call.arguments, _pick(call.op, call.keyed)))
 
 
 def _is_oracle_timing(reading: tokamax.BenchmarkData | Exception) -> bool:
@@ -1617,8 +1617,7 @@ def _timings_of(observed: Observed, *, allow_oracle: bool = True) -> Timings | N
     if ((held := _TIMINGS.get((op, kind), {}).get(key)) is not None
             and (kept := _filtered_timings(held, allow_oracle=allow_oracle)) is not None):
         return kept
-    with _placed_in(observed.placed):
-        stored = observed.keyed.cached_autotuning_data
+    stored = _placed_in(observed.placed, lambda: observed.keyed.cached_autotuning_data)
     return _filtered_timings(stored, allow_oracle=allow_oracle) if isinstance(stored, Timings) else None
 
 
@@ -1649,8 +1648,7 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     (`gpu_target` within it: the device it assumed, else its mesh's or the attached one's) is `target`,
     its kernels compiled for it, not interpreted. A launch an assumed device chose is never timed on another
     GPU, nor its timings stored in that GPU's picks."""
-    with _placed_in(placed):
-        chosen = generation.gpu_target()
+    chosen = _placed_in(placed, generation.gpu_target)
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
@@ -1694,15 +1692,14 @@ def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool 
                 identity, key = _launch_key(ba)
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
-                with _placed_in(timing.placed):
-                    timed[identity, key] = _described(timing.keyed), fresh
+                described = _placed_in(timing.placed, functools.partial(_described, timing.keyed))
+                timed[identity, key] = described, fresh
                 fastest = _usable(timings, group)
             elif fastest is None and timing is None:
                 from dew.nn.kernels import silicon_cal
 
-                with _placed_in(observed.placed):
-                    oracle_target = generation.gpu_target()
-                    oracle_ba = _live_bucket(observed.op, observed.keyed)
+                oracle_target, oracle_ba = _placed_in(observed.placed, lambda observed=observed: (
+                    generation.gpu_target(), _live_bucket(observed.op, observed.keyed)))
                 if silicon_cal.oracle_enabled_for(oracle_target):
                     oracle_sel = _oracle_measured(observed.op, oracle_ba, group)
                     fresh = oracle_sel.observations.prune_errors()

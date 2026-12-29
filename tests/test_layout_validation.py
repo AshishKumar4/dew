@@ -105,11 +105,12 @@ def test_a_fine_tune_over_a_devices_capacity_is_refused_before_anything_is_place
 @pytest.mark.mesh(devices=2)
 def test_a_validation_names_every_parameter_the_shape_heuristic_places():
     """Rules that name none of a decoder's axes leave its matrices to the shape heuristic, and a validation
-    names each it splits so (`by_shape`) with the axes it declared, apart from the norms' scales, which
-    declare none (rows 21060, 21072). The default rules place each of those by its axes."""
+    names each it splits so (`by_shape`), once, with the axes it declared (`unruled`), apart from the norms'
+    scales, which declare none (rows 21060, 21072). The default rules place each of those by its axes."""
     def validated(**rules):
         report = fine_tune(MeshSpec(fsdp=2), Layout(min_shard=TINY_SHARD, **rules)).validate()
-        return report, {f"variables/{path}": axes for path, axes in report.by_shape.items()}
+        assert len({*report.by_shape}) == len(report.by_shape)
+        return report, {f"variables/{path}": report.unruled.get(path) for path in report.by_shape}
 
     (own, by_shape), (_, by_default) = validated(rules={"tokens": "fsdp"}), validated()
     split = {path for path, leaf in own.leaves.items()
