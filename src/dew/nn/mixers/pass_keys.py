@@ -479,7 +479,7 @@ def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | 
     return composites.Carried(peak, jnp.sum(weights, axis=-1), jnp.einsum("bhqm,bmhd->bqhd", weights, values))
 
 
-def _seen(masking: _Masking, *beside) -> tuple[jax.Array, jax.Array | None, list]:
+def _seen(masking: _Masking, *beside) -> tuple[jax.Array, jax.Array | CrossDocuments | None, list]:
     """What a call shows each query of its own keys `[B or 1, H or 1, S, K]`, as its attention reads it
     (`_attended`), each operand of it a key's side reads whole beside the queries' sequence, settled once
     (`whole_beside`; a caller's mask along its keys alone): an Explicit axis splitting it would place each
