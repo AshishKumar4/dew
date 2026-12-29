@@ -1005,14 +1005,14 @@ class _InContext:
     function: Callable
 
     def __call__(self, context: _Context, *args):
-        from dew.nn.qwix_rules import entered, interception_token
+        from dew.nn.qwix_rules import interception_token
 
         if _CALLING.get() is context:
             # Traced within its call: in the context the call stands in, Qwix's rules read where they are.
             return self.function(*args)
-        # The providers the rule begins within: its call's held rules answer while no other enters, at the
-        # call's module where the rule makes no module of its own.
-        with context.carried.restored(), _cache.QWIX_AROUND(interception_token()), entered():
+        # The providers the rule begins within: its call's held rules answer, at the call's module, while no
+        # other enters.
+        with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):
             return self.function(*args)
 
 

@@ -220,7 +220,7 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
 
 
 @pytest.mark.parametrize("differentiated", [False, True], ids=["its value", "declared, differentiated"])
-def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_wherever_it_is_taken(
+def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_call_its_calls(
         traces, differentiated):
     """One marked span applying a model afresh (`Child().apply`: a root of its own, whose paths read from ()
     as the quantized model's do), whose named leaf reads the quantized attention's rule, called at the root
@@ -228,11 +228,11 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     `named`: the read is held at the fresh model's leaf (`dew.nn.qwix_rules._from_begin`, told by the tree's
     root, never by a path's prefix, which would ask at `named/leaf`, which the rule does not match), so the
     span is traced once and taken again in the named module, both computing as the quantized leaf, and the
-    whole is taken again with no trace. And so where the span is a declared derivative around the fresh
-    model, differentiated, whose call stands where the rule answers none: its forward and backward, traced
-    past the call (`marked` stages its body, its derivative asked later), read the rule at the leaf they
-    apply through the providers the call captured (`HeldRules`), never the call's own answer, the span
-    shared by both modules as its call's answers are."""
+    whole is taken again with no trace. And where the span is a declared derivative around the fresh model,
+    differentiated, whose calls stand where the rule answers none: its forward and backward, traced past the
+    call (`marked` stages its body, its derivative asked later), read the rule the call's providers answer
+    at the call (`HeldRules`, `dew.nn.qwix_rules._here`), in the fresh model's leaf too, none, alike
+    wherever they are taken, the span shared by both modules as its calls' answers are."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -275,9 +275,10 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     rule = qwix.QtRule(module_path="leaf", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     x = jnp.ones((4,), jnp.float32)
-    _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
+    scales = (2.0, 2.0) if differentiated else (3.0, 3.0)
+    _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
     assert traces() == {"child": 1}
-    _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
+    _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
     assert traces() == {}
 
 
@@ -310,9 +311,9 @@ def _pulled_in_parent(declared: Callable, module_path: str):
 def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
     """A child a rule selects calls a declared derivative whose backward reads the quantized attention's rule,
     and its parent, which the rule does not select, applies the pullback once the child returned, within
-    its own call: the backward reads the rule at the child's module, where its call stood (the parent's,
-    the module its rule is entered in, stands for it: `dew.nn.qwix_rules.entered`), so it scales by the
-    child's int8 rule, never the parent's none; and so does the pullback applied outside every module."""
+    its own call: the backward reads the rule at the child's module, where its call stood
+    (`dew.nn.qwix_rules._here`), so it scales by the child's int8 rule, never the parent's none; and so does
+    the pullback applied outside every module."""
     pytest.importorskip("qwix")
     model, pulled = _pulled_in_parent(_ruled_derivative("child"), "child")
     out, inside = model.apply({}, jnp.ones((4,), jnp.float32))
@@ -324,9 +325,9 @@ def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
 def test_a_pullback_applied_in_its_callers_module_reads_its_calls_rule_in_a_helpers_suspended_read():
     """The child's pullback applied within the parent's call, its backward entering a helper there, a module
     of the parent's, that reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`,
-    as a quantized attention's launch runs): within the tree its rule was entered in, every module reads its
-    call's rule (`dew.nn.qwix_rules._here`), the child's, which the rule selects, through the suspension's
-    binding too (`dew.nn.qwix_rules.entered`); never the helper's own, `helper`, which it does not."""
+    as a quantized attention's launch runs): every module reads its call's rule (`dew.nn.qwix_rules._here`),
+    the child's, which the rule selects, through the suspension's holding the rules too; never the helper's
+    own, `helper`, which it does not."""
     pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -421,8 +422,8 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_al
     applies each through a module of its own, `first` and `second`, whose helper the backward enters: the
     span's one program and JAX's one transform of it serve both, as its backward reads alike wherever it is
     applied, its call's rule in every module of the tree it is applied in (`dew.nn.qwix_rules._here`), the
-    siblings', which a rule matching `left|right` selects, never the helpers' (`first/helper`). And so where
-    the backward applies a model afresh, whose leaf a rule matching `leaf` selects: it reads its own tree."""
+    siblings', which a rule matching `left|right` selects, never the helpers' (`first/helper`); and so in the
+    leaf of a model the backward applies afresh (`leaf`, which the rule does not select)."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -445,12 +446,10 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_al
             ones = jnp.ones_like(left)
             return left, right, Apply(name="first")(pulled[0], ones), Apply(name="second")(pulled[1], ones)
 
-    rule = qwix.QtRule(module_path="leaf" if afresh else "left|right", weight_qtype=jnp.int8,
-                       act_qtype=jnp.int8)
+    rule = qwix.QtRule(module_path="left|right", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
-    outputs = model.apply({}, jnp.ones((4,), jnp.float32))
-    for each, scale in zip(outputs, (2.0, 2.0, 3.0, 3.0) if afresh else (3.0,) * 4, strict=True):
-        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
 def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_its_calls_rule():
@@ -492,9 +491,8 @@ def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whi
     """A held marked span over a declared derivative whose backward calls a child its model bound before
     (`kept`), its pullback applied both within its own model and within another applied in its call
     (`Elsewhere`), either first, under a rule matching only the span's calling module (`caller`): the child
-    is no model applied afresh within the backward, in either tree it is called from, so it reads the call's
-    rule in both (`dew.nn.qwix_rules._afresh`), int8, never its own (`kept`), which the rule does not select,
-    one transform of the span serving both."""
+    reads the call's rule in both trees it is called from (`dew.nn.qwix_rules._here`), int8, never its own
+    (`kept`), which the rule does not select, one transform of the span serving both."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 

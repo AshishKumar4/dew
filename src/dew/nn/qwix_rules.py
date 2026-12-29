@@ -6,11 +6,10 @@ products, an entry fact (`qwix_entry`). Reads Qwix only where some code imported
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import dataclasses
 import sys
-from collections.abc import Hashable, Iterator
+from collections.abc import Hashable
 from typing import TYPE_CHECKING, Protocol
 
 from dew import _cache, _facts
@@ -76,59 +75,20 @@ def _rules_held(token) -> HeldRules | None:
     return held if held is not None and token == _cache.QWIX_AROUND.value else None
 
 
-_ENTERED: contextvars.ContextVar[int] = _cache.untraced(
-    contextvars.ContextVar("dew_qwix_rule_entered", default=1))
-"""How many of Flax's modules were in their calls as the rules held now were bound (`entered`), its stack's
-sentinel among them (one outside every module): those above them on it a part of a rule traced past its
-call entered (`_afresh`); no part of a trace's key (`dew._cache.untraced`), which the facts read beside it
-place (`_here`)."""
-
-
-@contextlib.contextmanager
-def entered() -> Iterator[None]:
-    """Within the block, the rules held as it begins (`dew._cache.QWIX_RULES`) answer, in every module bound
-    before it began, whoever's, as for the module they were held at (`_here`): a declared call's rule traced
-    past the call (a caller's module taking the pullback, a module it enters there, a module of any tree it
-    calls, none at transposition), a suspended dispatch's call (its own module); a model applied afresh
-    within it reads its own tree. Bound with every binding of held rules."""
-    from flax.linen import module as flax_module
-
-    bound = _ENTERED.set(len(flax_module._context.module_stack))
-    try:
-        yield
-    finally:
-        _ENTERED.reset(bound)
-
-
 def _here(token) -> tuple | None:
     """The calling module's root and path as Qwix's providers match their rules against it
     (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
-    (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
-    in no module, or in any module bound before its rules were (`entered`: the caller's taking a pullback, a
-    module it enters there, a module of any tree it calls), is the call's own module's (`HeldRules`),
-    wherever the rule is taken: what a part of the rule JAX traces once for every call of a span holding it
-    reads alike (its transforms cached by the span's body); a model the rule applies afresh reads its own
-    (`_afresh`). None where none answers."""
+    (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There every
+    read is the call's own module's (`HeldRules`), in whichever module of whichever tree it is made and
+    wherever the rule is taken: a part of the rule JAX traces once for every call of a span holding it reads
+    alike (its transforms cached by the span's body); a model applied there under a provider of its own
+    reads live, as that provider's entering ends the held rules' answering (`_rules_held`). None where none
+    answers."""
     held = _rules_held(token)
     if held is None:
         return None if token is None else _frame()
     located = held.located
-    if located is None:
-        return None
-    frame = _frame()
-    return frame if frame is not None and _afresh(frame[0]) else (located.root, located.path)
-
-
-def _afresh(root) -> bool:
-    """Whether the module tree of root `root` (`_frame`'s) was applied within the rules held now (`entered`):
-    its root module called since they were bound (Flax's stack holding it above them, its scope the root),
-    as a model applied afresh in a part of a rule traced past its call is, alike wherever that part is
-    taken; never one bound before, whose root's call (if any) began earlier, a module of it entered since
-    or not, nor an nnx model's, whose calls Flax's stack does not hold."""
-    from flax.linen import module as flax_module
-
-    stack = flax_module._context.module_stack
-    return any(module.scope is root for module in stack[_ENTERED.get():])
+    return None if located is None else (located.root, located.path)
 
 
 def _frame() -> tuple | None:
