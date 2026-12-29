@@ -19,8 +19,8 @@ from ..pass_rules import (
     ResidualReads,
     residual_reads,
     transition_bottleneck,
-    write_sites,
     write_gate_rank,
+    write_sites,
 )
 from ..protocols import ReadsReference
 from .decoder_block import gate_flops

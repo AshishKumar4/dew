@@ -2137,12 +2137,12 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
         shape_a, shape_b = factors.shapes(rank)
-        row = factors.a.expert_index
-        pair = None if row is None else [
-            dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
-            for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b), strict=True)]
-        if pair is not None:
+        row, pair = factors.a.expert_index, None
+        if row is not None:
             # One expert's matrices, the file's own whatever the base's placement, its group's pair alike.
+            pair = [dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
+                    for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b),
+                                                   strict=True)]
             _same_pair(entry.module, filled.setdefault(factors.module, {}), row, pair)
         if abstract:
             factors.declare(leaves, rank)

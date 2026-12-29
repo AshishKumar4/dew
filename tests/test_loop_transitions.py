@@ -831,8 +831,9 @@ def test_an_adapter_set_of_grouped_expert_lora_holds_a_factor_a_group_and_runs_e
                                                                          jax.random.key(410 + int(name))))
              for name, adapter in adapters.items()}
     held = AdapterSet.of(drawn)
-    banks = {leaf.shape[-4] for path, leaf in flatten_dict(dict(held.variables["params"])).items()
-             if path[-1] in FACTORS and leaf.ndim >= 4 and leaf.shape[-3] == len(drawn) + 1}
+    shapes = {path: np.shape(leaf) for path, leaf in leaves_by_path(held.variables["params"]).items()}
+    banks = {shape[-4] for path, shape in shapes.items()
+             if path[-1] in FACTORS and len(shape) >= 4 and shape[-3] == len(drawn) + 1}
     assert banks == {2}, banks
     rows = jnp.asarray([0, 1, -1])
 
@@ -842,8 +843,7 @@ def test_an_adapter_set_of_grouped_expert_lora_holds_a_factor_a_group_and_runs_e
 
     def served(model):
         def run(set_variables, *own):
-            *alone, base, ids = own
-            return model.apply(set_variables, ids, adapters=rows)
+            return model.apply(set_variables, own[-1], adapters=rows)
         return jax.jit(run)
 
     def apart(models):

@@ -892,8 +892,10 @@ class WriteController(nn.Module):
 
     def __call__(self, context: jax.Array, prior: jax.Array | None,
                  weights: RowWeights) -> tuple[jax.Array, jax.Array]:
-        slot = WriteSlot(prior, self.read_parameters(), weights, self.norm_eps)
-        return control_attention_write(context, slot)
+        slot = WriteSlot(None if prior is None else (prior,), (self.read_parameters(),), weights,
+                         eps=self.norm_eps)
+        out, held = control_attention_write(context, slot, None)
+        return out, held.written[0]
 
 
 def control_attention_write(context: jax.Array, slot: WriteSlot, name: str | None
@@ -908,7 +910,7 @@ def control_attention_write(context: jax.Array, slot: WriteSlot, name: str | Non
         assert slot.tables is not None and slot.weights is not None
         out = _write_controlled(context, slot.prior[at], slot.tables[at], slot.weights, slot.eps)
     held = slot.written or (None,) * len(slot.names)
-    return out, slot.replace(written=(*held[:at], out, *held[at + 1:]))
+    return out, dataclasses.replace(slot, written=(*held[:at], out, *held[at + 1:]))
 
 
 @functools.partial(jax.checkpoint, static_argnums=(4,))
