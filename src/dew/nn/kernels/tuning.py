@@ -1188,6 +1188,13 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     return within
 
 
+def call_apart() -> contextlib.AbstractContextManager[None]:
+    """A kernel call's making (`one_call`) whose table is its own, whichever stands around it: a refused
+    call's later requirements, which several threads may ask at once in that call's context
+    (`selection.KernelRefused.refusals`), none reading a table another fills."""
+    return _records.scoped(_CALL_SCOPED, {})
+
+
 def once_a_call[R](held, key: tuple, build: Callable[[], R], *, recorded: bool = True) -> R:
     """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
     hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and

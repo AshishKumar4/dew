@@ -50,7 +50,7 @@ from ..sharding import (
 from . import generation
 from .generation import INHERENT, Choice
 from .row_maps import shard_spec, whole_rows
-from .selection import Kernel, Op, Requirement, forced, select
+from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select
 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -365,16 +365,23 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, b
     return _selected(NORM, case, implementation)
 
 
-def consumes_supplied_total(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
-                            dynamic_epsilon: bool = False) -> bool:
-    """Whether the norm's resolved kernel consumes a GEMM-supplied sum of squares without refusing pins:
-    Rime's launch reading it (`has_total`), its first pass skipped."""
+def supplied_total_refused(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
+                           dynamic_epsilon: bool = False) -> Refusal | None:
+    """Why the norm's resolved kernel reads no sum of squares a GEMM supplies, None where Rime's launch reads
+    it (`has_total`), its first pass skipped. A norm named onto a launch that does not take it answers with
+    that refusal, its code and row kept and its norm named: the choice asking is another's
+    (`fused_gemm.StoredLaunch`), and the norm's own call raises its refusal."""
+    unread = Refusal('consumer', "the norm after the projection reads no supplied sum of squares")
     explicit = generation.kernel_named(Choice.RMS_NORM)
     if (implementation if explicit is None else explicit) not in ('auto', RIME_NORM.name):
-        return False
+        return unread
     eps = jax.ShapeDtypeStruct((), jnp.float32) if dynamic_epsilon else None
-    return (rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True, epsilon=eps)
-            == RIME_NORM.name)
+    try:
+        kernel = rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True,
+                            epsilon=eps)
+    except KernelRefused as refused:
+        return dataclasses.replace(refused.first, detail=str(refused))
+    return None if kernel == RIME_NORM.name else unread
 
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
