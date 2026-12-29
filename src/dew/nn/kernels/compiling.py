@@ -28,8 +28,9 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import sdy, stablehlo
 
 from dew import _cache, _records, communicators
-from dew._coordination import Produced, interrupts_held, interrupts_let, produced
+from dew._coordination import Produced, produced
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
+from dew._interrupts import interrupts_held, interrupts_let_compiling
 from dew.nn.kernels import generation, refusals, targets
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
@@ -565,7 +566,7 @@ def _woken() -> None:
 
 def _waited_for(ready: Callable[[], bool]) -> None:
     """Wait, holding `_CHANGED`, until `ready()`: blocked on a gate of its own with `_CHANGED` let go, and
-    interrupts let in (`interrupts_let`) there alone, never as the lock is handed off, which
+    interrupts let in (`interrupts_let_compiling`) there alone, never as the lock is handed off, which
     `Condition.wait` arms its restoring only past (the review of row 20854's head: one landing there left
     `_CHANGED` let go, and its block's end raised for a lock it no longer held). A wait an interrupt ends
     leaves its gate to the next change, which lets it go unread."""
@@ -576,7 +577,7 @@ def _waited_for(ready: Callable[[], bool]) -> None:
             _GATES.append(gate)
             _CHANGED.release()
             try:
-                interrupts_let(gate.acquire)
+                interrupts_let_compiling(gate.acquire)
             finally:
                 _CHANGED.acquire()
 
@@ -607,7 +608,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
         slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
         try:
             with refusals_told(devices_of(lowered) or ()), slot, _IN_FLIGHT.compiling(lowered, compiled_with):
-                compiled = interrupts_let(
+                compiled = interrupts_let_compiling(
                     lambda: _for_links(lowered).compile(_applied(lowered, compiled_with)))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, error.payloads):
@@ -616,9 +617,9 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
         return compiled
 
     # Its slot, its record in flight and its executable's reservation taken and given back with interrupts
-    # held, XLA's compile and the waits for a slot or another's compile let in (`interrupts_let`): one
-    # landing as a lock was taken, or between a reservation and what ends it, would leave it for every later
-    # compile to wait on (the review of row 20854's head).
+    # held, XLA's compile and the waits for a slot or another's compile let in
+    # (`interrupts_let_compiling`): one landing as a lock was taken, or between a reservation and what ends
+    # it, would leave it for every later compile to wait on (the review of row 20854's head).
     held = _COMPILED_ONCE.get()
     with interrupts_held():
         return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
@@ -710,7 +711,7 @@ class CompiledOnce:
                 if mine := pending is None:
                     pending = self.held[key] = Produced()
             if not mine:
-                return interrupts_let(pending.result)
+                return interrupts_let_compiling(pending.result)
             try:
                 compiled = compile()
             except BaseException as refused:

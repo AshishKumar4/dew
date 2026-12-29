@@ -16,7 +16,7 @@ from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
 from ..pass_rules import ResidualReads, residual_reads, transition_bottleneck, write_gate_rank, write_sites
-from ..protocols import ReadsReference
+from ..protocols import AttendsPassWindow, ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
 
@@ -32,7 +32,8 @@ def model_flops(decoder: CausalTransformer, lengths) -> float:
     """Real-row hidden-state work, summing the same block factories as setup."""
     return (_layer_flops(decoder, lengths, counted_flops)
             + _root_flops(decoder, lengths, DepthAttention.depth_flops)
-            + _message_flops(decoder, lengths, trained=False) + _walked_reads(decoder, lengths))
+            + _message_flops(decoder, lengths, trained=False) + _walked_reads(decoder, lengths)
+            + later_pass_flops(decoder, lengths))
 
 
 def trained_flops(decoder: CausalTransformer, lengths) -> float:
@@ -43,13 +44,14 @@ def trained_flops(decoder: CausalTransformer, lengths) -> float:
 
 
 def read_flops(model, lengths, evaluations: int, features: int | None = None, *, trained=False,
-               streams: int = 1, token_time: bool = False) -> float:
+               streams: int = 1, own_time: bool = False) -> float:
     """`evaluations` later evaluations' residual reads (`pass_rules.ResidualReads`) of a looped `model` (a
     decoder, a DiT, a U-Net's middle stage): each layer's scores of its sources against its query, a
     `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
     (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Each of the block's
-    `streams` residual streams reads alike (`block_streams`); a write controller's tables a token's own
-    time apart (`token_time`, a packed refinement's) at every row. Zero for any other loop."""
+    `streams` residual streams reads alike (`block_streams`); a write controller's tables at every row where
+    each row or token reads at a time of its own (`own_time`, a refinement term's query), else one mixture of
+    them, the time the call shares (a pass's, a teacher's continuation's). Zero for any other loop."""
     loop, reads = model.loop, residual_reads(model.loop)
     if reads is None or evaluations < 1:
         return 0.0
@@ -76,8 +78,8 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     write_flops = 0.0
     if reads.write_control:
         # Each site's controller contracts its knots' tables a token apart: a pass's or a scalar time's one
-        # mixture of them, a token's own time every row of them (`weighed_rows`).
-        knots = reads.read_at.rows if token_time else 1
+        # mixture of them, a row's or a token's own time every row of them (`weighed_rows`).
+        knots = reads.read_at.rows if own_time else 1
         for site in write_sites(model, span):
             gate_r = write_gate_rank(site.heads, site.width)
             total_dim = site.heads * site.width
@@ -127,13 +129,14 @@ def stack_exits(decoder: CausalTransformer) -> int:
     return 1 + int(loop.exit_gate) + loop.exiting_passes * (1 + int(gates_block))
 
 
-def refined_flops(decoder: CausalTransformer, lengths, *, token_time: bool = False) -> float:
+def refined_flops(decoder: CausalTransformer, lengths, *, own_time: bool = False) -> float:
     """One later evaluation of a residual-read loop's block (`CausalTransformer.refined`): its layers' work
-    and their reads', the prelude and the coda none of it, its time a token's own where `token_time`."""
+    and their reads', the prelude and the coda none of it, its time a row's or a token's own where
+    `own_time`."""
     assert decoder.loop is not None
     first, end = decoder.loop.span(decoder.num_layers)
     return (sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end])
-            + read_flops(decoder, lengths, 1, streams=block_streams(decoder), token_time=token_time)
+            + read_flops(decoder, lengths, 1, streams=block_streams(decoder), own_time=own_time)
             + _router_changes(decoder, lengths) + differential_flops(decoder, lengths))
 
 
@@ -161,6 +164,21 @@ def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> floa
     return (first_read_flops(decoder, lengths, streams=streams)
             + read_flops(decoder, lengths, later, trained=trained, streams=streams)
             + later * differential_flops(decoder, lengths, trained=trained))
+
+
+def later_pass_flops(decoder: CausalTransformer, lengths) -> float:
+    """What a loop's later passes' attention computes beyond each call's count where it reads its first
+    pass's keys beside its own window's (`Loop.pass_kv_window`, `AttendsPassWindow`): each pass but the
+    first of each layer reading them, its reference's queries as many again under differential attention
+    (`differential_flops`)."""
+    loop = decoder.loop
+    if loop is None or loop.pass_kv_window is None:
+        return 0.0
+    reads = residual_reads(loop)
+    queries = 1 + int(reads is not None and reads.differential_attention)
+    return sum((layer_passes(decoder, index) - 1) * queries * mixer.later_pass_flops(lengths)
+               for index in range(decoder.num_layers)
+               if isinstance(mixer := decoder.mixer_of(index), AttendsPassWindow))
 
 
 def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = False) -> float:

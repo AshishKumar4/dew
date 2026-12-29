@@ -22,16 +22,9 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._cleanup import attempted
-from dew._coordination import (
-    Produced,
-    agreed,
-    agreed_count,
-    agreed_values,
-    from_every_process,
-    interrupts_held,
-    interrupts_let,
-)
+from dew._coordination import Produced, agreed, agreed_count, agreed_values, from_every_process
 from dew._devices import cuda_lowering, deviceless
+from dew._interrupts import interrupts_held
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
@@ -1525,9 +1518,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         executable, `compile_ahead`), with `frontier` the rungs above it (`FitSearch.above`), its rung
         recorded (`keep_rung`); `placed`, the variables as placed, where `state` holds their shapes alone
         (`_plan`)."""
-        with modules_held():
-            planned, compiled, keep = self._plan(self._resolved(stepping, self.counted(batch)), state, batch,
-                                                 trials, frontier, placed=placed)
+        resolved = self._resolved(stepping, self.counted(batch))
+        planned, compiled, keep = self._plan(resolved, state, batch, trials, frontier, placed=placed)
         keep()
         return planned, compiled
 
@@ -1588,8 +1580,10 @@ class StepCompiler[L, E](Ladder[L, E]):
                     and not pgle_runs() and not settings.tune_kernels)
         keeps = untraced and not self._recording_pretrace
         candidates = splits(stepping.shape.cut, batch, mesh, settings.microbatches, stepping.shape.split)
+        # Each program's reads (its modules, its memory analysis) made once within the plan, whichever entry
+        # asks it (`plan`, `planned_unplaced`, a later phase's): `hlo.modules_held`.
         with (self._kept(stepping, state, batch, candidates) if keeps else
-              contextlib.nullcontext(lambda: None)) as look:
+              contextlib.nullcontext(lambda: None)) as look, modules_held():
             if self._agreed_pretrace_ready(stepping, look) and untraced:
                 ahead_links = self.links(mesh)
                 placed_vars = state.variables if placed is None else placed
@@ -1608,7 +1602,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         resumed, self._resumed_rung = self._resumed_rung if shaped is None else shaped, None
         try:
             recording = contextlib.nullcontext() if name is None else self.recording_pretrace()
-            with (stepping.traced_on(mesh, links) as schedule, held_objects(), recording,
+            with (stepping.traced_on(mesh, links) as schedule, held_objects(), modules_held(), recording,
                   _facts.recording() as reads):
                 planned, flops, plan, validation, keep = self._planned(
                     stepping, state, batch, mesh, schedule, resumed, trials, frontier, unplaced,
@@ -1670,23 +1664,22 @@ class StepCompiler[L, E](Ladder[L, E]):
             self._keeps.append(flops)
         return flops
 
-    def _rung_kept(self, record_path: Path | None, key: Mapping[str, JSON], recorded: JSON,
-                   rung: dict[str, JSON], named: str | None, flops: Produced[StepFlops | None]
-                   ) -> Callable[[], None]:
+    def _rung_kept(self, record_path: Path | None, key: Mapping[str, JSON], rung: dict[str, JSON],
+                   named: str | None, flops: Produced[StepFlops | None]) -> Callable[[], None]:
         """What keeps the plan's `rung` with its step's FLOPs at `record_path` (`kept_counted`), called as a
         run takes the plan: written as their count is done, which a run's first steps do not wait for, and
         waited for at its end beside the steps it keeps (`steps_kept`)."""
         if record_path is None:
             return lambda: None
-        return functools.partial(self._keep_rung, record_path, key, recorded, rung, named, flops)
+        return functools.partial(self._keep_rung, record_path, key, rung, named, flops)
 
-    def _keep_rung(self, record_path: Path, key: Mapping[str, JSON], recorded: JSON, rung: dict[str, JSON],
+    def _keep_rung(self, record_path: Path, key: Mapping[str, JSON], rung: dict[str, JSON],
                    named: str | None, flops: Produced[StepFlops | None]) -> None:
         """`kept_counted`'s write, handed to the run's drain (`steps_kept`) as it is registered, interrupts
         held (`interrupts_held`): one landing between left the drain waiting on the count alone, the run
         unwinding while its record was written and its failure lost (row 20811's review)."""
         with interrupts_held():
-            self._keeps.append(kept_counted(record_path, key, recorded, rung, named, flops))
+            self._keeps.append(kept_counted(record_path, key, rung, named, flops))
 
     def steps_kept(self) -> None:
         """Wait for every step kept for the run's next process to be written or to fail, and every plan's
@@ -1717,13 +1710,14 @@ class StepCompiler[L, E](Ladder[L, E]):
         """`build()`, a build (`dew.training.ahead.compile_ahead`, a public compile, a fit), its end, failed
         or not, waiting for what its plans kept and counted (`steps_kept`): a failed build's own failure stays
         the one raised, theirs noted on it, and none is left to fail the trainer's next build. Interrupts are
-        held from before the build begins anything and let in for its call alone (`interrupts_let`), the
-        drain in this same frame, so one lands in the build or past its drain, never between, where it would
-        leave the build's work, and its failure, to the next build's drain (row 20823): a block's exit would
-        begin as a call still letting them in, raised there before its drain (row 20855)."""
+        held from before the build begins anything, the build run held too and letting them in only where it
+        waits (a compile, its data) and between a fit's updates (`interrupts_landed`, row 20864), the drain in
+        this same frame, so one lands in the build or past its drain, never between, where it would leave the
+        build's work, and its failure, to the next build's drain (row 20823): a block's exit would begin as a
+        call still letting them in, raised there before its drain (row 20855)."""
         with interrupts_held():
             try:
-                built = interrupts_let(build)
+                built = build()
             except BaseException as failed:
                 attempted([("Kept step", self.steps_kept)], primary=failed)
                 raise
@@ -2039,7 +2033,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         self.keep_plan(self.plan_key(batch), rung, planned.split, policy)
         named = fingerprint(planned.executable)
         flops = self._counting(recorded, planned.executable, named)
-        keep = self._rung_kept(record_path, key, recorded, {**rung, 'split': planned.split}, named, flops)
+        keep = self._rung_kept(record_path, key, {**rung, 'split': planned.split}, named, flops)
         plan = settled(planned, probes, search, above, below)
         if stepping.staging.read_whole:
             # A transformation given built that kept every layer whole on every stage (`StageLocal.of`).
@@ -2243,7 +2237,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         validation = stepping.validation(prepared)
         named = fingerprint(step_exe)
         flops = self._counting(recorded, step_exe, named)
-        write_rung = self._rung_kept(record_path, key, recorded, {**rung, 'split': first}, named, flops)
+        write_rung = self._rung_kept(record_path, key, {**rung, 'split': first}, named, flops)
         if consume:
             self.ahead = None
             self.keep_plan(self.plan_key(batch), rung, first, policy)

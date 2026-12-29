@@ -19,17 +19,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
+from jax.sharding import NamedSharding, Sharding
 
 from dew import _records
-from dew._coordination import interrupts_held
 from dew._devices import deviceless
+from dew._interrupts import interrupts_held
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
 from dew.distributed.held_rows import NO_TABLES, HeldRows, check_planes, table_groups
+from dew.distributed.regions import moved, read_by
 from dew.nn.kernels import begun, options
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import Unlowerable
-from dew.nn.sharding import prefix_whole
+from dew.nn.sharding import drop_leading, prefix_whole
 from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
@@ -319,6 +321,24 @@ def _decode_delta(planes: jax.Array, live: jax.Array, dtype, encoding: str = "xo
     return _from_delta_planes(planes, live, encoding).astype(dtype)
 
 
+def _beside(live: jax.Array, average: Sharding) -> jax.Array:
+    """`live`, the leaf an average lying on `average` is written as its difference from, where one program
+    reads the two (`read_by`): as it lies, or a copy of it moved there, the leaf itself kept as it was."""
+    if read_by(live.sharding) == read_by(average):
+        return live
+    return moved(live, average.with_memory_kind("device"), phase="an average read beside its weights")
+
+
+def _decoded(planes: jax.Array, live: jax.Array, dtype, encoding: str) -> jax.Array:
+    """The average whose `planes` are its difference from `live`, wherever `live` lies (`_beside`), typed
+    `dtype`, where its planes lie."""
+    lies = planes.sharding
+    base = _beside(live, drop_leading(lies) if isinstance(lies, NamedSharding) else lies)
+    average = _decode_delta(planes, base, dtype, encoding)
+    # A copy of its own is let go before the next leaf's is made.
+    return average if base is live else jax.block_until_ready(average)
+
+
 logger = logging.getLogger(__name__)
 
 _AHEAD: dict[tuple, begun.Compiling | None] = {}
@@ -426,7 +446,7 @@ def ahead_done() -> None:
 def _planes_sharding(sharding):
     """Where a leaf's byte planes go: the leaf's placement, with the plane axis
     whole on every device, in device memory."""
-    if isinstance(sharding, jax.sharding.NamedSharding):
+    if isinstance(sharding, NamedSharding):
         return prefix_whole(sharding, memory_kind="device")
     return sharding if sharding is None else sharding.with_memory_kind("device")
 
@@ -443,7 +463,7 @@ def _stored_as_delta(average, live) -> bool:
     return (isinstance(average, jax.Array) and isinstance(live, jax.Array)
             and average.dtype == live.dtype and average.shape == live.shape
             and jnp.issubdtype(average.dtype, jnp.floating)
-            and (isinstance(average.sharding, jax.sharding.NamedSharding)
+            and (isinstance(average.sharding, NamedSharding)
                  or jax.sharding.is_single_device_sharding(average.sharding))
             and "pinned_host" not in (average.sharding.memory_kind, live.sharding.memory_kind))
 
@@ -544,6 +564,20 @@ def _averages_held(tree) -> list[TreePath]:
             if name in fields and _at(tree, (*holder, name)) is not None]
 
 
+def _encoded_beside(averages: Sequence[jax.Array], lives: Sequence[jax.Array]) -> tuple[jax.Array, ...]:
+    """The planes of `averages`, which one program reads, against the leaves they follow (`_planes_of`), each
+    where it lies or moved beside its average (`_beside`) for as long as this call; the programs a restore
+    reads them back by compiled ahead (`decoded_ahead`)."""
+    bases = [_beside(live, average.sharding) for average, live in zip(averages, lives, strict=True)]
+    encode = program(_planes_of, out_shardings=tuple(_planes_sharding(each.sharding) for each in averages))
+    encoded = encode(averages, bases)
+    for average, base, planes in zip(averages, bases, encoded, strict=True):
+        decoded_ahead(planes, base, average.dtype)
+    if any(base is not live for base, live in zip(bases, lives, strict=True)):
+        jax.block_until_ready(encoded)  # Its copy is let go before the next leaf's is made.
+    return encoded
+
+
 def _encode_tree_deltas(tree, base):
     """Delta-encode eligible floating leaves of `tree` against matching leaves of `base`."""
     paths_leaves, structure = jax.tree_util.tree_flatten_with_path(tree)
@@ -554,17 +588,17 @@ def _encode_tree_deltas(tree, base):
               if _stored_as_delta(average, live)]
     if not chosen:
         return tree, []
-    # One program over the leaves written so on each set of devices (`_planes_of`; a pipelined run's stages
-    # each hold theirs), where a program per leaf signature compiled each.
-    together: dict[frozenset, list[int]] = {}
+    # One program over the leaves written so that one reads (`_encoded_beside`, `read_by`; a pipelined run's
+    # stages each hold theirs), where a program per leaf signature compiled each; one of its own for each
+    # that lies apart from its base, so no more than one base is held moved at once.
+    together: dict[tuple, list[int]] = {}
     for index in chosen:
-        together.setdefault(frozenset(leaves[index].sharding.device_set), []).append(index)
+        reader = read_by(leaves[index].sharding)
+        apart = read_by(lives[index].sharding) != reader
+        together.setdefault((reader, index if apart else None), []).append(index)
     for indices in together.values():
-        encode = program(_planes_of, out_shardings=tuple(_planes_sharding(leaves[index].sharding)
-                                                         for index in indices))
-        encoded = encode([leaves[index] for index in indices], [lives[index] for index in indices])
+        encoded = _encoded_beside([leaves[index] for index in indices], [lives[index] for index in indices])
         for index, planes in zip(indices, encoded, strict=True):
-            decoded_ahead(planes, lives[index], leaves[index].dtype)
             leaves[index] = planes
     return jax.tree.unflatten(structure, leaves), [jax.tree_util.keystr(paths_leaves[i][0]) for i in chosen]
 
@@ -689,7 +723,7 @@ def _decode_delta_tree(tree, targets: Mapping, reference: Mapping, encoding: str
         if keys not in targets:
             return planes
         target = targets[keys]
-        value = _decode_delta(planes, reference[keys], np.dtype(target.dtype), encoding)
+        value = _decoded(planes, reference[keys], np.dtype(target.dtype), encoding)
         sharding = getattr(target, "sharding", None)
         return value if sharding is None else jax.device_put(value, sharding)
 
@@ -764,8 +798,8 @@ def _decode_profile_averages_device(
         slot_out: dict = {}
         for keys, loaded_leaf in loaded.items():
             if keys in slot_decode and keys in slot_stored:
-                stored_val = _decode_delta(loaded_leaf, stored_prev[keys], np.dtype(slot_stored[keys].dtype),
-                                           encoding)
+                stored_val = _decoded(loaded_leaf, stored_prev[keys], np.dtype(slot_stored[keys].dtype),
+                                      encoding)
                 next_prev[keys] = stored_val
                 if keys in slot_targets:
                     slot_out[keys] = _cast_and_place(stored_val, slot_targets[keys])

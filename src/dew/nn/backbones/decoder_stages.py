@@ -432,7 +432,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
         x = widened(x)
     stages = pipeline_stages()
     first, end = (0, decoder.num_layers) if span is None else span
-    store = kv_store if kv_store is not None else ({} if decoder.provides else None)
+    store = kv_store if kv_store is not None else ({} if decoder.opens_store else None)
 
     def unrolled(x, start, stop):
         if start == stop:
@@ -506,7 +506,7 @@ def stacked(decoder: CausalTransformer, view: StackView, x, train: bool, decode:
             attention_metadata=None, prior_bank=None, kv_store=None):
     """Run the mapped stack. Return the publications the transform made in its rebuilt store."""
     if view.stages == 1:
-        store = kv_store if kv_store is not None else ({} if decoder.provides else None)
+        store = kv_store if kv_store is not None else ({} if decoder.opens_store else None)
         return run_stack(
             decoder.layers, decoder.block, decoder.specs, view.groups, x,
             train=train, decode=decode, kv_store=store,

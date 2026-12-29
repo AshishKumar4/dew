@@ -13,7 +13,7 @@ import os
 import threading
 import warnings
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import astuple, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
@@ -46,7 +46,7 @@ from dew.decision.data import Example
 from dew.decision.head import Head
 from dew.decision.images import Images
 from dew.decision.inputs import OPTION_TILE, DecisionInputs
-from dew.decision.kept_parts import Continued, KeptParts, rows_placed
+from dew.decision.kept_parts import Continued, KeptParts, PooledPass, rows_placed
 from dew.decision.laya import LAYA
 from dew.decision.layout import (
     QUESTION_FIELDS,
@@ -1944,32 +1944,55 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         whole = _WirePlan(self.decide, joins=self.confidence_exit is None)
         return whole if self.kept is None else _ContinuedPlan(self.kept, whole)
 
+    def enters(self, rows: Sequence[_Row]) -> JSON:
+        """What a pool's processes run beside a pass of `rows` (`dew.inference.scoring.PooledScoring`): its
+        images' program, their fields' shapes among it, or its text windows'. A server keeping parts fits
+        text of any shape, or no row, to its pool's one (`KeptParts.pooled`)."""
+        planned = self._placed(rows) if rows else None
+        if planned is not None and (media := planned.rows[0].media) is not None:
+            return ["images", *astuple(planned.shape),
+                    [[name, *array.shape] for each in (media.aligned, media.fields)
+                     for name, array in sorted(each.items())]]
+        if self.kept is not None:
+            return "text over kept parts"
+        return None if planned is None else ["text", *astuple(planned.program())]
+
     def forward(self, variables: Variables, rows: Sequence[_Row]) -> list[RowScores]:
-        planned = self._placed(rows)
-        if planned.rows[0].media is not None:
+        # None beside a pool's pass this process has no row for (`enters`), which it pads.
+        planned = self._placed(rows) if rows else None
+        if planned is not None and planned.rows[0].media is not None:
             return self.decide._seen_pass(planned, variables, counted=self.passes,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
-        encoded = self._encoded(planned)
         if self.kept is None:
-            return self._whole(variables, encoded)
+            assert planned is not None, "a pass of no row runs beside a pool's over kept parts alone"
+            return self._whole(variables, self._encoded(planned))
         # Every process continues its own part's cache at the pool's shape, or, where its rows continue none
         # beside a pool's that do, pads that pass; the rows over no part run whole, as a server keeping none
         # runs them, at the shape every process's pass takes, rows over a part padding it, their answers the
         # continuation's (`KeptParts.pooled`, rows 19931, 19939).
-        shared = shared_part(planned.rows[0].encoded)
-        # The pool's votes follow a warm-up compiling behind (`_pool_warmed`), which votes as these do.
+        # The pool's widths follow a warm-up compiling behind (`_pool_warmed`), which settles some.
         scoring.before_admission()
-        pool = self.kept.pooled(self.kept.weighed(variables), shared, self._continuing(planned, shared),
-                                encoded, self.decide, joins=self.confidence_exit is None)
+        shared, pool = self._pooled(self.kept, self.kept.weighed(variables), planned)
         scores: list[RowScores] = []
         if pool.continuation is not None:
             assert pool.fill is not None
             cache = self.kept.read(variables, shared, pool.fill, counted=self.passes)
             scores = self.kept.decide._pass(pool.continuation, variables, counted=self.passes, cache=cache)
-        if pool.whole is None:
-            return scores
-        found = self._whole(variables, pool.whole)
-        return scores if shared is not None else found
+        if pool.whole is not None:
+            found = self._whole(variables, pool.whole)
+            scores = scores if shared is not None else found
+        return [] if planned is None else scores
+
+    def _pooled(self, kept: KeptParts, held: Collection[SharedPart], planned: PlannedPass[_Row] | None
+                ) -> tuple[SharedPart | None, PooledPass]:
+        """The part `planned`'s rows are over and the pass its pool takes beside it (`KeptParts.pooled`), the
+        parts `held`; None pads it, a pass its peers have rows for and this process none."""
+        shared = over = encoded = None
+        if planned is not None:
+            shared, encoded = shared_part(planned.rows[0].encoded), self._encoded(planned)
+            over = self._continuing(planned, shared)
+        return shared, kept.pooled(held, shared, over, encoded, self.decide,
+                                   joins=self.confidence_exit is None)
 
     @staticmethod
     def _encoded(planned: PlannedPass[_Row]) -> PlannedPass[Encoded]:
@@ -2112,11 +2135,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         continued: list[Continued] = []
         whole: list[PlannedPass[Encoded]] = []
         for index in range(count):
-            planned = texts[index] if index < len(texts) else None
-            shared = None if planned is None else shared_part(planned.rows[0].encoded)
-            encoded = None if planned is None else self._encoded(planned)
-            pool = kept.pooled(held, shared, None if planned is None else self._continuing(planned, shared),
-                               encoded, self.decide, joins=self.confidence_exit is None)
+            shared, pool = self._pooled(kept, held, texts[index] if index < len(texts) else None)
             if pool.continuation is not None:
                 assert pool.fill is not None
                 continued.append((shared, pool.fill, pool.continuation))

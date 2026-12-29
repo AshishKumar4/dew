@@ -1337,7 +1337,6 @@ def gpu_placed() -> bool:
     return assumption() is None and jax.default_backend() == 'gpu' and placed_platform() == 'gpu'
 
 
-@_fact
 @functools.cache
 def host_memory_share() -> int:
     """A CPU device's share of the memory this process can hold, in bytes (`dew._devices.host_memory_bytes`),
@@ -1349,14 +1348,13 @@ def host_memory_share() -> int:
     return host_memory_bytes() // max(1, jax.local_device_count('cpu'))
 
 
-@_fact
 def device_memory() -> int | None:
-    """The bytes one device a call is chosen for holds: the least allocator limit of the devices this
-    process places it on (`placed_devices`; `bytes_limit` as `dew._devices.device_memory` states it, what an
-    allocation fails against: an attached device's allocator under the process's memory fraction, a
-    compile-only GPU's stated memory at its share, none for one whose memory no one stated); an assumed and
-    absent accelerator's stated memory (`GpuTarget.memory`) and a CPU's share of the process's
-    (`host_memory_share`). None where the target states no capacity."""
+    """The bytes one device a call is chosen for holds, a figure to tell: a choice asks `device_holds`. It is
+    the least allocator limit of the devices this process places the call on (`placed_devices`; `bytes_limit`
+    as `dew._devices.device_memory` states it, what an allocation fails against: an attached device's
+    allocator under the process's memory fraction, a compile-only GPU's stated memory at its share, none for
+    one whose memory no one stated); an assumed and absent accelerator's stated memory (`GpuTarget.memory`)
+    and a CPU's share of the process's (`host_memory_share`). None where the target states no capacity."""
     platform = backend()
     if platform == 'cpu':
         return host_memory_share()
@@ -1376,6 +1374,16 @@ def device_memory() -> int | None:
                   if 'bytes_limit' in (stats := _devices.device_memory(device))]
         return min(limits, default=None)
     return gpu_target().memory
+
+
+@_fact
+def device_holds(size: int) -> bool:
+    """Whether `size` bytes fit the device a call is chosen for (`device_memory`), as any do where the target
+    states no capacity: the one fact a trace reads of its device's memory. How many bytes it holds is none:
+    a host whose hypervisor adds and takes memory as it is used states another figure at each start, and a
+    pool restarted there traced every kept program again though none of its choices had moved."""
+    memory = device_memory()
+    return memory is None or size <= memory
 
 
 def placed_devices() -> list:

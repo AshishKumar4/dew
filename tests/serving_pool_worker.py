@@ -180,10 +180,14 @@ def _pooled_task(budget):
 def mode_served_kept_parts(args) -> dict:
     """A server keeping one part over weights both processes hold (`KeptParts.pooled`), each process asking
     over its states in its own order, so a pass finds one process's part held and the other's not: they fill
-    and continue together, each process's answers beside a server keeping none's (row 19871)."""
+    and continue together, each process's answers beside a server keeping none's (row 19871). Then the first
+    asks two requests at once and the second one, warmed ahead, whole and behind, the second's process padding
+    the pass it has no row for (`uneven`, each answer beside its own alone). A server keeping none, whose
+    processes ask questions of unlike widths, refuses both passes before either is entered (`unlike`)."""
     import jax
-    from test_decision_serving import ANOTHER, TICKET, _numbers, asked_one
+    from test_decision_serving import ANOTHER, TICKET, WIRE, _numbers, asked_one
 
+    from dew._coordination import PoolDiffers
     from dew.decision.task import Budget
     from dew.inference.scoring import ScoringServer
 
@@ -192,9 +196,28 @@ def mode_served_kept_parts(args) -> dict:
     order = asks if jax.process_index() == 0 else asks[::-1]
     kept, plain = ScoringServer(*task.scoring(kept_parts=1)), ScoringServer(*task.scoring())
     answers = [asked_one(kept, state, name) for state, name in order]
+    alone = [_numbers([asked_one(plain, state, name)[0]]) for state, name in order]
+    # Two states, a pass each, or one of them.
+    uneven, asks = {}, (0, 2) if jax.process_index() == 0 else (0,)
+    for behind in (False, True):
+        asked = [kept.submit({"state": state, "questions": {name: WIRE[name]}})
+                 for state, name in (order[ask] for ask in asks)]
+        kept.compile_waiting(behind=behind)
+        kept.run()
+        uneven["behind" if behind else "whole"] = [(_numbers([each.result()]), alone[ask])
+                                                   for ask, each in zip(asks, asked, strict=True)]
+    sized = ScoringServer(*_pooled_task(Budget(options=None, lengths=1, counts=("most",))).scoring())
+    name = "team" if jax.process_index() == 0 else "urgent"
+    refused = sized.submit({"state": TICKET, "questions": {name: WIRE[name]}})
+    try:
+        sized.run()
+    except PoolDiffers as differs:
+        unlike = refused.exception() is differs
+    else:
+        unlike = False
     return {"computed": [computed for _, computed in answers],
             "numbers": [_numbers([answer]) for answer, _ in answers],
-            "alone": [_numbers([asked_one(plain, state, name)[0]]) for state, name in order]}
+            "alone": alone, "uneven": uneven, "unlike": unlike}
 
 
 def mode_served_kept_warm(args) -> dict:

@@ -93,7 +93,7 @@ def test_a_kept_step_is_found_by_a_start_with_other_refusals_and_memory_and_no_o
         assert refusals.refusal_snapshot()
         _facts.matmul_precision()
         with generation.assumed("sm90"):
-            generation.device_memory()
+            assert not generation.device_holds(2**60)
         packaged = kept_steps.packaged(jax.jit(jnp.sin).lower(1.0).compile(), {}, key={}, links={}, copies={},
                                        plan={"autotuned": True}, mesh=mesh)
     kept_steps.keep(name, lambda: packaged, mesh, reads, asked=name)

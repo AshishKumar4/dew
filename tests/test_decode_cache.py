@@ -238,17 +238,13 @@ def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
     b = jax.random.randint(jax.random.key(1), (1, 5), 0, VOCAB)
     params = initialized(decoder)
     padding = 2 if kind == "padded" else 0
+    called = functools.partial(decode_steps(decoder)[1], params)
 
     @functools.partial(jax.jit, static_argnames="masked")
     def continued(a, masked):
         def held(segments, **bound):
             segments = jnp.asarray([segments])
             return coordinates(segments=segments, valid=segments > 0 if masked else None, **bound)
-
-        def called(cache, ids, **given):
-            logits, left = decoder.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"],
-                                         **given)
-            return logits, left["cache"]
 
         _, cache = called(allocated_cache(decoder, params, 1),
                           jnp.concatenate([a, b[:, :3 + padding]], axis=1),

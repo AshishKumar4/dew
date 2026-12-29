@@ -29,7 +29,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import tier_wire
-from delta_rule_support import fla_layer_side
+from delta_rule_support import fla_layer_side, sixteen_bit_chunked
 from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import (
     FEWEST_SEEDS,
@@ -224,12 +224,38 @@ def _routed(case: tuple[tuple[str, str], ...], kernel: str) -> frozenset | None:
 def _reference(case: dict[str, str]) -> str:
     """`case`'s family's independent oracle at its dtype: the upstream's own code (`upstream <library>`,
     `UPSTREAMS`) where its form's family has a release the run's declaration admits for the dtype
-    (`test_recurrence_chunk.oracle`), whatever kernel the cell names; else the recurrence a token at a time
-    ('token': a step write gate's form, which no release runs, and a call declared above what the release
-    computes, testing.md). Taken from whether Dew's port routed the call, a released family's cell would have
-    dropped its upstream wherever the port refused for any other reason (row 6150)."""
-    found = oracle(FORMS[case["form"]], case["dtype"])
-    return "token" if found is None else f"upstream {found}"
+    (`test_recurrence_chunk.oracle`), whatever kernel the cell names; a 16-bit call's under the run's fast
+    forms of a form no release runs, its gates and skip about a linear rule (a step write gate's), over one
+    sequence, its form chunked as the upstream's kernels round it ('chunked', `_chunked`); else the recurrence
+    a token at a time ('token': a call declared above what the release computes, an accurate form's, whose
+    fp32 portable math holds it, testing.md). Taken from whether Dew's port routed the call, a released
+    family's cell would have dropped its upstream wherever the port refused for any other reason (row
+    6150)."""
+    hooks = FORMS[case["form"]]
+    if (found := oracle(hooks, case["dtype"])) is not None:
+        return f"upstream {found}"
+    linear = not hooks.delta and not hooks.l2norm and hooks.output is None and hooks.gates is not None
+    sixteen = jnp.dtype(case["dtype"]).itemsize == 2 and recurrence_chunk.fast_rounding(case["dtype"])
+    chunked = release(hooks) is None and linear and sixteen and case["documents"] == "one"
+    return "chunked" if chunked else "token"
+
+
+def _chunked(case: dict[str, str]):
+    """`case`'s 16-bit form chunked as the upstream's kernels round it (`sixteen_bit_chunked`, a linear rule
+    written at its gates, which its step forms from their pre-activations, `recurrence.gated`, its skip added
+    before the output rounds), its output and final memory and every operand's gradient: the reference of a
+    16-bit call no release runs (`_reference`'s 'chunked')."""
+    hooks = FORMS[case["form"]]
+
+    def chunked(operands):
+        log_decay, beta = recurrence.gated(hooks.gates, operands.gate, operands.log_a, operands.bias,
+                                           operands.beta)
+        return _wide(sixteen_bit_chunked(
+            operands.query, operands.key, operands.value, log_decay, beta, operands.state,
+            scale=1.0 if hooks.scale is None else hooks.scale, delta=False,
+            skip=operands.skip if hooks.skip else None))
+
+    return with_gradients(chunked)
 
 
 def supported(case: dict[str, str]) -> bool:
@@ -332,7 +358,8 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS) -> No
     if _held_to_a_recording(upstream, site):
         _on_par_recorded(named, step, truth, upstream, seeds)
         return
-    held_to, drawn = ((jax.jit(truth), functools.partial(_drawn, named)) if upstream is None
+    held_to, drawn = ((jax.jit(_chunked(named) if reference == "chunked" else truth),
+                       functools.partial(_drawn, named)) if upstream is None
                       else _upstream(named, (1 + REDRAW) * seeds))
     if run and named["kernel"] != "xla" and (distance := against_the_portable_math(
             site, step, _step(named, "xla"),

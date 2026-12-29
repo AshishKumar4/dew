@@ -17,6 +17,7 @@ from typing import ClassVar, NamedTuple, Self
 import jax
 
 from dew import _cache, _xla_flags
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 
@@ -268,7 +269,7 @@ class CacheReads:
 
     def event(self, event: str, **_) -> None:
         if (kind := CACHE_EVENTS.get(event)) is not None:
-            with self._lock:
+            with interrupts_held(), self._lock:
                 self._counts[kind] += 1
             if kind != "written":
                 self._current.outcome = kind
@@ -280,7 +281,7 @@ class CacheReads:
 
     def counts(self) -> tuple[int, int, int]:
         """Eligible requests (including pending requests), hits and writes."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             return self._counts["missed"], self._counts["loaded"], self._counts["written"]
 
 

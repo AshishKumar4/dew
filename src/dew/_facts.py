@@ -12,6 +12,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 type Facts = Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]
@@ -159,7 +160,7 @@ def copied(reads: Facts) -> Facts:
     O(1) without recopying."""
     if isinstance(reads, MappingProxyType):
         return reads
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         return MappingProxyType(dict(reads))
 
 
@@ -198,7 +199,7 @@ def replay(reads: Facts) -> None:
     for key, answered in copied(reads).items():
         scope = _SCOPED.get(key[0]) if isinstance(key, tuple) and isinstance(key[0], str) else None
         by_scope.setdefault(scope, {})[key] = answered
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         for scope, held in by_scope.items():
             for recorded in _reaching(scope):
                 recorded.update(held)
@@ -229,8 +230,8 @@ def answering_restored(enter: Callable[[], contextlib.AbstractContextManager]) -
     `enter()` asked once more, is the block's own (a choice's kernel, a projection's role, JAX's matmul
     precision, whichever state a fact reads: none is listed); one that answers otherwise there too changed
     with time, not with the states (a refusal its launch met), and reaches the recordings as it was read.
-    Both askings record into no recording (`detached`): a fact read through another (`device_memory`'s
-    `host_memory_share`) would record that one's answer where it was asked. A fact reading both such states
+    Both askings record into no recording (`detached`): a fact read through another would record that one's
+    answer where it was asked. A fact reading both such states
     and an input none of them sets reads that input through a fact of its own (`dew.nn.kernels.report`'s
     `named_certifying_kind`), which no state moves, so the recordings around keep it."""
     with recording(alone=True) as reads, enter():
@@ -281,7 +282,7 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer],
             args = (question, ()) if not named and _plain(question) else stated((question, named))
             key = name, args
             answered = (lambda: stated(reader(*question, **named))), stated(answer)
-            with _LOCK:
+            with interrupts_held(), _LOCK:
                 for recorded in recordings:
                     recorded[key] = answered
         return answer

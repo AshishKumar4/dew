@@ -30,7 +30,17 @@ from flax.training.early_stopping import EarlyStopping
 from jax.sharding import Mesh
 
 from dew import _position
-from dew._coordination import agreed, agreed_next, agreed_reads, from_every_process, pool_size
+from dew._coordination import (
+    SharedStop,
+    agreed,
+    agreed_next,
+    agreed_reads,
+    from_every_process,
+    landed_together,
+    participants,
+    pool_size,
+)
+from dew._interrupts import interrupts_kept, interrupts_landed, interrupts_let
 from dew._records import JSON, integers
 from dew.batch import (
     CLOSES_WINDOW,
@@ -90,7 +100,7 @@ from dew.training.model_flops import model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
 from dew.training.rollout import Rewinding, Rollout, rolled_out
-from dew.training.runtime import PreemptionNotice
+from dew.training.runtime import Preempted, PreemptionNotice
 from dew.training.selection import Best, HeldBest
 
 if TYPE_CHECKING:
@@ -658,6 +668,9 @@ class FitRun:
     preempted: int | None = None
     paused: int | None = None
     notice: PreemptionNotice | None = None
+    stop: SharedStop | None = None
+    """Where its processes stop together on an interrupt one of them holds (`boundary`); None for a run of
+    one process, whose interrupts land where it waits (`runtime.signal_wake`)."""
     ends: Ends = "apart"
     """Where the training stream ends (`stream_ends`)."""
     taken: Taken | None = None
@@ -1041,6 +1054,54 @@ class FitRun:
         self.ends = stream_ends(source)
         self.pooled = pooled(examples, counting=counting)
 
+    @contextlib.contextmanager
+    def stopping_together(self) -> Iterator[None]:
+        """Have the run's processes, where it has more than one, stop together through the block on an
+        interrupt one of them holds (`stop`): the run from its start to its end, and what the cleanup of one
+        that failed agrees."""
+        if len(participants()) == 1:
+            yield
+            return
+        with contextlib.closing(SharedStop()) as self.stop:
+            yield
+
+    def boundary(self) -> bool:
+        """The point between two steps, a cooldown branch's among them, that every process of the run passes
+        alike: whether a preemption notice stops the run here (`PreemptionNotice.reached`).
+
+        An interrupt one process of a pool holds lands here on all of them, at the step they stop at together
+        (`SharedStop.reached`): the program's own handler runs where it arrived, and what that raises ends
+        the run on every process. One whose handler raises nothing ends none, and the run goes on. A
+        preemption reached with it, or before it, is the run's outcome, the same on every process: its
+        checkpoint is written, which an interrupt's is not."""
+        assert self.notice is not None
+        preempted = self.notice.reached()
+        if self.stop is not None and self.stop.reached(asked=interrupts_kept()) and not preempted:
+            landed_together("training run", lambda: None)
+            self.stop.again()
+        return preempted
+
+    def over[Returned](self, returned: Callable[[], Returned]) -> Returned:
+        """The fit's end, once its run is closed: raises `Preempted` where a preemption stopped it, else gives
+        what `returned` makes, the last work a pool's processes share, the caller's own of the state it
+        returns among it.
+
+        They end it together (`landed_together`): a failure of one's, as its caller's callback's, ends the
+        fit on every one, and so does an interrupt any of them took since the run's last point between steps,
+        as in the run (`boundary`). Where a preemption stopped the run they come to its end together too, a
+        peer's failure on the way being each one's, and one that this process took is spent on the
+        preemption."""
+        if self.preempted is None:
+            return returned() if self.stop is None else landed_together("training run", returned)
+        landed = None
+        if self.stop is not None:
+            agreed("training run", lambda: None)
+            try:
+                interrupts_landed()
+            except BaseException as raised:
+                landed = raised
+        raise Preempted(self.preempted) from landed
+
     def agrees(self, *, first: bool) -> bool:
         """Whether a read of the training stream is agreed over the pool (`agreed_next`): its `first`,
         and every read of a stream that may run out on some processes and not others (`ends`). Later
@@ -1228,15 +1289,36 @@ def waited_read(run: FitRun, interval: Interval, *, agree: bool, peek: bool = Fa
     with region("input.wait"):
         asked = time.perf_counter()
         if run.pooled:
-            batch = pooled_read(run, stream, phase=phase, peek=peek)
+            batch = pooled_read(run, _Landing(stream), phase=phase, peek=peek)
+        elif agree or peek:
+            batch = agreed_next(phase, _Landing(stream))
         else:
-            batch = agreed_next(phase, stream) if agree or peek else run.read()
+            # A read no pool agrees, a process's own: interrupts let in as it reads, where a pool's firm hold
+            # lets none in (`runtime.signal_wake`).
+            batch = interrupts_let(run.read)
         waited = time.perf_counter() - asked
         interval.waited += waited
         run.waits += waited
     if not peek:
         run.read_from = run.train.before
     return batch
+
+
+class _Landing:
+    """`stream`, each read of it first landing an interrupt the fit held (`interrupts_landed`): inside the
+    read a pool agrees (`agreed_next`, `agreed_reads`), where its process's interrupt is every process's
+    failure of that read (the review of row 20864's head: landed before the read, one process left the
+    loop while its peers waited in the read's agreement)."""
+
+    def __init__(self, stream: Iterator[Batch]):
+        self.stream = stream
+
+    def __iter__(self) -> Iterator[Batch]:
+        return self
+
+    def __next__(self) -> Batch:
+        interrupts_landed()
+        return next(self.stream)
 
 
 def pooled(examples: int | None, *, counting: bool = False) -> bool:
@@ -1355,7 +1437,9 @@ def read_batch[LossT, EffectsT](run: FitRun, interval: Interval, state: TrainSta
     fields apart (`split_fields`), a run on the examples clock closing its update window where its batch
     does (the run's step at its bound, `FitRun.closing`; a `branch`'s every step, `closes_window`). Returns
     the batch, its device fields and the position a rollout read ahead to; None where the stream ran out.
-    A rollout draws for `objective(batch)`, the objective the read batch's step trains (`Rollout`)."""
+    A rollout draws for `objective(batch)`, the objective the read batch's step trains (`Rollout`). An
+    interrupt the fit held lands in the read (`waited_read`), inside its agreement where a pool agrees it; a
+    batch read ahead (`FitRun.ahead`) leaves it held to the next read."""
     batch = waited_read(run, interval, agree=agree, phase=phase)
     if batch is None:
         return None

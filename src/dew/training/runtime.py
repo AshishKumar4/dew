@@ -13,11 +13,11 @@ import dataclasses
 import logging
 import os
 import resource
-import select
 import signal
 import threading
 import types
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -26,7 +26,13 @@ from jax.experimental import multihost_utils
 
 from dew import _faults, communicators
 from dew._cache import enable_compilation_cache
-from dew._coordination import broadcast_from_process_zero, end_pool_on_failure, pool_size, preemption_service
+from dew._coordination import (
+    broadcast_from_process_zero,
+    end_pool_on_failure,
+    participants,
+    pool_size,
+    preemption_service,
+)
 from dew._devices import (
     apply_xla_flags,
     backend_open,
@@ -36,6 +42,7 @@ from dew._devices import (
     write_share,
     xla_flag,
 )
+from dew._interrupts import interrupts_held, interrupts_let
 from dew._pool import (
     PREEMPTED_EXIT,
     joins_pool,
@@ -45,6 +52,7 @@ from dew._pool import (
     slurm_tasks_here,
 )
 from dew._process import pooled, ready_process
+from dew._waits import wake_installed
 from dew.clusters import LOCAL_DEVICES, ClusterEnvironment, Joining, Scheduler, detected_environment
 
 _log = logging.getLogger(__name__)
@@ -358,93 +366,35 @@ class PreemptionNotice:
         return self._reached
 
 
-class SignalWake:
-    """The main thread's waits on another thread, woken by a signal as by that thread's notice: CPython's
-    own mechanism (`signal.set_wakeup_fd`), installed by `fit` from the main thread for its life
-    (`installed`).
-
-    CPython runs a signal's Python handler only on the main thread, between bytecodes, and a signal that
-    trips as that thread enters a native lock wait leaves the wait blocked, the handler pending: a Ctrl-C
-    during a source's restore, which the prefetch worker holds until fit unwinds and asks it to stop,
-    never reached fit (rows 5215, 5229; 6 of 200 and 9 of 200 runs before, none after). Here the main
-    thread waits in one `select` on a pipe that the C-level handler writes each signal's number to and
-    the waited-on thread writes a zero to (`notify`), so a signal however it lands ends the wait and its
-    handler runs. A wakeup fd already set, an asyncio loop's, gets every signal's byte as before, each
-    forwarded to it as the pipe is read and when the wake is closed (`close`), which puts that fd back."""
-
-    def __init__(self):
-        self._read, self._write = os.pipe()
-        os.set_blocking(self._read, False)
-        os.set_blocking(self._write, False)
-        self._previous = signal.set_wakeup_fd(self._write, warn_on_full_buffer=False)
-        self._waiting = False
-        # poll, which takes any descriptor, where select takes none past FD_SETSIZE and a run raises the
-        # descriptor limit far past it (`_raise_limits`).
-        self._poll = select.poll()
-        self._poll.register(self._read, select.POLLIN)
-
-    def notify(self) -> None:
-        """Wake the main thread's wait (`wait`), called holding the condition it waits on: a byte only while
-        it waits, so notices never fill the pipe a signal's byte needs room in. A full pipe already holds a
-        byte that wakes it."""
-        if self._waiting:
-            with contextlib.suppress(BlockingIOError):
-                os.write(self._write, b"\0")
-
-    def wait(self, condition: threading.Condition, ready: Callable[[], bool]) -> None:
-        """Wait, holding `condition`, until `ready()` holds, woken by a notice (`notify`) or a signal, whose
-        handler then runs here and may raise."""
-        while not ready():
-            self._waiting = True
-            condition.release()
-            try:
-                self._poll.poll()
-                self._drained()
-            finally:
-                condition.acquire()
-                self._waiting = False
-
-    def _drained(self) -> None:
-        """Empty the pipe, each signal's byte forwarded to the wakeup fd set before this one, as CPython's
-        own handler writes it: a byte a full fd cannot take is dropped, as CPython drops it."""
-        # Read while the pipe holds bytes (`poll` at no wait), so its end is no failure to read.
-        while self._poll.poll(0):
-            read = os.read(self._read, 512)
-            signals = read.replace(b"\0", b"")
-            if signals and self._previous != -1:
-                with contextlib.suppress(BlockingIOError):
-                    os.write(self._previous, signals)
-
-    def close(self) -> None:
-        """Put back the wakeup fd this one replaced, the signals it holds forwarded to it."""
-        signal.set_wakeup_fd(self._previous)
-        self._drained()
-        os.close(self._read)
-        os.close(self._write)
-
-
-_WAKES: list[SignalWake] = []
-
-
 @contextlib.contextmanager
 def signal_wake() -> Iterator[None]:
-    """A `SignalWake` for the main thread's waits while the block runs (`installed`), closed on every exit;
-    on another thread, which no signal's handler runs on, none, and the waits there wait as they do."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    wake = SignalWake()
-    _WAKES.append(wake)
-    try:
-        yield
-    finally:
-        _WAKES.remove(wake)
-        wake.close()
+    """A fit's interrupts and its waits' wake: the block runs with interrupts held (`interrupts_held`), let in
+    where it waits (a `SignalWake`'s poll, which its main thread's waits on another thread wait in,
+    `installed`, and every `interrupts_let` within: a compile, a restore's wait, `waited`, a checkpoint's
+    write) and between its updates (`interrupts_landed`). From Python 3.14 one landing past any lock's taking
+    or any block's opening the fit makes, before its release was armed, left it taken: its cleanup, or the
+    next fit, waited on it for ever (row 20864). The wake is made, installed and closed on every exit, held;
+    on another thread, which no signal's handler runs on, none, and the waits there wait as they do.
+
+    A fit of more than one process holds them firm: no wait, compile or write within lets one
+    in, a process's compile of a pool's program and its collectives among them, which its peers wait in for
+    it, and one lands only where the pool agrees it, in a read it agrees or between its steps
+    (`interrupts_landed`, `_fit.FitRun.boundary`; the review of row 20864's head: one held through an
+    evaluation's vote landed in the compile past it, and its peer waited in that compile)."""
+    with interrupts_held() as firmly:
+        if len(participants()) > 1:
+            firmly()
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        with wake_installed():
+            yield
 
 
-def installed() -> SignalWake | None:
-    """The innermost `signal_wake` installed, None where none is."""
-    return _WAKES[-1] if _WAKES else None
+def waited[T](future: Future[T]) -> T:
+    """`future`'s result, waited for with interrupts let in (`interrupts_let`): a fit holds them
+    (`signal_wake`), and its state's restore may take minutes."""
+    return interrupts_let(future.result)
 
 
 def run_timestamp() -> str:

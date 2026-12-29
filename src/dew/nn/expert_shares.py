@@ -137,7 +137,7 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
     banks = tuple(wide_copy_of(bank) or bank for bank in banks)
     x, banks = _laid_depth(x, banks, shares[0])
     tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
-    landed = (whole(scatter)._replace(initial=None if scatter.initial is None else columns)
+    landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
               if isinstance(scatter, Combined) else whole(scatter))
     placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
               None if bias is None else columns)

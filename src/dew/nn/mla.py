@@ -885,14 +885,14 @@ class MultiHeadLatentAttention(LinearProducts):
             # kernel, the way the standard mixer's own masks do. Decoding
             # runs no backward pass, so its cache mask keeps the fused path.
             implementation = kernel_for_materialized_mask(
-                implementation, query, key, dtype=self.dtype, precision=self.precision,
+                implementation, query, key, value=value, dtype=self.dtype, precision=self.precision,
                 force_fp32_for_softmax=self.force_fp32_for_softmax)
         if objective is not None:
             self._sow_indexer_kl(*objective, query, key)
         bias = None if decode or attention_metadata is None else attention_metadata.position_bias
         if bias is not None:
             implementation = kernel_for_materialized_mask(
-                implementation, query, key, dtype=self.dtype, precision=self.precision,
+                implementation, query, key, value=value, dtype=self.dtype, precision=self.precision,
                 force_fp32_for_softmax=self.force_fp32_for_softmax)
         # An unselected query of a packed document reads that document's keys alike (`_attend`).
         documents = None if unselected is None or segment_ids is None else (segment_ids, row_valid)

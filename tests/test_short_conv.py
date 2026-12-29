@@ -183,6 +183,20 @@ def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv
                            kernel=public)
 
 
+def test_a_convs_taps_read_at_both_widths_jax_makes_arrays_are_drawn_at_each():
+    """A conv's held taps (`DepthwiseConv1d`, drawn at the default float) read where JAX makes 64-bit arrays
+    and where it makes 32-bit ones are checked against their draw at each width
+    (`dew.nn.parameters.stored_param`): a draw held from one width read at the other asks JAX for arrays it
+    does not make there."""
+    from dew.nn.linear import DepthwiseConv1d
+
+    layer = DepthwiseConv1d(features=4)
+    with jax.enable_x64(new_val=True):
+        wide, _ = layer.apply(layer.init(jax.random.key(0)))
+    narrow, _ = layer.apply(layer.init(jax.random.key(0)))
+    assert (wide.dtype, narrow.dtype) == (jnp.float64, jnp.float32)
+
+
 def test_a_scanned_stack_of_convs_on_rimes_launches_keeps_its_stored_taps_for_the_backward():
     """Three conv layers (`DepthwiseConv1d`'s taps, `causal_conv1d`) scanned over their stacked parameters,
     on Rime's launches named (an H100 off a GPU): the backward holds the stored taps `[L, D, 1, K]`

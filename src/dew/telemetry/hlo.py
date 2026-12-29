@@ -41,13 +41,13 @@ import re
 import threading
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict
 
 import jax
 
 from dew import _cache
-from dew._coordination import interrupts_held
 from dew._devices import RIME_PLATFORMS
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 if TYPE_CHECKING:
@@ -170,7 +170,7 @@ def schema(files: Sequence[bytes]) -> Schema:
     `PyUpb_Descriptor_GetDef`). Made under a lock, so callers asking at once share one schema, not one each
     with every other's classes let go."""
     key = tuple(files)
-    # Taken with interrupts held (`dew._coordination.interrupts_held`): from Python 3.14 one landing as the
+    # Taken with interrupts held (`dew._interrupts.interrupts_held`): from Python 3.14 one landing as the
     # lock is taken, before its block's exit is armed, would leave it taken, and every later count and
     # compile reading a module waiting for ever (row 20832).
     with interrupts_held(), _SCHEMAS_HELD:
@@ -585,29 +585,78 @@ def compiled_modules(compiled: jax.stages.Compiled) -> tuple[NativeModule, ...]:
     (`walk`). Each read takes them from XLA's client, which hands a module copy of its own to each (a PJRT
     plugin's executable deserializes it), so none is kept beside an executable that lives on; within
     `modules_held`, a program's are read once."""
-    held = _HELD_MODULES.get()
-    if held is not None and compiled in held:
-        return held[compiled]
+    reads = _reads(compiled)
+    if reads is not None and "modules" in reads:
+        return reads["modules"]
     executable = compiled.runtime_executable()
     modules = () if executable is None or rime_compiled(compiled) else tuple(executable.hlo_modules())
-    if held is not None:
-        held[compiled] = modules
+    if reads is not None:
+        reads["modules"] = modules
     return modules
 
 
-type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, tuple[NativeModule, ...]]
+class MemoryStats(Protocol):
+    """XLA's memory analysis of a compiled program (JAX's `Compiled.memory_analysis`, jaxlib's
+    `CompiledMemoryStats`), as its readers read it."""
+
+    argument_size_in_bytes: int
+    output_size_in_bytes: int
+    alias_size_in_bytes: int
+    temp_size_in_bytes: int
+    generated_code_size_in_bytes: int
+    peak_memory_in_bytes: int
+    stopped_at_memory_limit: bool
+    serialized_buffer_assignment_proto: bytes
+
+
+def memory_analysis(compiled: jax.stages.Compiled) -> MemoryStats | None:
+    """`compiled`'s memory as XLA analyses it (JAX's `Compiled.memory_analysis`), None where its backend
+    states none: within `modules_held`, read once a program, however many of its readers ask (its sizes,
+    its outputs' placement, its buffers' walk), as each read serializes its buffer assignment anew."""
+    reads = _reads(compiled)
+    if reads is not None and "memory" in reads:
+        return reads["memory"]
+    analysis = compiled.memory_analysis()
+    if reads is not None:
+        reads["memory"] = analysis
+    return analysis
+
+
+def buffer_assignment(compiled: jax.stages.Compiled) -> bytes | None:
+    """`compiled`'s buffer assignment as its memory analysis states it (`memory_analysis`; JAX's
+    `Compiled.buffer_assignment`), a serialized `xla.BufferAssignmentProto`; None where it states none."""
+    analysis = memory_analysis(compiled)
+    return None if analysis is None else analysis.serialized_buffer_assignment_proto or None
+
+
+class _Reads(TypedDict, total=False):
+    """A program's reads held within `modules_held`, each made once: its modules and its memory analysis."""
+
+    modules: tuple[NativeModule, ...]
+    memory: MemoryStats | None
+
+
+def _reads(compiled: jax.stages.Compiled) -> _Reads | None:
+    """`compiled`'s reads held within `modules_held`, by the program's weak key; None past it."""
+    held = _HELD_MODULES.get()
+    return None if held is None else held.setdefault(compiled, {})
+
+
+type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, _Reads]
 
 _HELD_MODULES: contextvars.ContextVar[_Held | None] = _cache.untraced(
     contextvars.ContextVar("dew_held_modules", default=None))
 
 
 def modules_held() -> contextlib.AbstractContextManager[None]:
-    """Within the block, each compiled program's modules read once (`compiled_modules`), and let go past it,
-    the block's outermost: a plan's and a compile ahead's readers (its FLOP count, its buffers' walk, its
-    kernels' and convolutions' checks) each read the programs it compiles, eight reads of a frontier step
-    compiled ahead for eight sm103 GPUs, 2.1 s of its start (row 16049), while the copies a trainer's or a
-    server's live programs would hold are a module each for as long as they run (row 20292). Held by the
-    program's weak key, so a probe a fit search drops within the block frees its modules with it."""
+    """Within the block, each compiled program's modules and memory analysis read once (`compiled_modules`,
+    `memory_analysis`), and let go past it, the block's outermost: a plan's and a compile ahead's readers
+    (its FLOP count, its buffers' walk, its kernels' and convolutions' checks, its memory's sizes and its
+    outputs' placement) each read the programs it compiles, eight reads of a frontier step compiled ahead
+    for eight sm103 GPUs, 2.1 s of its start (row 16049), and three reads of a live GH200's memory analysis
+    of each step it compiles (row 20727), while the copies a trainer's or a server's live programs would
+    hold are a module each for as long as they run (row 20292). Held by the program's weak key, so a probe
+    a fit search drops within the block frees its reads with it."""
     return (contextlib.nullcontext() if _HELD_MODULES.get() is not None
             else scoped(_HELD_MODULES, weakref.WeakKeyDictionary()))
 

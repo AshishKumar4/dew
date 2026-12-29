@@ -85,20 +85,23 @@ def _finite_each(leaves: list[jax.Array]) -> list[jax.Array]:
 
 def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
     """Whether each of `leaves`, arrays placed anywhere, is finite throughout (`leaf_finite`), read outside a
-    step: one program for each placement the leaves share (their devices and memory kind), as no one
-    program spans two meshes (a CPU-owned run's host companion and its accelerator), which hands back one
-    flag for them all and, only where it is false, each leaf's; a leaf in host memory (a layout's
-    pinned-host field) brought to its devices' memory one leaf at a time. A flag a leaf, read
-    each check, took 0.19 s a check of the 4B's 1,493 leaves on a GH200 (UB-6861-FIT2). A placement no device
-    of this process's holds (a pipeline stage's mesh another process's devices make, `StageLocal.saved`) is
-    read by the processes that hold it, and every process takes their verdicts in one round, so each answers
-    alike (row 10780: each rank read each stage's scalar, those outside a stage holding none of it). Over
-    leaves' shapes where programs are collected (`options.collecting`: a run's warm-up, a build compiled
-    ahead) its programs compile and every flag is true, no process asked."""
+    step: one program for each placement the leaves share (what one program reads, `read_by`, and their memory
+    kind), as none spans two meshes (a CPU-owned run's host companion and its accelerator; the same devices in
+    two orders, or under two Explicit meshes), which hands back one flag for them all and, only where it is
+    false, each leaf's; a leaf in host memory (a layout's pinned-host field) brought to its devices' memory
+    one leaf at a time. A flag a leaf, read each check, took 0.19 s a check of the 4B's 1,493 leaves on a
+    GH200 (UB-6861-FIT2). A placement no device of this process's holds (a pipeline stage's mesh another
+    process's devices make, `StageLocal.saved`) is read by the processes that hold it, and every process
+    takes their verdicts in one round, so each answers alike (row 10780: each rank read each stage's scalar,
+    those outside a stage holding none of it). Over leaves' shapes where programs are collected
+    (`options.collecting`: a run's warm-up, a build compiled ahead) its programs compile and every flag is
+    true, no process asked."""
+    from dew.distributed.regions import read_by
+
     groups: dict[tuple, list[int]] = {}
     for index, leaf in enumerate(leaves):
         sharding = leaf.sharding
-        groups.setdefault((frozenset(sharding.device_set), sharding.memory_kind), []).append(index)
+        groups.setdefault((read_by(sharding), sharding.memory_kind), []).append(index)
     # Each placement's flags as this process read them, None where it holds none of its devices (on any
     # backend: a CPU-owned state's companion mesh is no default backend's).
     read: list[list[bool] | None] = []
@@ -116,7 +119,7 @@ def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
     if collected():
         # Its programs compiled over the leaves' shapes: nothing read, so nothing taken from the holders.
         return flags
-    for members, held in zip(groups.values(), read_by_holders(read, [devices for devices, _ in groups]),
+    for members, held in zip(groups.values(), read_by_holders(read, [devices for (devices, _), _ in groups]),
                              strict=True):
         for index, finite in zip(members, held, strict=True):
             flags[index] = bool(finite)

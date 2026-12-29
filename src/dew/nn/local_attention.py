@@ -126,7 +126,7 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
         scaled_dot_product_attention, query, key, value, dtype=dtype, precision=precision,
         force_fp32_for_softmax=force_fp32_for_softmax, sinks=sinks, softcap=softcap)
     resolved = resolve_implementation(
-        implementation, query, key, dtype=dtype, precision=precision,
+        implementation, query, key, value=value, dtype=dtype, precision=precision,
         force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
         causal=True, sliding_window=window, segment_ids=segment_ids, max_segments=max_segments).kernel
     if resolved in RIME_ATTENDED:
@@ -156,8 +156,8 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
     # additive bias (`mask_kernel`'s `as_bias`): flash takes no mask, and the whole call's packed documents
     # keep cuDNN off it, so the band goes to cuDNN where it takes the call, a kernel a run's context forces
     # as forced.
-    masked = mask_kernel(implementation, query, key, as_bias=True, dtype=dtype, precision=precision,
-                         force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap,
+    masked = mask_kernel(implementation, query, key, value=value, as_bias=True, dtype=dtype,
+                         precision=precision, force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap,
                          sinks=sinks is not None)
     shards = sequence_shards()
     # Under a sequence axis each shard's first block reads the previous

@@ -155,15 +155,15 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     packed = {"documents": jnp.zeros((2, 2, 2)), "segments": jnp.array([[1, 2], [1, 2]]),
               "model": decoder(Loop(3, step_norm=False, rule=LOOP.rule))}
     # Three time-one steps add three. A query at time zero returns zero, travel to the endpoint is 25.
-    found = refinement_terms(lambda site, anchor, at, tau: at + jnp.max(tau), {"": walk}, step(2), rows=2,
-                             query_times=jnp.zeros((2, 3)), term=policy, best=best, **packed)
+    found = refinement_terms(lambda site, anchor, at, tau, store: at + jnp.max(tau), {"": walk}, step(2),
+                             rows=2, query_times=jnp.zeros((2, 3)), term=policy, best=best, **packed)
     np.testing.assert_array_equal(found, np.array([0, 1 / 25, 1, 1], np.float32))
     # A walk that drew one pass, whose first is its last, halts at neither however its scores tie: two passes
     # past it read the times the walk's second and third would, 0 then 1, adding one and two, so each
     # document's query at a quarter of the way to 3 (2) errs by one over its travel of nine. Read at time
     # one twice and halted, its term was none.
     drawn = Ends(start[0], start, start, total_passes=jnp.int32(1))
-    found = refinement_terms(lambda site, anchor, at, tau: at + jnp.max(tau) + 1, {"": drawn}, step(2),
+    found = refinement_terms(lambda site, anchor, at, tau, store: at + jnp.max(tau) + 1, {"": drawn}, step(2),
                              rows=2, query_times=jnp.full((2, 3), 0.25), best=jnp.zeros(4, jnp.int32),
                              term=RefinementLoss(1, target="endpoints", extra_target_passes=2), **packed)
     np.testing.assert_array_equal(found, np.full(4, 1 / 9, np.float32))
@@ -176,7 +176,7 @@ def walked_terms(first: np.ndarray, last: np.ndarray, segments: np.ndarray,
     function of the point and the time, as one forward's query is of each place's."""
     ends = {"": Ends(jnp.zeros(first.shape[1:]), jnp.asarray(first), jnp.asarray(last))}
 
-    def query(_site, anchor, at, tau):
+    def query(_site, anchor, at, tau, _store):
         return at * 1.5 + 0.25
 
     return np.asarray(refinement_terms(query, ends, step(first.shape[1]), rows=first.shape[1],
@@ -414,7 +414,7 @@ def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
               "the passes' losses")
         _, (drawn, documents, segments), _ = objective._query(variables, objective._text(batch), batch, at)
 
-        def query(_site, anchor, point, tau):
+        def query(_site, anchor, point, tau, _store):
             return trunk.apply(variables, anchor, point, tau, inputs, train=True, method="refined")
 
         first, final = (refinement_terms(query, walks(scores.refinement), at, rows=1, documents=documents,
@@ -425,6 +425,24 @@ def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
         exact(term, np.asarray(first), "the best pass's term")
         with pytest.raises(AssertionError):
             exact(term, np.asarray(final), "the last pass's term")
+
+
+def test_the_terms_trained_query_counts_its_rows_own_times_and_its_teachers_the_time_they_share():
+    """A term over a loop whose write control contracts its knots' tables counts its trained query, each row
+    at its own drawn time, at every knot's table (`pass_rules.weighed_rows`), and each forward-only
+    evaluation continuing its teacher past the walk, every row at the one later pass's time, at one mixture
+    of them: thrice the first and once the second a continuation, beside the objective's own work."""
+    controlled = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), write_control=True))
+
+    def objective(refinement: RefinementLoss | None = None) -> LMObjective:
+        return LMObjective(decoder(controlled), 12, pad_id=0, refinement=refinement, token_accuracy=False)
+
+    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
+    refined, plain = objective(RefinementLoss(1.0, target_passes=4)), objective()
+    lengths = plain.real_lengths(batch)
+    own, shared = (plain.model.refined_flops(lengths, own_time=own) for own in (True, False))
+    assert own > shared, (own, shared)
+    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + 3 * own + 2 * shared
 
 
 @pytest.mark.mesh(devices=2)
@@ -828,7 +846,7 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
                 "mid_step": jnp.int32(2), "mid_time": jnp.float32(mid_time), "total_passes": jnp.int32(5)}
         captured = walks({k: (v,) for k, v in held.items()})
 
-        def query(site, anchor, bank, when):
+        def query(site, anchor, bank, when, _store):
             predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
             return bank._replace(point=predicted)
 
@@ -854,7 +872,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
     _, sown = root.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     ends = walks(sown)
 
-    def query(site, anchor, z, tau):
+    def query(site, anchor, z, tau, _store):
         return root.apply(variables, anchor, z, tau, condition.context, site=site, method="refined")
 
     time = jnp.asarray([0.5])
@@ -866,7 +884,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
             end = walk.last if pick is None else jax.tree.map(lambda held: held[0], walk.estimates)
             # Halfway from the first pass's point (its lanes at zero) to the chosen one, lanes and total too.
             bank = jax.tree.map(lambda first, chosen: first + 0.5 * (chosen - first), walk.first, end)
-            predicted = query(site, walk.anchor, bank, time)
+            predicted = query(site, walk.anchor, bank, time, walk.store)
             assert isinstance(predicted, MemoryBank) and isinstance(end, MemoryBank)
             error = np.asarray(predicted.point, np.float64) - np.asarray(end.point, np.float64)
             expected += np.sum(np.square(error))

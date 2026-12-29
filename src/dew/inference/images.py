@@ -983,6 +983,17 @@ class ImageScoring:
     def planned(self) -> _ImagePass:
         return _ImagePass(self.images)
 
+    def enters(self, rows: Sequence[_Drawn]) -> JSON:
+        """What a pool's processes walk beside `rows` (`dew.inference.scoring.PooledScoring`), as a lone
+        call's agree it: as many requests, each of as many prompts and negatives, streamed or not, under its
+        settings and its keys. None walks beside a pass it has no request for."""
+        return None if not rows else generation_signature({}, (
+            any(row.on_step is not None for row in rows),
+            [(len(row.prompts), None if row.negative is None else len(row.negative), row.preparing,
+              row.walking.count, row.walking.times, row.walking.solver, row.walking.guidance,
+              row.walking.decode, *(tuple(jax.device_get(jax.random.key_data(key)))
+                                    for key in (row.prepared, row.key))) for row in rows]))
+
     def forward(self, variables: Variables, rows: Sequence[_Drawn]) -> list[Images]:
         # A walk places its rows over the weights' mesh itself, as a lone call does, outside the server's
         # mesh context, under which its eager key folds would take the whole mesh for a key's one device.

@@ -7,8 +7,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
+import jax
+
 from dew._devices import device_memory
-from dew.distributed.placement import placed_bytes
+from dew.distributed.placement import device_bytes, placed_bytes
 from dew.inference.pages import laid
 from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.telemetry.instrumentation import compiled_memory
@@ -46,6 +48,24 @@ def least_spare(devices: Sequence[Device]) -> int:
     if not stated(memory):
         return 0
     return min(available(held, unclaimed(device, held)) for device, held in zip(devices, memory, strict=True))
+
+
+def steps_room(devices: Sequence[Device], *, capacity: int, state) -> int:
+    """The bytes one of `devices` holds for a server's steps' temporaries (`dew._cache.WORKSPACE`), the same
+    at every start and in a compile made ahead, whatever its allocator gives now (a compiled step's peak
+    against that judged where it runs): the least of any's stated capacity (its allocator's limit,
+    `bytes_limit`) less what of `state` lies on it, trees of arrays or of placed shapes, each array once
+    however often they hold it (a server's weights, the drafts' tables, the state over its rows, its pool at
+    the pages it holds, a prefill mesh's copy of its weights): two meshes sharing a device each read the
+    other's arrays there, meshes apart none of each other's. Where they state no memory (a CPU's), its part
+    of the `capacity` bytes this process may hold of its host, in which everything lies."""
+    held = list({id(leaf): leaf for leaf in jax.tree.leaves(state)}.values())
+    memory = [device_memory(device) for device in devices]
+    if stated(memory):
+        lying = device_bytes(held, devices, memory="device")
+        return min(limit["bytes_limit"] - lying[device]
+                   for device, limit in zip(devices, memory, strict=True))
+    return capacity // len(devices) - placed_bytes(held)
 
 
 def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) -> int:

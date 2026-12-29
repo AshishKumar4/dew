@@ -42,6 +42,7 @@ from dew._devices import (
     stated_share,
     xla_flag,
 )
+from dew._interrupts import interrupts_held
 from dew._peaks import most
 from dew._records import JSON, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
@@ -843,7 +844,7 @@ class CodeBounded[K: Hashable, V]:
 
     def get(self, key: K) -> V | None:
         """The value held at `key`, marked the latest used; None where none is held."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             if key not in self._held:
                 return None
             self._held.move_to_end(key)
@@ -858,14 +859,14 @@ class CodeBounded[K: Hashable, V]:
     def hold(self, key: K, value: V, charge: int) -> None:
         """Hold `value` at `key` as the latest used, charged `charge` bytes of device code, letting the least
         recently used go past the budget."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             gone = self._holding(key, value, charge)
         self._gone(gone)
 
     def held_again(self, key: K, value: V, charge: int, holds: Callable[[V], bool]) -> None:
         """Hold `value` at `key` charged `charge`, as `hold`, only where `key` still holds what `holds` names:
         an entry let go past the budget is not held again (a contest that settles, `dew.training.contest`)."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             gone = (self._holding(key, value, charge) if key in self._held and holds(self._held[key][0])
                     else [])
         self._gone(gone)
@@ -890,14 +891,14 @@ class CodeBounded[K: Hashable, V]:
 
     def values(self) -> list[V]:
         """Every value held, the least recently used first, none marked used."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             return [value for value, _ in self._held.values()]
 
     def let_go(self, values: Iterable[V]) -> None:
         """Let go of every key holding one of `values`, by identity, as past the budget: a plan no run takes
         (`dew.training.contest`)."""
         gone = {id(value) for value in values}
-        with self._lock:
+        with interrupts_held(), self._lock:
             keys = [key for key, (value, _) in self._held.items() if id(value) in gone]
             for key in keys:
                 self.bytes -= self._held.pop(key)[1]
@@ -905,7 +906,7 @@ class CodeBounded[K: Hashable, V]:
 
     def pop(self, key: K, default: V | None = None) -> V | None:
         """Let `key`'s value go, returned, or `default` where none is held."""
-        with self._lock:
+        with interrupts_held(), self._lock:
             if key not in self._held:
                 return default
             value, charge = self._held.pop(key)
@@ -913,15 +914,15 @@ class CodeBounded[K: Hashable, V]:
             return value
 
     def __contains__(self, key: K) -> bool:
-        with self._lock:
+        with interrupts_held(), self._lock:
             return key in self._held
 
     def __iter__(self) -> Iterator[K]:
-        with self._lock:
+        with interrupts_held(), self._lock:
             return iter(list(self._held))
 
     def __len__(self) -> int:
-        with self._lock:
+        with interrupts_held(), self._lock:
             return len(self._held)
 
 
@@ -1259,7 +1260,7 @@ def gathered_rise(profile: LiveProfile, span: tuple[int, int], copied: int, summ
 def fits_everywhere(read: Callable[[], int | None], refusals: list[Exception]) -> tuple[bool, int | None]:
     """A local memory miss rejects just this candidate everywhere. Carry the reason in the same round
     as the verdict, so a sibling losing its admission cannot strand a peer or discard an earlier fit."""
-    from dew._coordination import agreed_values
+    from dew._coordination import agreed_values, by_rank
 
     def measured() -> int | str | None:
         try:
@@ -1270,7 +1271,7 @@ def fits_everywhere(read: Callable[[], int | None], refusals: list[Exception]) -
 
     room, votes = agreed_values("a step's fit", measured, lambda value: (
         value if isinstance(value, str) else value is None or value >= 0))
-    for rank, vote in enumerate(votes):
+    for rank, vote in by_rank(votes).items():
         if isinstance(vote, str):
             if not isinstance(room, str):
                 refusals.append(RuntimeError(f"process {rank}: {vote}"))

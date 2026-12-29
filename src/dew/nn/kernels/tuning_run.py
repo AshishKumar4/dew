@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import jax
 import rime as _rime
 import tokamax
-from jax._src import core as jax_core
 from jax.extend import core as jcore
 from jax.extend.backend import get_default_device
 from tokamax._src import config as tokamax_config
@@ -617,84 +616,6 @@ def _timed(op: KernelOp, fill: Callable, config: Hashable) -> Callable:
     return run
 
 
-_VIEW_PRIMITIVES = frozenset((
-    jax.lax.squeeze_p, jax.lax.bitcast_convert_type_p, jax.lax.stop_gradient_p,
-    jax.lax.optimization_barrier_p,
-))
-"""Non-native primitives that launch no XLA GPU kernel of their own."""
-
-_UNPRICEABLE_REARRANGES = frozenset((
-    jax.lax.gather_p, jax.lax.sort_p, jax.lax.dynamic_slice_p, jax.lax.dynamic_update_slice_p,
-))
-"""Data-dependent rearrangements excluded from memory-bound XLA replay pricing."""
-
-_REDUCE_JAXPR_PRIMITIVES = frozenset((jax.lax.reduce_window_p, jax.lax.reduce_p))
-"""Reduction/window primitives carrying an elementwise combine sub-jaxpr (`_entrywise_combine`)."""
-
-
-def _entrywise_combine(equation: jcore.JaxprEqn) -> bool:
-    """Whether every sub-jaxpr of a reduction/window primitive flattens to entrywise/view operations."""
-    for body in jcore.jaxprs_in_params(equation.params):
-        if (flat := _flattened_live(body)) is None:
-            return False
-        for inner in flat.eqns:
-            if any(jcore.jaxprs_in_params(inner.params)):
-                return False
-            if not (programs.positionwise(inner.primitive) or inner.primitive in _VIEW_PRIMITIVES
-                    or inner.primitive.name in programs.MOVES):
-                return False
-    return True
-
-
-def _priceable_xla(equation: jcore.JaxprEqn) -> bool:
-    """Whether a flattened non-native XLA equation can be priced by `dew._rime.pricing.priced`."""
-    from dew._rime import terms
-
-    prim = equation.primitive
-    if any(jcore.jaxprs_in_params(equation.params)):
-        return prim in _REDUCE_JAXPR_PRIMITIVES and _entrywise_combine(equation)
-    if (prim in terms.OPERATIONS or programs.positionwise(prim) or programs.reduction(prim)
-            or programs.cumulative(prim) or programs.generated(prim)):
-        return True
-    return programs.rearranges(prim) and prim not in _UNPRICEABLE_REARRANGES
-
-
-def _aval_elements(atom: jcore.Var | jcore.Literal) -> int:
-    aval = atom.aval
-    return math.prod(aval.shape) if isinstance(aval, jax_core.ShapedArray) else 0
-
-
-def _zero_cost_xla(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` is a zero-cost view, metadata op, identity op, or host-folded scalar constant."""
-    prim = equation.primitive
-    if prim in _VIEW_PRIMITIVES or prim.name in programs.MOVES or programs.ordered_reshape(equation):
-        return True
-    if (all(_aval_elements(out) <= 1 for out in equation.outvars)
-            and all(isinstance(atom, jcore.Literal) or _aval_elements(atom) <= 1
-                    for atom in equation.invars)):
-        return True
-    if prim is jax.lax.pad_p:
-        return all(lo == 0 and hi == 0 and interior == 0
-                   for lo, hi, interior in equation.params["padding_config"])
-    in_aval = equation.invars[0].aval if equation.invars else None
-    out_aval = equation.outvars[0].aval if equation.outvars else None
-    if not isinstance(in_aval, jax_core.ShapedArray) or not isinstance(out_aval, jax_core.ShapedArray):
-        return False
-    if prim is jax.lax.slice_p:
-        strides = equation.params.get("strides")
-        return (all(start == 0 for start in equation.params["start_indices"])
-                and tuple(equation.params["limit_indices"]) == in_aval.shape
-                and (strides is None or all(step == 1 for step in strides)))
-    if prim is jax.lax.transpose_p:
-        perm = tuple(equation.params["permutation"])
-        return perm == tuple(range(len(perm)))
-    if prim is jax.lax.convert_element_type_p:
-        return in_aval.dtype == out_aval.dtype
-    if prim is jax.lax.broadcast_in_dim_p:
-        return not isinstance(equation.invars[0], jcore.Literal) and in_aval.shape == out_aval.shape
-    return False
-
-
 def _open_for_pricing(equation: jcore.JaxprEqn):
     """Expand inlined calls, high-level ops, and platform choices while keeping native launches opaque."""
     if equation.primitive in programs.NATIVE_KERNELS:
@@ -712,71 +633,24 @@ def _open_for_pricing(equation: jcore.JaxprEqn):
 
 def _flattened_live(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr | None:
     """Open calls and prune dead equations. Unknown platform choices have no single price."""
-    flat, _, _ = programs.flattened(jaxpr, _open_for_pricing)
-    live = programs.live(flat.eqns, flat.outvars)
-    if any(eq.params.get("branches_platforms") is not None for eq in live):
-        return None
-    return flat.replace(eqns=live)
+    from dew._rime import pricing
+
+    return pricing.flattened_live(jaxpr, _open_for_pricing)
 
 
 def _xla_side(flat: jcore.Jaxpr, target: targets.GpuTarget) -> _Side | None:
-    """The non-native XLA work in a flattened live `flat`, priced via `dew._rime.pricing.priced` across each
-    contiguous XLA segment between native launches: of no seconds where only zero-cost views sit around
-    native launches, or `None` where an unpriceable XLA op appears or `target` leaves any work unpriced."""
+    """The non-native XLA work in a flattened live `flat` (`dew._rime.pricing.segments_priced`, its native
+    launches Pallas's), with its residual features: of no seconds where only zero-cost views sit around native
+    launches, or `None` where an unpriceable XLA op appears or `target` leaves any work unpriced."""
     from dew._rime import facts as cost, pricing
 
-    # Partition live equations into contiguous XLA segments separated by opaque native launches.
-    segments: list[tuple[list[jcore.JaxprEqn], set[jcore.Var]]] = []
-    cur: list[jcore.JaxprEqn] = []
-    later: set[jcore.Var] = {v for v in flat.outvars if isinstance(v, jcore.Var)}
-    for eq in reversed(flat.eqns):
-        if eq.primitive in programs.NATIVE_KERNELS:
-            if cur:
-                cur.reverse()
-                segments.append((cur, set(later)))
-                later.update(v for step in cur for v in step.invars if isinstance(v, jcore.Var))
-                cur = []
-            later.update(v for v in eq.invars if isinstance(v, jcore.Var))
-        else:
-            cur.append(eq)
-    if cur:
-        cur.reverse()
-        segments.append((cur, set(later)))
-    if not any(not _zero_cost_xla(eq) for seg, _ in segments for eq in seg):
-        return _Side(0.0, launches=0)
-    if not target.memory_rate or target.memory_rate <= 0:
+    found = pricing.segments_priced(flat, target, _open_for_pricing,
+                                    lambda equation: equation.primitive in programs.NATIVE_KERNELS)
+    if found is None:
         return None
-    # The analytic price, which this run's own fused calibrator scales (`_Calibration.fused`), and the one
-    # a calibration's rows are fitted against.
-    xla = cost.Fused(target, calibrated=False)
-    total, works = 0.0, []
-    for seg, escaping in segments:
-        if all(_zero_cost_xla(eq) for eq in seg):
-            continue
-        if not all(_zero_cost_xla(eq) or _priceable_xla(eq) for eq in seg):
-            return None
-        produced = {v for eq in seg for v in eq.outvars
-                    if isinstance(v, jcore.Var) and not isinstance(v, jcore.DropVar)}
-        seg_invars = list(dict.fromkeys(
-            atom for eq in seg for atom in eq.invars
-            if isinstance(atom, jcore.Var) and atom not in produced))
-        seg_outvars = list(dict.fromkeys(
-            v for eq in seg for v in eq.outvars
-            if isinstance(v, jcore.Var) and not isinstance(v, jcore.DropVar) and v in escaping))
-        if not seg_outvars:
-            continue
-        sub = jcore.Jaxpr([], seg_invars, seg_outvars, seg, debug_info=flat.debug_info)
-        priced = pricing.priced(sub, target)
-        written = sum(cost.stored_bytes(v.aval.shape, v.aval.dtype) for v in seg_outvars
-                      if isinstance(v.aval, jax_core.ShapedArray))
-        work = priced.work + cost.Work(device_bytes=written)
-        if any(priced.schedule.unpriced(work)):
-            return None
-        seconds = xla(work) + priced.extra
-        if not math.isfinite(seconds) or seconds < 0:
-            return None
-        total += seconds
-        works.append(work)
+    total, works = found
+    if works is None:
+        return _Side(0.0, launches=0)
     # Its features are read for its resources' shares alone (`_Side`): one program stands in for the grid XLA
     # chooses as it compiles.
     features = cost.extract_quote_features(
