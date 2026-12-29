@@ -167,8 +167,8 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
     lane by lane into rows (one given every lane broadcast first), or lanes of queries alone over shared keys
     along each row's queries, the keys one copy; a pool each lane holds its own laid after
     the one before, each lane's tables indexing it whole (`whole_pool_table`), so each entry reads its own
-    lane's page and one naming none reads none. A slice's offset each lane states its own is no one
-    launch's: each lane its own launch in turn (`jax.lax.map`)."""
+    lane's page and one naming none reads none; a slice's offset each lane states its own laid on each of its
+    rows (`[R]`, which the launch reads row by row), every lane still one launch."""
     query, keys, table, live, offset = _parts(form, arrays)
     query_lanes, key_lanes, table_lanes, live_lanes, offset_lanes = _parts(form, batched)
 
@@ -186,8 +186,9 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
         scored = launch(laid, *arrays[1:])
         return jnp.moveaxis(scored.reshape(scored.shape[0], lanes, query.shape[2], *scored.shape[2:]), 1, 0)
     if offset_lanes:
-        return jax.lax.map(lambda lane: launch(*lane), tuple(
-            whole(each, mapped) for each, mapped in zip(arrays, batched, strict=True)))
+        # Each lane's offset its rows' own, one launch reading each row's.
+        lane_rows = whole(query, query_lanes).shape[1]
+        offset = jnp.broadcast_to(offset.reshape(lanes, -1), (lanes, lane_rows)).reshape(-1)
     if table is None:
         held = (rows(keys, key_lanes),)
     elif key_lanes:

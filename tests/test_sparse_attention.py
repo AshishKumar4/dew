@@ -663,15 +663,17 @@ def test_a_library_arm_marked_with_the_indexer_is_refused_another_rime_launch():
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("held", ["each lane's keys", "each lane's own pool", "keys every lane shares"])
+@pytest.mark.parametrize("held", ["each lane's keys", "each lane's own pool",
+                                  "each lane's own pool and offset", "keys every lane shares"])
 def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(held):
     """`summed_agreements` mapped over two lanes (`jax.vmap`: bf16 queries `[2, 1, 4096, 8, 64]` over each
     lane's keys `[2, 1, 1024, 64]`, a paged cache whose pool each lane holds its own read through each row's
-    table to its live windows, or keys every lane shares `[1, 1024, 64]`), lowered and compiled for a B300:
-    one Rime launch over both lanes (`sparse_selection._folded`: each lane's rows, its table moved to its own
-    pages; or each lane's queries along its row's, the shared keys read where they lie, one copy), never the
-    decomposition a composite's map evaluates past one lane, its binary through XLA's passes, its frame
-    none."""
+    table to its live windows, at a slice of 256 from an offset each lane states its own, or keys every lane
+    shares `[1, 1024, 64]`), lowered and compiled for a B300: one Rime launch over both lanes
+    (`sparse_selection._folded`: each lane's rows, its table moved to its own pages, its offset each of its
+    rows' own `[2]`; or each lane's queries along its row's, the shared keys read where they lie, one copy),
+    never the decomposition a composite's map evaluates past one lane nor a launch a lane, its binary through
+    XLA's passes, its frame none."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import assembled, compiling
@@ -680,14 +682,19 @@ def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(hel
     from dew.nn.sparse_selection import summed_agreements
 
     query = jax.ShapeDtypeStruct((2, 1, 4096, 8, 64), jnp.bfloat16)
+    paged = (jax.ShapeDtypeStruct((2, 80, 16, 64), jnp.bfloat16), jax.ShapeDtypeStruct((2, 1, 64), jnp.int32),
+             jax.ShapeDtypeStruct((2, 1), jnp.int32))
     if held == "each lane's own pool":
         def scored(query, pool, table, live):
             return summed_agreements(query, PagedEntries(pool, table, 4, 64), 0.125, live=live)
 
-        operands, axes = (jax.ShapeDtypeStruct((2, 80, 16, 64), jnp.bfloat16),
-                          jax.ShapeDtypeStruct((2, 1, 64), jnp.int32),
-                          jax.ShapeDtypeStruct((2, 1), jnp.int32)), 0
-        launched = [(2, 4096, 1024)]
+        operands, axes, launched = paged, 0, [(2, 4096, 1024)]
+    elif held == "each lane's own pool and offset":
+        def scored(query, pool, table, live, offset):
+            return summed_agreements(query, PagedEntries(pool, table, 4, 64), 0.125, live=live, offset=offset,
+                                     window_count=256)
+
+        operands, axes, launched = (*paged, jax.ShapeDtypeStruct((2,), jnp.int32)), 0, [(2, 4096, 256)]
     else:
         def scored(query, keys):
             return summed_agreements(query, keys, 0.125)
@@ -703,6 +710,8 @@ def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(hel
     assert [shape for shape, _ in call.signature[1]] == launched, call
     if held == "keys every lane shares":
         assert (1, 1024, 64) in [shape for shape, _ in call.signature[0]], call
+    if held == "each lane's own pool and offset":
+        assert (2,) in [shape for shape, _ in call.signature[0]], call
     found = assembled.binaries(compiling.xla_compiled(lowered, None))
     scored_binaries = [binary for binary in found if binary.kind == "rime" and "indexer" in binary.kernel]
     assert scored_binaries and all(binary.frame == 0 for binary in scored_binaries), [
