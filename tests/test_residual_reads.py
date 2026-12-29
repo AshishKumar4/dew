@@ -1309,6 +1309,19 @@ def test_a_looped_stack_refuses_write_control_its_layers_hold_no_site_for(looped
             model.spatial_flops((8, 8, 4), 2)
 
 
+@pytest.mark.parametrize("asked", [{"share_selection": True}, {"pass_kv_window": 0}],
+                         ids=["a shared selection", "its first pass's keys"])
+@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
+def test_a_looped_stack_refuses_what_a_decoders_first_pass_leaves_its_later_passes(looped, asked):
+    """A looped DiT's or U-Net middle stage's later passes read nothing their first pass leaves them: a
+    decoder attention's shared selection (`Loop.share_selection`) or first pass's keys
+    (`Loop.pass_kv_window`) is refused at its draw (row 20862's review: each ran as if unset)."""
+    model = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), **asked))
+    images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
+    with pytest.raises(ValueError):
+        jax.eval_shape(model.init, jax.random.key(0), images, noise)
+
+
 @pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
 def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
     """A looped DiT's or U-Net middle stage's count (`image_flops`, `spatial_flops`) holds its core read once
