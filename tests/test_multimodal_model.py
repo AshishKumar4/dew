@@ -240,6 +240,27 @@ def test_a_mapping_a_union_of_data_declares_reads_back_as_written_whatever_membe
     assert [name for name, *_ in member_fields(_Labelled)] == list(member_schema(_Labelled)) and _MADE
 
 
+def test_a_scalar_a_union_holds_beside_data_reads_back_as_its_one_member_a_record_holds_as_itself():
+    """A union of data and one member a record holds as itself, an enum's member (its value) or a duration
+    (its text), reads a scalar back as that member (row 21177: `Mode.FAST` read back as `"fast"`, a
+    duration as its text); a union of two such members keeps the text as written, which either spells, and
+    a literal of a union is read as written beside its scalar member (a loop's `remat="auto"` and
+    `gathered="sharded"` beside their `bool`)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.registry import from_record, to_record
+
+    loops = (Loop(2, layers=(0, 1), remat="auto", gathered="sharded"), Loop(2, layers=(0, 1), remat=True))
+    for held in (_Moded(_Mode.FAST), _Timed(datetime.timedelta(minutes=5)), _Spelled("fast"), *loops):
+        assert from_record(type(held), to_record(held, type(held))) == held, to_record(held, type(held))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Spelled:
+    """A record holding a text or an enum's member, both spelled by the one text."""
+
+    held: str | _Mode
+
+
 def _logits(model):
     """`model`'s logits over a `ModelInputs` from its variables, compiled whole: applied op by op, each of a
     multimodal forward's operations compiled on its own, about 1,400 of them (row 8943)."""

@@ -507,6 +507,20 @@ def _sole_sequence(annotation: Annotation) -> Annotation | None:
     return sequences[0] if len(sequences) == 1 else None
 
 
+def _sole_valued(annotation: Annotation, value: str | int | float) -> Annotation | None:
+    """The member of a union a record's scalar `value` reads as (`_rebuilt`): its one member a record holds
+    as itself (`_valued`; None aside: `Mapping[str, JSON] | Mode` reads `"fast"` as `Mode.FAST`, a
+    duration's text as the duration); None where a literal of it is `value` (`bool | Literal["auto"]`'s
+    `"auto"`, which reads as written) or it holds none or several (`str | Mode`, whose text either
+    spells)."""
+    members = [member for member in _union_members(annotation) if member is not type(None)]
+    if any(type(held) is type(value) and held == value for member in members
+           if typing.get_origin(member) is Literal for held in typing.get_args(member)):
+        return None
+    valued = [member for member in members if _valued(member)]
+    return valued[0] if len(valued) == 1 else None
+
+
 def _unwrapped(annotation: Annotation) -> Annotation:
     """Return `annotation` with an Optional looked through. A union of several
     members says nothing about its entries and answers None."""
@@ -878,6 +892,10 @@ def _rebuilt(annotation: Annotation, value: object, *, dtypes: bool, name: str =
             return _rebuilt(inner[0], value, dtypes=dtypes)
         if isinstance(value, list) and (sequence := _sole_sequence(annotation)) is not None:
             return _rebuilt(sequence, value, dtypes=dtypes)
+        # A scalar as a record holds it, read as the one member a record holds as itself (row 21177); any
+        # other value, built in Python (a schedule's callable beside its float), is the field's as built.
+        if isinstance(value, (str, int, float)) and (valued := _sole_valued(annotation, value)) is not None:
+            return _rebuilt(valued, value, dtypes=dtypes)
         return configured(value)
     if isinstance(value, (list, tuple)):
         rebuilt = [_rebuilt(entry, record, dtypes=dtypes)
