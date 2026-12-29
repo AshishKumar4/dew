@@ -393,13 +393,19 @@ def _read(source: _Source, *, described: bool = True) -> tuple[dict[str, _Comput
     if not described:
         return _counted(source)
     module = _walked(source)
+    return ({}, None) if module is None else _described(module, hlo.instructions(module))
+
+
+def _described(module: hlo.Module, instructions: Iterable[hlo.Instruction]
+               ) -> tuple[dict[str, _Computation], str | None]:
+    """`module`'s computations and its entry computation's name (`_read`), read from its `instructions`
+    (`hlo.instructions`), which a reader of more than the counts walks once beside them
+    (`gathered_weights`)."""
     computations: dict[str, _Computation] = {}
     names: dict[tuple[str, str, int], Traced] = {}
     entry = None
-    if module is None:
-        return computations, entry
     moving: set[tuple[str, str]] = set()
-    for read in hlo.instructions(module):
+    for read in instructions:
         computation = computations.setdefault(read.computation, _Computation())
         if read.entry:
             entry = read.computation
@@ -1707,14 +1713,18 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
     read in its entry computation and every computation it runs there, a fusion's, a call's, a generic async
     op's, a conditional's branches (each bound to its own operand) and a loop's body, whose parameter's
     elements the loop carries unchanged hold what its operand's do (`_looped`), each gather of a body run as
-    many times as its loops' trips (`_call_counts`, `_bounded_calls`). None for a module of no entry
-    computation."""
-    source = source if isinstance(source, str | jax.stages.Compiled) else "\n".join(source)
-    computations, entry = _read(source)
+    many times as its loops' trips (`_call_counts`, `_bounded_calls`), each hidden where its schedule
+    starts it apart from its completion with a launch between (`_in_flight`): the module read and its
+    instructions walked once for both. None for a module of no entry computation."""
+    module = _walked(source)
+    if module is None:
+        return None
+    instructions = list(hlo.instructions(module))
+    computations, entry = _described(module, instructions)
     if entry is None:
         return None
-    hidden = {(each.computation, each.name) for each in collective_overlap(source)
-              if each.asynchronous and each.overlapped}
+    hidden = {(each.computation, each.name) for each in _in_flight(instructions, hlo.scheduled(module))
+              if each.asynchronous and each.launches}
     found: list[WeightGather] = []
 
     def phase(names: tuple[str, ...]) -> str:
@@ -1774,8 +1784,7 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
             elif instruction.op == "while" and instruction.called:
                 body = _body(instruction)
                 trips = _call_counts(instruction, computation, computations)[body]
-                exact = math.isfinite(trips) and body not in _bounded_calls(instruction, computation,
-                                                                            computations)
+                exact = math.isfinite(trips) and body not in _bounded_calls(instruction, computations)
                 walk(body, _looped(computations, computation, instruction, bound),
                      (_times(runs[0], trips if exact else 0.0), _times(runs[1], trips)))
 
@@ -1834,40 +1843,69 @@ _UNLAUNCHED = frozenset({"parameter", "constant", "get-tuple-element", "tuple", 
                          "partition-id", "replica-id", "opt-barrier"})
 
 
-def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[Overlap, ...]:
-    """Read the scheduled collectives of an executable once each. The called root of a generic
-    async pair identifies its operation and result buffers. Native pairs report sizes at completion."""
+def _launches(op: str) -> bool:
+    """Whether a scheduled op of opcode `op` (`_opcodes`) launches work a collective in flight may overlap:
+    none of the ops that launch nothing (`_UNLAUNCHED`), another collective or an async op's half."""
+    return op not in _UNLAUNCHED and collective(op) is None and not op.endswith(("-start", "-done"))
+
+
+class _InFlight(NamedTuple):
+    """A collective a module's schedule runs (`_in_flight`): its computation, its name, its kind
+    (`trace.COLLECTIVES`), whether it runs as a start and a completion, the name of the instruction holding
+    its result (a generic async pair's wrapped root, a native pair's completion, one op's itself) and the
+    launches its schedule places between its start and its completion (`_launches`), none for one op."""
+
+    computation: str
+    name: str
+    kind: str
+    asynchronous: bool
+    held: str
+    launches: list[str]
+
+
+def _in_flight(instructions: Sequence[hlo.Instruction], schedule: Mapping[str, Sequence[str]]
+               ) -> Iterator[_InFlight]:
+    """Each collective a module's `schedule` runs (`hlo.scheduled`) outside a generic async op's wrapped
+    computation (`_InFlight`), read from its `instructions` (`hlo.instructions`), each op as it runs
+    (`_opcodes`: a generic async op's its wrapped op's)."""
     from dew.telemetry.benchmark import _opcodes
 
-    parsed = hlo_module(source)
-    if parsed is None:
-        return ()
-    module = hlo.walk(parsed)
-    instructions = list(hlo.instructions(module))
     ops = _opcodes(instructions)
+    operands = {op.name: op.operands for op in instructions}
     roots = {op.computation: op.name for op in instructions if op.root}
     wrapped = {op.name: roots[body] for op in instructions if op.opcode == "async-start"
                for body in op.called}
-    described = hlo_instructions(module)
-    found = []
-    for computation, order in hlo.scheduled(module).items():
+    for computation, order in schedule.items():
         if roots.get(computation) in wrapped.values():
             continue
         ends = {operand: index for index, name in enumerate(order) if ops[name].endswith("-done")
-                for operand in described[name].operands}
+                for operand in operands[name]}
         for index, name in enumerate(order):
             op = ops[name]
             kind = collective(op)
             if kind is None or op.endswith("-done"):
                 continue
             end = ends.get(name, index)
-            work = [described[other].flops for other in order[index + 1:end]
-                    if ops[other] not in _UNLAUNCHED and not collective(ops[other])
-                    and not ops[other].endswith(("-start", "-done"))]
-            completed = described[wrapped.get(name, order[end])]
-            found.append(Overlap(kind, computation, name, described[name].traced | completed.traced,
-                                 sum(completed.buffers), op.endswith("-start"), len(work),
-                                 _summed(work), completed.buffers))
+            yield _InFlight(computation, name, kind, op.endswith("-start"), wrapped.get(name, order[end]),
+                            [other for other in order[index + 1:end] if _launches(ops[other])])
+
+
+def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[Overlap, ...]:
+    """Read the scheduled collectives of an executable once each (`_in_flight`). The called root of a
+    generic async pair identifies its operation and result buffers. Native pairs report sizes at
+    completion."""
+    parsed = hlo_module(source)
+    if parsed is None:
+        return ()
+    module = hlo.walk(parsed)
+    described = hlo_instructions(module)
+    found = []
+    for each in _in_flight(list(hlo.instructions(module)), hlo.scheduled(module)):
+        work = [described[other].flops for other in each.launches]
+        completed = described[each.held]
+        found.append(Overlap(each.kind, each.computation, each.name,
+                             described[each.name].traced | completed.traced, sum(completed.buffers),
+                             each.asynchronous, len(work), _summed(work), completed.buffers))
     return tuple(found)
 
 
