@@ -22,7 +22,7 @@ import jax
 import numpy as np
 
 from dew import _checkout, _sources
-from dew._annotations import Receiver, Rows, mapping_orders, rows_of
+from dew._annotations import NO_STEPS, Receiver, Rows, mapping_orders, rows_of
 from dew._canonical import Graph, canonical
 from dew._hashing import array_header
 from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
@@ -280,15 +280,17 @@ class StepIdentity:
     """Why code it runs has no statement, where some has none; no record holds it."""
 
     @classmethod
-    def of(cls, step, identity: str | None = None, *, cache: bool = False) -> StepIdentity:
+    def of(cls, step, identity: str | None = None, *, cache: bool = False, handed: int | None = None
+           ) -> StepIdentity:
         """`step`'s identity, refused where a cache keys it (`cache`) and
-        cannot (`keyable`): its configuration described once, field by field (`structured`). One compilation
-        makes it once (`once`): a plan names a mix's steps in its manifest, by their members and in its
-        order, and what a step reads of annotations is asked once, so all hold one answer."""
-        return _made(step, identity, (cls, cache))
+        cannot (`keyable`): its configuration described once, field by field (`structured`); `handed` as many
+        values as its read calls it with (`dew.data.pipeline.Runs`), None for one other code calls. One
+        compilation makes it once (`once`): a plan names a mix's steps in its manifest, by their members and
+        in its order, and what a step reads of annotations is asked once, so all hold one answer."""
+        return _made(step, identity, (cls, cache, handed))
 
     @classmethod
-    def _of(cls, step, identity: str | None, *, cache: bool) -> StepIdentity:
+    def _of(cls, step, identity: str | None, *, cache: bool, handed: int | None) -> StepIdentity:
         function = inspect.isfunction(step)
         kind = step if function else type(step)
         module = kind.__module__
@@ -310,7 +312,8 @@ class StepIdentity:
         dependencies = walk.dependencies.get(id(step), {})
         # A declared identity takes responsibility for the code. Otherwise each reached
         # definition and the values it reads must be statable before an exact resume.
-        held = [] if declared else [walk.code(holder, step=holder is kind) for holder in walk.held]
+        held = [] if declared else [walk.code(holder, NO_STEPS if holder is not kind else rows_of(
+            holder, handed, None if function else step)) for holder in walk.held]
         exact = bool(declared) or (owner is None and (frozen or function) and walk.exact)
         external = not module.startswith("dew.")
         path = (_sources.source_file(kind) if external and module != "builtins"
@@ -411,9 +414,9 @@ def _added(field: _sources.GeneratedField) -> bool:
 
 
 @once
-def _made(step, identity: str | None, how: tuple[type[StepIdentity], bool]) -> StepIdentity:
-    kind, cache = how
-    return kind._of(step, identity, cache=cache)
+def _made(step, identity: str | None, how: tuple[type[StepIdentity], bool, int | None]) -> StepIdentity:
+    kind, cache, handed = how
+    return kind._of(step, identity, cache=cache, handed=handed)
 
 
 def by_content(value) -> bool:
@@ -436,16 +439,14 @@ class _Described:
         self.annotated: list[Annotated] = []
         self.refusals: list[str] = []
 
-    def code(self, holder: Callable | type, *, step: bool = False) -> str | None:
+    def code(self, holder: Callable | type, rows: Rows) -> str | None:
         """The digest of the code `holder`, a function or class of the user's, runs: its body, or its methods
         and its bases' (an inherited `__call__` among them), with what they read, so a helper they call that
         changes changes it, and an edit to its module that nothing reached touches leaves it as it was (row
-        5862); what it reads of annotations kept beside (`annotated`), the data step's own, which a read
-        hands its rows (`step`), by which of its parameters take them (`dew._annotations.rows_of`), a
-        method's by what it is called on. None, and nothing exact, where that reaches a value no statement
-        holds."""
-        at, rows = (f"the data step code {holder.__module__}.{holder.__qualname__}",
-                    rows_of(holder) if step else {})
+        5862); what it reads of annotations kept beside (`annotated`), the data step's own by what its
+        parameters take of its read (`rows`, `dew._annotations.rows_of`), a method's by what it is called
+        on. None, and nothing exact, where that reaches a value no statement holds."""
+        at = f"the data step code {holder.__module__}.{holder.__qualname__}"
         reached, *_ = [self._stated(holder, at, rows, receiver) for receiver in self.held[holder]]
         return None if reached is None else _hashed(reached)
 
@@ -583,7 +584,7 @@ class _Described:
             return {"identity": value.identity}
         # Scalars, arrays and wrapped functions have the same semantic form here
         # as in a closure. A value with no such form cannot certify exact resume.
-        reached = self._stated(value, "a data step field", {})
+        reached = self._stated(value, "a data step field", NO_STEPS)
         return ({"text": re.sub(r" at 0x[0-9a-fA-F]+", "", repr(value))} if reached is None
                 else {"stated": reached})
 

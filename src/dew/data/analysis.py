@@ -564,7 +564,7 @@ def _identity(stage: Stage, *, cache: bool = False) -> StepIdentity:
     ran = runs(stage)
     if ran is None:
         return StepIdentity.of(stage)
-    identity = StepIdentity.of(ran.step, ran.identity, cache=cache)
+    identity = StepIdentity.of(ran.step, ran.identity, cache=cache, handed=ran.handed)
     if ran.configured is not None:
         bound = ran.configured
         factory = _identity(bound.step)
@@ -640,7 +640,8 @@ def _keyed(stage: Stage) -> bool:
         return True
     function = inspect.isfunction(ran.step)
     external = not (ran.step if function else type(ran.step)).__module__.startswith("dew.")
-    keyable = StepIdentity.of(ran.step, ran.identity).keyable(function=function, external=external)
+    identity = StepIdentity.of(ran.step, ran.identity, handed=ran.handed)
+    keyable = identity.keyable(function=function, external=external)
     return keyable and (ran.configured is None or _keyed(ran.configured.step))
 
 

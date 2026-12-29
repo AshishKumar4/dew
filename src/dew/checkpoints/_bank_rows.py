@@ -94,17 +94,34 @@ def viewed(opened: OpenedPlanes, rows: tuple[int, ...]) -> OpenedPlanes:
     return (len(rows), *shape[1:]), dtype, names, {name: store[list(rows)] for name, store in stores.items()}
 
 
-def bank_of(held: tuple[int, ...] | None, count: int, rows: Mapping[int, jax.ShapeDtypeStruct]
-            ) -> jax.ShapeDtypeStruct | BankRows:
-    """The stored bank of `count` rows, `held` its shape where the store holds it, as a read takes it for
-    `rows`, the template of each row asked, by its place in the bank: in the dtype that holds every one's, its
-    rows grouped by where they are placed; or, where the template places none, as it was saved. A row of
-    another shape than the stored ones' names the bank's in that, which the read refuses."""
+def _as_saved(held, *, shared: bool) -> Sharding:
+    """Where a row of the stored bank `held` (Orbax's metadata of it) lies that its template does not place,
+    beside rows it does: where a leaf no template places is read, as the store records its bank lay, past
+    the bank's leading axis (row 21094: it was read onto each process's first device); on this process's
+    first device where the store records nothing."""
+    from dew.nn.sharding import drop_leading
+
+    recorded = getattr(held, "sharding", None)
+    if not isinstance(recorded, ocp.metadata.ShardingMetadata):
+        return make_single_device_sharding(jax.local_devices()[0])
+    placed = recorded.to_jax_sharding()
+    return drop_leading(placed) if isinstance(placed, NamedSharding) and not shared else placed
+
+
+def bank_of(held, count: int, rows: Mapping[int, jax.ShapeDtypeStruct]) -> jax.ShapeDtypeStruct | BankRows:
+    """The stored bank of `count` rows, `held` Orbax's metadata of it where the store holds it, as a read
+    takes it for `rows`, the template of each row asked, by its place in the bank: in the dtype that holds
+    every one's, its rows grouped by where they are placed, one the template does not place as it was saved
+    (`_as_saved`); or, where the template places none, as it was saved. A row of another shape than the stored
+    ones' names the bank's in that, which the read refuses."""
+    stored = None if held is None else tuple(held.shape)
+
     def bank(own: tuple[int, ...]) -> tuple[int, ...]:
-        return own if own == held else (count, *own)
+        return own if own == stored else (count, *own)
 
     shapes = [bank(tuple(row.shape)) for row in rows.values()]
-    shape = next((each for each in shapes if each != held), shapes[0])
+    shape = next((each for each in shapes if each != stored), shapes[0])
+    shared = len(shape) == len(next(iter(rows.values())).shape)
     dtype = functools.reduce(jnp.promote_types, (row.dtype for row in rows.values()))
     placed: dict[Sharding, list[int]] = {}
     for at, row in rows.items():
@@ -113,10 +130,9 @@ def bank_of(held: tuple[int, ...] | None, count: int, rows: Mapping[int, jax.Sha
     if not placed:
         return jax.ShapeDtypeStruct(shape, dtype)
     if unplaced := [at for at, row in rows.items() if getattr(row, "sharding", None) is None]:
-        placed.setdefault(make_single_device_sharding(jax.local_devices()[0]), []).extend(unplaced)
+        placed.setdefault(_as_saved(held, shared=shared), []).extend(unplaced)
     return BankRows(shape, np.dtype(dtype), tuple(RowGroup(tuple(held_at), where)
-                                                 for where, held_at in placed.items()),
-                    shared=len(shape) == len(next(iter(rows.values())).shape))
+                                                 for where, held_at in placed.items()), shared=shared)
 
 
 def _cast_onto(placed: Sharding, row: np.ndarray, dtype: np.dtype) -> jax.Array:
