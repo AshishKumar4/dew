@@ -747,7 +747,8 @@ def test_grouped_expert_lora_adapts_a_sources_fused_expert_banks(fixture, tmp_pa
 def test_grouped_expert_lora_reloads_a_source_writing_each_expert_apart(tmp_path: Path):
     """A source writing each expert apart (Qwen3-MoE's `experts.{e}.gate_proj`) saves grouped expert LoRA as
     each expert's copy of its group's pair and loads it back as it was, as a spec of its groups does; a spec
-    of no groups refuses it, and so does a file whose experts of one group write two pairs. A spec of groups
+    of no groups refuses it, and so does a file whose experts of one group write two pairs, over the base's
+    variables or their shapes alike (its tensors its own either way). A spec of groups
     refuses a file adapting no expert bank, as does a file whose config states groups over none (row 20730's
     review: the last expert written bound its group's pair, and a spec or a config of groups took a file it
     did not describe)."""
@@ -772,8 +773,11 @@ def test_grouped_expert_lora_reloads_a_source_writing_each_expert_apart(tmp_path
     name = next(name for name in weights if ".experts.1.gate_proj.lora_A" in name)
     weights[name] = weights[name] + 1
     save_file(weights, tmp_path / PEFT_WEIGHTS)
-    with pytest.raises(ValueError):
-        LoRA.load(source.model, source.variables, tmp_path, layouts=source.layouts)
+    # Over the base's variables and over their shapes alike: the file's tensors are its own either way.
+    abstract = jax.eval_shape(lambda: source.variables)
+    for base in (source.variables, abstract):
+        with pytest.raises(ValueError):
+            LoRA.load(source.model, base, tmp_path, layouts=source.layouts)
 
     attention = LoRA(rank=2, modules=("q_proj",), alpha=4.0)
     plain = tmp_path / "attention"

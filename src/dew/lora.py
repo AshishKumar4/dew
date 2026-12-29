@@ -2038,17 +2038,14 @@ def _entries(components: frozenset[str], tensors: Mapping[str, np.ndarray],
     return entries, trained
 
 
-def _write_row(module: str, banks: tuple[np.ndarray, np.ndarray], rows: set[int], row: int,
-               pair: Sequence[np.ndarray]) -> None:
-    """Write one expert's factor `pair` into row `row` of its bank's factors `banks` (`rows` those written):
-    a group's experts (`expert_groups`) each write its one pair's copy, refused where they part."""
-    copies = zip(banks, pair, strict=True)
-    if row in rows and not all(np.array_equal(bank[row], factor) for bank, factor in copies):
+def _same_pair(module: str, rows: dict[int, Sequence[np.ndarray]], row: int, pair: Sequence[np.ndarray]
+               ) -> None:
+    """Hold one expert's factor `pair` for row `row` of its bank's factors (`rows`, each row's first): a
+    group's experts (`expert_groups`) each write its one pair's copy, refused where they part."""
+    held = rows.setdefault(row, pair)
+    if not all(np.array_equal(first, factor) for first, factor in zip(held, pair, strict=True)):
         raise ValueError(f"{module} writes another pair than the experts sharing its factor row {row}: a "
                          "group's experts hold one pair")
-    rows.add(row)
-    for bank, factor in zip(banks, pair, strict=True):
-        bank[row] = factor
 
 
 def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Variables, shapes: Variables,
@@ -2081,7 +2078,7 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     bound: dict[str, WeightLayout] = {}
     leaves: dict = {}
     written: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
-    filled: dict[Path, set[int]] = {}
+    filled: dict[Path, dict[int, Sequence[np.ndarray]]] = {}
     # The components whose config states expert groups, each struck off as it adapts a bank.
     unbanked = {_component(components, entry.module)[0] for entry in entries
                 if entry.config.expert_groups is not None}
@@ -2125,22 +2122,26 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              f"and its bank's other experts of {target.rank} and {target.alpha}: one factor "
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
+        shape_a, shape_b = factors.shapes(rank)
+        row = factors.a.expert_index
+        pair = None if row is None else [
+            dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
+            for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b), strict=True)]
+        if pair is not None:
+            # One expert's matrices, the file's own whatever the base's placement, its group's pair alike.
+            _same_pair(entry.module, filled.setdefault(factors.module, {}), row, pair)
         if abstract:
             factors.declare(leaves, rank)
             continue
-        shape_a, shape_b = factors.shapes(rank)
-        row = factors.a.expert_index
-        if row is None:
+        if pair is None:
             _insert_factors(leaves, factors.module, factors.a.restore(a, shape_a),
                             factors.b.restore(b, shape_b))
             continue
-        # One expert's matrices, its slices of its bank's factors, every expert of which the file writes.
+        # Its slices of its bank's factors, every expert of which the file writes.
         banks = written.setdefault(factors.module, (np.zeros(shape_a, FACTOR_DTYPE),
                                                     np.zeros(shape_b, FACTOR_DTYPE)))
-        pair = [dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
-                for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b),
-                                               strict=True)]
-        _write_row(entry.module, banks, filled.setdefault(factors.module, set()), row, pair)
+        for bank, factor in zip(banks, pair, strict=True):
+            bank[row] = factor
     if unbanked:
         raise ValueError(f"the adapter's config states expert_groups for {sorted(unbanked)}, whose targets "
                          "hold no expert bank")
