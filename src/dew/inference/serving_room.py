@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 
 from dew._devices import device_memory
-from dew.distributed.placement import placed_bytes
+from dew.distributed.placement import device_bytes, placed_bytes
 from dew.inference.pages import laid
 from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.telemetry.instrumentation import compiled_memory
@@ -62,8 +62,8 @@ def steps_room(devices: Sequence[Device], *, capacity: int, state) -> int:
     held = list({id(leaf): leaf for leaf in jax.tree.leaves(state)}.values())
     memory = [device_memory(device) for device in devices]
     if stated(memory):
-        return min(limit["bytes_limit"] - placed_bytes(held, memory="device", device=device)
-                   for device, limit in zip(devices, memory, strict=True))
+        lying = device_bytes(held, devices, memory="device")
+        return min(limit["bytes_limit"] - lying[device] for device, limit in zip(devices, memory, strict=True))
     return capacity // len(devices) - placed_bytes(held)
 
 
