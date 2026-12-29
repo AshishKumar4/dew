@@ -55,7 +55,6 @@ from dew.nn.sharding import (
     explicit_placement,
     explicit_spec,
     launched_whole,
-    manual_map,
     on_shards,
     placed_layout,
     placed_like,
@@ -67,7 +66,6 @@ from dew.nn.sharding import (
     spread_apart,
     stored_path,
     sums_taken,
-    typed_mesh,
     vmapped_axes,
     whole_first,
 )
@@ -1860,13 +1858,14 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
-        # The bias's epilogue, decided once on the whole product as given, before a recipe, a map or a
-        # slice of columns (`_biased_whole`); a bias the caller rounds once with the product, where no
-        # epilogue takes it, the caller's fp32 sums', a recipe's and kept columns' among them.
+        grouped = nonempty and not kwargs and columns is None and lhs.dtype == rhs.dtype and bool(batch[0])
         if plain and columns is None and (out := _biased_whole(lhs, rhs, bias, out_dtype, precision, path,
                                                                widened)) is not None:
             return out
         if widened is not None:
+            if grouped and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
+                                                    path=path, bias=bias, rounded_once=True)) is not None:
+                return out
             if bias is None:
                 raise ValueError("a product rounded once with its bias is given one")
             return summed(widened, bias)
@@ -1907,9 +1906,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             if launches(rows_shape, jax.ShapeDtypeStruct(rhs.shape, rhs.dtype), out_dtype, precision,
                         whole=launched_whole(lhs, rhs)):
                 return added(_launched(lhs, rhs, out_dtype=out_dtype, precision=precision))
-        elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0]
-              and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
-                                           path=path)) is not None):
+        elif (grouped and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
+                                                   path=path)) is not None):
             return added(out)
         # The kernel's gradient placed where the layout places the kernel (`shard_placement`), the bias's as
         # formed: the whole kernel's product alone, the layout's placement read at its stored shape; a kernel
@@ -2055,35 +2053,21 @@ _fused_bias = bind(
 )
 
 
-def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, *,
-                     path: tuple | None = None) -> jax.Array | None:
-    """Batched projection as uniform groups (`grouped_rows`): maps clean Explicit splits per shard via
-    `row_maps.grouped_shard_specs` and routes other splits through `launches`."""
-    from dew.nn.kernels.row_maps import grouped_shard_specs, mesh_anchor
-    from dew.nn.programs import on_each_device
+def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, *, path: tuple | None = None,
+                     bias: jax.Array | None = None, rounded_once: bool = False) -> jax.Array | None:
+    """Delegate batched uniform-group projections to `row_maps.grouped_product` (deferring to active
+    low-precision recipes when `rounded_once` so `widened` runs `recipe_general` before the bias add)."""
+    from dew.nn.kernels.row_maps import grouped_product
 
-    def run(l_in, r_in, groups: int):
-        rows, matrices, count, shape = grouped_rows(l_in, r_in, dimension_numbers)
-        sizes = None if groups == 1 else jnp.full((groups,), count, jnp.int32)
-        return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
-
-    def admit(l_shape, r_shape, *, whole: bool) -> int | None:
-        *_, groups, count, depth, width, _ = _grouped_geometry(l_shape, r_shape, dimension_numbers)
-        rows_t = jax.ShapeDtypeStruct((groups * count, depth), lhs.dtype)
-        probed = jax.ShapeDtypeStruct((depth, width) if groups == 1 else (groups, depth, width), rhs.dtype)
-        return groups if launches(rows_t, probed, out_dtype, precision, whole=whole) else None
-
-    with typed_mesh(mesh_anchor(lhs, rhs)):
-        if (mapped := grouped_shard_specs(lhs, rhs, dimension_numbers, path=path)) is not None:
-            lhs_spec, rhs_spec, out_spec, local_lhs, local_rhs = mapped
-            local_groups = on_each_device(lambda: admit(local_lhs, local_rhs, whole=True))
-            if local_groups is None:
-                return None
-            lhs, rhs = sums_taken((lhs, rhs))
-            return manual_map(lambda l_s, r_s: run(l_s, r_s, local_groups),
-                              (lhs_spec, rhs_spec), out_spec)(lhs, rhs)
-    groups = admit(lhs.shape, rhs.shape, whole=launched_whole(lhs, rhs))
-    return None if groups is None else run(lhs, rhs, groups)
+    if rounded_once:
+        dims = extents(lhs.shape, rhs.shape, dimension_numbers)
+        if recipe_takes(*dims):
+            return None
+        declined_recipe(*dims)
+    bias_fn = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
+    return grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, geometry=_grouped_geometry,
+                           rows_fn=grouped_rows, launches=launches, gemm_fn=gemm, path=path, bias=bias,
+                           bias_fn=bias_fn)
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
