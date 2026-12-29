@@ -55,6 +55,7 @@ from dew.nn.sharding import (
     explicit_placement,
     explicit_spec,
     launched_whole,
+    manual_map,
     on_shards,
     placed_layout,
     placed_like,
@@ -66,6 +67,7 @@ from dew.nn.sharding import (
     spread_apart,
     stored_path,
     sums_taken,
+    typed_mesh,
     vmapped_axes,
     whole_first,
 )
@@ -1906,8 +1908,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                         whole=launched_whole(lhs, rhs)):
                 return added(_launched(lhs, rhs, out_dtype=out_dtype, precision=precision))
         elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0]
-              and launched_whole(lhs, rhs)
-              and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
+              and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
+                                           path=path)) is not None):
             return added(out)
         # The kernel's gradient placed where the layout places the kernel (`shard_placement`), the bias's as
         # formed: the whole kernel's product alone, the layout's placement read at its stored shape; a kernel
@@ -2053,18 +2055,36 @@ _fused_bias = bind(
 )
 
 
-def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:
-    """A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): decides
-    admission purely from abstract shapes before transposing operands or allocating group counts."""
-    _, _, _, _, _, _, groups, count, depth, width, _ = _grouped_geometry(
-        lhs.shape, rhs.shape, dimension_numbers)
-    rows_type = jax.ShapeDtypeStruct((groups * count, depth), lhs.dtype)
-    probed = jax.ShapeDtypeStruct((depth, width) if groups == 1 else (groups, depth, width), rhs.dtype)
-    if not launches(rows_type, probed, out_dtype, precision, whole=launched_whole(lhs, rhs)):
-        return None
-    rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
-    sizes = None if groups == 1 else jnp.full((groups,), count, jnp.int32)
-    return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
+def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, *,
+                     path: tuple | None = None) -> jax.Array | None:
+    """Batched projection as uniform groups (`grouped_rows`): maps clean Explicit splits per shard via
+    `row_maps.grouped_shard_specs` and routes other splits through `launches`."""
+    from dew.nn.kernels.row_maps import grouped_shard_specs, mesh_anchor
+    from dew.nn.programs import on_each_device
+
+    def run(l_in, r_in, groups: int):
+        rows, matrices, count, shape = grouped_rows(l_in, r_in, dimension_numbers)
+        sizes = None if groups == 1 else jnp.full((groups,), count, jnp.int32)
+        return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
+
+    def admit(l_shape, r_shape, *, whole: bool) -> int | None:
+        *_, groups, count, depth, width, _ = _grouped_geometry(l_shape, r_shape, dimension_numbers)
+        rows_t = jax.ShapeDtypeStruct((groups * count, depth), lhs.dtype)
+        probed = jax.ShapeDtypeStruct((depth, width) if groups == 1 else (groups, depth, width), rhs.dtype)
+        return groups if launches(rows_t, probed, out_dtype, precision, whole=whole) else None
+
+    with typed_mesh(mesh_anchor(lhs, rhs)):
+        if (mapped := grouped_shard_specs(lhs, rhs, dimension_numbers, path=path)) is not None:
+            lhs_spec, rhs_spec, out_spec, local_lhs, local_rhs = mapped
+            with on_each_device():
+                local_groups = admit(local_lhs, local_rhs, whole=True)
+            if local_groups is None:
+                return None
+            lhs, rhs = sums_taken((lhs, rhs))
+            return manual_map(lambda l_s, r_s: run(l_s, r_s, local_groups),
+                              (lhs_spec, rhs_spec), out_spec)(lhs, rhs)
+    groups = admit(lhs.shape, rhs.shape, whole=launched_whole(lhs, rhs))
+    return None if groups is None else run(lhs, rhs, groups)
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
@@ -2193,8 +2213,10 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
         if mesh.auto_axes:
             if layout is None or path is None:
                 return None
-            spec = _placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
-                                  matrix.ndim)
+            from dew.nn.kernels.row_maps import placed_beside
+
+            spec = placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
+                                 matrix.ndim)
         gathered[index] = spec
     return split, gathered, rows
 
@@ -2203,19 +2225,6 @@ def device_rows(lhs: jax.Array, split: jax.sharding.PartitionSpec) -> jax.ShapeD
     """The flat rows of `lhs` one device holds where `split` splits them (`rows_split`)."""
     held = shard_shapes((lhs,), (split,))[0]
     return jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
-
-
-def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
-                   ndim: int) -> jax.sharding.PartitionSpec:
-    """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
-    dimension's Explicit axes: the weight's one placement on a mesh of both, its sums kept."""
-    def entry(dimension: int):
-        axes = [*mesh_axes(spec[dimension] if dimension < len(spec) else None)]
-        axes += [axis for axis in mesh_axes(auto[dimension] if dimension < len(auto) else None)
-                 if axis not in axes]
-        return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
-
-    return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
 
 
 def kernel_path(layer) -> tuple:

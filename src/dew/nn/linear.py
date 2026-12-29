@@ -73,6 +73,7 @@ from .joined import joined_dense, joins
 from .kernels import generation, recurrence_algebra
 from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
+from .kernels.row_maps import mesh_anchor
 from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general
@@ -166,26 +167,30 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     """
     x = sums_taken(x)
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
-    rows = _row_split(x)
-    if rows is not None:
-        out = _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows)
-    else:
-        x = reductions_dropped(x)
-        pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
-        case = short_conv.ConvCase(whole=launched_whole(x, kernel, bias, valid, segments),
-                                   shape=x.shape, dtype=jnp.dtype(x.dtype),
-                                   out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
-                                   parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
-                                   activation=activation, valid=valid is not None,
-                                   documents=segments is not None)
-        if select(short_conv.CONV, case).kernel == 'rime':
-            out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int32),
-                                  None if segments is None else jnp.asarray(segments, jnp.int32),
-                                  pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
-            out = out[0] if parts is None else out
+    # Resolve and enter one operand mesh around both planning and mapping so committed Explicit
+    # operands work identically without an ambient `jax.set_mesh` (avoiding unwrapped `manual_map` recursion).
+    with typed_mesh(mesh_anchor(x, kernel, bias, valid, segments)):
+        rows = _row_split(x)
+        if rows is not None:
+            out = _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows)
         else:
-            out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
-                                        parts=parts, dtype=dtype)
+            x = reductions_dropped(x)
+            pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
+            case = short_conv.ConvCase(whole=launched_whole(x, kernel, bias, valid, segments),
+                                       shape=x.shape, dtype=jnp.dtype(x.dtype),
+                                       out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
+                                       parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
+                                       activation=activation, valid=valid is not None,
+                                       documents=segments is not None)
+            if select(short_conv.CONV, case).kernel == 'rime':
+                out = short_conv.conv(
+                    x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int32),
+                    None if segments is None else jnp.asarray(segments, jnp.int32),
+                    pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
+                out = out[0] if parts is None else out
+            else:
+                out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
+                                            parts=parts, dtype=dtype)
     # The conv's output, which a remat policy may keep (`dew.nn.residuals.RESIDUALS`).
     return jax.tree.map(lambda piece: checkpoint_name(piece, Residual.CONV), out)
 

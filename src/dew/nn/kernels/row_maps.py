@@ -122,3 +122,69 @@ def whole_rows_plan(first, axes, whole: int, *others, peers: tuple[PeerOperand, 
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
     return typed, spec_partitions(spec, first.ndim)[:lead], placed
+
+
+def placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
+                  ndim: int) -> jax.sharding.PartitionSpec:
+    """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
+    dimension's Explicit axes: the weight's one placement on a mesh of both, its sums kept."""
+    def entry(dim: int):
+        axes = [*mesh_axes(spec[dim] if dim < len(spec) else None)]
+        axes += [axis for axis in mesh_axes(auto[dim] if dim < len(auto) else None) if axis not in axes]
+        return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
+
+    return spec.update(partitions=tuple(entry(dim) for dim in range(ndim)))
+
+
+def grouped_shard_specs(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, path: tuple | None = None
+                        ) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec,
+                                   jax.sharding.PartitionSpec, tuple[int, ...], tuple[int, ...]] | None:
+    """Explicit per-shard `(lhs_spec, rhs_spec, out_spec, local_lhs, local_rhs)` for a batched
+    `dot_general` when at least one Explicit axis is active, contracted dims are whole, batch/group splits
+    agree, and `(batched, free, free_rhs)` splits (merging any active Auto parameter layout on `rhs`)
+    produce disjoint output axes."""
+    from dew.nn.sharding import auto_part, placed_layout, stored_path, vmapped_axes
+
+    mesh = jax.sharding.get_abstract_mesh()
+    explicit_active = {name for name in split_axes(lhs, rhs) if name in mesh.explicit_axes} - vmapped_axes()
+    if not explicit_active:
+        return None
+    l_placed = explicit_placement(jax.typeof(lhs))
+    r_placed = explicit_placement(jax.typeof(rhs))
+    l_parts = list((None,) * lhs.ndim if l_placed is None else spec_partitions(l_placed.spec, lhs.ndim))
+    r_spec = jax.sharding.PartitionSpec(
+        *((None,) * rhs.ndim if r_placed is None else spec_partitions(r_placed.spec, rhs.ndim)))
+    if any(mesh.shape[a] > 1 for a in mesh.auto_axes) and (layout := placed_layout()) is not None:
+        if path is None:
+            return None
+        r_spec = placed_beside(r_spec, auto_part(layout.leaf_spec(mesh, stored_path(path), rhs), mesh),
+                               rhs.ndim)
+    r_parts = list(spec_partitions(r_spec, rhs.ndim))
+    (contracted, against), (batched, batched_rhs) = (tuple(map(tuple, pair)) for pair in dimension_numbers)
+    free = tuple(axis for axis in range(lhs.ndim) if axis not in contracted + batched)
+    free_rhs = tuple(axis for axis in range(rhs.ndim) if axis not in against + batched_rhs)
+    if any(l_parts[a] is not None for a in contracted) or any(r_parts[a] is not None for a in against):
+        return None
+    for b_l, b_r in zip(batched, batched_rhs, strict=True):
+        lp, rp = l_parts[b_l], r_parts[b_r]
+        if lp is None and rp is not None:
+            l_parts[b_l] = rp
+        elif rp is None and lp is not None:
+            r_parts[b_r] = lp
+        elif lp != rp:
+            return None
+    out_parts = (*(l_parts[a] for a in (*batched, *free)), *(r_parts[a] for a in free_rhs))
+    l_axes = [a for entry in l_parts for a in mesh_axes(entry)]
+    r_axes = [a for entry in r_parts for a in mesh_axes(entry)]
+    out_axes = [a for entry in out_parts for a in mesh_axes(entry)]
+    if (len(l_axes) != len(set(l_axes)) or len(r_axes) != len(set(r_axes))
+            or len(out_axes) != len(set(out_axes))):
+        return None
+    lhs_spec = jax.sharding.PartitionSpec(*l_parts)
+    rhs_spec = jax.sharding.PartitionSpec(*r_parts)
+    out_spec = jax.sharding.PartitionSpec(*out_parts)
+    local_lhs = tuple(size // math.prod(mesh.shape[a] for a in mesh_axes(entry))
+                      for size, entry in zip(lhs.shape, l_parts, strict=True))
+    local_rhs = tuple(size // math.prod(mesh.shape[a] for a in mesh_axes(entry))
+                      for size, entry in zip(rhs.shape, r_parts, strict=True))
+    return lhs_spec, rhs_spec, out_spec, local_lhs, local_rhs
