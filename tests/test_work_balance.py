@@ -224,6 +224,12 @@ def test_a_mix_of_windows_their_own_steps_lay_out_deals_and_states_them_by_their
     assert balance.balance_rules(mixed) == {"balance": WorkBalance.DEALING, "balance_work": WorkBalance.LAID}
     given = resumed_pass(compile(mixed, read="memory", loading=READ), 9, range(1, 8), ids)
     assert sorted(itertools.chain(*given)) == list(range(36))
+    # Chains packing the same fields in two orders arrive holding both: their batch reads the default's.
+    documents = [{"text": np.ones(3, np.int32), "labels": np.ones(3, np.int32)}] * 4
+    orders = tuple(Pipeline(Memory(documents)).pack(8, fields=fields)
+                   for fields in (("labels", "text"), ("text", "labels")))
+    assert balance.row_work_of(WorkBalance(steps=3), Pipeline(Mixture(orders, (1.0, 1.0)))) == (
+        balance.RowWork("text"))
 
 
 @pytest.mark.mesh(devices=2)

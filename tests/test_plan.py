@@ -304,41 +304,25 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert priced_gathers([*gathered, across], mesh, rates.get) == ((3.0, 4.0), (9.0, math.inf))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure(monkeypatch):
-    """The fit search a run over an FSDP mesh plans with, the run stating no FSDP link, prices a weight
-    gather over the FSDP devices at that link's figure for the placement it spans (`StepCompiler.link_rate`:
-    the one `link_figure` keeps by `link_topology`, a resumed run's as its rung recorded it), read when the
-    gather is priced and not before (row 21108: only a stated rate priced them, every default run's search
-    keeping its incumbent; a figure measured as the search was made, priced or not)."""
-    from test_compile_ahead import BATCH, fine_tune
+def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure():
+    """A run over two GPUs' FSDP mesh stating no FSDP link, its fit at XLA's effort priced against a lighter
+    place at the default effort (`FitSearch.repriced`), prices its fit's weight gathers over the FSDP
+    devices at that link's figure for the placement they span (`FitSearch.update_priced` asking
+    `StepCompiler.link_rate`: the one a resumed run's rung records, `link_topology`), asked as the gathers
+    are priced and not as the search is made (row 21108: only a stated rate priced them, every default
+    run's search keeping its incumbent)."""
+    from test_compile_ahead import BATCH, fine_tune, need_ahead
 
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
-    from dew.telemetry.instrumentation import WeightGather
-    from dew.training.ahead import step_batch
-    from dew.training.planning import FitSearch
-    from dew.training.repricing import axis_groups, priced_gathers
+    from dew.nn.kernels.generation import compile_only_gpus
 
-    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2))
     trainer = fine_tune(mesh)
     compiler = trainer._compiler
     compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
-    searches = []
-    repriced = FitSearch.repriced
-
-    def kept(search, *args, **kwargs):
-        searches.append(search)
-        return repriced(search, *args, **kwargs)
-
-    monkeypatch.setattr(FitSearch, "repriced", kept)
-    start = trainer._started()
-    trainer._compiled_plan(start.abstract, step_batch(trainer, BATCH), None, placed=start.placed_variables)
-    assert searches and (mesh, FSDP_AXIS) not in compiler._bandwidths
-    groups = tuple(tuple(sorted(group)) for group in axis_groups(mesh, FSDP_AXIS))
-    gathered = [WeightGather("forward", 4096, (1.0, 1.0), hidden=False, groups=groups)]
-    # 2,048 bytes a device takes at 2 GB/s: a microbatch's exposed gathers 1.024 us, at fewest and at most.
-    assert priced_gathers(gathered, mesh, searches[-1].link_rate) == ((1.024e-6, 1.024e-6), (0.0, 0.0))
+    assert (mesh, FSDP_AXIS) not in compiler._bandwidths
+    need_ahead(trainer, BATCH)
     assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
 
 

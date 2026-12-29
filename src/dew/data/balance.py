@@ -71,24 +71,37 @@ def row_work_of(balance: WorkBalance, pipeline: Pipeline) -> RowWork:
 
 def arriving_work(pipeline: Pipeline) -> RowWork:
     """What the rows arriving at `pipeline`'s batch hold their work in (`RowWork`): the documents of windows
-    a step before it lays out itself (`LaysOutWindows`), else the first token field of the last pack before
-    it, a memory read's steps among those it ran as it held its rows (`_written`); else, a chain combining
-    others (a mixture's, phases', a concatenation's), what theirs arrive holding it in, one for all as the
-    batch stacks their rows together; else the packed source's first token field, else the default."""
+    a step before it lays out itself (`LaysOutWindows`), else the first token field they arrive holding
+    (`_arriving`), the default's where every chain of a combination holds it."""
+    laid, fields = _arriving(pipeline)
+    return RowWork(LAID_DOCUMENTS, laid=True) if laid else RowWork(fields[0])
+
+
+def _arriving(pipeline: Pipeline) -> tuple[bool, tuple[str, ...]]:
+    """Whether the rows arriving at `pipeline`'s batch hold documents a step before it laid out
+    (`LaysOutWindows`), and else their token fields, the first a balance reads: the last pack's before the
+    batch, a memory read's steps among those it ran as it held its rows (`_written`); else, a chain combining
+    others (a mixture's, phases', a concatenation's), the fields every one of theirs arrives holding, the
+    default first where all hold it, as the batch stacks their rows together; else the packed source's, else
+    the default's. A combination some of whose chains lay their windows out and some not reads no one work
+    of its rows."""
     stages = _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
     if lays_out_windows(stages):
-        return RowWork(LAID_DOCUMENTS, laid=True)
+        return True, ()
     if packs := [stage for stage in stages if isinstance(stage, Pack)]:
-        return RowWork(packs[-1].fields[0])
+        return False, tuple(packs[-1].fields)
     if nested := children(pipeline):
-        works = {arriving_work(child) for child in nested}
-        if len(works) > 1:
-            raise ValueError(f"a balanced batch reads each row's work one way, and the chains it combines "
-                             f"arrive holding it apart: {sorted(map(str, works))}")
-        return works.pop()
+        arrived = [_arriving(child) for child in nested]
+        if all(laid for laid, _ in arrived):
+            return True, ()
+        held = [field for field in arrived[0][1] if all(field in fields for _, fields in arrived)]
+        if any(laid for laid, _ in arrived) or not held:
+            raise ValueError("a balanced batch reads one work of every row it stacks, and the chains it "
+                             f"combines arrive holding none in common: {arrived}")
+        return False, tuple(sorted(held, key=lambda field: field != TOKEN_FIELDS[0]))
     if isinstance(pipeline.source, PackedLayout):
-        return RowWork(pipeline.source.packed_layout()[0].fields[0])
-    return RowWork(TOKEN_FIELDS[0])
+        return False, tuple(pipeline.source.packed_layout()[0].fields)
+    return False, tuple(TOKEN_FIELDS)
 
 
 def balance_rules(pipeline: Pipeline) -> dict[str, str]:

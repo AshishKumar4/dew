@@ -36,7 +36,7 @@ from dew.data.dataset import rows_of
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature, prefetched_bytes
 from dew.distributed.host import released
-from dew.distributed.placement import Validation, allocation, placed_shapes
+from dew.distributed.placement import Validation, allocation, link_topology, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.kernels import compiling, restarts
@@ -1131,8 +1131,8 @@ class StepCompiler[L, E](Ladder[L, E]):
 
     def link_rate(self, mesh: Mesh, axis: str) -> float | None:
         """The bytes a second of `mesh`'s `axis`'s link, read when a figure of it is asked: stated, or a step
-        compiled ahead's, as stated; none over a compile-only GPU, which no process holds to measure; else
-        its figure for the placement it spans (`link_figure`: a resumed run's, or measured once a mesh). A
+        compiled ahead's, as stated; else its figure for the placement it spans (`link_figure`: a resumed
+        run's, or measured once a mesh), none over a compile-only GPU no resumed run states it of. A
         trace's choices read it through `links`, where the peak table names the devices; a fit's pricing of
         a weight gather on the axis (`repricing.updated`) reads it on any device."""
         stated = self._stated_link(axis)
@@ -1140,9 +1140,9 @@ class StepCompiler[L, E](Ladder[L, E]):
             if axis not in self._ahead_links:
                 self._bandwidths[mesh, axis] = stated.bytes_per_second
             return stated.bytes_per_second
-        if deviceless(mesh.devices.flat[0]):
-            return None
         if (mesh, axis) not in self._bandwidths:
+            if deviceless(mesh.devices.flat[0]) and link_topology(mesh, axis) not in self._resumed_links:
+                return None
             self._bandwidths[mesh, axis] = link_figure(mesh, axis, self._resumed_links)
         return self._bandwidths[mesh, axis]
 

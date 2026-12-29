@@ -1,4 +1,4 @@
-"""What an update of a fitted step costs (`Updated`, `updated`), which a fit search prices other places
+"""What an update of a fitted step costs (`Updated`, `staged`), which a fit search prices other places
 against (`Priced`, `dew.training.planning.FitSearch.repriced`): its roofline beside the weight gathers its
 compile runs, each on the link its device groups cross."""
 
@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -73,21 +73,32 @@ class Updated(NamedTuple):
         return self.seconds + split * (self.exposed[1] + self.hideable[1])
 
 
-def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
-            rate: Callable[[str], float | None]) -> Updated | None:
-    """The update of `candidate`'s step at `split` microbatches (`Updated`), its weight gathers its compile's
-    (`gathered_weights`), each on the link of the mesh axis its device groups lie within (`axis_groups`) at
-    that link's `rate` (bytes a second, asked only of an axis a gather crosses: the FSDP link's and the
-    tensor and sequence links', stated or their placement's figures), each device taking the shards its
-    group's others hold; a gather over devices of no one axis, or of an axis of no rate, priced none at
-    fewest and unbounded at most. None where its roofline is unread."""
+class Staged(NamedTuple):
+    """A fitted step's update as one process reads it before any link is asked (`staged`): its roofline's
+    seconds (`update_seconds`), its weight gathers (`gathered_weights`) and the mesh axes they cross
+    (`crossed`), whose rates every process asks together (`FitSearch.update_priced`)."""
+
+    seconds: float
+    gathered: list[WeightGather]
+    axes: tuple[str, ...]
+
+    def updated(self, mesh: Mesh, rates: Mapping[str, float | None]) -> Updated:
+        """Its update (`Updated`), each gather on its axis's link at that link's rate of `rates`
+        (`priced_gathers`)."""
+        return Updated(self.seconds, *priced_gathers(self.gathered, mesh, rates))
+
+
+def staged(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget,
+           mesh: Mesh) -> Staged | None:
+    """The update of `candidate`'s step at `split` microbatches as its compile states it (`Staged`), its
+    weight gathers its compile's (`gathered_weights`); None where its roofline or its module is unread."""
     from dew.training._candidates import step_weights
 
     seconds = update_seconds(candidate, split, target)
     gathered = gathered_weights(executable, step_weights(executable))
     if seconds is None or gathered is None:
         return None
-    return Updated(seconds, *priced_gathers(gathered, mesh, rate))
+    return Staged(seconds, gathered, crossed(gathered, mesh))
 
 
 def unpriced(axis: str) -> float | None:
@@ -95,29 +106,43 @@ def unpriced(axis: str) -> float | None:
     del axis
 
 
-def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rate: Callable[[str], float | None]
+def crossed(gathered: Sequence[WeightGather], mesh: Mesh) -> tuple[str, ...]:
+    """The axes of `mesh` whose devices each of `gathered` lies within (`axis_groups`), each once, in the
+    mesh's order: the links a microbatch's gathers cross."""
+    axes = _axes(mesh)
+    return tuple(axis for axis in axes if any(_on(each, axes, mesh) == axis for each in gathered))
+
+
+def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rates: Mapping[str, float | None]
                    ) -> tuple[tuple[float, float], tuple[float, float]]:
     """A microbatch's weight gathers' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`):
     each gather at its fewest and most runs over the link of the axis its device groups lie within, at that
-    link's `rate`, asked once an axis a gather crosses, each device taking the shards its group's others
-    hold; one over devices of no one axis, or of an axis of no rate, none at fewest and unbounded at most."""
-    groups = {axis: axis_groups(mesh, axis) for axis, width in mesh.shape.items() if width > 1}
-    rates: dict[str, float | None] = {}
+    link's rate of `rates`, each device taking the shards its group's others hold; one over devices of no
+    one axis, or of an axis of no rate, none at fewest and unbounded at most."""
+    axes = _axes(mesh)
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
     for each in gathered:
         held = hideable if each.hidden else exposed
-        axis = next((axis for axis, links in groups.items() if within(each, links, mesh.size)), None)
-        if axis is not None and axis not in rates:
-            rates[axis] = rate(axis)
-        once = None if axis is None else rates[axis]
-        if not once:
+        axis = _on(each, axes, mesh)
+        rate = None if axis is None else rates.get(axis)
+        if not rate:
             held[1] = math.inf  # A link of no stated or measured rate: none at fewest, unbounded at most.
             continue
         widest = max(map(len, each.groups), default=mesh.size)
         if widest > 1:  # Each device takes the shards its group's others hold.
-            moved = each.bytes * (widest - 1) / widest / once
+            moved = each.bytes * (widest - 1) / widest / rate
             held[0], held[1] = held[0] + moved * each.runs[0], held[1] + moved * each.runs[1]
     return (exposed[0], exposed[1]), (hideable[0], hideable[1])
+
+
+def _axes(mesh: Mesh) -> dict[str, list[frozenset[int]]]:
+    """Each axis `mesh` splits, by its device groups (`axis_groups`), in the mesh's order."""
+    return {axis: axis_groups(mesh, axis) for axis, width in mesh.shape.items() if width > 1}
+
+
+def _on(gather: WeightGather, axes: Mapping[str, Sequence[frozenset[int]]], mesh: Mesh) -> str | None:
+    """The axis whose device groups hold each of `gather`'s (`within`), None for one of no one axis."""
+    return next((axis for axis, groups in axes.items() if within(gather, groups, mesh.size)), None)
 
 
 def axis_groups(mesh: Mesh, axis: str) -> list[frozenset[int]]:

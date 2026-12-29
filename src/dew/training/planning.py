@@ -87,7 +87,7 @@ from dew.training.memory import (
     unlimited,
 )
 from dew.training.policy import Remat
-from dew.training.repricing import Priced, Updated, faster, unpipelined, unpriced, update_seconds, updated
+from dew.training.repricing import Priced, Updated, faster, staged, unpipelined, unpriced, update_seconds
 from dew.training.rollout import rows_split
 from dew.training.stages import gathering_planned
 
@@ -819,7 +819,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     search spares its start."""
     link_rate: Callable[[str], float | None] = unpriced
     """The bytes a second of a mesh axis's link, stated or its placement's figure, read when a fit's weight
-    gather over its devices is priced (`StepCompiler.link_rate`, `repricing.updated`); none by default."""
+    gather over its devices is priced (`StepCompiler.link_rate`, `update_priced`); none by default."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
     none of again (`below`)."""
@@ -1577,13 +1577,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def update_priced(self, split: int, target: GpuTarget) -> Updated | None:
         """The update of the step that fit at the place the search stands on (`fits_at`), at `split`
-        microbatches (`repricing.updated`)."""
+        microbatches (`repricing.staged`), each weight gather at its link's rate (`link_rate`): every process
+        asks the links any of them crosses, in one order, a figure measured across the pool, then prices its
+        own; None where its roofline or module is unread."""
         _, (candidate, executable, _), _, commit, prepare = self.fits_at[self.rung()]
         if commit is not None and (kept := commit.lowered) is not None:  # Its commit's lowering, not again.
             candidate = dataclasses.replace(candidate, commit=lambda: kept)
         if prepare is not None and (kept_p := prepare.lowered) is not None:
             candidate = dataclasses.replace(candidate, prepare=lambda: kept_p)
-        return updated(candidate, executable, split, target, self.mesh, self.link_rate)
+        read = staged(candidate, executable, split, target, self.mesh)
+        axes = sorted(set().union(*self.gather([] if read is None else list(read.axes))))
+        rates = {axis: self.link_rate(axis) for axis in axes}
+        return None if read is None else read.updated(self.mesh, rates)
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), may
