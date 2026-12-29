@@ -338,9 +338,7 @@ class Server:
         self.preempted = 0
         """The rows preempted so a row seated before them drew on in their pages (`_grown`), each prefilled
         again with its draws and drawing on from them."""
-        plan = rows.placement.plan
-        self.survival = None if plan is None else Survival.of(
-            plan.block, np.zeros(0, np.int32), np.zeros(0, np.int32), 0)
+        self.survival = None if rows.placement.plan is None else Survival.none(rows.placement.plan.block)
         """What became of the blocks this process's rows took since the server was made, at each place of one
         (`dew.sampling.strategies.Survival`), none a row lost as it was preempted or withdrawn; None where
         rows sample a token a step."""
@@ -630,8 +628,8 @@ class Server:
     def _in_a_burst(self, sizes: list[AdmittedSize], coming: Counter[int]) -> list[AdmittedSize]:
         """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
         first, those up to the count a step of theirs takes (`_least_lost`): of the prompts of a burst, as
-        many as are `coming` at their width where a step takes one width of them (`_bucketed`); each, where
-        they lie in lanes, as `_lanes_taken` chose them."""
+        many as are `coming` at their width where a step takes one width of them (`StepSizes.bucketed`);
+        each, where they lie in lanes, as `_lanes_taken` chose them."""
         if sizes[0].laned:
             return sizes
         most, width = sizes[-1].rows, sizes[0].piece.width
@@ -1927,8 +1925,8 @@ class Server:
         each group's as the devices have room for the step's workspace beside what lies there
         (`Programs.fitting`) and as lose them and the rows that draw least (`Padding`), each cut to a width
         where that does (`_least_lost`), the oldest first, the rest a later step's, and where prompts prefill
-        in a forward of their own those of one width before any narrower (`_bucketed`); where one a group is
-        already too many, the group's alone whose row was seated first. Where that one row's own
+        in a forward of their own those of one width before any narrower (`StepSizes.bucketed`); where one a
+        group is already too many, the group's alone whose row was seated first. Where that one row's own
         piece passes the room, it is cut to what fits, for this step alone (`Row.cut`), or where there is none
         shorter its request fails (`_cut`), and no size: the rows are to be seated again, as where a piece is
         cut to a width. The next step reads its own room from the server's `chunk` on. No step known to pass
@@ -1950,7 +1948,7 @@ class Server:
         alike, queued = {group: len(rows) for group, rows in waiting.items()}, 0
         if waiting and self.sizes.two_forwards:
             queued = sum(alike.values())
-            waiting, alike = self._bucketed(waiting)
+            waiting, alike = self.sizes.bucketed(waiting)
             queued -= sum(alike.values())
 
         def taken(groups: Iterable[int], rows: int | None = None) -> list[NextPiece]:
@@ -2030,35 +2028,6 @@ class Server:
         for group, piece in longer:
             self._cut(group, piece, size.piece.width)
         return None if longer else size, order(groups), lacking
-
-    def _bucketed(self, waiting: Mapping[int, Sequence[NextPiece]]
-                  ) -> tuple[dict[int, list[NextPiece]], dict[int, int]]:
-        """The pieces of `waiting` a step of the prompts' own forward may take, by group, and how many of each
-        group's are padded to the step's width: that of the piece seated first of all, which no step passes
-        over, and of its fields. Those of that width come first, the oldest before the rest, and after them
-        the narrower, which a step takes in the rows its bucket leaves over. A wider one waits for a step of
-        its own width, as beside it each of these would be padded to it, and with it each that reads a page
-        it is to write (`NextPiece.after`): however few of these a step takes, a page's writer is before its
-        reader."""
-        def width(piece: NextPiece) -> int:
-            return self.sizes.piece([(piece.start, piece.end, piece.most)]).width
-
-        first = min(waiting, key=lambda group: (waiting[group][0].seat, group))
-        oldest = waiting[first][0]
-        step = width(oldest)
-        taken: dict[int, list[NextPiece]] = {}
-        alike: dict[int, int] = {}
-        for group, rows in waiting.items():
-            fits = [piece for piece in rows if piece.fields == oldest.fields and width(piece) <= step]
-            held: list[NextPiece] = []
-            # Oldest first within each, as `sorted` keeps what it finds equal in order.
-            for piece in sorted(fits, key=lambda piece: width(piece) < step):
-                if {*piece.after} <= {before.seat for before in held}:
-                    held.append(piece)
-            if held:
-                taken[group] = held
-                alike[group] = sum(width(piece) == step for piece in held)
-        return taken, alike
 
     def _cut(self, group: int, piece: NextPiece, most: int | None) -> None:
         """Cut `piece`, the next of a row of `group`'s, to `most` tokens for this step (`Row.cut`,

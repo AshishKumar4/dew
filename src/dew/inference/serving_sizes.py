@@ -555,6 +555,35 @@ class StepSizes:
         width = self.lane if lanes and self.lane is not None else 0
         return AdmittedSize(lanes, Piece(width), counted=counted, laned=True)
 
+    def bucketed(self, waiting: Mapping[int, Sequence[NextPiece]]
+                 ) -> tuple[dict[int, list[NextPiece]], dict[int, int]]:
+        """The pieces of `waiting` a step of the prompts' own forward may take, by group, and how many of each
+        group's are padded to the step's width: that of the piece seated first of all, which no step passes
+        over, and of its fields. Those of that width come first, the oldest before the rest, and after them
+        the narrower, which a step takes in the rows its bucket leaves over. A wider one waits for a step of
+        its own width, as beside it each of these would be padded to it, and with it each that reads a page
+        it is to write (`NextPiece.after`): however few of these a step takes, a page's writer is before its
+        reader."""
+        def width(piece: NextPiece) -> int:
+            return self.piece([(piece.start, piece.end, piece.most)]).width
+
+        first = min(waiting, key=lambda group: (waiting[group][0].seat, group))
+        oldest = waiting[first][0]
+        step = width(oldest)
+        taken: dict[int, list[NextPiece]] = {}
+        alike: dict[int, int] = {}
+        for group, rows in waiting.items():
+            fits = [piece for piece in rows if piece.fields == oldest.fields and width(piece) <= step]
+            held: list[NextPiece] = []
+            # Oldest first within each, as `sorted` keeps what it finds equal in order.
+            for piece in sorted(fits, key=lambda piece: width(piece) < step):
+                if {*piece.after} <= {before.seat for before in held}:
+                    held.append(piece)
+            if held:
+                taken[group] = held
+                alike[group] = sum(width(piece) == step for piece in held)
+        return taken, alike
+
     def waiting(self, pieces: Sequence[NextPiece], lost: Callable[[int, int], float] | None, *,
                 laned: bool) -> Waiting:
         """What a program takes to prefill `pieces`, the next of their prompts, and what they lose at each

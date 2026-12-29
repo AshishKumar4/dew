@@ -1390,27 +1390,21 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     """
     with reaching(placement.reach):
 
-        def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
-            def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
+        def ran[D: Draws | None](forward: Callable[..., tuple[Slots, D]], state: Slots,
+                                 admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, D]]:
+            """One iteration's `forward`, `_advanced` or `_admitted_alone`, its checks a value."""
+            def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, D]:
                 # Each row's count on its decoder state for the iteration's forwards where they run it
                 # (`DecoderState.passes`), its slot's (`Slots.passes`) between iterations.
                 counts = _checked(model, placement.plan, state.passes) if placement.counted else None
-                state, draws = _advanced(model, params, pad_id, placement, _with_counts(state, counts),
-                                         admission, transforms, stopping, grammar, progress, head)
+                state, draws = forward(model, params, pad_id, placement, _with_counts(state, counts),
+                                       admission, transforms, stopping, grammar, progress, head)
                 return _with_counts(state, None), draws
             return checkify.checkify(iterated, errors=checkify.user_checks)(state, admission)
 
         if placement.alone:
             assert admission is not None, "a step of no admission runs its iterations"
-
-            def admitted(state: Slots) -> tuple[Slots, Draws | None]:
-                counts = _checked(model, placement.plan, state.passes) if placement.counted else None
-                state, draws = _admitted_alone(model, params, pad_id, placement, _with_counts(state, counts),
-                                               admission, transforms, stopping, grammar, progress, head)
-                return _with_counts(state, None), draws
-
-            error, (state, draws) = checkify.checkify(admitted, errors=checkify.user_checks)(
-                joined(resident, carried))
+            error, (state, draws) = ran(_admitted_alone, joined(resident, carried), admission)
             return error, (*split_donated(state),
                            Told.of(jax.tree.map(lambda leaf: leaf[None], draws), error))
         whole = joined(resident, carried)
@@ -1419,14 +1413,14 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
             admission = dataclasses.replace(admission, slots=jnp.minimum(admission.slots, placement.rows))
         state = _running(whole, placement.rows, placement.groups)
         if steps == 1:
-            error, (state, draws) = advanced(state, admission)
+            error, (state, draws) = ran(_advanced, state, admission)
             draws = jax.tree.map(lambda leaf: leaf[None], draws)
         else:
             assert admission is None, "a step that admits prompts runs one iteration"
 
             def following(halves: tuple[Slots, Slots], _: None
                           ) -> tuple[tuple[Slots, Slots], tuple[checkify.Error, Draws]]:
-                error, (state, draws) = advanced(joined(*halves), None)
+                error, (state, draws) = ran(_advanced, joined(*halves), None)
                 return split_donated(state), (error, draws)
 
             halves, (errors, draws) = jax.lax.scan(following, split_donated(state), length=steps)
