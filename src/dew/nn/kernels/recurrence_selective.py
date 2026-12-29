@@ -238,8 +238,8 @@ def _named(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> li
     by row: what its plan, its choice and either route read, and whose mesh they run on."""
     along = ("rows", "time", "channels")
     carried = ("rows", None, "channels", None) if forked else ("rows", "channels", None)
-    named = [(x, along), (dt, along), (A, ("channels", None)), (B, along[:2] + (None,)),
-             (C, along[:2] + (None,)), (D, ("channels",)),
+    named = [(x, along), (dt, along), (A, ("channels", None)), (B, (*along[:2], None)),
+             (C, (*along[:2], None)), (D, ("channels",)),
              *(() if bias is None else ((bias, ("channels",)),)),
              *(() if state is None else ((state, carried),)),
              *(() if starts is None else ((starts, along[:2]),)),

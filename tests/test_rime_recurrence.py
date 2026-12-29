@@ -884,6 +884,15 @@ def test_the_native_wkv4_walk_runs_the_rows_its_operands_split_on_each_device(sp
     assert call.operands[0] == (rows // 2, length, width), call.operands
 
 
+def _paired_tangent(walk, count: int):
+    """`walk(starts, *operands)`'s jvp at its `count` operands, each beside its tangent, its documents
+    (`starts`) no input of a derivative."""
+    def tangent(starts, *pairs):
+        return jax.jvp(functools.partial(walk, starts), pairs[:count], pairs[count:])
+
+    return tangent
+
+
 @pytest.mark.parametrize("split", ["whole", "values", "documents"])
 @pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
 def test_a_channel_walks_routes_type_their_results_alike(kind, split):
@@ -920,8 +929,7 @@ def test_a_channel_walks_routes_type_their_results_alike(kind, split):
         def walk(starts, *operands):
             return diagonal_scan(*operands, starts=starts)
 
-    def tangent(starts, *pairs):
-        return jax.jvp(functools.partial(walk, starts), pairs[:len(operands)], pairs[len(operands):])
+    tangent = _paired_tangent(walk, len(operands))
 
     def typed(route: str) -> list[tuple]:
         rules = (("activation_heads", "parts"),) if split == "whole" else ()
@@ -999,7 +1007,7 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="xla"):
         closed = jax.make_jaxpr(wkv4)(*operands)
     scans = [eqn for eqn in equations(closed.jaxpr) if eqn.primitive.name == "scan"]
-    carried = {var.aval.shape[0] for eqn in scans
+    carried = {jax.typeof(var).shape[0] for eqn in scans
                for var in eqn.invars[eqn.params["num_consts"]:][:eqn.params["num_carry"]]}
     assert scans and carried == {rows // 2}, carried
 
@@ -1056,8 +1064,7 @@ def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(spli
     def walk(starts, *operands):
         return recurrence_selective.selective_scan(*operands, None, starts, portable=portable)
 
-    def tangent(starts, *pairs):
-        return jax.jvp(functools.partial(walk, starts), pairs[:len(operands)], pairs[len(operands):])
+    tangent = _paired_tangent(walk, len(operands))
 
     def typed(route: str) -> list[tuple]:
         with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(selective_scan=route):
