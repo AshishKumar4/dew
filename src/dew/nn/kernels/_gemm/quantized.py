@@ -1,14 +1,14 @@
-"""GEMM output quantization epilogues (`bits.encode_form`, rows 8547, 12037): inline PTX encoding of fp32
-accumulators directly into FP8 (`E4M3`/`E5M2`), block-scaled MXFP8 (`formats.MxFp8`, 32-column E8M0 scales),
-or block-scaled NVFP4 (`formats.NvFp4Block`, 16-column E4M3 scales at a supplied `tensor_scale`) using pure
-2D register ops that lower across sm80/sm90/sm100/TPU."""
+"""GEMM output quantization epilogues (rows 8547, 12037): fp32 accumulators encoded directly into FP8
+(`E4M3`/`E5M2`), block-scaled MXFP8 (`formats.MxFp8`, 32-column E8M0 scales), or block-scaled NVFP4
+(`formats.NvFp4Block`, 16-column E4M3 scales at a supplied `tensor_scale`) by integer arithmetic on each
+value (`bits.encoded`)."""
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
 from collections.abc import Callable, Iterator
-from typing import Any, ClassVar, NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -21,7 +21,7 @@ from dew.nn.kernels import bits, launches, product as product_formats
 def encode_tile(x: jax.Array, minifloat: bits.Minifloat) -> jax.Array:
     """Each minifloat code in one byte, using the same conversion as the operand codec."""
     words = jax.lax.bitcast_convert_type(x.astype(jnp.float32), jnp.uint32)
-    return bits.encode_form(minifloat).traced(words)[0].astype(jnp.uint8)
+    return bits.encoded(words, minifloat).astype(jnp.uint8)
 
 
 def _block_max(acc: jax.Array, block: int) -> jax.Array:
@@ -32,25 +32,10 @@ def _block_max(acc: jax.Array, block: int) -> jax.Array:
     return jnp.repeat(peaks, block, axis=1)[:, :columns]
 
 
-@dataclasses.dataclass(frozen=True)
-class BlockCodec:
-    """A recipe's quantizing epilogue (`encode`): each row's each `block` columns their own codes and scale
-    (an entry's own where `block` is 1), so a launch's fragment of whole blocks computes that fragment of
-    its whole program (`locality.local_hook`, `rows_local`), its inline-PTX encode no
-    restriction traces."""
-
-    encode: Callable
-    block: int
-    rows_local: ClassVar[bool] = True
-
-    def __call__(self, *arrays):
-        return self.encode(*arrays)
-
-
 def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
     """GEMM epilogue quantizing each 16-column block of fp32 `acc` (`[rows, cols]`, `cols % 16 == 0`) to E2M1
     nibbles and E4M3 block scales (broadcast over each 16-column block), each code its byte (uint8,
-    `encode_tile`; the caller's view `float8_e4m3fn`) via `bits.encode_form` and the operand codec's scale
+    `encode_tile`; the caller's view `float8_e4m3fn`) by `bits.encoded` and the operand codec's scale
     arithmetic, bitwise matching `formats.NvFp4Block.quantized` at `tensor_scale` (rows 8547, 12037): under
     the run's fast forms Transformer Engine's arithmetic (`_nvfp4_fast_epilogue`), else the exact rule."""
     from dew.nn.fake_quant import E2M1_MAX
@@ -86,7 +71,7 @@ def _nvfp4_fast_epilogue(acc: jax.Array, block_max: jax.Array, ts: jax.Array) ->
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
     """GEMM epilogue quantizing each 32-column block of fp32 `acc` (`[rows, cols]`, `cols % 32 == 0`) to E4M3
     codes and OCP MX E8M0 block scales (broadcast over each 32-column block), each its byte (uint8,
-    `encode_tile`; the caller's views `float8_e4m3fn` and `float8_e8m0fnu`) via `bits.encode_form`, bitwise
+    `encode_tile`; the caller's views `float8_e4m3fn` and `float8_e8m0fnu`) by `bits.encoded`, bitwise
     matching `formats.MxFp8.quantized`."""
     from dew.nn.kernels.formats import mxfp8_scale_bytes
 
@@ -97,12 +82,6 @@ def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
     inv_scale = jax.lax.bitcast_convert_type((127 - exponent).astype(jnp.uint32) << jnp.uint32(23),
                                              jnp.float32)
     return encode_tile(acc * inv_scale, bits.E4M3), stored.astype(jnp.uint8)
-
-
-def quantize_mxfp8_epilogue():
-    """GEMM epilogue returning `(e4m3_codes, e8m0_scales)` (each its bytes, uint8) for each 32-column block
-    via `bits.encode_form`."""
-    return BlockCodec(_mxfp8_quantize_epilogue, 32)
 
 
 def blockwise_tile(values: jax.Array, encode: Callable) -> tuple[jax.Array, jax.Array]:
@@ -157,7 +136,7 @@ def _blockwise_fp8_quantized(values: jax.Array) -> tuple[jax.Array, jax.Array]:
     as E4M3 codes a 1 x `SCALE_DEPTH` tile at a time and each tile's power-of-two scale (fp32, broadcast over
     its tile's columns), bitwise `projections.rows_quantized`'s: its scale `fake_quant.fp8_block_scale` of the
     tile's amax, its codes E4M3 of the values over it, the IEEE quotient a product by its exact reciprocal
-    (`_reciprocal`, an infinite or NaN block's as the recipe's), by `bits.encode_form` (ties to even,
+    (`_reciprocal`, an infinite or NaN block's as the recipe's), by `bits.encoded` (ties to even,
     saturated), the tile's amax `_block_max`'s (DeepSeek-V3's blockwise FP8 recipe, row 8547)."""
     from dew.nn.fake_quant import fp8_block_scale
 

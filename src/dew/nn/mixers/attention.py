@@ -56,7 +56,6 @@ from dew.nn.documents import CrossDocuments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
 from dew.nn.inputs import (
     PLAIN_CALL,
-    REFERENCE_START,
     AttentionMetadata,
     MixerCall,
     Reference,
@@ -109,6 +108,8 @@ from dew.nn.mixers import pass_keys
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.paged_entries import GroupedRows, PagedEntries
+from dew.nn.paired_heads import differenced, paired_bias, paired_heads
+from dew.nn.pass_rules import WRITE_CONTROL_KEY, control_attention_write
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rms_statistics, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.qsa import (
@@ -176,40 +177,6 @@ def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Arra
     norm = jnp.sum(value * value, axis=-1, keepdims=True)
     along = jnp.sum(work * value, axis=-1, keepdims=True) / jnp.where(norm > 0, norm, 1)
     return (work - jnp.where(norm > 0, along, 0) * value).astype(attention.dtype)
-
-
-def paired_heads(own: jax.Array, reference: jax.Array, *, axis: int = -2) -> jax.Array:
-    """`own`'s heads on `axis` and `reference`'s (each `H`) as one `2H` of them, each own head `h` beside its
-    reference's (`2h`, `2h + 1`), so one attention reads both: grouped-query attention reads a pair at its
-    head's key/value head (`2h + s` of `2H / kv_heads` a group, `h` of `H / kv_heads`), and heads split over
-    devices (an explicit tensor axis, whatever their key/value heads) keep each pair on its head's device
-    (`ReadsReference`, `differenced` taking them apart)."""
-    axis %= own.ndim
-    paired = jnp.stack([own, reference], axis=axis + 1)
-    return paired.reshape(*own.shape[:axis], 2 * own.shape[axis], *own.shape[axis + 1:])
-
-
-def paired_bias(bias: jax.Array) -> jax.Array:
-    """A logit bias `[..., H, Q, K]` over a call's heads as its paired heads read it (`paired_heads`): a
-    head's bias its own head's and its reference's alike, a bias every head shares (a head axis of one, or
-    none) as it is."""
-    if bias.ndim < 3 or bias.shape[-3] == 1:
-        return bias
-    return paired_heads(bias, bias, axis=-3)
-
-
-def differenced(attention: jax.Array, strength: jax.Array) -> jax.Array:
-    """`attention` `[B, S, 2H, Dv]` of paired heads (`paired_heads`) as each of its own heads `M` less `λ`
-    (`strength` `[B, S, H]`) times its reference's `R`, over `1 - λ₀` (`REFERENCE_START`), in at least fp32,
-    rounded once: `M + (λ₀ M - λ R) / (1 - λ₀)`, its own heads exactly where the reference reads as they do
-    and `λ` is `λ₀`; split over devices as its heads are."""
-    batch, length, heads, width = attention.shape
-    pairs = attention.reshape(batch, length, heads // 2, 2, width)
-    wide = at_least_fp32(attention.dtype)
-    own, reference = (pairs[:, :, :, half].astype(wide) for half in (0, 1))
-    start = jnp.asarray(REFERENCE_START, wide)
-    moved = (start * own - strength.astype(wide)[..., None] * reference) / (1 - start)
-    return (own + moved).astype(attention.dtype)
 
 
 def held_reads(index: jax.Array, positions: jax.Array) -> jax.Array:
@@ -562,8 +529,7 @@ class CausalSelfAttention(nn.Module):
                              "per-head qk norm and a rotation of the layer's own keys")
         if self.ctx.qk_norm:
             if self.ctx.qk_norm_scope not in ('head', 'projection'):
-                raise ValueError(
-                    f"qk_norm_scope is 'head' or 'projection', got {self.ctx.qk_norm_scope!r}")
+                raise ValueError(f"qk_norm_scope is 'head' or 'projection', got {self.ctx.qk_norm_scope!r}")
             norm = functools.partial(
                 RMSNorm, epsilon=self.ctx.norm_eps, with_scale=self.qk_norm_weight,
                 scale_offset=self.ctx.scale_offset, scale_after_cast=self.ctx.scale_after_cast,
@@ -686,6 +652,11 @@ class CausalSelfAttention(nn.Module):
     @property
     def value_dim(self) -> int:
         return self.ctx.head_dim if self.ctx.value_head_dim is None else self.ctx.value_head_dim
+
+    @property
+    def write_control_shape(self) -> tuple[int, int]:
+        """Pre-output-projection head context shape `(num_heads, value_dim)` for `WriteController`."""
+        return (self.ctx.num_heads, self.value_dim)
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -903,8 +874,8 @@ class CausalSelfAttention(nn.Module):
                 rows = None if shared and axes == KV_HEADS else module.rows(heads.dtype, weight, axes)
                 if rows is None:
                     heads, weight = constrain(module(heads, axes=axes), axes), None
-            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
-                                                   weight=weight, scale=scale)))
+            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, tokens, norm=rows, weight=weight,
+                                                   scale=scale)))
         (query, query_hook), (key, key_hook) = hooks
         return query, key, (query_hook, key_hook)
 
@@ -1105,11 +1076,11 @@ class CausalSelfAttention(nn.Module):
         given = None if attention_metadata is None else attention_metadata.rotary_positions
         rotary_positions = places if given is None else given
         own_value = value
-        project = functools.partial(self._output, squares=_squares) if _squares else self._output
+        project = functools.partial(self._output, squares=_squares, kv_store=kv_store)
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         shared, key, prologues = self._pass_keys(kv_store, key, value, counted, segment_ids, prologues,
-                                                 decode, append, prefix)
+                                                 decode, append, prefix, attention_metadata)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1131,9 +1102,9 @@ class CausalSelfAttention(nn.Module):
             return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
-        masking = pass_keys.sourced(self._masking(
-            query, key, value, positions, counted, held, rotary_positions, append, prefix, kv_store,
-            segment_ids, attention_metadata, decode), shared, self.ctx.pass_kv_window, self._mask_kernel)
+        masking = pass_keys.sourced(self._masking(query, key, value, positions, counted, held,
+            rotary_positions, append, prefix, kv_store, segment_ids, attention_metadata, decode),
+            shared, self.ctx.pass_kv_window, self._mask_kernel, attention_metadata, segment_ids)
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
@@ -1149,7 +1120,7 @@ class CausalSelfAttention(nn.Module):
                                    and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
-                                paired=reference is not None)
+                                paired=reference is not None, shared=shared)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1205,12 +1176,12 @@ class CausalSelfAttention(nn.Module):
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
                     attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
-                    paired: bool = False):
-        """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
-        (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
-        whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
-        step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
-        probe writes every logit out."""
+                    paired: bool = False, shared: PassKV | None = None):
+        """ALiBi, the caller's position_bias and a relative bias, over a later pass's two sources where it
+        reads its first pass's keys (`shared`, `pass_keys.both`), a paired head's its pair's (`paired`). A
+        relative bias alone over one source is `RelativeTerms` (a band reads a query's own key at its index)
+        where the call is one work list (`_lists`), or its queries (a decode step's, ones `in_turn`) lie among
+        more keys than a band holds and no QK-Clip max is sown."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1218,16 +1189,16 @@ class CausalSelfAttention(nn.Module):
             if decode:
                 # Stated over the cache's slots, of which the call may read its rows' first alone.
                 position_bias = within_reach(position_bias, masking.key.shape[-3])
+            position_bias = pass_keys.both(position_bias, shared)
             bias = position_bias if bias is None else bias + position_bias
-        if paired and bias is not None:
-            bias = paired_bias(bias)
+        bias = paired_bias(bias) if paired and bias is not None else bias
         if (spec := self.relative_bias) is None:
             return bias
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
         if decode:
             query_slots, key_slots = positions, jnp.arange(keys)
-        elif keys == length:
-            query_slots = key_slots = counted
+        elif shared is not None or keys == length:
+            query_slots, key_slots = counted, counted if shared is None else masking.key_places
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")
@@ -1236,7 +1207,7 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
-        if bias is None and (masking.listed or (
+        if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
@@ -1290,8 +1261,7 @@ class CausalSelfAttention(nn.Module):
             # The reference views the doubled output as [.., heads, 2*head_dim]
             # and chunks it: query, then gate (modeling_qwen3_5.py:670-673).
             query, gate = jnp.split(
-                projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim),
-                2, axis=-1)
+                projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim), 2, axis=-1)
         else:
             query = projected.reshape(B, S, self.ctx.num_heads, self.ctx.head_dim)
         if self.ctx.output_gate and self.gate_projection != 'query':
@@ -1570,7 +1540,7 @@ class CausalSelfAttention(nn.Module):
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _pass_keys(self, kv_store: dict | None, key, value, places, documents, prologues, decode: bool,
-                   append, prefix) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
+                   append, prefix, metadata) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
         """A looped block's first pass's publication (`MixerContext.pass_kv`, `pass_keys.passed`) where this
         call is a later pass's, read beside its own keys (`pass_keys.sourced`), with the call's keys and
         prologues as both take them; else None, a first's."""
@@ -1580,7 +1550,7 @@ class CausalSelfAttention(nn.Module):
         if decode or append is not None or prefix is not None or self.qsa is not None:
             raise ValueError(f"{self.name}: a later pass reads its first pass's keys (`pass_kv`) in an "
                              "uncached call of a layer choosing no keys of its own (QSA's)")
-        return pass_keys.passed(kv_store, name, key, value, places, documents, prologues)
+        return pass_keys.passed(kv_store, name, key, value, places, documents, prologues, metadata)
 
     def _pass_kept[Chosen](self, kv_store: dict | None, choose: Callable[[], Chosen]) -> Chosen:
         """The keys a QSA call's queries read (`Kept`, `_mixed_kept`): what its indexer chooses (`choose`),
@@ -1770,7 +1740,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         ratio = self.qsa.indexer_compress_ratio
         raw = store.entries(INDEX_KEYS, window_slots(self.qsa, firsts), rows)
-        means = window_means(self.qsa, raw.reshape(*firsts.shape, ratio, -1))
+        means = window_means(raw.reshape(*firsts.shape, ratio, -1))
         return window_keys(self.indexer, means, firsts, turn, traced=traced)
 
     @property
@@ -2367,8 +2337,9 @@ class CausalSelfAttention(nn.Module):
         return tuple(name for name in sorted(self.reads - self.honours[route])
                      if getattr(metadata, name) is not None)
 
-    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=None):
-        """Apply optional DEX, XSA, output gating, nGPT norm, and output projection."""
+    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=None,
+                kv_store=None):
+        """Apply optional DEX, XSA, output gating, a loop's write control, nGPT norm and output projection."""
         if self.ctx.dex is not None:
             # Lambda annealed over the run's updates, one row's apiece (`dew.nn.progress`), its learned value
             # outside a run.
@@ -2388,6 +2359,9 @@ class CausalSelfAttention(nn.Module):
         elif gate is not None:
             attention = gated(attention, gate, self.ctx.output_gate_activation)
         attention = constrain(attention, HEADS)
+        if kv_store is not None and WRITE_CONTROL_KEY in kv_store:
+            attention, kv_store[WRITE_CONTROL_KEY] = control_attention_write(
+                attention, kv_store[WRITE_CONTROL_KEY])
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)

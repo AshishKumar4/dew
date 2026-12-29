@@ -67,7 +67,8 @@ from dew.batch import (
 from dew.layout import Coordinates, coordinates
 from dew.mesh import whole_along
 from dew.nn import categorical
-from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
+from dew.nn.backbones.decoder_stack import DecoderBank
+from dew.nn.backbones.layer_names import LAYER_ROWS, rowed
 from dew.nn.host_memory import BankRow, bank_row, on_host, whole_bank
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width

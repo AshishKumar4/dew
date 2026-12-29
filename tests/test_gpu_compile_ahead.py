@@ -800,8 +800,7 @@ hears a compile whether or not the cache keeps it). The GPU's whichever backend 
 def test_a_gpu_process_keeps_a_program_its_cache_serves_and_another_runs_it_compiling_nothing(tmp_path):
     """On a GPU a block keeping its programs (`ahead.keeping`) reads JAX's persistent cache as any compile
     does: a Pallas program the cache serves is kept and saved whole, its kernel among it, and a third
-    process handed the file runs it exactly, compiling nothing (row 6641; a CPU's served executable loses its
-    kernels, so a CPU block compiles each again)."""
+    process handed the file runs it exactly, compiling nothing (row 6641; a CPU's alike, row 20835)."""
     from process_support import fresh
 
     path = str(tmp_path / "served.dew-aot")

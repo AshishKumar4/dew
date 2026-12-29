@@ -526,16 +526,20 @@ class CompileSlots:
                     _waited_for(lambda: leaves.awaited or (
                         self._waited + self._behind < self._slots and self._waiting == 0))
                 behind = leaves is not None and not leaves.awaited
-                if behind:
-                    self._behind += 1
-                else:
-                    self._waiting += 1
-                    try:
-                        _waited_for(lambda: self._waited < self._slots)
-                    finally:
-                        self._waiting -= 1
-                    self._waited += 1
-                _woken()
+                try:
+                    if behind:
+                        self._behind += 1
+                    else:
+                        self._waiting += 1
+                        try:
+                            _waited_for(lambda: self._waited < self._slots)
+                        finally:
+                            self._waiting -= 1
+                        self._waited += 1
+                finally:
+                    # Each change, a slot taken or a wait's place given up as an interrupt ends it: every
+                    # wait looks again, one behind the steps that waited for no step's compile to wait.
+                    _woken()
             try:
                 yield
             finally:

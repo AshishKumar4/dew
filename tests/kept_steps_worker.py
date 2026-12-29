@@ -1,6 +1,7 @@
 """A run of a small language model that keeps its step for its next process (`test_kept_steps`), alone or as
 one process of a pool."""
 
+import threading
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -31,13 +32,46 @@ def mode_run(args) -> dict:
     device each, which meet every two updates. With `args.failing`, the last process cannot `get` the steps
     the cache holds, or the first `replace` one in it, the run asked for its best model, and what each process
     raised is its report; with `first`, the first step's write alone fails and the next takes seconds, and the
-    report counts those begun and those ended by the time the run raised."""
+    report counts those begun and those ended by the time the run raised. `args.sorted`, its feed-forward
+    layers sparse, whose routing sorts each step's tokens by expert; `args.slow_keep`, its step packaged off
+    the step's thread only once a step ran."""
     # Read once this process joined its pool, which must be before it reads its devices, as that module does.
     from test_plan import LIMIT, windows
 
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.training import kept_steps
+
     jax.Device.memory_stats = lambda device: {"bytes_limit": LIMIT, "bytes_in_use": LIMIT - args.room}
     model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=4, num_heads=1, mlp_features=16,
-                              max_seq_len=32, loop=Loop(2, layers=(1, 2)) if args.phased else None)
+                              max_seq_len=32, loop=Loop(2, layers=(1, 2)) if args.phased else None,
+                              mixture=Mixture(experts=4, top_k=2) if args.sorted else None)
+    if args.slow_keep:
+        # A packaging off the step's thread waits for the step it packages to have run, as a writer slower
+        # than the first step does: it takes the executable after the step's sort ran. Bounded so a test that
+        # waits on it fails rather than hangs.
+        from dew import communicators
+
+        # Each executable's first run, one event of it both sides share under one lock: a step that ran
+        # before its packaging asked for it is seen as run.
+        runs: dict[int, tuple[object, threading.Event]] = {}
+        lock = threading.Lock()
+        called, packaged = communicators.called, kept_steps.packaged
+
+        def run_of(executable) -> threading.Event:
+            with lock:
+                return runs.setdefault(id(executable), (executable, threading.Event()))[1]
+
+        def ran(executable, call):
+            out = jax.block_until_ready(called(executable, call))
+            run_of(executable).set()
+            return out
+
+        def late(step, *given, **named):
+            if threading.current_thread() is not threading.main_thread():
+                assert run_of(step).wait(timeout=120), "the step a packaging waits on never ran"
+            return packaged(step, *given, **named)
+
+        communicators.called, kept_steps.packaged = ran, late
     trainer = Trainer(
         LMObjective(model, seq_len=32), optax.adam(args.rate), key=jax.random.key(0),
         accumulation=args.accumulation, mesh=MeshSpec(diloco=2) if args.diloco else MeshSpec(),
@@ -104,4 +138,6 @@ if __name__ == "__main__":
     parser.add_argument("--phased", action="store_true")
     parser.add_argument("--diloco", action="store_true")
     parser.add_argument("--failing", choices=("get", "replace", "first"))
+    parser.add_argument("--sorted", action="store_true")
+    parser.add_argument("--slow-keep", action="store_true")
     serve_mode(MODES, parser.parse_args())

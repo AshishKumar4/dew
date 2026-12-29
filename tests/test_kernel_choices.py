@@ -3,7 +3,11 @@ kernels that op's selectors serve and a site's own kernels, so a command line of
 other (api03), and a block naming them runs them."""
 
 import dataclasses
+import gc
+import threading
 import typing
+import weakref
+from concurrent import futures
 
 import pytest
 
@@ -212,6 +216,86 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
     assert compiled_by_xla.kernel == "mosaic"
 
 
+def _asked_kernel(asked: list[str], *needs: tuple[str, bool, str]):
+    """An op of one kernel, whose requirements each note in `asked` that they were asked, in order, and hold
+    or not as `needs` states them: their code, whether they hold, and their kind."""
+    from dew.nn.kernels import selection
+
+    def requirement(code: str, holds: bool, kind: str) -> "selection.Requirement[object]":
+        def asks(case: object) -> bool:
+            asked.append(code)
+            return holds
+
+        return selection.Requirement(code, asks, code, generation.INHERENT, kind)
+
+    return selection.Op(generation.Choice.GEMM_EPILOGUE, (
+        selection.Kernel("fused", tuple(requirement(*need) for need in needs), portable=True),))
+
+
+def test_reading_a_refusal_asks_each_requirement_after_the_first_once_and_lets_the_call_go():
+    """A forced kernel's refusals (`KernelRefused.refusals`) are its first, as the call met it, and those of
+    the requirements after it, asked as they are first read and never again: none before the first, whose
+    launches the call planned already, nor a measured preference, which forcing passes over. Once read, the
+    refusal holds the call no longer, nor does one that no requirement follows."""
+    from dew.nn.kernels import selection
+
+    class Call:
+        pass
+
+    def refused(*needs) -> "tuple[selection.KernelRefused, weakref.ref[Call], list[str]]":
+        asked: list[str] = []
+        call = Call()
+        with pytest.raises(selection.KernelRefused) as raised:
+            selection.decided(_asked_kernel(asked, *needs), call, "fused")
+        return raised.value.with_traceback(None), weakref.ref(call), asked
+
+    held, first = ("held", True, "capability"), ("first", False, "capability")
+    preferred = ("preferred", False, "measured")
+    refusal, call, asked = refused(held, first, preferred, ("later", False, "capability"), held)
+    assert asked == ["held", "first"]
+    for _ in range(2):
+        assert [each.code for each in refusal.refusals] == ["first", "later"]
+        assert asked == ["held", "first", "later", "held"]
+    gc.collect()
+    assert call() is None
+    last, call, asked = refused(held, first, preferred)
+    gc.collect()
+    assert call() is None
+    assert [each.code for each in last.refusals] == ["first"] and asked == ["held", "first"]
+
+
+def test_two_threads_read_one_refusal_at_once():
+    """Two threads reading a refusal neither has read yet, each held at its later requirement until the other
+    asks it too, each get every reason, asked of the refused call's own choices, and build what a call reads
+    once (`tuning.once_a_call`) for themselves, neither reading the other's."""
+    from dew.nn.kernels import selection, tuning
+
+    def held() -> None:
+        """What a table holds its builds for."""
+
+    both, turn = threading.Barrier(2), threading.Lock()
+    asking: list[int] = []
+    built: list[int] = []
+
+    def asks(case: object) -> bool:
+        both.wait(20)
+        with turn:
+            asking.append(threading.get_ident())
+            tuning.once_a_call(held, ("asked",), lambda: built.append(threading.get_ident()))
+        return generation.kernel_named(generation.Choice.RMS_NORM) != "xla"
+
+    first = selection.Requirement("first", lambda case: False, "first", generation.INHERENT)
+    norm = selection.Requirement("norm", asks, "the refused call's norm", generation.INHERENT)
+    op = selection.Op(generation.Choice.GEMM_EPILOGUE, (
+        selection.Kernel("fused", (first, norm), portable=True),))
+    with generation.chosen(rms_norm="xla"), pytest.raises(selection.KernelRefused) as raised:
+        selection.decided(op, "a call", "fused")
+    with futures.ThreadPoolExecutor(2) as readers:
+        read = [readers.submit(lambda: raised.value.refusals) for _ in range(2)]
+        assert [[each.code for each in reader.result(60)] for reader in read] == [["first", "norm"]] * 2
+    assert built == asking and len(set(built)) == 2
+
+
 def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gemm(monkeypatch):
     """A call placed on Rime's plugin in a process whose default backend is another reads its GPU's
     generation, as one on XLA's CUDA backend does; a GEMM's fused epilogue and prologue, which run in Rime's
@@ -232,8 +316,8 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
 
     with jax.default_device(RimeDevice()):
         assert generation.device_generation() == "sm100"
-        stored = fused_gemm.StoredConsumer(None, fused_gemm.StoredLaunch(
-            64, jnp.dtype(jnp.bfloat16), lambda: True, lambda: None, lambda: True))
+        stored = fused_gemm.StoredConsumer(planned=fused_gemm.StoredLaunch(
+            64, jnp.dtype(jnp.bfloat16), lambda: None, lambda: None, lambda: True))
         assert selection.decided(fused_gemm.EPILOGUE, stored).kernel == "fused"
         adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
         assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"

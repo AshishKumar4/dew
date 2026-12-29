@@ -1442,8 +1442,8 @@ _mx_projection = bind(
     Realization(_mx_value, kind=Surrogate()))
 
 
-def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret, rounded=None,
-                          kept=False, held: _Holds | None = None, *, dense: bool = False) -> _ChainValue:
+def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, rounded=None, kept=False,
+                          held: _Holds | None = None, *, dense: bool = False) -> _ChainValue:
     """`_scaled_chain_value` of a gated expert MLP's groups (`recipe_chain`'s `group_sizes`), whose
     up epilogue would store the hidden activation's scales transposed from each group's first row, which a
     dense call's stores take alone: the gate's and up's products one product of their matrices side by side
@@ -1502,8 +1502,8 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
 
     dense = not grouped
     if grouped or kept:
-        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
-                                     rounded, kept, held, dense=dense)
+        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, rounded, kept,
+                                     held, dense=dense)
     nv = recipe == "nvfp4"
     code = jnp.float4_e2m1fn if nv else jnp.float8_e4m3fn
     raw = x.codes if isinstance(x, MxFp8) else x
@@ -1989,10 +1989,10 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         # gathered the weight. Its quoted norm reads these same rows.
         source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
 
-        def consumed() -> bool:
+        def consumer() -> selection.Refusal | None:
             # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
             with generation.probing():
-                return norm_swiglu.consumes_supplied_total(
+                return norm_swiglu.supplied_total_refused(
                     norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
                     fp32_statistics=True, dynamic_epsilon=norm.dynamic_epsilon)
 
@@ -2001,10 +2001,10 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         # Every reason the stage does not apply is its selector's (`fused_gemm.EPILOGUE`): one a call names
         # fused raises there, never falling back to the ordinary projection.
         planned = fused_gemm.StoredLaunch(
-            weight.shape[-1], dtype, consumed,
+            weight.shape[-1], dtype, consumer,
             functools.partial(gemm_route.stored_launch, inputs, weight, original, after, outputs, **call),
             functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call))
-        return fused_gemm.stage_route(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(None, planned))
+        return selection.decided(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(planned=planned))
 
     route = _cache.holding(_SQUARES, key, priced, DECISIONS_HELD)
     if route.kernel != 'fused':

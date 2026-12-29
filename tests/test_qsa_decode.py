@@ -142,7 +142,7 @@ def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots, turn, inde
                      jnp.take_along_axis(starts, jnp.clip(first - 1, 0, total - 1), axis=1))
     closing = closed_windows_compact(spec, slots, at)
     raw = jnp.take_along_axis(keys, window_slots(spec, closing)[..., None], axis=1)
-    written = window_keys(indexer, window_means(spec, raw.reshape(*closing.shape, ratio, -1)), closing, turn)
+    written = window_keys(indexer, window_means(raw.reshape(*closing.shape, ratio, -1)), closing, turn)
     entries = jnp.where(closing >= 0, closing // ratio, -1)
     return (write_cache(blocks, written, entries), write_cache(firsts, closing, entries),
             write_cache(starts, at, slots), at)

@@ -1490,6 +1490,24 @@ def meshless(mesh: jax.sharding.Mesh | None = None) -> Iterator[None]:
         mesh_lib.abstract_mesh_context_manager.set_local(abstract)
 
 
+def meshes_again() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """The meshes in context here, JAX's concrete one (whose devices a target's facts are read from) and its
+    abstract one, and the axes bound (a shard_map's body's), as a block that stands them again later, alone
+    (`meshless`), whatever stands around it: thread states apart from the settings `dew._cache.carried`
+    holds."""
+    concrete, abstract = mesh_lib.get_concrete_mesh(), jax.sharding.get_abstract_mesh()
+    axes = jax_core.get_axis_env()
+
+    @contextlib.contextmanager
+    def again() -> Iterator[None]:
+        with meshless(None if concrete.empty else concrete), jax.sharding.use_abstract_mesh(abstract):
+            # `meshless` puts back the axes that stood around it.
+            jax_core.axis_env_state.set_local(axes)
+            yield
+
+    return again
+
+
 @contextlib.contextmanager
 def on_host() -> Iterator[None]:
     """Compile-time evaluation on this host, no mesh in context (`meshless`): a step traced under its

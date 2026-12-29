@@ -22,8 +22,8 @@ from dew.inference.banks import spread
 from dew.lora import LoRA
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_stack import LAYER_ROWS, Loop, rowed
-from dew.nn.backbones.layer_names import StoredRow, group_layers, holds_banks
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.layer_names import LAYER_ROWS, StoredRow, group_layers, holds_banks, rowed
 from dew.nn.cross_pass import CrossPass
 from dew.nn.host_memory import BankRow
 from dew.nn.kernels import generation

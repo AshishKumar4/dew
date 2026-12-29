@@ -253,27 +253,24 @@ def _output_statistics(producer: nn.Module, norm: nn.Module, rows, *, direct: bo
     """Request a sum of squares across a sublayer's edge into its output norm, which takes them where the edge
     is `direct` (nothing changes the rows between), the producer returns its projection's rows unchanged and
     the norm reads their sums. Whether its launch stores them is the stage selector's (`fused_gemm.EPILOGUE`),
-    which refuses a stage named fused where it cannot, told here of an edge of another form. Capturing or
-    modifying either module must see its original array, which the edge then keeps, the norm's parameters
-    unread. A block being created runs no launch to choose."""
+    which refuses a stage named fused where it cannot, told here of an edge of another form; unnamed, one
+    reads nothing more. Capturing or modifying either module must see its original array, which the edge then
+    keeps, the norm's parameters unread. A block being created runs no launch to choose."""
     from ..dense import intercepting, observed
     from ..kernels import fused_gemm
-    from ..kernels.generation import INHERENT
-    from ..kernels.selection import Refusal
+    from ..kernels.generation import Choice, kernel_named
+    from ..kernels.selection import selected
 
     if producer.is_initializing():
         return {}
-    if not (direct and isinstance(producer, WritesSquares) and producer.writes_squares):
-        form = Refusal('producer', "the norm after the sublayer reads no projection's own rows", row=INHERENT)
-    elif not (isinstance(norm, ReadsSquares) and norm.reads_squares):
-        form = Refusal('consumer', "the norm after the projection takes no sum of squares in place of its "
-                       "rows", row=INHERENT)
-    elif any(intercepting(module) or observed(module) for module in (producer, norm)):
-        form = Refusal('observed', "a captured or intercepted projection or norm reads its original arrays",
-                       row=INHERENT)
-    else:
-        return {"_squares": norm.square_read(rows)}
-    fused_gemm.form_refused(form)
+    own = direct and isinstance(producer, WritesSquares) and producer.writes_squares
+    read = norm.square_read if isinstance(norm, ReadsSquares) and norm.reads_squares else None
+    if (not own or read is None) and kernel_named(Choice.GEMM_EPILOGUE) != 'fused':
+        return {}
+    kept = any(intercepting(module) or observed(module) for module in (producer, norm))
+    if own and read is not None and not kept:
+        return {"_squares": read(rows)}
+    selected(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(own, read is not None, kept))
     return {}
 
 
