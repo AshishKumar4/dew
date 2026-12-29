@@ -568,6 +568,11 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+ADMITTED_STATES: set[int] = set()
+"""The places of those (`FACT_STATES`) a run's execution admits rather than its model means: a server's
+steps' room (`WORKSPACE`), carried to another thread as any context is (`carried`), never to a rule JAX
+traces later (`captured`), which reads the room its own execution admits."""
+
 
 @traced_fact
 def context_value(label: str):
@@ -615,9 +620,13 @@ def fact_contexts() -> tuple:
     return tuple(context for context in _CONTEXTS if STATE_INDEX[context] in FACT_STATES)
 
 
-def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
-    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
-    return FactContext(_context(default_value, priced=priced))
+def _fact_context(default_value=None, *, priced: bool = True, admitted: bool = False) -> FactContext:
+    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`); `admitted`, one
+    a run's execution admits (`ADMITTED_STATES`)."""
+    held = FactContext(_context(default_value, priced=priced))
+    if admitted:
+        ADMITTED_STATES.add(STATE_INDEX[held.context])
+    return held
 
 
 def _registered(context, *, priced: bool, portable: bool = True) -> None:
@@ -1114,10 +1123,14 @@ def captured() -> Carried:
     `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
     facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals, the tables a run's
     entry binds): a trace held around the capture holds where each answers as it did, and is traced again,
-    capturing its own, where one answers otherwise."""
-    for at in FACT_STATES:
+    capturing its own, where one answers otherwise. A context the run's execution admits (`ADMITTED_STATES`:
+    a server's steps' room) is neither read nor carried here: the rule reads what its own execution admits,
+    a decision of which its reader records (`dew.nn.qsa._passes_held`)."""
+    for at in FACT_STATES - ADMITTED_STATES:
         context_value(STATE_LABELS[at])
-    return carried()
+    whole = carried()
+    admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
+    return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes)
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
@@ -1420,14 +1433,16 @@ read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): 
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
-WORKSPACE = _fact_context(None, priced=False)
+WORKSPACE = _fact_context(None, priced=False, admitted=True)
 """The bytes one device holds for a program's temporaries as its caller admits it: a server's steps' room,
 what its devices hold as stated beside its weights and state (`dew.inference.serving_room.steps_room`,
 agreed among its processes), the same at every start, since a JAX trace cache keys on it (a user context:
 a value that changes with each start's live spare traced a restarted server's steps again); None
 where a call runs on its own, which sizes its scratch by its device's memory beside its own operands
-(`dew.nn.qsa`'s ranking passes). Read through a fact of its value (`FactContext`), so a program reading none
-of it holds under every value; registered after `STAGE_SITES` so existing labels never shift."""
+(`dew.nn.qsa`'s ranking passes). Read through the decisions its readers make of it
+(`dew.nn.qsa._passes_held`), so a program reading none of it holds under every value; an execution's
+admission (`ADMITTED_STATES`), which no rule JAX traces later carries; registered after `STAGE_SITES` so
+existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

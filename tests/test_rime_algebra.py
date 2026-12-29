@@ -320,7 +320,7 @@ def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
 def test_a_take_from_an_input_is_priced_by_what_it_takes_not_the_whole(taking):
     """XLA's work around a launch (`pricing.segments_priced`) taking 8 rows of 256 from an input, as a paged
     pool's pages are gathered through its table, or a dynamic slice of them: priced by the rows it takes and
-    its indices (`pricing._read_bytes`), alike from an input of 1,024 rows and one of a million, never the
+    its indices (`pricing._leaf_reads`), alike from an input of 1,024 rows and one of a million, never the
     input whole, nor unpriced."""
     from dew.nn.kernels import launches
 
