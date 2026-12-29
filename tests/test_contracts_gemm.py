@@ -2008,8 +2008,7 @@ def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
     def single_wide(a, m):
-        return gemm.gemm(a, WideCopy(m, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
-                         interpret_on_cpu=True)
+        return gemm.gemm(a, WideCopy(m, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16)
 
     # Unread all-zero `master` still multiplies `w1` in forward/d_x and produces exact `f32` `d_master`.
     out_w, pull_w = jax.vjp(single_wide, x, unread)
@@ -2030,8 +2029,7 @@ def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
 
     def paired_wide(a, m1, m2):
         return gemm.gemm(a, WideCopy(m1, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
-                         out_dtypes=(jnp.bfloat16, jnp.bfloat16), paired=WideCopy(m2, w2),
-                         interpret_on_cpu=True)
+                         out_dtypes=(jnp.bfloat16, jnp.bfloat16), paired=WideCopy(m2, w2))
 
     _, pull_p = jax.vjp(paired_wide, x, unread, unread)
     dx_p, dm1_p, dm2_p = pull_p((ct, ct))
@@ -2077,11 +2075,27 @@ def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
             d_a, next_carry = derivatives.with_gradients_formed(d_a, next_carry)
         return d_a, next_carry
 
+    from dew.nn.copies import wide_read, wide_reads
+
+    st_w_s = jax.ShapeDtypeStruct((2, 1, 128, 128), jnp.bfloat16)
+
+    def stacked_step(a, copy_w, sz, back):
+        def proj(tok, master):
+            with wide_reads():
+                return gemm.gemm(tok, wide_read(master, copy_w), sz, compute=jnp.bfloat16,
+                                 out_dtype=jnp.bfloat16, layer=jnp.int32(0))
+
+        _, pull = jax.vjp(proj, a, jnp.zeros(copy_w.shape, jnp.float32))
+        return pull(back)
+
     with (generation.assumed("sm103"), jax.default_device(b300),
-          generation.chosen(grouped_matmul="rime")):
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
         deferred_low = jax.jit(functools.partial(accum_step, defer=True)).lower(x_s, w_s, sz_s, m_s, ct_s)
         default_low = jax.jit(functools.partial(accum_step, defer=False)).lower(x_s, w_s, sz_s, m_s, ct_s)
+        stacked_low = jax.jit(stacked_step).lower(x_s, st_w_s, sz_s, ct_s)
     deferred_tgmm = _tgmm_output_and_users(deferred_low)
     default_tgmm = _tgmm_output_and_users(default_low)
+    stacked_tgmm = _tgmm_output_and_users(stacked_low)
     assert deferred_tgmm == [("f32", ("stablehlo.add",))], deferred_tgmm
     assert default_tgmm == [("f32", ("stablehlo.optimization_barrier",))], default_tgmm
+    assert stacked_tgmm == [("f32", ("stablehlo.optimization_barrier",))], stacked_tgmm

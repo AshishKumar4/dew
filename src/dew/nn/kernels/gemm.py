@@ -49,7 +49,7 @@ from dew import _cache
 from dew._facts import Held
 from dew._rime.composites import packing as _rime_packing
 from dew.nn import float_bits
-from dew.nn.copies import WideCopy
+from dew.nn.copies import WideCopy, wide_copy_of
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradients_formed, zero_cotangent
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
@@ -174,8 +174,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | NvFp4 | TernaryWeights | Bf
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
-    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
-    rhs, paired, beside, weight_copies = _unpack_wide_copies(rhs, paired, beside)
+    rhs, paired, beside, group_sizes, first, weight_copies = _grouped_matrices(
+        lhs, rhs, paired, beside, group_sizes, layer, groups_read=groups_read)
     rows_n = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
     before, prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes = hook_sides.lifted(
         (before, prologue_arrays, prologue_axes), (after, epilogue_arrays, epilogue_axes),
@@ -301,8 +301,14 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
 
-def _unpack_wide_copies(rhs, paired, beside: tuple) -> tuple:
-    """Split any `WideCopy(master, copy)` matrices into differentiable masters and stopped compute copies."""
+def _grouped_matrices(lhs, rhs, paired, beside: tuple, group_sizes, layer, *, groups_read: bool) -> tuple:
+    """Resolve `WideCopy`/`wide_read` pairs before grouped normalization so shared-bank slicing preserves
+    both leaves, normalize into grouped form, and unpack masters beside stopped narrow copies."""
+    rhs = wide_copy_of(rhs) or rhs
+    paired = None if paired is None else (wide_copy_of(paired) or paired)
+    beside = tuple(wide_copy_of(matrix) or matrix for matrix in beside)
+    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
+
     def split(matrix):
         if isinstance(matrix, WideCopy):
             return matrix.master, jax.lax.stop_gradient(matrix.copy)
@@ -311,7 +317,7 @@ def _unpack_wide_copies(rhs, paired, beside: tuple) -> tuple:
     rhs, rhs_narrow = split(rhs)
     paired, paired_narrow = split(paired)
     beside_pairs = tuple(split(matrix) for matrix in beside)
-    return (rhs, paired, tuple(matrix for matrix, _ in beside_pairs),
+    return (rhs, paired, tuple(matrix for matrix, _ in beside_pairs), group_sizes, first,
             (rhs_narrow, paired_narrow, *(narrow for _, narrow in beside_pairs)))
 
 
