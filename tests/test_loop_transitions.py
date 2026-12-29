@@ -415,14 +415,14 @@ def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time(
                     "a streamed loop's refined estimate", seeds=SEEDS, truth_fn=queried(float64_twin(looped)))
 
 
-def _attentions(*, wrapped: bool) -> CausalTransformer:
+def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
     """An 8-layer attention decoder looped over layers 2 to 6 by `RULE`, every other layer's attention a
-    parallel layer's branch where `wrapped` (Falcon-H1's form), beside a delta net whose output it scales by
-    zero, its attention's by one."""
-    delta = GatedDeltaNetMixer(linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8,
-                               linear_value_head_dim=8)
+    parallel layer's branch where `wrapped` (Falcon-H1's form), beside a delta net, or a second attention
+    (`beside`), whose output it scales by zero, its attention's by one."""
+    other = (GatedDeltaNetMixer(linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8,
+                                linear_value_head_dim=8) if beside == "delta" else AttentionMixer())
     branch = ParallelMixer(branches=(ParallelBranch("attention", AttentionMixer(), 1.0, 1.0),
-                                     ParallelBranch("delta", delta, 1.0, 0.0)))
+                                     ParallelBranch(beside, other, 1.0, 0.0)))
     return CausalTransformer(
         vocab_size=VOCAB, num_layers=8, emb_features=16, num_heads=2, num_kv_heads=1, head_dim=8,
         mlp_features=32, max_seq_len=16, layer_types=("direct", "branch") * 4,
@@ -432,19 +432,27 @@ def _attentions(*, wrapped: bool) -> CausalTransformer:
         dtype=jnp.float32)
 
 
-def test_write_control_reaches_a_parallel_layers_attention_branch():
+@pytest.mark.parametrize("beside", ["delta", "attention2"])
+def test_write_control_reaches_a_parallel_layers_attention_branch(beside):
     """Write control reaches an attention that is a parallel layer's branch as it reaches one that is a
-    layer's own mixer (`pass_rules.write_control_shape`): a loop of both, its write control and transitions
-    drawn nonzero, computes what the loop of direct attentions computes with the same attention leaves, its
-    logits and their gradients (row 20730's review: a branch's attention ran uncontrolled)."""
-    plain, wrapped = _attentions(wrapped=False), _attentions(wrapped=True)
+    layer's own mixer (`pass_rules.write_sites`): a loop of both, its write control and transitions drawn
+    nonzero, computes what the loop of direct attentions computes with the same attention leaves, its
+    logits and their gradients (row 20730's review: a branch's attention ran uncontrolled). Beside a second
+    attention, each branch is a site of its own (`loop_write_{layer}_{branch}`), its prior its own writes:
+    the first branch's controller and writes are what the direct attention's are, whatever the second's."""
+    plain, wrapped = _attentions(wrapped=False), _attentions(wrapped=True, beside=beside)
     init = jax.jit(lambda key, ids: nn.unbox(wrapped.init(key, ids, train=False)))
+    controller = "" if beside == "delta" else "_attention"
 
     def unwrapped(params):
-        # The branch layers' attention leaves as a direct attention holds them.
-        return {name: ({**tree, "self_attn": tree["self_attn"]["attention"]}
+        # The branch layers' attention leaves, and their branch's controller, as a direct attention holds
+        # them; the second attention's own aside.
+        held = {name: ({**tree, "self_attn": tree["self_attn"]["attention"]}
                        if name.startswith("layers_") and int(name.split("_")[1]) % 2 else tree)
-                for name, tree in params.items()}
+                for name, tree in params.items()
+                if not (name.startswith("loop_write_") and name.endswith(f"_{beside}"))}
+        return {(name.removesuffix(controller) if name.startswith("loop_write_") else name): tree
+                for name, tree in held.items()}
 
     def draw(seed):
         ids = _tokens(seed)
@@ -458,11 +466,11 @@ def test_write_control_reaches_a_parallel_layers_attention_branch():
                                loop_passes=jnp.int32(PASSES))
         return _differentiated(logits)
 
-    # The delta branch, scaled by zero, trains no leaf: its gradients are exact zeros in every program, which
-    # no terms size (`terms=False`, whose float64 trace of the looped stack the gate would run otherwise).
+    # The branch beside, scaled by zero, trains no leaf: its gradients are exact zeros in every program,
+    # which no terms size (`terms=False`, whose float64 trace of the looped stack the gate would run else).
     assert_as_exact(trained(wrapped), dew_path(trained(plain, unwrapped)), draw,
-                    "write control through a parallel layer's attention branch", seeds=TRAINED_SEEDS,
-                    truth_fn=trained(float64_twin(plain), unwrapped), terms=False)
+                    f"write control through a parallel layer's attention branch beside {beside}",
+                    seeds=TRAINED_SEEDS, truth_fn=trained(float64_twin(plain), unwrapped), terms=False)
 
 
 def test_a_transitioned_loop_reads_packed_documents_as_it_reads_them_apart():
@@ -547,6 +555,23 @@ def test_muon_steps_the_write_and_transition_matrices_and_adamw_their_vectors():
         assert (numbers[path] is None) == (path[-1] in ("b_beta", "b_gate_1", "b_gate_out", "s_logit")), path
     for name in ("proj", "scale_out", "shift_out"):
         assert numbers[("loop_transition", name)] is not None, name
+
+
+def test_a_refined_querys_count_holds_its_write_control_at_each_knot_it_contracts():
+    """A refined query's count holds its write control's products once for a pass's or a scalar time, one
+    mixture of its knots' tables, and once a knot at a token's own time (`token_time`, a numbered pack's),
+    which contracts every knot's table a token apart (`pass_rules.weighed_rows`): the count with write
+    control less the count without it is, at a token's own time, as many of the first as the reads' rows."""
+    rule = dataclasses.replace(RULE, read_at=dataclasses.replace(RULE.read_at, knots=8))
+    lengths = np.full((ROWS,), LENGTH)
+
+    def control(*, token_time: bool) -> float:
+        counted = [_hybrid(dataclasses.replace(LOOP, rule=dataclasses.replace(rule, write_control=write)))
+                   .refined_flops(lengths, token_time=token_time) for write in (True, False)]
+        return counted[0] - counted[1]
+
+    once, every = control(token_time=False), control(token_time=True)
+    assert once > 0 and every == rule.read_at.rows * once, (once, every, rule.read_at.rows)
 
 
 def test_a_pass_transition_reads_bfloat16_inputs_in_float32():
@@ -757,7 +782,8 @@ def test_grouped_expert_lora_adapts_a_sources_fused_expert_banks(fixture, tmp_pa
 def test_grouped_expert_lora_reloads_a_source_writing_each_expert_apart(tmp_path: Path):
     """A source writing each expert apart (Qwen3-MoE's `experts.{e}.gate_proj`) saves grouped expert LoRA as
     each expert's copy of its group's pair and loads it back as it was, as a spec of its groups does; a spec
-    of no groups refuses it, and so does a file whose experts of one group write two pairs. A spec of groups
+    of no groups refuses it, and so does a file whose experts of one group write two pairs, over the base's
+    variables or their shapes alike (its tensors its own either way). A spec of groups
     refuses a file adapting no expert bank, as does a file whose config states groups over none (row 20730's
     review: the last expert written bound its group's pair, and a spec or a config of groups took a file it
     did not describe)."""
@@ -782,8 +808,11 @@ def test_grouped_expert_lora_reloads_a_source_writing_each_expert_apart(tmp_path
     name = next(name for name in weights if ".experts.1.gate_proj.lora_A" in name)
     weights[name] = weights[name] + 1
     save_file(weights, tmp_path / PEFT_WEIGHTS)
-    with pytest.raises(ValueError):
-        LoRA.load(source.model, source.variables, tmp_path, layouts=source.layouts)
+    # Over the base's variables and over their shapes alike: the file's tensors are its own either way.
+    abstract = jax.eval_shape(lambda: source.variables)
+    for base in (source.variables, abstract):
+        with pytest.raises(ValueError):
+            LoRA.load(source.model, base, tmp_path, layouts=source.layouts)
 
     attention = LoRA(rank=2, modules=("q_proj",), alpha=4.0)
     plain = tmp_path / "attention"
@@ -795,6 +824,50 @@ def test_grouped_expert_lora_reloads_a_source_writing_each_expert_apart(tmp_path
     (plain / PEFT_CONFIG).write_text(json.dumps({**config, "expert_groups": 2}))
     with pytest.raises(ValueError):
         LoRA.load(source.model, source.variables, plain, layouts=source.layouts)
+
+
+def test_an_adapter_set_of_grouped_expert_lora_holds_a_factor_a_group_and_runs_each_rows_adapter():
+    """A set of grouped expert LoRA adapters of one group and of two over a bank of four experts
+    (`AdapterSet.of`) holds each bank's factors a group of their finest shared grouping, two, never one an
+    expert (row 20730's review: a 256-expert bank of two groups held each factor 128 times), and each row
+    computes what its own adapter computes alone, the base's row the base's (check 1)."""
+    from dew.lora import FACTORS, AdapterSet
+
+    source = PretrainedDecoder.load(HF / "qwen3-moe-tiny", dtype=jnp.float32, param_dtype=jnp.float32)
+    modules = ("gate_proj", "up_proj", "down_proj")
+    adapters = {f"{groups}": source.adapt(LoRA(rank=2, modules=modules, alpha=4.0, expert_groups=groups),
+                                          key=jax.random.key(400 + groups)).adapter for groups in (1, 2)}
+    drawn = {name: dataclasses.replace(adapter, variables=_drawn_factors(adapter.variables,
+                                                                         jax.random.key(410 + int(name))))
+             for name, adapter in adapters.items()}
+    held = AdapterSet.of(drawn)
+    shapes = {path: np.shape(leaf) for path, leaf in leaves_by_path(held.variables["params"]).items()}
+    banks = {shape[-4] for path, shape in shapes.items()
+             if path[-1] in FACTORS and len(shape) >= 4 and shape[-3] == len(drawn) + 1}
+    assert banks == {2}, banks
+    rows = jnp.asarray([0, 1, -1])
+
+    def draw(seed):
+        ids = jax.random.randint(jax.random.key(seed), (3, 6), 0, source.model.vocab_size)
+        return held.variables, *(adapter.variables for adapter in drawn.values()), source.variables, ids
+
+    def served(model):
+        def run(set_variables, *own):
+            return model.apply(set_variables, own[-1], adapters=rows)
+        return jax.jit(run)
+
+    def apart(models):
+        def run(set_variables, *own):
+            *alone, base, ids = own
+            outputs = [model.apply(variables, ids[row:row + 1]) for row, (model, variables) in
+                       enumerate(zip(models[:-1], alone, strict=True))]
+            return jnp.concatenate([*outputs, models[-1].apply(base, ids[-1:])], axis=0)
+        return jax.jit(run)
+
+    models = [adapter.model for adapter in drawn.values()] + [source.model]
+    assert_as_exact(served(held.model), dew_path(apart(models)), draw,
+                    "an adapter set of grouped expert LoRA, a row each adapter's", seeds=SEEDS,
+                    truth_fn=apart([float64_twin(model) for model in models]))
 
 
 def test_plain_lora_names_no_routed_expert_of_a_fused_bank():
@@ -890,7 +963,7 @@ def test_write_control_over_explicit_tensor_parallel_heads_is_its_one_device_cal
     heads, whole = NamedSharding(mesh, P(None, None, "tensor", None)), NamedSharding(mesh, P())
 
     def written(context, prior, tables, weights):
-        return control_attention_write(context, WriteSlot(prior, tables, weights, 1e-6))[0]
+        return control_attention_write(context, WriteSlot((prior,), (tables,), weights), None)[0]
 
     stepped = jax.jit(with_gradients(written))
 

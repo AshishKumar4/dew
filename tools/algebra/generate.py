@@ -554,7 +554,6 @@ class _TangentCase:
     def chosen(self, policy: str, target: str, label: str) -> tuple[error.Candidate, jcore.Jaxpr]:
         """The candidate chosen for `policy` and `target`, judged beside its transpose (reverse mode's
         accuracy is the rule's too), in range strictly or, failing that, excused; and its live program."""
-        from dew import algebra
         from dew.nn.derived import tangents
 
         checked = admits(self.pulled, self.pulled_cases, label,
@@ -589,7 +588,7 @@ class _TangentCase:
         # The strict and excused checks use the same traced candidates, prices and transpose rules.
         with _generating(policy, target), self.standing(policy, self.function), jax.enable_x64(new_val=wide):
             proposals = error.proposed(
-                self.whole, self.operands, saturation=algebra.SATURATION, equal=self.equal,
+                self.whole, self.operands, equal=self.equal,
                 linear=range(len(self.primals), 2 * len(self.primals)),
                 laws=unit_norm.laws(self.form.meaning, self.primals), variants=TANGENT_VARIANTS)
 
