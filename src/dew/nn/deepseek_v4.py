@@ -958,7 +958,8 @@ class DeepseekV4Attention(FakeQuantizing):
         grouped = jnp.moveaxis(joined.reshape(batch, length, self.o_groups, -1), 2, 0)
         mixed = jnp.moveaxis(self.o_a_proj(grouped), 0, 2)
         if kv_store is not None and WRITE_CONTROL_KEY in kv_store:
-            mixed, kv_store[WRITE_CONTROL_KEY] = control_attention_write(mixed, kv_store[WRITE_CONTROL_KEY])
+            mixed, kv_store[WRITE_CONTROL_KEY] = control_attention_write(mixed, kv_store[WRITE_CONTROL_KEY],
+                                                                         self.name)
         return checkpoint_name(self.o_b_proj(mixed.reshape(batch, length, -1)), Residual.O_PROJ)
 
     @property

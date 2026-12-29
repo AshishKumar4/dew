@@ -405,14 +405,14 @@ def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time(
                     "a streamed loop's refined estimate", seeds=SEEDS, truth_fn=queried(float64_twin(looped)))
 
 
-def _attentions(*, wrapped: bool) -> CausalTransformer:
+def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
     """An 8-layer attention decoder looped over layers 2 to 6 by `RULE`, every other layer's attention a
-    parallel layer's branch where `wrapped` (Falcon-H1's form), beside a delta net whose output it scales by
-    zero, its attention's by one."""
-    delta = GatedDeltaNetMixer(linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8,
-                               linear_value_head_dim=8)
+    parallel layer's branch where `wrapped` (Falcon-H1's form), beside a delta net, or a second attention
+    (`beside`), whose output it scales by zero, its attention's by one."""
+    other = (GatedDeltaNetMixer(linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8,
+                                linear_value_head_dim=8) if beside == "delta" else AttentionMixer())
     branch = ParallelMixer(branches=(ParallelBranch("attention", AttentionMixer(), 1.0, 1.0),
-                                     ParallelBranch("delta", delta, 1.0, 0.0)))
+                                     ParallelBranch(beside, other, 1.0, 0.0)))
     return CausalTransformer(
         vocab_size=VOCAB, num_layers=8, emb_features=16, num_heads=2, num_kv_heads=1, head_dim=8,
         mlp_features=32, max_seq_len=16, layer_types=("direct", "branch") * 4,
@@ -422,19 +422,27 @@ def _attentions(*, wrapped: bool) -> CausalTransformer:
         dtype=jnp.float32)
 
 
-def test_write_control_reaches_a_parallel_layers_attention_branch():
+@pytest.mark.parametrize("beside", ["delta", "attention2"])
+def test_write_control_reaches_a_parallel_layers_attention_branch(beside):
     """Write control reaches an attention that is a parallel layer's branch as it reaches one that is a
-    layer's own mixer (`pass_rules.write_control_shape`): a loop of both, its write control and transitions
-    drawn nonzero, computes what the loop of direct attentions computes with the same attention leaves, its
-    logits and their gradients (row 20730's review: a branch's attention ran uncontrolled)."""
-    plain, wrapped = _attentions(wrapped=False), _attentions(wrapped=True)
+    layer's own mixer (`pass_rules.write_sites`): a loop of both, its write control and transitions drawn
+    nonzero, computes what the loop of direct attentions computes with the same attention leaves, its
+    logits and their gradients (row 20730's review: a branch's attention ran uncontrolled). Beside a second
+    attention, each branch is a site of its own (`loop_write_{layer}_{branch}`), its prior its own writes:
+    the first branch's controller and writes are what the direct attention's are, whatever the second's."""
+    plain, wrapped = _attentions(wrapped=False), _attentions(wrapped=True, beside=beside)
     init = jax.jit(lambda key, ids: nn.unbox(wrapped.init(key, ids, train=False)))
+    controller = "" if beside == "delta" else "_attention"
 
     def unwrapped(params):
-        # The branch layers' attention leaves as a direct attention holds them.
-        return {name: ({**tree, "self_attn": tree["self_attn"]["attention"]}
+        # The branch layers' attention leaves, and their branch's controller, as a direct attention holds
+        # them; the second attention's own aside.
+        held = {name: ({**tree, "self_attn": tree["self_attn"]["attention"]}
                        if name.startswith("layers_") and int(name.split("_")[1]) % 2 else tree)
-                for name, tree in params.items()}
+                for name, tree in params.items()
+                if not (name.startswith("loop_write_") and name.endswith(f"_{beside}"))}
+        return {(name.removesuffix(controller) if name.startswith("loop_write_") else name): tree
+                for name, tree in held.items()}
 
     def draw(seed):
         ids = _tokens(seed)
@@ -448,11 +456,11 @@ def test_write_control_reaches_a_parallel_layers_attention_branch():
                                loop_passes=jnp.int32(PASSES))
         return _differentiated(logits)
 
-    # The delta branch, scaled by zero, trains no leaf: its gradients are exact zeros in every program, which
-    # no terms size (`terms=False`, whose float64 trace of the looped stack the gate would run otherwise).
+    # The branch beside, scaled by zero, trains no leaf: its gradients are exact zeros in every program,
+    # which no terms size (`terms=False`, whose float64 trace of the looped stack the gate would run else).
     assert_as_exact(trained(wrapped), dew_path(trained(plain, unwrapped)), draw,
-                    "write control through a parallel layer's attention branch", seeds=TRAINED_SEEDS,
-                    truth_fn=trained(float64_twin(plain), unwrapped), terms=False)
+                    f"write control through a parallel layer's attention branch beside {beside}",
+                    seeds=TRAINED_SEEDS, truth_fn=trained(float64_twin(plain), unwrapped), terms=False)
 
 
 def test_a_transitioned_loop_reads_packed_documents_as_it_reads_them_apart():
