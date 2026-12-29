@@ -181,20 +181,19 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     `mask`, `bias`, its queries' and keys' `prologues` (two `hooks.Hook`s or None, whose sides a route
     taking none applies beside them) and its visibility `ids` in their order, as an Explicit mesh may have
     typed them: the sequence axis off each (`mesh.sequence_whole`); where queries' and keys' positions share
-    an axis besides, which their logits would hold twice, that axis off theirs, each device still taking its
-    own queries' rows over the axes they alone split; then every operand read beside their positions placed
-    as they are: the values' positions on the keys' axes alone, a dense mask or bias as the logits, each
-    prologue's sides' positions as its operand's (`_sides_aligned`), a compact bias's terms by its own
+    an axis besides, which their logits would hold twice, that axis off the keys' alone, each device still
+    taking its own queries' rows over every axis they split; then every operand read beside their positions
+    placed as they are: the values' positions on the keys' axes alone, a dense mask or bias as the logits,
+    each prologue's sides' positions as its operand's (`_sides_aligned`), a compact bias's terms by its own
     statement of their positions (`PlacedBias`), and every id, read at queries and keys alike, with its
     positions whole, its rows and heads kept (`visibility_axes`)."""
     # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
     names = tuple(ids)
     query, key, value, mask, bias, prologues, held = sequence_whole(
         (query, key, value, mask, bias, prologues, tuple(ids.values())))
-    if shared := _token_axes(query) & _token_axes(key):
-        query, key = (_repartitioned(each, _positions_on(lambda axis: axis not in shared))
-                      for each in (query, key))
-    queries, keys = _token_axes(query), _token_axes(key)
+    queries = _token_axes(query)
+    key = _repartitioned(key, _positions_on(lambda axis: axis not in queries))
+    keys = _token_axes(key)
     value = _repartitioned(value, _positions_on(keys.__contains__))
     mask, bias = (_logits_aligned(each, queries, keys) for each in (mask, bias))
     prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
