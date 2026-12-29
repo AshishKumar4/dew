@@ -1509,15 +1509,15 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
             # scalar or a dtype's name is read as before (`_rebuilt`).
             return value
         return _rebuilt(declared, configured(value), dtypes=dtypes, name=name)
-    dtype, scalar = dtypes and name == "dtype", type(value) in (str, int, float)
-    if not (isinstance(value, (Mapping, list)) or scalar or dtype):
-        return value
-    named = parameters(member)[0]
-    if scalar and not dtype:
+    dtype = dtypes and name == "dtype"
+    if not dtype and isinstance(value, str | int | float) and not isinstance(value, bool | Enum):
         # A scalar is kept as given but where its parameter reads it as another member, as a field's own
         # annotation reads it (`_rebuilt`): an enum's member by its value, a duration by its text (row 21204).
-        spelled = _spelling(named, name, value)
+        spelled = _spelling(parameters(member)[0], name, value)
         return value if spelled is None else _rebuilt(spelled, value, dtypes=dtypes, name=name)
+    if not (isinstance(value, (Mapping, list)) or dtype):
+        return value
+    named = parameters(member)[0]
     return _rebuilt(parameter_type(named[name][1], name) if name in named else None, value, dtypes=dtypes,
                     name=name)
 
