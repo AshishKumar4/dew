@@ -828,7 +828,7 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
                 "mid_step": jnp.int32(2), "mid_time": jnp.float32(mid_time), "total_passes": jnp.int32(5)}
         captured = walks({k: (v,) for k, v in held.items()})
 
-        def query(site, anchor, bank, when):
+        def query(site, anchor, bank, when, _store):
             predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
             return bank._replace(point=predicted)
 
@@ -854,7 +854,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
     _, sown = root.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     ends = walks(sown)
 
-    def query(site, anchor, z, tau):
+    def query(site, anchor, z, tau, _store):
         return root.apply(variables, anchor, z, tau, condition.context, site=site, method="refined")
 
     time = jnp.asarray([0.5])

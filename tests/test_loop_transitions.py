@@ -395,24 +395,9 @@ def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time(
     forward laid its times over the streams, `[B, S, M]`, which no write broadcasts against)."""
     looped = _hybrid(dataclasses.replace(LOOP, router_deltas=False)).clone(mixture=None)
     draw = _active_draw(looped, 0x7E6)
-
-    def estimate(model):
-        def run(variables, ids):
-            walk = model.apply(variables, ids, train=False, loop_refining=0.25, mutable=[REFINEMENT])[1]
-            return walk[REFINEMENT]["estimate"][0]
-        return run
-
-    def queried(model):
-        def run(variables, ids):
-            ends = model.apply(variables, ids, train=False, mutable=[REFINEMENT])[1][REFINEMENT]
-            at = jnp.full(ids.shape, 0.25)
-            point = jax.tree.map(lambda first, last: refined_point(first, last, at), ends["first"][0],
-                                 ends["last"][0])
-            return bank_point(model.apply(variables, ends["anchor"][0], point, 0.25, ids, method="refined"))
-        return run
-
-    assert_as_exact(estimate(looped), dew_path(queried(looped)), lambda seed: draw(seed)[:2],
-                    "a streamed loop's refined estimate", seeds=SEEDS, truth_fn=queried(float64_twin(looped)))
+    assert_as_exact(refined_estimate(looped, 0.25), dew_path(refined_query(looped, 0.25)),
+                    lambda seed: draw(seed)[:2], "a streamed loop's refined estimate", seeds=SEEDS,
+                    truth_fn=refined_query(float64_twin(looped), 0.25))
 
 
 def _attentions(*, wrapped: bool) -> CausalTransformer:

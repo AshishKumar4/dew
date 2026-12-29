@@ -19,12 +19,15 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew.inference import RunProcessor, TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.looping import refined_point
 from dew.nn.diffusion_gemma import DiffusionGemma
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.mixers.mamba2 import Mamba2Mixer
 from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
 from dew.nn.mla import MLAMixer
+from dew.nn.pass_rules import bank_point
+from dew.nn.protocols import REFINEMENT
 from dew.sampling import Sampling
 
 TINY_DECODER = {"emb_features": 32, "num_layers": 2, "num_heads": 4, "mlp_features": 64, "max_seq_len": 16}
@@ -692,3 +695,26 @@ def saved_past_arguments(fn: Callable, *arguments) -> list:
     inputs = {id(value) for value in program.invars}
     saved = {id(value): value.aval for value in program.outvars if id(source(value)) not in inputs}
     return list(saved.values())
+
+
+def refined_estimate(model, tau: float):
+    """`model`'s forward's refined estimate at `tau` (`loop_refining`) of a call's variables and token ids,
+    as its walk sows it (`REFINEMENT`'s `estimate`)."""
+    def run(variables, ids):
+        walk = model.apply(variables, ids, train=False, loop_refining=tau, mutable=[REFINEMENT])[1]
+        return walk[REFINEMENT]["estimate"][0]
+    return run
+
+
+def refined_query(model, tau: float):
+    """`model`'s separate refined query at `tau` (`refined`) from the point between its walk's ends
+    (`refined_point`) of a call's variables and token ids, reading the publications its walk sowed where it
+    sowed any (`REFINEMENT`'s `store`): what a refinement term regresses."""
+    def run(variables, ids):
+        ends = model.apply(variables, ids, train=False, mutable=[REFINEMENT])[1][REFINEMENT]
+        point = jax.tree.map(lambda first, last: refined_point(first, last, jnp.full(ids.shape, tau)),
+                             ends["first"][0], ends["last"][0])
+        store = ends["store"][0] if "store" in ends else None
+        return bank_point(model.apply(variables, ends["anchor"][0], point, tau, ids, method="refined",
+                                      store=store))
+    return run

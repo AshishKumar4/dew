@@ -523,8 +523,8 @@ class Dense:
     tokens, or the speculative blocks they verify, and the prompts
     (`_mixed_forward`) where the model allows it (`mixed_refusal`); otherwise
     the prompts prefill in a forward of their own.
-    With `continuing` a prompt can prefill in pieces, which the mixed step
-    alone serves, each reading its row's earlier keys. `plan` draws each row's
+    With `continuing` a prompt can prefill in pieces, each reading its row's
+    earlier keys, in the mixed step or a forward of their own. `plan` draws each row's
     tokens a speculative block a step (`Speculative`), its prefill seeding the
     row's drafting state; None, a token a step. `prng` is the PRNG
     implementation of the rows' keys, the default as the rows were made: a
@@ -561,14 +561,19 @@ class Dense:
         """The resident carry with the admitted prompts prefilled into their rows, at the run's
         `progress` (`Server.progress`).
 
-        The prompts run over a fresh cache at their own bucket width, so the
+        Whole prompts run over a fresh cache at their own bucket width, so the
         prefill's attention reads only the prompt's keys, not the resident
         capacity's f32 scores. A row's slots past the prompt keep a former
-        occupant's keys, past the cursor the prefill sets.
+        occupant's keys, past the cursor the prefill sets. A piece that may go
+        on from earlier ones (`continuing`) runs over its row's slot of the
+        resident cache at its cursor (`_pieces_prefilled`), as the mixed step
+        runs it.
         """
         if admission.prefilled is None:
-            fresh, real = rows_prefilled(model, params, pad_id, admission, self.plan, self.prng, progress,
-                                         self.counted)
+            fresh, real = (
+                _pieces_prefilled(model, params, pad_id, self, admission, progress, state.decoder, None)
+                if self.continuing else rows_prefilled(model, params, pad_id, admission, self.plan, self.prng,
+                                                       progress, self.counted))
         else:
             left, real = admission.prefilled
             fresh = _rows_first(left, back=True)

@@ -41,7 +41,7 @@ def computing_parts(member: type | Callable[..., Configured], ours: Mapping[str,
     return mine, other
 
 
-def _added_defaults(member: type | Callable[..., Configured]) -> dict[str, object]:
+def _added_defaults(member: type | Callable[..., Configured]) -> Mapping[str, object]:
     """Each field of `member`'s record class added after records of it were written (`ADDED`), by name, at its
     default as a record writes it (`to_record`); none for a member of no record class."""
     held = record_class(member)

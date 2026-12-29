@@ -11,23 +11,21 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from jax.core import ShapedArray
-from model_support import attending, model_draw, with_logit_cotangent
+from model_support import attending, model_draw, refined_estimate, refined_query, with_logit_cotangent
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
 from test_loop import VOCAB, tiny
 
 from dew.layout import coordinates
 from dew.nn import attention
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.looping import refined_point
 from dew.nn.flops import attention_flops
 from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext, PassKV
 from dew.nn.mixers import pass_keys
 from dew.nn.mixers.attention import CausalSelfAttention
-from dew.nn.pass_rules import ResidualReads, TimeReads, bank_point
+from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.nn.programs import equations
-from dew.nn.protocols import REFINEMENT
 from dew.registry import mixers
 
 ROWS, LENGTH, FEATURES = 2, 12, 64
@@ -1003,25 +1001,11 @@ def test_a_loop_reading_its_first_passs_keys_answers_its_refined_query_as_its_wa
     regresses) answers it from the point between its walk's ends, reading the publications the walk sowed
     (`REFINEMENT`'s `store`): on par (check 1)."""
     looped = _looped(1, rule=ResidualReads(1, TimeReads(2)))
-
-    def estimate(model):
-        def run(variables, ids):
-            walk = model.apply(variables, ids, train=False, loop_refining=0.25, mutable=[REFINEMENT])[1]
-            return walk[REFINEMENT]["estimate"][0]
-        return jax.jit(run)
-
-    def queried(model):
-        def run(variables, ids):
-            ends = model.apply(variables, ids, train=False, mutable=[REFINEMENT])[1][REFINEMENT]
-            point = jax.tree.map(lambda first, last: refined_point(first, last, jnp.full(ids.shape, 0.25)),
-                                 ends["first"][0], ends["last"][0])
-            return bank_point(model.apply(variables, ends["anchor"][0], point, 0.25, ids, method="refined",
-                                          store=ends["store"][0]))
-        return jax.jit(run)
-
-    assert_as_exact(estimate(looped), dew_path(queried(looped)), model_draw(looped, (ROWS, LENGTH), VOCAB),
+    wide = looped.clone(dtype=jnp.float64)
+    assert_as_exact(jax.jit(refined_estimate(looped, 0.25)), dew_path(jax.jit(refined_query(looped, 0.25))),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB),
                     "a refined query over a loop's first pass's keys", seeds=FEWEST_SEEDS,
-                    truth_fn=queried(looped.clone(dtype=jnp.float64)))
+                    truth_fn=jax.jit(refined_query(wide, 0.25)))
 
 
 def test_a_loop_reading_its_first_passs_keys_is_refused_where_it_cannot():
