@@ -318,7 +318,7 @@ def _call_with_write(module, x, *, train, decode, kv_store, per_layer_input, att
     functionally via `WriteCarry` (since `lift_direct_transform` unflattens `kv_store` into a fresh dict)."""
     out = module(x, train=train, decode=decode, kv_store=kv_store, per_layer_input=per_layer_input,
                  attention_metadata=attention_metadata, prior_bank=prior_bank)
-    return WriteCarry(out, (kv_store.pop(WRITE_CONTROL_KEY),))
+    return WriteCarry(out, kv_store.pop(WRITE_CONTROL_KEY).written)
 
 
 def _span_operands(attention_metadata, store):

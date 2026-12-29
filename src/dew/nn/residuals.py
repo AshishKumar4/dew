@@ -201,6 +201,16 @@ def _one_destination(left: Residual, right: Residual) -> bool:
         left not in retained or _retained_together(left, right))
 
 
+def gate_up_apart() -> bool:
+    """Whether the rung a block traces under places a feed-forward's gate and up projections apart (one
+    retained where the other is not, or one on the device where the other is offloaded: `_one_destination`),
+    so a value holding both (a packed projection's) splits, each half named alone and placed as the rung
+    places it; one value keeps both names where the rung places them alike, or traces under none. Named once
+    under both, the value lay where its outer name's placement said, the other's ignored (a gate offloaded
+    beside its up saved stayed whole on the device)."""
+    return RECOMPUTED.value is not None and not _one_destination(Residual.GATE_PROJ, Residual.UP_PROJ)
+
+
 def coalesced_context() -> bool:
     """Whether ungated attention can reuse its retained context."""
     return _retained_together(Residual.ATTENTION_KEPT, Residual.CONTEXT)

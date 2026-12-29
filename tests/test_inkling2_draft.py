@@ -148,6 +148,75 @@ def test_a_head_that_rounds_its_input_scores_each_correction_alone():
     assert not np.array_equal(given, scored(linear=True))
 
 
+def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it(source, monkeypatch):
+    """The tables a model derives of its weights for a server (`served_tables`: a linear head's scores of the
+    Markov readout, `[vocab, r]` in the dtype its drafted states take, read abstractly) are what a draft
+    reads where held (`MARKOV_FOLDED`), reading no readout matrix of its own: its logits are those of the
+    draft that scores them itself, and tables of other weights draft otherwise, so a reload derives them
+    again (a server's start and reload, below)."""
+    from dew.nn.block_draft import BlockDrafter
+
+    derive = jax.jit(source.model.served_tables())
+    inputs, other = draw(0), moved(source.variables, jax.random.key(2), 0.1)
+    read, matrix = [], BlockDrafter.markov_matrix
+
+    def counted(drafter):
+        read.append(drafter)
+        return matrix(drafter)
+
+    def logits(variables, derived_of):
+        tables = derive(derived_of)
+        # Each read of the readout matrix while the draft runs over the held tables, counted (no interceptor,
+        # which a linear head reads as a watched call).
+        with monkeypatch.context() as patched:
+            patched.setattr(BlockDrafter, 'markov_matrix', counted)
+            return np.asarray(drafted(source.model, {**variables, **tables}, inputs)['logits'])
+
+    for variables in (source.variables, other):
+        np.testing.assert_array_equal(logits(variables, variables),
+                                      np.asarray(drafted(source.model, variables, inputs)['logits']))
+    assert not read
+    assert not np.array_equal(logits(other, source.variables), logits(other, other))
+
+
+def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
+    """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
+    its start and again within each reload, the tables its steps hand each draft (which reads no readout
+    matrix of its own where they are held, above): the first weights' at its start, the new weights' once
+    reloaded, where it draws what a server started on them draws (row 20922). A server whose policy drafts
+    by no block drafter (the row-wise sampler) holds none, its pool's room theirs."""
+    from serving_support import served
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+
+    sampling = Sampling(temperature=1.0, pad_token_id=0, strategy=Speculative(block=4))
+    old = TextGeneration(source.model, source.variables, sampling=sampling)
+    new = old.bind(moved(source.variables, jax.random.key(2), 0.1))
+    requests = [(tuple(int(token) for token in draw(0)['input_ids'][row, :SPLIT]), 8) for row in range(2)]
+    derive = jax.jit(source.model.served_tables())
+
+    def held_as(server, variables):
+        held, want = jax.tree.leaves(server.programs.tables), jax.tree.leaves(derive(variables))
+        for leaf, wanted in zip(held, want, strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(wanted))
+
+    def tokens(server):
+        return [np.asarray(ticket.result().host().tokens)
+                for ticket in served(server, requests, first=len(requests))]
+
+    rowwise = TextGeneration(source.model, source.variables,
+                             sampling=Sampling(temperature=1.0, pad_token_id=0))
+    assert not Server.from_task(rowwise, slots=2, capacity=64).programs.tables
+    server = Server.from_task(old, slots=2, capacity=64)
+    held_as(server, source.variables)
+    served(server, requests)
+    server.reload(new.variables)
+    held_as(server, new.variables)
+    for drawn, alone in zip(tokens(server), tokens(Server.from_task(new, slots=2, capacity=64)), strict=True):
+        np.testing.assert_array_equal(drawn, alone)
+
+
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     """At zero temperature every rejected draft is replaced by the target's own token, so Speculative
     decoding with the draft's blocks emits the greedy walk, a left-padded row included."""

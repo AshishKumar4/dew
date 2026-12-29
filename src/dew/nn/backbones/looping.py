@@ -469,21 +469,29 @@ def _write_spec_for_run(module, reads: ResidualReads, run: tuple[int, int],
     `run`."""
     if not reads.write_control:
         return None
-    controls = module.loop_write_controls
+    controls, sites = module.loop_write_controls, module.loop_write_sites
     start, end = run
-    layers = [layer for layer in range(start, end) if layer in controls]
-    if not layers:
+    # Each controlled layer's sites, in the order its writes are (`WriteSlot.written`): the loop's.
+    held: dict[int, list] = {}
+    for site in sites:
+        if start <= site.layer < end:
+            held.setdefault(site.layer, []).append(site)
+    if not held:
         return None
-    slot_of = {layer: slot for slot, layer in enumerate(layers)}
-    written = {layer: index for index, layer in enumerate(sorted(controls))}
-    positions = tuple(slot_of.get(layer, -1) for layer in range(start, end))
-    eps = controls[layers[0]].norm_eps
+    layers = sorted(held)
+    written = {(site.layer, site.name): index for index, site in enumerate(sites)}
+    positions = tuple(layers.index(layer) if layer in held else -1 for layer in range(start, end))
+    names = tuple(tuple(site.name for site in held[layer]) for layer in layers)
+    eps = controls[(sites[0].layer, sites[0].name)].norm_eps
     if prior_writes is None:
-        spec = WriteSpec(positions, None, None, None, eps, scanned_span=scanned_span)
+        spec = WriteSpec(positions, None, None, None, eps, scanned_span=scanned_span, names=names)
     else:
-        spec = WriteSpec(positions, tuple(prior_writes[written[layer]][0] for layer in layers),
-                         tuple(controls[layer].read_parameters() for layer in layers), weights, eps,
-                         scanned_span=scanned_span)
+        spec = WriteSpec(
+            positions,
+            tuple(tuple(prior_writes[written[(site.layer, site.name)]][0] for site in held[layer])
+                  for layer in layers),
+            tuple(tuple(controls[(site.layer, site.name)].read_parameters() for site in held[layer])
+                  for layer in layers), weights, eps, scanned_span=scanned_span, names=names)
     return spec.run(0, reads.block_size, (end - start) // reads.block_size) if periodic else spec
 
 

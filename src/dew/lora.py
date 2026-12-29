@@ -845,6 +845,20 @@ class AdapterSet:
             experts = None
             scales[path] = tuple(_scale(held[name], adapters[name].rslora) if name in held else 0.0
                                  for name in names)
+            if len(shape) == 3 and expert_kernel((*path, "kernel")) and all(
+                    target.experts is None for target in held.values()):
+                # A bank every adapter adapts whole: a factor a group of the finest grouping its adapters
+                # share (the least common multiple of their group counts, which divides the bank's), each
+                # adapter's own repeated over the groups that refine one of its, never one an expert.
+                groups = math.lcm(*(target.expert_groups or shape[0] for target in held.values()))
+                every = tuple(range(groups))
+                for factor in FACTORS:
+                    leaf = (*path[1:], factor)
+                    stacked[leaf] = variant_factors(factor, [
+                        (_regrouped(factors[name][leaf], held[name], groups, shape[0]), every)
+                        if name in held else None for name in names], every, rank)
+                targets[path] = Target(rank, float(rank), None, None if groups == shape[0] else groups)
+                continue
             if len(shape) == 3 and expert_kernel((*path, "kernel")):
                 # A bank's, over the experts any adapter adapts, each expert's adapters together.
                 every = tuple(range(shape[0]))
@@ -853,9 +867,10 @@ class AdapterSet:
                 union = tuple(sorted({expert for each in own.values() for expert in each}))
                 experts = None if union == every else Groups(union, len(every))
                 for factor in FACTORS:
-                    stacked[(*path[1:], factor)] = variant_factors(
-                        factor, [(_per_expert(factors[name][(*path[1:], factor)], held[name], shape[0]),
-                                  own[name]) if name in held else None for name in names], union, rank)
+                    leaf = (*path[1:], factor)
+                    stacked[leaf] = variant_factors(factor, [
+                        (_regrouped(factors[name][leaf], held[name], shape[0], shape[0]), own[name])
+                        if name in held else None for name in names], union, rank)
             else:
                 some = factors[next(iter(held))]
                 a, b = some[(*path[1:], "lora_A")], some[(*path[1:], "lora_B")]
@@ -976,12 +991,11 @@ def _updated(kernel: jax.Array, a: jax.Array, b: jax.Array, scale: float) -> jax
 
 
 
-def _per_expert(factor: jax.Array, target: Target, experts: int) -> jax.Array:
-    """A bank's `factor` at each of its `experts`: one its `target` shares across each block of contiguous
-    experts (`Target.expert_groups`) repeated over its block."""
-    if target.expert_groups is None:
-        return factor
-    return jnp.repeat(factor, experts // target.expert_groups, axis=-3)
+def _regrouped(factor: jax.Array, target: Target, groups: int, experts: int) -> jax.Array:
+    """A bank's `factor` at each of `groups` contiguous blocks of its `experts`: its `target`'s own groups
+    (`Target.expert_groups`, its experts where None), which `groups` refines, each repeated over the blocks
+    it holds."""
+    return jnp.repeat(factor, groups // (target.expert_groups or experts), axis=-3)
 
 _RUN_ALIKE = {"scanned_like": LAYERS, "depth_like": DEPTHS}
 """The methods by which a decoder asks what a layer or a prediction depth runs as, each by the prefix of the
@@ -1334,7 +1348,7 @@ class _Branch:
         rate = self.dropout if self.dropout and module.has_rng("dropout") else 0.0
         group_size = (1 if target.expert_groups is None
                       else module.num_experts // target.expert_groups)
-        return LowRank(LowRankSite(scale, rate, groups, group_size=group_size), a, b,
+        return LowRank(LowRankSite(scale, rate, groups, group_size=group_size, variants=variants), a, b,
                        module.make_rng("dropout") if rate else None)
 
     def _named_rows(self, module: nn.Module) -> jax.Array:
@@ -2038,17 +2052,14 @@ def _entries(components: frozenset[str], tensors: Mapping[str, np.ndarray],
     return entries, trained
 
 
-def _write_row(module: str, banks: tuple[np.ndarray, np.ndarray], rows: set[int], row: int,
-               pair: Sequence[np.ndarray]) -> None:
-    """Write one expert's factor `pair` into row `row` of its bank's factors `banks` (`rows` those written):
-    a group's experts (`expert_groups`) each write its one pair's copy, refused where they part."""
-    copies = zip(banks, pair, strict=True)
-    if row in rows and not all(np.array_equal(bank[row], factor) for bank, factor in copies):
+def _same_pair(module: str, rows: dict[int, Sequence[np.ndarray]], row: int, pair: Sequence[np.ndarray]
+               ) -> None:
+    """Hold one expert's factor `pair` for row `row` of its bank's factors (`rows`, each row's first): a
+    group's experts (`expert_groups`) each write its one pair's copy, refused where they part."""
+    held = rows.setdefault(row, pair)
+    if not all(np.array_equal(first, factor) for first, factor in zip(held, pair, strict=True)):
         raise ValueError(f"{module} writes another pair than the experts sharing its factor row {row}: a "
                          "group's experts hold one pair")
-    rows.add(row)
-    for bank, factor in zip(banks, pair, strict=True):
-        bank[row] = factor
 
 
 def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Variables, shapes: Variables,
@@ -2081,7 +2092,7 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     bound: dict[str, WeightLayout] = {}
     leaves: dict = {}
     written: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
-    filled: dict[Path, set[int]] = {}
+    filled: dict[Path, dict[int, Sequence[np.ndarray]]] = {}
     # The components whose config states expert groups, each struck off as it adapts a bank.
     unbanked = {_component(components, entry.module)[0] for entry in entries
                 if entry.config.expert_groups is not None}
@@ -2125,22 +2136,26 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              f"and its bank's other experts of {target.rank} and {target.alpha}: one factor "
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
+        shape_a, shape_b = factors.shapes(rank)
+        row, pair = factors.a.expert_index, None
+        if row is not None:
+            # One expert's matrices, the file's own whatever the base's placement, its group's pair alike.
+            pair = [dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
+                    for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b),
+                                                   strict=True)]
+            _same_pair(entry.module, filled.setdefault(factors.module, {}), row, pair)
         if abstract:
             factors.declare(leaves, rank)
             continue
-        shape_a, shape_b = factors.shapes(rank)
-        row = factors.a.expert_index
-        if row is None:
+        if pair is None:
             _insert_factors(leaves, factors.module, factors.a.restore(a, shape_a),
                             factors.b.restore(b, shape_b))
             continue
-        # One expert's matrices, its slices of its bank's factors, every expert of which the file writes.
+        # Its slices of its bank's factors, every expert of which the file writes.
         banks = written.setdefault(factors.module, (np.zeros(shape_a, FACTOR_DTYPE),
                                                     np.zeros(shape_b, FACTOR_DTYPE)))
-        pair = [dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
-                for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b),
-                                               strict=True)]
-        _write_row(entry.module, banks, filled.setdefault(factors.module, set()), row, pair)
+        for bank, factor in zip(banks, pair, strict=True):
+            bank[row] = factor
     if unbanked:
         raise ValueError(f"the adapter's config states expert_groups for {sorted(unbanked)}, whose targets "
                          "hold no expert bank")

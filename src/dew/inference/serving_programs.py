@@ -135,8 +135,15 @@ class Programs:
     def __init__(self, model: nn.Module, variables: Variables, sizes: StepSizes, *, slots: int, pad_id: int,
                  head: int, transforms: tuple[LogitsTransform, ...], stopping: Finishing,
                  grammar: Grammar | None, progress: Progress, precision: Numerics | None, mesh: Mesh | None,
-                 apart: PrefillMesh | None, context: tuple[int, int, np.dtype] | None) -> None:
+                 apart: PrefillMesh | None, context: tuple[int, int, np.dtype] | None,
+                 tables: Callable[[Variables], Variables] | None = None) -> None:
         self.sizes, self.rows = sizes, sizes.rows
+        self._derive = tables
+        """What the served model derives of its weights alone for its drafts (`serving.drafted_tables`), None
+        where its policy drafts by none."""
+        self.tables: Variables = {}
+        """The tables it derived of the weights served now (`fitted`, `derived`), handed every call beside
+        them (`Server._handed`)."""
         self.slots, self.pad_id, self.head = slots, pad_id, head
         self.transforms, self.stopping, self.grammar = transforms, stopping, grammar
         self.progress = progress
@@ -321,6 +328,14 @@ class Programs:
             opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.sizes.capacity,
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
 
+    def derived(self, weights: Variables) -> Variables:
+        """The tables the served model derives of `weights` for its drafts (`tables`), made and held before
+        they are returned, so a failure to make them is this call's; none where its policy drafts by none."""
+        if self._derive is None:
+            return {}
+        with self.context():
+            return jax.block_until_ready(self._derive(weights))
+
     def fitted(self, model: nn.Module, weights: Variables) -> tuple[nn.Module, Slots]:
         """`model`, and the shapes of the state over its cache (`shapes`), which its rows take
         (`PagedRows.check`), over the pool the server keeps: every page its rows could come to, or what every
@@ -328,9 +343,14 @@ class Programs:
         ledgers held to it (`PagedRows.held_to`); as it is where the caller named the pool's pages. A pool
         sized by its rows alone asked for 77 GB beside an 8B decoder's weights on an 80 GB GPU, at 256 rows
         of 2,048 slots (row 20303). Its steps' room (`workspace`) is what its devices hold as stated less
-        `weights` and all the state at the pool's pages (`steps_room`), the least of every process's; a mesh
-        its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less its copy of the
-        weights."""
+        `weights`, the drafts' tables and all the state at the pool's pages (`steps_room`), the least of every
+        process's; a mesh its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less
+        its copy of the weights."""
+        # The tables the drafts read held first, within one agreement (a process that fails to make them
+        # stops every process there), so the room the pool is sized by is what they leave; no round where
+        # the policy drafts by none.
+        if self._derive is not None:
+            self.tables = self.agreed("served tables", lambda: self.derived(weights), lambda _: None)[0]
         rows, shapes = self.rows, self.shapes(model, weights)
         rows.check(shapes.decoder)
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
@@ -362,10 +382,10 @@ class Programs:
                 model = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=pages))
                 shapes = self.shapes(model, weights)
                 placed = placed_of(shapes)
-        # Its steps' room: the stated capacity less its weights and all its state, the pool at the pages every
-        # process holds among it.
+        # Its steps' room: the stated capacity less its weights, the drafts' tables and all its state, the
+        # pool at the pages every process holds among it.
         _, said = self.agreed("a server's steps' room", lambda: steps_room(
-            devices, capacity=capacity, state=(weights, placed, kept)), int)
+            devices, capacity=capacity, state=(weights, self.tables, placed, kept)), int)
         self.workspace = min(said)
         if (apart := self.apart) is not None:
             # A mesh its prompts prefill on holds its copy of the weights alone between its calls: its room.
