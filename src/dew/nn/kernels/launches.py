@@ -163,9 +163,10 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
     refuses (`per_shard`: a derivation pricing a gated delta net's chunks under an eight-device FSDP mesh
     raised there). It is priced for the caller's GPU, which only that mesh may name (a compile-only GPU's, on
     a host of none), not for this process's default device. Its kernels' names state their identities as a
-    pricing trace's (`kernel_names.pricing`), which a run's naming them on its own mesh replaces."""
-    with kernel_names.pricing():
-        return generation.unplaced(lambda: jax.make_jaxpr(function)(*operands, **keywords))
+    pricing trace's (`kernel_names.pricing`), which a run's naming them on its own mesh replaces: set and put
+    back with the meshes and the target (`unplaced`'s `within`)."""
+    return generation.unplaced(lambda: jax.make_jaxpr(function)(*operands, **keywords),
+                               within=(kernel_names.pricing,))
 
 
 def _held(launch: Callable, name: str) -> Callable:

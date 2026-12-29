@@ -39,6 +39,7 @@ from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact
 from safetensors.numpy import load_file
 
 from dew.batch import VALIDITY_FIELD
+from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.nn.inputs import ModelInputs
@@ -92,6 +93,51 @@ def test_trainer_update_exports_and_reloads_the_complete_model(source, tmp_path)
     assert reloaded.processor is not None
     assert loaded.processor is not None
     assert reloaded.processor.decode(inputs.tokens) == loaded.processor.decode(inputs.tokens)
+
+
+@attending("reference")
+def test_a_multimodal_run_whose_search_climbed_its_decoder_resumes_and_at_no_other_computation(
+        source, tmp_path, monkeypatch):
+    """A multimodal run whose devices hold its step only with its decoder's layers recomputed, which its fit
+    search climbs to, resumes from its own checkpoint: the resume read the decoder's remat, a field of its
+    wrapper's `language_model`, as another computation and refused every such run (row 21096). A decoder
+    computing otherwise, its norms' epsilon another, is still refused. The run's config and an average of
+    runs compare the two alike, by their records and by their fields."""
+    from affine_run import Replaying
+    from test_plan import LIMIT, free
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.registry import computing_differences
+
+    loaded, inputs = source
+    rows = 2 * jax.device_count()
+    batch = {"text": inputs.take_rows(jnp.arange(rows) % 2)}
+    data = Loader(lambda partition: Replaying(lambda position: batch), None, None, rows)
+
+    def run(name: str, model, steps: int, room: int = LIMIT, **resuming):
+        free(monkeypatch, room)
+        objective = LMObjective(loaded.with_model(model, key=0), inputs.tokens.shape[1] - 1,
+                                ema_decay=None, pad_id=0)
+        trainer = Trainer(objective, optax.sgd(LEARNING_RATE), key=jax.random.key(3), mesh=MeshSpec(),
+                          split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)),
+                          checkpoints=Checkpoints(str(tmp_path / name)))
+        return trainer.fit(data, steps=steps, checkpoint_every=1, **resuming), trainer.plan
+
+    recomputing = loaded.model.with_remat(REMAT_POLICIES["full"])
+    another = loaded.model.clone(language_model=loaded.model.language_model.clone(norm_eps=1e-3))
+    whole, least = (LIMIT - run(name, model, 1)[1]["probes"][0]["headroom"]
+                    for name, model in (("whole", loaded.model), ("least", recomputing)))
+    assert least < whole
+    _, plan = run("climbed", loaded.model, 1, (least + whole) // 2)
+    assert not plan["probes"][0]["fits"] and plan["remat"] is not None, plan
+    with pytest.raises(ValueError):
+        run("climbed", another, 2, resume="require")
+    assert int(run("climbed", loaded.model, 2, resume="require")[0].step) == 2
+    saved = ModelConfig.from_model(recomputing)
+    for model, differing in ((loaded.model, set()), (another, {"language_model"})):
+        held = ModelConfig.from_model(model)
+        for ours, theirs in ((saved.arguments, held.arguments), (saved.field_records, held.field_records)):
+            assert computing_differences(held.member, ours, theirs).keys() == differing
 
 
 def _logits(model):

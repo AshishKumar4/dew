@@ -534,22 +534,41 @@ def _placements[Held](held: Held, variables: Variables, shardings: Placement[Var
 
 def _bank_lies(bank, mesh: Mesh) -> NamedSharding:
     """Where a start over `mesh` reads a held bank's rows from: the bank as it lies, split as it is and in its
-    own memory, where it lies on `mesh`'s devices; else laid over them in that memory, each of its axes split
-    as it was where `mesh`'s own split it evenly, and whole where they do not (row 21009: a bank in host
-    memory split over a pipeline's stages was copied whole into every device's memory, for the rows of it one
-    of them holds)."""
+    own memory, where it lies on `mesh`; else laid over that in that memory, each dimension split over those
+    of the axes that split it which `mesh` has and which split it evenly there, each beside those before it
+    (row 21009: a bank in host memory split over a pipeline's stages was copied whole into every device's
+    memory, for the rows of it one of them holds). Another mesh over the same devices is another (row
+    21055)."""
     source = getattr(bank, "sharding", None)
     if not isinstance(source, NamedSharding):
         return NamedSharding(mesh, P())
-    if isinstance(source.mesh, Mesh) and [*source.mesh.devices.flat] == [*mesh.devices.flat]:
+    if source.mesh == mesh:
         return source
+
+    def split(part, extent: int) -> tuple[str, ...] | None:
+        kept: tuple[str, ...] = ()
+        for axis in mesh_axes(part):
+            if axis in mesh.shape and extent % math.prod(mesh.shape[each] for each in (*kept, axis)) == 0:
+                kept = (*kept, axis)
+        return kept or None
+
     shape = np.shape(bank)
-    splits = [mesh_axes(part) for part in spec_partitions(source.spec, len(shape))]
-    fits = [set(axes) <= set(mesh.shape) and extent % math.prod(mesh.shape[axis] for axis in axes) == 0
-            for axes, extent in zip(splits, shape, strict=True)]
-    return NamedSharding(mesh, P(*(axes if axes and fit else None
-                                   for axes, fit in zip(splits, fits, strict=True))),
+    return NamedSharding(mesh, P(*map(split, spec_partitions(source.spec, len(shape)), shape)),
                          memory_kind=source.memory_kind)
+
+
+def banks_traced[Held](held: Held, mesh: Mesh) -> Held:
+    """`held` as the trace of a start over `mesh` takes it: each bank it holds rows of (`BankRow`) that lies
+    on another mesh by its shape alone, where the start reads it from (`_bank_lies`). A trace maps a bank's
+    stages by its type, so one over the bank as another run left it read it by that run's axes (row 21055)."""
+    def lying(leaf):
+        source = getattr(leaf.bank, "sharding", None) if bank_row(leaf) else None
+        if not isinstance(source, NamedSharding) or source.mesh == mesh:
+            return leaf
+        return dataclasses.replace(leaf, bank=jax.ShapeDtypeStruct(
+            leaf.bank.shape, leaf.bank.dtype, sharding=_bank_lies(leaf.bank, mesh)))
+
+    return jax.tree.map(lying, held, is_leaf=bank_row)
 
 
 def _split[Held](takes: Held, placed: Held) -> tuple[Held, Held]:

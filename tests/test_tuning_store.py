@@ -149,8 +149,9 @@ def _placements(tmp_path, monkeypatch, *, host_pick=False):
 def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
     ba, host, mesh, _, other = _placements(tmp_path, monkeypatch)
     with jax.default_device(host):
-        with tuning_run._placed_in(tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)):
-            assert tuning._pick(ba.op, ba).fastest_config == other
+        picked = tuning_run._placed_in(tuning.Placement(mesh, mesh_lib.empty_concrete_mesh),
+                                       lambda: tuning._pick(ba.op, ba))
+        assert picked.fastest_config == other
         assert tuning._pick(ba.op, ba) is None
 
 
@@ -158,9 +159,11 @@ def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_
                                                                                        monkeypatch):
     ba, host, mesh, derived, _ = _placements(tmp_path, monkeypatch, host_pick=True)
     empty = tuning.Placement(jax.sharding.AbstractMesh((), ()), mesh_lib.empty_concrete_mesh)
-    with jax.default_device(host), jax.sharding.use_abstract_mesh(mesh), tuning_run._placed_in(empty):
-        assert tuning_run._mesh_kind(tuning.Placement.current()) == host.device_kind
-        assert tuning._pick(ba.op, ba).fastest_config == derived
+    with jax.default_device(host), jax.sharding.use_abstract_mesh(mesh):
+        kind, picked = tuning_run._placed_in(empty, lambda: (
+            tuning_run._mesh_kind(tuning.Placement.current()), tuning._pick(ba.op, ba)))
+    assert kind == host.device_kind
+    assert picked.fastest_config == derived
 
 
 def test_a_launch_of_numpy_descriptors_keys_and_round_trips_by_their_values():

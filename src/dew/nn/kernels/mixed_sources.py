@@ -38,16 +38,16 @@ from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
-from dew.nn.kernels.row_maps import whole_rows, whole_rows_plan
+from dew.nn.kernels.row_maps import mesh_anchor, whole_rows, whole_rows_plan
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
-    automatic_axes,
     explicit_spec,
     manual_map,
     replica_operand,
     spec_partitions,
+    split_axes,
     typed_mesh,
     varying_like,
     whole_first,
@@ -501,7 +501,7 @@ def shard_rows(sources, axes) -> int:
 
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):
-        if not automatic_axes():
+        if not split_axes(leaf):
             return token_rows(leaf, 1)
         _, lead, _ = whole_rows_plan(leaf, axes, 1)
         mesh = jax.sharding.get_abstract_mesh()
@@ -526,11 +526,13 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     (`sharding.whole_first`, row 17929)."""
     sources, at = operands[:2]
     leaf = _leaves(sources[0])[0]
-    with typed_mesh(leaf):
-        if not automatic_axes():
+    carried = operands[1:2 + rowed]
+    with typed_mesh(mesh_anchor(leaf, *carried)):
+        if not split_axes(leaf, *carried):
             return read(*whole_tables(operands))
         given = explicit_spec(leaf)
-        placed, lead, _ = whole_rows(leaf, axes, 1)
+        peers = tuple((op, 0) for op in carried if op is not None)
+        placed, lead, _ = whole_rows(leaf, axes, 1, *carried, peers=peers)
         first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
         place = jax.sharding.PartitionSpec
         weighed = place() if at.ndim == 1 else place(*(

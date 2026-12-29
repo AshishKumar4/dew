@@ -14,7 +14,7 @@ import jax
 
 from dew._cache import carried
 from dew._coordination import Produced, agreed_same, produced
-from dew._records import JSON
+from dew._records import JSON, json_value
 from dew.data.compile import fitted
 from dew.data.dataset import Loader
 from dew.data.handed import Handed
@@ -456,26 +456,24 @@ def differing_records(saved: JSON, now: JSON, trained: JSON, training: JSON) -> 
 
 def _computing(before: JSON, after: JSON, name: str) -> tuple[JSON, JSON]:
     """An inference record's objective or model (`name`), as the checkpoint's (`before`) and this run's
-    (`after`) state it, two records of one model class each without the fields that class marks as how it
-    runs (its recompute,
-    dropout, kernels: `dew._records.RUNS`), the numbers it trains in kept, as a resume's check reads them
-    (`registry.computing_fields`, `RunConfig.check_resume`). Another class's field of one name, which may
-    say what it computes, is compared."""
+    (`after`) state it, two records of one model class each without the fields that class, or that of a part
+    both hold, marks as how it runs (its recompute, dropout, kernels: `dew._records.RUNS`), the numbers it
+    trains in kept, as a resume's check reads them (`_computing.computing_parts`, `RunConfig.check_resume`).
+    Another class's field of one name, which may say what it computes, is compared."""
+    from dew._computing import computing_parts
     from dew._records import NUMBERS, ROUNDS, TRAINS
-    from dew.registry import computing_fields, member_fields, models
+    from dew.registry import models
 
     match [before, after]:
         case [dict() as was, dict() as now] if name == "model" and was.get("name") == now.get("name"):
             member = models[str(now["name"])]
-            computing = set(computing_fields(member, kept=(NUMBERS, ROUNDS, TRAINS)))
-            runs = {field for field, _, _ in member_fields(member)} - computing
-
-            def computed(record: dict[str, JSON]) -> JSON:
-                return {key: {field: value for field, value in part.items() if field not in runs}
-                        if key in ("fields", "defaults") and isinstance(part, dict) else part
-                        for key, part in record.items()}
-
-            return computed(was), computed(now)
+            for part in ("fields", "defaults"):
+                match was.get(part), now.get(part):
+                    case dict() as held, dict() as holds:
+                        parts = computing_parts(member, held, holds, kept=(NUMBERS, ROUNDS, TRAINS))
+                        was, now = ({**record, part: json_value(kept, f"model {part}")}
+                                    for record, kept in zip((was, now), parts, strict=True))
+            return was, now
     return before, after
 
 

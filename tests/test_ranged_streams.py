@@ -404,8 +404,13 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     if hopper:
         from dew.nn.kernels import assembled
 
+        # A kernel a launch, and one more for a weight gradient whose rows are split, which adds up the sums
+        # its launch's second result holds.
         binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
-        assert len(binaries) == len(launches) and all(b.frame == 0 for b in binaries), binaries
+        finishes = [b for b in binaries if b.kernel.startswith("rime_tgmm_finish_")]
+        split = [each for each in products[2] if len(each.outputs) == 2]
+        assert (len(binaries) - len(finishes), len(finishes)) == (len(launches), len(split)), binaries
+        assert all(b.frame == 0 for b in binaries), binaries
 
 
 def _decoder_step(model, batch, length):
@@ -492,9 +497,9 @@ def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
 
 def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
     """The cotangent is the only permitted fp32 buffer the size of the full bf16 streams."""
+    from cold_compiles import uncached
     from kernel_compile import lowered_for
 
-    from dew._cache import uncached
     from dew.nn.hyper_connections import stream_mixes
     from dew.training.live_buffers import assignment_of
 

@@ -601,7 +601,7 @@ def to_record(value, annotation) -> JSON:
         # named by its kind's class where the annotation does not name it (a union of kinds).
         held = value.recorded()
         record = held.record()
-        if type(held) is nominal_class(_unwrapped(annotation)):
+        if type(held) is recorded_class(annotation):
             return record
         return {"class": import_path(type(held)), "fields": record}
     if isinstance(value, functools.partial):
@@ -691,7 +691,7 @@ def _record_of(value: Recorded | DataclassInstance, annotation: Annotation) -> d
     fields = record_fields(value, type(value))
     # The class the annotation names, a subscripted generic's origin among them, as every reader takes it
     # (`nominal_class`, row 8403).
-    if type(value) is nominal_class(_unwrapped(annotation)):
+    if type(value) is recorded_class(annotation):
         return fields
     return {"class": import_path(type(value)), "fields": fields}
 
@@ -954,6 +954,12 @@ def nominal_class(annotation: Annotation) -> type | None:
     if not isinstance(origin, type) or issubclass(origin, (Mapping, Sequence, tuple)):
         return None
     return origin
+
+
+def recorded_class(annotation: Annotation) -> type | None:
+    """The class of a record naming none in a field declared `annotation` (`_record_of`), an Optional's
+    own; None where the annotation names no single one."""
+    return nominal_class(_unwrapped(annotation))
 
 
 def owned_built(record: JSON, *, called: bool, what: str) -> Configured:
@@ -1656,14 +1662,17 @@ def computing_fields(member: type | Callable[..., Configured], *, kept: Collecti
 def computing_differences(member: type | Callable[..., Configured], ours: Mapping[str, object],
                           theirs: Mapping[str, object], *, kept: Collection[str] = ()
                           ) -> dict[str, tuple[object, object]]:
-    """Each field of `member` that says what a model computes (`computing_fields`, with `kept`) on which
-    `ours` and `theirs`, two models' fields by name, differ, as its two values, ours first; a field one of
-    them lacks is None there. Empty where the two are one model, whatever runs or trains them: a saved
+    """Each field of `member` that says what a model computes (`_computing.computing_parts`, with `kept`) on
+    which `ours` and `theirs`, two models' fields by name, differ, as its two values, ours first; a field one
+    of them lacks is None there. Empty where the two are one model, whatever runs or trains them: a saved
     run's weights average with another's (`dew.checkpoints.averaged`), an export reads back as the model
     (`dew.interop.hf_decoders.refuse_rebuilt`), a run resumes on other devices (`RunConfig.check_resume`,
     which keeps the numbers it trains in)."""
+    from dew._computing import computing_parts
+
+    mine, other = computing_parts(member, ours, theirs, kept=kept)
     return {name: (ours.get(name), theirs.get(name)) for name in computing_fields(member, kept=kept)
-            if ours.get(name) != theirs.get(name)}
+            if mine.get(name) != other.get(name)}
 
 
 def rebuilt[Built](member: Callable[..., Built], model: DataclassInstance) -> Built:
