@@ -231,7 +231,9 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     whole is taken again with no trace. And so where the span is a declared derivative around the fresh
     model, differentiated, whose call stands where the rule answers none: its forward and backward, traced
     past the call (`marked` stages its body, its derivative asked later), read the rule at the leaf they
-    apply through the providers the call captured (`HeldRules`), never the call's own answer."""
+    apply through the providers the call captured (`HeldRules`), never the call's own answer; the declared
+    call within the span holds where it stood (`dew.nn.qwix_rules._origin`), so the span is traced at each
+    module it is taken in."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -275,7 +277,8 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     x = jnp.ones((4,), jnp.float32)
     _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
-    assert traces() == {"child": 1}
+    # A declared call within the span holds where it stood (`_origin`): taken again at each module.
+    assert traces() == {"child": 2 if differentiated else 1}
     _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
     assert traces() == {}
 
@@ -353,6 +356,45 @@ def test_a_pullback_applied_in_its_callers_module_places_a_helpers_suspended_rea
     model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
     for each in model.apply({}, jnp.ones((4,), jnp.float32)):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_called_it():
+    """One marked span over a declared derivative whose backward enters a helper of the module its pullback
+    is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
+    `right/helper`: neither sibling's call answers a rule, but the span's staged derivative holds the module
+    it was called in (`dew.nn.qwix_rules._origin`), so `right` takes a program of its own, whose pullback
+    reads the rule at `right/helper`, never the left's `left/helper`."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _scaled(x)
+
+    span = derivatives.marked(Algebra(), derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None),
+        lambda saved, cotangent: (Helper(name="helper")(cotangent),)))
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(span, x)
+            return out, pull(jnp.ones_like(out))[0]
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="left")(x), Sibling(name="right")(x)
+
+    rule = qwix.QtRule(module_path="right/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    (left, left_slope), (right, right_slope) = model.apply({}, jnp.ones((4,), jnp.float32))
+    for each, scale in ((left, 2.0), (left_slope, 2.0), (right, 2.0), (right_slope, 3.0)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
 def test_a_held_declared_derivative_differentiates_where_no_quantization_is_installed():

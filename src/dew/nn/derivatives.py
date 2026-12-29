@@ -976,10 +976,11 @@ class _Calling:
             _CALLING.reset(calling)
 
 
-_CALLING: contextvars.ContextVar[_Context | None] = contextvars.ContextVar("dew_declared_calling",
-                                                                          default=None)
+_CALLING: contextvars.ContextVar[_Context | None] = _cache.untraced(
+    contextvars.ContextVar("dew_declared_calling", default=None))
 """The context of the declared call this thread is within (`_Calling`): a part of its rule JAX traces there
-(a differentiated call's forward) runs as its primal does, every read live at the module making it."""
+(a differentiated call's forward) runs as its primal does, every read live at the module making it; no part
+of a trace's key (`_cache.untraced`)."""
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)

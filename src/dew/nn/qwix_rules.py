@@ -12,7 +12,7 @@ import dataclasses
 import sys
 from collections.abc import Hashable, Iterator
 
-from dew import _facts
+from dew import _cache, _facts
 
 _RULED = ("dot_general", "einsum", "dot")
 """Every op of JAX's a quantized site reads Qwix's rule of (`qwix_rule`, `_REACHED`)."""
@@ -54,14 +54,14 @@ class HeldRules:
 def _rules_held(token) -> HeldRules | None:
     """The rules a declared derivative's call held (`dew._cache.QWIX_RULES`) within its rule where no
     provider entered or left since it began (`token` the one it began within, `QWIX_AROUND`); else None."""
-    from dew._cache import QWIX_AROUND, QWIX_RULES
-
-    held = QWIX_RULES.value
-    return held if held is not None and token == QWIX_AROUND.value else None
+    held = _cache.QWIX_RULES.value
+    return held if held is not None and token == _cache.QWIX_AROUND.value else None
 
 
-_ENTERED: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("dew_qwix_rule_entered", default=None)
-"""The module the rules held now were bound in (`entered`): its root and path, live while they are."""
+_ENTERED: contextvars.ContextVar[tuple | None] = _cache.untraced(
+    contextvars.ContextVar("dew_qwix_rule_entered", default=None))
+"""The module the rules held now were bound in (`entered`): its root and path, live while they are; no part
+of a trace's key (`dew._cache.untraced`), which the facts read beside it place (`_here`, `_origin`)."""
 
 
 @contextlib.contextmanager
@@ -140,6 +140,7 @@ def held_rules() -> HeldRules:
     root, path = _here(token) or (None, None)
     place = None if path is None else ("here", path)
     rules = tuple((op, _rule_here(op, place)) for op in _RULED)
+    origin = _origin(place)
     if held is not None:
         captured = held.captured
     elif token is not None:
@@ -151,7 +152,7 @@ def held_rules() -> HeldRules:
     stack = _providers()
     # A tree's own identity, never the tree: the call's held one where it stood in that.
     tree = root if root is None or isinstance(root, _Tree) else _Tree()
-    return HeldRules(_facts.stated((rules, stack)), captured, tree, path, stack)
+    return HeldRules(_facts.stated((rules, stack, origin)), captured, tree, path, stack)
 
 
 def _scope() -> tuple:
@@ -203,12 +204,13 @@ def _root():
 
 
 def _from_begin(question: tuple, opened) -> tuple:
-    """`_rule_here`'s question as a recording that opened as `opened` holds it (`dew._facts.Located`): a
+    """A located question (`_rule_here`'s, `_origin`'s: its place last) as a recording that opened as
+    `opened` holds it (`dew._facts.Located`): a
     path read in the tree the recording began in (`_root`) beneath the module it began at (`_entry`'s
     path) as `("within", suffix)`, asked again beneath wherever its value is taken (a held span's
     sibling); any other, read in a model applied afresh (its own root) or outside where it began, `("at",
     path)`, asked there wherever it is taken. A question placed `at` stays so."""
-    op, place = question
+    *asked, place = question
     path = _placed_path(interception_token(), place)
     if place is None or path is None or place[0] == "at":
         return question
@@ -216,8 +218,8 @@ def _from_begin(question: tuple, opened) -> tuple:
     start = None if begun is None else begun[1]
     if (start is None or _root() is not opened.get(_root)
             or tuple(path[:len(start)]) != tuple(start)):
-        return op, ("at", tuple(path))
-    return op, ("within", tuple(path[len(start):]))
+        return *asked, ("at", tuple(path))
+    return *asked, ("within", tuple(path[len(start):]))
 
 
 @_facts.scoped_fact(_scope, located=_from_begin)
@@ -227,6 +229,16 @@ def _rule_here(op: str, place: tuple | None):
     (`_from_begin`)."""
     token = interception_token()
     return _answered(op, token, _placed_path(token, place))
+
+
+@_facts.scoped_fact(_scope, located=_from_begin)
+def _origin(place: tuple | None) -> tuple | None:
+    """The module `place` names (`_placed_path`), where a declared call's rules are held (`held_rules`): the
+    module a part of its rule traced past it places its own reads beneath (`_here`), as a cached program
+    holding that part (a held span's staged derivative) holds it; a recording around the call holds on it
+    as it is placed from where it began (`_from_begin`), so taken beneath a sibling it is held again
+    there, in a model applied afresh at that model's own."""
+    return _placed_path(interception_token(), place)
 
 
 _UNSTATED = "unstated"
