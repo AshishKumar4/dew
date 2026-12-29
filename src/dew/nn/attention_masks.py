@@ -630,9 +630,9 @@ def _least_after(places: jax.Array, ids: jax.Array | None) -> jax.Array:
     if places.shape[1] == 0:
         return places
     # A run's last key, where the reversed scan starts again.
-    rows, keys = places.shape
-    changes = jnp.zeros((rows, keys - 1), bool) if ids is None else ids[:, 1:] != ids[:, :-1]
-    ends = jnp.concatenate([changes, jnp.ones((rows, 1), bool)], axis=1)
+    # Placed as the row's places are (an Explicit mesh's rows split).
+    changes = jnp.zeros_like(places[:, 1:], bool) if ids is None else ids[:, 1:] != ids[:, :-1]
+    ends = jnp.concatenate([changes, jnp.ones_like(places[:, :1], bool)], axis=1)
 
     def least(left, right):
         return jnp.where(right[1], right[0], jnp.minimum(left[0], right[0])), left[1] | right[1]
