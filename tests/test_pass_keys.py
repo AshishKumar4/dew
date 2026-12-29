@@ -562,9 +562,10 @@ def test_a_later_passs_bidirectional_blocks_on_a_sequence_axis_of_one_h100_compi
 def test_a_later_pass_over_forks_on_rows_and_sequences_of_h100s_keeps_its_rows_and_its_kernel():
     """A later pass of a window of two over forks (`FORKED`), its tokens and coordinates split over Explicit
     data and sequence axes of two compile-only H100s each as a step lays them, compiled forward and back:
-    each run's window reads its row's counts whole along the sequence alone (`layout.counted_whole`), so no
-    value moves between the devices of a data axis (`sharded.collective_axes`: the rows stay split), and
-    its attention runs the kernel its route prefers, never a generic one in its place."""
+    each run's window reads its row's counts whole along the sequence alone (`layout.counted_whole`), so
+    nothing moves between the devices of a data axis (`sharded.collective_axes`, the counts' and their
+    bounds' integers as the values: the rows stay split), and its attention runs the kernel its route
+    prefers, never a generic one in its place."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
     from sharded import MOVES, collective_axes
@@ -599,8 +600,7 @@ def test_a_later_pass_over_forks_on_rows_and_sequences_of_h100s_keeps_its_rows_a
         compiled = jax.jit(pulled).trace(*arguments).lower().compile()
     attended = [route for route in routes if route.choice == generation.Choice.ATTENTION]
     assert attended and all(route.kernel == route.preferred for route in attended), attended
-    moved = {(kind, axes) for kind, axes in collective_axes(compiled, mesh, values=True)
-             if kind in MOVES and "data" in axes}
+    moved = {(kind, axes) for kind, axes in collective_axes(compiled, mesh) if kind in MOVES and "data" in axes}
     assert not moved, moved
 
 
