@@ -261,6 +261,56 @@ def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
 
 
+def test_a_programs_memory_analysis_is_read_once_within_a_plans_block(monkeypatch):
+    """A compiled program's memory analysis, which serializes its buffer assignment at each read, is read from
+    XLA once within a plan's block (`modules_held`) however many of its readers ask (its sizes, its outputs'
+    placement, its buffers' walk), and at each read past it, its sizes and placement read of one."""
+    import weakref
+
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.training.live_buffers import assignment_of
+
+    reads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    analysed = jax.stages.Compiled.memory_analysis
+
+    def counted(compiled):
+        reads[compiled] = reads.get(compiled, 0) + 1
+        return analysed(compiled)
+
+    monkeypatch.setattr(jax.stages.Compiled, "memory_analysis", counted)
+    compiled = jax.jit(lambda x: jnp.tanh(x @ x.T).sum()).lower(jnp.ones((64, 32))).compile()
+    with hlo.modules_held():
+        compiled_memory(compiled)
+        assignment_of(compiled)
+        assignment_of(compiled)
+    assert reads[compiled] == 1
+    assignment_of(compiled)
+    assert reads[compiled] == 2
+    fresh = jax.jit(lambda x: jnp.cos(x @ x.T).sum()).lower(jnp.ones((64, 32))).compile()
+    compiled_memory(fresh)
+    assert reads[fresh] == 1
+
+
+def test_a_starts_plan_before_its_state_is_placed_reads_each_programs_memory_analysis_once(monkeypatch):
+    """A run's start plans its first step before its state is placed (`StepCompiler.planned_unplaced`), each
+    program it compiles read once within the plan (`hlo.modules_held`), as a plan after placement is: its
+    memory analysis, which its sizes, its outputs' placement and its buffers' walk each read, serializing its
+    buffer assignment at each read (three reads of each step a live GH200 compiled, row 20727)."""
+    import weakref
+
+    reads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    analysed = jax.stages.Compiled.memory_analysis
+
+    def counted(compiled):
+        reads[compiled] = reads.get(compiled, 0) + 1
+        return analysed(compiled)
+
+    monkeypatch.setattr(jax.stages.Compiled, "memory_analysis", counted)
+    trainer = make_trainer()
+    trainer.fit(Loader(lambda partition: batches(), None, batch=BATCH, records=None), steps=1)
+    assert reads and set(reads.values()) == {1}, dict(reads)
+
+
 def test_a_plans_count_records_its_rung_once_done_and_holds_no_program_past_its_caller(tmp_path):
     """A plan's FLOP count runs behind its asker (`instrumentation.counting`), the plan's rung record taking
     it once it is done (`rungs.kept_counted`, the write registered while the count is pending, as a run's

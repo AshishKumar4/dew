@@ -18,6 +18,7 @@
 allocation's peak and each over its heap simulation, each by what made it, the `checkpoint_name` its value
 carries and its dimensions' provenance among the call's arguments; on every backend whose compile states an
 assignment (XLA:CPU's, and XLA:GPU's, tests/test_gpu_live_buffers.py)."""
+import types
 from typing import Any
 
 import jax
@@ -49,8 +50,8 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
     class Stopped:
         input_shardings = output_shardings = ()
 
-        def buffer_assignment(self):
-            return assignment.SerializeToString()
+        def memory_analysis(self):
+            return types.SimpleNamespace(serialized_buffer_assignment_proto=assignment.SerializeToString())
 
         def entry_arguments(self):
             return None

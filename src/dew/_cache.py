@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -1381,21 +1382,22 @@ as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing 
 shift."""
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False, init=False)
 class Bound:
     """A table a block binds (`dew.nn.sharding.boxed`), its `table`, compared, hashed, stated and keyed by
     the digest of its items' statement alone, taken once a binding: JAX's caches, a trace's key and a rule's
-    carried context holding it state the digest, never the table. Pickled as its digest beside its table,
-    restored with that digest (`restored`); a lowering worker's launches ship it once a binding the worker
-    holds (`dew.nn.kernels.lowering_workers._Binding`)."""
+    carried context holding it state the digest, never the table. One binding a digest while any holds it
+    (`_BINDINGS`, but where two threads bind one table at once), so the contexts JAX compares at every
+    equation of a trace (each layer's block binding its table again) hold the same binding, told equal by its
+    identity. Pickled as its digest beside its table, restored with that digest (`restored`); a lowering
+    worker's launches ship it once a binding the worker holds (`dew.nn.kernels.lowering_workers._Binding`)."""
 
     digest: str
 
-    def __init__(self, table: Mapping) -> None:
+    def __new__(cls, table: Mapping) -> "Bound":
         held = MappingProxyType(dict(table))
         statement = repr(stated(tuple(sorted(held.items(), key=repr)))).encode()
-        object.__setattr__(self, "digest", hashlib.sha256(statement).hexdigest())
-        object.__setattr__(self, "held", held)
+        return cls._held(hashlib.sha256(statement).hexdigest(), held)
 
     @property
     def table(self) -> Mapping:
@@ -1414,10 +1416,23 @@ class Bound:
     @classmethod
     def restored(cls, digest: str, table: dict) -> "Bound":
         """The binding of `table` whose digest its binder took (`digest`), not taken again."""
-        bound = object.__new__(cls)
-        object.__setattr__(bound, "digest", digest)
-        object.__setattr__(bound, "held", MappingProxyType(table))
+        return cls._held(digest, MappingProxyType(table))
+
+    @classmethod
+    def _held(cls, digest: str, table: Mapping) -> "Bound":
+        """The binding of `digest`, made of `table` where none is held (`_BINDINGS`). Two threads binding one
+        table at once may each make one: equal by their digest as any two bindings are, a comparison of the
+        two JAX's contexts then make by `__eq__`, never a wrong one."""
+        if (bound := _BINDINGS.get(digest)) is None:
+            bound = object.__new__(cls)
+            object.__setattr__(bound, "digest", digest)
+            object.__setattr__(bound, "held", table)
+            _BINDINGS[digest] = bound
         return bound
+
+
+_BINDINGS: weakref.WeakValueDictionary[str, Bound] = weakref.WeakValueDictionary()
+"""Each binding held (`Bound`) by its digest, let go with the last holder."""
 
 
 BOXED = _fact_context(Bound({}))
