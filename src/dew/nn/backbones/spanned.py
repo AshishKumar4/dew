@@ -326,7 +326,7 @@ def _call_with_store(module, x, *, writes: bool, publishes: tuple[str, ...], kv_
     out = module(x, kv_store=kv_store, **call)
     stream, written = (out.stream, out.writes) if isinstance(out, WriteCarry) else (out, None)
     if writes:
-        written = (kv_store.pop(WRITE_CONTROL_KEY),)
+        written = kv_store.pop(WRITE_CONTROL_KEY).written
     return stream, written, {name: kv_store[name] for name in publishes if name in kv_store}
 
 

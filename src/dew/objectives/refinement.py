@@ -132,8 +132,10 @@ class RefinementLoss:
             raise ValueError("a refinement teacher with a chosen endpoint needs a fixed pass count; "
                              "do not sample its forward's pass count")
 
-    def work(self, model, lengths) -> float:
-        return (3 + self.continued(model)) * query_flops(model).refined_flops(lengths)
+    def work(self, model, lengths, *, token_time: bool = False) -> float:
+        """Its queries' work: each `refined` query's, its time a token's own where its documents draw theirs
+        (`token_time`, a numbered pack's)."""
+        return (3 + self.continued(model)) * query_flops(model).refined_flops(lengths, token_time=token_time)
 
     def best(self, losses: Sequence[jax.Array] | None, weights: jax.Array, owned: jax.Array,
              masses: jax.Array, *, pass_weights: Sequence[jax.Array] | None = None) -> jax.Array | None:
@@ -195,9 +197,10 @@ class Ends(NamedTuple):
 
 @runtime_checkable
 class CountsRefinedQuery(Protocol):
-    """A model that counts one refinement query's forward work over rows of `lengths` (its `refined`)."""
+    """A model that counts one refinement query's forward work over rows of `lengths` (its `refined`), its
+    time a token's own where `token_time` (a packed example's documents each drawing one)."""
 
-    def refined_flops(self, lengths) -> float: ...
+    def refined_flops(self, lengths, *, token_time: bool = False) -> float: ...
 
 
 @runtime_checkable

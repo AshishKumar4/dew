@@ -51,7 +51,7 @@ from etils import epath
 from tyro.conf._confstruct import _SubcommandConfig
 
 import dew.io
-from dew import _records, registry, training
+from dew import _computing, _records, registry, training
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
@@ -522,7 +522,7 @@ def takes_dtype(model: ModelConfig) -> bool:
 def _model_changes(saved: ModelConfig, before: JSON, now: JSON) -> list[str]:
     """What a resume of a run whose model record was `before` (`saved` read back) changes of what it trains
     under `now`, by name: its class or wrappers (`model`), or a field that says what the model computes or
-    the numbers it computes in, or what it trains toward (`registry.computing_differences`, `NUMBERS`,
+    the numbers it computes in, or what it trains toward (`_computing.computing_differences`, `NUMBERS`,
     `ROUNDS` and `TRAINS` kept), as `model.<field>`. A field that says how it runs or trains alone
     (`dew._records.RUNS`: remat, dropout, kernels), which the memory plan or the devices a resume lands on
     choose, changes freely."""
@@ -533,7 +533,7 @@ def _model_changes(saved: ModelConfig, before: JSON, now: JSON) -> list[str]:
         return ["model"]
     stated = [{**_records.record(record.get("defaults") or {}, "model.defaults"),
                **_records.record(record.get("fields") or {}, "model.fields")} for record in records]
-    return [f"model.{name}" for name in registry.computing_differences(
+    return [f"model.{name}" for name in _computing.computing_differences(
         saved.member, *stated, kept=(_records.NUMBERS, _records.ROUNDS, _records.TRAINS))]
 
 
@@ -1135,7 +1135,7 @@ class RunConfig:
         and not what they compute or store read as their defaults, a subclass's; memory alone, they compute
         the same step, so a run resumes under either. A model's own fields that say how it runs, its
         recompute (`remat`) among them, are its class's to mark (`dew._records.RUNS`), which a resume reads by
-        its class (`registry.computing_fields`). A source's weights packed or decoded
+        its class (`_computing.computing_fields`). A source's weights packed or decoded
         (`SourceOptions.packed_weights`) are not: packed, its banks are no trainable parameters and hold no
         optimizer moments, so a resume across them is refused by name."""
         return self

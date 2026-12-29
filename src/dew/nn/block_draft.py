@@ -558,6 +558,35 @@ class BlockDrafter(nn.Module):
         """`markov_readout` as a matrix and its bias (`MarkovHead.matrix`)."""
         return self.markov_head.matrix()
 
+    def folded(self, scores_of: Callable, narrow) -> tuple[jax.Array, jax.Array] | None:
+        """The Markov head's readout matrix as the target's head scores it (`scores_of` of its rows and of its
+        bias, once a block): its rows' scores `[vocab, r]` in `narrow`, the states' dtype, laid out as a
+        product reads its second operand's rows (`nk`, a vocabulary row's `r` values together), and its
+        bias's `[vocab]`; those a server holds for the weights it serves (`hold_folded`, `MARKOV_FOLDED`)
+        where it holds them; None where the readout is no matrix."""
+        if self.has_variable(MARKOV_FOLDED, 'spread'):
+            return self.get_variable(MARKOV_FOLDED, 'spread'), self.get_variable(MARKOV_FOLDED, 'offset')
+        out = self.markov_matrix()
+        if out is None:
+            return None
+        kernel, bias = out
+        spread, offset = jnp.split(scores_of(jnp.concatenate([kernel, bias[None]]).astype(narrow)),
+                                   [kernel.shape[0]])
+        return jnp.swapaxes(spread.astype(narrow), 0, 1), offset
+
+    def hold_folded(self, scores_of: Callable, narrow) -> None:
+        """Hold the folded readout (`folded`) in `MARKOV_FOLDED`, which a server derives once for the weights
+        it serves (`dew.nn.backbones.decoder_drafts.served_tables`), so no drafting call scores the readout's
+        matrix by the head again; nothing where the readout is no matrix."""
+        if (folded := self.folded(scores_of, narrow)) is not None:
+            for name, table in zip(('spread', 'offset'), folded, strict=True):
+                self.put_variable(MARKOV_FOLDED, name, table)
+
+
+MARKOV_FOLDED = 'markov_folded'
+"""The collection a served block drafter's folded Markov readout lies in (`BlockDrafter.hold_folded`): tables
+of the served weights alone, derived once a snapshot, which no checkpoint holds."""
+
 
 def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of: Callable,
           softcap: float | None, *, decode: bool, choose: Callable | None = None, linear: bool = False
@@ -570,10 +599,12 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     target head's scores (`scores_of`, before its cap) of its states and of its correction, each rounded to
     the states' dtype, summed and rounded again, then capped at `softcap` (vLLM's `markov_logits`,
     `add_softcap`). Where the scores are `linear` in their states and the Markov head reads its correction
-    out by a matrix, the target's head scores that matrix's rows once a block, and each place's correction is
-    its latent's product with those scores, `[r, vocab]`: the head's own matrix, many times as large, was read
-    again for each token drafted. The rows are scored apart from the places, which lie split over the devices
-    where a server's rows do, and which no device then needs whole."""
+    out by a matrix, each place's correction is its latent's product with the target head's scores of that
+    matrix's rows (`BlockDrafter.folded`, `[vocab, r]`), scored once a block, or once a snapshot where a
+    server holds them: the head's own matrix, many times as large, was read again for each token drafted. The
+    rows are scored apart from the places, which lie split over the devices where a server's rows do, and
+    which no device then needs whole. A block's base scores are held in the states' dtype, which each place
+    rounds them to."""
     rows = (tokens if tokens is not None else taps).shape[0]
     contexts, carried = drafter.contexts(taps, valid, rows, decode)
     if tokens is None:
@@ -584,25 +615,23 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     def rounded(x):
         return x.astype(narrow).astype(wide)
 
-    base, folded = scores_of(hidden), None
-    if linear and (out := drafter.markov_matrix()) is not None:
-        kernel, bias = out
-        folded = jnp.split(scores_of(jnp.concatenate([kernel, bias[None]]).astype(narrow)), [kernel.shape[0]])
+    base = scores_of(hidden).astype(narrow)
+    folded = drafter.folded(scores_of, narrow) if linear else None
 
     def correction(latent):
         if folded is None:
             return scores_of(drafter.markov_readout(latent))
         spread, offset = folded
-        return float32_dot_general(latent, spread.astype(narrow), (((1,), (0,)), ((), ())),
+        return float32_dot_general(latent, spread, (((1,), (1,)), ((), ())),
                                    precision=drafter.precision) + offset
 
-    base = rounded(base)
     context = drafter.markov_context(hidden, carried)
     state = jnp.zeros((rows, drafter.spec.markov_rank), narrow)
     drafted, scored = [tokens.astype(jnp.int32)], []
     for index in range(drafter.spec.block_size - 1):
         state, latent = drafter.markov_step(state, drafted[-1], context[:, index])
-        logits = rounded(capped_logits(rounded(base[:, index] + rounded(correction(latent))), softcap))
+        logits = rounded(capped_logits(rounded(base[:, index].astype(wide) + rounded(correction(latent))),
+                                       softcap))
         chosen = jnp.argmax(logits, axis=-1) if choose is None else choose(index, logits)
         drafted.append(chosen.astype(jnp.int32))
         scored.append(logits)

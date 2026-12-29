@@ -971,7 +971,14 @@ class WorkBalance:
     DEALING: ClassVar[str] = "contiguous-shard-strata"
     """How a balance deals a window's rows (docs/design/data.md, the rules): each step one contiguous block
     of `batch` like-ranked rows cut into contiguous strata of like rows across the row shards. Recorded in
-    the plan of a balanced read; a saved position naming another, or none, is refused."""
+    of a balanced read; a saved position naming another, or none, is refused."""
+
+    LAID: ClassVar[str] = "laid-documents"
+    """How a balance naming no field reads the work of windows a step lays out itself (`LaysOutWindows`):
+    by the documents the step laid them out in (`dew.data.balance.RowWork.laid`, `LAID_DOCUMENTS`), a grouped
+    decision window's rows among them, where an earlier Dew read such a window as one document. Recorded in
+    the plan of such a balanced read (its `balance_work` rule); a saved position naming none, which dealt its
+    windows by the earlier work, is refused, as its rows would come next by another order."""
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -997,9 +1004,21 @@ class LaysOutWindows(Protocol):
     """A step over each packed window (`ObjectiveData.packed`) that lays its documents out itself, as its
     model reads them (a decision's rows, `dew.decision.rows.PackedRows`): the read then states the bound of
     its windows' documents alone (`dew.data.steps.generic.Coordinated`). Stated by the step's class, so no
-    recorded plan changes."""
+    recorded plan changes. Its windows hold each token's document under `LAID_DOCUMENTS`, which a balance
+    reads their work by (`dew.data.balance.row_work`)."""
 
     lays_out_windows: ClassVar[bool]
+
+
+def lays_out_windows(stages: Iterable[Stage]) -> bool:
+    """Whether a step among `stages` lays its windows out itself (`LaysOutWindows`)."""
+    return any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows) for stage in stages)
+
+
+LAID_DOCUMENTS = "segments"
+"""The field a window laid out by its own step (`LaysOutWindows`) holds each token's document in, from 1 in
+the order they stand and 0 for padding, as the decoder's coordinates name them (`dew.layout.Coordinates`'
+`segments`): a grouped decision window's rows, which no token field's segment ids state."""
 
 
 @dataclasses.dataclass(frozen=True)

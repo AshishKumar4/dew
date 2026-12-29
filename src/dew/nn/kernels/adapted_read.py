@@ -291,6 +291,7 @@ class _ShiftTileConfig:
     need_a: bool
     need_queries: bool
     need_bias: bool
+    need_starts: bool
     weighed: bool
 
 
@@ -298,38 +299,50 @@ def _shift_epilogue_tile(
     vals: list[jax.Array], d_out_w: jax.Array, shares_c: jax.Array, starts_row: jax.Array, *,
     w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None,
     w_part: jax.Array | None, grouped: bool, cfg: _ShiftTileConfig,
-) -> tuple[jax.Array, list[jax.Array], list[jax.Array], list[jax.Array], jax.Array | None]:
-    """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, ew_list, w_part)`."""
+) -> tuple[jax.Array, list[jax.Array], list[jax.Array], jax.Array | None]:
+    """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, w_part)`: each source's share's one row
+    reduction (`starts + bias` weighing its product with the output's cotangent, its bias at the tile's rows
+    `_bias_rows`), and its start's sum (`st_parts`) where the starts take a cotangent (`need_starts`)
+    alone."""
     d_shares_list: list[jax.Array] = []
     st_parts: list[jax.Array] = []
     b_parts: list[jax.Array] = []
-    ew_list: list[jax.Array] = []
     for pos, v_c in enumerate(vals):
         ov = d_out_w * v_c
-        dot_ov = jnp.sum(ov, axis=-1)
         if bias_w is not None:
+            beta_s = _bias_rows(w_c, bias_w, beta_group, pos)
             if grouped:
-                assert beta_group is not None
-                beta_s = beta_group[pos][None, :]
                 if cfg.need_bias or cfg.weighed:
                     b_parts.append(jnp.sum(shares_c[:, pos:pos + 1] * ov, axis=0))
             else:
-                beta_s = jnp.einsum("tr,rd->td", w_c, bias_w[:, pos, :], preferred_element_type=cfg.wide)
                 if cfg.need_bias:
                     b_parts.append(jnp.einsum("tr,td->rd", w_c * shares_c[:, pos:pos + 1], ov,
                                               preferred_element_type=cfg.wide))
                 if w_part is not None:
                     w_part = w_part + shares_c[:, pos:pos + 1] * jnp.einsum(
                         "td,rd->tr", ov, bias_w[:, pos, :], preferred_element_type=cfg.wide)
-            dot_obv = jnp.sum(ov * beta_s, axis=-1)
-            d_shares_list.append(starts_row[0, pos] * dot_ov + dot_obv)
-            st_parts.append(jnp.sum((shares_c[:, pos] - 1.0) * dot_ov))
-            ew_list.append(shares_c[:, pos:pos + 1] * (starts_row[0, pos] + beta_s) - starts_row[0, pos])
+            d_shares_list.append(jnp.sum(ov * (starts_row[0, pos] + beta_s), axis=-1))
+            if cfg.need_starts:
+                st_parts.append(jnp.sum((shares_c[:, pos] - 1.0) * jnp.sum(ov, axis=-1)))
         else:
+            dot_ov = jnp.sum(ov, axis=-1)
             d_shares_list.append(dot_ov)
-            st_parts.append(-jnp.sum(dot_ov))
-            ew_list.append(shares_c[:, pos:pos + 1] - starts_row[0, pos])
-    return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, ew_list, w_part
+            if cfg.need_starts:
+                st_parts.append(-jnp.sum(dot_ov))
+    return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, w_part
+
+
+def _bias_rows(w_c: jax.Array, bias_w: jax.Array, beta_group: jax.Array | None, pos: int) -> jax.Array:
+    """Source `pos`'s bias at a tile's rows: its group's `[1, D]` row where the rows share their weights
+    (`beta_group`), else each row's mix of the bias's table by its weights `w_c` (`[rows, knots]`), a sum of
+    the table's few rows elementwise, which each use's fusion forms where it reads it: no product
+    (`tr,rd->td`, a `[rows, D]` output of depth `knots`) and no `[rows, D]` panel held between the epilogue
+    and the sources' cotangents."""
+    if beta_group is not None:
+        return beta_group[pos][None, :]
+    table = bias_w[:, pos, :]
+    return functools.reduce(jnp.add, (w_c[:, knot:knot + 1] * table[knot][None, :]
+                                      for knot in range(table.shape[0])))
 
 
 def _shift_tile_pullback(
@@ -369,7 +382,7 @@ def _shift_tile_pullback(
         a_part = d_stream_c = None
         w_part = jnp.zeros_like(w_c) if cfg.weighed else None
 
-    d_shares_c, st_parts, b_parts, ew_list, w_part = _shift_epilogue_tile(
+    d_shares_c, st_parts, b_parts, w_part = _shift_epilogue_tile(
         vals, d_out_w, shares_c, starts_row, w_c=w_c, bias_w=bias_w, beta_group=beta_group,
         w_part=w_part, grouped=grouped, cfg=cfg)
     d_scores_c = mixed_sources._scores_cotangent(
@@ -397,10 +410,14 @@ def _shift_tile_pullback(
 
     out_sources = []
     for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
-        dv = ew_list[pos] * d_out_w
+        beta_s = None if bias_w is None else _bias_rows(w_c, bias_w, beta_group, pos)
+        share = shares_c[:, pos:pos + 1]
+        dv = (share - starts_row[0, pos] if beta_s is None
+              else share * (starts_row[0, pos] + beta_s) - starts_row[0, pos]) * d_out_w
         if d_stream_c is not None:
             dv = dv + starts_row[0, pos] * d_stream_c
-            st_parts[pos] = st_parts[pos] + jnp.sum(d_stream_c * v_c)
+            if cfg.need_starts:
+                st_parts[pos] = st_parts[pos] + jnp.sum(d_stream_c * v_c)
         if pos >= cfg.pre:
             t_idx = pos - cfg.pre
             c_dot = cd_c[:, t_idx:t_idx + 1]
@@ -423,7 +440,8 @@ def _shift_tile_pullback(
             out_sources.append(mixed_sources.cast_source_bar(src, dv))
 
     b_out = jnp.stack(b_parts, axis=0 if grouped else 1) if b_parts else None
-    return tuple(out_sources), a_part, q_part, b_out, k_part, w_part, jnp.stack(st_parts), d_fixed_c
+    st_out = jnp.stack(st_parts) if st_parts else None
+    return tuple(out_sources), a_part, q_part, b_out, k_part, w_part, st_out, d_fixed_c
 
 
 def _pull_one_group(
@@ -581,7 +599,7 @@ def _adapted_shift_pulled(
         return tuple(leaves_g[i] for i in live)
 
     cfg = _ShiftTileConfig(width, pre, scaled, compute, wide, shifted_partial,
-                           need_a, need_queries, need_bias, weighed)
+                           need_a, need_queries, need_bias, need_starts, weighed)
     pull = (functools.partial(_pull_grouped_shift, per=per, knots=knots, rank=rank) if per > 1
             else _pull_token_shift)
     s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = pull(
@@ -589,7 +607,8 @@ def _adapted_shift_pulled(
         tokens=tokens, cfg=cfg)
 
     a_bar = jnp.zeros_like(a_m) if a_bar_w is None else a_bar_w.astype(compute).astype(a_m.dtype)
-    starts_out = jnp.zeros_like(st_arr) if stated else starts_bar.reshape(1, len(srcs)).astype(st_arr.dtype)
+    starts_out = (jnp.zeros_like(st_arr) if starts_bar is None
+                  else starts_bar.reshape(1, len(srcs)).astype(st_arr.dtype))
     found = (
         tuple(s_bars), w_bar.astype(ws.dtype), state_bar, starts_out,
         queries_bar.astype(qs.dtype),

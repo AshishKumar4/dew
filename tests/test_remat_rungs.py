@@ -548,6 +548,23 @@ def test_an_architectures_remat_rungs_climb_and_restore(case):
 
 
 @pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
+def test_a_packed_feed_forwards_gate_held_apart_from_its_up_lies_where_its_rung_places_it():
+    """A feed-forward whose gate and up projections are one product (gpt-oss's interleaved experts') under a
+    rung offloading the gate's and saving the up's (`minimal_with_context_offload_gate`) keeps its gate's half
+    on the host: fewer device bytes for its backward than the rung saving both (`minimal_with_context`), more
+    than the one offloading both (`..._offload_mlpwi`), as a feed-forward of two products keeps them (row
+    21047: the one product under both names stayed whole on the device)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    (case,) = [case for case in RECOMPUTED if case.name == "causal_transformer+gpt_oss"]
+    model, variables, inputs = _built(case)
+    variables = _zeros_drawn(variables)
+    kept = [_saved(model.clone(remat=REMAT_POLICIES[name]), variables, inputs) for name in (
+        "minimal_with_context", "minimal_with_context_offload_gate", "minimal_with_context_offload_mlpwi")]
+    assert kept[0] > kept[1] > kept[2], kept
+
+
+@pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
 @pytest.mark.parametrize("case", RECOMPUTED, ids=[case.name for case in RECOMPUTED])
 def test_an_architectures_top_rung_steps_its_forward_as_it_does(case):
     _steps_its_forward(*_built(case))

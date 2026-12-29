@@ -1160,7 +1160,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             if isinstance(out, WriteCarry):
                 out, layer_writes = out.stream, out.writes
             elif slot is not None and written is not None:
-                layer_writes = (written.pop(WRITE_CONTROL_KEY),)
+                layer_writes = written.pop(WRITE_CONTROL_KEY).written
             if applied is not None:
                 out = applied.unshifted(out)
             out = out if span is None else span.carried(out)
@@ -1271,7 +1271,8 @@ def _run_writes(spec: WriteSpec | None, slot: WriteSlot | None, bank, offset: in
         writes = spec.window(offset, 1) if count == 1 else spec.run(offset, period, count // period)
     elif slot is not None and count == 1:
         writes = WriteSpec((0,), None if slot.prior is None else (slot.prior,),
-                           None if slot.tables is None else (slot.tables,), slot.weights, slot.eps)
+                           None if slot.tables is None else (slot.tables,), slot.weights, slot.eps,
+                           names=(slot.names,))
     else:
         writes = None
     return writes, None if writes is None else (writes.prior, writes.tables)

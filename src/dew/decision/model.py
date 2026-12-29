@@ -436,9 +436,9 @@ class DecisionModel(HeadedModel):
                                           inputs.tokens, rngs=rngs, method=query)
             return estimate(applied, offsets)
 
-    def refined_flops(self, lengths) -> float:
+    def refined_flops(self, lengths, *, token_time: bool = False) -> float:
         """One refinement query's work (`refined`): the backbone's own (`query_flops`)."""
-        return query_flops(self.backbone).refined_flops(lengths)
+        return query_flops(self.backbone).refined_flops(lengths, token_time=token_time)
 
     def logits(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
                train: bool = False, rngs: dict[str, jax.Array] | None = None,
