@@ -1022,6 +1022,186 @@ def _assert_explicit_cross_claim_and_cycle_gemm_t():
         _assert_vjp_parity(got_o, got_g, want_o, want_g, f"cycle_break_{arm}")
 
 
+def _assert_explicit_hook_cell_unit_subset_gemm_t():
+    """On a 2x4 Explicit mesh with 384 output columns and a real 32-column block epilogue hook
+    (`_blocks_less_their_most(..., unit=32)`), `(dp, tp)` claims (8 invalid 48-column shards) from either
+    a side operand or `rhs` itself exclude the invalid 8-shard subset before scoring and pick 4 legal
+    96-column shards (`tp`) on both `cells_mapped` and forced-XLA arms, with full VJP parity and compiled
+    `sm103` HLO running the real 32-column block hook at per-shard width 96 without full-width gathers."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.mesh import spec_partitions
+    from dew.telemetry import hlo, instrumentation
+
+    mesh_2x4 = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("dp", "tp"),
+                    axis_types=(AxisType.Explicit, AxisType.Explicit))
+    gpu_2x4 = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=8)).reshape(2, 4),
+                   ("dp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+    rng = np.random.default_rng(21110)
+    a = jnp.asarray(rng.standard_normal((128, 64)).astype(jnp.float32))
+    b = jnp.asarray(rng.standard_normal((128, 384)).astype(jnp.float32))
+    mom = jnp.asarray(rng.standard_normal((1, 64, 384)).astype(jnp.float32))
+    ct = jnp.asarray(rng.standard_normal((1, 64, 384)).astype(jnp.float32))
+    repl = PartitionSpec()
+    b_dt = PartitionSpec(None, ("dp", "tp"))
+    dt_spec = PartitionSpec(None, None, ("dp", "tp"))
+    tp_spec = PartitionSpec(None, None, "tp")
+
+    update32 = functools.partial(_blocks_less_their_most, unit=32)
+    want_o, want_g = _vjp_with_cotangent(
+        lambda x_, y_, m_: update32(_kernel_gradient(x_, y_, None), m_).astype(jnp.float32),
+        ct, a, b, mom,
+    )
+
+    def run_block32(x_, y_, m_, *, interpret: bool = True):
+        return gemm.gemm_t(
+            x_, y_, None, out_dtype=jnp.float32,
+            epilogue=Hook(hooks.ColumnLocal(update32, rows_local=True, unit=32),
+                          (Side(m_, ("groups", "rows", "columns")),)),
+            interpret_on_cpu=interpret,
+        )
+
+    for case_name, b_spec, m_spec in (
+        ("side_dt", repl, dt_spec),
+        ("rhs_dt", b_dt, repl),
+        ("both_dt", b_dt, dt_spec),
+    ):
+        for arm, choices in (("mapped", {}), ("xla", {"grouped_matmul": "xla"})):
+            with jax.set_mesh(mesh_2x4), generation.assumed("sm103"), generation.chosen(**choices):
+                got_o, got_g = jax.jit(
+                    lambda x_, y_, m_, g_: _vjp_with_cotangent(run_block32, g_, x_, y_, m_)
+                )(
+                    jax.device_put(a, NamedSharding(mesh_2x4, repl)),
+                    jax.device_put(b, NamedSharding(mesh_2x4, b_spec)),
+                    jax.device_put(mom, NamedSharding(mesh_2x4, m_spec)),
+                    jax.device_put(ct, NamedSharding(mesh_2x4, tp_spec)),
+                )
+            assert got_o.sharding.spec == tp_spec, (case_name, arm, got_o.sharding.spec)
+            assert spec_partitions(got_g[1].sharding.spec, 2) == spec_partitions(b_spec, 2), (
+                case_name, arm, got_g[1].sharding.spec)
+            assert spec_partitions(got_g[2].sharding.spec, 3) == spec_partitions(m_spec, 3), (
+                case_name, arm, got_g[2].sharding.spec)
+            _assert_vjp_parity(got_o, got_g, want_o, want_g, f"hook_unit32_{case_name}_{arm}")
+
+    # Compiled sm103 witness for the real 32-column block hook with rhs and momentum on `(dp, tp)`:
+    # executes at 96-column shards (`tp`), gathering only the 2-way `dp` axis (<= half tensor size).
+    rhs_bytes = 256 * 384 * 2
+    mom_bytes = 128 * 384 * 4
+    with jax.set_mesh(gpu_2x4), generation.assumed("sm103"):
+        comp = jax.jit(functools.partial(run_block32, interpret=False)).lower(
+            jax.ShapeDtypeStruct((256, 128), jnp.bfloat16, sharding=NamedSharding(gpu_2x4, repl)),
+            jax.ShapeDtypeStruct((256, 384), jnp.bfloat16, sharding=NamedSharding(gpu_2x4, b_dt)),
+            jax.ShapeDtypeStruct((1, 128, 384), jnp.float32, sharding=NamedSharding(gpu_2x4, dt_spec)),
+        ).compile()
+        (mod,) = hlo.compiled_modules(comp)
+        assert hlo.scheduled(mod)
+        assert comp.output_shardings.spec == tp_spec, comp.output_shardings
+        insts = list(hlo.instructions(mod))
+        # Per-shard contraction and 32-col block reduction run on 96-column shards (never 384 or 48).
+        widths = {tuple(op.proto.shape.dimensions)[-1] for op in insts
+                  if op.opcode in ("dot", "custom-call") and len(op.proto.shape.dimensions) >= 2}
+        assert 96 in widths and 384 not in widths and 48 not in widths, widths
+        rhs_gathers = instrumentation.weight_gathers(
+            comp, instrumentation.entry_weights(comp, (False, True, False)))
+        mom_gathers = instrumentation.weight_gathers(
+            comp, instrumentation.entry_weights(comp, (False, False, True)))
+        assert sum(rhs_gathers.values()) <= rhs_bytes // 4, rhs_gathers
+        assert sum(mom_gathers.values()) <= mom_bytes // 4, mom_gathers
+
+
+def _assert_explicit_mapped_meaning_parity_gemm_t():
+    """Mapped primal and its bound portable VJP meaning keep one identical cell layout when:
+    (1) a one-axis nonlocal `Parted` prologue (`row_unit=0, col_unit=1`) runs with `lhs` on `dp` and
+    `rhs` + epilogue side on `tp` -> `P(None, None, 'tp')` (never `P(None, 'dp', 'tp')`); and
+    (2) a formed operand carries `unreduced={'dp'}` while a side claims `'dp'` on rows with a 32-column
+    block hook (`rhs` on `(dp, tp)`, `mom` on `(None, dp, tp)`) -> `P(None, 'dp', 'tp')` on both primal
+    and VJP without the whole solver's `dim_reserved` rejecting the mapped row split."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh_2x4 = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("dp", "tp"),
+                    axis_types=(AxisType.Explicit, AxisType.Explicit))
+    rng = np.random.default_rng(21111)
+    a128 = jnp.asarray(rng.standard_normal((128, 128)).astype(jnp.float32))
+    b128 = jnp.asarray(rng.standard_normal((128, 128)).astype(jnp.float32))
+    m128 = jnp.asarray(rng.standard_normal((1, 64, 128)).astype(jnp.float32))
+    ct128 = jnp.asarray(rng.standard_normal((1, 64, 128)).astype(jnp.float32))
+    a_dp = PartitionSpec(None, "dp")
+    b_tp = PartitionSpec(None, "tp")
+    tp_spec = PartitionSpec(None, None, "tp")
+    parted_pro = hooks.Parted(lambda u, v: (u + v).astype(u.dtype), 2)
+
+    want_po, want_pg = _vjp_with_cotangent(
+        lambda x_, y_, m_: (_kernel_gradient(x_[:, :64] + x_[:, 64:], y_, None) + m_).astype(jnp.float32),
+        ct128, a128, b128, m128,
+    )
+    for arm, choices in (("mapped", {}), ("xla", {"grouped_matmul": "xla"})):
+        with jax.set_mesh(mesh_2x4), generation.assumed("sm103"), generation.chosen(**choices):
+            got_po, got_pg = jax.jit(
+                lambda x_, y_, m_, g_: _vjp_with_cotangent(
+                    lambda u, v, w: gemm.gemm_t(
+                        u, v, None, out_dtype=jnp.float32,
+                        prologue=Hook(parted_pro, ()),
+                        epilogue=Hook(lambda dw, s: (dw + s).astype(jnp.float32),
+                                      (Side(w, ("groups", "rows", "columns")),)),
+                        interpret_on_cpu=True,
+                    ),
+                    g_, x_, y_, m_,
+                )
+            )(
+                jax.device_put(a128, NamedSharding(mesh_2x4, a_dp)),
+                jax.device_put(b128, NamedSharding(mesh_2x4, b_tp)),
+                jax.device_put(m128, NamedSharding(mesh_2x4, tp_spec)),
+                jax.device_put(ct128, NamedSharding(mesh_2x4, tp_spec)),
+            )
+        assert got_po.sharding.spec == tp_spec, (arm, got_po.sharding.spec)
+        assert got_pg[0].sharding.spec == a_dp and got_pg[1].sharding.spec == b_tp, (arm, got_pg)
+        assert got_pg[2].sharding.spec == tp_spec, (arm, got_pg[2].sharding.spec)
+        _assert_vjp_parity(got_po, got_pg, want_po, want_pg, f"one_axis_nonlocal_{arm}")
+
+    # Differing formed placement: lhs enters `gemm_t` with `unreduced={'dp'}` from a real Explicit
+    # contraction over `'dp'`, while `mom` claims `('dp', 'tp')` on `(rows, columns)`.
+    b384 = jnp.asarray(rng.standard_normal((128, 384)).astype(jnp.float32))
+    mom384 = jnp.asarray(rng.standard_normal((1, 64, 384)).astype(jnp.float32))
+    ct384 = jnp.asarray(rng.standard_normal((1, 64, 384)).astype(jnp.float32))
+    u_left = jnp.asarray(rng.standard_normal((128, 32)).astype(jnp.float32))
+    u_right = jnp.asarray(rng.standard_normal((32, 64)).astype(jnp.float32))
+    update32 = functools.partial(_blocks_less_their_most, unit=32)
+    want_uo, want_ug = _vjp_with_cotangent(
+        lambda xl_, xr_, y_, m_: update32(
+            _kernel_gradient(jnp.einsum("ik,kj->ij", xl_, xr_), y_, None), m_).astype(jnp.float32),
+        ct384, u_left, u_right, b384, mom384,
+    )
+    b_dt = PartitionSpec(None, ("dp", "tp"))
+    dp_tp = PartitionSpec(None, "dp", "tp")
+    xl_spec, xr_spec = PartitionSpec(None, "dp"), PartitionSpec("dp", None)
+
+    def run_unreduced(xl_, xr_, y_, m_):
+        a_u = jnp.einsum("ik,kj->ij", xl_, xr_,
+                         out_sharding=PartitionSpec(None, None, unreduced={"dp"}))
+        return gemm.gemm_t(
+            a_u, y_, None, out_dtype=jnp.float32,
+            epilogue=Hook(hooks.ColumnLocal(update32, rows_local=True, unit=32),
+                          (Side(m_, ("groups", "rows", "columns")),)),
+            interpret_on_cpu=True,
+        )
+
+    for arm, choices in (("mapped", {}), ("xla", {"grouped_matmul": "xla"})):
+        with jax.set_mesh(mesh_2x4), generation.assumed("sm103"), generation.chosen(**choices):
+            got_uo, got_ug = jax.jit(
+                lambda xl_, xr_, y_, m_, g_: _vjp_with_cotangent(run_unreduced, g_, xl_, xr_, y_, m_)
+            )(
+                jax.device_put(u_left, NamedSharding(mesh_2x4, xl_spec)),
+                jax.device_put(u_right, NamedSharding(mesh_2x4, xr_spec)),
+                jax.device_put(b384, NamedSharding(mesh_2x4, b_dt)),
+                jax.device_put(mom384, NamedSharding(mesh_2x4, dp_tp)),
+                jax.device_put(ct384, NamedSharding(mesh_2x4, dp_tp)),
+            )
+        assert got_uo.sharding.spec == dp_tp, (arm, got_uo.sharding.spec)
+        assert got_ug[0].sharding.spec == xl_spec and got_ug[1].sharding.spec == xr_spec, (arm, got_ug[:2])
+        assert got_ug[2].sharding.spec == b_dt and got_ug[3].sharding.spec == dp_tp, (arm, got_ug[2:])
+        _assert_vjp_parity(got_uo, got_ug, want_uo, want_ug, f"unreduced_formed_side_{arm}")
+
+
 def _assert_explicit_row_sharded_xla_and_bcast_gemm_t(mesh, lhs, rhs, row_gain, mom, ct, run_fn,
                                                       want_out, want_grads):
     """Forced XLA dense `gemm_t` with row-sharded prologue (`left P('tensor', None)`) and column-sharded,
@@ -1092,6 +1272,8 @@ def _assert_explicit_row_sharded_xla_and_bcast_gemm_t(mesh, lhs, rhs, row_gain, 
     _assert_explicit_divisibility_subset_gemm_t()
     _assert_explicit_offmesh_side_and_compound_partial_gemm_t()
     _assert_explicit_cross_claim_and_cycle_gemm_t()
+    _assert_explicit_hook_cell_unit_subset_gemm_t()
+    _assert_explicit_mapped_meaning_parity_gemm_t()
 
     def bcast_ref(a, b, rg):
         formed = jnp.broadcast_to(rg[:, None], a.shape).astype(a.dtype)
