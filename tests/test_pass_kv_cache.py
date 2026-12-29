@@ -244,6 +244,59 @@ def test_a_loops_branch_named_as_a_first_pass_keeps_its_cache():
                     seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
 
 
+def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_models_width():
+    """A looped decoder at a model's width (eight query heads of 128 over two of keys, its store a paged pool
+    of pages of 16) whose rows two H100s split, its one-token step lowered for them (compile-only): each
+    Rime decode its later passes launch from the carried state of their own window's keys
+    (`pass_keys.carried`) reads the pool's own pages under its rows' table, and no operation of the step
+    makes a cache's rows of keys gathered from the pool, so no later pass reads its first pass's keys
+    through a copy of them. On a host its calls' logits are its uncached forward's, which reads both sources
+    (check 1)."""
+    from flax import linen as nn
+    from jax.extend.mlir import ir
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
+
+    rows, capacity, head_dim = 2, 128, 128
+    looped = tiny(dtype="bfloat16", emb_features=1024, num_heads=8, num_kv_heads=2, head_dim=head_dim,
+                  mlp_features=1024, max_seq_len=capacity, kv_cache=KVCache(page_size=16),
+                  loop=Loop(3, step_norm=False, pass_kv_window=2))
+    ids = jax.ShapeDtypeStruct((rows, 1), jnp.int32)
+    variables = jax.eval_shape(lambda: nn.unbox(looped.init(jax.random.key(0), jnp.zeros((rows, 1), int))))
+    cache = jax.eval_shape(lambda variables: allocated_cache(looped, variables, rows), variables)
+
+    def step(variables, cache, ids):
+        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    lowered = lowered_for(step, (variables, cache, ids), "sm90",
+                          Expected((("data", 2),), (P(), P(), P("data")), frozenset()))
+    pools = {tuple(leaf.shape) for leaf in jax.tree.leaves(cache)
+             if leaf.ndim == 4 and leaf.shape[-1] == head_dim}
+
+    def decode(operation):
+        # A decode's keys operand, and whether it starts from a carried state (`initial`, a later pass's).
+        if rime_launch(operation) not in ("rime.attention_decode_direct", "rime.attention_decode_split_kv"):
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        return "initial" in stated, typed(operation.operands)[1][0]
+
+    launched = reached_operations(lowered, decode)
+    assert any(initial for initial, _ in launched), launched
+    assert {keys for _, keys in launched} <= pools, (pools, launched)
+    made = [shape for shapes in reached_operations(lowered, lambda operation: typed(operation.results))
+            for shape, _ in shapes]
+    gathered = [shape for shape in made if len(shape) == 4 and shape[0] == rows and capacity in shape[1:3]
+                and shape[-1] == head_dim]
+    assert not gathered, gathered
+
+    split = CALLS["in chunks"]
+    assert_as_exact(_calls(looped, split), dew_path(_uncached(looped, split)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB), "a later pass's step at a model's width",
+                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+
+
 def _carried_merged(query, keys, values, lengths, carried):
     """One query a row `[rows, heads, head_dim]` over its first `lengths` keys of `keys` and `values` `[rows,
     capacity, kv_heads, ...]` from a `carried` state (the softmax's before the first key: `[rows, heads, 1]`
@@ -297,21 +350,18 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
                     seeds=FEWEST_SEEDS)
 
 
-ROUTED = {"a cursor step": ({}, {}, {"rime"}),
-          "a caller's key validity": ({}, {"attention_key_valid": np.arange(64) != 1}, set()),
+ROUTED = {"a caller's key validity": ({}, {"attention_key_valid": np.arange(64) != 1}, set()),
           "a softmax outside fp32": ({"force_fp32_for_softmax": False}, {}, set())}
-"""A later pass's one-token step traced for an H100: the model's fields, the step's inputs, and the kernels
-its paged decode takes."""
+"""A later pass's one-token step traced for an H100 that no paged decode takes: the model's fields, the
+step's inputs, and the kernels its paged decode takes (`test_each_later_passs_step_reads_its_first_passs_
+pool_where_it_lies_at_a_models_width` holds a step Rime's decode takes)."""
 
 
 @pytest.mark.parametrize("case", list(ROUTED))
 def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies(case):
-    """A looped decoder's one-token step traced for an H100: where the step's mask is its cursor's and Rime's
-    decode honors its arithmetic, each later pass's attention reads its first pass's store through that
-    decode, where the store lies, from the state of its own keys of its window (`pass_keys.carried`), the
-    two sources never laid one after the other, and a first pass's step over its dense store asks no paged
-    decode. A step whose keys a caller's validity hides, or whose softmax runs outside fp32, which no paged
-    decode takes (`kv_cache.RIME_PAGED`'s requirements), reads both sources through the layer's attention."""
+    """A looped decoder's one-token step traced for an H100 whose keys a caller's validity hides, or whose
+    softmax runs outside fp32, which no paged decode takes (`kv_cache.RIME_PAGED`'s requirements): each
+    later pass reads both sources through the layer's attention."""
     fields, given, kernels = ROUTED[case]
     looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
                   mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
