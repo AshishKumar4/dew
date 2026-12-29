@@ -2076,8 +2076,7 @@ def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, *,
     with typed_mesh(mesh_anchor(lhs, rhs)):
         if (mapped := grouped_shard_specs(lhs, rhs, dimension_numbers, path=path)) is not None:
             lhs_spec, rhs_spec, out_spec, local_lhs, local_rhs = mapped
-            with on_each_device():
-                local_groups = admit(local_lhs, local_rhs, whole=True)
+            local_groups = on_each_device(lambda: admit(local_lhs, local_rhs, whole=True))
             if local_groups is None:
                 return None
             lhs, rhs = sums_taken((lhs, rhs))
