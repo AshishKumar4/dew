@@ -13,6 +13,7 @@ import gc
 import itertools
 import json
 import logging
+import math
 import struct
 import types
 import weakref
@@ -191,6 +192,134 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung, first=0, *, once=False: parted.append(rung) or 1)
     assert split == 1 and parted == [start] and fake.asked == [start], (parted, fake.asked)
+
+
+def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits_while_faster():
+    """A fit at XLA's effort (`Rung.pipelined`) recomputing more than its start: the lighter places, each at
+    XLA's default effort, which holds no pipelined collectives' or twice-unrolled loops' buffers, are asked at
+    the fit's split, the lightest first, whose miss measures the default effort's schedule, then the lightest
+    that miss's live set reads as fitting, none lighter than that one asked (a looped 9B hybrid over eight
+    B300s fit 'minimal' at the default effort, 86 GiB under XLA's, where its O1 jump stood on
+    'save_dot_except_mlpwi'). A miss that prices none of the rest (no live set stated) leaves them asked in
+    the ladder's order. The fit is priced at its fewest seconds, its exposed gathers beside the longer of
+    its roofline and its hideable gathers (`Updated.least`); each place is asked while its roofline alone is
+    under that, and the first that fits is taken only where its update with none of its gathers hidden is
+    (`Updated.most`): bounds that overlap claim no speedup. Where the lightest's miss reads none of the rest
+    as fitting, or the next is no faster, the search stands at the fit."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import Rung, Shortfall
+    from dew.training.repricing import Priced, Updated, unpipelined
+
+    model = lm(policy="auto").objective.model
+    fit = Rung((model.clone(remat=REMAT_POLICIES["save_dot_except_mlpwi"]),), None, fused=False,
+               xla_defaults=False, narrow=True)
+    lighter = [dataclasses.replace(fit, modules=(model.clone(remat=REMAT_POLICIES[name]),), pipelined=False)
+               for name in ("minimal_with_scan_and_conv", "minimal_with_conv", "minimal")]
+    fake = SimpleNamespace(asked=[], current=fit)
+    fake.at = lambda rung: setattr(fake, "current", rung)
+    fake.rung_now = lambda: fake.current
+    fake.rung = lambda: remat_record(fake.current.modules[0].remat)
+    fake.short = lambda rung: (1, rung)
+    fake.gather = lambda value: [value]
+
+    # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s exposed and 0.5 s
+    # hideable, at fewest 0.2 s beside the longer of 0.8 s and 1 s.
+    fitted = Updated(0.8, (0.1, 0.1), (0.5, 0.5))
+
+    def asked(reads, roofline=0.4, gathers=(0.2, 0.0)):
+        named, compiled = [], []
+        fake.asked, fake.current = [], fit
+        # Each place's roofline and a microbatch's gathers its compile reads, exposed and hideable.
+        fake.cheaper = lambda split, priced: roofline < priced.fewest
+        fake.update_priced = lambda split, target: Updated(roofline, *((each, each) for each in gathers))
+        # The lightest's miss reads the last as the lightest fitting, past the one between, or prices them
+        # and reads none, or prices none.
+        fake.by_shortfall = lambda rungs, missed: Shortfall(rungs, rungs[-1] if reads == "last" else None,
+                                                            reads != "unpriced")
+
+        def fits(split):
+            compiled.append(fake.rung())
+            return fake.rung() == "minimal"
+
+        fake.fits_here = fits
+        priced = Priced(None, 2, fitted.least(2))
+        return unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
+
+    split, compiled, named, standing = asked("last")
+    assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal"], compiled
+    assert standing == lighter[-1] and not standing.pipelined
+    split, compiled, named, standing = asked("unpriced")
+    assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal_with_conv", "minimal"]
+    assert standing == lighter[-1]
+    assert asked("none") == (None, ["minimal_with_scan_and_conv"], ["minimal_with_scan_and_conv"], fit)
+    # Its roofline alone no faster than the fit's update: none asked.
+    assert asked("last", roofline=1.2) == (None, [], [], fit)
+    # At most 0.4 s and 2 x 0.3 s hideable, 1 s, under the fit's fewest 1.2 s: taken.
+    assert asked("last", gathers=(0.0, 0.3))[0] == 2
+    # At fewest 1 s, its 0.5 s hideable hidden, but at most 1.4 s: the bounds overlap, the search stands at
+    # the fit, as where its exposed gathers leave it slower.
+    # A gather on a link of no stated rate, unbounded at most, alike.
+    for gathers in ((0.0, 0.5), (0.5, 0.0), (0.0, math.inf)):
+        assert asked("last", gathers=gathers) == (None, ["minimal_with_scan_and_conv", "minimal"],
+                                                  ["minimal_with_scan_and_conv", "minimal"], fit)
+
+
+@pytest.mark.mesh(devices=8)
+def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
+    """On a mesh of FSDP and tensor axes, a weight gather's device groups (by device index in the mesh's
+    order) name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the
+    FSDP link's; within the tensor axis's, the tensor link's (`StepCompiler.links`, stated or measured);
+    across both, or over every device (no groups stated), no one link's. A microbatch's gathers are priced
+    each on its own link at its rate, at its fewest and most runs, the exposed apart from those a launch may
+    hide; one on no link of a rate none at fewest and unbounded at most (row 21048: the FSDP link alone was
+    priced, every other gather refused)."""
+    from dew.mesh import FSDP_AXIS, TENSOR_AXIS
+    from dew.telemetry.instrumentation import WeightGather
+    from dew.training.repricing import axis_groups, crossings, priced_gathers, within
+
+    mesh = jax.make_mesh((4, 2), (FSDP_AXIS, TENSOR_AXIS), devices=jax.devices()[:8])
+    fsdp, tensor = axis_groups(mesh, FSDP_AXIS), axis_groups(mesh, TENSOR_AXIS)
+    assert sorted(map(sorted, fsdp)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
+    assert sorted(map(sorted, tensor)) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+    def on(links, *groups: tuple[int, ...]) -> bool:
+        return within(WeightGather("forward", 64, (1.0, 1.0), hidden=False, groups=groups), links, mesh.size)
+
+    assert on(fsdp, (0, 2, 4, 6), (1, 3, 5, 7)) and on(fsdp, (0, 4), (2, 6), (1, 5), (3, 7))
+    assert on(tensor, (0, 1), (2, 3), (4, 5), (6, 7)) and not on(fsdp, (0, 1), (2, 3), (4, 5), (6, 7))
+    assert not any(on(links, (0, 1, 2, 3), (4, 5, 6, 7)) or on(links) for links in (fsdp, tensor))
+
+    def gather(runs: tuple[float, float], groups: list[frozenset[int]], *, hidden: bool = False
+               ) -> WeightGather:
+        return WeightGather("forward", 1024, runs, hidden=hidden,
+                            groups=tuple(tuple(sorted(group)) for group in groups))
+
+    # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
+    gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
+    rates = {FSDP_AXIS: 256.0, TENSOR_AXIS: 1024.0}
+    assert priced_gathers(crossings(gathered, mesh), mesh, rates) == ((3.0, 4.0), (9.0, 9.0))
+    assert priced_gathers(crossings(gathered, mesh), mesh, {FSDP_AXIS: 256.0}) == (
+        (3.0, math.inf), (9.0, 9.0))
+    across = gather((1.0, 1.0), [frozenset(range(8))], hidden=True)
+    assert priced_gathers(crossings([*gathered, across], mesh), mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_link_stated_nowhere_is_read_at_its_placements_figure():
+    """An FSDP link a run states nowhere is read at its figure for the placement it spans
+    (`StepCompiler.link_rate`: a resumed run's by `link_topology`), and a stated one as stated."""
+    from test_compile_ahead import fine_tune
+
+    from dew.distributed.placement import link_topology
+    from dew.mesh import FSDP_AXIS
+    from dew.nn.sharding import Link
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    resumed = fine_tune(mesh)._compiler
+    resumed._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
+    stated = fine_tune(mesh, links={FSDP_AXIS: Link(1.0e11, None)})._compiler
+    assert (resumed.link_rate(mesh, FSDP_AXIS), stated.link_rate(mesh, FSDP_AXIS)) == (2.0e9, 1.0e11)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
@@ -512,9 +641,9 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     plan = trainer._compiled.planned
     sampled = plan.sampled.executable
     table = trainer._compiler._executables
-    sample_key = next(key for key in table if table[key].executable is sampled)
+    sample_key = next(key for key in table if table[key] is sampled)
     # The ordinary program can age out before the later inspection program.
-    table.pop(next(key for key in table if table[key].executable is plan.executable), None)
+    table.pop(next(key for key in table if table[key] is plan.executable), None)
     step, watched = (step_fits(program, trainer.device_mesh, plan.candidate.held)[1]
                      for program in (plan.executable, sampled))
     assert watched < step

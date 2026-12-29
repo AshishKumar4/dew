@@ -10,6 +10,7 @@ from reference_error import assert_as_exact
 
 from dew.nn import sparse_selection
 from dew.nn.kernels import generation, selection
+from dew.nn.precision import at_least_fp32
 
 CHOICES = frozenset({"sparse_attention", "top_k", "indexer_scores", "selected_bits"})
 """The `generation.CHOICES` entries the family runs, which the matrices' own test reads with every other
@@ -20,8 +21,9 @@ KERNELS = {"sparse_attention": frozenset({"rime"}), "top_k": frozenset({"rime"})
 """The non-generic kernels run under test: `sparse_attention`'s Rime decode by the cells; `top_k`'s Rime
 launch by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted selection's mask, its
 meaning traced for an H100 and, by the attention kernels' GPU flow, launched on a GPU, and compiled for one
-as a single launch without a spill; `indexer_scores`' Rime launch by its meaning's parity with the written
-scores, dense and paged, and its one launch compiled on every GPU at any count of heads; and
+as a single launch without a spill; `indexer_scores`' Rime launch by the cells (`_indexer_scores_on_par`:
+dense keys and a paged cache's live windows, launched on each GPU), by its meaning's parity with the
+written scores, dense and paged, and its one launch compiled on every GPU at any count of heads; and
 `selected_bits`' Rime launch by its meaning's bits, its own launch on a B300 and its placement on an
 Explicit mesh."""
 
@@ -70,7 +72,8 @@ def _draw(dtype, seed: int):
 
 @matrix_cell("sparse_attention", CASES)
 def a_sparse_attention_step_is_on_par(case: tuple[str, ...]) -> None:
-    """`sparse_selection.rime_context` on `case`'s GPU on par with `blocked_context` (check 1)."""
+    """`sparse_selection.rime_context` on `case`'s GPU on par with `blocked_context` (check 1), and the
+    indexer's scores that select its keys on par with the scores written out (`_indexer_scores_on_par`)."""
     combination = dict(zip(AXES["sparse_attention"], case, strict=True))
     dtype = _dtype(combination["dtype"])
     ours_fn = sparse_selection.rime_context(SCALE, None, LENGTH)
@@ -83,3 +86,67 @@ def a_sparse_attention_step_is_on_par(case: tuple[str, ...]) -> None:
     with generation.assumed(combination["generation"]):
         assert_as_exact(jax.jit(run), jax.jit(ref_fn), functools.partial(_draw, dtype),
                         f"sparse_attention {'-'.join(case)}", seeds=SEEDS)
+    _indexer_scores_on_par(case)
+
+
+WINDOWS, PER, SIZE = 64, 4, 64
+"""An indexer cell's windows a row, and its paged cache's entry and page (`PagedEntries`: `SIZE // PER`
+entries a page)."""
+
+
+def _scores_draw(dtype, paged: bool, seed: int):
+    """An indexer cell's queries `[B, L, H, R]`, keys (a dense `[B, WINDOWS, R]`, or a paged cache's pool and
+    each row's table, its pages in no row's order) and each row's live windows."""
+    keys = jax.random.split(jax.random.key(seed), 3)
+    query = jax.random.normal(keys[0], (BATCH, LENGTH, HEADS, RANK), dtype)
+    live = jnp.asarray([WINDOWS, WINDOWS // 2 + 3], jnp.int32)
+    if not paged:
+        return query, jax.random.normal(keys[1], (BATCH, WINDOWS, RANK), dtype), live
+    pages = BATCH * WINDOWS * PER // SIZE
+    pool = jax.random.normal(keys[1], (pages, SIZE // PER, RANK), dtype)
+    table = jax.random.permutation(keys[2], pages).reshape(BATCH, pages // BATCH).astype(jnp.int32)
+    return query, pool, table, live
+
+
+def _written_scores(query, *keys_and_live, paged: bool):
+    """The scores written out on their own: each live window's key (a paged cache's at its table's page and
+    its place in it), each head's agreement with it past its relu, summed over the heads and scaled; zero
+    past a row's live windows; at fp32 at least, and at the operands' own width past it (a truth arm's
+    widened float64 kept)."""
+    if paged:
+        pool, table, live = keys_and_live
+        at = jnp.arange(WINDOWS)
+        keys = pool[table[:, at // (SIZE // PER)], at % (SIZE // PER)]
+    else:
+        keys, live = keys_and_live
+    width = at_least_fp32(query.dtype)
+    wide = jnp.einsum("blhr,bwr->blhw", query.astype(width), keys.astype(width))
+    scores = jnp.sum(jnp.maximum(wide, 0), axis=2) * SCALE
+    return jnp.where(jnp.arange(WINDOWS) < live[:, None, None], scores, 0)
+
+
+def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
+    """`sparse_selection.summed_agreements` on `case`'s GPU over dense keys and a paged cache's live
+    windows, on par with the scores written out on their own (`_written_scores`, check 1), its executable
+    making Rime's launch and no dot of XLA's own where it runs on the GPU (`truths_ahead.library_arm`,
+    checked on the executable that runs, prepared or the run's own, never by a trace's routes)."""
+    from truths_ahead import library_arm
+
+    from dew.nn.paged_entries import PagedEntries
+
+    combination = dict(zip(AXES["sparse_attention"], case, strict=True))
+    dtype = _dtype(combination["dtype"])
+    for paged in (False, True):
+        def ours(query, *keys_and_live, paged=paged):
+            if paged:
+                pool, table, live = keys_and_live
+                keys = PagedEntries(pool, table, PER, SIZE)
+            else:
+                keys, live = keys_and_live
+            return sparse_selection.summed_agreements(query, keys, SCALE, live=live)
+
+        with generation.assumed(combination["generation"]):
+            assert_as_exact(library_arm(jax.jit(ours), "__rime$kernel", kernel="indexer"),
+                            jax.jit(functools.partial(_written_scores, paged=paged)),
+                            functools.partial(_scores_draw, dtype, paged),
+                            f"indexer_scores {'-'.join(case)} {'paged' if paged else 'dense'}", seeds=SEEDS)

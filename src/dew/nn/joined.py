@@ -64,7 +64,7 @@ from .kernels.projections import (
     recipe_takes,
     shard_placement,
 )
-from .kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select
+from .kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
 from .sharding import launched_whole, on_shards
 
 
@@ -367,11 +367,11 @@ def _projection(projection: nn.Module, x: jax.Array):
 
 def _unstored(form: Refusal) -> None:
     """None, a projection storing no consumer for what of its own `form` the stored stage cannot take, which
-    its selector is told (`fused_gemm.form_refused`): a call naming the stage fused raises there, never
+    its selector is told (`fused_gemm.EPILOGUE`): a call naming the stage fused raises there, never
     falling back to the projection apart."""
     from .kernels import fused_gemm
 
-    fused_gemm.form_refused(form)
+    selected(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(form=form))
 
 
 def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
@@ -398,8 +398,10 @@ def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
         if after is None:
             return _unstored(Refusal('bias', "the projection's bias is no epilogue of its product",
                                      row=INHERENT))
-    with on_each_device() if shards is not None else contextlib.nullcontext():
-        store = planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
+    def planned():
+        return planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
+
+    store = planned() if shards is None else on_each_device(planned)
     if store is None:
         return None
     operands = prepared(x, leaves)

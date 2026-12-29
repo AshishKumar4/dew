@@ -6,7 +6,7 @@ channel's `N` states `h_t = exp(delta_t A) h_{t-1} + delta_t x_t B_t` read as `y
 head's channels sharing its decay); the forward returns each span's entering states, `[B, spans, C]` (a
 selective scan's `[B, spans, C, N]`) fp32 at spans of `span_tokens` tokens (Rime's layout's,
 `rows_dispatch.ChannelWalk.span`), which the backward reads in the call's entering states'
-place. The normalized WKV4 walk saves its three state components every turn."""
+place. The normalized WKV4 walk saves its carry every turn."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from dew.mesh import MeshAxes, explicit_placement, named_partitions, spec_partitions
 from dew.nn.precision import softplus
 from dew.nn.sharding import varying_like
 
@@ -279,32 +280,106 @@ def selective_scan_bwd(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Arr
 
 def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.Array,
                  state: jax.Array, starts: jax.Array | None, *, span_tokens: int):
-    """FLA's recurrent RWKV4 in the state's precision. The carry before each turn is the backward's
-    checkpoint. A reset discards all three components. A tie for the new frame belongs to the key."""
+    """FLA's recurrent RWKV4 in the state's precision, each frame aged from the key that won it as Rime's
+    walk ages it: `fma(age, decay, key)`, rounded once, so a key wins the frame here where it wins it there.
+    The carry, `state`'s, the final one's and the one before each turn (the backward's checkpoint), is its
+    numerator and denominator in that frame, the frame's key and the tokens it has aged since (`wkv4_carry`;
+    no derivative reads the count): a walk taken up again from its carry goes on as if it had not been cut.
+    A reset empties it. A tie for the new frame belongs to the key. What a token's step reads is placed alike
+    first (`_walked_alike`), so the carry enters the walk placed as each step leaves it."""
     batch, length, _ = key.shape
     fresh = jnp.zeros((batch, length), bool) if starts is None else starts != 0
+    along = ("rows", "time", "channels")
+    key, value, fresh, decay, bonus, state = _walked_alike(
+        (key, along), (value, along), (fresh, along[:2]), _channels(decay), _channels(bonus),
+        (state, ("rows", None, "channels")))
     tokens = tuple(jnp.swapaxes(part, 0, 1) for part in (key, value, fresh))
     state = varying_like(state, *tokens, decay, bonus)
+    rate = jnp.broadcast_to(decay, state[:, 0].shape).astype(state.dtype)
+
+    def aged(origin, age):
+        return jax.lax.fma(age.astype(state.dtype), rate, origin)
 
     def step(carry, token):
         k, v, first = token
         k, v = k.astype(state.dtype), v.astype(state.dtype)
-        alpha, beta, top = carry
+        alpha, beta, top, origin, age = carry
         alpha, beta = (jnp.where(first[:, None], 0.0, x) for x in (alpha, beta))
-        top = jnp.where(first[:, None], -jnp.inf, top)
+        top, origin = (jnp.where(first[:, None], -jnp.inf, x) for x in (top, origin))
+        age = jnp.where(first[:, None], 0, age)
         own = bonus + k
         tau = jnp.maximum(own, top)
         past, present = jnp.exp(top - tau), jnp.exp(own - tau)
         out = (past * alpha + present * v) / (past * beta + present)
-        aged = decay + top
-        frame = jnp.where(k >= aged, k, aged)
-        kept, added = jnp.exp(aged - frame), jnp.exp(k - frame)
-        after = (kept * alpha + added * v, kept * beta + added, frame)
+        later = aged(origin, age + 1)
+        won = k >= later
+        frame = jnp.where(won, k, later)
+        kept, added = jnp.exp(later - frame), jnp.exp(k - frame)
+        after = (kept * alpha + added * v, kept * beta + added, frame, jnp.where(won, k, origin),
+                 jnp.where(won, 0, age + 1))
         return after, (out, carry)
 
-    final, (out, before) = jax.lax.scan(step, (state[:, 0], state[:, 1], state[:, 2]), tokens)
-    checkpoints = jnp.stack([part[::span_tokens].swapaxes(0, 1) for part in before], axis=2)
-    return out.swapaxes(0, 1).astype(jnp.result_type(key, value)), jnp.stack(final, axis=1), checkpoints
+    def laid(carry, axis):
+        alpha, beta, _, origin, age = carry
+        return wkv4_carry(alpha, beta, origin, age, axis=axis)
+
+    origin, age = state[:, 2], wkv4_ages(state)
+    final, (out, before) = jax.lax.scan(step, (state[:, 0], state[:, 1], aged(origin, age), origin, age),
+                                        tokens)
+    checkpoints = laid([part[::span_tokens].swapaxes(0, 1) for part in before], 2)
+    return out.swapaxes(0, 1).astype(jnp.result_type(key, value)), laid(final, 1), checkpoints
+
+
+def _channels(x: jax.Array) -> tuple[jax.Array, tuple[str, ...]]:
+    """A channel's parameter `[C]`, or a row's `[B, C]`, beside the walk's dimensions of its axes
+    (`_walked_alike`)."""
+    return x, ("channels",) if x.ndim == 1 else ("rows", "channels")
+
+
+def _walked_alike(*operands: tuple[jax.Array, tuple[str | None, ...]]) -> list[jax.Array]:
+    """Each operand, an array beside the walk's dimension each of its axes is (its rows, its time, its
+    channels; None for one the walk reads whole, a carry's fields), placed at one placement of the walk where
+    an Explicit axis places any of them: the rows and the channels as JAX places an elementwise result from
+    the operands (`dew.nn.sharding.named_partitions`), the time and every other axis whole, which a walk
+    token by token goes along. A token's step then reads values placed alike and leaves its carry so (row
+    21104: keys whole beside values or documents split by rows left a carry that entered whole split), every
+    spec is built from the walk's alone, so no mesh axis places two axes of one operand, and each reshard's
+    transpose places its cotangent as its operand was. The native walk's map takes the same placement
+    (`dew.nn.kernels.diagonal.channel_plan`)."""
+    planned = named_partitions(operands, ("rows", "channels"))
+    if planned is None:
+        return [x for x, _ in operands]
+    mesh, (rows, channels) = planned
+    walk: dict[str | None, MeshAxes] = {"rows": rows, "channels": channels}
+    walked = []
+    for x, dimensions in operands:
+        held = tuple(walk.get(named) for named in dimensions)
+        placed = explicit_placement(jax.typeof(x))
+        same = (placed is not None and placed.mesh == mesh
+                and held == spec_partitions(placed.spec, x.ndim))
+        walked.append(x if same else jax.sharding.reshard(
+            x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*held))))
+    return walked
+
+
+def wkv4_ages(state: jax.Array) -> jax.Array:
+    """A WKV4 carry's ages (`wkv4_carry`): its last part's bits, read as the unsigned count of its width."""
+    return jax.lax.bitcast_convert_type(state[:, 3], _count(state.dtype))
+
+
+def wkv4_carry(numerator: jax.Array, denominator: jax.Array, origin: jax.Array, age: jax.Array, *,
+               axis: int = 1) -> jax.Array:
+    """A WKV4 carry, its four parts stacked along `axis`: the numerator and denominator in the frame
+    `fma(age, decay, origin)`, the key that frame came from, and the tokens it has aged since, an integer
+    whose bits the last part holds in the others' dtype (Rime's `wkv4` carry): a float count rounds past
+    2^24 tokens, and the frame it ages would round with it."""
+    held = jax.lax.bitcast_convert_type(age.astype(_count(numerator.dtype)), numerator.dtype)
+    return jnp.stack((numerator, denominator, origin, held), axis=axis)
+
+
+def _count(dtype) -> jnp.dtype:
+    """The unsigned integer of `dtype`'s width, whose bits a carry's age keeps."""
+    return jnp.dtype(f"uint{jnp.dtype(dtype).itemsize * 8}")
 
 
 def _wkv4_decomp(*operands: jax.Array, span_tokens: int):
@@ -319,7 +394,8 @@ def _wkv4_bwd_decomp(*operands: jax.Array, span_tokens: int):
     def walked(k, v, w, u, state):
         return _wkv4_decomp(k, v, w, u, state, *starts, span_tokens=span_tokens)[:2]
 
-    # Each row returns its own decay and bonus cotangents. Their sum spans the row mesh as well.
+    # Each row returns its own decay and bonus cotangents. Their sum spans the row mesh as well. The first
+    # turn's checkpoint is the entering state.
     rows = (key.shape[0], key.shape[-1])
     _, pull = jax.vjp(walked, key, value, jnp.broadcast_to(decay, rows), jnp.broadcast_to(bonus, rows),
                       entering[:, 0])
@@ -328,7 +404,7 @@ def _wkv4_bwd_decomp(*operands: jax.Array, span_tokens: int):
 
 def wkv4(key, value, decay, bonus, state, starts, *, span_tokens: int):
     """Emit the normalized walk. Keys and values may use different storage dtypes. Its output has their
-    common dtype, its final state and the entering states of its turns are fp32."""
+    common dtype, its final state and the entering states of its turns fp32 carries (`wkv4_carry`)."""
     operands = (key, value, decay, bonus, state, *(() if starts is None else (starts,)))
     return _emit("rime.wkv4", _wkv4_decomp, *operands, span_tokens=span_tokens)
 

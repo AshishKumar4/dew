@@ -56,23 +56,12 @@ class Operation:
     """One of JAX's operations as the term language speaks it (§1), declared on its primitive object
     (`OPERATIONS`): its `symbol` in the language (the primitive's own name), the term it is written as
     (`kind`: a binary or unary function, a comparison, a layout change, a reduction over its `monoid`, a cast,
-    a selection, a product), and what its value proves of its operand's (`_real_bound`, `_bounded`): a
-    magnitude at most 1 over a real operand of any magnitude (`bounded`; over a complex one, `sin(pi/2 +
-    89j)` is 2.2e38), one no larger than its operand's (`keeps_magnitude`), an integer it rounds to, no
-    larger than its operand's or 1 (`integral`: `ceil(2**-126)` is 1), a bitwise result, a boolean's at most
-    1 and an integer's any value of its dtype (`bitwise`: int32's `not(-2**31)` is `2**31 - 1`), a value at
-    most 0 where its operand is (`keeps_sign`; a conversion where it keeps the sign, `_keeps_sign`). Which
-    units an operation's work is the kernels' counter states (`operation_work.SPECIAL_FUNCTIONS`,
-    `cost.work`)."""
+    a selection, a product). What its value proves of its operand's is Rime's to say, and which units its
+    work is the kernels' counter states (`op_work.SPECIAL_FUNCTIONS`, `cost.work`)."""
 
     symbol: str
     kind: str
     monoid: str | None = None
-    bounded: bool = False
-    keeps_magnitude: bool = False
-    integral: bool = False
-    bitwise: bool = False
-    keeps_sign: bool = False
 
 
 OPERATIONS: dict[jcore.Primitive, Operation] = {}
@@ -84,34 +73,32 @@ for ordinary, equal-shape floating arrays; other equations outside the language 
 another library's primitive of the same name."""
 
 
-def _speaks(kind: str, *primitives: jcore.Primitive, **facts) -> None:
+def _speaks(kind: str, *primitives: jcore.Primitive, monoid: str | None = None) -> None:
     """Declares `primitives` operations of the language of `kind`, each under its own name."""
     for primitive in primitives:
-        OPERATIONS[primitive] = Operation(primitive.name, kind, **facts)
+        OPERATIONS[primitive] = Operation(primitive.name, kind, monoid)
 
 
 _speaks("binary", jax.lax.add_p, jax.lax.sub_p, jax.lax.mul_p, jax.lax.div_p, jax.lax.max_p, jax.lax.min_p,
         jax.lax.atan2_p, jax.lax.rem_p, jax.lax.nextafter_p)
 OPERATIONS[ad_util.add_jaxvals_p] = OPERATIONS[jax.lax.add_p]
 _speaks("binary", jax.lax.pow_p)
-_speaks("binary", jax.lax.and_p, jax.lax.or_p, jax.lax.xor_p, bitwise=True)
+_speaks("binary", jax.lax.and_p, jax.lax.or_p, jax.lax.xor_p)
 _speaks("unary", jax.lax.sign_p, jax.lax.integer_pow_p, jax.lax.square_p, jax.lax.erf_inv_p,
         jax.lax.is_finite_p, jax.lax.optimization_barrier_p)
 _speaks("unary", jax.lax.bitcast_convert_type_p)
-_speaks("unary", jax.lax.neg_p, jax.lax.abs_p, keeps_magnitude=True)
+_speaks("unary", jax.lax.neg_p, jax.lax.abs_p)
 _speaks("unary", jax.lax.exp_p, jax.lax.exp2_p, jax.lax.log_p, jax.lax.log2_p, jax.lax.log1p_p,
         jax.lax.expm1_p, jax.lax.sqrt_p, jax.lax.rsqrt_p)
-_speaks("unary", jax.lax.tanh_p, jax.lax.logistic_p, jax.lax.sin_p, jax.lax.cos_p, jax.lax.erf_p,
-        bounded=True)
-_speaks("unary", jax.lax.floor_p, jax.lax.ceil_p, jax.lax.round_p, integral=True)
-_speaks("unary", jax.lax.not_p, bitwise=True)
+_speaks("unary", jax.lax.tanh_p, jax.lax.logistic_p, jax.lax.sin_p, jax.lax.cos_p, jax.lax.erf_p)
+_speaks("unary", jax.lax.floor_p, jax.lax.ceil_p, jax.lax.round_p)
+_speaks("unary", jax.lax.not_p)
 _speaks("comparison", jax.lax.lt_p, jax.lax.le_p, jax.lax.eq_p, jax.lax.ne_p, jax.lax.ge_p, jax.lax.gt_p)
-_speaks("shape", jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.transpose_p, jax.lax.squeeze_p,
-        keeps_magnitude=True, keeps_sign=True)
+_speaks("shape", jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.transpose_p, jax.lax.squeeze_p)
 _speaks("reduction", jax.lax.reduce_sum_p, monoid="sum")
-_speaks("reduction", jax.lax.reduce_max_p, monoid="max", keeps_magnitude=True, keeps_sign=True)
-_speaks("reduction", jax.lax.reduce_min_p, monoid="min", keeps_magnitude=True, keeps_sign=True)
-_speaks("cast", jax.lax.convert_element_type_p, keeps_magnitude=True, keeps_sign=True)
+_speaks("reduction", jax.lax.reduce_max_p, monoid="max")
+_speaks("reduction", jax.lax.reduce_min_p, monoid="min")
+_speaks("cast", jax.lax.convert_element_type_p)
 _speaks("select", jax.lax.select_n_p)
 _speaks("clamp", jax.lax.clamp_p)
 _speaks("product", jax.lax.dot_general_p)
@@ -756,7 +743,7 @@ def contraction_slack(precision, left, right) -> int | None:
     of several primitive operations); None, no bound, where no source states its rounding (an FP8 preset's
     accumulation, an algorithm given by its own types). A preset's facts are JAX's own
     (`programs.dot_arithmetic`). The one reading of a contraction's mode: a traced product's bound
-    (`_bounded`) and a rewrite's bound of the product it makes in that mode (`engine._products`)."""
+    and a rewrite's of the product it makes in that mode."""
     if precision is None:
         return 0
     if isinstance(precision, jax.lax.DotAlgorithmPreset):

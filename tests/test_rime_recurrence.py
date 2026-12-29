@@ -5,6 +5,7 @@ the diagonal walk's spans planned on the device's own multiprocessors."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 
@@ -13,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
-from reference_error import assert_computes_the_oracle
+from reference_error import assert_computes_the_oracle, assert_rows_near, reduction_bound
 
 from dew._rime import composites
 from dew._rime.composites.chunked import CHUNK
@@ -659,9 +660,9 @@ def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind)
     with generation.assumed(generation.gpu_target("sm90").replace(multiprocessors=114)), jax.set_mesh(mesh):
         lowered = jax.jit(trained).trace(*operands).lower()
         walk = case.walk("sm_90a")
-    assert walk is not None and walk.multiprocessors == 114
+    assert walk is not None and walk.facts[0] == 114
     device = walk.span()
-    catalog = dataclasses.replace(walk, multiprocessors=0).span()
+    catalog = dataclasses.replace(walk, facts=(0, 0)).span()
     assert device != catalog
     calls = [call for call in kernel_calls(lowered) if call.kind == "rime"]
     forward, = [call for call in calls if call.name == f"{kind}_scan"]
@@ -702,10 +703,77 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
+@pytest.mark.parametrize("kernel", ["rime", "xla"])
+def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
+    """RWKV4 from fla's empty carry (three parts) over two near ties, each frame's key decided by rounded
+    comparisons in turn as Rime's walk decides it, whole or split after the fourth token, the second call
+    taking up the first's carry (four parts). Half the channels at a decay of -1: two tokens from its key
+    (0.125 + 5 * 2^-26) the frame stays that key's against a key of -1.875, as one rounding of
+    `fma(age, decay, key)` gives it and two would not. The other half at a decay of -5u/8 (u = 2^-24) over
+    keys 1, 1 - u and 1 - 2u: each key ties the frame it meets and takes it, where a tree of spans weighing 1
+    against the last two's winner, paired, keeps 1. Both end as the whole walk does: the frame's key and age,
+    its numerator, denominator and outputs bit for bit, every gradient as its terms summed in another order
+    give it, the last frame's cotangent reaching the key that won it. On Rime's walk (its composites'
+    meaning off a GPU) and on the portable route."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    channels, half, u = 128, 64, 2.0**-24
+    keys = np.zeros((1, 6, channels), np.float32)
+    near = np.uint32(0x3E000005).view(np.float32)
+    keys[0, 2:, :half] = np.asarray([near, -2.0, -1.875, -100.0], np.float32)[:, None]
+    keys[0, :, half:] = np.asarray([-100.0, -100.0, 1.0, 1.0 - u, 1.0 - 2 * u, -100.0], np.float32)[:, None]
+    values = np.linspace(-1.0, 1.0, keys.size, dtype=np.float32).reshape(keys.shape)
+    time_decay = np.zeros((channels,), np.float32)
+    time_decay[half:] = np.log(5 * u / 8)
+    empty = jnp.asarray(np.broadcast_to(np.float32([0.0, 0.0, -np.inf])[:, None], (1, 3, channels)))
+    # No bonus.
+    operands = (jnp.asarray(time_decay), jnp.zeros((channels,), jnp.float32), jnp.asarray(keys),
+                jnp.asarray(values))
+
+    def whole(time_decay, time_first, key, value):
+        with generation.assumed("sm90"), generation.chosen(wkv4=kernel):
+            return wkv4(time_decay, time_first, key, value, empty)
+
+    def split(time_decay, time_first, key, value):
+        with generation.assumed("sm90"), generation.chosen(wkv4=kernel):
+            head, carry = wkv4(time_decay, time_first, key[:, :4], value[:, :4], empty)
+            tail, final = wkv4(time_decay, time_first, key[:, 4:], value[:, 4:], carry)
+        return jnp.concatenate([head, tail], axis=1), final
+
+    def read(walk):
+        def loss(*operands):
+            out, final = walk(*operands)
+            return jnp.sum(out) + jnp.sum(final[:, :3] * jnp.arange(1.0, 4.0)[:, None])
+        return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))
+
+    def frame_key(walk):
+        return jax.jit(jax.grad(lambda key: jnp.sum(walk(*operands[:2], key, operands[3])[1][:, 2])))
+
+    # The first half's frame is the third token's key three tokens on, the second half's the fifth's one on.
+    won = np.where(np.arange(channels) < half, 2, 4)
+    (out, final), (taken_up, carried) = jax.jit(whole)(*operands), jax.jit(split)(*operands)
+    for carry in (final, carried):
+        np.testing.assert_array_equal(carry[0, 2], keys[0, won, np.arange(channels)])
+        np.testing.assert_array_equal(composites.wkv4_ages(carry)[0], 5 - won)
+    np.testing.assert_array_equal(carried[:, :2], final[:, :2])
+    np.testing.assert_array_equal(taken_up, out)
+    # Taken up from its carry, a gradient sums the whole walk's terms in another order: the frame's and its
+    # key's cotangents join at the split, and the decay's and bonus's totals add up per call. Two float32
+    # reductions of at most a term per token and carry part (`reduction_bound`), a row held to its magnitude.
+    apart = float(reduction_bound(1.0, keys.shape[1] * 4))
+    names = ("decay", "bonus", "key", "value")
+    for name, got, want in zip(names, read(split)(*operands), read(whole)(*operands), strict=True):
+        assert_rows_near(got, want, f"{kernel} {name}", scaled=apart)
+    frames = np.broadcast_to(np.arange(6)[:, None] == won, keys.shape).astype(np.float32)
+    for walk in (whole, split):
+        np.testing.assert_array_equal(frame_key(walk)(operands[2]), frames)
+
+
 @COMPILES_ON_CPU
 def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
-    """A packed RWKV4 step with bf16 keys and fp32 values. Keep three fp32 carry components per turn,
-    including the last partial turn, and train directly from those checkpoints."""
+    """A packed RWKV4 step with bf16 keys and fp32 values from a carry of four fp32 parts, which it returns,
+    checkpointed every turn, the last partial one too, and trains from those checkpoints back to its own."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import assembled
@@ -715,7 +783,7 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     channel = jax.ShapeDtypeStruct((channels,), jnp.float32)
     keys = jax.ShapeDtypeStruct((2, length, channels), jnp.bfloat16)
     values = jax.ShapeDtypeStruct(keys.shape, jnp.float32)
-    state = jax.ShapeDtypeStruct((2, 3, channels), jnp.float32)
+    state = jax.ShapeDtypeStruct((2, 4, channels), jnp.float32)
     starts = jax.ShapeDtypeStruct((2, length), jnp.bool_)
 
     def trained(*inputs):
@@ -727,8 +795,11 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     forward, = [call for call in calls if call.name == 'wkv4']
     reverse, = [call for call in calls if call.name == 'wkv4_bwd']
     (rows, turns, components, width), dtype = forward.signature[1][2]
-    assert (rows, components, width, dtype) == (*state.shape, 'f32')
+    # Each turn's checkpoint a carry (`composites.wkv4_carry`), as the final one and the entering one's
+    # cotangent are.
+    assert (rows, components, width, dtype) == (state.shape[0], 4, channels, 'f32')
     assert 1 < turns < length
+    assert forward.signature[1][1] == reverse.signature[1][4] == (state.shape, 'f32')
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
     assert len(binaries) == 2 and all(binary.frame == 0 for binary in binaries), binaries
@@ -743,7 +814,7 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.diagonal import diagonal_scan
-    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.nn.kernels.rwkv4 import recurrent_wkv4, wkv4
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
 
@@ -770,12 +841,182 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
           nn.logical_axis_rules((('activation_heads', 'tensor'),))):
         lowered = jax.jit(trained).trace(*operands).lower()
         compiled = lowered.compile()
+        if kind == 'wkv4':
+            # The walk's meaning a token at a time, each part of its carry split as its state is.
+            _, final = jax.jit(recurrent_wkv4).trace(*operands).out_info
+            assert final.sharding.spec == operands[-1].sharding.spec
     calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
     for name in (kind, f'{kind}_bwd'):
         call, = [each for each in calls if each.name == name]
         assert call.operands[0] == (rows, length, width // 2)
         assert call.operands[1][-1] == operands[-2].shape[-1] // 2
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("ambient", [True, False], ids=["on-its-mesh", "off-any-mesh"])
+@pytest.mark.parametrize("split", ["values", "documents"])
+def test_the_native_wkv4_walk_runs_the_rows_its_operands_split_on_each_device(split, ambient):
+    """RWKV4 on Rime's walk over two compile-only H100s whose Explicit axis splits only the values', or only
+    the packed documents', rows beside whole keys, called on their mesh or off any: the walk's one plan
+    (`diagonal.channel_plan`), on its operands' own mesh (`diagonal.on_operands_mesh`), splits its rows as
+    they do, so each device's launch walks its own rows, as the portable walk keeps them (row 21118: the
+    rule table's plan alone kept every row on every device, gathering the split operand)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, split=False, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+
+    rows, length, width = 8, 256, 128
+    starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
+    operands = (placed(width), placed(width), placed(rows, length, width),
+                placed(rows, length, width, split=split == "values"))
+    with (jax.set_mesh(mesh) if ambient else contextlib.nullcontext(), generation.assumed("sm90"),
+          generation.chosen(wkv4="rime")):
+        lowered = jax.jit(lambda starts, *operands: wkv4(*operands, starts=starts)).trace(
+            starts, *operands).lower()
+    call, = [each for each in kernel_calls(lowered) if each.kind == "rime" and each.name == "wkv4"]
+    assert call.operands[0] == (rows // 2, length, width), call.operands
+
+
+@pytest.mark.parametrize("split", ["whole", "values", "documents"])
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_channel_walks_routes_type_their_results_alike(kind, split):
+    """A channel walk on Rime's walk and on the portable route over two compile-only H100s, its operands whole
+    beside a rule splitting their channels over an Explicit axis, or its values or packed documents alone
+    split by rows: both routes read the walk's one plan (`diagonal.channel_plan`), so its forward's and its
+    jvp's results are typed alike, as the portable tangent of the walk's product reads the portable route's
+    types for the native's (`recurrence_chunk._per_product`; row 21118: the portable route rediscovered its
+    placement and left whole what the native split)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, split=False, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+
+    rows, length, width = 4, 64, 256
+    starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
+    tokens = placed(rows, length, width), placed(rows, length, width, split=split == "values")
+    if kind == "wkv4":
+        operands = (placed(width), placed(width), *tokens)
+
+        def walk(starts, *operands):
+            return wkv4(*operands, starts=starts)
+    else:
+        operands = tokens[1], placed(rows, length, width)
+
+        def walk(starts, *operands):
+            return diagonal_scan(*operands, starts=starts)
+
+    def tangent(starts, *pairs):
+        return jax.jvp(functools.partial(walk, starts), pairs[:len(operands)], pairs[len(operands):])
+
+    def typed(route: str) -> list[tuple]:
+        rules = (("activation_heads", "parts"),) if split == "whole" else ()
+        with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: route}),
+              nn.logical_axis_rules(rules)):
+            infos = jax.tree.leaves([jax.jit(walk).trace(starts, *operands).out_info,
+                                     jax.jit(tangent).trace(starts, *operands, *operands).out_info])
+        return [spec_partitions(info.sharding.spec, len(info.shape)) for info in infos]
+
+    assert typed("rime") == typed("xla")
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_portable_channel_walk_moves_its_carry_onto_its_plan_rather_than_gather_its_rows(kind):
+    """A channel walk on the portable route over four compile-only H100s, its tokens' rows split by an
+    Explicit `rows` axis and its given carry's by `cache`, the rule table placing rows on `rows`: the plan
+    (`diagonal.channel_plan`) resolves the conflict to `rows`, the carry moves onto it before the walk, so
+    no device gathers the tokens' rows to walk them all, and the final comes back placed as the carry was
+    given (row 21118: the walk took the carry as given, its rows conflicting, and ran every row on every
+    device)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    devices = np.asarray(generation.compile_only_gpus("sm90", 4)).reshape(2, 2)
+    mesh = Mesh(devices, ("rows", "cache"), axis_types=(AxisType.Explicit,) * 2)
+
+    def placed(*shape, spec=None):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec or P()))
+
+    rows, length, width = 4, 64, 256
+    tokens = placed(rows, length, width, spec=P("rows"))
+    if kind == "wkv4":
+        walk, operands = wkv4, (placed(width), placed(width), tokens, tokens,
+                                placed(rows, 3, width, spec=P("cache")))
+    else:
+        walk, operands = diagonal_scan, (tokens, tokens, placed(rows, width, spec=P("cache")))
+    with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: "xla"}),
+          nn.logical_axis_rules((("activation_batch", "rows"),))):
+        traced = jax.jit(walk).trace(*operands)
+        compiled = traced.lower().compile()
+    gathered = [op for op in hlo_instructions(compiled).values() if collective(op.op) == "all-gather"
+                and any(shape[:2] == (rows, length) for shape in op.shapes)]
+    assert not gathered, gathered
+    _, final = traced.out_info
+    assert spec_partitions(final.sharding.spec, len(final.shape))[0] == "cache", final.sharding
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])
+@pytest.mark.parametrize("split", ["tokens", "values", "documents", "time"])
+def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(split, given):
+    """RWKV4 on its portable route (`wkv4="xla"`) over operands an Explicit axis splits by rows (its keys and
+    values, its values alone beside whole keys, its packed documents alone, or its values beside keys it
+    splits by time), from no carry or from fla's whole one: what a token's step reads is placed alike, its
+    time whole, so the walk and its pullback trace (row 21104: a fresh carry entered whole and left split,
+    which JAX's scan refused), a fresh carry comes back split by the rows and a given one placed as it was
+    given, as the native walk's do (`diagonal.channel_walk`), and each operand's gradient placed as the
+    operand."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, spec=None, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec or P()))
+
+    def entries(info) -> tuple:
+        return spec_partitions(info.sharding.spec, len(info.shape))
+
+    rows, length, width = 4, 16, 128
+    keys = {"tokens": P("parts"), "time": P(None, "parts")}.get(split)
+    starts = placed(rows, length, spec=P("parts") if split == "documents" else None, dtype=jnp.bool_)
+    operands = (placed(width), placed(width), placed(rows, length, width, spec=keys),
+                placed(rows, length, width, spec=None if split == "documents" else P("parts")),
+                *((placed(rows, 3, width),) if given else ()))
+
+    def pulled(starts, *operands):
+        (out, final), pull = jax.vjp(lambda *operands: wkv4(*operands, starts=starts), *operands)
+        return final, pull((out, final))
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="xla"):
+        final, gradients = jax.jit(pulled).trace(starts, *operands).out_info
+    assert entries(final) == (None if given else "parts", None, None), final.sharding
+    for gradient, operand in zip(gradients, operands, strict=True):
+        assert entries(gradient) == entries(operand), (gradient.sharding, operand.sharding)
 
 
 @COMPILES_ON_CPU
@@ -811,7 +1052,7 @@ def test_channel_walks_carry_the_cache_through_a_two_token_verify(kind):
             return writes["cache"]["ssm_state"], writes[kv_cache.STAGED]["ssm_state"]
     else:
         variables = None
-        shape = (2, 3, 256) if kind == "wkv4" else (2, 256)
+        shape = (2, 4, 256) if kind == "wkv4" else (2, 256)
         partition = P(*(None,) * (len(shape) - 1), "tensor")
 
         def run(x, state, params):

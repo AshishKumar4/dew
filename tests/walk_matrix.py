@@ -15,6 +15,7 @@ import numpy as np
 from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact
 
+from dew._rime import composites
 from dew.nn.kernels import diagonal, generation, rwkv4
 from dew.nn.kernels.selection import KernelRefused
 
@@ -77,8 +78,51 @@ def token_by_token(x, g, state, starts):
     return jnp.moveaxis(out, 0, 1), final
 
 
-TRUTHS = {"diagonal_scan": token_by_token, "wkv4": rwkv4.recurrent_wkv4}
-"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4."""
+@functools.cache
+def as_fla(fn):
+    """An RWKV4 walk `fn`, its final carry read as fla's three parts: its frame's key and age as the maximum
+    they stand for (`eps = fma(age, w, key)`), so arms of different widths compare by value: a near tie in one
+    width can give the frame to another key than in the other, its eps apart by that rounding alone."""
+    def run(time_decay, *operands):
+        out, final = fn(time_decay, *operands)
+        decay = jnp.broadcast_to(-jnp.exp(jnp.asarray(time_decay, final.dtype)), final[:, 2].shape)
+        eps = jax.lax.fma(composites.wkv4_ages(final).astype(final.dtype), decay, final[:, 2])
+        return out, jnp.stack([final[:, 0], final[:, 1], eps], axis=1)
+
+    return run
+
+
+def fla_rwkv4(time_decay, time_first, key, value, state, starts):
+    """RWKV4's WKV a token at a time as fla's kernel steps it (fla/ops/rwkv4/fused_recurrent.py:94-114), its
+    own and not Dew's walk: the running maximum `eps` decayed by adding `w` each token, not aged from the key
+    that set it, in the inputs' precision and at least fp32. `state` is fla's carry `[B, 3, C]` (alpha, beta,
+    eps), a document's first token (`starts`) entering an empty past; returns the outputs in the inputs'
+    dtype and fla's final carry."""
+    work = jnp.promote_types(jnp.result_type(key, value), jnp.float32)
+    w, u = -jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work)
+    first = jnp.zeros(key.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
+
+    def step(carry, token):
+        k, v, fresh = token
+        k, v = k.astype(work), v.astype(work)
+        alpha, beta = (jnp.where(fresh[:, None], 0.0, part) for part in carry[:2])
+        eps = jnp.where(fresh[:, None], -jnp.inf, carry[2])
+        tau = jnp.maximum(u + k, eps)
+        past, present = jnp.exp(eps - tau), jnp.exp(u + k - tau)
+        out = (past * alpha + present * v) / (past * beta + present)
+        decayed = w + eps
+        eps = jnp.maximum(decayed, k)
+        kept, added = jnp.exp(decayed - eps), jnp.exp(k - eps)
+        return (kept * alpha + added * v, kept * beta + added, eps), out
+
+    entering = tuple(jnp.asarray(state)[:, part].astype(work) for part in range(3))
+    final, out = jax.lax.scan(step, entering, (jnp.moveaxis(key, 1, 0), jnp.moveaxis(value, 1, 0), first.T))
+    return jnp.moveaxis(out, 0, 1).astype(jnp.result_type(key, value)), jnp.stack(final, axis=1)
+
+
+TRUTHS = {"diagonal_scan": token_by_token, "wkv4": fla_rwkv4}
+"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4, each
+fla's own (`as_fla` reads a walk's final carry as fla's)."""
 
 
 def _starts(rng: np.random.Generator, length: int, packed: bool) -> np.ndarray:
@@ -104,10 +148,11 @@ def _diagonal_draw(seed: int, length: int, dtype, packed: bool):
     return x.astype(dtype), g.astype(np.float32), state.astype(np.float32), starts, cotangents
 
 
-def _wkv4_draw(seed: int, length: int, dtype, packed: bool):
+def wkv4_draw(seed: int, length: int, dtype, packed: bool):
     """RWKV4's operands: a channel's decay and bonus, keys spread over a few units (the running maximum's
-    range) and values in `dtype`, a carry entering whose denominator is positive and numerator its values'
-    mean's scale, fp32, the documents (`_starts`) and the cotangents last."""
+    range) and values in `dtype`, fla's carry entering (`rwkv4.wkv4` reads its eps as a key of no age) whose
+    denominator is positive and numerator its values' mean's scale, fp32, the documents (`_starts`) and the
+    cotangents last, the final carry's read as fla's (`as_fla`)."""
     normal = np.random.default_rng([1455, seed, length]).standard_normal
     time_decay, time_first = normal((WIDE,)), normal((WIDE,))
     key, value = 2.0 * normal((ROWS, length, WIDE)), normal((ROWS, length, WIDE))
@@ -125,15 +170,15 @@ def _step(choice: str, kernel: str):
         with generation.chosen(**{choice: kernel}):
             if choice == "diagonal_scan":
                 return diagonal.diagonal_scan(*operands[:3], starts=operands[3])
-            return rwkv4.wkv4(*operands)
+            return as_fla(rwkv4.wkv4)(*operands)
 
     return differentiated(run)
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s rows by seed (`_diagonal_draw`, `_wkv4_draw`)."""
+    """A draw of `case`'s rows by seed (`_diagonal_draw`, `wkv4_draw`)."""
     dtype, packed = jnp.dtype(case["dtype"]), case["documents"] == "packed"
-    draw = _diagonal_draw if case["op"] == "diagonal_scan" else _wkv4_draw
+    draw = _diagonal_draw if case["op"] == "diagonal_scan" else wkv4_draw
     return lambda seed: draw(seed, LENGTH, dtype, packed)
 
 

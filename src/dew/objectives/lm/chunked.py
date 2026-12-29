@@ -947,7 +947,7 @@ def _softmax_cotangent(logits, first, excluded, peaks, masses, rests, labels, d_
 
 
 def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, predict, temperature,
-                      columns: _Columns, picked: bool, group: tuple[str, ...]):
+                      columns: _Columns, picked: bool):
     """The whole `[tokens, vocab]` product in at least fp32, each row's
     maximum, the sum of exponentials scaled to it and the rest of the row's
     sum scaled likewise (`_row_terms`), and what `_forward` returns of the
@@ -1018,7 +1018,7 @@ def _whole_head_fwd(chunks, precision, predict, temperature, picked, group,
     del chunks
     active = table if gather is None else gather.gather(table)
     raw, normalizer, outputs = _whole_head_terms(hidden, active, targets, excluded, softcap, precision,
-                                                 predict, temperature, columns, picked, group)
+                                                 predict, temperature, columns, picked)
     outputs, normalizer = _shared_partition(outputs, normalizer, group)
     # The product before the per-column terms and the cap is kept (a bf16 head's as bf16, `_whole_logits`),
     # so the backward multiplies nothing it did not have to: the state and head products alone.

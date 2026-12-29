@@ -135,7 +135,6 @@ from dew.data.pipeline import (
     FlatMap,
     HostStep,
     Interleave,
-    LaysOutWindows,
     Limit,
     Map,
     MapBatch,
@@ -162,6 +161,7 @@ from dew.data.pipeline import (
     Workers,
     children,
     examples_bound,
+    lays_out_windows,
     record_stage,
     runs,
     with_children,
@@ -473,7 +473,27 @@ members may be restored by key beneath them: a shuffle's window, a packer's rema
 expansion's tail holds rows of the mix that saved them."""
 
 
-def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]
+def _member_steps(train: Pipeline, build: _Build, host: Sequence[HostStep]
+                  ) -> dict[str, tuple[StepIdentity, ...]]:
+    """The steps of each member of a streamed mix, those its sources ran as a memory read made them and then
+    its chain's, under its key (`_member_keys`); under the empty key the mixture's own stages' and the
+    compile's host steps. Nothing where no resume keeps a member (`_member_manifests`)."""
+    source = train.source
+    if (not isinstance(source, Mixture) or build.global_order
+            or not all(isinstance(stage, _KEYED_ABOVE) for stage in train.stages)):
+        return {}
+
+    def own(stages: Sequence[Stage]) -> Iterator[StepIdentity]:
+        return (_identity(stage) for stage in written(stages) if not isinstance(stage, (Workers, Prefetch)))
+
+    members = {"": (*own(train.stages), *map(functools.partial(StepIdentity.of, handed=1), host))}
+    for key, child in zip(_member_keys(_members(source.pipelines)), source.pipelines, strict=True):
+        members[key] = (*(_identity(stage) for _, read in _leaves(child) for stage in _written(read, ())),
+                        *own(tuple(_steps(child))))
+    return members
+
+
+def _member_manifests(train: Pipeline, build: _Build, stepping: Mapping[str, Sequence[StepIdentity]]
                       ) -> dict[str, Mapping[str, object]]:
     """What each member of a streamed mix reads and makes, as one digest under its key
     (`_member_keys`): its order, sources, steps with their code and dependencies, the facts its
@@ -481,15 +501,15 @@ def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]
     and the compile's host steps. A saved position of the mix keeps each member by its key, so a
     resume takes a member joining or leaving and compares the others member by member
     (`dew.data.plan.Plan.check`). Nothing where a resume cannot: a pipeline that mixes nothing, a
-    global order, or a mix beneath a stage that holds its rows (`_KEYED_ABOVE`).
+    global order, or a mix beneath a stage that holds its rows (`_KEYED_ABOVE`), none of whose
+    members' steps `stepping` holds (`_member_steps`).
 
     Each member is read in `train`, the tree the plan's lowering describes (`build`), which a
     memory read made of the written pipeline and which holds no member that accepted no row; its
     caches are those of each of its corpora's stages as its pipeline wrote them (`_written`), the
     ones a memory read already ran among them."""
     source = train.source
-    if (not isinstance(source, Mixture) or build.global_order
-            or not all(isinstance(stage, _KEYED_ABOVE) for stage in train.stages)):
+    if not stepping or not isinstance(source, Mixture):
         return {}
 
     def read_of(read: Source) -> Source:
@@ -503,19 +523,14 @@ def _member_manifests(train: Pipeline, build: _Build, host: Sequence[HostStep]
     corpora = build.lowering.order["corpora"]
     if not isinstance(corpora, list):
         raise TypeError("a mixture's order holds its corpora's orders as a list")
-    members: dict[str, Mapping[str, object]] = {"": {"steps": steps([
-        *(_identity(stage) for stage in written(train.stages) if not isinstance(stage, (Workers, Prefetch))),
-        *(StepIdentity.of(step) for step in host)])}}
+    members: dict[str, Mapping[str, object]] = {"": {"steps": steps(stepping[""])}}
     for index, (key, child) in enumerate(zip(_member_keys(_members(source.pipelines)), source.pipelines,
                                              strict=True)):
         sources = [read for _, read in _leaves(child)]
-        identities = [*(_identity(stage) for read in sources for stage in _written(read, ())),
-                      *(_identity(stage) for stage in written(tuple(_steps(child)))
-                        if not isinstance(stage, (Workers, Prefetch)))]
         members[key] = {
             "order": unplaced(described(corpora[index])),
             "sources": [read_of(read).fingerprint() for read in sources],
-            "steps": steps(identities),
+            "steps": steps(stepping[key]),
             "derived": dict(_derived(child, build.child(index))),
             "cache": list(_cache_references(child, build.read)),
         }
@@ -1121,13 +1136,14 @@ def _compiled(
     shuffles_named = build.named is not None and any(
         isinstance(stage, Shuffle) for stage in build.lowering.stages)
 
-    member_records = functools.partial(_member_manifests, train, build, host)
+    member_steps = _member_steps(train, build, host)
+    member_records = functools.partial(_member_manifests, train, build, member_steps)
 
     members = {key: fingerprint(value) for key, value in member_records().items()}
     plan = Plan(
         "global" if global_order else "per-share",
         _manifest({"sources": [source.fingerprint() for source in sources]}, sources,
-                  (*map(_identity, described), *map(StepIdentity.of, host))),
+                  (*map(_identity, described), *map(functools.partial(StepIdentity.of, handed=1), host))),
         # A named chain's own key, which its shuffles draw by (`_own_key`, plan version 9), so a position
         # saved under another name is refused, as another permutation of its records; one that shuffles
         # nothing reads alike under any name.
@@ -1136,6 +1152,7 @@ def _compiled(
         _derived(train, build),
         cache=_cache_references(original, read),
         members=members, member_records=member_records if members else None,
+        member_steps=member_steps,
         rules=build.rules(train),
         volatile=any(_volatile(stage) for stage in (*_steps(original), *(
             stage for source in sources for stage in _written(source, ())))),
@@ -1286,8 +1303,7 @@ def _declared(*pipelines: Pipeline) -> _Declared:
     def walk(pipeline: Pipeline, *, packed: bool, itself: bool = False) -> None:
         nonlocal unseen
         # A window step that lays its windows out (`LaysOutWindows`), after any pack, a plan's or a source's.
-        itself = itself or any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
-                               for stage in pipeline.stages)
+        itself = itself or lays_out_windows(pipeline.stages)
         for at, stage in enumerate(pipeline.stages):
             if isinstance(stage, Pack):
                 floor = _floor(pipeline, at, stage)
@@ -1302,8 +1318,7 @@ def _declared(*pipelines: Pipeline) -> _Declared:
         # The most documents a window of a memory read's packed windows holds, None where it packed none.
         documents = source.segments if isinstance(source, _Memory) else None
         written = _written(source, ())
-        itself = itself or any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
-                               for stage in written)
+        itself = itself or lays_out_windows(written)
         for stage in written:
             if isinstance(stage, Pack):
                 declare(stage, stage.segments if documents is None else documents, not itself)
@@ -1431,20 +1446,20 @@ def _drawn_order(build: _Build, pipeline: Pipeline, stepping: DataPartition
         # Each window of the order as its batch balances it, by the work of the rows the read holds there
         # (`WorkBalancedRows`): a step's set of rows is one at any count of readers, and a phase ends at a
         # step, so the rows it trained are the twin's whatever readers dealt them.
-        from dew.data.balance import dealt_rows, delivered, work_field
+        from dew.data.balance import dealt_rows, delivered, row_work_of
 
         rows = build.records(pipeline, DataPartition())
         if not isinstance(rows, pygrain.MapDataset):
             raise TypeError(f"{_name(pipeline)} is no global order, whose rows a twin of draws follows")
         if build.lowering.rooted:
             rows = _repeated(rows, None, _name(pipeline), build.loading)
-        field = work_field(stage.balance, pipeline)
+        work = row_work_of(stage.balance, pipeline)
         stepped = DataPartition(ramp=stepping.ramp)  # Dealt as the read deals it, in delivery order.
         # A filled batch's repeats deal as the read's do, by their rows' work, and train no place (`Repeats`).
         places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False,
                                   repeats="untrained")
         rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
-        places = dealt_rows(places, rows, stage.balance, field, stepping, stage.size)
+        places = dealt_rows(places, rows, stage.balance, work, stepping, stage.size)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,
                            counted=False)
 

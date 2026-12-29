@@ -213,46 +213,28 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
         assert_rows_near(np.asarray(two), np.ones((1, 1)), "mixed_sources_two", scaled=1e-6)
 
 
-def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
+def _check_rows_and_quantization(rng: np.random.Generator) -> None:
     x = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
-    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
-    branch = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
     x_q = jnp.asarray(rng.standard_normal((16, 128)), jnp.bfloat16)
     logits_r = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
     tbl = jnp.asarray(rng.integers(0, 16, (8, 4)), jnp.int32)
     rw = jnp.asarray(rng.uniform(0.1, 1.0, (8, 4)), jnp.float32)
-    rounded = composites.row_chain(x, reduce="none", pre_ops="bias_const:0.1;cast_round_io",
-                                   post_ops="exp2", out_dtype=jnp.float32)
-    expected = (x.astype(jnp.float32) + jnp.float32(0.1)).astype(x.dtype)
-    np.testing.assert_array_equal(rounded, jnp.exp2(expected.astype(jnp.float32)))
     scan_a = jnp.asarray(rng.uniform(0.5, 0.99, (4, 128)), jnp.float32)
     scan_b = jnp.asarray(rng.standard_normal((4, 128)), jnp.float32)
 
-    def run_misc(xq, lr, t, rw_, sa, sb, xi, wi, bi):
+    def run_misc(xq, lr, t, rw_, sa, sb, xi):
         mc, ms = composites.block_quantize(xq, format="mxfp8")
         fc, fs = composites.block_quantize(xq, format="nvfp4", tensor_scale=0.25)
         r_w, r_i, r_s, r_c = router.routed(lr, form=router.RouterForm(4), counted=True)
         gs = composites.gather_row(xi, t, kind="gather_sum", weights=rw_)
         gd = composites.gather_row(xi, t, kind="gather_dot", against=gs)
-        tm, ti, tv = composites.top_k_mask(xi, top_k=4, emit_indices=True, emit_values=True)
-        oa, ob, ta, tb = composites.chunked_prefix_scan(sa, sb, op="affine", emit_chunk_totals=True)
-        rc, raux = composites.row_chain(
-            xi, bi, reduce="rmsnorm", weight=wi, eps=1e-6,
-            pre_ops="add_side:0;tee_aux_out:0", post_ops="silu;clamp:-2.0,2.0")
-        rc_sum = composites.row_chain(xi, reduce="sum", post_ops="pre_sub_red")
-        rd = composites.reduction(xi, kind="rmsnorm", weight=wi, eps=1e-6)
-        rd_fp8, rd_sc = composites.reduction(xi, kind="rmsnorm", weight=wi, epilogue="fp8_e4m3", eps=1e-6)
-        return (
-            mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv,
-            oa, ob, ta, tb, rc, raux, rc_sum, rd, rd_fp8, rd_sc,
-        )
+        tm = composites.top_k_mask(xi, top_k=4)
+        oa, ob = composites.chunked_prefix_scan(sa, sb, op="affine")
+        return mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, oa, ob
 
     misc_outs = _assert_emits_rime(
-        run_misc, x_q, logits_r, tbl, rw, scan_a, scan_b, x, w, branch,
-        expected_names={
-            "block_quantize", "router", "gather_row", "top_k_mask",
-            "chunked_prefix_scan", "row_chain", "reduction",
-        })
+        run_misc, x_q, logits_r, tbl, rw, scan_a, scan_b, x,
+        expected_names={"block_quantize", "router", "gather_row", "top_k_mask", "chunked_prefix_scan"})
     assert misc_outs[0].dtype == jnp.float8_e4m3fn and misc_outs[2].dtype == jnp.uint8
     # A routed sum of bf16 rows from an f32 initial into f32: its terms summed in f32 and rounded once.
     initial = jnp.asarray(rng.standard_normal((8, 64)), jnp.float32)
@@ -272,18 +254,18 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
     qa, sa = composites.block_quantize(x_q, format="mxfp8")
     qb, sb = composites.block_quantize(x_q, format="mxfp8")
     y_mx = jax.jit(lambda a, b, s0, s1: composites.gemm(
-        a, b, s0, s1, scale_mode="mxfp8", output_dtype=jnp.float32))(qa, qb, sa, sb)
+        a, b, s0, s1, scale_mode="block_scaled_mxfp8", output_dtype=jnp.float32))(qa, qb, sa, sb)
     ref_mx = np.asarray(x_q, np.float32) @ np.asarray(x_q, np.float32).T
     assert_rows_near(np.asarray(y_mx), ref_mx, "gemm_mxfp8", scaled=0.15)
     fa, sfa = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
     fb, sfb = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
     y_fp4 = jax.jit(lambda a, b, s0, s1: composites.gemm(
-        a, b, s0, s1, scale_mode="nvfp4", output_dtype=jnp.float32))(fa, fb, sfa, sfb) * 0.25
+        a, b, s0, s1, scale_mode="block_scaled_nvfp4", output_dtype=jnp.float32))(fa, fb, sfa, sfb) * 0.25
     assert_rows_near(np.asarray(y_fp4), ref_mx, "gemm_nvfp4", scaled=0.35)
 
 
 def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
-    """Rows/pointwise family (13 composites + generic reduction): each emitted as StableHLO, the forward
+    """Rows/pointwise family (13 composites): each emitted as StableHLO, the forward
     values held to float64 where stated (the gated norm, quantization, GEMM; a SwiGLU of two dtypes, its
     gradients and their dtypes too). The backward's parity with a
     drawn cotangent is the public check-1 flows': tests/norm_swiglu_matrix.py's norms (the gated and the
@@ -291,7 +273,7 @@ def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
     memory blend's Rime launch against XLA's mix (`test_rime_decode`'s blend contract)."""
     rng = np.random.default_rng(19300)
     _check_rows_norms_and_mhc(rng)
-    _check_rows_quant_and_chain(rng)
+    _check_rows_and_quantization(rng)
 
 
 def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
@@ -299,23 +281,22 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
     b = jnp.asarray(rng.standard_normal((24, 32)), jnp.bfloat16)
     w_g = jnp.asarray(rng.standard_normal((4, 24, 32)), jnp.bfloat16)
     offsets = jnp.asarray([0, 4, 8, 12, 16], jnp.int32)
-    routes = jnp.asarray([0, 1, 2, 3], jnp.int32)
     x_mv = jnp.asarray(rng.standard_normal((2, 32)), jnp.bfloat16)
     w_ce = jnp.asarray(rng.standard_normal((48, 32)), jnp.bfloat16)
     targets = jnp.asarray(rng.integers(0, 48, (16,)), jnp.int32)
     a_tg = jnp.asarray(rng.standard_normal((16, 24)), jnp.bfloat16)
 
-    def run_gemm(ai, bi, wg, off, rts, xmv, wce, tg, atg):
+    def run_gemm(ai, bi, wg, off, xmv, wce, tg, atg):
         g0 = composites.gemm(ai, bi)
         gg = composites.grouped_gmm(ai, wg, off)
         gt = composites.grouped_tgmm(atg, ai, off)
-        mv_o = composites.splitk_gemv(xmv, wg, rts, routed=True)
+        mv_o = composites.splitk_gemv(xmv, bi)
         m_t, l_t, t_t, r_t = composites.linear_ce(ai, wce, tg, requested_tile_n=32)
         loss, pk, ms, rs = composites.linear_ce_merge(m_t, l_t, t_t, r_t, tg, vocab_size=48)
         return g0, gg, gt, mv_o, loss, pk, ms, rs, m_t
 
     gemm_outs = _assert_emits_rime(
-        run_gemm, a, b, w_g, offsets, routes, x_mv, w_ce, targets, a_tg,
+        run_gemm, a, b, w_g, offsets, x_mv, w_ce, targets, a_tg,
         expected_names={
             "gemm", "grouped_gmm", "grouped_tgmm",
             "splitk_gemv", "linear_ce", "linear_ce_merge",
@@ -1041,7 +1022,8 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     from dew.nn.kernels import assembled
 
     def dense_mx(a_c, b_c, a_s, b_s):
-        return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="mxfp8", output_dtype=jnp.bfloat16)
+        return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="block_scaled_mxfp8",
+                               output_dtype=jnp.bfloat16)
 
     rng = np.random.default_rng(19447)
     a_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
@@ -1067,8 +1049,9 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     assert binaries and all(b.frame == 0 for b in binaries), assembled.binaries(compiled)
 
 
-def test_rime_composites_survive_checkify_and_round_pre_act():
-    """`checkify.user_checks` preserves `rime.*` composites, and `round_pre_act` rounds gate/up."""
+def test_rime_composites_survive_checkify_and_a_gated_product_reads_its_matrix_either_way():
+    """`checkify.user_checks` preserves `rime.*` composites, and a gated pair's product takes its SiLU in
+    fp32 and rounds once, whichever way its matrix lies and whether dense, grouped or a decode's."""
     from jax.experimental import checkify
 
     rng = np.random.default_rng(19303)
@@ -1089,29 +1072,16 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
     for got, ref in zip(c_outs, ref_outs, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
 
-    # `round_pre_act=True` rounds `(gate, up)` AND `act(gate)` to `output_dtype` before `* up`
-    # (matching `activations.gated_product`: BF16 `gate=0.5, up=1.5 -> 0.46484375`, not `0.466796875`).
+    # Gate 0.5 and up 1.5: 0.46679 in bf16, where a SiLU rounded before the product gives 0.46484.
     a_r = jnp.zeros((16, 32), jnp.bfloat16).at[:, 0].set(1.0)
     b_r = jnp.zeros((16, 32), jnp.bfloat16).at[:8, 0].set(0.5).at[8:, 0].set(1.5)
-    y_raw = composites.gemm(a_r, b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16)
-    y_rpa = composites.gemm(a_r, b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
-    y_gmm = composites.grouped_gmm(
-        a_r, b_r[None, :, :], jnp.asarray([0, 16], jnp.int32),
-        epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
-    y_gemv = composites.splitk_gemv(
-        a_r[:1], b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
-    assert float(y_rpa[0, 0]) == 0.46484375
-    assert float(y_gmm[0, 0]) == 0.46484375
-    assert float(y_gemv[0, 0]) == 0.46484375
-    assert float(y_raw[0, 0]) == 0.466796875
-    # `b_layout="kn"` reads `[K, N]` / `[G, K, N]` identically to transposed K-minor `"nk"`.
-    y_kn = composites.gemm(
-        a_r, b_r.T, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True, b_layout="kn")
-    y_gkn = composites.grouped_gmm(
-        a_r, b_r.T[None, :, :], jnp.asarray([0, 16], jnp.int32),
-        epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True, b_layout="kn")
-    np.testing.assert_array_equal(np.asarray(y_kn), np.asarray(y_rpa))
-    np.testing.assert_array_equal(np.asarray(y_gkn), np.asarray(y_gmm))
+    offsets, gated = jnp.asarray([0, 16], jnp.int32), {"epilogue": "swiglu", "output_dtype": jnp.bfloat16}
+    products = (composites.gemm(a_r, b_r, **gated), composites.grouped_gmm(a_r, b_r[None], offsets, **gated),
+                composites.gemm(a_r, b_r.T, b_layout="kn", **gated),
+                composites.grouped_gmm(a_r, b_r.T[None], offsets, b_layout="kn", **gated),
+                composites.splitk_gemv(a_r, b_r, **gated))
+    for product in products:
+        np.testing.assert_array_equal(np.asarray(product, np.float32), np.full((16, 8), 0.466796875))
 
 
 def _check_sm103_post35_native_contracts() -> None:
@@ -1155,7 +1125,7 @@ def _check_sm103_post35_native_contracts() -> None:
         lambda x, o, io_, ss_, oo_, rs_, w: jax.shard_map(
             lambda xl, ol, a, b_, c, d, wl: composites.gemm(
                 jax.lax.ragged_all_to_all(xl, ol, a, b_, c, d, axis_name="fsdp"),
-                wl, b_layout="kn", output_dtype="bf16"),
+                wl, b_layout="kn", output_dtype=jnp.bfloat16, explicit=True),
             mesh=mesh2, in_specs=ep_in_specs, out_specs=P("fsdp", None),
         )(x, o, io_, ss_, oo_, rs_, w)
     ).lower(
@@ -1290,8 +1260,8 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 ])
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
         request, rows, width, depth, deterministic):
-    """A draw's product runs in one GEMM. A deep projection's sums its depth in one part, or in several
-    where an atomic sum is allowed, or takes a split GEMV and its fixed-order merge, whichever Rime's
+    """A draw's product named on Rime runs in one GEMM. A deep projection's sums its depth in one part, or in
+    several where an atomic sum is allowed, or takes a split GEMV and its fixed-order merge, whichever Rime's
     quotes price lower. Check Rime's admission, storage and product together.
     """
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
@@ -1309,7 +1279,8 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
     on_gpu = NamedSharding(mesh, PartitionSpec())
     specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=on_gpu),
              jax.ShapeDtypeStruct((width, depth), jnp.bfloat16, sharding=on_gpu))
-    with compiling_for("sm103", mesh), moe.inference_exchanges(), generation.routes() as routes:
+    with (compiling_for("sm103", mesh), moe.inference_exchanges(), generation.chosen(grouped_matmul="rime"),
+          generation.routes() as routes):
         lowered = jax.jit(step).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}

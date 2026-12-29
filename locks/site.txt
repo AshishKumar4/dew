@@ -1,4 +1,5 @@
 --index-url https://pypi.org/simple
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post56/48a9aaecc6fff6c3/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
@@ -1310,8 +1311,8 @@ jaraco-functools==4.6.0 ; (platform_machine == 'aarch64' or platform_machine == 
     # via
     #   -c locks/cpu.txt
     #   cheroot
-jax==0.12.2.post54 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:97e401760a903d459c9d8e5f00215b65a94d1e8faec155177d6f515f924c4c2d
+jax==0.12.2.post56 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:c6de648912f4f24c99dd35343cf904a993d57e8c7a18b7fd04bcaa7fb6a11d54
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
@@ -1321,13 +1322,13 @@ jax==0.12.2.post54 ; (platform_machine == 'aarch64' or platform_machine == 'x86_
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post54 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:33003282bd57a9e6aa85e4d830d561a36612c16c64796521a94ac4e36317f8ef \
-    --hash=sha256:58ec68e5283e349ad6de1d12f97a0b1e6df3d830363bb14c76bd3efa6eadc76b \
-    --hash=sha256:5f8b0e434ecc011251bd2608159ddcb99df279b846280d36a157c2b59cacf7b8 \
-    --hash=sha256:bab78afdcd883d28cdcafb2cc51ad6e55249fafeaa684fa02417eee13dd29251 \
-    --hash=sha256:d9f83451f2039fc79ff761c7660af411aa1da05b184a1178fe4f17f26381003d \
-    --hash=sha256:fefe136e6cd6532d1287cdd55d2b039afb24a9f1bfd8dcc3fb6258eca7f818ce
+jaxlib==0.12.2.post56 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:22750ae28a976ced80da6e6d9bfc47c21034e99d8481352efeac5266d6017379 \
+    --hash=sha256:3074c56dff6df3280f77a66a749ade001f20505d9ee22140648b9489c69d340f \
+    --hash=sha256:7cd60fd8bf5c782a6e3e11365d48cbf6554d5a906af09f00156ca760338b8386 \
+    --hash=sha256:7e1fadf193d581c7cd656836fc1dc40d515a83e09b86b12fe4846b9ddec3b104 \
+    --hash=sha256:96cee13d0d938de85df71a3ca30b6c21a26b6ab6847f4429b44fe2da88ce11f0 \
+    --hash=sha256:9871c72abf6479ee480f747de26961fe9518d79833e4d6b8268be48fb4f61fd5
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
@@ -3183,9 +3184,9 @@ rich==15.0.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   dewml (pyproject.toml)
     #   flax
     #   typer
-rime==0.2.23rc13 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:a2c64694a24e72eb64c8139d277f4c8be762527479adf6188d05ac16b1e37dda \
-    --hash=sha256:c751d2de36d79d655844ccb3dfba2766b5ededc72375f18662e56b782ed2bfb2
+rime==0.2.23rc16 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:181c116150c0d3292c8e3e838c317bb23f7541da687dcfe67d02535767c3ab7d \
+    --hash=sha256:7f27fed1fb6250e3e39ffbe5cb1407b404ab4709b9bd2751700707d0511b7435
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt

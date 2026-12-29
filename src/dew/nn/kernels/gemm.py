@@ -47,7 +47,9 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime.composites import packing as _rime_packing
 from dew.nn import float_bits
+from dew.nn.copies import WideCopy, wide_copy_of
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradients_formed, zero_cotangent
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
@@ -121,11 +123,12 @@ if TYPE_CHECKING:
     from dew._rime.composites import Quote
 
 
-def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | MxFp8Bank,
+def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | NvFp4 | TernaryWeights | Bf16Window | MxFp8Bank,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
-         compute=None, layer: jax.Array | None = None, paired: jax.Array | None = None, beside: tuple = (),
+         compute=None, layer: jax.Array | None = None, paired: jax.Array | WideCopy | None = None,
+         beside: tuple = (),
          gather: jax.Array | Gather | None = None, scatter: jax.Array | combined.Combined | None = None,
          applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None,
@@ -171,7 +174,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
-    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
+    rhs, paired, beside, group_sizes, first, weight_copies = _grouped_matrices(
+        lhs, rhs, paired, beside, group_sizes, layer, groups_read=groups_read)
     rows_n = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
     before, prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes = hook_sides.lifted(
         (before, prologue_arrays, prologue_axes), (after, epilogue_arrays, epilogue_axes),
@@ -185,23 +189,23 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     residuals = after.residuals if isinstance(after, Residualized) else 0  # what a derivative alone reads
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-              applied, beside, gathered, epilogue=after, dtypes=dtypes):
+              applied, beside, gathered, weight_copies, epilogue=after, dtypes=dtypes):
         del gathered  # the rows' cotangent's statement alone (`_pulled`)
-        rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
+        rhs, paired, beside = _matrices_grouped(*_read_matrices(rhs, paired, beside, weight_copies))
         shared = {'several': several, 'paired': paired, 'first': first, 'scatter': scatter, **plain,
-                  'summed_as': summed_as, 'stages': stages}
+                  'summed_as': summed_as, 'selected': selected, 'stages': stages}
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, **shared)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
-                     selected=selected, **shared)
+                     **shared)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                 applied, beside, gathered):
+                 applied, beside, gathered, weight_copies):
         # `applied` (the prologue's operand formed) and `gathered` (a sum's statement) the derivative's alone.
         del applied, gathered
-        rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
+        rhs, paired, beside = _matrices_grouped(*_portable_matrices(rhs, paired, beside, weight_copies))
         config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain['dense'])
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
         out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes, before,
@@ -209,10 +213,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
                            several, paired=paired, first=first, beside=beside, scatter=scatter)
         return tuple(out[residuals:]) if residuals else out
 
-    selected_value = _grouped_bound(value)
+    from dew.nn.kernels import grouped_matmul
 
-    def forward(*operands):
-        return held_outputs(selected_value(*operands), named, several, residuals)
     retained = applied_name if applied is not None else None
     call = _Call(before, prologue_axes, after, epilogue_axes, dtypes, several, compute, plain,
                  kept_outputs(named, residuals), retained is not None)
@@ -221,15 +223,23 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         given = (None,) * residuals + tuple(cotangent) if residuals else cotangent  # none a residual's
         return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), given, live, saved)
 
-    primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
-              if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`).
-    pulled = _grouped_bound(backward)
-    differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, zero_cotangents=True,
-        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
-    outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
-                          scatter, _held_applied(applied, retained), beside, gathered)
+    with grouped_matmul.route_scope(selected):
+        selected_value = _grouped_bound(value)
+
+        def forward(*operands):
+            return held_outputs(selected_value(*operands), named, several, residuals)
+
+        primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
+                  if isinstance(after, Residualized) and residuals else None)
+        # Bound by its meaning inside `route_scope` so canonical capture covers primal, JVP tangent,
+        # and VJP pullback with one forced product choice (`21042`, `21076`).
+        pulled = _grouped_bound(backward)
+        differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable),
+                              Realization(selected_value, launch=True, forward=forward, pulled=pulled,
+                                          zero_cotangents=True, unread=(9,) if retained is None else (),
+                                          nested=not any(named), primal=primal))
+        outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
+                              scatter, _held_applied(applied, retained), beside, gathered, weight_copies)
     return outs[0] if formed_alone else outs
 
 
@@ -291,6 +301,48 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
 
+def _grouped_matrices(lhs, rhs, paired, beside: tuple, group_sizes, layer, *, groups_read: bool) -> tuple:
+    """Resolve `WideCopy`/`wide_read` pairs before grouped normalization so shared-bank slicing preserves
+    both leaves, normalize into grouped form, and unpack masters beside stopped narrow copies."""
+    rhs = wide_copy_of(rhs) or rhs
+    paired = None if paired is None else (wide_copy_of(paired) or paired)
+    beside = tuple(wide_copy_of(matrix) or matrix for matrix in beside)
+    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
+
+    def split(matrix):
+        if isinstance(matrix, WideCopy):
+            return matrix.master, jax.lax.stop_gradient(matrix.copy)
+        return matrix, None
+
+    rhs, rhs_narrow = split(rhs)
+    paired, paired_narrow = split(paired)
+    beside_pairs = tuple(split(matrix) for matrix in beside)
+    return (rhs, paired, tuple(matrix for matrix, _ in beside_pairs), group_sizes, first,
+            (rhs_narrow, paired_narrow, *(narrow for _, narrow in beside_pairs)))
+
+
+def _read_matrices(rhs, paired, beside: tuple, weight_copies: tuple) -> tuple:
+    """Substitute narrow compute copies where given for forward and input-gradient products."""
+    rhs_narrow, paired_narrow, *beside_narrow = weight_copies
+    return (
+        rhs if rhs_narrow is None else rhs_narrow,
+        paired if paired_narrow is None else paired_narrow,
+        tuple(matrix if narrow is None else narrow
+              for matrix, narrow in zip(beside, beside_narrow, strict=True)),
+    )
+
+
+def _portable_matrices(rhs, paired, beside: tuple, weight_copies: tuple) -> tuple:
+    """Bind narrow compute copies to their wide masters via `WideCopy.read_wide` for portable meaning."""
+    rhs_narrow, paired_narrow, *beside_narrow = weight_copies
+    return (
+        rhs if rhs_narrow is None else WideCopy(rhs, rhs_narrow).read_wide(),
+        paired if paired_narrow is None else WideCopy(paired, paired_narrow).read_wide(),
+        tuple(matrix if narrow is None else WideCopy(matrix, narrow).read_wide()
+              for matrix, narrow in zip(beside, beside_narrow, strict=True)),
+    )
+
+
 def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
     """Keep a formed value as data, never as a second differentiable path to the prologue."""
     if applied is None:
@@ -300,7 +352,7 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
 
 
 def _grouped_bound(function):
-    """Preserve the named product and prologue pullback when a primal, forward or pullback runs later."""
+    """Preserve the ambient named product and prologue pullback when a primal, forward or pullback runs."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels._gemm import pulled
 
@@ -333,9 +385,12 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                                         call.epilogue_axes)
     dtypes, several, compute, plain = call.dtypes, call.several, call.compute, call.plain
     (tokens, own_rhs, group_sizes, prologue_arrays, epilogue_arrays, own_paired, first, gather, scatter,
-     applied, own_beside, gathered) = operands
-    # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
+     applied, own_beside, gathered, weight_copies) = operands
+    # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape;
+    # `read_matrices` carries the narrow `WideCopy.copy` where present (zero recast, zero master read).
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
+    read_rhs, read_paired, read_beside = _matrices_grouped(
+        *_read_matrices(own_rhs, own_paired, own_beside, weight_copies))
     cotangent, saved, read = combined.read(cotangent, saved, scatter, epilogue=epilogue, first=first,
                                           named=call.named)
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
@@ -345,12 +400,13 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # The further matrices, a pair's or those side by side (`beside`, whose call has no hooks or tables, so
     # their leaves follow the rows' sizes as a pair's follows the sides), each a kernel gradient's.
     matrices = (rhs, *(() if paired is None else (paired,)), *beside)
+    read_matrices = (read_rhs, *(() if read_paired is None else (read_paired,)), *read_beside)
     after = 3 + len(prologue_arrays) + len(epilogue_arrays)
     places = (1, *range(after, after + len(matrices) - 1))
     # An output no reverse pass reaches has no cotangent (None: `Realization.zero_cotangents`).
     cotangents = cotangent if several else (cotangent,)
     rows_of = None if gather is None else gather_rows(gather)  # each row's token, as XLA's gathers read it
-    d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), matrices, group_sizes, prologue,
+    d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), read_matrices, group_sizes, prologue,
                                              prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                                              epilogue_axes, cotangents, dtypes, compute, rows_of,
                                              {**options, 'gather': gather},
@@ -366,8 +422,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
         if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
-            product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
-                                        read_options, wide_rows=True)[0]
+            product = _input_cotangents(pulled_lhs, d_products, read_matrices, group_sizes, None, (), (),
+                                        compute, read_options, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *hook_sides.rows(
                         prologue_arrays, prologue_axes, group_sizes, pulled_lhs.shape[0]))
                     if callable(prologue) else tokens if rows_of is None else rows_taken(tokens, rows_of))
@@ -380,7 +436,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
         else:
             d_lhs, d_prologue, emitted = _input_cotangents(
-                pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
+                pulled_lhs, d_products, read_matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied)
         if rows_of is not None:
             d_lhs = tokens_summed(d_lhs, tokens, rows_of, gathered)
@@ -416,7 +472,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
               *(() if scatter is None else combined.leaves(scatter, d_weights, cotangent)),
               # Held still (`stop_gradient`): its derivative is the prologue's, through `lhs` and the sides.
               *(() if applied is None else (None,)),
-              *(() if gathered is None else (zero_from_primal(gathered),))]
+              *(() if gathered is None else (zero_from_primal(gathered),)),
+              *jax.tree.leaves(zero_from_primal(weight_copies))]
     return tuple(leaves[index] for index in live)
 
 
@@ -736,16 +793,24 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     epilogue_arrays, epilogue_axes = epilogue_sides
-    portable = functools.partial(transposed_mainloop, Transposed(
+    base_call = Transposed(
         prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype,
-        unreduced=unreduced))
-    # Each device computes its gradient cells over the full contraction.
-    if (mapped := cells_mapped(functools.partial(
-            _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced), lhs, rhs, group_sizes,
-            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
-            out_dtype=out_dtype, meaning=portable)) is not None:
+        unreduced=unreduced)
+    # Each device computes its gradient cells over the full contraction; when admitted, bind the exact
+    # chosen splits into the portable meaning so primal and derivative share one layout and one hook trace.
+    mapped, fallback_units = cells_mapped(
+        functools.partial(
+            _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype,
+            precision=precision, interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced),
+        lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
+        out_dtype=out_dtype,
+        meaning_for=lambda chosen: functools.partial(
+            transposed_mainloop, dataclasses.replace(base_call, mapped_splits=chosen)),
+    )
+    if mapped is not None:
         return mapped
+    portable = functools.partial(
+        transposed_mainloop, dataclasses.replace(base_call, cell_units=fallback_units))
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
 
@@ -839,30 +904,25 @@ class RimeRead:
     rows: str | None = None
 
 
-NVFP4_PACKING = 'g16 w2 p4.1.0'
-"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`dew._rime.composites.packing(16, 2, (4, 1, 0))`):
-each 16 depths of a row two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural
-order."""
+NVFP4_PACKING = _rime_packing(
+    NVFP4_BLOCKS.depth, NVFP4_BLOCKS.depth // bits.E2M1.codes_per_word, (bits.E2M1.width, 1, 0))
+"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`bits.packed`'s order): each 16 depths of a row
+two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural order."""
 
 
 @functools.cache
 def _nvfp4_read(*, grouped: bool) -> str:
     """The program Rime's GEMM reads an `NvFp4` matrix through (`NVFP4_PACKING`'s codes its one lane): each
-    depth's E2M1 value times its 16-deep block's E4M3 scale (a side over the matrix's rows and blocks of its
-    depth, a bank's by its group) over 2^8, the decoded matrix's own values (`NvFp4.decoded`,
-    `bits.NVFP4_OWED` owed), exact in bfloat16."""
+    depth's E2M1 value (`bits.decoded`) times its 16-deep block's E4M3 scale (a side over the matrix's rows
+    and blocks of its depth, a bank's by its group) over 2^8, the decoded matrix's own values
+    (`NvFp4.decoded`, `bits.NVFP4_OWED` owed), exact in bfloat16."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels.axes import depth_blocks
 
     def read(code, scale):
-        magnitude = code & 7
-        normal = ((magnitude >> 1) + 126) << 23 | (magnitude & 1) << 22
-        unsigned = jnp.where(magnitude <= 1, jnp.where(magnitude == 0, jnp.uint32(0), jnp.uint32(0x3F000000)),
-                             normal)
-        value = jax.lax.bitcast_convert_type(unsigned | (code & 8) << 28, jnp.float32)
-        # The code's value times its block's scale over what the decode owes: one product of an E2M1 value
-        # and a value a column's codes share, which Rime makes two elements an instruction.
-        return value * (scale.astype(jnp.float32) * (1.0 / bits.NVFP4_OWED))
+        # The code's E2M1 value times its block's scale over what the decode owes: one product of an E2M1
+        # value and a value a column's codes share, which Rime makes two elements an instruction.
+        return bits.decoded(code, bits.E2M1) * (scale.astype(jnp.float32) * (1.0 / bits.NVFP4_OWED))
 
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(NVFP4_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e4m3fn)
@@ -1806,7 +1866,8 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
 def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
                              epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
                              transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
-                             stages: tuple[generation.Choice, ...], derived: bool, paired=None):
+                             stages: tuple[generation.Choice, ...], derived: bool, paired=None,
+                             selected: generation.Route | None = None):
     """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.projections import device_rows as rows_held
@@ -1829,7 +1890,7 @@ def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_ar
         paired=device_share(paired), first=device_share(first), gather=None, scatter=None,
         summed_as=summed_as)
     case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
-    return grouped_matmul.row_programs(case, lhs.shape[0])
+    return grouped_matmul.row_programs(case, lhs.shape[0], selected=selected)
 
 
 @combined.through
@@ -1896,7 +1957,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
             epilogue_arrays, epilogue_axes, dtypes, first, several=several, transpose_rhs=transpose_rhs,
             precision=precision, dense=dense, summed_as=summed_as, stages=stages, derived=derived,
-            paired=paired)
+            paired=paired, selected=selected)
         if programs is None:
             return None
         count = len(prologue_arrays)
@@ -1912,8 +1973,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
                          rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-                         dense=dense, paired=rest[-2], first=rest[-1], summed_as=summed_as, stages=stages,
-                         derived=derived, bound=programs, unreduced=unreduced)
+                         dense=dense, paired=rest[-2], first=rest[-1], summed_as=summed_as,
+                         selected=selected, stages=stages, derived=derived, bound=programs,
+                         unreduced=unreduced)
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
                            (*prologue_axes, *epilogue_axes), dense=dense, extra=(paired, first),
@@ -1943,15 +2005,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     native_batched = functools.partial(
         _native_batched_gemm, dtypes=dtypes, several=several, transpose_rhs=transpose_rhs,
         interpret_on_cpu=interpret_on_cpu, precision=precision, summed_as=summed_as)
-    call = batched.batched_gemm(
-        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        run_folded,
-        portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
-        named=selected is not None, required=bool(grouped_matmul.required(stages)),
-        native_batched=native_batched,
-        out_forms=quantized.forms_of(stated_forms(epilogue), dtypes) or None)
-    return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                beside)
+    with grouped_matmul.route_scope(selected):
+        call = batched.batched_gemm(
+            lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
+            run_folded, portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
+            named=selected is not None, required=bool(grouped_matmul.required(stages)),
+            native_batched=native_batched,
+            out_forms=quantized.forms_of(stated_forms(epilogue), dtypes) or None)
+        return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
+                    beside)
 
 
 def _native_batched_gemm(lhs_3d, rhs_3d, *, dtypes, several: bool, transpose_rhs: bool,
@@ -2084,7 +2146,7 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
         accs = as_tuple(_gemm(lhs, matrices[0], group_sizes, prologue, prologue_arrays, prologue_axes, None,
                                (), (), (acc.dtype,) * count, several=count > 1,
                                paired=matrices[1] if count > 1 else None, summed_as=(acc.dtype,) * count,
-                               **plain))
+                               derived=True, **plain))
     # Each typed as the stand-in is, whatever its own operands vary over: a recomputed product reads its rows
     # in the product's order, no scatter table among its operands, though its cotangent is the scattered
     # one's, read back through it.

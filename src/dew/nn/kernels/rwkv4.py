@@ -6,97 +6,68 @@ channel's past held as a numerator and a denominator scaled by a running maximum
     eps'   = max(w + eps, k_t),  alpha' = e^{w + eps - eps'} alpha + e^{k_t - eps'} v_t,
              beta' = e^{w + eps - eps'} beta + e^{k_t - eps'}
 
-with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. Width one a
-channel holds no product. Rime walks its keys and values together and keeps the carry entering each turn.
-The portable scan composes a span's carry with the next's
-associatively (`joined`), one `associative_scan` of every token's `(e^{k} v, e^{k}, max k, 1)` over the
-sequence, segmented at packed documents' first tokens."""
+with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. A carry holds
+eps as the key it came from and the tokens since (`eps = fma(age, w, key)`, rounded once,
+`composites.wkv4_carry`), so a call that takes up another's carry weighs each next key against the maximum
+the whole walk weighs it against, and gives the gradient to the key the whole walk gives it. Width one a
+channel holds no product. Rime walks its keys and values together and keeps the carry entering each turn;
+the portable route walks them a token at a time as its meaning does (`composites.wkv4_meaning`). Which key
+holds the frame is decided by each rounded comparison in turn, so no tree of spans takes it: an associative
+scan rounds them in another order, and a near tie goes to another key whole than split."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import NamedTuple
-
-import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import varying_like
+from dew.nn.sharding import placed_like, varying_like
 
-from .diagonal import channel_case, channel_op, channel_spec, channel_walk, checkpoint_stride
+from .diagonal import (
+    channel_case,
+    channel_op,
+    channel_plan,
+    channel_walk,
+    checkpoint_stride,
+    on_operands_mesh,
+    walked_as,
+)
 from .generation import Choice
 from .recurrence_chunk import _per_product
 from .selection import select
 
 EMPTY = -jnp.inf
-"""An empty past's running maximum: a span that holds no token, so it never stands for a token's (a finite
-one, -1e38, outweighed a first token's key of -2e38 and read it as 0 / 0). Its `exp` against any token's is
-zero, its slope zero: every span joined after the entering one holds a token, and a token reads its own key
-beside it (`tau`), so no maximum is two empty ones'."""
-
-
-class SpanCarry(NamedTuple):
-    """A span of tokens' carry: its numerator and denominator scaled by `e^{-top}`, `top` their running
-    maximum (fla's alpha, beta and eps), `tokens` its tokens (each decaying what precedes it once) and
-    `fresh` whether it begins a document (what precedes it is dropped)."""
-
-    numerator: jax.Array
-    denominator: jax.Array
-    top: jax.Array
-    tokens: jax.Array
-    fresh: jax.Array
-
-
-def _weighed(kept, earlier, added, later):
-    """Two spans' values at their larger maximum: `kept` times the earlier's, `added` times the later's."""
-    return kept * earlier + added * later
-
-
-def joined(decay, *, numerators: Callable = _weighed, denominators: Callable = _weighed):
-    """The composition of a span with the span after it (`associative_scan`'s operator): the earlier one's
-    past decayed by `decay` once a token of the later one, both rescaled to their larger maximum, where the
-    later one begins no document; `numerators` and `denominators` weigh each value (`_weighed`'s, or another
-    form's)."""
-
-    def join(before: SpanCarry, after: SpanCarry) -> SpanCarry:
-        aged = before.top + after.tokens * decay
-        # A tie the later span's, as a token's key takes it (`recurrent_wkv4`): split in halves, a scan's
-        # tree and the recurrence split three tied maxima apart.
-        top = jnp.where(after.top >= aged, after.top, aged)
-        kept, added = jnp.exp(aged - top), jnp.exp(after.top - top)
-        # The carries' own type (`SpanCarry`, or a form's holding its values otherwise), so the selection
-        # between the joined and the dropped carry meets one tree.
-        numerator = numerators(kept, before.numerator, added, after.numerator)
-        denominator = denominators(kept, before.denominator, added, after.denominator)
-        joined = after._replace(numerator=numerator, denominator=denominator, top=top,
-                                tokens=before.tokens + after.tokens, fresh=before.fresh | after.fresh)
-        dropped = after._replace(tokens=joined.tokens, fresh=joined.fresh)
-        return jax.tree.map(lambda one, other: jnp.where(after.fresh, other, one), joined, dropped)
-    return join
+"""An empty past's running maximum, so it never stands for a token's (a finite one, -1e38, outweighed a first
+token's key of -2e38 and read it as 0 / 0). Its `exp` against any token's is zero, its slope zero: a token
+reads its own key beside it (`tau`), and the first token's key takes the frame from it."""
 
 
 def _parameters(time_decay, time_first, key, value, state):
     """The decay, bonus and entering carry in the working dtype, and the common output dtype.
-    With no state the past is empty, with zero numerator and denominator and maximum `EMPTY`."""
+    With no state the past is empty, with zero numerator and denominator and maximum `EMPTY` at no age."""
     dtype = jnp.result_type(key, value)
     work = at_least_fp32(dtype)
     batch, _, channels = key.shape
     if state is None:
         # An empty state enters as the call's operands vary (`varying_like`), a checked map's rows.
-        empty = (jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
-                 jnp.full((batch, channels), EMPTY, work))
-        state = varying_like(jnp.stack(empty, axis=1), key, value)
-    return (-jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work),
-            jnp.asarray(state, work), dtype)
+        zero = jnp.zeros((batch, channels), work)
+        state = varying_like(composites.wkv4_carry(zero, zero, jnp.full_like(zero, EMPTY), zero), key, value)
+    else:
+        state = _carried(jnp.asarray(state), work)
+    return -jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work), state, dtype
 
 
-def _operands(time_decay, time_first, key, value, state):
-    """The portable scans widen their entire inputs before the token updates."""
-    decay, bonus, state, dtype = _parameters(time_decay, time_first, key, value, state)
-    return decay, bonus, jnp.asarray(key, state.dtype), jnp.asarray(value, state.dtype), state, dtype
+def _carried(state, work):
+    """A given carry in `work`: fla's of three parts, its eps a key of no age, or `wkv4`'s, its age's count
+    kept whole across widths (`composites.wkv4_carry`)."""
+    if state.shape[1] == 3:
+        return jnp.concatenate([state.astype(work), jnp.zeros_like(state[:, :1], work)], axis=1)
+    if state.dtype == work:
+        return state
+    numerator, denominator, origin = (state[:, part].astype(work) for part in range(3))
+    return composites.wkv4_carry(numerator, denominator, origin, composites.wkv4_ages(state))
 
 
 WKV4 = channel_op(Choice.WKV4)
@@ -133,58 +104,59 @@ def _walk(key, value, decay, bonus, state, *given):
 
 def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """RWKV4's WKV over a sequence. `time_decay` and `time_first` `[C]` (the decay `w = -exp(time_decay)`,
-    the bonus `u`), `key` and `value` `[B, S, C]`; `state` `[B, 3, C]` the carry entering (fla's alpha,
-    beta and eps; an empty past where None); `starts` `[B, S]` each packed document's first token, which
-    enters an empty past. Returns `(out [B, S, C] in the inputs' dtype, state [B, 3, C] in at least fp32)`,
-    as fla's `fused_recurrent_rwkv4` (its state's last token), on Rime's normalized walk or the portable
-    scan (`scanned`). A call of no tokens returns the entering carry."""
+    the bonus `u`), `key` and `value` `[B, S, C]`; `state` `[B, 4, C]` the carry entering, an empty past where
+    None: fla's alpha and beta, then its eps as the key it came from and the tokens since (`eps = fma(age, w,
+    key)`; the count's bits in the carry's dtype, which no gradient reaches, so pass the carry on as it is),
+    so a sequence split over calls gives the outputs and gradients of one call. fla's own `[B, 3, C]` is read
+    as a key of no age. `starts` `[B, S]` is each packed document's first token, which enters an empty past.
+    Returns `(out [B, S, C] in the inputs' dtype, state [B, 4, C] in at least fp32)`, as fla's
+    `fused_recurrent_rwkv4` (its state's last token), on Rime's normalized walk or the portable route
+    (`recurrent_wkv4`). A call of no tokens returns the entering carry."""
     if key.shape[1] == 0:
         *_, state, dtype = _parameters(time_decay, time_first, key, value, state)
         return jnp.zeros(key.shape, dtype), state
 
-    def run(kernel, time_decay, time_first, key, value, state, starts):
-        if kernel == 'xla':
-            return scanned(time_decay, time_first, key, value, state, starts)
-        decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
-        tokens = channel_spec(key, value)
-        channel = P(tokens[2])
-        operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
-        specs = (tokens, tokens, channel, channel, tokens, P(tokens[0], None))
-        return channel_walk(_walk, operands, specs, (tokens, tokens), state)
-
     given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
-    case = channel_case(key, value, *given, starts=starts, wkv4=True)
-    chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
-    return _per_product(chosen, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
+    along, carried = ("rows", "time", "channels"), ("rows", None, "channels")
 
+    def chosen_walk():
+        # One plan of rows and channels for the choice, the native map and the portable walk (`channel_plan`).
+        plan = channel_plan(key, value, (key, along), (value, along), (time_decay, along[2:]),
+                            (time_first, along[2:]), *(() if state is None else ((state, carried),)),
+                            *(() if starts is None else ((starts, along[:2]),)))
 
-def scanned(time_decay, time_first, key, value, state=None, starts=None):
-    """`wkv4` on the portable math: one associative scan of its spans' carries (`joined`); operands and
-    results as `wkv4`'s."""
-    decay, bonus, key, value, state, dtype = _operands(time_decay, time_first, key, value, state)
-    batch, length, channels = key.shape
-    fresh = (jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool))[..., None]
-    fresh = jnp.broadcast_to(fresh, key.shape)
-    entering = SpanCarry(state[:, 0, None], state[:, 1, None], state[:, 2, None],
-                         jnp.zeros((batch, 1, channels), key.dtype), jnp.zeros((batch, 1, channels), bool))
-    tokens = SpanCarry(value, jnp.ones_like(key), key, jnp.ones_like(key), fresh)
-    spans = jax.tree.map(lambda first, rest: jnp.concatenate([first, rest], axis=1), entering, tokens)
-    carried = jax.lax.associative_scan(joined(decay), spans, axis=1)
-    # Each token reads the carry before it (an empty one at a document's first token) and itself at its
-    # bonus.
-    before = jax.tree.map(lambda x: x[:, :-1], carried)
-    numerator, denominator = (jnp.where(fresh, 0.0, x) for x in (before.numerator, before.denominator))
-    top = jnp.where(fresh, EMPTY, before.top)
-    own = bonus + key
-    tau = jnp.maximum(own, top)
-    past, present = jnp.exp(top - tau), jnp.exp(own - tau)
-    out = (past * numerator + present * value) / (past * denominator + present)
-    final = jnp.stack([carried.numerator[:, -1], carried.denominator[:, -1], carried.top[:, -1]], axis=1)
-    return out.astype(dtype), final
+        def run(kernel, time_decay, time_first, key, value, state, starts):
+            if kernel == 'xla':
+                # The portable walk on the plan's rows and channels, its entering carry among them, typed as
+                # the native map's results; a given carry's final placed as it was given.
+                time_decay, time_first, key, value, *rest = walked_as(
+                    plan, (time_decay, along[2:]), (time_first, along[2:]), (key, along), (value, along),
+                    *(() if state is None else ((state, carried),)),
+                    *(() if starts is None else ((starts, along[:2]),)))
+                entering = None if state is None else rest.pop(0)
+                out, final = recurrent_wkv4(time_decay, time_first, key, value, entering,
+                                            rest[0] if rest else None)
+                if state is not None:
+                    return walked_as(plan, (out, along))[0], placed_like(final, state)
+                return tuple(walked_as(plan, (out, along), (final, carried)))
+            decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
+            channel = P(plan[2])
+            operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
+            specs = (plan, plan, channel, channel, plan, P(plan[0], None))
+            return channel_walk(_walk, operands, specs, (plan, plan), state)
+
+        case = channel_case(key, value, *given, starts=starts, wkv4=True, spec=plan)
+        chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
+        return _per_product(chosen, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
+
+    return on_operands_mesh(chosen_walk, key, value, *given)
 
 
 def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
-    """`wkv4`'s recurrence a token at a time as fla's kernel steps it (fused_recurrent.py:94-114), in at
-    least fp32 (float64 where the inputs are); operands and results as `wkv4`'s."""
-    decay, bonus, state, _ = _parameters(time_decay, time_first, key, value, state)
-    return composites.wkv4_meaning(key, value, decay, bonus, state, starts, span_tokens=1)[:2]
+    """`wkv4`'s recurrence a token at a time as fla's kernel steps it (fused_recurrent.py:94-114) and Rime's
+    walk means it (`composites.wkv4_meaning`), in at least fp32 (float64 where the inputs are): `wkv4`'s
+    portable route, operands and results as its. A given carry's final comes back placed as it was given,
+    as the native walk's does (`diagonal.channel_walk`); a fresh one's as the walk placed it."""
+    decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
+    out, final = composites.wkv4_meaning(key, value, decay, bonus, carry, starts, span_tokens=1)[:2]
+    return out, final if state is None else placed_like(final, state)

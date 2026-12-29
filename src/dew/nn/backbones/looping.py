@@ -49,18 +49,10 @@ from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_
 
 from dew import _cache
 from dew.batch import sows_appended
-from dew.nn.dense import captures_any_method, owned, watched_or_owned
+from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
-from ..attention_residuals import (
-    LayerRows,
-    PassRead,
-    ReadBank,
-    SpannedBundle,
-    SpannedRecord,
-    SpanReads,
-    SpanState,
-)
+from ..attention_residuals import LayerRows, PassRead, ReadBank, SpannedRecord
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
@@ -69,12 +61,15 @@ from ..kv_retention import kept_rows
 from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
+    ActiveRows,
     MemoryBank,
     PassRule,
     ResidualReads,
     SpanOffsets,
     TimedStep,
     TimeReads,
+    WriteCarry,
+    WriteSpec,
     active_rows,
     answers_refined,
     bank_point,
@@ -96,7 +91,6 @@ from ..pass_rules import (
     residual_reads,
     scan_left,
     split_slots,
-    stacked_zeros,
     state_times,
     sum_slots,
     taps_read,
@@ -109,11 +103,10 @@ from ..pass_rules import (
 )
 from ..precision import at_least_fp32
 from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_body, scan_counts
-from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
+from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
-from ..sharding import over_replicas
-from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, weights_on_host
+from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -138,7 +131,7 @@ from .loop_stopping import (
     traced_once,
 )
 from .loop_window import counted_branch, counted_passes, cut_window, window_taken
-from .spanned import offloads, recomputed_pass
+from .spanned import grouped_pass, offloads, recomputed_pass, recorded_reads, span_reads, sub_block_runs
 
 
 def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=None):
@@ -459,10 +452,47 @@ def _stream_dtype(module, x) -> jnp.dtype:
 
 def _compact_bank(module, reads: ResidualReads) -> bool:
     """Whether a residual-read loop's bank stays internal to `walk.latest` passes (no step gate, no ODE
-    walk, no refinement collection), so `(entered, endpoints)` `SpanOffsets` and derived `pending` preserve
-    exact FP32 arithmetic without duplicating history across scan steps."""
+    walk, no refinement collection), so `(entered, endpoints)` `SpanOffsets` (with optional lazy
+    `PassTransition` `(gain, shift)`) and derived `pending` preserve exact FP32 arithmetic and window
+    endpoint deduplication without duplicating history across scan steps."""
     return (not reads.step_gate and module.loop.walk.latest
             and not module.is_mutable_collection(REFINEMENT))
+
+
+def _write_spec_for_run(module, reads: ResidualReads, run: tuple[int, int],
+                        prior_writes: tuple[jax.Array, ...] | None, weights, *, periodic: bool,
+                        scanned_span: bool = False) -> WriteSpec | None:
+    """The write control (`WriteSpec`) of `run`'s layers, each controlled attention layer's prior (its write
+    of the pass before, `prior_writes`, of every controlled layer of the loop in order; None in a first pass)
+    and tables at its own heads; a `periodic` run's relative to its sub-blocks, stacked over them
+    (`WriteSpec.run`). None where the loop controls no write (`ResidualReads.write_control`) or no layer of
+    `run`."""
+    if not reads.write_control:
+        return None
+    controls, sites = module.loop_write_controls, module.loop_write_sites
+    start, end = run
+    # Each controlled layer's sites, in the order its writes are (`WriteSlot.written`): the loop's.
+    held: dict[int, list] = {}
+    for site in sites:
+        if start <= site.layer < end:
+            held.setdefault(site.layer, []).append(site)
+    if not held:
+        return None
+    layers = sorted(held)
+    written = {(site.layer, site.name): index for index, site in enumerate(sites)}
+    positions = tuple(layers.index(layer) if layer in held else -1 for layer in range(start, end))
+    names = tuple(tuple(site.name for site in held[layer]) for layer in layers)
+    eps = controls[(sites[0].layer, sites[0].name)].norm_eps
+    if prior_writes is None:
+        spec = WriteSpec(positions, None, None, None, eps, scanned_span=scanned_span, names=names)
+    else:
+        spec = WriteSpec(
+            positions,
+            tuple(tuple(prior_writes[written[(site.layer, site.name)]][0] for site in held[layer])
+                  for layer in layers),
+            tuple(tuple(controls[(site.layer, site.name)].read_parameters() for site in held[layer])
+                  for layer in layers), weights, eps, scanned_span=scanned_span, names=names)
+    return spec.run(0, reads.block_size, (end - start) // reads.block_size) if periodic else spec
 
 
 def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, decode: bool, store,
@@ -479,7 +509,7 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
     if bank is None:
         if not _forms_offsets(module):
             return stack(x, span=span), None, store
-        grouped = _grouped(module, train, decode)
+        grouped = grouped_pass(module, train, decode)
         runs = sub_block_runs(module, reads, span, grouped=grouped)
         # A training step's sub-blocks each one scan of their layers, as its later evaluations' read banks
         # run theirs (`_evaluated`), the decoder storing them a layer a run (`loop_spans`).
@@ -487,157 +517,54 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
 
         spanned = {"prior_bank": SCANNED_SPAN} if grouped and reads.block_size > 1 else {}
         spans = len(runs) < len(reads.sub_blocks(span))
-        state, offsets = x, []
+        state, offsets, pass_writes = x, [], []
         for start, end in runs:
             opened = state
             if end - start > reads.block_size:
-                carried = stack(state, span=(start, end), prior_bank=_recorded(state, reads, (start, end)))
+                ws = _write_spec_for_run(module, reads, (start, end), None, None, periodic=True)
+                carried = stack(state, span=(start, end),
+                                prior_bank=recorded_reads(state, reads, (start, end), writes=ws))
                 state = carried.stream
                 offsets.append(carried.state.written)
+                if carried.state.writes is not None:
+                    pass_writes.extend(carried.state.writes)
                 continue
-            state = stack(state, span=(start, end), **spanned)
+            ws = _write_spec_for_run(module, reads, (start, end), None, None, periodic=False,
+                                     scanned_span=bool(spanned))
+            if ws is not None:
+                ran = stack(state, span=(start, end), prior_bank=ws)
+                if isinstance(ran, WriteCarry):
+                    state = ran.stream
+                    pass_writes.extend(ran.writes)
+                else:
+                    state = ran
+            else:
+                state = stack(state, span=(start, end), **spanned)
             offsets.append(_offset(state, opened, compact=spans))
         point, compact = _joined(offsets), _compact_bank(module, reads)
         if isinstance(point, SpanOffsets) and not compact:
             point = point.materialize()
-        bank = initial_bank(reads, point, _stream_dtype(module, x), keep_pending=not (compact and spans))
-        return first_core_read(module, reads, x, point, state), bank, store
+        collected_writes = tuple(w[None] for w in pass_writes) if pass_writes else None
+        stream_dt = _stream_dtype(module, x)
+        trajectory = None
+        point_raw = point
+        if reads.pass_transition:
+            # The first pass runs no transition, so a fresh loop is its stock model: it seeds the trajectory
+            # `H_1 = anchor + delta_1` later passes encode, and its compact offsets carry an idle transition
+            # (`SpanOffsets.idly_transitioned`), so a scan's carry is alike across passes while
+            # `_dedup_window_passes` drops `(gain, shift)` from its saved history.
+            wide = at_least_fp32(stream_dt)
+            p_sum = point.total() if isinstance(point, SpanOffsets) else jnp.sum(point, axis=0)
+            trajectory = (x.astype(wide) + p_sum.astype(wide)).astype(stream_dt)[None]
+            if isinstance(point, SpanOffsets):
+                point = point.idly_transitioned(module.loop_transition.bottleneck, reads.read_at.rows,
+                                                stream_dt)
+        bank = initial_bank(reads, point, stream_dt, keep_pending=not (compact and spans),
+                            writes=collected_writes, trajectory=trajectory)
+        return first_core_read(module, reads, x, point_raw, state), bank, store
     point, weights = bank
     state, offsets = _evaluated(module, reads, x, point, weights, span, stack, span_exchange=span_exchange)
     return state, offsets, store
-
-
-def _grouped(module, train: bool, decode: bool) -> bool:
-    """Only a resident training pass can group sub-blocks across layer boundaries."""
-    return (train and not decode and isinstance(module, BankedStacks) and groups_sub_blocks(module)
-            and _scan_reads(module))
-
-
-def groups_sub_blocks(module) -> bool:
-    """Whether a training pass over `module` may group its alike sub-blocks (`sub_block_runs`), and so
-    whether a stage-local store holds them stacked as one run (`decoder_stages._read_runs`): resident layers
-    no stochastic layer, adapter dropout or rule's owner (`owned`) runs. Read alike where the store is
-    laid out and in every pass that reads it: the model's own config, and what its own `apply` enters, which
-    a store's layout is read through (`dew.nn.scoped.read_over`). A watch's interceptor or a caller's
-    capture holds in the pass alone (`_scan_reads`): it leaves a store laid out grouped, which its pass reads
-    apart (`_held_apart`), and no store described otherwise than it is laid out."""
-    from .decoder_stages import scanned
-
-    return (scanned(module) and not module.drops_masks and not adapter_dropout() and not owned()
-            and not weights_on_host(module.variables))
-
-
-def sub_block_runs(module, reads: ResidualReads, span: tuple[int, int], *, grouped: bool,
-                   keys: Sequence | None = None) -> tuple[tuple[int, int], ...]:
-    """The runs `[start, end)` a pass over `span` takes its sub-blocks in: each by itself, or in a training
-    pass (`grouped`) with those after it whose layers repeat its own, as the stack's scan keys read them
-    (`keys` where given: a store's, `decoder_stages.resident_view`), as many as one run holds
-    (`CausalTransformer.bank_layers`), two or more of them one scan of their period (`SpanReads`), so one body
-    runs each, and one run a stage-local store holds stacked (`decoder_stages.resident_view`). Each sub-block
-    traced apart, a pass traced, lowered and compiled every layer of its block, and a step every pass again
-    (row 16551). One whose leaves stack with the run's on no one Explicit mesh
-    (`decoder_stages.span_stackable`) opens a run of its own (row 19275), decided here, before a scan's bank
-    is made, so no stack refuses a run its bank was made for."""
-    from .decoder_stages import span_stackable
-
-    blocks = reads.sub_blocks(span)
-    if not grouped:
-        return blocks
-    keys = module.scan_keys if keys is None else keys
-    size, runs = reads.block_size, []
-    for start, end in blocks:
-        first = runs[-1][0] if runs else start
-        if (first < start and (module.bank_layers is None or end - first <= module.bank_layers)
-                and keys[start:end] == keys[first:first + size]
-                and span_stackable(module, (first, end), size)):
-            runs[-1] = (first, end)
-        else:
-            runs.append((start, end))
-    return tuple(runs)
-
-
-def _recorded(x, reads: ResidualReads, span: tuple[int, int]) -> SpanReads:
-    """A first pass's sub-blocks as one scan of their period (`sub_block_runs`), each recording its offset in
-    at least float32, reading nothing."""
-    blocks = len(reads.sub_blocks(span))
-    written = stacked_zeros(x, blocks, at_least_fp32(x.dtype))
-    state = SpanState(x, None, written, jnp.zeros((), jnp.int32))
-    return SpanReads((), None, None, state, span[0], reads.block_size)
-
-
-def _span_reads(module, reads: ResidualReads, span: tuple[int, int], run: tuple[int, int], fixed: tuple,
-                entered, weights, *, capture: bool, replay: tuple[jax.Array, SpannedBundle] | None
-                ) -> SpanReads:
-    """A later evaluation's sub-blocks of `run`, of its pass over `span`, as one scan of their period
-    (`sub_block_runs`), opened at `entered`: each layer reads the stream's `fixed` sources (the block's input,
-    the last estimate's offsets, the memory's read, the offsets of the sub-blocks before the run), the run's
-    finished sub-blocks and its partial offset, its site's bias and weights `ω` placed at those slots of the
-    run's last sub-block's count (`DepthAttention.anchored`, `ResidualReads.sources`), zero at the rest, which
-    its read masks."""
-    first, end = run
-    blocks = len(reads.sub_blocks(run))
-    # The pass's slots the run's reads take, every one its last layer's feed-forward would.
-    laid = reads.source_slots(span, end - 1, mid=True)
-    count = len(laid)
-    assert count == len(fixed) + blocks, (count, len(fixed), blocks)
-    keys = loop_keys(module, reads, None if run == span else laid)
-    wide = at_least_fp32(entered.dtype)
-
-    def row(site, layer: int, *, mid: bool = False):
-        # Every slot's key, as every source's bias below is padded to every slot.
-        tables = site.read_parameters(keys)
-        slots = [laid.index(slot) for slot in reads.source_slots(span, layer, mid=mid)]
-        if tables.bias is not None:
-            # Each slot's bias its source's, zeros at the slots this layer reads none of: a gather of its
-            # rows, placed as the bias is, its copies' stack's split among them (`sharding.over_replicas`),
-            # which a scatter into unplaced zeros could not take on an Explicit mesh.
-            held = np.zeros(count, bool)
-            held[slots] = True
-            source = np.zeros(count, np.int32)
-            source[slots] = np.arange(len(slots))
-
-            def padded(bias):
-                return jnp.where(held[None, :, None], bias[:, source], jnp.zeros((), bias.dtype))
-
-            tables = tables._replace(bias=over_replicas(padded, tables.bias))
-        starts = np.zeros(count, np.float64)
-        starts[slots] = site.anchored
-        partial = jnp.asarray(float(mid or (layer - first) % reads.block_size > 0), wide)
-        return tables, jnp.asarray(starts, wide), partial
-
-    def stacked(sites, *, mid: bool = False):
-        held = sites[first - span[0]:end - span[0]]
-        tables, starts, partial = jax.tree.map(
-            lambda *each: jnp.stack(each),
-            *(row(site, layer, mid=mid) for layer, site in zip(range(first, end), held, strict=True)))
-        fixed_scores = _batched_fixed_scores(tables, fixed, weights, eps=eps, scaled=reads.scaled)
-        return tables, starts, partial, fixed_scores
-
-    eps = module.loop_reads[0].norm_eps
-    parameters = LayerRows(stacked(module.loop_reads),
-                           stacked(module.loop_mid_reads, mid=True) if reads.sublayers else None)
-    finished, written = stacked_zeros(entered, blocks, entered.dtype), stacked_zeros(entered, blocks, wide)
-    state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
-    return SpanReads(
-        fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,
-        reads.differential_attention, capture_bundle=capture, replay_record=replay)
-
-
-def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: bool) -> jax.Array | None:
-    """Precompute `q_l · RMSNorm(v_f) (/ sqrt(D))` across all `L` sites of a spanned pass for every fixed
-    source `v_f` once (`attention_residuals.batched_fixed_scores`, row 18901)."""
-    from ..attention_residuals import batched_fixed_scores
-
-    return batched_fixed_scores(tables, fixed, weights, eps=eps, scaled=scaled)
-
-
-def _scan_reads(module) -> bool:
-    """Beside what groups a pass's sub-blocks (`groups_sub_blocks`), no draw and no watched or captured read:
-    a pass's alone. A decoder whose layers publish keys, values or selections (`provides`) scans its pass's
-    sub-blocks too: a provider runs alone, and a scanned run's layers read what the layers before it left
-    (`decoder_stack._run_store`)."""
-    return (not module.is_initializing()
-            and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 
 def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack, *,
@@ -665,21 +592,127 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
     from ..attention_residuals import partial_offset
 
     first, _ = span
+    entry = _pass_entry(module, reads, a, incoming, weights)
+    prior_writes, last, shifted_anchor = entry.writes, entry.last, entry.shifted_anchor
+    layers = module.loop_reads
+    grouped = grouped_pass(module, stack.keywords["train"], stack.keywords["decode"])
+    runs = sub_block_runs(module, reads, span, grouped=grouped)
+    spans = len(runs) < len(reads.sub_blocks(span))
+    # A lone sub-block's first layer enters through its own read. Only its remaining layers can share
+    # a body, whereas a scan across sub-blocks repeats the whole period, even a period of one layer.
+    scan_tail = grouped and reads.block_size - 1 > 1
+    saved = iter(span_exchange.bundles) if isinstance(span_exchange, SpannedRecord) else iter(())
+    state = entry.entered
+    finished, written, pass_writes = [], [], []
+    for start, end in runs:
+        opened = state
+        sources = (shifted_anchor, *last, *finished)
+        if end - start > reads.block_size:
+            # Endpoints include lone sub-blocks, but only scans save a bundle for the reverse.
+            replay = None
+            if isinstance(span_exchange, SpannedRecord):
+                lo, hi = (start - first) // reads.block_size, (end - first) // reads.block_size
+                replay = (span_exchange.endpoints[lo:hi], next(saved))
+            ws = _write_spec_for_run(module, reads, (start, end), prior_writes, weights, periodic=True)
+            spanning = span_reads(module, reads, span, (start, end), sources, state, weights,
+                                   capture=span_exchange == "capture", replay=replay, writes=ws)
+            carried = stack(state, span=(start, end), prior_bank=spanning)
+            state = carried.stream
+            finished += split_slots(carried.state.finished) if end < span[1] else ()
+            written.append(carried.state.written)
+            if carried.state.writes is not None:
+                pass_writes.extend(carried.state.writes)
+            continue
+        for layer in range(start, start + 1 if scan_tail else end):
+            values = sources if layer == start else (*sources, partial_offset(state, opened))
+            keys = loop_keys(module, reads, reads.source_slots(span, layer))
+            applied = layers[layer - first].shifted(state, values, weights, keys)
+            passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
+            layer_ws = _write_spec_for_run(module, reads, (layer, layer + 1), prior_writes, weights,
+                                           periodic=False)
+            # The layer's read with its write control beside it, either alone, or neither.
+            if passed is not None and layer_ws is not None:
+                passed = dataclasses.replace(passed, write_slot=layer_ws.slot(0))
+            bank = layer_ws if passed is None else passed
+            # A layer reading nothing and writing uncontrolled runs as its owner's stack runs it, which a
+            # stack taking no bank (a DiT's, a U-Net stage's) runs too.
+            layered = stack if bank is None else functools.partial(stack, prior_bank=bank)
+            out = layered(applied.shifted, span=(layer, layer + 1))
+            if isinstance(out, WriteCarry):
+                out, layer_w = out.stream, out.writes
+                pass_writes.extend(layer_w)
+            state = applied.unshifted(out)
+        if scan_tail:
+            sites = layers[start + 1 - first:end - first]
+            keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
+            tail_ws = _write_spec_for_run(module, reads, (start + 1, end), prior_writes, weights,
+                                          periodic=False)
+            bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys,
+                                 module.loop_mid_reads[start + 1 - first:end - first],
+                                 differential=reads.differential_attention, writes=tail_ws)
+            out = stack(state, span=(start + 1, end), prior_bank=bank)
+            if isinstance(out, WriteCarry):
+                state = out.stream
+                pass_writes.extend(out.writes)
+            else:
+                state = out
+        finished.append(state - opened)
+        written.append(_offset(state, opened, compact=spans))
+    new_writes = tuple(w[None] for w in pass_writes) if pass_writes else None
+    return _write_offsets(module, reads, entry.point, entry.lanes, entry.anchor, entry.entered, state,
+                          _joined(written), weights, defer=entry.defer, keep_pending=entry.keep_pending,
+                          transition_summary=entry.summary(reads), new_writes=new_writes)
+
+
+class _PassEntry(NamedTuple):
+    """What a pass enters with (`_pass_entry`): the stream's dtype and whether its bank holds compact
+    offsets; the point it reads (its wide slots where compact offsets feed an ungated read), their sum and
+    the memory lanes it reads; the anchor, shifted where its reads say, and the stream it enters at; the
+    sources its first sub-block reads beside the anchor; and what the bank carries on: whether it defers
+    its offsets and keeps its pending total, its writes and its trajectory."""
+
+    stream: jnp.dtype
+    compact: bool
+    point: jax.Array | tuple[jax.Array, ...]
+    point_sum: jax.Array
+    lanes: jax.Array | None
+    anchor: jax.Array
+    shifted_anchor: jax.Array
+    entered: jax.Array
+    last: tuple
+    defer: bool
+    keep_pending: bool
+    writes: tuple[jax.Array, ...] | None
+    trajectory: jax.Array | None
+
+    def summary(self, reads: ResidualReads) -> jax.Array | None:
+        """What a pass transition encodes of the pass before (`PassTransition`), in at least fp32: its
+        trajectory's first where the bank keeps one, else the stream it ended at; None without one."""
+        if not reads.pass_transition:
+            return None
+        wide = at_least_fp32(self.anchor.dtype)
+        if self.trajectory is not None:
+            return self.trajectory[0].astype(wide)
+        return self.anchor.astype(wide) + self.point_sum.astype(wide)
+
+
+def _pass_entry(module, reads: ResidualReads, a, incoming, weights) -> _PassEntry:
+    """What a pass of `module` enters with (`_PassEntry`) from the stream `a` and the bank `incoming`
+    under its routers' `weights`."""
     stream = _stream_dtype(module, a)
     compact = _compact_bank(module, reads)
     if reads.memory_lanes and not isinstance(incoming, MemoryBank):
         incoming = initial_bank(reads, incoming, stream, keep_pending=not compact)
-    raw_in = incoming.point if isinstance(incoming, MemoryBank) else incoming
-    defer = compact and isinstance(raw_in, SpanOffsets)
-    keep_pending = (incoming.pending is not None) if isinstance(incoming, MemoryBank) else not compact
-    # Construct wide FP32 offset slots once when `raw_in` is compact and `step_gate=False` so all consumers
-    # (memory update, `previous_weight`, read sources, and `core_read`) sum cotangents in FP32 before
+    banked = isinstance(incoming, MemoryBank)
+    raw_in = incoming.point if banked else incoming
+    # Wide FP32 offset slots, made once where `raw_in` is compact and `step_gate=False`, so every consumer
+    # (memory update, `previous_weight`, read sources, and `core_read`) sums its cotangents in FP32 before
     # rounding back to BF16 endpoints.
     point_in = (raw_in.slots() if isinstance(raw_in, SpanOffsets) and not reads.step_gate
                 else bank_point(incoming))
     point_sum = sum_slots(point_in) if isinstance(point_in, tuple) else jnp.sum(point_in, axis=0)
     lanes = None
-    if isinstance(incoming, MemoryBank):
+    if banked and reads.memory_lanes:
         if reads.memory_written:
             lanes = incoming.lanes
         else:
@@ -702,51 +735,10 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
         end = anchor.astype(wide) + point_sum.astype(wide)
         gate, aligned = module.loop_bridge(end, over_streams(weights, anchor.ndim), stream)
         entered = (entered.astype(wide) + gate * (aligned - anchor.astype(wide))).astype(stream)
-    layers = module.loop_reads
-    grouped = _grouped(module, stack.keywords["train"], stack.keywords["decode"])
-    runs = sub_block_runs(module, reads, span, grouped=grouped)
-    spans = len(runs) < len(reads.sub_blocks(span))
-    # A lone sub-block's first layer enters through its own read. Only its remaining layers can share
-    # a body, whereas a scan across sub-blocks repeats the whole period, even a period of one layer.
-    scan_tail = grouped and reads.block_size - 1 > 1
-    saved = iter(span_exchange.bundles) if isinstance(span_exchange, SpannedRecord) else iter(())
-    state = entered
-    finished, written = [], []
-    for start, end in runs:
-        opened = state
-        sources = (shifted_anchor, *last, *finished)
-        if end - start > reads.block_size:
-            # Endpoints include lone sub-blocks, but only scans save a bundle for the reverse.
-            replay = None
-            if isinstance(span_exchange, SpannedRecord):
-                lo, hi = (start - first) // reads.block_size, (end - first) // reads.block_size
-                replay = (span_exchange.endpoints[lo:hi], next(saved))
-            spanning = _span_reads(module, reads, span, (start, end), sources, state, weights,
-                                   capture=span_exchange == "capture", replay=replay)
-            carried = stack(state, span=(start, end), prior_bank=spanning)
-            state = carried.stream
-            finished += split_slots(carried.state.finished) if end < span[1] else ()
-            written.append(carried.state.written)
-            continue
-        for layer in range(start, start + 1 if scan_tail else end):
-            values = sources if layer == start else (*sources, partial_offset(state, opened))
-            keys = loop_keys(module, reads, reads.source_slots(span, layer))
-            applied = layers[layer - first].shifted(state, values, weights, keys)
-            passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
-            # A stack whose layers read no pass read (a DiT's, a U-Net's) is handed none.
-            layered = stack if passed is None else functools.partial(stack, prior_bank=passed)
-            state = applied.unshifted(layered(applied.shifted, span=(layer, layer + 1)))
-        if scan_tail:
-            sites = layers[start + 1 - first:end - first]
-            keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
-            bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys,
-                                 module.loop_mid_reads[start + 1 - first:end - first],
-                                 differential=reads.differential_attention)
-            state = stack(state, span=(start + 1, end), prior_bank=bank)
-        finished.append(state - opened)
-        written.append(_offset(state, opened, compact=spans))
-    return _write_offsets(module, reads, point_in, lanes, anchor, entered, state, _joined(written), weights,
-                          defer=defer, keep_pending=keep_pending)
+    return _PassEntry(stream, compact, point_in, point_sum, lanes, anchor, shifted_anchor, entered, last,
+                      compact and isinstance(raw_in, SpanOffsets),
+                      incoming.pending is not None if banked else not compact,
+                      incoming.writes if banked else None, incoming.trajectory if banked else None)
 
 
 def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, read, applied
@@ -773,9 +765,10 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights, *,
-                   defer: bool = False, keep_pending: bool = True):
-    """The gate moves the point before its offsets' total is left for the next evaluation's memory update, or
-    moves the memory at this evaluation's row under the writer's timing (`ResidualReads.memory_written`)."""
+                   defer: bool = False, keep_pending: bool = True, transition_summary=None,
+                   new_writes: tuple[jax.Array, ...] | None = None):
+    """The gate and optional pass-boundary transition move the offsets before `core_read` and memory
+    updates."""
     raw_offsets = offsets
     if reads.step_gate:
         point_fp32 = point.materialize() if isinstance(point, SpanOffsets) else point
@@ -789,24 +782,69 @@ def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets,
     else:
         state = state + (anchor - entered).astype(state.dtype)
         if defer and isinstance(raw_offsets, SpanOffsets):
-            active_offsets = raw_offsets.slots()
+            # Keep compact BF16 `SpanOffsets` across `core_read` instead of holding materialized FP32
+            # slot tuples alive until `loop_memory` computes `total` (`SpanOffsets.total()`).
+            active_offsets = raw_offsets
             stored = raw_offsets
         else:
             active_offsets = (raw_offsets.materialize() if isinstance(raw_offsets, SpanOffsets)
                               else raw_offsets)
             stored = active_offsets
+    new_trajectory = None
+    if reads.pass_transition:
+        wide = at_least_fp32(state.dtype)
+        summary = (transition_summary if transition_summary is not None
+                   else anchor.astype(wide) + (sum_slots(point) if isinstance(point, tuple)
+                                               else jnp.sum(point, axis=0)))
+        if defer and isinstance(stored, SpanOffsets):
+            delta_sum = stored.total()
+            # The pass decodes what its window keeps to decode again in reverse (`loop_window`): the
+            # bottleneck in the stream's dtype and the row weights in at least float32, as wide as they
+            # came, so the replay restores this primal (a float64 loop's weights of 1/3 kept in float32
+            # restored another).
+            transition = module.loop_transition.encode(summary, delta_sum, weights, state.dtype).astype(
+                state.dtype)
+            dg_tanh, shift = module.loop_transition.decode(transition, weights, state.dtype)
+            w_stored = jnp.asarray(weights.whole if isinstance(weights, ActiveRows) else weights, wide)
+            stored = stored._replace(gain=dg_tanh[None], shift=shift[None], transition=transition[None],
+                                     transition_weights=w_stored)
+            active_offsets = stored
+        else:
+            offsets_fp32 = (active_offsets.materialize() if isinstance(active_offsets, SpanOffsets)
+                            else jnp.stack(active_offsets, axis=0) if isinstance(active_offsets, tuple)
+                            else active_offsets)
+            delta_sum = jnp.sum(offsets_fp32, axis=0)
+            dg_tanh, shift = module.loop_transition(summary, delta_sum, weights, state.dtype)
+            revised = offsets_fp32 + dg_tanh[None] * offsets_fp32
+            revised = revised.at[-1].add(shift)
+            active_offsets = revised
+            stored = revised
+        state_delta = dg_tanh * delta_sum + shift
+        state = state + state_delta.astype(state.dtype)
+        # Accumulate HelixLoop §3.3 trajectory: H_r = H_{r-1} + committed_delta_r.
+        committed_delta = delta_sum + state_delta
+        new_trajectory = (summary.astype(wide) + committed_delta).astype(state.dtype)[None]
+    needs_total = lanes is not None and (reads.memory_written or keep_pending)
+    if reads.core_read and needs_total and isinstance(active_offsets, SpanOffsets):
+        # Share one FP32 `.slots()` tuple across `core_read` and `loop_memory`/`pending` so their reverse
+        # cotangents accumulate in FP32 before narrowing back to BF16 endpoints (test_residual_reads:1851).
+        active_offsets = active_offsets.slots()
     if reads.core_read:
         state = core_read(module, reads, anchor, point, active_offsets, state, weights)
     if lanes is not None:
         if reads.memory_written or keep_pending:
-            total = (sum_slots(active_offsets)[None] if isinstance(active_offsets, tuple)
+            total = (active_offsets.total()[None] if isinstance(active_offsets, SpanOffsets)
+                     else sum_slots(active_offsets)[None] if isinstance(active_offsets, tuple)
                      else jnp.sum(active_offsets, axis=0, keepdims=True))
             if reads.memory_written:
                 lanes = module.loop_memory.update(lanes, total[0], reads.memory_weights(weights))
             pending = total if keep_pending else None
         else:
             pending = None
-        return state, MemoryBank(stored, lanes, pending)
+        return state, MemoryBank(stored, lanes, pending, new_writes, new_trajectory)
+    if new_writes is not None or new_trajectory is not None:
+        empty_lanes = jnp.zeros((0, *anchor.shape), anchor.dtype)
+        return state, MemoryBank(stored, empty_lanes, None, new_writes, new_trajectory)
     return state, stored
 
 
@@ -864,17 +902,11 @@ def slot_values(values: jax.Array, slots: jax.Array) -> jax.Array:
     return jnp.sum(jnp.where(own, laid, jnp.zeros((), values.dtype)), axis=-1).astype(values.dtype)
 
 
-def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:
-    """A refined query's times `tau` a token, `[B, *tokens]` float32 (`tokens` the call's `(B, *tokens)`):
-    as given, or a row's `[B]` or one scalar broadcast over its tokens."""
-    tau = jnp.asarray(tau, jnp.float32)
-    return jnp.broadcast_to(tau.reshape(tau.shape + (1,) * (len(tokens) - tau.ndim)), tokens)
-
-
 def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array:
     """Z_τ = (1 - τ) X + τ Y, between a walk's first pass's offsets `first` (X) and its last estimate's `last`
-    (Y), each `[blocks, B, *tokens, D]` (`[blocks, B, *tokens, M, D]` a multi-stream residual's), at the times
-    `at` a token `[B, *tokens]`, both ends cut from the gradient: the point a refined query evaluates the
+    (Y), each `[blocks, B, *tokens, ...]` (`[blocks, B, *tokens, M, D]` a multi-stream residual's, a write's
+    `[1, B, *tokens, H, d]`), at the times `at`, one scalar's, a row's `[B]` or a token's `[B, *tokens]`, laid
+    over the leading axes they name, both ends cut from the gradient: the point a refined query evaluates the
     block's field at (`refined`)."""
     first, last = jax.lax.stop_gradient(first), jax.lax.stop_gradient(last)
     tau = at.astype(first.dtype).reshape(1, *at.shape, *(1,) * (first.ndim - 1 - at.ndim))
@@ -1685,7 +1717,9 @@ class _Passes:
         reads = residual_reads(self.loop)
         assert reads is not None and self.first_offsets is not None and self.injected is not None
         anchor = jax.lax.stop_gradient(self.injected)
-        times = token_times(self.refining, anchor.shape[:-1])
+        # The times as the call gives them, a scalar's, a row's `[B]` or a token's `[B, *tokens]`, each laid
+        # over its leaf's token axes alone: a stream's `[.., M, D]` and a write's `[.., H, d]` alike.
+        times = jnp.asarray(self.refining, jnp.float32)
         point = jax.tree.map(lambda first, end: refined_point(first, end, times), self.first_offsets, last)
         # The reads' weights at the times as `refined` forms them: one scalar's `[knots]`, a row's
         # `[B, 1, knots]`, a token's `[B, S, knots]`.
@@ -1897,7 +1931,7 @@ class _Passes:
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
         if (self.train and not dropped and not self.draws
-                and (residual_reads(loop) is None or not _grouped(model, self.train, self.decode))):
+                and (residual_reads(loop) is None or not grouped_pass(model, self.train, self.decode))):
             return "once"
         return "scanned"
 

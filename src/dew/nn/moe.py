@@ -40,7 +40,7 @@ from dew._records import scoped
 from dew._rime import composites
 from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes
-from dew.nn.copies import read_narrow
+from dew.nn.copies import read_narrow, wide_reads
 from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
@@ -131,7 +131,6 @@ from .precision import (
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
-    automatic_axes,
     constrained,
     declared,
     explicit_placement,
@@ -601,7 +600,7 @@ class Router(nn.Module):
         counted = counting and (rows is None or _all_rows(rows))
         local_logits = logits if rows is None else projections.device_rows(logits, rows)
         launched = composites.launch(routed, local_logits, *side, form=form, counted=counted)
-        case = RouterCase(whole=rows is not None or not automatic_axes(),
+        case = RouterCase(whole=rows is not None or launched_whole(logits, *side),
                           own=self._chooses_by_scores(tokens, media, routes, blocks),
                           dtype=jnp.dtype(logits.dtype), launch=launched)
         if select(ROUTER, case).kernel == 'rime':
@@ -1814,9 +1813,13 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
     (`overflow_rounds`), a wire's rows in each form `project` takes (`AcceptsMxFp8`, `MxFp8Only`)."""
-    leaves, wide, read = _read_wide(parameters)
+    overflowing = most > share
+    leaves, wide, read = _read_wide(parameters, deferred=overflowing)
 
     def read_projected(rows, leaves, wide, runs):
+        if overflowing:
+            with wide_reads():
+                return projected(rows, read(leaves, wide), runs)
         return projected(rows, read(leaves, wide), runs)
 
     use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8

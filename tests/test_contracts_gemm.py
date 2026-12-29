@@ -1115,15 +1115,22 @@ def test_a_stored_expert_primal_holds_every_order():
 
 
 def test_a_compute_read_holds_every_order():
-    """A master read through its bf16 compute copy (`copies.compute_read`) differentiates as its cast."""
-    from dew.nn.copies import compute_read
+    """A master read through its bf16 compute copy (`copies.compute_read` / `WideCopy.read_wide`)
+    differentiates as its cast."""
+    from dew.nn.copies import WideCopy, compute_read
 
     def read(master):
         return compute_read(master, master.astype(jnp.bfloat16))
 
+    def read_wide(master):
+        return WideCopy(master, master.astype(jnp.bfloat16)).read_wide()
+
     (cotangent,) = normal_draw(16710, (6, 4))
     assert_contract(read, normal_draw(16708, (6, 4)), normal_draw(16709, (6, 4)), cotangent, "a compute read",
                     plain_fn=lambda master: master.astype(jnp.bfloat16), taking=BOUND_ORDERS)
+    assert_contract(read_wide, normal_draw(16708, (6, 4)), normal_draw(16709, (6, 4)), cotangent,
+                    "a wide copy read", plain_fn=lambda master: master.astype(jnp.bfloat16),
+                    taking=BOUND_ORDERS)
 
 
 def test_a_routers_differentiation_report_holds_every_order():
@@ -1807,3 +1814,503 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty():
     _, pullback = jax.vjp(categorical_probabilities(), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
+
+
+def _no_fusion_dots(lowered) -> list[str]:
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations
+
+    def read_dot(op):
+        if op.name != "stablehlo.dot_general":
+            return None
+        if "mhlo.frontend_attributes" not in op.attributes:
+            return ""
+        attrs = ir.DictAttr(op.attributes["mhlo.frontend_attributes"])
+        return ir.StringAttr(attrs["rime_no_fusion"]).value if "rime_no_fusion" in attrs else ""
+
+    return reached_operations(lowered, read_dot)
+
+
+def _assert_reused_route_jvp_and_vjp(b300, h100, specs, named_route, xla_route):
+    from dew.nn.kernels import assembled, gemm, generation
+    from dew.nn.kernels.hooks import Hook
+
+    with generation.assumed("sm90"), jax.default_device(h100):
+        xla_jvp = jax.jit(
+            lambda x, dx, w, dw: jax.jvp(
+                lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, selected=xla_route),
+                (x, w), (dx, dw),
+            )
+        ).lower(specs[0], specs[0], specs[1], specs[1])
+    assert _no_fusion_dots(xla_jvp) == ["1", "1", "1"], _no_fusion_dots(xla_jvp)
+    assert [b for b in assembled.binaries(xla_jvp.compile()) if b.kind == "rime"] == []
+
+    ct_spec = jax.ShapeDtypeStruct((384, 768), jnp.bfloat16)
+
+    def silu_with_vjp(x, w, ct, *, precision):
+        out, pull = jax.vjp(
+            lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, precision=precision,
+                                   epilogue=Hook(jax.nn.silu), selected=named_route),
+            x, w,
+        )
+        return out, pull(ct)
+
+    with generation.assumed("sm103"), jax.default_device(b300), generation.chosen(grouped_matmul="xla"):
+        silu_vjp = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.DEFAULT)
+        ).lower(*specs, ct_spec)
+        silu_vjp_wide = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.HIGHEST)
+        ).lower(*specs, ct_spec)
+        rime_jvp = jax.jit(
+            lambda x, dx, w, dw: jax.jvp(
+                lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, selected=named_route),
+                (x, w), (dx, dw),
+            )
+        ).lower(specs[0], specs[0], specs[1], specs[1])
+    assert all(flag != "1" for flag in _no_fusion_dots(silu_vjp)), _no_fusion_dots(silu_vjp)
+    assert all(flag != "1" for flag in _no_fusion_dots(rime_jvp)), _no_fusion_dots(rime_jvp)
+    silu_bins = [b for b in assembled.binaries(silu_vjp.compile()) if b.kind == "rime"]
+    assert len([b for b in silu_bins if b.kernel.startswith("rime_gemm_")]) >= 2, silu_bins
+    wide_bins = [b for b in assembled.binaries(silu_vjp_wide.compile()) if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gemm_") for b in wide_bins), wide_bins
+    jvp_bins = [b for b in assembled.binaries(rime_jvp.compile()) if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gemm_") for b in jvp_bins), jvp_bins
+
+
+def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
+    """Reusing a resolved `Route(kernel='rime', forced='rime')` via `gemm(selected=route)` outside
+    `generation.chosen(grouped_matmul='rime')` preserves `explicit=true` through whole and row-sharded B300
+    compiles instead of deferring plain BF16 products to XLA, while unpinned calls still defer."""
+    import dataclasses
+
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import assembled, gemm, generation, selection
+    from dew.nn.kernels.hooks import Hook
+
+    layer = Dense(768, use_bias=False, dtype=jnp.bfloat16)
+    b300 = generation.compile_only_gpus("sm103")[0]
+    specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 768), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(b300),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (named_route,) = [r for r in routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert named_route.kernel == "rime" and named_route.forced == "rime", named_route
+
+    with generation.assumed("sm103"), jax.default_device(b300):
+        unpinned = jax.jit(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)).lower(*specs)
+        pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(*specs)
+        applied_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   prologue=Hook(lambda t: t), applied=x, selected=named_route)
+        ).lower(*specs)
+    assert [b for b in assembled.binaries(unpinned.compile()) if b.kind == "rime"] == []
+    for label, lowered in (("whole", pinned), ("applied", applied_pinned)):
+        bins = [b for b in assembled.binaries(lowered.compile()) if b.kind == "rime"]
+        assert bins and all(b.kernel.startswith("rime_gemm_") for b in bins), (label, bins)
+
+    # Reusing a forced Rime route on a call Rime refuses must raise `KernelRefused` instead of
+    # silently falling back to auto/XLA when revalidating outside `generation.chosen`.
+    non_local_ep = Hook(lambda y: y - jnp.mean(y, axis=-1, keepdims=True))
+    with generation.assumed("sm103"), jax.default_device(b300), pytest.raises(selection.KernelRefused):
+        jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   epilogue=non_local_ep, selected=named_route)
+        ).lower(*specs)
+
+    gpu_mesh = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=2)), ("data",),
+                    axis_types=(AxisType.Explicit,))
+    x_sh = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec("data", None)))
+    w_sh = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
+        sharded_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(x_sh, w_sh)
+    sharded_bins = [b for b in assembled.binaries(sharded_pinned.compile()) if b.kind == "rime"]
+    assert sharded_bins and all(b.kernel.startswith("rime_gemm_") for b in sharded_bins), sharded_bins
+
+    # Reusing a forced XLA route outside `chosen(grouped_matmul="xla")` on H100 must keep XLA passthrough
+    # (`rime_no_fusion`) so Rime's PJRT never steals the dot, and refuse contradictory `gemm_epilogue="fused"`
+    # stages identically to a fresh forced-XLA call.
+    h100 = generation.compile_only_gpus("sm90")[0]
+    with (generation.assumed("sm90"), jax.default_device(h100),
+          generation.chosen(grouped_matmul="xla"), generation.routes() as xla_routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (xla_route,) = [r for r in xla_routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert xla_route.kernel == "xla" and xla_route.forced == "xla", xla_route
+
+    with generation.assumed("sm90"), jax.default_device(h100):
+        xla_replayed = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=xla_route)
+        ).lower(*specs)
+    assert _no_fusion_dots(xla_replayed) == ["1"], _no_fusion_dots(xla_replayed)
+    assert [b for b in assembled.binaries(xla_replayed.compile()) if b.kind == "rime"] == []
+
+    for choices, sel in (
+        ({"grouped_matmul": "xla", "gemm_epilogue": "fused"}, None),
+        ({"gemm_epilogue": "fused"}, xla_route),
+        ({"gemm_epilogue": "fused"}, dataclasses.replace(xla_route, forced=None)),
+    ):
+        with (generation.assumed("sm90"), jax.default_device(h100),
+              generation.chosen(**choices), pytest.raises(selection.KernelRefused)):
+            jax.jit(
+                lambda x, w, s=sel: gemm.gemm(
+                    x, w, None, out_dtype=jnp.bfloat16,
+                    epilogue=Hook(lambda a: a * 2.0),
+                    stages=(generation.Choice.GEMM_EPILOGUE,), selected=s,
+                )
+            ).lower(*specs)
+
+    _assert_reused_route_jvp_and_vjp(b300, h100, specs, named_route, xla_route)
+
+
+def _tgmm_output_and_users(lowered) -> list[tuple[str, tuple[str, ...]]]:
+    """Return `(output_dtype, consumer_op_names)` for each `rime.grouped_tgmm` composite in `lowered`."""
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    def inspect_tgmm(op):
+        if rime_launch(op) != "rime.grouped_tgmm":
+            return None
+        attrs = ir.DictAttr(op.attributes["composite_attributes"])
+        out_dt = ir.StringAttr(attrs["output_dtype"]).value if "output_dtype" in attrs else ""
+        users = tuple(use.owner.name for use in op.results[0].uses)
+        return (out_dt, users)
+
+    return reached_operations(lowered, inspect_tgmm)
+
+
+def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
+    """`copies.WideCopy` + `derivatives.deferred_gradient_barrier` let accumulating grouped pullbacks
+    read a bf16 compute copy (never reading `master`'s primal value) while emitting `rime.grouped_tgmm`
+    in `f32` straight into the carry `add` with no barrier between them, keeping default barriers intact."""
+    from dew.nn import derivatives
+    from dew.nn.copies import WideCopy
+
+    rng = np.random.default_rng(21085)
+    x = jnp.asarray(rng.standard_normal((64, 32)), jnp.bfloat16)
+    w1 = jnp.asarray(rng.standard_normal((4, 32, 48)), jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((4, 32, 48)), jnp.bfloat16)
+    ct = jnp.asarray(rng.standard_normal((64, 48)), jnp.bfloat16)
+    sizes = jnp.asarray([16, 16, 16, 16], jnp.int32)
+    unread = jnp.zeros(w1.shape, jnp.float32)
+
+    def ref_single(a, m):
+        return jax.lax.ragged_dot(a, m.astype(jnp.bfloat16), sizes,
+                                  preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    def single_wide(a, m):
+        return gemm.gemm(a, WideCopy(m, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16)
+
+    # Unread all-zero `master` still multiplies `w1` in forward/d_x and produces exact `f32` `d_master`.
+    out_w, pull_w = jax.vjp(single_wide, x, unread)
+    dx_w, dm_w = pull_w(ct)
+    out_r, pull_r = jax.vjp(ref_single, x, w1.astype(jnp.float32))
+    dx_r, dm_r = pull_r(ct)
+    assert dm_w.dtype == jnp.float32 and dx_w.dtype == jnp.bfloat16
+    assert_rows_near(out_w, out_r, "wide_copy_out", scaled=2e-2)
+    assert_rows_near(dx_w, dx_r, "wide_copy_dx", scaled=2e-2)
+    assert_rows_near(dm_w.reshape(-1, 48), dm_r.reshape(-1, 48), "wide_copy_dm", scaled=2e-2)
+
+    dx_t = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
+    dm_t = jnp.asarray(rng.standard_normal(w1.shape), jnp.float32)
+    jp_w, jt_w = jax.jvp(single_wide, (x, unread), (dx_t, dm_t))
+    jp_r, jt_r = jax.jvp(ref_single, (x, w1.astype(jnp.float32)), (dx_t, dm_t))
+    assert_rows_near(jp_w, jp_r, "wide_copy_jvp_primal", scaled=2e-2)
+    assert_rows_near(jt_w, jt_r, "wide_copy_jvp_tangent", scaled=2e-2)
+
+    def paired_wide(a, m1, m2):
+        return gemm.gemm(a, WideCopy(m1, w1), sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                         out_dtypes=(jnp.bfloat16, jnp.bfloat16), paired=WideCopy(m2, w2))
+
+    _, pull_p = jax.vjp(paired_wide, x, unread, unread)
+    dx_p, dm1_p, dm2_p = pull_p((ct, ct))
+    _, pull_pr = jax.vjp(lambda a, m1, m2: (ref_single(a, m1), ref_single(a, m2)),
+                         x, w1.astype(jnp.float32), w2.astype(jnp.float32))
+    dx_pr, dm1_pr, dm2_pr = pull_pr((ct, ct))
+    assert dm1_p.dtype == jnp.float32 and dm2_p.dtype == jnp.float32
+    assert_rows_near(dx_p, dx_pr, "paired_wide_copy_dx", scaled=2e-2)
+    assert_rows_near(dm1_p.reshape(-1, 48), dm1_pr.reshape(-1, 48), "paired_wide_copy_dm1", scaled=2e-2)
+    assert_rows_near(dm2_p.reshape(-1, 48), dm2_pr.reshape(-1, 48), "paired_wide_copy_dm2", scaled=2e-2)
+
+    # Non-`gemm` consumers (indexing, arithmetic, `astype`, `jnp.asarray`) fall back via `__jax_array__`
+    # to `compute_read(master, copy)`, preserving exact primal bits and `f32` master gradients.
+    scales = jnp.asarray(rng.standard_normal((4, 32)), jnp.bfloat16)
+    ids = jnp.asarray([0, 1, 2, 3] * 16, jnp.int32)
+    sc_out, sc_pull = jax.vjp(
+        lambda m: WideCopy(m, scales)[ids] * x + WideCopy(m, scales).astype(jnp.float32)[ids],
+        jnp.zeros(scales.shape, jnp.float32),
+    )
+    (d_sc,) = sc_pull(jnp.ones_like(sc_out))
+    assert d_sc.dtype == jnp.float32 and np.any(np.asarray(d_sc) != 0)
+
+    # Native `sm103` lowering: `deferred_gradient_barrier` emits `rime.grouped_tgmm` in `f32` feeding
+    # `stablehlo.add` directly with no barrier between; default mode keeps `stablehlo.optimization_barrier`.
+    b300 = generation.compile_only_gpus("sm103")[0]
+    x_s = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    w_s = jax.ShapeDtypeStruct((4, 128, 128), jnp.bfloat16)
+    m_s = jax.ShapeDtypeStruct((4, 128, 128), jnp.float32)
+    sz_s = jax.ShapeDtypeStruct((4,), jnp.int32)
+    ct_s = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+
+    def accum_step(a, copy_w, sz, carry, back, *, defer: bool):
+        def proj(tok, master):
+            return gemm.gemm(tok, WideCopy(master, copy_w), sz, compute=jnp.bfloat16,
+                             out_dtype=jnp.bfloat16)
+
+        ctx = derivatives.deferred_gradient_barrier() if defer else contextlib.nullcontext()
+        with ctx:
+            _, pull = jax.vjp(proj, a, jnp.zeros(copy_w.shape, jnp.float32))
+            d_a, d_w = pull(back)
+        next_carry = carry + d_w
+        if defer:
+            d_a, next_carry = derivatives.with_gradients_formed(d_a, next_carry)
+        return d_a, next_carry
+
+    from dew.nn.copies import wide_read, wide_reads
+
+    st_w_s = jax.ShapeDtypeStruct((2, 1, 128, 128), jnp.bfloat16)
+
+    def stacked_step(a, copy_w, sz, back):
+        def proj(tok, master):
+            with wide_reads():
+                return gemm.gemm(tok, wide_read(master, copy_w), sz, compute=jnp.bfloat16,
+                                 out_dtype=jnp.bfloat16, layer=jnp.int32(0))
+
+        _, pull = jax.vjp(proj, a, jnp.zeros(copy_w.shape, jnp.float32))
+        return pull(back)
+
+    with (generation.assumed("sm103"), jax.default_device(b300),
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
+        deferred_low = jax.jit(functools.partial(accum_step, defer=True)).lower(x_s, w_s, sz_s, m_s, ct_s)
+        default_low = jax.jit(functools.partial(accum_step, defer=False)).lower(x_s, w_s, sz_s, m_s, ct_s)
+        stacked_low = jax.jit(stacked_step).lower(x_s, st_w_s, sz_s, ct_s)
+    deferred_tgmm = _tgmm_output_and_users(deferred_low)
+    default_tgmm = _tgmm_output_and_users(default_low)
+    stacked_tgmm = _tgmm_output_and_users(stacked_low)
+    assert deferred_tgmm == [("f32", ("stablehlo.add",))], deferred_tgmm
+    assert default_tgmm == [("f32", ("stablehlo.optimization_barrier",))], default_tgmm
+    assert stacked_tgmm == [("f32", ("stablehlo.optimization_barrier",))], stacked_tgmm
+
+
+def test_explicit_sequence_mesh_launches_projections_and_row_kernels():
+    """Explicit sequence-sharded meshes (both size-1 single-GPU and multi-GPU) must lower and differentiate
+    `CausalSelfAttention` (Dense projections + 4D QK-RMSNorm) and sibling row-flattening Rime kernels
+    (`Dense` with bias, `SwiGLU`, packed `SwiGLU`, `RMSNorm`) on `sm90`/`sm103` without `ShardingTypeError`,
+    launching Rime natively via per-shard `manual_map` while leaving column-sharded Explicit weights on XLA
+    with exact Explicit output shardings."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.nn.mixer_base import MixerContext
+    from dew.nn.mixers.attention import CausalSelfAttention
+
+    attn = CausalSelfAttention(MixerContext(
+        emb_features=64, num_heads=4, num_kv_heads=2, head_dim=16, max_seq_len=256,
+        qk_norm=True, dtype=jnp.bfloat16))
+    dense_bias = Dense(64, use_bias=True, dtype=jnp.bfloat16)
+    seq_spec = PartitionSpec(None, "sequence", None)
+    repl_spec = PartitionSpec()
+
+    for sm, count in (("sm90", 1), ("sm103", 1), ("sm90", 2)):
+        gpus = generation.compile_only_gpus(sm, count=count)
+        mesh = Mesh(np.asarray(gpus), ("sequence",), axis_types=(AxisType.Explicit,))
+        x_spec = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16, sharding=NamedSharding(mesh, seq_spec))
+        gu_spec = PartitionSpec(None, "sequence", None, None)
+        g_spec = jax.ShapeDtypeStruct((2, 128, 2, 64), jnp.bfloat16, sharding=NamedSharding(mesh, gu_spec))
+        repl = NamedSharding(mesh, repl_spec)
+        params = jax.eval_shape(lambda a: nn.unbox(attn.init(jax.random.key(0), a)),
+                                jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16))
+        params = jax.tree.map(
+            lambda leaf, sh=repl: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sh), params,
+        )
+        bias_params = jax.eval_shape(lambda a: nn.unbox(dense_bias.init(jax.random.key(1), a)),
+                                     jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16))
+        bias_params = jax.tree.map(
+            lambda leaf, sh=repl: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sh), bias_params,
+        )
+
+        def step(a_params, b_params, x, gu):
+            y = attn.apply(a_params, x)
+            b = dense_bias.apply(b_params, y)
+            s = norm_swiglu.swiglu(
+                b, y, lambda g, u: (jax.nn.silu(g.astype(jnp.float32)) * u).astype(g.dtype),
+                implementation="rime",
+            )
+            p = norm_swiglu.packed_swiglu(
+                gu, lambda v: (jax.nn.silu(v[..., 0, :].astype(jnp.float32)) * v[..., 1, :]).astype(v.dtype),
+                implementation="rime",
+            )
+            return jnp.sum((s + p).astype(jnp.float32))
+
+        with (jax.set_mesh(mesh), generation.assumed(sm),
+              generation.chosen(grouped_matmul="rime")):
+            lowered = jax.jit(
+                lambda ap, bp, x, gu: jax.value_and_grad(step, argnums=(0, 1, 2, 3))(ap, bp, x, gu)
+            ).lower(params, bias_params, x_spec, g_spec)
+            launches = set(reached_operations(lowered, rime_launch))
+            assert {"rime.gemm", "rime.row_norm_fwd", "rime.row_norm_bwd", "rime.swiglu"} <= launches, (
+                sm, count, launches)
+            compiled = lowered.compile()
+            _, (_, _, dx_sh, _) = compiled.output_shardings
+            assert dx_sh.spec == seq_spec, (sm, count, dx_sh)
+
+    # Non-row column-sharded Explicit weight on a size-1 2D `(sequence, tensor)` mesh must not lose
+    # `@tensor` or crash in `_launched`: it falls cleanly to XLA preserving `(None, 'sequence', 'tensor')`.
+    mesh_2d = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=1)).reshape(1, 1),
+                   ("sequence", "tensor"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+    x_2d = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16, sharding=NamedSharding(mesh_2d, seq_spec))
+    w_2d = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16,
+                                sharding=NamedSharding(mesh_2d, PartitionSpec(None, "tensor")))
+    col_layer = Dense(64, use_bias=False, dtype=jnp.bfloat16)
+    with jax.set_mesh(mesh_2d), generation.assumed("sm90"):
+        col_comp = jax.jit(
+            lambda w, x: col_layer.apply({"params": {"kernel": w}}, x)
+        ).lower(w_2d, x_2d).compile()
+    want_2d = PartitionSpec(None, "sequence", "tensor")
+    assert col_comp.output_shardings.spec == want_2d, col_comp.output_shardings
+    _assert_explicit_unit_gather_and_secondary_row_kernels()
+
+
+def _assert_explicit_unit_gather_and_secondary_row_kernels():
+    """Verify unit Explicit axes gathered off a 1D feature-sharded RMSNorm and public
+    `gated_product('swiglu')` with replicated `gate` and sequence-sharded `up` run on Rime with zero
+    full-operand gather and exact Explicit shardings, then verify `memory_blend` row-split cases."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.activations import gated_product
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.nn.norms import RMSNorm
+    from dew.telemetry import hlo, instrumentation
+
+    repl_spec = PartitionSpec()
+    mesh_t1 = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=1)), ("tensor",),
+                   axis_types=(AxisType.Explicit,))
+    t_spec = PartitionSpec("tensor")
+    v_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16, sharding=NamedSharding(mesh_t1, t_spec))
+    rmsnorm = RMSNorm(dtype=jnp.bfloat16)
+    rms_params = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(mesh_t1, repl_spec)),
+        jax.eval_shape(lambda a: nn.unbox(rmsnorm.init(jax.random.key(2), a)),
+                       jax.ShapeDtypeStruct((64,), jnp.bfloat16)),
+    )
+    with jax.set_mesh(mesh_t1), generation.assumed("sm90"):
+        rms_low = jax.jit(
+            lambda p, v: jax.value_and_grad(
+                lambda pp, vv: jnp.sum(jnp.asarray(rmsnorm.apply(pp, vv), jnp.float32)), argnums=(0, 1)
+            )(p, v)
+        ).lower(rms_params, v_spec)
+        rms_launches = set(reached_operations(rms_low, rime_launch))
+        assert {"rime.row_norm_fwd", "rime.row_norm_bwd"} <= rms_launches, rms_launches
+        _, (_, dv_sh) = rms_low.compile().output_shardings
+        assert dv_sh.spec == t_spec, dv_sh
+
+    seq_spec = PartitionSpec(None, "sequence", None)
+    zero_gathers = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
+    for count in (1, 2):
+        mesh_s = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=count)), ("sequence",),
+                      axis_types=(AxisType.Explicit,))
+        gate_s = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16, sharding=NamedSharding(mesh_s, repl_spec))
+        up_s = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16, sharding=NamedSharding(mesh_s, seq_spec))
+
+        def sw_fn(gg, uu):
+            out = gated_product("swiglu")(gg, uu)
+            return jnp.sum(out.astype(jnp.float32)), out
+
+        with jax.set_mesh(mesh_s), generation.assumed("sm90"), generation.chosen(swiglu="rime"):
+            sw_low = jax.jit(
+                lambda g, u: jax.value_and_grad(sw_fn, argnums=(0, 1), has_aux=True)(g, u)
+            ).lower(gate_s, up_s)
+            sw_launches = tuple(reached_operations(sw_low, rime_launch))
+            assert sw_launches.count("rime.swiglu") >= 2, (count, sw_launches)
+            sw_comp = sw_low.compile()
+            (sw_mod,) = hlo.compiled_modules(sw_comp)
+            assert hlo.scheduled(sw_mod)
+            up_gathers = instrumentation.weight_gathers(
+                sw_comp, instrumentation.entry_weights(sw_comp, (False, True)))
+            assert up_gathers == zero_gathers, (count, up_gathers)
+            (_, out_sw_sh), (_, du_sh) = sw_comp.output_shardings
+            assert out_sw_sh.spec == seq_spec and du_sh.spec == seq_spec, (count, out_sw_sh, du_sh)
+
+    _assert_explicit_blend_row_splits()
+
+
+def _assert_explicit_blend_row_splits():
+    """Verify 1-GPU + 2-GPU `memory_blend` where only `lanes` carries the Explicit split and 2x2 Explicit
+    `(data, sequence)` disjoint row splits (`lanes` on `data`, `total` on `sequence`) keep joint row splits
+    with zero forward all-gather and exact input cotangent shardings."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.telemetry import hlo
+
+    repl_spec = PartitionSpec()
+    lanes_spec = PartitionSpec(None, None, "sequence", None)
+
+    def blend_fn(ln, mx, rt, tot):
+        assert norm_swiglu.blend_kernel("rime", ln, mx, rt, tot) == "rime"
+        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_)
+        return jnp.sum(out.astype(jnp.float32)), out
+
+    for count in (1, 2):
+        mesh_s = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=count)), ("sequence",),
+                      axis_types=(AxisType.Explicit,))
+        lanes_s = jax.ShapeDtypeStruct((2, 2, 128, 64), jnp.bfloat16,
+                                       sharding=NamedSharding(mesh_s, lanes_spec))
+        mix_s = jax.ShapeDtypeStruct((2, 128, 2, 2), jnp.float32, sharding=NamedSharding(mesh_s, repl_spec))
+        rate_s = jax.ShapeDtypeStruct((2, 128, 2), jnp.float32, sharding=NamedSharding(mesh_s, repl_spec))
+        tot_s = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16, sharding=NamedSharding(mesh_s, repl_spec))
+        with jax.set_mesh(mesh_s), generation.assumed("sm90"):
+            blend_low = jax.jit(
+                lambda ln, mx, rt, tot: jax.value_and_grad(blend_fn, has_aux=True)(ln, mx, rt, tot)
+            ).lower(lanes_s, mix_s, rate_s, tot_s)
+            blend_launches = set(reached_operations(blend_low, rime_launch))
+            assert "rime.mhc_stream_mix" in blend_launches, (count, blend_launches)
+            blend_comp = blend_low.compile()
+            (blend_mod,) = hlo.compiled_modules(blend_comp)
+            assert hlo.scheduled(blend_mod)
+            assert not any(op.opcode.startswith("all-gather") for op in hlo.instructions(blend_mod)), count
+            (_, out_b_sh), dl_sh = blend_comp.output_shardings
+            assert out_b_sh.spec == lanes_spec and dl_sh.spec == lanes_spec, (count, out_b_sh, dl_sh)
+
+    mesh_ds = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=4)).reshape(2, 2),
+                   ("data", "sequence"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+    ln_d = jax.ShapeDtypeStruct((2, 2, 128, 64), jnp.bfloat16,
+                                sharding=NamedSharding(mesh_ds, PartitionSpec(None, "data", None, None)))
+    mx_r = jax.ShapeDtypeStruct((2, 128, 2, 2), jnp.float32, sharding=NamedSharding(mesh_ds, repl_spec))
+    rt_r = jax.ShapeDtypeStruct((2, 128, 2), jnp.float32, sharding=NamedSharding(mesh_ds, repl_spec))
+    tot_s = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16,
+                                 sharding=NamedSharding(mesh_ds, PartitionSpec(None, "sequence", None)))
+    want_ds = PartitionSpec(None, "data", "sequence", None)
+    with jax.set_mesh(mesh_ds), generation.assumed("sm90"):
+        fwd_ds = jax.jit(lambda ln, mx, rt, tot: blend_fn(ln, mx, rt, tot)[1]).lower(
+            ln_d, mx_r, rt_r, tot_s).compile()
+        (fwd_mod,) = hlo.compiled_modules(fwd_ds)
+        assert hlo.scheduled(fwd_mod)
+        assert not any(op.opcode.startswith("all-gather") for op in hlo.instructions(fwd_mod))
+        assert fwd_ds.output_shardings.spec == want_ds, fwd_ds.output_shardings
+
+        fb_low = jax.jit(
+            lambda ln, mx, rt, tot: jax.value_and_grad(blend_fn, argnums=(0, 3), has_aux=True)(
+                ln, mx, rt, tot)
+        ).lower(ln_d, mx_r, rt_r, tot_s)
+        assert "rime.mhc_stream_mix" in set(reached_operations(fb_low, rime_launch))
+        fb_comp = fb_low.compile()
+        (fb_mod,) = hlo.compiled_modules(fb_comp)
+        assert hlo.scheduled(fb_mod)
+        (_, out_ds_sh), (dln_sh, dtot_sh) = fb_comp.output_shardings
+        assert out_ds_sh.spec == want_ds, out_ds_sh
+        assert dln_sh.spec == PartitionSpec(None, "data", None, None), dln_sh
+        assert dtot_sh.spec == PartitionSpec(None, "sequence", None), dtot_sh

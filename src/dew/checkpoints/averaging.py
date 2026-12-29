@@ -33,7 +33,7 @@ class Averaged:
 
     `variables` is the tree their model applies with, its frozen leaves back in `params`; `model` the
     first run's model record with linear LoRA updates merged, which builds the model the mean applies
-    to: the runs' fields that say what it computes are one (`registry.computing_differences`), and the
+    to: the runs' fields that say what it computes are one (`_computing.computing_differences`), and the
     ones that say how it runs or trains (`dew._records.RUNS`: remat, dropout, dtype, kernels), in which
     runs on other devices differ, are the first run's; and `runs` each run's directory, step and whether
     its average (EMA) was read."""
@@ -70,7 +70,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     run's factors merged into their kernels first (`Adapter.merge`), as the mean of two runs' factors
     is not the mean of the weights they make: a LoRA run, a partly frozen one and a whole fine-tune of
     one base average. The runs are of one model: their model classes and wrappers, adapters aside, the
-    same, their fields that say what it computes the same (`registry.computing_differences`), whatever
+    same, their fields that say what it computes the same (`_computing.computing_differences`), whatever
     remat, dropout or numerics each trained under, and their trees of the same leaves and shapes; any
     other run is refused (`NotOneModel`), naming it and the fields it differs in. Where
     each run started is the caller's to know: runs drawn from other initial weights average to no
@@ -224,9 +224,9 @@ class _Branches:
 def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first: str) -> None:
     """Refuse the run in `directory`, whose model record is `base`, where it is another model than the
     first run's (`model`): another class or wrappers, or a field that says what it computes or what it
-    trains toward (`registry.computing_differences`, `TRAINS` kept) otherwise, each named."""
+    trains toward (`_computing.computing_differences`, `TRAINS` kept) otherwise, each named."""
     from dew import _records
-    from dew.registry import computing_differences
+    from dew._computing import computing_differences
 
     if (base.name, base.wrappers) != (model.name, model.wrappers):
         differing = [f"its class {base.name}" if base.name != model.name else "its wrappers"]

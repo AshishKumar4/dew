@@ -107,13 +107,13 @@ On a machine with an NVIDIA GPU, a run stops with `dew.training.CPUOnlyJax` if J
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post54,<0.12.3`.
+Dew requires `jax>=0.12.2.post56,<0.12.3`.
 <!-- END JAX requirement -->
 
 Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax, Qwix and tokamax.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post54's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post54's. Dew ships jaxlib post54 on Linux x86_64 and post54 on Linux aarch64. The plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
+Dew's CUDA and PJRT plugins are post56's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post56's. Dew ships jaxlib post56 on Linux x86_64 and post56 on Linux aarch64. The plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 The build is upstream JAX main of 2026-12-09 (`11e69865ff`) on XLA `4816cb7877`. It adds:
@@ -129,7 +129,9 @@ On Linux, post52 preserves GPU operations when a program also reads host tables.
 
 With post53, `Device.memory_stats()` states `peak_allocated_bytes`, the most a device's client held at once, where its plugin reports it, and a CPU program read from the compilation cache can be serialized again.
 
-With post54, a compiled program larger than 2 GiB is read back from the compilation cache; the builds before stored it, and the next process aborted reading it. A CPU program that sorts can be serialized after it has run.
+With post54, a compiled program larger than 2 GiB is read back from the compilation cache; the builds before stored it, and the next process could abort reading it. A CPU program that sorts can be serialized after it has run.
+
+With post55, a norm or a grouped product you choose to run on XLA keeps that choice for its own operations alone: the products around it still fuse on Rime, and the choice holds where XLA rewrites a grouped product as a loop.
 
 Each commit on the release branch (`release/<version>`) says what it fixes and why Dew needs it. A fix leaves the build once a JAX release has it.
 

@@ -22,7 +22,7 @@ from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
 from ..kv_cache import STAGED
-from ..pass_rules import residual_reads
+from ..pass_rules import WriteSpec, residual_reads
 from ..precision import widened
 from ..sharding import pipeline_stages, stage_sites
 from .decoder_stack import (
@@ -278,7 +278,7 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
                reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
     """Select a resident, banked or periodic run, or leave the span unrolled. A residual-read pass's span of
     alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration: its pass made its
-    bank for one only where it stacks (`span_stackable`, `looping.sub_block_runs`), and reads it where a
+    bank for one only where it stacks (`span_stackable`, `spanned.sub_block_runs`), and reads it where a
     stage-local store holds it so (`_held_runs`)."""
     whole = StageSplit(0, decoder.num_layers, 0)
     if period is not None:
@@ -417,7 +417,8 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
     (`SCANNED_SPAN`). Decode and stage initialization draw layers apart."""
     spanned = isinstance(prior_bank, ScannedSpan)
     prior_bank = None if spanned else prior_bank
-    reading = isinstance(prior_bank, ReadBank | SpanReads) or spanned
+    reading = (isinstance(prior_bank, ReadBank | SpanReads) or spanned
+               or (isinstance(prior_bank, WriteSpec) and prior_bank.scanned_span))
     period = prior_bank.period if isinstance(prior_bank, SpanReads) else None
     stored = (off_stages(decoder, type(decoder).stack, functools.partial(stage_view, decoder))
               or _held_apart(decoder, span, decode=decode, reading=reading, period=period))
@@ -592,11 +593,11 @@ def _read_runs(decoder: CausalTransformer, loop: Loop, keys: tuple, reads: Resid
                span: tuple[int, int] | None) -> StackView:
     """The runs a stage-local store holds a residual-read loop's layers in (`resident_view`): each run of
     alike sub-blocks of its block one run of their period, as a training pass reads them
-    (`looping.sub_block_runs`, `SpanReads`), so the pass reads it in place rather than stacking its layers
-    each step, where its passes group them (`looping.groups_sub_blocks`); a sub-block alone its layers each
+    (`spanned.sub_block_runs`, `SpanReads`), so the pass reads it in place rather than stacking its layers
+    each step, where its passes group them (`spanned.groups_sub_blocks`); a sub-block alone its layers each
     by itself, as `loop_spans` leaves them; the layers around the block planned as a scan plans them; a run
     `span` cuts, its layers in the span each by itself."""
-    from .looping import groups_sub_blocks, sub_block_runs
+    from .spanned import groups_sub_blocks, sub_block_runs
 
     runs, previous, grouped = [], 0, groups_sub_blocks(decoder)
     for start, end in loop.schedule(decoder.num_layers):

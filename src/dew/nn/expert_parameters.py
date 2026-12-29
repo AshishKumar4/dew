@@ -15,7 +15,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.batch import leaves_by_path
 from dew.mesh import LogicalAxes, kept_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
-from dew.nn.copies import compute_read
+from dew.nn.copies import compute_read, wide_read
 
 from .kernels import formats, projections
 from .numerics import projection_role
@@ -247,22 +247,24 @@ def _gathered(parameter: jax.Array, spec: P, held: tuple[jax.Array, int] | None,
     return gathered_whole(parameter, spec, dtype)
 
 
-def _read_wide[Parameters](parameters: Parameters) -> tuple[list, list, Callable[[list, list], Parameters]]:
+def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False
+                           ) -> tuple[list, list, Callable[[list, list], Parameters]]:
     """`parameters` as each round of an exchange reads them (`_rounds`): their leaves, each 16-bit matrix's
     value widened once before the rounds (None for any other), and `read(leaves, wide)`, the parameters each
-    such matrix read through its widened value (`copies.compute_read`), its bits its own and each round's
-    cotangent widened to fp32 at that round's read, so the rounds' gradients sum in fp32 and round once to the
-    matrix's dtype, where summed as the matrix every round past the second rounded the sum again. Its
-    forward reads the matrix alone: the widened value's one reader is the reverse's. A bank read in place
-    (`Layered`), a packed one and any other leaf are read as they are."""
+    such matrix read through its widened value (`copies.wide_read` under `deferred` multi-round overflow,
+    else `copies.compute_read`): always a real `jax.Array` of the copy's own bits, whose kernel gradient in
+    `gemm.gemm` forms in fp32 over the widened value directly under `copies.wide_reads()` (no 16-bit
+    gradient widened after it) and rounds once to the matrix's dtype. A bank read in place (`Layered`), a
+    packed one and any other leaf are read as they are."""
     leaves, tree = jax.tree.flatten(
         parameters,
         is_leaf=lambda value: isinstance(value, Layered | formats.NvFp4 | formats.MxFp8Bank),
     )
     wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
             and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]
+    reader = wide_read if deferred else compute_read
 
     def read(leaves: list, wide: list) -> Parameters:
-        return jax.tree.unflatten(tree, [leaf if held is None else compute_read(held, leaf)
+        return jax.tree.unflatten(tree, [leaf if held is None else reader(held, leaf)
                                          for leaf, held in zip(leaves, wide, strict=True)])
     return leaves, wide, read

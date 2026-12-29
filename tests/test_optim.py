@@ -454,3 +454,26 @@ def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_
     moments = {jnp.dtype(leaf.dtype) for leaf in jax.tree.leaves(state.opt_state) if np.ndim(leaf) >= 2}
     assert moments == {jnp.dtype(jnp.bfloat16)} and np.isfinite(float(loss)), (moments, loss)
 
+
+def test_a_loops_table_of_vectors_steps_by_adamw_undecayed_and_a_group_stack_keeps_its_partition():
+    """A loop's table of vectors (`[loop_rows, embed]`, a write controller's scale a knot,
+    `muon_axes.TABLE_AXES`) is its vectors: AdamW steps it with no weight decay, as it does a bias. A group's
+    stack of the same shape (`[groups, embed]`) stays the matrix Muon stepped, as a run's saved partition
+    holds it, so its optimizer state resumes where it was written."""
+    from dew.batch import unboxed
+    from dew.mesh import LOOP_ROWS
+    from dew.nn.sharding import boxed, boxed_axes, declared
+    from dew.optim import muon_partition
+
+    class Scales(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            shape = (3, x.shape[-1])
+            table = self.param("table", declared(nn.initializers.ones, (LOOP_ROWS, "embed")), shape)
+            stack = self.param("stack", declared(nn.initializers.ones, ("groups", "embed")), shape)
+            return x * (table + stack).sum(0)
+
+    draw = Scales().init(jax.random.key(0), jnp.ones((2, 4)))
+    with boxed(boxed_axes(draw)):
+        placed = muon_partition(unboxed(draw)["params"])
+    assert placed == {"['table']": "adamw: a bias or of rank below two", "['stack']": "muon"}, placed

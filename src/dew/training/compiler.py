@@ -36,7 +36,7 @@ from dew.data.dataset import rows_of
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature, prefetched_bytes
 from dew.distributed.host import released
-from dew.distributed.placement import Validation, allocation, placed_shapes
+from dew.distributed.placement import Validation, allocation, link_topology, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.kernels import compiling, restarts
@@ -89,7 +89,6 @@ from dew.training._candidates import (
 from dew.training._lowering import KernelReport, Lowered, routed
 from dew.training._windows import allocated_window, window_shapes
 from dew.training.ahead import handed as handed_ahead, pretrace_key_for, reproducing, stepping_whole
-from dew.training.candidate import Held
 from dew.training.distributed import (
     link_figure,
     link_figures,
@@ -1104,8 +1103,8 @@ class StepCompiler[L, E](Ladder[L, E]):
     @property
     def gather_rate(self) -> float | None:
         """The bytes a second one device receives in an FSDP all-gather where the run states its FSDP link
-        (`stated_links`), which a fit search prices a lighter remat's microbatches by (`FitSearch.lighter`);
-        None where it states none."""
+        (`stated_links`), which a recorded rung is keyed by (`rungs.recorded_rung`); None where it states
+        none, a search pricing its gathers at the link's figure (`link_rate`)."""
         link = self.stated_links.get(FSDP_AXIS)
         return None if link is None else link.bytes_per_second
 
@@ -1124,21 +1123,32 @@ class StepCompiler[L, E](Ladder[L, E]):
         for axis in (TENSOR_AXIS, SEQUENCE_AXIS):
             if mesh.shape.get(axis, 1) == 1:
                 continue
-            ahead_links = self._ahead_links
-            stated = ahead_links.get(axis, self.stated_links.get(axis))
-            if stated is not None:
-                links[axis] = Link(stated.bytes_per_second, stated.flops_per_second)
-                if axis not in ahead_links:
-                    self._bandwidths[mesh, axis] = stated.bytes_per_second
-                continue
-            if deviceless(devices[0]):
-                links[axis] = Link(None, peak)
-                continue
-            if (mesh, axis) not in self._bandwidths:
-                self._bandwidths[mesh, axis] = None if peak is None else link_figure(
-                    mesh, axis, self._resumed_links)
-            links[axis] = Link(self._bandwidths[mesh, axis], peak)
+            stated = self._stated_link(axis)
+            # Measured only where the peak table names the devices: elsewhere the figure decides nothing.
+            rate = None if stated is None and peak is None else self.link_rate(mesh, axis)
+            links[axis] = Link(rate, peak if stated is None else stated.flops_per_second)
         return links
+
+    def link_rate(self, mesh: Mesh, axis: str) -> float | None:
+        """The bytes a second of `mesh`'s `axis`'s link, read when a figure of it is asked: stated, or a step
+        compiled ahead's, as stated; else its figure for the placement it spans (`link_figure`: a resumed
+        run's, or measured once a mesh), none over a compile-only GPU no resumed run states it of. A
+        trace's choices read it through `links`, where the peak table names the devices; a fit's pricing of
+        a weight gather on the axis (`repricing.updated`) reads it on any device."""
+        stated = self._stated_link(axis)
+        if stated is not None:
+            if axis not in self._ahead_links:
+                self._bandwidths[mesh, axis] = stated.bytes_per_second
+            return stated.bytes_per_second
+        if (mesh, axis) not in self._bandwidths:
+            if deviceless(mesh.devices.flat[0]) and link_topology(mesh, axis) not in self._resumed_links:
+                return None
+            self._bandwidths[mesh, axis] = link_figure(mesh, axis, self._resumed_links)
+        return self._bandwidths[mesh, axis]
+
+    def _stated_link(self, axis: str) -> Link | None:
+        """`axis`'s link as the run states it (`stated_links`), a step compiled ahead's over it first."""
+        return self._ahead_links.get(axis, self.stated_links.get(axis))
 
     def compile(self, stepping: Stepping, state: TrainState, batch: Batch,
                 trials: Trials | None = None) -> Compiled:
@@ -1264,11 +1274,14 @@ class StepCompiler[L, E](Ladder[L, E]):
     def _taken(self, stepping: Stepping[L, E], planned: Planned, compiled: Compiled) -> Compiled:
         """`compiled` stepping by the plan `compile` took: every search it was made in place of released
         while the plan's programs are still read (the plan made before the state was placed, `Unplaced`, and
-        each off the loop, `settle_with`), then the plan's own lowerings let go (`Planned.released`)."""
+        each off the loop, `settle_with`), then the plan's own lowerings let go (`Planned.released`). The
+        figures its step traced each axis's link with are the run's from here, which a checkpoint records
+        and a resume traces with (`checkpoint_rung`): a step compiled ahead's own, once taken."""
         self._settled(planned)
-        kept = planned.released()
-        return dataclasses.replace(compiled, step=self.runner(stepping, kept, stepping.settings.device_mesh),
-                                   planned=kept)
+        kept, mesh = planned.released(), stepping.settings.device_mesh
+        for axis, link in compiled.links.items():
+            self._bandwidths[mesh, axis] = link.bytes_per_second
+        return dataclasses.replace(compiled, step=self.runner(stepping, kept, mesh), planned=kept)
 
     def abandoned(self) -> None:
         """Drop all pending plans when this compiler loses the layout decision."""
@@ -1599,10 +1612,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # Neither loss shapes nor option-only replays outlive a search.
             self._loss_shapes.clear()
             self._plan_traces.clear()
-        # An executable XLA:CPU loaded from JAX's cache serializes without its kernels
-        # (`dew._cache.uncached`), so a CPU's step is kept by the process that built it.
-        whole = planned.whole or next(iter(mesh.devices.flat)).platform != "cpu"
-        if (name is not None and self._last_pretrace is not None and whole
+        if (name is not None and self._last_pretrace is not None
                 and time.perf_counter() - began >= jax.config.jax_persistent_cache_min_compile_time_secs):
             keep = self._keeping(name, stepping, state, batch, planned, plan, links, reads, keep)
         return planned, Compiled(split, plan, memory, planned.executable, CountedFlops(flops, split), links,
@@ -1960,7 +1970,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, gather_rate=self.gather_rate)
+            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh))
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
@@ -2292,8 +2302,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # The guided executable in the unguided one's place, as JAX's jit keeps its program's under
             # AutoPGLE: the one the run steps, the unguided one freed with the search and the step kept
             # for a refit. An empty profile replaces nothing, and every kept lowering stays.
-            self._executables.hold(asked, Held(planned.executable, whole=False),
-                                   code_bytes(planned.executable))
+            self._executables.hold(asked, planned.executable, code_bytes(planned.executable))
             forget(unguided)
         return planned
 

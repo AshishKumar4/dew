@@ -79,7 +79,8 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
                  epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype,
-                 meaning: Callable | None = None) -> jax.Array | None:
+                 meaning_for: Callable[[tuple], Callable] | None = None
+                 ) -> tuple[jax.Array | None, tuple[int, int] | None]:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
     times `rhs`'s through `epilogue`, mapped over each device's cells of the gradient (`sharding.manual_map`)
     where a mesh splits its rows (`lhs`'s columns: a feature split of the rows, an FSDP axis's), its columns
@@ -103,37 +104,102 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     cells of it (`locality.local_hook`: a hook needing its whole output, or one reading 32-column blocks
     split at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
     (`launched_whole`)."""
-    from dew.nn.sharding import typed_mesh
+    from dew.nn.sharding import explicit_spec, typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
     tables, structure = jax.tree.flatten(gather)
     operands = (lhs, rhs, group_sizes, *prologue_arrays, *tables, *epilogue_sides[0])
-    found = _kept_splits(operands, prologue_axes, 3 + len(prologue_arrays) + len(tables), epilogue_sides[1])
+    prepared = None
+    if ((prologue is not None or epilogue is not None)
+            and any(explicit_spec(op) is not None for op in operands if op is not None)):
+        prepared = _prepare_hooks(lhs, rhs, (prologue, prologue_arrays, prologue_axes),
+                                  epilogue, epilogue_sides, out_dtype=out_dtype)
+    fallback_units = (None if prepared is None
+                      else (prepared.cell_units['rows'] or 1, prepared.cell_units['columns'] or 1))
+    found = _kept_splits(operands, prologue_axes, 3 + len(prologue_arrays) + len(tables), epilogue_sides[1],
+                         cell_units=None if prepared is None else prepared.cell_units)
     if found is None:
-        return None
+        return None, fallback_units
     kept, splits, splitting = found
     with typed_mesh(splitting):
-        return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
-                             (tables, structure), epilogue, epilogue_sides, kept, splits,
-                             out_dtype=out_dtype, meaning=meaning, gather_orig=gather)
+        mapped = _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
+                               (tables, structure), epilogue, epilogue_sides, kept, splits,
+                               out_dtype=out_dtype, meaning_for=meaning_for, gather_orig=gather,
+                               prepared=prepared)
+    return mapped, fallback_units
 
 
-def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
+class _PreparedHooks(NamedTuple):
+    """Whole-domain translated prologue/epilogue hooks and their per-axis cell units, computed once before
+    split selection and reused by `_cells_mapped` without re-tracing."""
+
+    held: Hooks
+    summed: jnp.dtype
+    pro_basis: object
+    ep_basis: object
+    cell_units: dict[str, int]
+
+
+def _prepare_hooks(lhs, rhs, prologue: tuple, epilogue: Callable | None, epilogue_sides: tuple, *,
+                   out_dtype) -> _PreparedHooks:
+    """Translate `prologue` and `epilogue` once on the whole logical domain and derive per-axis cell units
+    `{'rows': ..., 'columns': ...}` (`0` for any axis the hook is not shard-local along) for Explicit
+    placement scoring (`gemm_xla`)."""
+    from dew.nn.kernels._gemm.locality import basis_axis_units, local_basis
+
+    prologue_fn, prologue_arrays, prologue_axes = prologue
+    epilogue_arrays, epilogue_axes = epilogue_sides
+    held, summed = _bound_whole(lhs, rhs, prologue, epilogue, epilogue_sides, out_dtype=out_dtype)
+    row_unit, col_unit = 1, 1
+    pro_basis = None
+    if prologue_fn is not None:
+        if held.ranges == 1 and held.prologue is not None:
+            pro_sides, pro_axes, _ = hook_sides.launchable(prologue_arrays, prologue_axes)
+            pro_basis = local_basis(
+                held.prologue, pro_sides, pro_axes, ('rows', 'depth'),
+                lhs.dtype, product_dtype(lhs.dtype, rhs.dtype), (lhs.shape[0], lhs.shape[-1]),
+            )
+            _, depth_unit = basis_axis_units(pro_basis)
+            row_unit = 0 if depth_unit is None else math.lcm(row_unit, depth_unit)
+        else:
+            row_unit = 0
+    ep_basis = None
+    if epilogue is not None:
+        if held.epilogue is not None:
+            ep_basis = local_basis(
+                held.epilogue, epilogue_arrays, epilogue_axes, ('rows', 'columns'),
+                jnp.float32, out_dtype, (lhs.shape[-1], rhs.shape[-1]),
+            )
+            ep_row, ep_col = basis_axis_units(ep_basis)
+            if ep_row is None:
+                row_unit = 0
+            elif row_unit > 0:
+                row_unit = math.lcm(row_unit, ep_row)
+            col_unit = 0 if ep_col is None else math.lcm(col_unit, ep_col)
+        else:
+            row_unit, col_unit = 0, 0
+    return _PreparedHooks(held, summed, pro_basis, ep_basis, {'rows': row_unit, 'columns': col_unit})
+
+
+def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple, *,
+                 cell_units: dict[str, int] | None = None) -> tuple | None:
     """`cells_mapped`'s split of a kernel gradient's `operands`, delegated to `gemm_xla.gradient_cell_splits`
     so mapped primal and portable derivatives derive one identical Explicit cell placement."""
     from dew.nn.kernels.gemm_xla import gradient_cell_splits
 
-    return gradient_cell_splits(operands, prologue_axes, head, epilogue_axes, cell_only=True)
+    return gradient_cell_splits(operands, prologue_axes, head, epilogue_axes, cell_only=True,
+                                cell_units=cell_units)
 
 
 def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
                   epilogue_sides, kept: dict, splits: dict, *, out_dtype,
-                  meaning: Callable | None = None, gather_orig=None) -> jax.Array | None:
+                  meaning_for: Callable[[tuple], Callable] | None = None, gather_orig=None,
+                  prepared: _PreparedHooks | None = None) -> jax.Array | None:
     """`cells_mapped`'s map over its `splits`' devices' cells on the mesh in context, each operand split along
     its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
     computes the translated logical hook, or a device's shard holds no whole cells of it."""
     from dew.mesh import mesh_axes
-    from dew.nn.kernels._gemm.locality import local_hook
+    from dew.nn.kernels._gemm.locality import resolve_local_hook
     from dew.nn.sharding import manual_map
 
     lhs, rhs, group_sizes = operands[:3]
@@ -141,29 +207,25 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     tables, structure = gather
     epilogue_arrays, epilogue_axes = epilogue_sides
     mesh = jax.sharding.get_abstract_mesh()
-    held = [axis for split in splits.values() for axis in mesh_axes(split)]
-    if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held):
+    held_axes = [axis for split in splits.values() for axis in mesh_axes(split)]
+    if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held_axes):
         return None
     prologued = splits['rows'] is not None and prologue is not None
     bound, formed = None, prologue
     summed = out_dtype
     if epilogue is not None or prologued:
-        # Prove shard locality and bake whole-domain constants once through the live translated logical
-        # program, never retracing shape-dependent user Python at a device's narrower shard.
-        held, summed = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
-                                    jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
-                                    out_dtype=out_dtype)
+        # Reuse the whole-domain translation already computed before split selection (zero re-trace).
+        if prepared is None:
+            prepared = _prepare_hooks(lhs, rhs, (prologue, prologue_arrays, prologue_axes), epilogue,
+                                      epilogue_sides, out_dtype=out_dtype)
+        held, summed = prepared.held, prepared.summed
         shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
                   for name, split in splits.items()}
         if prologued:
             if held.ranges != 1 or held.prologue is None:
                 return None
-            pro_sides, pro_axes, _ = hook_sides.launchable(prologue_arrays, prologue_axes)
-            found_pro = local_hook(
-                held.prologue, pro_sides, pro_axes, ('rows', 'depth'),
-                lhs.dtype, product_dtype(lhs.dtype, rhs.dtype), (lhs.shape[0], lhs.shape[-1]),
-                split_cols=True,
-            )
+            found_pro = resolve_local_hook(prepared.pro_basis, product_dtype(lhs.dtype, rhs.dtype),
+                                           split_cols=True)
             if found_pro is None:
                 return None
             formed, _, depth_unit = found_pro
@@ -172,9 +234,8 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
         if epilogue is not None:
             if held.epilogue is None:
                 return None
-            found_ep = local_hook(
-                held.epilogue, epilogue_arrays, epilogue_axes, ('rows', 'columns'),
-                jnp.float32, out_dtype, (lhs.shape[-1], rhs.shape[-1]),
+            found_ep = resolve_local_hook(
+                prepared.ep_basis, out_dtype,
                 split_rows=splits['rows'] is not None, split_cols=splits['columns'] is not None,
             )
             if found_ep is None:
@@ -206,10 +267,12 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     specs = tuple(None if operand is None else placed(place, operand)
                   for place, operand in enumerate(operands))
     out_spec = jax.sharding.PartitionSpec(None, splits['rows'], splits['columns'])
-    if meaning is not None and (formed is not prologue or bound is not epilogue):
+    if meaning_for is not None and (formed is not prologue or bound is not epilogue):
         # Primal runs per-shard with translated `LogicalProgram` (zero all-gather, whole-domain
-        # constants baked in); derivatives differentiate the original whole-domain `meaning` so
-        # `stop_gradient` and higher-order hook derivatives are preserved intact.
+        # constants baked in); bind the exact chosen splits into the whole-domain `meaning` so
+        # derivatives share one placement without re-translating hooks or re-solving splits.
+        meaning = meaning_for((splits['rows'], splits['columns']))
+
         def mapped_primal(l_arg, r_arg, g_arg, pro_arg, tbl_arg, ep_arg):
             flat_tbls, _ = jax.tree.flatten(tbl_arg)
             return manual_map(local, specs, out_spec)(l_arg, r_arg, g_arg, *pro_arg, *flat_tbls, *ep_arg)
@@ -240,15 +303,14 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
     return hooks, sides, (fn, axes, broadcast, parts)
 
 
-def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
-                 epilogue_sides: tuple, *, out_dtype) -> tuple[Hooks, jnp.dtype]:
+def _bound_whole(lhs, rhs, prologue: tuple, epilogue: Callable | None, epilogue_sides: tuple, *,
+                 out_dtype) -> tuple[Hooks, jnp.dtype]:
     """A kernel gradient's hooks and summation dtype before restricting them to a device's cells (its
     `grouped_matmul.tgmm_call`'s hooks: `transposed_hooks`, its prologue's ranges the gradient's depth), every
     operand abstract (its shape and dtype alone: nothing formed to bind them)."""
     def abstract(value, dtype=None):
         return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
 
-    del gather
     prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
     compute = product_dtype(lhs.dtype, rhs.dtype)

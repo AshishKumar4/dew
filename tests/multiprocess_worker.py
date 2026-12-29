@@ -6,7 +6,6 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
-import inspect
 import os
 import shutil
 import threading
@@ -701,6 +700,45 @@ def retried_control(config, name: str, state, progress: dict) -> dict:
         return reader.control(4)
 
 
+def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) -> None:
+    """Each part of a restore a rank does on its own, failed on one of two: its template unfit, its scan of
+    its local steps, `holder`'s own shards of the local one, and the persistent step's metadata. Both raise,
+    the failing rank its own error and the other where that part is agreed, before what they do together. An
+    interrupt past that is the interrupted rank's alone."""
+    from unittest import mock
+
+    import orbax.checkpoint as ocp
+    import pytest
+
+    from dew import _coordination
+    from dew._coordination import PeerFailure
+
+    rank = jax.process_index()
+
+    def refused(reader: Checkpoints, asked, step: int | None, failing: int, own: type[Exception], phase: str,
+                unreadable: str | None = None) -> None:
+        broken = (mock.patch.object(ocp.CheckpointManager, unreadable, side_effect=own("the disk is gone"))
+                  if unreadable is not None and rank == failing else contextlib.nullcontext())
+        with broken, pytest.raises(own if rank == failing else PeerFailure) as failed:
+            reader.restore(asked, step)
+        if isinstance(failed.value, PeerFailure):
+            assert (failed.value.rank, failed.value.phase) == (failing, phase)
+
+    unfit = dataclasses.replace(template, step=jax.ShapeDtypeStruct(
+        (2,), template.step.dtype, sharding=template.step.sharding))
+    refused(checkpoints, unfit if rank == 1 else template, 1, 1, ValueError, "checkpoint restore")
+    refused(checkpoints, template, None, holder, OSError, "this process's local steps", "latest_step")
+    refused(checkpoints, template, 1, holder, OSError, "checkpoint restore", "restore")
+    with Checkpoints(checkpoints.directory) as persistent:
+        refused(persistent, template, 1, 1, OSError, "checkpoint restore", "metadata")
+        # An interrupt landing as rank one agrees is handed on once it has read the step with the other.
+        interrupted, landed = ((an_interrupt_at(0, _coordination.agree_process_phase),
+                                pytest.raises(KeyboardInterrupt)) if rank == 1
+                               else (contextlib.nullcontext(), contextlib.nullcontext()))
+        with interrupted, landed:
+            persistent.restore(template, 1)
+
+
 def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
     import json
@@ -737,6 +775,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
                           state)
     template = dataclasses.replace(shapes, variables={**shapes.variables, "made": {"leaf": made}})
     with checkpoints:
+        lone_restore_failures(checkpoints, template, holder=0 if lost else 1)
         restored, _ = checkpoints.restore(template, 1)
         report = {"control": checkpoints.control(1), "window": checkpoints.window_size(1)}
     newer = dataclasses.replace(state, step=state.step + 1)
@@ -1291,55 +1330,6 @@ def mode_compile_agreed(args) -> dict:
     except (Uncounted, PeerFailure) as failed:
         return {"refused": type(failed).__name__}
     return {"refused": None}
-
-
-def mode_lowering_export(args) -> dict:
-    """A run's lowering published by a pool (`_lowering.published_lowering`), four ways in turn: a path
-    named on rank 0 alone, refused on both before either lowers; rank 1's lowering interrupted, which no
-    rank then publishes, each raising; both lowering to one path, published once; and an interrupt landing
-    on rank 1 at each point of its call, its agreements and the handoffs between them among them, each
-    landing's outcome on each rank and whether its path then holds the programs (`swept`), the sweep's end,
-    a landing past rank 1's last point, told rank 0 by rank 1 (row 20867's review)."""
-    from dew.training._lowering import Lowered, published_lowering
-
-    root, x = Path(args.out).parent, jnp.ones(4)
-
-    def lowering(*, interrupted: bool):
-        def lower() -> None:
-            if interrupted:
-                raise KeyboardInterrupt
-            raise Lowered("sm90", [("step", jax.jit(lambda v: v * 2).lower(x))])
-        return lower
-
-    def outcome(lower, path: Path | None) -> str:
-        try:
-            published_lowering(lower, None if path is None else str(path))
-        except Lowered:
-            return "published"
-        except BaseException as raised:
-            return type(raised).__name__
-        return "returned"
-
-    stated = outcome(lowering(interrupted=False), root / "stated" if args.process_id == 0 else None)
-    interrupted = outcome(lowering(interrupted=args.process_id == 1), root / "interrupted")
-    agreed = outcome(lowering(interrupted=False), root / "agreed")
-    written = sorted(path.name for path in root.iterdir() if path.is_dir())
-    swept: list[tuple[str, bool]] = []
-    while True:
-        path = root / "swept" / str(len(swept))
-        landed = False
-        if args.process_id == 1:
-            with an_interrupt_at(len(swept), inspect.unwrap(published_lowering)) as calls:
-                ended = outcome(lowering(interrupted=False), path)
-            landed = calls[0] > len(swept)
-        else:
-            ended = outcome(lowering(interrupted=False), path)
-        multihost_utils.sync_global_devices(f"swept {len(swept)}")
-        swept.append((ended, path.is_dir()))
-        if not multihost_utils.broadcast_one_to_all(np.int32(landed), is_source=args.process_id == 1):
-            break
-    return {"stated": stated, "interrupted": interrupted, "agreed": agreed, "written": written,
-            "programs": sorted(path.name for path in (root / "agreed").iterdir()), "swept": swept}
 
 
 def mode_pipeline(args) -> dict:
@@ -2405,7 +2395,6 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "replicated_rollout": mode_replicated_rollout,
          "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
          "tracked": mode_tracked, "pipeline": mode_pipeline, "compile_agreed": mode_compile_agreed,
-         "lowering_export": mode_lowering_export,
          "fit_uncounted": mode_fit_uncounted,
          "training_contract": mode_training_contract, **EVALUATION_MODES,
          "evaluation_clocks": mode_evaluation_clocks,

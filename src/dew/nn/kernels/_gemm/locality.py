@@ -100,16 +100,15 @@ def _program_units(text: str, *, split_rows: bool, split_cols: bool) -> tuple[in
 
 
 def _declared_local(hook) -> bool:
-    """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
-    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`, and `BlockCodec`)."""
+    """Whether `hook`'s maker declares each row and column of its result its own (`ColumnLocal.rows_local`:
+    Dew's gated products, `activations.gated_hook`)."""
     from .hooks import ColumnLocal
-    from .quantized import BlockCodec
 
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return isinstance(source, (ColumnLocal, BlockCodec)) and source.rows_local
+    return isinstance(source, ColumnLocal) and source.rows_local
 
 
-def local_hook(
+def local_basis(
     hook: Callable,
     sides: Sequence,
     side_axes: Sequence[Sequence[str | None]],
@@ -117,14 +116,9 @@ def local_hook(
     in_dtype,
     out_dtype,
     shape: tuple[int, int],
-    *,
-    split_rows: bool = False,
-    split_cols: bool = False,
-) -> tuple[Callable, int, int] | None:
-    """Prove shard locality on the hook's whole logical `shape`, returning `(shard_hook, row_unit, col_unit)`
-    or None if the hook cannot run independently per shard. Declared local hooks (`ColumnLocal`/`BlockCodec`)
-    and `QuantizedRows` with local activations keep their declared unit; any other hook translates once on
-    the logical domain through `dew._rime.hooks.program` so whole-domain constants are baked in."""
+):
+    """Resolve `hook` on its whole logical `shape` into either fixed `(hook, row_unit, col_unit)` or a
+    translated `rime_hooks.Program`, or None if the hook cannot run independently per shard."""
     from dew._rime import hooks as rime_hooks
 
     from . import sides as hook_sides
@@ -132,13 +126,13 @@ def local_hook(
     from .quantized import QuantizedRows
 
     if isinstance(hook, LogicalProgram):
-        return hook, hook.row_unit, hook.col_unit
+        return (hook, hook.row_unit, hook.col_unit)
     if _declared_local(hook):
-        return hook, 1, local_unit(hook) or 1
+        return (hook, 1, local_unit(hook) or 1)
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
     if isinstance(source, QuantizedRows):
         if source.activation is None or _declared_local(source.activation):
-            return hook, 1, source.unit
+            return (hook, 1, source.unit)
         return None
     row_name, col_name = tile_axes
     is_prologue = col_name == "depth"
@@ -157,17 +151,67 @@ def local_hook(
         desc = hook_sides.gradient_side(axes)
         tile_sides.append((desc.tile_struct(shape, side.dtype), desc.backing_axes))
     try:
-        prog = rime_hooks.program(
+        return rime_hooks.program(
             hook, 1, tile_sides, tile_axes, jnp.dtype(in_dtype), (jnp.dtype(out_dtype),), tile=shape,
         )
     except rime_hooks.Untranslatable as error:
         _log.debug("Hook is not shard-local on %s: %s", shape, str(error))
         return None
-    units = _program_units(prog.text, split_rows=split_rows, split_cols=split_cols)
+
+
+def basis_axis_units(basis) -> tuple[int | None, int | None]:
+    """Minimum independent shard cell units `(row_unit, col_unit)` derived from a `local_basis` result,
+    each `None` when that axis cannot be sharded locally without crossing block/coordinate boundaries."""
+    if basis is None:
+        return None, None
+    if isinstance(basis, tuple):
+        _, row_unit, col_unit = basis
+        return row_unit, col_unit
+    row_units = _program_units(basis.text, split_rows=True, split_cols=False)
+    col_units = _program_units(basis.text, split_rows=False, split_cols=True)
+    return (None if row_units is None else row_units[0],
+            None if col_units is None else col_units[1])
+
+
+def resolve_local_hook(
+    basis,
+    out_dtype,
+    *,
+    split_rows: bool = False,
+    split_cols: bool = False,
+) -> tuple[Callable, int, int] | None:
+    """Materialize `(shard_hook, row_unit, col_unit)` from an already-translated `local_basis` result for
+    the chosen `(split_rows, split_cols)` placement without re-tracing the hook."""
+    if basis is None:
+        return None
+    if isinstance(basis, tuple):
+        return basis
+    units = _program_units(basis.text, split_rows=split_rows, split_cols=split_cols)
     if units is None:
         return None
     row_unit, col_unit = units
-    return LogicalProgram(prog.text, prog.read, jnp.dtype(out_dtype), row_unit, col_unit), row_unit, col_unit
+    program = LogicalProgram(basis.text, basis.read, jnp.dtype(out_dtype), row_unit, col_unit)
+    return program, row_unit, col_unit
+
+
+def local_hook(
+    hook: Callable,
+    sides: Sequence,
+    side_axes: Sequence[Sequence[str | None]],
+    tile_axes: tuple[str, str],
+    in_dtype,
+    out_dtype,
+    shape: tuple[int, int],
+    *,
+    split_rows: bool = False,
+    split_cols: bool = False,
+) -> tuple[Callable, int, int] | None:
+    """Prove shard locality on the hook's whole logical `shape`, returning `(shard_hook, row_unit, col_unit)`
+    or None if the hook cannot run independently per shard. Declared local hooks (`ColumnLocal`)
+    and `QuantizedRows` with local activations keep their declared unit; any other hook translates once on
+    the logical domain through `dew._rime.hooks.program` so whole-domain constants are baked in."""
+    basis = local_basis(hook, sides, side_axes, tile_axes, in_dtype, out_dtype, shape)
+    return resolve_local_hook(basis, out_dtype, split_rows=split_rows, split_cols=split_cols)
 
 
 _SUMMED_ROWS = -1

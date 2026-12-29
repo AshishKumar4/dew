@@ -25,6 +25,7 @@ from placement_cases import LAYOUT, MIN_SHARD, TRAINED, cases, declared
 from reference_error import assert_rows_near
 from test_compile_ahead import fine_tune, gpus
 
+from dew import _facts
 from dew.batch import unboxed
 from dew.checkpoints._legacy import row_free
 from dew.checkpoints._state_trees import _planes_sharding
@@ -50,6 +51,7 @@ from dew.nn import programs
 from dew.nn.aligned import _may_split
 from dew.nn.attention_masks import whole_beside
 from dew.nn.backbones.layer_names import StoredRow
+from dew.nn.backbones.loop_gathering import handed_copies
 from dew.nn.backbones.loop_stopping import _placed_groups, _slots_as
 from dew.nn.fake_quant import _held_codes, fp8_codes
 from dew.nn.inputs import ModelInputs
@@ -68,6 +70,7 @@ from dew.nn.sharding import (
     drop_leading,
     leading_row,
     looked_up,
+    placing,
     prefix_whole,
     with_partitions,
 )
@@ -243,6 +246,52 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
         owned = layout.shardings(mesh, {"params": {"outer": variables["params"]["outer"]}})["params"]
     assert placed["a"]["kernel"].spec == alone.spec
     assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("handed", [False, True], ids=["read", "handed"])
+def test_a_weights_placement_read_in_a_trace_holds_under_every_table_that_boxes_it_alike(handed):
+    """What a trace reads of one weight's placement (`Layout.leaf_spec`) is that weight's own box, not the
+    run's whole table: the trace is taken again under a model of other layers, and made afresh where the
+    weight is boxed otherwise. So is a trace that hands a gathered loop its copy of the weight, which it
+    holds unboxed (`handed_copies`, row 21059)."""
+    mesh = Mesh(np.asarray(jax.devices()[:2]), (FSDP_AXIS,))
+    layer, other = (("params", name, "kernel") for name in ("layer", "other"))
+    path, kernel = tuple(map(jax.tree_util.DictKey, layer)), jax.ShapeDtypeStruct((32, 64), jnp.float32)
+    layout = Layout(min_shard=1)
+
+    def read():
+        if not handed:
+            return layout.leaf_spec(mesh, path, kernel)
+        with jax.set_mesh(mesh), placing(layout):
+            return jax.eval_shape(lambda held: handed_copies(
+                held, (FSDP_AXIS,), jax.sharding.get_abstract_mesh(), lambda *_: True, scope=("params",)),
+                {"layer": {"kernel": kernel}})
+
+    with boxed({layer: ("embed", "mlp")}), _facts.recording() as reads:
+        first = read()
+    with boxed({layer: ("embed", "mlp"), other: ("mlp", "embed")}):
+        assert _facts.still(reads) and read() == first
+    with boxed({layer: ("mlp", "embed")}):
+        assert not _facts.still(reads)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_box_whose_names_no_rule_places_leaves_its_weight_to_its_shape():
+    """A module that boxes its weight in names of its own, none of which a rule mentions, has it placed as an
+    unboxed weight is, by its shape; a factored moment of one a rule does name keeps to that box, though the
+    name it holds is one no rule places."""
+    mesh = Mesh(np.asarray(jax.devices()[:2]), (FSDP_AXIS,))
+    key, layout = ("params", "layer", "kernel"), Layout(rules=(("wide", FSDP_AXIS),), min_shard=1)
+    path = tuple(map(jax.tree_util.DictKey, key))
+
+    def placed(shape, table):
+        with boxed(table):
+            return layout.leaf_spec(mesh, path, jax.ShapeDtypeStruct(shape, jnp.float32))
+
+    by_shape = placed((32, 64), {})
+    assert placed((32, 64), {key: ("rows", "columns")}) == by_shape == PartitionSpec(None, FSDP_AXIS)
+    assert not spec_axes(placed((64,), {key: ("wide", "columns")})) and spec_axes(placed((64,), {}))
 
 
 @pytest.mark.mesh(devices=5)

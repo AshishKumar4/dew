@@ -120,6 +120,20 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
                    portable=found is not None and found.portable, rime=found is not None and found.rime)
 
 
+def unplaced[T](work: Callable[[], T],
+                within: Sequence[Callable[[], contextlib.AbstractContextManager[None]]] = ()) -> T:
+    """`work()` with no mesh in context (`programs.meshless`), on the GPU the call is placed on
+    (`as_target`), a compile-only one a mesh alone names among them, in the blocks `within` makes: a launch
+    traced there as a device runs it is planned and priced on the facts its call's dispatch reads
+    (`dew._rime.rows_dispatch.target_facts`), not on this process's default device's. The target and the
+    blocks are taken up within `meshless`'s swaps, set and put back with them, interrupts held, so none
+    leaves the call's trace without its mesh, or with this GPU assumed past it."""
+    from dew.nn import programs
+
+    target = gpu_target()
+    return programs.meshless(work, within=(lambda: as_target(target), *within))
+
+
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
     """tokamax's kernels lowered for an assumed GPU on any host: tokamax checks the device a kernel runs on
     against this host's (its Triton attention raised "Not supported on cpu" for a step traced for a
@@ -460,7 +474,9 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
     none fused a recurrence gradient's sums apart from its host's compile of it (row 9609). Its CUDA runtime
     and compile-time toolkit versions from the installed CUDA plugin (`cuda_toolkit`): XLA's
     `GemmRewriter` requires runtime >= 12.0.0 to emit `__cublas$lt$matmul$f8`, and a compile-only sm90 stating
-    none (`0.0.0`) widened FP8 dots to fp16 `__cublas$lt$matmul` (rows 12983, 12984)."""
+    none (`0.0.0`) widened FP8 dots to fp16 `__cublas$lt$matmul` (rows 12983, 12984). And the cuDNN that
+    plugin loads (`dew._cache.cuda_libraries`), without which XLA plans no cuDNN attention for it ("Deviceless
+    cuDNN compilation requires cuDNN >= 9.8")."""
     generation = target.generation
     version = capability(generation)
     shared, multiprocessors = target.shared_limit, target.multiprocessors
@@ -474,9 +490,13 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
     major, minor = version
     multiprocessor = target.multiprocessor
     l2 = "" if target.l2_bytes is None else f"\n  l2_cache_size: {target.l2_bytes}"
+    from dew._cache import cuda_libraries
+
     toolkit = cuda_toolkit()
     versions = ("" if toolkit is None else
                 f'\n  runtime_version: "{toolkit}"\n  compile_time_toolkit_version: "{toolkit}"')
+    if (cudnn := dict(cuda_libraries()).get("cudnn")) is not None:
+        versions += f'\n  dnn_version: "{cudnn // 100}.{cudnn % 100}.0"'
     return f"""gpu_device_info {{
   threads_per_block_limit: {multiprocessor.block_threads}
   threads_per_warp: {multiprocessor.warp_threads}

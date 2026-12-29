@@ -592,9 +592,9 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     assert CARRY in quantized
     assert {CARRY, CHUNK} <= titans and "all_but_recurrence_memory" not in titans_rungs
     # Every rung that changes what its layers keep, in order: the norms' outputs kept, then not (`minimal`),
-    # `save_dot_except_mlpwi` keeps the chunks (and the MLP's names no more but its down projection's), `full`
-    # alone recomputes them (train 933 F2: kept alike, the climb skipped one).
-    assert titans_rungs == [None, NORMED_RUNG, "minimal", "save_dot_except_mlpwi", "full"]
+    # `save_dot_except_mlpwi` keeps the chunks (and the MLP's names no more but its down projection's),
+    # `full` alone recomputes them (kept alike, the climb skips one).
+    assert titans_rungs == [None, CONTEXT_RUNG, "minimal", "save_dot_except_mlpwi", "full"]
 
 
 @pytest.mark.parametrize("scan, mixer", [("plain", "gated_delta_net"), ("scanned", "kimi_delta_attention")])
@@ -723,12 +723,16 @@ def test_a_request_under_a_key_still_computed_is_served_waiting_for_none(monkeyp
 
 
 NORMED_RUNG = "minimal_with_normed_delta_proj_scan_and_conv"
-"""The rung keeping each pre-norm's output (`Residual.NORMED`)."""
+"""A rung an earlier ladder climbed to keeping each pre-norm's output (`Residual.NORMED`), not the
+attention's context (`RETIRED_RUNGS`)."""
 MIXER_NORMED_RUNG = "minimal_with_mixer_normed_delta_proj_scan_and_conv"
-"""The rung keeping a mixer's own norm's output beside them (`Residual.MIXER_NORMED`)."""
+"""One keeping a mixer's own norm's output beside them (`Residual.MIXER_NORMED`), retired alike."""
 CONTEXT_RUNG = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"
 """The rung keeping every product's output and the attention's context beside the norms', which recomputes
 no product (row 19633)."""
+UNNORMED_RUNG = "minimal_with_context_delta_proj_scan_and_conv"
+"""The rung above it, keeping every product's output and the attention's context but no norm's output, which
+recomputes no product either (row 20922)."""
 
 
 def _two_layers(remat: str | None = None, *, delta: bool = True):
@@ -770,9 +774,8 @@ def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_produc
     output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
     projections)."""
     rung = "minimal_with_delta_proj_scan_and_conv"
-    assert _climbed(_two_layers("all_but_delta_memory"))[:6] == [
-        "all_but_delta_memory", CONTEXT_RUNG, MIXER_NORMED_RUNG, NORMED_RUNG, rung,
-        "minimal_with_scan_and_conv"]
+    assert _climbed(_two_layers("all_but_delta_memory"))[:5] == [
+        "all_but_delta_memory", CONTEXT_RUNG, UNNORMED_RUNG, rung, "minimal_with_scan_and_conv"]
     assert rung not in _climbed(_two_layers(delta=False))
     # Each of the two layers' five projections (queries, keys and values as one; its output gate; its two
     # gates, apart on a CPU; its output) formed once, where the next rung's backward forms each again.
@@ -780,36 +783,40 @@ def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_produc
 
 
 @pytest.mark.parametrize("delta", [True, False], ids=["gated delta net", "attention"])
-def test_a_rung_keeping_its_pre_norms_outputs_replays_none_of_them(delta):
-    """A decoder climbs from 'all_but_recurrence_memory' to the rung that keeps each pre-norm's output
-    (`Residual.NORMED`) beside 'minimal_with_delta_proj_scan_and_conv''s saves, a gated delta net's and an
-    attention decoder's alike, whose backward replays none of the pre-norms the next rung's backward replays
-    for the rows its projections' weight gradients read: each layer's two, a seam norm's among them (row
-    15425)."""
+def test_a_rung_past_the_norms_outputs_recomputes_no_product_and_forms_only_the_norms_again(delta):
+    """A decoder climbs from 'all_but_recurrence_memory' past the rung keeping every name to the one keeping
+    every product's output and the attention's context but no norm's (row 20922: the norms hold more than the
+    context, which the rungs dropping it first replayed every attention's forward for), a gated delta net's
+    and an attention decoder's alike: its backward forms each layer's two pre-norms again, and a delta net's
+    gated norm, for the rows its projections' weight gradients read, and no product the rung below forms
+    none of."""
     climbed = _climbed(_two_layers("all_but_recurrence_memory", delta=delta))
-    assert climbed[1:4] == ([CONTEXT_RUNG, MIXER_NORMED_RUNG, NORMED_RUNG] if delta
-                            else [CONTEXT_RUNG, NORMED_RUNG, "minimal"]), climbed
-    # The norms inside a layer's mixer (its queries' and keys' heads, a delta net's own) are replayed on both
-    # rungs alike: two layers' two pre-norms, each one root, are the difference.
-    assert _formed("minimal_with_delta_proj_scan_and_conv", "rsqrt", delta=delta) - _formed(
-        NORMED_RUNG, "rsqrt", delta=delta) == 2 * 2
+    assert climbed[1:3] == [CONTEXT_RUNG, UNNORMED_RUNG], climbed
+    # The norms inside a layer's mixer (its queries' and keys' heads) are replayed on both rungs alike: two
+    # layers' two pre-norms, and each delta net's gated norm, each one root, are the difference.
+    assert _formed(UNNORMED_RUNG, "rsqrt", delta=delta) - _formed(CONTEXT_RUNG, "rsqrt", delta=delta) == (
+        2 * 2 + (2 if delta else 0))
+    assert _formed(UNNORMED_RUNG, "dot_general", delta=delta) == _formed(CONTEXT_RUNG, "dot_general",
+                                                                         delta=delta)
 
 
-def test_a_rung_keeping_a_delta_nets_gated_norm_output_forms_that_norm_once():
-    """A gated delta net's decoder climbs to the rung that keeps its gated norm's output
-    (`Residual.MIXER_NORMED`) above the one keeping the pre-norms', whose backward forms each layer's gated
-    norm again for its out projection's weight gradient where this one's does not; an attention decoder,
-    which runs no such norm, never stands on it (row 15425)."""
-    assert MIXER_NORMED_RUNG not in _climbed(_two_layers(delta=False))
+def test_a_rung_an_earlier_ladder_kept_the_norms_on_restores_itself_and_climbs_on_past_its_successor():
+    """A checkpoint recording a rung an earlier ladder climbed to, keeping the norms' outputs and not the
+    attention's context (`RETIRED_RUNGS`), restores as itself, its backward forming each delta net's gated
+    norm once where the pre-norms' rung forms it again (row 15425), and climbs on from the rung that took its
+    place, past its context, to the rung keeping a delta net's projections."""
+    restored = _two_layers().restore_recompute(MIXER_NORMED_RUNG)
+    assert _climbed(restored)[:2] == [MIXER_NORMED_RUNG, "minimal_with_delta_proj_scan_and_conv"]
     assert _formed(NORMED_RUNG, "rsqrt") - _formed(MIXER_NORMED_RUNG, "rsqrt") == 2
 
 
 def test_a_decoder_norming_no_sublayers_input_never_stands_on_the_normed_rung():
     """A decoder none of whose blocks runs a pre-norm (one layer reading its attention's input unnormed, with
-    no feed-forward) marks no pre-norm's output, so its ladder never compiles the rung keeping them."""
+    no feed-forward) marks no pre-norm's output, so its ladder never compiles the rung keeping them: it
+    stands on the rung above, which keeps all it marks."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
     bare = CausalTransformer(vocab_size=64, emb_features=64, num_layers=1, num_heads=2, mlp_features=0,
                              max_seq_len=32, first_attention_norm=False)
     assert "normed" not in bare.marked_residuals()
-    assert NORMED_RUNG not in _climbed(bare)
+    assert CONTEXT_RUNG not in _climbed(bare)

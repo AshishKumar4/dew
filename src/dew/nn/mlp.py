@@ -18,7 +18,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.mesh import TENSOR_AXIS
 from dew.nn.dense import Dense, _promoted
 from dew.nn.dropout import Dropout
-from dew.nn.residuals import Residual, chain_names
+from dew.nn.residuals import Residual, chain_names, gate_up_apart
 
 from .activations import (
     UNGATED,
@@ -40,7 +40,7 @@ from .joined import plain_denses, projections_of, side_by_side, squared_dense
 from .kernels import fused_gemm
 from .kernels.generation import INHERENT, Choice, kernel_named
 from .kernels.projections import planned_chain
-from .kernels.selection import Refusal
+from .kernels.selection import Refusal, selected
 from .ngpt import NGPT, normed_hidden
 from .norms import RmsRead
 from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
@@ -252,10 +252,9 @@ class GatedMLP(nn.Module):
         # down_proj's sum returns to the residual placement in the block.
         activation = self._activation()
         axes = self._axes(x)
-        squares = _squares if self.writes_squares else None
-        project = functools.partial(self._down, squares=squares) if squares else self._down
+        project = functools.partial(self._down, squares=_squares) if _squares else self._down
         if not isinstance(activation, (str, Situ)):
-            out = self._chained(x, (self.up_proj, self.down_proj), activation, train, squares)
+            out = self._chained(x, (self.up_proj, self.down_proj), activation, train, _squares)
             if out is None:
                 up = checkpoint_name(self._placed(self.up_proj(x)), Residual.UP_PROJ)
                 out = project(activation(up), train, gated=False)
@@ -266,17 +265,18 @@ class GatedMLP(nn.Module):
         if isinstance(activation, str) and self._fusable() and kernel_named(Choice.GATE_UP) is None:
             projections = self.gate_proj, self.up_proj, self.down_proj
             if self.swiglu_limit is None and not separate_activation(activation):
-                chained = self._chained(x, projections, gated_hook(activation), train, squares)
+                chained = self._chained(x, projections, gated_hook(activation), train, _squares)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)
             fused = gated_mlp(x, projections, activation, limit=self.swiglu_limit,
-                              squares=squares,
+                              squares=_squares,
                               names=(Residual.GATE_PROJ, Residual.UP_PROJ, Residual.DOWN_PROJ))
             if fused is not None:
                 return fused if self.down_multiplier == 1.0 else scaled(fused, self.down_multiplier)
         # A SiTU, the clamp, the gate's top-k and nGPT's gains take the halves apart.
+        # A rung placing the gate and up apart reads the halves below, each under its own name.
         if (isinstance(activation, str) and self.swiglu_limit is None and not self.activation_sparsity
-                and self.ngpt is None):
+                and self.ngpt is None and not gate_up_apart()):
             gate_up = self._gate_up(x)
             if gate_up is not None and self.gate_multiplier != 1.0:
                 # The gate half scaled as the halves apart scale it (`scaled`), the up half as it is.
@@ -351,7 +351,7 @@ class GatedMLP(nn.Module):
         writes no float64), and projections promoting their operands otherwise than flax's `promote_dtype`
         (the chain promotes nothing). Tokens a sequence axis splits chain on each device as they lie
         (`recipe_chain`'s map). A consumer of the down projection's rows to store (`squares`) the chain
-        stores none of: the stored stage's selector is told (`fused_gemm.form_refused`), a call naming it
+        stores none of: the stored stage's selector is told (`fused_gemm.EPILOGUE`), a call naming it
         fused refused there, the chain run otherwise."""
         if not x.size:
             return None
@@ -388,9 +388,9 @@ class GatedMLP(nn.Module):
         down = _promoted(down_proj, rows, down_matrix, None)[1]
         gate = promoted[0][1] if len(before) == 2 else None
         if squares:
-            fused_gemm.form_refused(Refusal('recipe', "the run's recipe chains the down projection's rows "
-                                            "through its quantizing epilogue, which stores no consumer",
-                                            row=INHERENT))
+            selected(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(form=Refusal(
+                'recipe', "the run's recipe chains the down projection's rows through its quantizing "
+                "epilogue, which stores no consumer", row=INHERENT)))
         out = plan(rows, promoted[-1][1], down, activation, out_dtype=dtype, gate=gate)
         return checkpoint_name(out, Residual.DOWN_PROJ)
 

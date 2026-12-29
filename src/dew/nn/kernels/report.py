@@ -531,15 +531,17 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     """Lower the launch alone at the caller's placement."""
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
+    from dew._coordination import interrupts_let_within
     from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.replay import typed_map
+    from dew.nn.kernels.replay import lowered_on, typed_map
     from dew.nn.programs import meshless, within_map
 
     mesh, manual, concrete, checked = placement
+
     # A program of its own (`meshless`) on its call's mesh (`_certifying_placement`, JAX's concrete one where
     # the call's was), operands whole on each device: the launch as its call runs it on a device's own values
     # in its call's map, each of its type there (`typed_map`), as in `replay.replayed`.
-    with meshless(mesh if concrete else None):
+    def lowered() -> jax.stages.Lowered:
         run, shapes = op.lowering(arguments, config)
         # Whole on its call's concrete mesh; where its call's trace held none, on no axis of its device: the
         # kernels its workers lower keyed on that device as its call's, and no reshape a kernel's body
@@ -556,17 +558,19 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
         # Its identity as its call reads it, in its call's map (`programs.within_map`): its hooks' sides typed
         # there (a fused epilogue's scalar a step's map made), as the call's own trace took them.
-        with (contextlib.nullcontext() if mapped is None
-              else within_map(mapped.mesh, manual, check_vma=mapped.checked)):
-            identity = _identity(op, arguments, generation.gpu_target())
+        def identified():
+            return _identity(op, arguments, generation.gpu_target())
+
+        identity = (identified() if mapped is None
+                    else within_map(identified, mapped.mesh, manual, check_vma=mapped.checked))
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config)
         # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
-        # its lowering (`lowerings`), which one of them may read.
-        with unblocked():
-            traced = owned_program(certified).trace(*specs)
-            # On no concrete mesh, lowered for the device its placement names.
-            with contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0]):
-                return traced.lower()
+        # its lowering (`lowerings`), which one of them may read. On no concrete mesh, lowered for the device
+        # its placement names. Both set and put back with interrupts held, as the meshes are.
+        return interrupts_let_within(unblocked(), lambda: lowered_on(
+            owned_program(certified).trace(*specs), None if concrete else mesh.devices.flat[0]))
+
+    return meshless(lowered, mesh if concrete else None)
 
 
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> lowerings.Result:

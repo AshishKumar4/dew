@@ -83,10 +83,10 @@ from .sharding import (
     MLP_HIDDEN,
     RESIDUAL,
     LogicalAxes,
-    automatic_axes,
     constrain,
     explicit_placement,
     grouped_heads,
+    launched_whole,
     manual_map,
     on_shards,
     placed_back,
@@ -97,6 +97,7 @@ from .sharding import (
     sequence_heads,
     sequence_shards,
     spec_partitions,
+    split_axes,
     sums_taken,
     typed_mesh,
     whole_along,
@@ -171,7 +172,8 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
-        case = short_conv.ConvCase(whole=not automatic_axes(), shape=x.shape, dtype=jnp.dtype(x.dtype),
+        case = short_conv.ConvCase(whole=launched_whole(x, kernel, bias, valid, segments),
+                                   shape=x.shape, dtype=jnp.dtype(x.dtype),
                                    out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
                                    parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
                                    activation=activation, valid=valid is not None,
@@ -192,7 +194,7 @@ def _row_split(x) -> MeshAxes | None:
     """The mesh axes that split the rows of a conv's `[B, S, D]` operand when no non-row axis splits it
     and no unreduced partial sum enters the nonlinear conv, combining Explicit types with Auto layout on
     mixed meshes (rows 18819, 18980)."""
-    automatic = set(automatic_axes())
+    automatic = set(split_axes(x))
     if not automatic:
         return None
     placed = explicit_placement(jax.typeof(x))
@@ -2168,11 +2170,10 @@ class GatedDeltaNet(nn.Module):
         if self.householders == 1:
             rows, keys, values = (self._split_heads(part, width) for part, width in
                                   zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
-            ported = (S > 1 and not steps_tokens
-                      and kernel_routed(rows, keys, values, g, beta))
+            ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g)
             if admitted is not None:
                 # Its pieces' conv rounds for the kernel that takes them; its rows' as a decode's.
-                ported = pieces_routed(admitted, rows, keys, values, g, beta)
+                ported = pieces_routed(admitted, rows, keys, values, g)
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
         # The chunked op forms the gates from their pre-activations and, where the layer has made its

@@ -1019,11 +1019,10 @@ class TorchLayout(Layout):
         """The logical axes `names` gives `name` at rank `ndim`, or None."""
         return next((axes for held, axes in self.names if held == name and len(axes) == ndim), None)
 
-    def _axes(self, path, ndim: int) -> LogicalAxes | None:
-        """The axes the name table gives the leaf's torch name, else `Layout`'s."""
+    def _named(self, path, ndim: int) -> LogicalAxes | None:
+        """The axes the name table gives the leaf's torch name."""
         names = parameter_path(path)
-        axes = self.axes(names[-1], ndim) if names else None
-        return super()._axes(path, ndim) if axes is None else axes
+        return self.axes(names[-1], ndim) if names else None
 
 
 _TRACING = threading.RLock()

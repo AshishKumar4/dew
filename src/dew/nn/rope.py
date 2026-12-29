@@ -422,14 +422,14 @@ def _turned(first, second, cos, sin, *, kernel: bool) -> tuple[jax.Array, jax.Ar
         return written()
 
 
-def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *,
+def rotation_prologue(cos: jax.Array, sin: jax.Array, tokens: int, *,
                       norm: "RowNorm | None" = None, weight: jax.Array | None = None,
                       span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None,
                       after: float | None = None):
     """An attention call's query or key prologue (`dew.nn.attention.scaled_dot_product_attention`'s
-    `query_prologue`, `key_prologue`: a call's query and key prologues) of heads `width` wide:
-    each row normed by `norm` (`dew.nn.norms.RowNorm`, `weight` its stored weight `[width]` beside it, a
-    `Kind.WIDTH` side) where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
+    `query_prologue`, `key_prologue`: a call's query and key prologues): each row normed by
+    `norm` (`dew.nn.norms.RowNorm`, `weight` its stored weight `[width]` beside it, a `Kind.WIDTH` side)
+    where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
     inside the rotation), then times `after` in the operand's dtype where given (a latent attention's
     YaRN scale on its rotated query), at the angles `cos` and `sin` (`[S, P]` or `[B, S, P]`, one a pair,
     a sequence of one broadcast over the call's `tokens`), its sides `[B or 1, tokens, 1, P]` (`Kind.OUTPUT`,

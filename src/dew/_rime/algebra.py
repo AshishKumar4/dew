@@ -774,9 +774,6 @@ class TypedJobBuilder:
     def handle_of(self, node: AlgebraNode) -> int | None:
         return self._node_ids.get(node)
 
-    def has_pending(self) -> bool:
-        return bool(self._nodes or self._seeds or self._roots)
-
     def take_delta(
         self,
     ) -> tuple[list[TypedNodeEntry], list[TypedSeedEntry], list[tuple[str, int]]]:

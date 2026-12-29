@@ -339,14 +339,14 @@ def usage_of(rows: Sequence[Encoded]) -> Usage:
 def _head_changes(first: Mapping[str, object], other: Mapping[str, object]) -> list[str]:
     """What `other`, a head's record (`Head.record`), changes of the task `first`'s head computes, by name:
     its class (`head`), or a field that says what it computes or in what numbers
-    (`registry.computing_differences`, `_records.NUMBERS` kept), as `head.<field>`; dropout or an attention
+    (`_computing.computing_differences`, `_records.NUMBERS` kept), as `head.<field>`; dropout or an attention
     kernel (`head.RUNS`) are how a run trained it."""
     if first.get("class") != other.get("class"):
         return ["head"]
-    from dew import registry
+    from dew import _computing, registry
 
     stated = [_records.record(record.get("fields") or {}, "head.fields") for record in (first, other)]
-    return [f"head.{name}" for name in registry.computing_differences(
+    return [f"head.{name}" for name in _computing.computing_differences(
         registry.imported(str(first["class"])), *stated, kept=(_records.NUMBERS,))]
 
 def _processor_identity(settings: "DecideSettings") -> tuple[Mapping[str, str], str, bool] | None:

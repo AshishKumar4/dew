@@ -13,7 +13,8 @@ reads that form as it is (`StackView.staged`).
 Invariants:
 - Where it lies. The objective says where each run lies and how it stacks (`Objective.stage_sites`,
   its models' `StagedStacks`): a decoder's run its stages repeat (`split_stages`), a stack of like
-  blocks' (`block_sites`). Nothing else changes form: embeddings, a head and the layers before and
+  blocks' (`block_sites`), a nested frozen model's below its root (`DecoderBank.root`: a distillation's
+  teacher). Nothing else changes form: embeddings, a head and the layers before and
   after the run stay as the layout lays them.
 - One form in memory, one on disk. A state the trainer builds, restores or is given holds every run
   stacked by stage, and a checkpoint holds every layer as `layers_N`, the tree every other reader (an
@@ -70,7 +71,8 @@ if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
     from dew.data.dataset import DataPartition
     from dew.distributed.placement import Layout
-    from dew.nn.backbones.decoder_stack import DecoderBank, RowCut, RowStack
+    from dew.nn.backbones.decoder_stack import DecoderBank
+    from dew.nn.backbones.stack_view import RowCut, RowStack
     from dew.nn.sharding import Schedule
     from dew.objectives.base import Objective
     from dew.state import TrainState
@@ -94,14 +96,14 @@ def _walked(tree, sites: Sequence[DecoderBank], convert: Callable[[DecoderBank, 
     """`tree` with every mapping that holds a site's run converted by `convert(site, where, node)`: a
     variables tree's collection's subtree at the site's namespace, and a mirror's of the parameters
     (an optimizer's moment, an accumulated gradient) whose root is the first mapping its containers
-    reach. `path` is the node's keys from that first mapping. Every other mapping keeps its own kind
-    (an optimizer's record that is a mapping of its own, a `FrozenDict`), rebuilt from its pytree
-    definition, as the step that reads it takes it."""
+    reach (`DecoderBank.lies`). `path` is the node's keys from that first mapping. Every other mapping keeps
+    its own kind (an optimizer's record that is a mapping of its own, a `FrozenDict`), rebuilt from its
+    pytree definition, as the step that reads it takes it."""
     if not isinstance(tree, Mapping):
         return jax.tree.map(lambda node: _walked(node, sites, convert) if isinstance(node, Mapping) else node,
                             tree, is_leaf=lambda node: isinstance(node, Mapping))
     for site in sites:
-        if site.namespace in (path, path[1:]) and site.view.holds(tree):
+        if site.lies(path) and site.view.holds(tree):
             return convert(site, "/".join(path), tree)
     children, definition = jax.tree_util.tree_flatten_with_path(tree, is_leaf=lambda node: node is not tree)
     if definition.num_leaves == 1 and children[0][1] is tree:
@@ -212,12 +214,17 @@ class HeldForm:
 
     def holds(self, variables: Mapping) -> bool:
         """Whether `variables` hold their runs stacked by stage: a run's subtree, where `_walked` finds it
-        (at its site's namespace, in a collection or at the root), holding its stages. Read by the keys on
-        the way to each site alone: a 40-layer run's variables walked whole and rebuilt took its cold start
-        4 s."""
-        roots = (variables, *variables.values())
-        return any('stages' in node for root in roots for site in self.sites
-                   if isinstance(node := at_path(root, site.namespace), Mapping) and site.view.holds(node))
+        (`DecoderBank.lies`: at its site's namespace, in a collection below its root or at the root), holding
+        its stages. Read by the keys on the way to each site alone: a 40-layer run's variables walked whole
+        and rebuilt took its cold start 4 s."""
+        for site in self.sites:
+            below = at_path(variables, site.root)
+            trees = (below, *below.values()) if isinstance(below, Mapping) else ()
+            nodes = (at_path(tree, site.namespace) for tree in trees)
+            if any(isinstance(node, Mapping) and "stages" in node and site.view.holds(node)
+                   for node in nodes):
+                return True
+        return False
 
     @overload
     @staticmethod
@@ -399,9 +406,11 @@ class StageLocal(HeldForm):
                           "its state keeps every layer whole on every stage", type(objective).__name__,
                           stages)
             return plain
-        # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
-        # every collection, which the pipeline restacks as it would any stored layers; so does a looped
-        # block whose passes read it gathered by layer (`DecoderBank.gathered`).
+        # A run a collection holds in part (a stack frozen by layer index or by leaf, a teacher's beside
+        # leaves of it its student shares) stays on its stored layers in every collection, which the pipeline
+        # restacks as it would any stored layers; so does a looped block whose passes read it gathered by
+        # layer (`DecoderBank.gathered`). One no collection holds (a teacher's its student shares whole) is
+        # none of this state's.
         from dew.inference.banks import in_namespace
 
         gather = (gathering_planned(objective, shapes, mesh, layout=layout)
@@ -410,12 +419,13 @@ class StageLocal(HeldForm):
                     and objective.ema.select is not everything else None)
         sites = []
         for site in declared:
-            if site.gathered or (gather is not None and site.namespace == gather.root):
+            if site.gathered or (gather is not None and (site.root, site.namespace) == ((), gather.root)):
                 continue
-            if any(site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values()):
+            held = in_namespace(at_path(shapes, site.root) or {}, site.namespace).values()
+            if any(map(site.view.splits, held)) or not any(map(site.view.holds, held)):
                 continue
             if selected is not None:
-                view = site.view.mirrored(in_namespace(selected, site.namespace))
+                view = site.view.mirrored(in_namespace(at_path(selected, site.root) or {}, site.namespace))
                 if view is None:
                     continue
                 site = dataclasses.replace(site, view=view)
@@ -446,7 +456,20 @@ class StageLocal(HeldForm):
     def received(self, objective, state: TrainState) -> TrainState:
         """`state`, one a run handed on (`fit`'s), read as this run's step starts from it: a run stacked
         by stage over another count, or by a run where this one keeps every layer whole, back on its
-        stored layers (`objective`'s stage sites at the count it holds, one stage's included), every mirror
+        stored layers (`_unstacked_from`), and, where this run's stages stack them, a frozen model's banked by
+        run (a one-stage scan's, a host layout's) back on its layers too, as a pipeline reads none (row 20966:
+        a distillation's teacher)."""
+        from dew.inference.banks import spread
+        from dew.nn.backbones.layer_names import holds_banks
+
+        state = self._unstacked_from(objective, state)
+        if self.stages > 1 and holds_banks(state.variables):
+            state = dataclasses.replace(state, variables=spread(state.variables))
+        return state
+
+    def _unstacked_from(self, objective, state: TrainState) -> TrainState:
+        """`state` with each run its donor stacked by stage otherwise than this run does back on its stored
+        layers (`objective`'s stage sites at the count it holds, one stage's included), every mirror
         alike. The destination's logical rows apply regardless of where a donor snapshot lies. A state that
         carries the form it is held in (`TrainState.form`) is unstacked by that form, its donor's
         (`HeldForm.unstacked`), each layer whole and its tables as the donor held them, which `supplied` then

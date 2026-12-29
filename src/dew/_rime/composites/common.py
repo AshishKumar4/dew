@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import types
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
@@ -382,6 +382,13 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     return _emitted(name, decomposition, products_work, args, attrs)
 
 
+def _emit_inlined[T](name: str, decomposition: Callable[..., T], inlined: Callable[..., T], *args: jax.Array,
+                     **attrs: AttrInput) -> T:
+    """`_emit`, whose value XLA runs as `inlined` computes it where Rime leaves a CUDA launch to it: the
+    decomposition's, in fewer launches. The decomposition stays what every derivative is of."""
+    return _emitted(name, decomposition, products_work, args, attrs, inlined=inlined)
+
+
 def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule, *args: jax.Array,
                      **attrs: AttrInput) -> T:
     """`_emit`, its launch's work as `work` states it (`Work`): a composite whose decomposition's products
@@ -391,8 +398,8 @@ def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule,
 
 
 def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
-                attrs: Mapping[str, AttrInput]) -> T:
-    """`_emit_working`'s composite."""
+                attrs: Mapping[str, AttrInput], *, inlined: Callable[..., T] | None = None) -> T:
+    """`_emit_working`'s composite, or `_emit_inlined`'s."""
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
@@ -423,7 +430,6 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
-    composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
 
     # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
     def meaning(*operands: jax.Array) -> T:
@@ -442,6 +448,8 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         dims = _launch_dims(plan)
         stated = {**({} if dims is None else {OUTPUT_DIMS: dims}),
                   **_stated_work(work, decomposition, clean, args)}
+    composite = lax.composite(decomposition if sm is None or inlined is None else inlined, name=name,
+                              version=COMPOSITE_VERSION)
 
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every
@@ -568,12 +576,11 @@ def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:
     return not any(math.prod(leaf.shape) for leaf in jax.tree.leaves(made))
 
 
-def _take_optional(
-    operands: tuple[jax.Array, ...], start: int, *present: bool,
-) -> tuple[tuple[jax.Array | None, ...], int]:
-    """Pull optional positional operands in order starting at `start`."""
+def _take_optional[T](operands: Sequence[T], start: int, *present: bool) -> tuple[tuple[T | None, ...], int]:
+    """Pull optional positional operands (or anything laid as they are: their flags) in order starting at
+    `start`."""
     cursor = start
-    taken: list[jax.Array | None] = []
+    taken: list[T | None] = []
     for is_present in present:
         if is_present:
             taken.append(operands[cursor])
@@ -626,11 +633,6 @@ def _logistic_f32(x: jax.Array) -> jax.Array:
 
 def _silu_f32(x: jax.Array) -> jax.Array:
     return x * _logistic_f32(x)
-
-
-def _gelu_tanh_f32(x: jax.Array) -> jax.Array:
-    k = jnp.float32(math.sqrt(2.0 / math.pi))
-    return jnp.float32(0.5) * x * (jnp.float32(1.0) + jnp.tanh(k * (x + jnp.float32(0.044715) * x * x * x)))
 
 
 _IO_DTYPE_TAGS: dict[jnp.dtype, str] = {

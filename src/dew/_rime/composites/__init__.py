@@ -82,9 +82,7 @@ from .rows import (
     mixed_sources,
     packed_bits,
     packed_slot_bits,
-    reduction,
     router,
-    row_chain,
     row_map,
     row_norm_bwd,
     row_norm_fwd,
@@ -98,7 +96,9 @@ from .walks import (
     selective_scan,
     selective_scan_bwd,
     wkv4,
+    wkv4_ages,
     wkv4_bwd,
+    wkv4_carry,
     wkv4_meaning,
 )
 
@@ -164,9 +164,7 @@ __all__ = [
     "recurrence_chunk_wu_bwd",
     "recurrence_step",
     "recurrence_step_staged",
-    "reduction",
     "router",
-    "row_chain",
     "row_map",
     "row_norm_bwd",
     "row_norm_fwd",
@@ -181,6 +179,8 @@ __all__ = [
     "top_k_mask",
     "verdict",
     "wkv4",
+    "wkv4_ages",
     "wkv4_bwd",
+    "wkv4_carry",
     "wkv4_meaning",
 ]
