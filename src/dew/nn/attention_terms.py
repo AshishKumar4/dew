@@ -136,7 +136,7 @@ class RelativeTerms:
         """The band about each query (`relative_band`)."""
         return relative_band(self.states, self.bank, jnp.atleast_2d(self.query_slots))
 
-    def placed(self, queries, keys) -> "RelativeTerms":
+    def placed(self, queries, keys) -> RelativeTerms:
         """Its queries' states and slots placed by `queries` and its keys' slots by `keys`
         (`attention_parallel.PlacedBias`), of its own kind; its bank holds no position."""
         return dataclasses.replace(
