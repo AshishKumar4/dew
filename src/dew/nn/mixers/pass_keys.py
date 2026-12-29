@@ -19,6 +19,7 @@ from dew.nn.attention_masks import KeyBits, visibility_mask, whole_beside
 from dew.nn.documents import CrossDocuments, document_begins, document_ids, document_mask
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
 from dew.nn.mixer_base import PassKV
+from dew.nn.sharding import placed_alike
 from dew.nn.visibility import window_sides
 
 if TYPE_CHECKING:
@@ -160,7 +161,10 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
     counts = None if held is None else counted(held)
     low = (begins if window is None else jnp.maximum(
         begins, _back(counts, window_sides(causal=True, sliding_window=window)[0], index)))
-    near, end = jnp.maximum(low, _back(counts, width, index)), jnp.broadcast_to(index + 1, (rows, queries))
+    # Each query's bounds placed alike, as its counts lie (a split row's share each, `placed_alike`), so
+    # its runs stack where an Explicit axis splits the sequence.
+    low, near, end = placed_alike([low, jnp.maximum(low, _back(counts, width, index)),
+                                   jnp.broadcast_to(index + 1, (rows, queries))])
     if runs is None:
         both = jnp.stack([jnp.stack([low, end], -1), jnp.stack([near + first, end + first], -1)], -2)
     else:
