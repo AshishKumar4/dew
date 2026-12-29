@@ -991,6 +991,8 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     own rows (row 21146: the meaning placed its operands again and scanned every row)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
+    from jax.core import ShapedArray
+
     from dew.nn.kernels import generation
     from dew.nn.kernels.rwkv4 import wkv4
     from dew.nn.programs import equations
@@ -1009,7 +1011,7 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     scans = [eqn for eqn in equations(closed.jaxpr) if eqn.primitive.name == "scan"]
     carried = {aval.shape[0] for eqn in scans
                for aval in eqn.params["jaxpr"].in_avals[eqn.params["num_consts"]:][:eqn.params["num_carry"]]
-               if isinstance(aval, jax.core.ShapedArray)}
+               if isinstance(aval, ShapedArray)}
     assert scans and carried == {rows // 2}, carried
 
 
@@ -1086,16 +1088,21 @@ def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(spli
 
     mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
 
+    off = split[0] == "B"
+
     def placed(*shape, split=False, dtype=jnp.bfloat16):
-        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+        # Off any mesh, the operands B's split leaves whole carry no mesh, so B alone names it.
+        sharding = NamedSharding(mesh, P("parts")) if split else None if off else NamedSharding(mesh, P())
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
+
+    def ambient():
+        return contextlib.nullcontext() if off else jax.set_mesh(mesh)
 
     rows, length, channels, states = 4, 64, 256, 16
     starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
     operands = (placed(rows, length, channels, split=split == "inputs"), placed(rows, length, channels),
-                placed(channels, states, dtype=jnp.float32),
-                placed(rows, length, states, split=split[0] == "B"), placed(rows, length, states),
-                placed(channels, dtype=jnp.float32))
-    ambient = jax.set_mesh(mesh) if split[0] != "B" else contextlib.nullcontext()
+                placed(channels, states, dtype=jnp.float32), placed(rows, length, states, split=off),
+                placed(rows, length, states), placed(channels, dtype=jnp.float32))
 
     def walk(starts, *operands):
         return recurrence_selective.selective_scan(*operands, None, starts, portable=portable)
@@ -1103,13 +1110,13 @@ def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(spli
     tangent = _paired_tangent(walk, len(operands))
 
     def typed(route: str) -> list[tuple]:
-        with ambient, generation.assumed("sm90"), generation.chosen(selective_scan=route):
+        with ambient(), generation.assumed("sm90"), generation.chosen(selective_scan=route):
             infos = jax.tree.leaves([jax.jit(walk).trace(starts, *operands).out_info,
                                      jax.jit(tangent).trace(starts, *operands, *operands).out_info])
         return [spec_partitions(info.sharding.spec, len(info.shape)) for info in infos]
 
     assert typed("rime") == typed("xla")
-    with ambient, generation.assumed("sm90"), generation.chosen(selective_scan="rime"):
+    with ambient(), generation.assumed("sm90"), generation.chosen(selective_scan="rime"):
         lowered = jax.jit(walk).trace(starts, *operands).lower()
     call, = [each for each in kernel_calls(lowered) if each.kind == "rime" and each.name == "selective_scan"]
     assert call.operands[0] == (rows // 2, length, channels), call.operands
