@@ -1576,21 +1576,27 @@ def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding
     return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*padded))
 
 
+def merged_partitions(entries: Sequence[tuple[tuple[str, ...], ...]],
+                      whole: Collection[int] = ()) -> jax.sharding.PartitionSpec:
+    """Merge per-operand per-dimension Explicit axis tuples under JAX's broadcasting sharding rule:
+    a dimension with one distinct non-empty axis tuple keeps it (unless in `whole` beside replicated
+    operands), while conflicting splits or duplicate axes across dimensions stay replicated (`None`)."""
+    common: list[tuple[str, ...]] = []
+    used: set[str] = set()
+    for dimension, held in enumerate(zip(*entries, strict=True)):
+        splits = {axes for axes in held if axes}
+        alike = len(set(held)) == 1 or (dimension not in whole and len(splits) == 1)
+        axes = next(iter(splits)) if alike and splits else ()
+        common.append(() if used & set(axes) else axes)
+        used |= set(common[-1])
+    return jax.sharding.PartitionSpec(
+        *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common))
+
+
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
                  broadcast: bool = False) -> list[jax.Array]:
-    """`operands`, of one shape but along the dimensions `whole` names, each placed at one Explicit placement
-    where Explicit axes place them apart, as JAX places an elementwise operation's result from its operands'
-    (`lax.broadcasting_sharding_rule`): each dimension split as every operand splitting it splits it, so a
-    replicated operand beside a split one is cut to each device's share of it without a collective, and
-    whole where they split it apart, or, a dimension of `whole`, where any places it otherwise; a mesh axis
-    on the first such dimension alone. Each reshard's transpose places its cotangent back as its operand
-    was. An operand on another mesh (an Auto mesh's array beside an Explicit mesh's, whose entries read as
-    replicated) is resharded onto the Explicit one at its entries, so the operation meets one mesh. Operands
-    no Explicit axis places, placed alike already, or among them one that holds a sum still to take
-    (`holds_sum`, which JAX's own rules place), as they are. With `broadcast`, first take the common shape
-    only when an Explicit axis splits an operand. Without a split the callers' arithmetic broadcasts at
-    their first shared operation (M-JS-310: broadcasting a decay before its exponential cost most of a
-    log-linear step)."""
+    """`operands`, of one shape but along `whole`, each placed at one Explicit placement under JAX's
+    elementwise broadcasting rule (`merged_partitions`), resharding only where placements or meshes differ."""
     avals = [jax.typeof(x) for x in operands]
     placed = [explicit_placement(aval) for aval in avals]
     if all(each is None for each in placed) or any(_holds_sum(each) for each in placed):
@@ -1611,17 +1617,9 @@ def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
     foreign = [not (own := aval.sharding.mesh).empty and own != mesh for aval in avals]
     if len(set(entries)) == 1 and not any(foreign):
         return list(operands)
-    common: list[tuple[str, ...]] = []
-    used: set[str] = set()
-    for dimension, held in enumerate(zip(*entries, strict=True)):
-        splits = {axes for axes in held if axes}
-        alike = len(set(held)) == 1 or (dimension not in whole and len(splits) == 1)
-        axes = next(iter(splits)) if alike and splits else ()
-        common.append(() if used & set(axes) else axes)
-        used |= set(common[-1])
-    target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
-        *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common)))
-    shared = tuple(common)
+    spec = merged_partitions(entries, whole)
+    target = jax.sharding.NamedSharding(mesh, spec)
+    shared = tuple(mesh_axes(entry) for entry in spec_partitions(spec, ndim))
     return [x if entry == shared and not moved else jax.sharding.reshard(x, target)
             for x, entry, moved in zip(operands, entries, foreign, strict=True)]
 
@@ -2014,33 +2012,32 @@ def vmapped_axes() -> frozenset[str]:
 
 
 def automatic_axes() -> tuple[str, ...]:
-    """The axes of the context's mesh larger than one device that neither a
-    `shard_map` nor an enclosing Explicit `vmap` holds: those over which XLA's
-    partitioner, not a kernel, would split an operand (row 19016)."""
+    """Non-manual mesh axes larger than one device outside any enclosing Explicit `vmap` (row 19016)."""
     mesh = jax.sharding.get_abstract_mesh()
     newly = _newly_manual_axes(mesh)
     return tuple(name for name in mesh.axis_names if mesh.shape[name] > 1 and name in newly)
 
 
+def split_axes(*operands) -> tuple[str, ...]:
+    """Automatic axes (`> 1` device) plus any non-manual Explicit axis in `operands`' types."""
+    axes = list(automatic_axes())
+    for operand in jax.tree.leaves(operands):
+        if (placed := explicit_spec(operand)) is not None:
+            axes.extend(name for name in spec_axes(placed.spec)
+                        if name in placed.mesh.explicit_axes and name not in placed.mesh.manual_axes
+                        and name not in axes)
+    return tuple(axes)
+
+
 def launched_whole(*operands) -> bool:
-    """Whether a kernel launched on `operands` (arrays or pytrees of them) reads each whole on every device
-    that runs it, as a launch with no partitioning rule does: no mesh axis the context leaves automatic
-    splits them (`automatic_axes`), and no operand is split across devices by its own type (an
-    Explicit axis of more than one device, `explicit_spec`; a traced one's Auto axes of more than
-    one device, which its type leaves out of its spec) or, a concrete array, by its sharding.
-    A launch on operands placed so would have XLA gather each whole to every device: a resident window's
-    planes, split by their columns across processes (`quantization._resident_window`), lost their
-    residency on its Mosaic route, or were refused where no process holds them whole (row 13724); XLA's
-    own product partitions them."""
+    """Whether `operands` have no `automatic_axes`, no Explicit axis in type (`explicit_spec`, even size 1),
+    no traced Auto axis `> 1`, and no non-replicated concrete sharding."""
     if automatic_axes():
         return False
     for operand in jax.tree.leaves(operands):
-        placed = explicit_spec(operand)
-        if placed is not None and not placed.is_fully_replicated:
+        if explicit_spec(operand) is not None:
             return False
         if isinstance(operand, Tracer):
-            # A jitted argument placed over Auto axes outside the mesh's context: its type keeps the mesh and
-            # leaves the Auto axes out of its spec, so any of more than one device may split it.
             mesh = jax.typeof(operand).sharding.mesh
             if any(mesh.shape[name] > 1 for name in mesh.auto_axes):
                 return False
