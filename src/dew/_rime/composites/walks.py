@@ -352,7 +352,7 @@ def _walked_alike(*operands: tuple[jax.Array, tuple[str | None, ...]]) -> list[j
         return [x for x, _ in operands]
     stood = [spec_partitions(each.spec, x.ndim) if each is not None else (None,) * x.ndim
              for (x, _), each in zip(operands, placed, strict=True)]
-    walk: dict[str, MeshAxes] = {}
+    walk: dict[str | None, MeshAxes] = {}
     for dimension in ("rows", "channels"):
         splits = {axes for (_, dimensions), entries in zip(operands, stood, strict=True)
                   for named, entry in zip(dimensions, entries, strict=True)
