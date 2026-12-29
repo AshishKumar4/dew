@@ -1407,6 +1407,37 @@ def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dty
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
 
 
+def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
+    """A bf16 step write gate with a skip, its forward and gradient compiled for an H100
+    (`kernel_compile.lowered_for`), read at the launches XLA makes of Rime's recurrence composites: its
+    backward emits its values' gradient `dV_new` fp32 (`bwd_dq_dh`'s `wide`), which the skip's adds to before
+    it rounds, no fallback to the portable math among them."""
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
+
+    (given,) = draw(WHOLE, packed=False, seed=0, value_width=16)
+    given = dataclasses.replace(given, **{name: jnp.asarray(getattr(given, name), jnp.bfloat16)
+                                          for name in ('query', 'key', 'value')})
+    shaped = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (given, cotangents(given, 0)))
+
+    def launch(operation):
+        name = rime_launch(operation)
+        if name != "rime.recurrence_chunk_bwd_dq_dh":
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+        return typed(operation.results), "wide" in attrs and ir.BoolAttr(attrs["wide"]).value
+
+    with generation.routes() as found:
+        launches = reached_operations(lowered_for(jax.jit(with_gradients(
+            lambda given: chunk(WHOLE, given, chunk_size=CHUNK))), shaped, "sm90"), launch)
+    assert {route.kernel for route in found if route.choice in ("ssd", "gated_delta_rule")} == {"rime"}, found
+    backward = [results for results, wide in launches if wide]
+    assert backward and all(results[2][1] == "f32" for results in backward), launches
+
+
 def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
     zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)
