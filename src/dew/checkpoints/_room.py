@@ -77,7 +77,7 @@ def need(tree) -> int:
 def need_here(tree) -> int:
     """The bytes a local save of `tree` writes on this process's disk: of each array, every index this
     process's devices hold, once."""
-    return sum(sum(data.nbytes for _, data in unique_shards(leaf, replica_id=None))
+    return sum(sum(shard.nbytes for _, shard in unique_shards(leaf, replica_id=None))
                for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.Array))
 
 

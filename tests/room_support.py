@@ -4,8 +4,10 @@ they write, the save's failure an `OSError` of no space or a store's error that 
 
 from __future__ import annotations
 
+import contextlib
 import errno
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import orbax.checkpoint as ocp
@@ -175,3 +177,32 @@ class Quoted(Checkpoints):
             self.refused.append(self._saving)
             raise self.failure(self._saving)
         super()._submit(persistent, step, payloads, scores, custom, held_apart)
+
+
+@contextlib.contextmanager
+def local_commits(root: str, meets: dict[int, Callable[[], None]]) -> Iterator[None]:
+    """A process's local save under `root` of each step in `meets` calls what it names there with its arrays
+    written and its commit not: a disk that has no room left for the step raises, a kill ends the process."""
+    finalize = ocp.PyTreeCheckpointHandler.finalize
+
+    def met(self: ocp.PyTreeCheckpointHandler, directory: epath.Path) -> None:
+        for step, meet in meets.items():
+            if str(directory).startswith(f"{root}/{step}."):
+                meet()
+        finalize(self, directory)
+
+    ocp.PyTreeCheckpointHandler.finalize = met
+    try:
+        yield
+    finally:
+        ocp.PyTreeCheckpointHandler.finalize = finalize
+
+
+def relabelled(step: Path, *, save: str, later: int = 0) -> None:
+    """The local step at `step` as another save's, `save` its id, `later` places past its own among the
+    pool's local saves."""
+    header = step / "_CHECKPOINT_METADATA"
+    written = json.loads(header.read_text())
+    custom = written["custom_metadata"]
+    custom.update(save=save, order=custom.get("order", 0) + later)
+    header.write_text(json.dumps(written))

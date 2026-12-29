@@ -137,13 +137,7 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
-from dew.training._written import (
-    read_taken,
-    reported_outcome,
-    saved_checkpoint,
-    saved_programs,
-    saves_landed,
-)
+from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs, saves_landed
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held

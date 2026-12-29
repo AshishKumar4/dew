@@ -602,29 +602,8 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
     return observed
 
 
-@contextlib.contextmanager
-def local_commits(checkpoints, meets: dict[int, Callable[[], None]]) -> Iterator[None]:
-    """This process's local save of each step in `meets` calls what it names there with its arrays written and
-    its commit not: a disk that has no room left for the step raises, a kill ends the process."""
-    import orbax.checkpoint as ocp
-
-    finalize = ocp.PyTreeCheckpointHandler.finalize
-
-    def met(handler, path):
-        for step, meet in meets.items():
-            if str(path).startswith(f"{checkpoints.local_path}/{step}."):
-                meet()
-        finalize(handler, path)
-
-    ocp.PyTreeCheckpointHandler.finalize = met
-    try:
-        yield
-    finally:
-        ocp.PyTreeCheckpointHandler.finalize = finalize
-
-
 def mode_fit(args) -> dict:
-    from room_support import nospace
+    from room_support import local_commits, nospace
 
     from dew.checkpoints import PlaneCodec
 
@@ -690,7 +669,7 @@ def mode_fit(args) -> dict:
     if args.killed_local is not None:
         meets[args.killed_local] = lambda: os._exit(9)
     try:
-        with local_commits(checkpoints, meets) if meets else contextlib.nullcontext():
+        with local_commits(checkpoints.local_path, meets) if meets else contextlib.nullcontext():
             state = trainer.fit(Loader(open_train, val=open_validation if args.exit_in_evaluation else None,
                                        batch=BATCH, records=args.records),
                                 steps=args.steps, log_every=1, checkpoint_every=args.save_every,

@@ -15,7 +15,7 @@ import optax
 import pytest
 from affine_run import BATCH, Counting, Regression
 from orbax.checkpoint._src.path import atomicity, atomicity_defaults
-from process_support import run_pool
+from process_support import run_pool, run_pools
 from recording import RecordingTracker
 from room_support import (
     Landing,
@@ -28,6 +28,14 @@ from room_support import (
     scheduled,
     uncommitted,
     wrapped,
+)
+from test_multiprocess import (
+    LOCAL_EVERY,
+    STEPS,
+    assert_identical_parameters,
+    committed_steps,
+    dumped_params,
+    local_flags,
 )
 
 from dew.checkpoints import Checkpoints, Keep
@@ -406,6 +414,31 @@ def test_a_save_one_process_alone_finds_no_room_for_ends_on_every_process_at_onc
         assert (report["skipped"], report["committed"], report["steps"]) == ([1, 3, 4, 5], [2, 6], 6), reports
         assert report["left"] == 0, reports
     assert [report["reported"] for report in reports] == [[1, 3, 4, 5], []]
+
+
+@pytest.mark.distributed
+def test_a_pool_keeps_the_newest_local_step_it_can_read_where_one_disk_skipped_its_copy(tmp_path):
+    """A pool whose data-parallel replicas each hold every shard, the last process's disk short of room for
+    local step four and every process killed as it writes the next, step six, with no persistent step yet: the
+    one copy of step four outlives the write of step six, step two giving way on both disks, and the pool
+    resumes from it, the process that skipped its copy reading the replica's, onto the result of a run
+    nothing stopped."""
+    full, killed = 2 * LOCAL_EVERY, 3 * LOCAL_EVERY
+    flags = local_flags(tmp_path / "run", save_every=STEPS)
+    with pytest.raises(AssertionError):
+        run_pool("fit", tmp_path / "killed", 2, full_local=full, killed_local=killed, **flags)
+    disks = [tmp_path / "run" / "local" / f"process{index}" for index in range(2)]
+    assert [committed_steps(disk) for disk in disks] == [[full], []]
+    assert any((disk / f"{killed}.orbax-checkpoint-tmp").exists() for disk in disks)
+    whole, resumed = run_pools(
+        ("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run", save_every=STEPS)),
+        ("fit", tmp_path / "resumed", 2, flags))
+    for index, report in enumerate(resumed):
+        assert report["restored_step"] == full
+        assert report["restored_from"] == str(disks[0]) + (" (a replica)" if index else "")
+        assert report["step"] == STEPS and report["dataset_state"] == whole[index]["dataset_state"]
+        assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
+                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
 @pytest.mark.distributed
