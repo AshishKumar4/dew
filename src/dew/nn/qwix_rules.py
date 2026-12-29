@@ -6,7 +6,6 @@ products, an entry fact (`qwix_entry`). Reads Qwix only where some code imported
 
 from __future__ import annotations
 
-import contextvars
 import dataclasses
 import sys
 from collections.abc import Hashable

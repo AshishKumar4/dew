@@ -5,7 +5,6 @@ counted (`derivations.spans`)."""
 
 import collections
 import contextlib
-import functools
 from collections.abc import Callable
 
 import jax
@@ -253,13 +252,15 @@ def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_c
         def __call__(self, x):
             return Leaf(self.traced, name="leaf")(x)
 
-    def applied(x, traced=False):
-        return Child(traced).apply({}, x)
+    def applied(x):
+        return Child(False).apply({}, x)
+
+    def told(x):
+        return Child(True).apply({}, x)
 
     body = derivatives.declared_derivative(
-        Protected(), applied, lambda x: (applied(x, traced=True), None),
-        lambda saved, cotangent: (applied(cotangent),)) if differentiated else functools.partial(
-            applied, traced=True)
+        Protected(), applied, lambda x: (told(x), None),
+        lambda saved, cotangent: (applied(cotangent),)) if differentiated else told
     span = derivatives.marked(Algebra(), body)
 
     class Named(nn.Module):
@@ -512,6 +513,9 @@ def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whi
         def __call__(self, cotangent):
             return Apply(name="apply")(pulled[0], cotangent)
 
+    # Made outside every module: applied afresh within the model's call, a tree of its own.
+    elsewhere = Elsewhere()
+
     class Caller(nn.Module):
         @nn.compact
         def __call__(self, span, x):
@@ -533,10 +537,10 @@ def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whi
             out = self.caller(span, x)
             ones = jnp.ones_like(out)
             if elsewhere_first:
-                elsewhere = Elsewhere().apply({}, ones)
-                return out, elsewhere, self.here(pulled[0], ones)
+                there = elsewhere.apply({}, ones)
+                return out, there, self.here(pulled[0], ones)
             here = self.here(pulled[0], ones)
-            return out, Elsewhere().apply({}, ones), here
+            return out, elsewhere.apply({}, ones), here
 
     rule = qwix.QtRule(module_path="caller", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))

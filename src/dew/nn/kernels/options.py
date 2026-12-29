@@ -1895,7 +1895,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`: the traced values a model's layers
     read from its own call, `_cache.traced_ambient`, among them; and of JAX's trace context, Dew's contexts so
-    read, `_cache.FACT_STATES`): its holding asks each fact again where it is taken. A Rime
+    read, `_cache.FACT_STATES`, and those read only as the scope facts answer within, `_cache.SCOPE_STATES`):
+    its holding asks each fact again where it is taken. A Rime
     launch verdict excludes outer parameter storage, serving reach and staging (`OUTSIDE_LAUNCH`)."""
     import decimal
     import os
@@ -1911,8 +1912,10 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     if facts_apart:
-        # Dew's contexts read only as facts (`_cache.FactContext`), which the holding asks where it is taken.
-        traced = tuple(None if at in _cache.FACT_STATES else value for at, value in enumerate(traced))
+        # Dew's contexts read only as facts (`_cache.FactContext`) or as their scope, which the holding asks
+        # where it is taken.
+        apart_states = _cache.FACT_STATES | _cache.SCOPE_STATES
+        traced = tuple(None if at in apart_states else value for at, value in enumerate(traced))
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
              | (_cache.OUTSIDE_LAUNCH if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).

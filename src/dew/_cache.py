@@ -568,6 +568,13 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+SCOPE_STATES: set[int] = set()
+"""The places in JAX's trace context of Dew's contexts a trace reads only as the scope facts answer within
+(`dew._facts.scoped_fact`'s: Qwix's, `dew.nn.qwix_rules._scope`), which the key of a trace held with the
+facts it read leaves out as it does `FACT_STATES`: each fact it read is asked again in the scope it is taken
+in, and one reading none holds under any of their values (a span traced within a declared call's held rules,
+taken outside them)."""
+
 
 @traced_fact
 def context_value(label: str):
@@ -601,11 +608,13 @@ class FactContext:
             yield
 
 
-def _context(default_value=None, *, priced: bool = True, portable: bool = True):
+def _context(default_value=None, *, priced: bool = True, portable: bool = True, scoping: bool = False):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
-    registered (`_registered`)."""
+    registered (`_registered`); `scoping`, one read only as the scope facts answer within (`SCOPE_STATES`)."""
     context = jax.make_user_context(default_value)
     _registered(context, priced=priced, portable=portable)
+    if scoping:
+        SCOPE_STATES.add(STATE_INDEX[context])
     return context
 
 
@@ -1428,18 +1437,21 @@ read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): 
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
-QWIX_RULES = _context(None, priced=False)
+QWIX_RULES = _context(None, priced=False, scoping=True)
 """Qwix's rules as a declared derivative's call held them (`dew.nn.qwix_rules.held_rules`: its providers'
 handlers captured, answering at any module): carried with the call to a rule JAX traces past it
 (`captured`: its reverse, once Qwix's interception ended with the call), so the reverse reads the rules its
 call was under, at the modules it runs, through their facts (`qwix_rule`), never a launch's price or name,
-which a refusal or a tuning names it by; registered after `STAGE_SITES` so existing labels never shift."""
+which a refusal or a tuning names it by; read only as the scope those facts answer within
+(`dew.nn.qwix_rules._scope`, `SCOPE_STATES`), so a span reading no rule is held alike within and outside a
+call's held rules; registered after `STAGE_SITES` so existing labels never shift."""
 
-QWIX_AROUND = _context(None, priced=False, portable=False)
+QWIX_AROUND = _context(None, priced=False, portable=False, scoping=True)
 """The providers of Qwix's a declared derivative's rule began within (`dew.nn.qwix_rules.interception_token`):
 its held rules (`QWIX_RULES`) answer while this thread's still are these, a provider entered or left within
-the rule its own; its providers' activations this process's alone (neither priced nor portable); registered
-after `QWIX_RULES` so existing labels never shift."""
+the rule its own; its providers' activations this process's alone (neither priced nor portable), read only
+as the scope Qwix's facts answer within (`SCOPE_STATES`); registered after `QWIX_RULES` so existing labels
+never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
