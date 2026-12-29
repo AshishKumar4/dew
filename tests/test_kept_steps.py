@@ -28,14 +28,14 @@ def ran(tmp_path):
     corpus, starts = token_files(tmp_path), itertools.count()
 
     def run(name, steps, *, rate=1e-2, room=LIMIT, kept="kept", processes=1, accumulation=2, share="0.9",
-            phased=False, diloco=False, afresh=False, failing=None):
+            phased=False, diloco=False, afresh=False, failing=None, sparse=False, slow_keep=False):
         if afresh:
             shutil.rmtree(tmp_path / name)
         return run_pool(
             "run", tmp_path / f"start-{next(starts)}", processes, timeout=300, script=WORKER,
             devices=2 if diloco else 1, run_dir=tmp_path / name, train=corpus.train, val=corpus.val,
             steps=steps, rate=rate, room=room, accumulation=accumulation, phased=phased or None,
-            diloco=diloco or None, failing=failing,
+            diloco=diloco or None, failing=failing, sorted=sparse or None, slow_keep=slow_keep or None,
             environment={"JAX_COMPILATION_CACHE_DIR": str(tmp_path / kept),
                          "JAX_RAISE_PERSISTENT_CACHE_ERRORS": str(failing is not None),
                          "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
@@ -149,12 +149,12 @@ def test_a_run_whose_groups_each_pool_a_window_takes_its_step_when_resumed(ran, 
     assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
 
 
-def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(ran, tmp_path):
+def test_a_run_over_two_phases_takes_each_phases_step_and_one_its_cache_served(ran, tmp_path):
     """A run over two phases of batches of one shape, started afresh: each phase finds the step its own trace
     left, where the two went by one name and the first phase traced again. Where JAX's cache holds the run's
-    executables and its kept steps are gone, the second phase's step, loaded on the thread that plans it as
-    the first phase runs, is none the loop built, and the loop keeps none, as a CPU's serializes without its
-    kernels once loaded: the run resumed in that phase took one whose first call failed (row 19776)."""
+    executables and its kept steps are gone, the second phase's step, loaded from that cache on the thread
+    that plans it as the first phase runs, is kept as one the run built is: the run resumed in that phase
+    takes it, tracing none, and runs it (row 19776: a step kept so failed its first call)."""
     phased = functools.partial(ran, accumulation=1, phased=True)
     phased("built", 4)
     built = checkpointed(tmp_path / "built")
@@ -164,8 +164,17 @@ def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(r
         for held in (tmp_path / "kept").glob(f"dew-{kind}-*"):
             held.unlink()
     phased("loaded", 4)
-    (resumed,) = phased("loaded", 6)
-    assert not resumed["missed"], resumed["missed"]
+    assert_taken(*phased("loaded", 6))
+
+
+def test_a_cpu_step_that_sorts_is_kept_before_it_first_runs_and_its_next_process_takes_it(ran):
+    """A CPU run whose step sorts (a sparse decoder's tokens by expert, `expert_routes.expert_order`), its
+    packaging slower than its first step, keeps the step for its next process, which takes it, tracing and
+    compiling none: the step serializes after its sort ran (JAX 0.12.2.post54; under post53 XLA:CPU refused,
+    "`LessThan` is not serializable", row 20835's review)."""
+    ran("sorted", 2, accumulation=1, sparse=True, slow_keep=True)
+    (resumed,) = ran("sorted", 4, accumulation=1, sparse=True)
+    assert_taken(resumed)
 
 
 def test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written(ran):
@@ -179,9 +188,8 @@ def test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written(ran):
 def test_a_run_with_less_room_resumes_at_the_step_its_search_settled_on_and_searches_again_afresh(ran):
     """A run whose devices had less room than the first to keep a step, so its search took another split or
     recomputed: resumed, it takes the step that search settled on, the one candidate it says it judged, and
-    started afresh it makes its own search, over the memory it finds. Each update is one step's, as a CPU
-    keeps no plan one of whose programs JAX's cache held, and a window's commit is one program at every
-    split."""
+    started afresh it makes its own search, over the memory it finds. Each update is one step's, and a
+    window's commit is one program at every split."""
     whole = functools.partial(ran, accumulation=1)
     (first,) = whole("run", 2)
     short = LIMIT - first["headroom"] - 1

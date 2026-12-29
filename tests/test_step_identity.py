@@ -11,8 +11,9 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from string import Template
-from types import ModuleType
+from types import MethodType, ModuleType
 from uuid import uuid4
 
 import attrs
@@ -23,10 +24,12 @@ import pytest
 from jax.extend import random as extended
 from reader_support import resumed_changes, saved_after_one
 from resumed_support import positioned
+from saved_code import CONFIGURED, MEMBERS, SAVED, Members, mixed, shifting, typed_rows
 
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
-from dew.data.pipeline import Configured, Pipeline
+from dew.data.pipeline import Configured, Pipeline, mix
+from dew.data.plan import PlanChanged
 from dew.data.sources import Memory
 
 READ = Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1)
@@ -369,12 +372,154 @@ class Shifting(grain.MapTransform):
 calling it, and a Grain transform (`abc.ABC`'s) calling it."""
 
 
+KINDS = """Kind = $kind
+"""
+SCHEMA = """import functools
+import typing
+
+from $m0 import Kind
+
+
+class RowSchema:
+    id: Kind
+
+
+class Bare:
+    pass
+
+
+def refusing(format):
+    raise AssertionError("asked for annotations no step reads")
+
+
+class Reached:
+    scale = 1
+    size: int
+
+
+Reached.__annotate__ = refusing
+
+
+def shaped(id: Kind):
+    raise NotImplementedError
+
+
+@functools.wraps(shaped)
+def wrapping(*given):
+    return shaped(*given)
+
+
+wrapping.__annotations__ = {"return": int}
+
+
+class Kinded(type):
+    id: int
+
+
+$then
+"""
+CONVERTING = """import dataclasses
+import inspect
+import typing
+
+from $m1 import Bare, Kinded, Reached, RowSchema, shaped, wrapping
+
+
+@dataclasses.dataclass(frozen=True)
+class Times:
+    by: dict
+
+    def __call__(self, value):
+        return value * self.by["id"]
+
+
+TIMES = Times({"id": 1})
+
+
+def converted(row, hints):
+    return {**row, **{name: hint(row[name]) for name, hint in hints.items()}, "bare": Bare.__name__}
+
+
+def hinted(row):
+    return converted(row, typing.get_type_hints(RowSchema))
+
+
+def held(row):
+    schema = RowSchema
+    return converted(row, schema.__annotations__)
+
+
+def asked(row):
+    return converted(row, getattr(RowSchema, "__annotations__"))
+
+
+def inspected(row):
+    return converted(row, inspect.get_annotations(RowSchema, eval_str=True))
+
+
+def computed(row):
+    return converted(row, getattr(RowSchema, "_".join(("_", "annotations", "_"))))
+
+
+def signed(row):
+    takes = inspect.signature(shaped).parameters
+    return converted(row, {name: each.annotation for name, each in takes.items()})
+
+
+def unwrapped(row):
+    return {**row, "id": inspect.signature(wrapping, follow_wrapped=False).return_annotation(row["id"])}
+
+
+def specified(row):
+    return {**row, "id": inspect.getfullargspec(wrapping).annotations["return"](row["id"])}
+
+
+class Converter(metaclass=Kinded):
+    id: str
+
+    @classmethod
+    def attribute(cls, row):
+        return {**row, "id": cls.__class__.__annotations__["id"](row["id"])}
+
+    @classmethod
+    def call(cls, row):
+        return {**row, "id": typing.get_type_hints(type(cls))["id"](row["id"])}
+
+    def dispatched(self, row):
+        return getattr(self, "".join(("attri", "bute")))(row)
+
+    @classmethod
+    def names(cls, row):
+        return {**row, "id": getattr(getattr(cls, "__class__"), "__annotations__")["id"](row["id"])}
+
+
+def stored(row):
+    return {**row, "fields": len(vars(RowSchema)["__annotations__"])}
+
+
+def scaled(row):
+    scale = Reached.scale * vars(Reached)["scale"] * getattr(Reached, "scale")
+    static = inspect.getattr_static(Reached, "__annotations__", None) is not None
+    return {**row, "id": TIMES(row["id"]) * scale, "static": static}
+"""
+"""A module of the user's whose steps convert a row by the annotations of another module's class (`SCHEMA`),
+each reading them its own way, by a name it computes among them, or by a function's (`signed`) or a
+wrapper's own (`unwrapped`, `specified`), or by its class's own class (`Converter`), the hint an alias a
+third holds (`KINDS`), `then` what the class's module does to it once made; one (`stored`) that reads
+those the class itself holds; and one (`scaled`) reaching a class whose annotations nothing may ask, by a
+lookup that makes none among others, and calling an object no set holds."""
+ASSIGNED = ("RowSchema.__annotations__ = {'id': float}", "RowSchema.__annotations__['id'] = float",
+            "RowSchema.__annotations__.clear()")
+READ_BEFORE = ("typing.get_type_hints(RowSchema), typing.get_type_hints(Bare)",
+               "RowSchema.__annotations__, Bare.__annotations__")
+
+
 @dataclasses.dataclass(frozen=True)
 class Edited:
     """A step of the user's own files, their `sources` each a module a later one may import (`$m0`), its
     blanks as `at` fills them when a run saves; the edits that change what the step computes (`changes`), a
     class's attributes set as the process runs that do (`assigned`), and the edits of what it reaches none of
-    (`keeps`)."""
+    (`keeps`); and what a relaxed resume `names` a change."""
 
     sources: tuple[str, ...]
     step: Callable[..., object]
@@ -385,6 +530,7 @@ class Edited:
     reads: tuple[str, ...] = ("indexed",)
     identity: str | None = None
     script: bool = False
+    names: str = "code."
 
 
 BOTH = ("indexed", "memory")
@@ -426,7 +572,38 @@ EDITED = {
     "a function calling another module's": Edited(
         (REACHING, CALLER), lambda _, user: user.shifted, **REACHED),
     "a Grain transform calling another module's": Edited(
-        (REACHING, CALLER), lambda _, user: user.Shifting(), **REACHED)}
+        (REACHING, CALLER), lambda _, user: user.Shifting(), **REACHED),
+    # The class's own code is as it was: its hint's alias, or the mapping Python keeps, is what changes, on
+    # Python 3.12 and 3.14 alike (rows 20996, 21003, 20997). Reading them first changes nothing (row 20995).
+    **{f"annotations a step has {name}": Edited(
+        (KINDS, SCHEMA, CONVERTING), lambda *files, name=name: getattr(files[-1], name),
+        {"kind": "int", "then": ""},
+        ({"kind": "float"}, *({"then": then} for then in ASSIGNED)),
+        tuple({"then": then} for then in READ_BEFORE), reads=BOTH, names="annotations.")
+       for name in ("hinted", "held", "asked", "inspected", "computed")},
+    "a function's signature": Edited((KINDS, SCHEMA, CONVERTING), lambda *files: files[-1].signed,
+                                     {"kind": "int", "then": ""}, ({"kind": "float"},),
+                                     tuple({"then": then} for then in ASSIGNED), names="annotations."),
+    # Read as the call reads them: of a wrapper itself, not of what it wraps.
+    **{f"a wrapper's annotations {name}": Edited(
+        (KINDS, SCHEMA, CONVERTING), lambda *files, name=name: getattr(files[-1], name),
+        {"kind": "int", "then": ""}, ({"then": "wrapping.__annotations__ = {'return': float}"},),
+        ({"kind": "float"},), names="annotations.") for name in ("unwrapped", "specified")},
+    # Of a class a method is called on, its class is its metaclass.
+    **{f"a metaclass's annotations by {name}": Edited(
+        (KINDS, SCHEMA, CONVERTING), lambda *files, name=name: Calling(getattr(files[-1].Converter(), name)),
+        {"kind": "int", "then": ""}, ({"then": "Kinded.__annotations__ = {'id': float}"},),
+        names="annotations.") for name in ("attribute", "call", "names", "dispatched")},
+    # A class holds its hints itself as the strings its module writes, whatever they name.
+    "annotations a class holds": Edited(
+        (KINDS, "from __future__ import annotations\n" + SCHEMA, CONVERTING), lambda *files: files[-1].stored,
+        {"kind": "int", "then": ""}, tuple({"then": then} for then in ASSIGNED),
+        ({"kind": "float"}, *({"then": then} for then in READ_BEFORE)), names="annotations."),
+    # A class reached for another reason is asked for none of its own.
+    "a class it reads no annotations of": Edited(
+        (KINDS, SCHEMA, CONVERTING), lambda *files: files[-1].scaled, {"kind": "int", "then": ""},
+        ({"then": "Reached.scale = 10"},),
+        ({"kind": "float"}, *({"then": then} for then in ASSIGNED)))}
 
 
 @pytest.fixture
@@ -454,9 +631,10 @@ def written(tmp_path, monkeypatch) -> Callable[..., Callable[..., list[ModuleTyp
 def test_an_exact_resume_holds_the_code_a_users_step_reaches(name, read, written, monkeypatch):
     """A step of the user's own code that declares no identity is what the code it reaches computes: the
     function's or class's own, its bases', helpers' and factories', the globals it reads, one that holds
-    itself stated finitely, and what a generator (dataclasses, attrs) made its classes of. Any of it changed,
-    in its file or as the process runs, an exact resume is refused, and a relaxed one reads on, naming the
-    code; unchanged, or with only what it reaches none of changed, it resumes exactly."""
+    itself stated finitely, what a generator (dataclasses, attrs) made its classes of, and what it reads of a
+    class's annotations. Any of it changed, in its file or as the process runs, an exact resume is refused,
+    and a relaxed one reads on, naming the code; unchanged, or with only what it reaches none of changed, it
+    resumes exactly."""
     edited = EDITED[name]
     fill = written(edited.sources)
     modules = fill(edited.at)
@@ -469,12 +647,13 @@ def test_an_exact_resume_holds_the_code_a_users_step_reaches(name, read, written
             monkeypatch.setitem(sys.modules, "__main__", modules[-1])
         return read_step(edited.step(*modules), read=read, resume=resume, identity=edited.identity)
 
-    def changed() -> bool:
-        """Whether an exact resume is refused and a relaxed one reads on, naming the code alone."""
+    def missed() -> list[object]:
+        """What a changed step's resume does amiss: an exact one taken, or a relaxed one, which reads on,
+        naming anything but the code alone."""
         if not refused(reader(), state):
-            return False
-        (named,) = resumed_changes(reader("relaxed"), state)
-        return named.startswith("code.")
+            return ["an exact resume was taken"]
+        named = resumed_changes(reader("relaxed"), state)
+        return [] if len(named) == 1 and named[0].startswith(edited.names) else [named]
 
     state = saved_after_one(reader)
     for kept in ({}, *edited.keeps):
@@ -483,22 +662,27 @@ def test_an_exact_resume_holds_the_code_a_users_step_reaches(name, read, written
     unheld = []
     for change in edited.changes:
         modules[:] = fill({**edited.at, **change})
-        unheld += [] if changed() else [change]
+        unheld += [(change, amiss) for amiss in missed()]
     for owner, attribute, value in edited.assigned:
         modules[:] = fill(edited.at)
         monkeypatch.setattr(getattr(modules[-1], owner), attribute, value)
-        unheld += [] if changed() else [(owner, attribute)]
+        unheld += [(owner, attribute, amiss) for amiss in missed()]
     assert not unheld
 
 
-STATED_IN_A_PROCESS = """import importlib
+STATED_IN_A_PROCESS = """import gc
+import importlib
 import json
 import sys
 
 sys.path.insert(0, sys.argv[1])
 from dew.data.plan import StepIdentity
 
-identity = StepIdentity.of(importlib.import_module(sys.argv[2]).Shifting())
+gc.disable()
+step = importlib.import_module(sys.argv[2]).Shifting()
+if sys.argv[3] == "2":
+    gc.collect()
+identity = StepIdentity.of(step)
 print(json.dumps([identity.exact, identity.config, list(identity.held), list(identity.code)]))
 """
 ANNOTATED = """import dataclasses
@@ -525,12 +709,14 @@ def test_a_steps_dataclass_or_attrs_class_is_stated_alike_in_two_processes(tmp_p
     different string hashing, so a position one saves resumes exactly in the other: hashable attrs classes,
     whose `__hash__` attrs writes with the process's salted string hash, and a dataclass whose fields'
     annotations hold `typing.Annotated` metadata, a function whose text is its address in a process, alone and
-    inside a list and a callable's parameters (CROSS-AM-01)."""
+    inside a list and a callable's parameters (CROSS-AM-01). And whether or not the second process collected
+    its garbage first, the class a slotted one was made again from among it: on Python 3.14 the scope of a
+    slotted class's annotations was told by that class's namespace, which its collection empties."""
     name = f"stated_{uuid4().hex}"
     (tmp_path / f"{name}.py").write_text(Template(source).substitute(GENERATED_AT))
     stated = []
     for seed in ("1", "2"):
-        done = subprocess.run([sys.executable, "-c", STATED_IN_A_PROCESS, str(tmp_path), name],
+        done = subprocess.run([sys.executable, "-c", STATED_IN_A_PROCESS, str(tmp_path), name, seed],
                               capture_output=True, text=True, check=False,
                               env={**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu"})
         assert done.returncode == 0, done.stderr[-3000:]
@@ -788,3 +974,464 @@ def test_a_step_reading_a_class_whose_annotations_a_users_provider_states_holds_
         return StepIdentity.of(importlib.import_module("row_schema").parse).held
 
     assert held("str") != held("int")
+
+
+UNNAMED = """import dataclasses
+import inspect
+import typing
+
+
+class RowSchema:
+    id: int
+
+
+def get_annotations(row):
+    return {"__annotations__": row}
+
+
+def named(row, schema=RowSchema):
+    return {**row, "fields": len(typing.get_type_hints(schema))}
+
+
+def called(row):
+    return {**row, "fields": len(typing.get_type_hints(type(row)))}
+
+
+def passed(row):
+    return {**row, "fields": len([*map(typing.get_type_hints, [RowSchema])])}
+
+
+def looked(row):
+    return {**row, "fields": len(vars(type(row)).get("__annotations__", ()))}
+
+
+NAME = ("__annot", "ations__")
+SCHEMAS = {"row": RowSchema}
+
+
+def registered(row):
+    return {**row, "fields": len(getattr(SCHEMAS["row" if row else "none"], "".join(NAME)))}
+
+
+def taken(value, name):
+    return getattr(value, name)
+
+
+def helped(row):
+    return {**row, "fields": len(taken(RowSchema, "".join(NAME)))}
+
+
+def defaulted(row):
+    schema = row.get("schema", RowSchema)
+    return {**row, "fields": len(getattr(schema, "".join(NAME)))}
+
+
+def statically(row):
+    return {**row, "fields": int(inspect.getattr_static(RowSchema, "".join(NAME), None) is None)}
+
+
+@dataclasses.dataclass(frozen=True)
+class Choosing:
+    kind: str = "row"
+
+    def __call__(self, row):
+        return {**row, "fields": len(getattr(SCHEMAS[self.kind], "".join(NAME)))}
+
+
+@dataclasses.dataclass(frozen=True)
+class Naming:
+    by1: int = 1
+
+    def __call__(self, row):
+        return {**row, "id": row["id"] + sum(getattr(self, f"by{at}") for at in (1,))}
+
+
+def free(schema, name):
+    return getattr(schema, name)
+
+
+class Owner:
+    size: int = 1
+    taking = free
+
+
+def owned(value):
+    return value * len(Owner().taking("".join(NAME)))
+
+
+def both(value):
+    return owned(value) * len(free(RowSchema, "".join(NAME)))
+
+
+def reading(value):
+    return {name: hint(value) for name, hint in typing.get_type_hints(RowSchema).items()}
+
+
+class Kind(type):
+    by: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Options(metaclass=Kind):
+    by: int = 1
+
+    @classmethod
+    def converting(called, value):
+        return type(called).__annotations__["by"](value)
+
+
+def scaling(options, value):
+    return type(options).__annotations__["by"](value) * options.by
+
+
+def adding(options, value):
+    return type(options).__annotations__["by"](value) + options.by
+
+
+def told(row):
+    held = sum(getattr(row, name, 0) for name in row)
+    return {**row, "fields": len(get_annotations(row)["__annotations__"]) + held + ("__annotations__" in row)}
+"""
+
+
+@pytest.mark.parametrize("step", [
+    "named", "called", "passed", "looked", "registered", "helped", "defaulted",
+    # Python 3.14's class holds what makes its annotations, which a lookup that makes none may find.
+    *(["statically"] if sys.version_info >= (3, 14) else [])])
+def test_a_step_reading_annotations_of_a_value_its_code_does_not_name_resumes_relaxed_alone(step, written):
+    """A step that reads the annotations of what a caller hands it, of what it computes, by any name for them
+    or one it computes (from a registry, in a helper, or of what a row holds or a default for it), or through
+    a reader it hands on, names no class a plan could hold them of: an exact resume is refused, and a relaxed
+    one, or a step that declares its identity, reads on."""
+    (user,) = written((UNNAMED,))({})
+    state = saved_after_one(lambda: read_step(getattr(user, step), resume="relaxed"))
+    with pytest.raises(PlanChanged):
+        resumed_changes(read_step(getattr(user, step)), state)
+    assert resumed_changes(read_step(getattr(user, step), resume="relaxed"), state) == ()
+    declared = saved_after_one(lambda: read_step(getattr(user, step), identity="fields@1"))
+    assert resumed_changes(read_step(getattr(user, step), identity="fields@1"), declared) == ()
+
+
+def test_a_name_or_a_string_that_only_looks_like_an_annotation_read_leaves_a_step_exact(written):
+    """A function of the user's own that shares a reader's name, the string `"__annotations__"`, and what a
+    row's own names look up in it, or a step's in itself, read none a plan does not hold: the step resumes
+    exactly."""
+    (user,) = written((UNNAMED,))({})
+    for step in (user.told, user.Naming()):
+        state = saved_after_one(lambda step=step: read_step(step))
+        assert resumed_changes(read_step(step), state) == ()
+
+
+def test_a_programs_code_is_stated_with_the_annotations_it_reads_or_not_at_all(written):
+    """A program's code, which names a step kept for the next start before anything is traced
+    (`rungs.step_digest`), is stated with the annotations it reads, so an edit of them states it apart; one
+    whose class it takes from a registry, by a name it computes, has no statement, and its step is traced
+    anew; and what its methods take from themselves by such names leaves it one. A function bound by hand to
+    a value whose class does not bind it so, a class method's among them, is stated by its own code, read on
+    that value."""
+    from dew._stated import Unestablished, stated
+
+    (user,) = written((UNNAMED,))({})
+    held = stated(user.reading, "a program")
+    assert stated(user.reading, "a program") == held
+    user.RowSchema.__annotations__["id"] = float
+    assert stated(user.reading, "a program") != held
+    # A function called on a class is stated by it, and called alone names no value it reads.
+    for step in (user.Choosing(), user.both):
+        with pytest.raises(Unestablished):
+            stated(step, "a program")
+    for step in (user.Naming(), user.owned):
+        assert stated(step, "a program") == stated(step, "a program")
+    bound = [MethodType(function, user.Options())
+             for function in (user.scaling, user.Options.converting.__func__)]
+    before = [stated(each, "a program") for each in bound]
+    user.Options.__annotations__["by"] = float
+    after = [stated(each, "a program") for each in bound]
+    user.scaling.__code__ = user.adding.__code__
+    assert len({*before, *after, stated(bound[0], "a program")}) == 5
+
+
+def saved_by_main(name: str) -> bytes:
+    """The position `name` a main saved on this Python (`saved_code.SAVED`)."""
+    version = ".".join(map(str, sys.version_info[:2]))
+    return (Path(__file__).parent / f"fixtures/positions/v20/{name}-{version}.position").read_bytes()
+
+
+def plan_identity(reader) -> str:
+    """The identity of the plan `reader`, then closed, reads (`Plan.identity`), which a pool agrees on."""
+    try:
+        return reader.identity()
+    finally:
+        reader.close()
+
+
+def refusal(reader, state: bytes) -> tuple[str, ...]:
+    """What the resume of `state` by `reader`, then closed, names changed as it refuses it; none where it
+    takes it."""
+    try:
+        reader.set_state(state)
+    except PlanChanged as changed:
+        return changed.differs
+    finally:
+        reader.close()
+    return ()
+
+
+def test_a_position_saved_before_a_plan_held_annotations_resumes_as_far_as_it_says():
+    """A position a main saved before a plan recorded what a step reads of annotations says nothing of them:
+    an exact resume of a step that reads some is refused, naming what is not known, not its code, which is
+    as it was, and a relaxed one reads on."""
+    state = saved_by_main("typed_rows")
+    named = refusal(typed_rows().train(DataPartition()), state)
+    assert [name.partition(".")[0] for name in named] == ["unrecorded"]
+    assert resumed_changes(typed_rows("relaxed").train(DataPartition()), state) == named
+
+
+BARE: Members = {**MEMBERS, "d": None, "e": shifting(4)}
+KEPT = [*(("mixed", kept) for kept in ("abc", "a", "b", "c", "ac", "bc", "cba")),
+        *(("mixed_bare", kept) for kept in ("abcde", "ab", "d", "cde", "ae")),
+        *(("mixed_in_memory", kept) for kept in ("ab", "a", "b"))]
+"""Each saved mix with the members it is resumed with, in the order they are read."""
+
+
+@pytest.mark.parametrize("earlier", [True, False], ids=["an earlier Dew's", "this Dew's"])
+@pytest.mark.parametrize(("name", "kept"), KEPT)
+def test_a_mix_resumes_exactly_each_member_it_keeps_whose_code_is_as_it_was(name, kept, earlier):
+    """A mix's position resumes exactly with any of its members gone, read in another order, or reweighted,
+    where the steps of those it keeps reach the code they did, each through a closure of one step over its
+    own value; and is refused, naming the member, where one's is another. So does one a main saved, which held
+    each step's code by its place alone (rows 20836, 20954: a member's was not compared, then compared with
+    the other members'): its members' repeats, which its order names, place their steps, or the members
+    beside them do, whatever another's count is; and the steps a read ran as it measured them, which its
+    manifest leaves out, come before the rest."""
+    members = {"mixed": MEMBERS, "mixed_bare": BARE, "mixed_in_memory": CONFIGURED}[name]
+    settings = {"repeated": name != "mixed_bare", "weights": [index + 1 for index in range(len(kept))],
+                "read": "memory" if name == "mixed_in_memory" else "streamed"}
+    state = saved_by_main(name) if earlier else saved_after_one(lambda: SAVED[name]().train(DataPartition()))
+
+    def resumed(chosen: Members) -> tuple[str, ...]:
+        return refusal(mixed(chosen, **settings).train(DataPartition()), state)
+
+    held = {each: members[each] for each in kept}
+    assert resumed(held) == ()
+    for each, step in held.items():
+        if step is not None and not isinstance(step, Configured):
+            assert resumed({**held, each: shifting(9)}) == (f"code.member 0:name:{each}",)
+
+
+MIXED_IN_A_PROCESS = """import sys
+from pathlib import Path
+
+import numpy as np
+from dew.data.compile import compile
+from dew.data.dataset import DataPartition, Loading
+from dew.data.pipeline import Pipeline, mix
+from dew.data.plan import PlanChanged
+from dew.data.sources import Memory
+from shifting_step import bumped
+
+_, kept, resume, position = sys.argv
+chains = [Pipeline(Memory(tuple({"id": np.int32(at)} for at in range(8)), identity=name)).named(name)
+          .map(bumped).repeat() for name in kept]
+reader = compile(mix(chains).batch(2), read="streamed", resume=resume, loading=Loading(
+    workers=0, threads=1, read_buffer=0, worker_buffer=1)).train(DataPartition())
+if Path(position).exists():
+    try:
+        reader.set_state(Path(position).read_bytes())
+    except PlanChanged as changed:
+        print("refused", *changed.differs)
+        sys.exit()
+print(*next(reader)["id"])
+Path(position).write_bytes(reader.get_state())
+"""
+
+
+def test_a_mix_whose_steps_code_was_installed_since_it_was_saved_resumes_relaxed_alone(tmp_path):
+    """A mix saved with its members' step in a checkout, then resumed with that step installed (its
+    distribution's version states its code from there on, so its plan holds none) and a helper of it edited:
+    what the position held of its code is gone from the plan, a change like any other, so an exact resume of
+    the members it keeps is refused, naming each, and a relaxed one reads on (row 20912: a digest that was
+    gone was passed over, and the edited rows were read)."""
+    checkout, base = tmp_path / "checkout", tmp_path / "base"
+    version = ".".join(map(str, sys.version_info[:2]))
+    installed = base / f"lib/python{version}/site-packages"
+    for place, by in ((checkout, 1), (installed, 10)):
+        place.mkdir(parents=True)
+        (place / "shifting_step.py").write_text(
+            "from shifting_by import by\n\n\ndef bumped(row):\n    return {**row, 'id': row['id'] + by()}\n")
+        (place / "shifting_by.py").write_text(f"def by():\n    return {by}\n")
+    (declared := installed / "shifting-1.0.dist-info").mkdir()
+    (declared / "METADATA").write_text("Metadata-Version: 2.1\nName: shifting\nVersion: 1.0\n")
+    (declared / "top_level.txt").write_text("shifting_step\nshifting_by\n")
+    (script := tmp_path / "mixed.py").write_text(MIXED_IN_A_PROCESS)
+    position = tmp_path / "position"
+
+    def ran(place: Path, kept: str, resume: str) -> str:
+        path = os.pathsep.join((str(place), os.environ.get("PYTHONPATH", "")))
+        return subprocess.run([sys.executable, str(script), kept, resume, str(position)], check=True,
+                              capture_output=True, text=True, timeout=300, env={
+                                  **os.environ, "PYTHONPATH": path, "PYTHONUSERBASE": str(base),
+                                  "JAX_PLATFORMS": "cpu"}).stdout.strip()
+
+    assert ran(checkout, "abc", "exact") == "1 1"
+    assert ran(installed, "ab", "exact") == "refused code.member 0:name:a code.member 0:name:b"
+    assert ran(installed, "ab", "relaxed") == "11 11"
+
+
+def test_an_earlier_mixs_member_whose_steps_nothing_places_resumes_relaxed_alone():
+    """Of a mix a main saved whose members repeat nothing, the one kept between others gone may have run the
+    step of any of them, each a closure over another value: which was its own is not known, so an exact
+    resume is refused, and a relaxed one reads on. This Dew's position says."""
+    held = {"c": MEMBERS["c"]}
+    for state, named in ((saved_by_main("mixed_bare"), ("code.member 0:name:c",)),
+                         (saved_after_one(lambda: SAVED["mixed_bare"]().train(DataPartition())), ())):
+        assert refusal(mixed(held, repeated=False).train(DataPartition()), state) == named
+        # It had read a row of each of the first two members, and none of this one's.
+        with positioned(mixed(held, repeated=False, resume="relaxed").train, state=state) as relaxed:
+            assert list(next(relaxed)["id"]) == [203, 204]
+
+
+@pytest.mark.parametrize("weights", [None, (1, 3)], ids=["the mix as it was", "its weights changed"])
+def test_a_mix_that_keeps_a_member_holds_the_annotations_and_the_code_that_members_step_reaches(
+        written, weights):
+    """A streamed mix resumed with the members it had, or with other weights, whose kept member's step reads
+    annotations that changed, or calls a helper in another module that did, is refused exactly, naming that
+    member: each member's digest holds its own module's bytes alone, so a change of
+    weights hid both. Unchanged, it resumes. A pool's processes, which agree what they read before any does
+    (`Plan.identity`), are told apart by the annotations."""
+    sources = (KINDS, SCHEMA, REACHING, "from $m2 import delta\n" + CONVERTING + """
+
+def shifted(row):
+    return bare({**row, "id": row["id"] + delta()})
+
+
+def bare(row):
+    return {**row, "bare": Bare.__name__}
+""")
+    at = {"kind": "int", "then": "", "by": 1, "other": 1}
+    fill = written(sources)
+
+    def reader(step: str, chosen=None, resume: str = "exact"):
+        *_, user = fill(filled)
+        members = [Pipeline(ROWS).named(name).map(made).repeat()
+                   for name, made in (("left", getattr(user, step)), ("right", user.bare))]
+        mixed = mix(members, **({} if chosen is None else {"weights": chosen}))
+        return compile(mixed.batch(2), read="streamed", loading=READ, resume=resume).train(DataPartition())
+
+    for step, change, kind in (("hinted", {"kind": "float"}, "annotations"), ("shifted", {"by": 10}, "code")):
+        filled = dict(at)
+        state = saved_after_one(lambda step=step: reader(step))
+        identity = plan_identity(reader(step, weights))
+        assert refusal(reader(step, weights), state) == ()
+        filled = {**at, **change}
+        if step == "hinted":
+            assert plan_identity(reader(step, weights)) != identity
+        (named,) = refusal(reader(step, weights), state)
+        assert named == f"{kind}.member 0:name:left"
+        assert refusal(reader(step, weights, "relaxed"), state) == ()
+
+
+ORDERED = """import dataclasses
+import typing
+
+
+@dataclasses.dataclass(frozen=True)
+class Options:
+    given: dict
+
+
+class RowSchema:
+    id: typing.Annotated[int, Options($options)]
+    size: int
+
+
+$then
+"""
+FIRST = """from $m0 import RowSchema
+
+
+def first(row):
+    return {**row, "first": len(next(iter(RowSchema.__annotations__)))}
+"""
+
+
+def test_a_pools_processes_agree_on_the_order_their_annotations_are_in(written):
+    """A step may compute by the order a class's annotations iterate in, or a mapping their metadata holds
+    does (`next(iter(...))`), so processes that hold the same entries in another order read no one plan
+    (`Plan.identity`, which a pool agrees before it reads). A set's order is each process's own, as its
+    string hashing makes it, and tells none apart."""
+    fill = written((ORDERED, FIRST))
+
+    def identity(options: str, then: str = "") -> str:
+        _, user = fill({"options": options, "then": then})
+        return plan_identity(read_step(user.first))
+
+    held = identity("{'a': 1, 'b': {0, 8}}")
+    assert identity("{'a': 1, 'b': {0, 8}}") == held
+    assert identity("{'a': 1, 'b': {8, 0}}") == held
+    assert identity("{'b': {0, 8}, 'a': 1}") != held
+    turned = "RowSchema.__annotations__ = dict(reversed(RowSchema.__annotations__.items()))"
+    assert identity("{'a': 1, 'b': {0, 8}}", turned) != held
+    # A container is its kind too, which a step may choose by.
+    listed, paired = (identity("{}", f"RowSchema.__annotations__['size'] = {size}")
+                      for size in ("[int]", "(int,)"))
+    assert listed != paired
+
+
+def test_a_mixs_plan_asks_what_a_members_step_reads_of_annotations_once(written):
+    """A mix's plan names each step in its manifest and again under its member, and asks what the step reads
+    of a class's annotations once, so both hold one answer, whatever a second would be."""
+    (user,) = written(("""import sys
+
+asked = []
+
+
+class Asking(type):
+    @property
+    def __annotations__(cls):
+        if sys._getframe(1).f_code.co_name != "first":
+            asked.append(cls)
+        return {"id": int}
+
+
+class RowSchema(metaclass=Asking):
+    pass
+
+
+def first(row):
+    return {**row, "first": len(RowSchema.__annotations__)}
+""",))({})
+    members = [Pipeline(ROWS).named(name).map(user.first).repeat() for name in ("left", "right")]
+    compile(mix(members).batch(2), read="streamed", loading=READ)
+    assert user.asked == [user.RowSchema]
+
+
+if sys.version_info >= (3, 14):
+    def test_a_step_asks_a_classs_own_annotation_provider_once(written, monkeypatch):
+        """Python 3.14 makes a class's annotations as they are first read, by its provider, and keeps them: a
+        step whose plan states them asks no provider a second time, however often it is stated and read."""
+        (user,) = written(("""import sys
+import typing
+
+
+class RowSchema:
+    pass
+
+
+def once(format):
+    # Counted off its code, which a count of its own would change.
+    if hasattr(sys, "asked_for_annotations"):
+        raise AssertionError("asked twice")
+    sys.asked_for_annotations = True
+    return {"id": int}
+
+
+RowSchema.__annotate__ = once
+
+
+def hinted(row):
+    return {**row, **{name: hint(row[name]) for name, hint in typing.get_type_hints(RowSchema).items()}}
+""",))({})
+        monkeypatch.delattr(sys, "asked_for_annotations", raising=False)
+        state = saved_after_one(lambda: read_step(user.hinted))
+        assert resumed_changes(read_step(user.hinted), state) == ()

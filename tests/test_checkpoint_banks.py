@@ -1,6 +1,7 @@
 """A run's checkpoint read back bank by bank: the store holds the trained layers, and loading it
 again runs the programs the first load compiled."""
 
+import collections
 import contextlib
 import dataclasses
 import shutil
@@ -123,15 +124,18 @@ def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(m
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("explicit", [(), ("stage",)], ids=["auto", "explicit"])
-def test_a_stored_bank_is_read_onto_the_stages_that_hold_its_layers_alone(tmp_path, explicit):
-    """A run stored as one bank of five layers, read by one whose two stages split four of them and both hold
-    the first (`cut_banks`): each layer lies whole where its template places it, as stored, in the plane
-    codec and in Orbax's own format (a leaf under the codec's least size) alike. Each stage's devices read
-    its three layers and no other's, and nothing moves between devices (row 20966's review: a bank its
-    stages do not divide was read whole onto each, and every layer sent to every stage). The step's digest of
-    the bank is checked over each stored layer once, the one both stages hold too, so a weight written over
-    in it, or in one a stage holds alone, is refused. A run's step restores so, a packed matrix among its
-    frozen layers."""
+@pytest.mark.parametrize("layout", ["staged", "mixed", "some"])
+def test_a_stored_bank_is_read_onto_the_devices_that_hold_each_layer_asked_of_it(tmp_path, layout, explicit):
+    """A run stored as one bank of five layers, read onto its layers apart (`cut_banks`): by one whose two
+    stages split four of them and both hold the first; by one whose layers are whole on every device or split
+    over them by turns (row 21053: all were read as the first was placed); and by one that asks for two of
+    them, of the first a leaf alone (row 21057: a bank whose first layer nothing asked was left unread). Each
+    layer lies where its template places it, as stored, in the plane codec and in Orbax's own format (a leaf
+    under the codec's least size) alike. Each device reads the layers it holds and no other's, and nothing
+    moves between devices (row 20966's review: a bank its stages do not divide was read whole onto each, and
+    every layer sent to every stage). Where every layer is asked the step's digest of the bank is checked over
+    each once, the one both stages hold too, so a weight written over in it, or in one a stage holds alone, is
+    refused. A run's step restores so, a packed matrix among its frozen layers."""
     import orbax.checkpoint as ocp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -148,10 +152,14 @@ def test_a_stored_bank_is_read_onto_the_stages_that_hold_its_layers_alone(tmp_pa
     bank = {"kernel": drawn.normal(size=(5, 128, 64)).astype(np.float32),
             "scale": drawn.normal(size=(5, 8)).astype(np.float32)}
     mesh = MeshSpec(stage=2, fsdp=2, explicit=explicit).build(jax.devices()[:4])
-    where = [mesh, *(stage_mesh(mesh, stage) for stage in (0, 0, 1, 1))]
+    where = {"staged": {layer: NamedSharding(on, P("fsdp")) for layer, on in enumerate(
+                 [mesh, *(stage_mesh(mesh, stage) for stage in (0, 0, 1, 1))])},
+             "mixed": {layer: NamedSharding(mesh, P("fsdp") if layer % 2 else P()) for layer in range(5)},
+             "some": {2: NamedSharding(mesh, P("fsdp")), 4: NamedSharding(mesh, P())}}[layout]
     template = {f"layers_{layer}": {
-        name: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype, sharding=NamedSharding(on, P("fsdp")))
-        for name, leaf in bank.items()} for layer, on in enumerate(where)}
+        name: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype, sharding=on)
+        for name, leaf in bank.items() if (layout, layer, name) != ("some", 2, "scale")}
+        for layer, on in where.items()}
     with ocp.Checkpointer(_handler()) as checkpointer:
         checkpointer.save(tmp_path / "bank", args=ocp.args.PyTreeSave(
             {"layers_0_4": jax.tree.map(jnp.asarray, bank)}))
@@ -160,12 +168,15 @@ def test_a_stored_bank_is_read_onto_the_stages_that_hold_its_layers_alone(tmp_pa
         read = checkpointer.restore(tmp_path / "bank", args=ocp.args.PyTreeRestore(
             item=stored, restore_args=jax.tree.map(lambda want: _read(want, want.dtype), asked)))
     for name, leaf in read["layers_0_4"].items():
-        assert {shard.data.shape[0] for shard in leaf.addressable_shards} == {3}, name
+        rows = collections.Counter(shard.device for array in leaf.arrays for shard in array.addressable_shards
+                                   for _ in range(shard.data.shape[0]))
+        assert rows == collections.Counter(device for layer in template.values() if name in layer
+                                           for device in layer[name].sharding.device_set), name
     with jax.transfer_guard_device_to_device("disallow_explicit"):
         layers = laid(read)
-    assert layers.keys() == template.keys()
-    for layer, held in enumerate(layers.values()):
-        for name, leaf in held.items():
+    assert jax.tree.structure(layers) == jax.tree.structure(template)
+    for layer in where:
+        for name, leaf in layers[f"layers_{layer}"].items():
             assert leaf.sharding == template[f"layers_{layer}"][name].sharding, (layer, name)
             np.testing.assert_array_equal(np.asarray(leaf), bank[name][layer])
 
@@ -183,12 +194,15 @@ def test_a_stored_bank_is_read_onto_the_stages_that_hold_its_layers_alone(tmp_pa
         with Checkpoints(str(tmp_path / "run")) as checkpoints:
             checkpoints.save(1, state)
     asked = dataclasses.replace(state, variables={**head, FROZEN: {
-        name: {**layer, "wide": layer["scale"], "packed": jax.tree.map(
-            lambda leaf, on=on: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(
-                on, P("fsdp") if leaf.ndim else P())), packed[0])}
-        for (name, layer), on in zip(template.items(), where, strict=True)}})
+        f"layers_{layer}": {**template[f"layers_{layer}"],
+                            "wide": jax.ShapeDtypeStruct((8,), jnp.float32, sharding=on),
+                            "packed": jax.tree.map(lambda leaf, on=on: jax.ShapeDtypeStruct(
+                                leaf.shape, leaf.dtype, sharding=on if leaf.ndim else NamedSharding(
+                                    on.mesh, P())), packed[0])}
+        for layer, on in where.items()}})
     (entry,) = (tmp_path / "run" / FROZEN_STORE).iterdir()
-    for over in (None, 0, 4):
+    # A read of some layers alone cannot check the content the step's digest is of.
+    for over in (None, 0, 4) if len(where) == 5 else (None,):
         if over is not None:
             shutil.rmtree(entry)
             written = {**whole, "scale": whole["scale"].copy()}
@@ -198,13 +212,13 @@ def test_a_stored_bank_is_read_onto_the_stages_that_hold_its_layers_alone(tmp_pa
                     _stored({"layers_0_4": jax.tree.map(jnp.asarray, written)})))
         with contextlib.nullcontext() if over is None else pytest.raises(ValueError):
             restored, _ = Checkpoints(str(tmp_path / "run")).restore(asked, 1)
-            for layer, on in enumerate(where):
+            for layer, on in where.items():
                 held = restored.variables[FROZEN][f"layers_{layer}"]
                 for got, want in ((held["kernel"], bank["kernel"][layer]), (held["packed"], packed[layer]),
                                   (held["wide"], whole["wide"][layer].astype(np.float32))):
                     assert jax.tree.structure(got) == jax.tree.structure(want)
                     for leaf, stored_leaf in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
-                        assert leaf.sharding.device_set == set(on.devices.flat), layer
+                        assert leaf.sharding.device_set == on.device_set, layer
                         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(stored_leaf))
 
 

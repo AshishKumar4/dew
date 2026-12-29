@@ -130,35 +130,6 @@ def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) 
     return depth_fn(groups, word, code)
 
 
-@dataclasses.dataclass(frozen=True)
-class NaturalWordLayout:
-    """Natural little-endian packed word layout for block-scaled codes (code `i` at bits `i * width`)."""
-
-    group: int
-    width: int
-    word_bits: int = 32
-
-    @property
-    def codes_per_word(self) -> int:
-        return self.word_bits // self.width
-
-    @property
-    def words_per_group(self) -> int:
-        return self.group // self.codes_per_word
-
-    @property
-    def mask(self) -> int:
-        return (1 << self.width) - 1
-
-    def shifts(self, xp=jnp):
-        return self.width * xp.arange(self.codes_per_word, dtype=xp.uint32)
-
-
-NVFP4_LAYOUT = NaturalWordLayout(formats_of.NVFP4.depth, bits.E2M1.width)
-"""The single natural-order word layout shared by `NvFp4` encoding, reference decoding, and Rime's packed
-operand descriptor (`gemm.NVFP4_PACKING`)."""
-
-
 def form_version(encoder: str, order: np.ndarray) -> bytes:
     """The 8-byte digest of a packed encoding: its words' `encoder`, a hex name of how a word holds its
     codes, and the depth `order` its codes lie in. Changing either invalidates stored words."""
@@ -172,7 +143,7 @@ by another form decode wrong by this one, so a load refuses them and asks for th
 weights (`NvFp4.checked`; rows 6101, 8662), but an earlier Dew's staged one (`STAGED_FORM`), whose words a
 restore repacks (`restored`)."""
 
-STAGED_GROUP = formats_of.NVFP4.depth * 32 // bits.E2M1.width
+STAGED_GROUP = formats_of.NVFP4.depth * bits.E2M1.codes_per_word
 """The depths an earlier Dew's staged NVFP4 order grouped (`staged_depth`): a block's depth of word rows
 (sixteen), decoded code by code (eight a word) into as many block-deep slices, 128."""
 
@@ -280,7 +251,7 @@ class NvFp4(_Packed):
     """An NVFP4 matrix `[depth, width]` as the GEMM stores it (row 3621), K-major, each column's depths
     along its row (as a Dense kernel read transposed): its E2M1 codes eight a uint32 in OCP's natural order
     (`words`, `[width, depth / 8]`: word `w`'s code `i` the depth `8w + i`, at bits `4i`, as Blackwell's
-    block-scaled MMA and every exporter read them, `_staged_words`), each sixteen consecutive depths' E4M3
+    block-scaled MMA and every exporter read them, `bits.packed`), each sixteen consecutive depths' E4M3
     scale (`scales`, `[width, depth / 16]`, in the depths' own order), and the tensor's fp32 scale
     (`scale`, a scalar, or one a column, `[width]`: matrices side by side each its own, a ModelOpt source's
     gate and up members fused, row 13743): each value its code times its block's scale times its tensor's.
@@ -324,13 +295,13 @@ class NvFp4(_Packed):
     def quantized(cls, x: jax.Array) -> "NvFp4":
         """`x` (`[depth, width]`, or a bank's `[groups, depth, width]`) quantized to NVFP4
         (`bits.nvfp4_coded`, each matrix: its block scales and tensor scale, each value rounded to E2M1),
-        its codes packed in OCP's natural order, resolving Explicit `unreduced` partial sums before scaling
-        (row 18766)."""
+        its codes, no value decoded, packed in OCP's natural order, resolving Explicit `unreduced` partial
+        sums before scaling (row 18766)."""
         x = jnp.asarray(x)
 
         def one(x):
             codes, scales, scale = bits.nvfp4_coded(jnp.asarray(x, jnp.float32))
-            return _e2m1_values(codes), scales, scale
+            return codes.astype(jnp.uint8), scales, scale
 
         return cls.of(*(jax.vmap(one) if x.ndim == 3 else one)(x))
 
@@ -349,8 +320,7 @@ class NvFp4(_Packed):
         if past := -depth % NVFP4_STAGE:
             codes, scales = (xp.pad(field, [(0, 0)] * (field.ndim - 2) + [(0, rows), (0, 0)])
                              for field, rows in ((codes, past), (scales, past // formats_of.NVFP4.depth)))
-        words = _staged_words(codes, xp)
-        return cls(xp.swapaxes(words, -1, -2), xp.swapaxes(scales, -1, -2), xp.asarray(scale, xp.float32),
+        return cls(_e2m1_words(codes, xp), xp.swapaxes(scales, -1, -2), xp.asarray(scale, xp.float32),
                    depth=depth if past else None)
 
     def codes(self, dtype: DTypeLike = jnp.float32) -> jax.Array:
@@ -393,7 +363,7 @@ class NvFp4(_Packed):
         """The shape of the matrix it stands for: `[depth, width]`, a bank's `[groups, depth, width]`, its own
         depth where its words hold more (`depth`)."""
         *groups, width, words = self.words.shape
-        return (*groups, 8 * words if self.depth is None else self.depth, width)
+        return (*groups, bits.E2M1.codes_per_word * words if self.depth is None else self.depth, width)
 
     def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
         """The logical axes of each of its leaves, in their order, where the matrix it stands for is laid out
@@ -448,13 +418,9 @@ def _e2m1_values(codes: jax.Array) -> jax.Array:
 
 
 def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32) -> jax.Array:
-    """Each word's packed E2M1 codes (`[..., words]` uint32 along a K-major row, `NVFP4_LAYOUT`) as
-    their values in `dtype`, `[..., codes_per_word * words]`, a word's codes its consecutive depths:
-    the one word-to-code decode (row 8718), which reads the words where they lie."""
-    nibbles = (jnp.asarray(words, jnp.uint32)[..., None] >> NVFP4_LAYOUT.shifts()) & jnp.uint32(
-        NVFP4_LAYOUT.mask)
-    return _e2m1_values(nibbles.reshape(
-        *nibbles.shape[:-2], NVFP4_LAYOUT.codes_per_word * nibbles.shape[-2])).astype(dtype)
+    """Each word's packed E2M1 codes (`[..., words]` uint32 along a K-major row, `bits.packed`'s) as their
+    values in `dtype`, `[..., 8 * words]`, a word's codes its consecutive depths (row 8718)."""
+    return _e2m1_values(bits.unpacked(jnp.asarray(words, jnp.uint32), bits.E2M1)).astype(dtype)
 
 
 @functools.cache
@@ -528,22 +494,13 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
     return jax.sharding.reshard(unstage(jax.sharding.reshard(words, whole), whole if kept else None), placed)
 
 
-def _staged_words(codes, xp=jnp):
+def _e2m1_words(codes, xp=jnp):
     """`codes` (`[..., depth, width]` in the depths' own order: E2M1 values, or uint8 nibbles, the codes
-    themselves) packed in OCP's natural order (`NvFp4`), uint32 `[..., depth / 8, width]`, by `xp`'s arrays
-    (NumPy's on the host)."""
-    if xp.dtype(codes.dtype) == xp.dtype(xp.uint8):
-        nibbles = codes.astype(xp.uint32)
-    else:
-        fp32 = codes.astype(xp.float32)
-        words = fp32.view(np.uint32) if xp is np else jax.lax.bitcast_convert_type(fp32, jnp.uint32)
-        nibbles = bits.encoded(words, bits.E2M1, xp)
-    # OCP's natural order (`NVFP4_LAYOUT`): `codes_per_word` consecutive depths per uint32 word.
-    *lead, depth, width = nibbles.shape
-    codes_per_word = NVFP4_LAYOUT.codes_per_word
-    grouped = nibbles.reshape(*lead, depth // codes_per_word, codes_per_word, width)
-    shifts = NVFP4_LAYOUT.shifts(xp)[:, None]
-    return (grouped << shifts).sum(axis=-2, dtype=xp.uint32)
+    themselves) as an `NvFp4`'s words, uint32 `[..., width, depth / 8]`, by `xp`'s arrays (NumPy's on the
+    host)."""
+    if codes.dtype != np.uint8:
+        codes = bits.encoded(codes.astype(xp.float32).view(xp.uint32), bits.E2M1, xp).astype(xp.uint8)
+    return bits.packed(codes.swapaxes(-1, -2), bits.E2M1, xp)
 
 
 def _rounding(x, rounded_to: DTypeLike | None) -> np.dtype | None:
