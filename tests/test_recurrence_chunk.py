@@ -1430,12 +1430,14 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
 
 
-def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round():
+@pytest.mark.parametrize("read", ["output", "value gradient"])
+def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round(read):
     """A 16-bit write gate's call with a skip (`D v`) on Rime's launches, at an H100's facts and lowered to
     their composites' meaning off a GPU, whose write and skip nearly cancel (`D` near -1 against a write gate
-    near 1): its launches' output stays wide where the skip adds to it in the working precision, and rounds
-    once, as the recurrence a token at a time does. Rounded to bf16 before the skip's sum, the output kept
-    none of the launches' low bits: Mamba-2's step write gate's output 28 times the reference's."""
+    near 1): its launches' output, and the values' gradient through them, stay wide where the skip's adds to
+    them in the working precision, and round once, as the recurrence a token at a time does. Rounded to bf16
+    before the skip's sum, each kept none of the launches' low bits: Mamba-2's step write gate's output 28
+    times the reference's."""
     from generation_support import rime_routes
 
     hooks = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True)
@@ -1445,12 +1447,23 @@ def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 16, 16), jnp.float32))
 
+    def read_of(run, operands):
+        if read == "output":
+            return run(hooks, operands)[0]
+
+        def loss(value):
+            out, _ = run(hooks, dataclasses.replace(operands, value=value))
+            return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
+
+        return jax.grad(loss)(operands.value)
+
     with rime_routes("sm90"):
-        dew = jax.jit(lambda x: chunk_on('rime', hooks, x)[0])(operands)
-    reference = jax.jit(lambda x: token_by_token(hooks, x)[0])
+        dew = jax.jit(lambda x: read_of(lambda hooks, x: chunk_on('rime', hooks, x), x))(operands)
+    reference = jax.jit(lambda x: read_of(token_by_token, x))
     with jax.enable_x64(new_val=True):
         truth = reference(widened((operands,))[0])
-    assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip on Rime')
+    assert_rounds_where_the_reference_does(dew, reference(operands), truth,
+                                           f'a write and a skip on Rime, {read}')
 
 
 def test_a_step_write_gates_chunked_reference_is_its_recurrence_where_it_rounds_nothing():

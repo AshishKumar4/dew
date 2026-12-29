@@ -439,8 +439,10 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             g = jnp.broadcast_to(g, value.shape[:3])
         if kernel in ('fla', 'rime'):
             # Rime's output launch weighs each token's own write in its scores' diagonal; fla's port none.
+            # Rime's rule takes the values' wide read where the skip reads it too, so its gradient sums with
+            # the skip's before it rounds (`rime_delta.rule`); fla's port takes them in their own dtype.
             weighed = own_weight if kernel == 'rime' else None
-            tokens = (query, key, own, g, beta, state)
+            tokens = (query, key, wide if kernel == 'rime' and hooks.skip else own, g, beta, state)
             out, final = _on_port(hooks, kernel, tokens, turn, starts, firsts, carried, scale=scale,
                                   max_segments=max_segments, wide=wide_out,
                                   decay_bound=decay_bound, erase=(erase_left, correction), own=weighed)
@@ -1034,9 +1036,10 @@ def _portable(hooks: recurrence.Hooks, chunk_size: int, query, key, value, g, be
 def _read_once(value, work) -> tuple[jax.Array, jax.Array]:
     """`value` read once in the working precision `work` and in its own dtype from that one read: where a
     call reads its values twice, its recurrence's kernel and the skip's `D v` (`recurrence.skipped`), their
-    gradients sum in `work` and round to the values' dtype once. Each widening a 16-bit value apart, the two
-    rounded apart and added in it loses the values' gradient the token recurrence's precision, its forward
-    bitwise the same either way (row 5447)."""
+    gradients sum in `work` and round to the values' dtype once (Rime's rule taking the wide read, its own
+    gradient unrounded to it, `rime_delta.rule`). Each widening a 16-bit value apart, the two rounded apart
+    and added in it loses the values' gradient the token recurrence's precision, its forward bitwise the same
+    either way (row 5447)."""
     wide = value.astype(work)
     return wide, wide.astype(value.dtype)
 
@@ -1296,9 +1299,10 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
     whether it gives starts or its firsts alone (`rime_delta.document_tables`), the final memory the ones they
     leave where it returns those (`Forked.leaves`); the linear rule's where not `delta`; each query reading
     the state `state_read` names. Where given, `own` weighs its current write. The output is fp32 where
-    its caller reads it `wide`."""
-    dtype = jnp.result_type(query, key, value)
-    query, key, value = (x.astype(dtype) for x in (query, key, value))
+    its caller reads it `wide`. The launches read the values in the queries' and keys' dtype; values read
+    wider for a skip's sum take their gradient at their width (`rime_delta.rule`)."""
+    dtype = jnp.result_type(query, key)
+    query, key = query.astype(dtype), key.astype(dtype)
     scale = key.shape[-1] ** -0.5 if scale is None else scale
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     firsts, loads, stores = (None,) * 3 if forked is None else (forked.firsts, forked.loads, forked.stores)
@@ -1516,10 +1520,11 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
         output_dtype = operand if narrow else work
         if kernel == 'rime':
             # The linear rule on Rime's launches, its write gate the step, the skip added after in `work` to
-            # its output, fp32 where the caller reads it wide.
+            # its output, fp32 where the caller reads it wide; the rule reads the values' wide read where the
+            # skip reads it too, its gradient summing with the skip's before it rounds (`rime_delta.rule`).
             values, tokens = _read_once(value, work)
-            out, final = rime_rule(query, key, tokens, g, beta, state, starts=starts, scale=1.0,
-                                   forked=documents, delta=False, wide=wide_read)
+            out, final = rime_rule(query, key, values if hooks.skip else tokens, g, beta, state,
+                                   starts=starts, scale=1.0, forked=documents, delta=False, wide=wide_read)
             return recurrence.skipped(hooks, out, values, {'skip': skip}, work).astype(output_dtype), final
         if kernel == 'tpu':
             x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
