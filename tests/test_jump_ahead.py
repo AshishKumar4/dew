@@ -644,7 +644,11 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_slow_fsdp_
     and fits, and its fit, whose gathers at four microbatches outweigh the remat's at two, is repriced to
     the remat (`FitSearch.repriced`; row 21135). Each plan is kept under the figure that priced it:
     the fast run searches its own, never the slow run's record, and the slow run again starts at its own
-    (row 21137: records were kept under the run's stated FSDP rate alone, none here)."""
+    (row 21137: records were kept under the run's stated FSDP rate alone, none here). Its devices' room is
+    halfway between what its step at two microbatches holds recomputing nothing and what its remats there
+    hold, each as its search compiles it under a limit (`planned`), which holds more than with room to spare
+    (a routed expert's derivative at 'save_dot_except_mlpwi', 0.89 GiB of temporaries with room to spare,
+    0.93 under a limit that room fit)."""
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import chosen
@@ -653,10 +657,17 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_slow_fsdp_
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
                          for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "limited"))
+        limited = planned(hybrid(max(whole4, kept2), devices=2), HYBRID_TEXT)
+        held = [(probe["remat"] is not None, limited["pool"]["limit"] - probe["headroom"])
+                for probe in limited["probes"] if probe["split"] == 2]
+        recomputing, whole2 = (max(need for remat, need in held if remat),
+                               min(need for remat, need in held if not remat))
+        room = (recomputing + whole2) // 2
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         plans = []
         for figure in (1.0e7, 1.0e13, 1.0e7):
-            trainer = hybrid(max(whole4, kept2), devices=2)
+            trainer = hybrid(room, devices=2)
             trainer._compiler._resumed_links = {link_topology(trainer.device_mesh, FSDP_AXIS): figure}
             plan = planned(trainer, HYBRID_TEXT)
             plans.append((plan["split"], plan["remat"] is not None,
