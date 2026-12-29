@@ -16,6 +16,7 @@ import numpy as np
 import scipy.linalg
 
 from dew.nn.fake_quant import E4M3_MAX
+from dew.nn.kernels.generation import backend
 from dew.nn.kernels.product import MXFP8
 from dew.nn.precision import correctly_rounded_divide, exact_float32, float32_einsum, widened
 
@@ -158,3 +159,30 @@ def rotated(values: jax.Array, rotation: jax.Array) -> jax.Array:
     product = float32_einsum("...d,de->...e", widened(values),
                              rotation, precision=exact_float32(None))
     return product.astype(values.dtype)
+
+
+def as_words(x: jax.Array) -> jax.Array:
+    """`x`'s bits with its last axis packed into uint32 words, for a scatter
+    to move on a GPU.
+
+    XLA's scatter stores one element a thread, so bf16 caches moved two bytes
+    a store: Qwen3-0.6B's 8-prompt admission write took 0.63 against 0.28 ms
+    as words over 16 caches on an RTX 4080, the same bits (docs/performance.md).
+    `x` itself where its elements are bool or a word wide already, its last
+    axis does not fill whole words, or the backend is not a GPU, where a TPU
+    tiles two-byte arrays on another axis.
+    """
+    per_word = 4 // x.dtype.itemsize
+    if backend() != 'gpu' or x.dtype == jnp.bool_ or per_word < 2 or x.shape[-1] % per_word:
+        return x
+    pairs = x.reshape(*x.shape[:-1], x.shape[-1] // per_word, per_word)
+    return jax.lax.bitcast_convert_type(pairs, jnp.uint32)
+
+
+def from_words(words: jax.Array, dtype: jnp.dtype) -> jax.Array:
+    """The `dtype` elements `as_words` packed into `words`."""
+    if words.dtype == jnp.dtype(dtype):
+        return words
+    unpacked = jax.lax.bitcast_convert_type(words, dtype)
+    # The last axis named, not inferred, so a leaf with no elements (a one-tap conv's history) keeps it.
+    return unpacked.reshape(*words.shape[:-1], words.shape[-1] * unpacked.shape[-1])

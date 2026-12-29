@@ -400,7 +400,7 @@ def block_scores(query, keys, precision: PrecisionLike) -> jax.Array:
     """The scaled logits `[B, KV, H / KV, K, S]` of a block's queries `[B, K, H, D]` over the keys `[B, S, KV,
     D]`, each key head read by its group of query heads, their product in the query's dtype, its sums in at
     least fp32."""
-    rows, length, heads, width = query.shape
+    rows, length, _, width = query.shape
     compute, kv_heads = query.dtype, keys.shape[2]
     wide = at_least_fp32(compute)
     logits = float32_einsum("blkgd,bskd->bkgls", query.reshape(rows, length, kv_heads, -1, width),

@@ -61,9 +61,7 @@ from dew.nn.kv_cache import (
     STAGED,
     TABLE,
     AdmittedRows,
-    as_words,
     continued_rows,
-    from_words,
     leaf_name,
     pages_read,
     pages_written,
@@ -73,6 +71,7 @@ from dew.nn.kv_cache import (
     staged,
     with_rounding_keys,
 )
+from dew.nn.kv_formats import as_words, from_words
 from dew.nn.lanes import Lanes
 from dew.nn.moe import inference_exchanges
 from dew.nn.paged_entries import GroupedRows, grouped

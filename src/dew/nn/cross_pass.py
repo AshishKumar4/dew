@@ -409,6 +409,11 @@ def _merge_groups(names: Iterable[str]) -> list[tuple[str, ...]]:
     return [group for group in groups if group]
 
 
+def _by_name(merges: Sequence[CrossPassMerge]) -> dict[str, CrossPassMerge]:
+    """`merges` by the name its block gives each (`DecoderBlock.cross_pass`)."""
+    return {merge.name: merge for merge in merges if merge.name is not None}
+
+
 class ServedMessages(NamedTuple):
     """What a layer's merges read of the bank, one read for them all (`served_messages`): each merge's name,
     and its depth mixture `[B, S, sites, D]`."""
@@ -421,7 +426,7 @@ def served_messages(merges: Sequence[CrossPassMerge], bank: jax.Array, dtype) ->
     """What all of a layer's `merges` read of `bank` `[B, S, blocks, D]` in `dtype`, where the call holds
     their packed tables (`served_merge_tables`); None where it holds none, or a quantization may own one or a
     caller watches it, whose calls run through its module (`merged_sites`)."""
-    named = {merge.name: merge for merge in merges}
+    named = _by_name(merges)
     names = tuple(name for group in _merge_groups(named) for name in group)
     first = named[names[0]]
     if not first.has_variable(SERVED_MERGES, "queries") or any(
@@ -437,24 +442,24 @@ def _merged_served(merges: Sequence[CrossPassMerge], reads: tuple[jax.Array, ...
     """`merged_sites` of one sublayer's `merges` from their packed tables and the layer's `messages`: every
     site's input and message joined, one batched product down and one up over the sites, as vLLM's stacked
     controllers run them; an input all of them read (`shared`) normalized once."""
-    names = _merge_groups(merge.name for merge in merges)[0]
-    held = {merge.name: (merge, read) for merge, read in zip(merges, reads, strict=True)}
-    first, spec, compute = held[names[0]][0], merges[0].spec, reads[0].dtype
+    named = _by_name(merges)
+    names, read_by = _merge_groups(named)[0], dict(zip(named, reads, strict=True))
+    first, spec, compute = named[names[0]], merges[0].spec, reads[0].dtype
     wide = at_least_fp32(compute)
     raw = jnp.stack([messages.mixed[:, :, messages.names.index(name)] for name in names]).astype(wide)
     message = residual_rmsnorm(raw, first.norm_eps)
-    u = (reads[0][None] if shared else jnp.stack([held[name][1] for name in names])).astype(wide)
+    u = (reads[0][None] if shared else jnp.stack([read_by[name] for name in names])).astype(wide)
     sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(first.norm_eps, wide))
     joined = jnp.concatenate([jnp.broadcast_to(u / sigma, message.shape), message], axis=-1)
     state = computed_einsum('tbsd,tdr->tbsr', joined, first.get_variable(SERVED_MERGES, "down"),
                             dtype=compute)
     if spec.read_at is not None and (at := _cache.read_ambient(_CLOCK)) is not None:
-        timed = jnp.stack([jnp.einsum('r,rk->k', at, held[name][0].clock) for name in names])
+        timed = jnp.stack([jnp.einsum('r,rk->k', at, named[name].clock) for name in names])
         state = state + timed[:, None, None].astype(state.dtype)
     gates = jnp.tanh(computed_einsum('tbsr,tro->tbso', state, first.get_variable(SERVED_MERGES, "up"),
                                      dtype=compute))
     merged = _gated(u, sigma, raw, message, gates, spec, compute)
-    return tuple(merged[names.index(merge.name)] for merge in merges)
+    return tuple(merged[names.index(name)] for name in named)
 
 
 def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.Array, ...], bank: jax.Array,

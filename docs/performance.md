@@ -2147,7 +2147,7 @@ thread, so a bf16 cache moved two bytes a store. At 128 rows each decode
 layer's key and value writes took 3.7 us apiece, and an admission's prefill
 windows took 28 us a cache. On a GPU, `write_cache` and admission's
 placement now move a one- or two-byte cache's bits as uint32 words
-(`dew.nn.kv_cache.as_words`). A word-wide or boolean leaf and an axis that
+(`dew.nn.kv_formats.as_words`). A word-wide or boolean leaf and an axis that
 does not fill whole words are written as they are, and so is every cache on
 a TPU, which tiles two-byte arrays on another axis. Over 16 caches in
 isolation the decode write went from 0.113 to 0.099 ms and admission's from

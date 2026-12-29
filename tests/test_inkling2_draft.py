@@ -201,7 +201,7 @@ def test_a_server_folds_the_drafts_readout_in_float64_as_the_reference_does():
     def double(leaf):
         return np.asarray(leaf).astype(bf16).astype(np.float64)
 
-    rows = double(narrow.model.apply(narrow.variables, method='output_table').rows())
+    rows = double(nn.unbox(narrow.model.apply(narrow.variables, method='output_table')).rows())
     for name, folded in (('spread', rows @ double(readout['kernel']).T),
                          ('offset', rows @ double(readout['bias']))):
         assert held[name].dtype == bf16
@@ -386,7 +386,7 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, targe
 
     assert_as_exact(attended, formula, draw, f'a block beside its context, {page_size}, {window}, {target}',
                     seeds=16)
-    cache = beside.init(jax.random.key(0), *draw(0), valid=valid)['cache']
+    cache = nn.unbox(beside.init(jax.random.key(0), *draw(0), valid=valid))['cache']
     with contextlib.nullcontext() if target is None else generation.assumed(target):
         launches = _composites(jax.make_jaxpr(step)({'cache': cache}, *draw(0)), include_decode=True)
     assert bool(launches) == (target is not None)
