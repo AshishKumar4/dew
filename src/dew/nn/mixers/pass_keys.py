@@ -103,18 +103,19 @@ def shared_entry(module: CausalSelfAttention, kv_store: dict) -> tuple:
 
 
 def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array, places,
-              documents: jax.Array | None, prologues: tuple[Hook, Hook] | None, decode: bool, append
+              slots, documents: jax.Array | None, prologues: tuple[Hook, Hook] | None, decode: bool, append
               ) -> tuple[PassKV | OwnWindow | None, jax.Array, tuple[Hook, Hook] | None]:
     """What a looped block's later pass reads beside its own keys, with the call's keys and prologues as both
-    take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`); over a
-    cache its own keys of its window (`ringed`, beside its first pass's store, `opened`), or a layer
-    sharing another's keys its provider's (`shared_window`); else None, a first pass's, whose cached call
-    publishes none."""
+    take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`), its keys
+    at their tokens' `places`; over a cache its own keys of its window (`ringed`, beside its first pass's
+    store, `opened`), or a layer sharing another's keys its provider's (`shared_window`), at their cache's
+    `slots` (a sharer's its provider's), whatever places its tokens lie at; else None, a first pass's, whose
+    cached call publishes none."""
     window = module.ctx.pass_kv_window
     if isinstance(append, Reading) and window is not None:
         return ringed(module, kv_store, key, value, append, window), key, prologues
     if decode and module.ctx.kv_shared and window is not None and kv_store is not None and in_later_pass():
-        return shared_window(kv_store, module.ctx.kv_store_key, key, value, places, window), key, prologues
+        return shared_window(kv_store, module.ctx.kv_store_key, key, value, slots, window), key, prologues
     name = module.ctx.pass_kv
     if name is None or kv_store is None or decode:
         return None, key, prologues
