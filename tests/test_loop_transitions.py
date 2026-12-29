@@ -891,11 +891,16 @@ def test_plain_lora_names_no_routed_expert_of_a_fused_bank():
 
 
 # The exchange's draws spread over map tasks (`map_judge`), the trained sites' five looks' worth, a look a
-# task: its six layers' leaves of a few elements a layer resolve no sooner. A group over two devices sends a
-# frozen expert one token now and then, whose kernel's gradient rows are that token's inputs times one row
-# each: a row's error is its input's, which cancellation upstream amplifies alike in both arms (gate_proj's
-# and up_proj's worst rows both 2.721e-02 of their size), one value ruling the row, so the site
-# declares its weighed check (`assert_as_exact`'s `conditioning`, sized paired at 256 on the fleet).
+# task: its six layers' leaves of a few elements a layer resolve no sooner. A draw holds 128 tokens
+# (`EXCHANGED`): of 24, a frozen expert got one now and then, whose kernel's gradient rows are that token's
+# inputs times one row each, so a row's error was its input's, which cancellation upstream amplifies alike in
+# both arms (gate_proj's and up_proj's worst rows both 2.721e-02 of their size). One value ruling the row left
+# a group over two devices undecided at every look, past 1,600 draws and its weighed check's 1,280; at 128
+# tokens it decides by 512. It keeps that check (`assert_as_exact`'s `conditioning`, sized paired at 256 on
+# the fleet).
+EXCHANGED = (8, 16)
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("experts", "groups", "devices"), [
     pytest.param(8, 2, 2, id="8-2-2", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
@@ -908,7 +913,7 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
     device holds whole or in part, a device's experts across groups (6 over 3 devices in 2 groups), and a
     group an expert."""
     base = _experts(experts=experts)
-    base_vars = unboxed(base.init(jax.random.key(42), _tokens(0, (4, 6)), train=False))
+    base_vars = unboxed(base.init(jax.random.key(42), _tokens(0, EXCHANGED), train=False))
     lora = LoRA(rank=4, modules=("gate_proj", "up_proj"), alpha=8.0, expert_groups=groups)
     adapted = lora.apply(base, base_vars, key=jax.random.key(43))
     wide = lora.apply(float64_twin(base), base_vars, key=jax.random.key(43)).model
@@ -927,8 +932,9 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
 
     def draw(seed):
         variables = _drawn_factors(adapted.variables, jax.random.fold_in(jax.random.key(44), seed))
-        ids = _tokens(seed, (4, 6))
-        cotangent = jnp.asarray(np.random.default_rng([0x7E4, seed]).normal(size=(4, 6, VOCAB)), jnp.float32)
+        ids = _tokens(seed, EXCHANGED)
+        cotangent = jnp.asarray(np.random.default_rng([0x7E4, seed]).normal(size=(*EXCHANGED, VOCAB)),
+                                jnp.float32)
         return variables["params"], variables[FROZEN], ids, cotangent
 
     @jax.jit
