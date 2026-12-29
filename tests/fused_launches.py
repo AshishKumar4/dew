@@ -90,8 +90,9 @@ def table(cells: Iterable[tuple[str, dict]]) -> dict:
             for kind, launches in kinds.items():
                 stated = found.setdefault(flow, {}).setdefault(kind, {"on": [], "fused": {}})
                 stated["on"].append(gpu)
-                for site, count in launches.items():
-                    stated["fused"].setdefault(site, {})[gpu] = count
+                for site, fused in launches.items():
+                    for arrays, count in fused.items():
+                        stated["fused"].setdefault(site, {}).setdefault(arrays, {})[gpu] = count
     return found
 
 
