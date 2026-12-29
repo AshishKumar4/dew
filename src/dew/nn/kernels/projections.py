@@ -2169,12 +2169,13 @@ def _gathered_projection(rows, matrices, out_dtype, precision):
     manual mesh when the layer runs there."""
     from dew.nn.programs import on_each_device
 
-    with on_each_device():
+    def decided():
         width = sum(each.shape[1] for each in matrices)
         matrix = jax.ShapeDtypeStruct((rows.shape[-1], width), matrices[0].dtype)
         product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-        decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
-        return decision
+        return _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)[0]
+
+    return on_each_device(decided)
 
 
 def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:

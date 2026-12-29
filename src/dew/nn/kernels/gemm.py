@@ -793,16 +793,24 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     epilogue_arrays, epilogue_axes = epilogue_sides
-    portable = functools.partial(transposed_mainloop, Transposed(
+    base_call = Transposed(
         prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype,
-        unreduced=unreduced))
-    # Each device computes its gradient cells over the full contraction.
-    if (mapped := cells_mapped(functools.partial(
-            _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced), lhs, rhs, group_sizes,
-            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
-            out_dtype=out_dtype, meaning=portable)) is not None:
+        unreduced=unreduced)
+    # Each device computes its gradient cells over the full contraction; when admitted, bind the exact
+    # chosen splits into the portable meaning so primal and derivative share one layout and one hook trace.
+    mapped, fallback_units = cells_mapped(
+        functools.partial(
+            _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype,
+            precision=precision, interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced),
+        lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
+        out_dtype=out_dtype,
+        meaning_for=lambda chosen: functools.partial(
+            transposed_mainloop, dataclasses.replace(base_call, mapped_splits=chosen)),
+    )
+    if mapped is not None:
         return mapped
+    portable = functools.partial(
+        transposed_mainloop, dataclasses.replace(base_call, cell_units=fallback_units))
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
 

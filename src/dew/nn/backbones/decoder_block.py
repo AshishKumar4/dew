@@ -740,15 +740,31 @@ which its bias is drawn at."""
 """What 'minimal_with_delta_proj_scan_and_conv' keeps after the attention's names, which the rungs above it
 keep after the norms' outputs, each recipe's names in the order its name records (`remat_record`)."""
 
+def _offloaded(base: RematPolicy, *names: str) -> RematPolicy:
+    """`base` holding `names` in pinned host memory in place of the device: moved from its saves to its
+    offloads, in the order given, every other field its own (`REMAT_POLICIES`' host presets)."""
+    return dataclasses.replace(base, save=tuple(name for name in base.save if name not in names),
+                               offload=(*base.offload, *names))
+
+
+_CONTEXT_MEMORY = RematPolicy(save=(
+    *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES,
+    Residual.DELTA_INVERSE, Residual.DELTA_MEMORY))
+_CONTEXT_DELTA = RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *_DELTA_PROJ_SAVES))
+_MINIMAL = RematPolicy(save=ATTENTION_RESIDUALS + MLP_RESIDUALS)
+_MINIMAL_WITH_CONTEXT = RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS))
+"""The device presets the host presets move names of (`_offloaded`)."""
+
 REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
     'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
-    'minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory': RematPolicy(save=(
-        *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES,
-        Residual.DELTA_INVERSE, Residual.DELTA_MEMORY)),
+    'minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory': _CONTEXT_MEMORY,
     'minimal_with_context_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
+    'minimal_with_context_delta_proj_scan_and_conv': _CONTEXT_DELTA,
+    'minimal_with_context_delta_proj_scan_conv_offload_mlpwi': _offloaded(
+        _CONTEXT_DELTA, Residual.GATE_PROJ, Residual.UP_PROJ),
     'minimal_with_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
     'minimal_with_normed_delta_proj_scan_and_conv': RematPolicy(save=(
@@ -757,30 +773,23 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
                                                      *MLP_RESIDUALS)),
     'minimal_with_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONV, *MLP_RESIDUALS)),
-    'minimal': RematPolicy(save=ATTENTION_RESIDUALS + MLP_RESIDUALS),
-    'minimal_with_context': RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
-    'minimal_with_context_offload_q_proj': RematPolicy(
-        save=(*(r for r in ATTENTION_CONTEXT_RESIDUALS if r != Residual.Q_PROJ), *MLP_RESIDUALS),
-        offload=(Residual.Q_PROJ,)),
-    'minimal_with_context_offload_gate': RematPolicy(
-        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.UP_PROJ, Residual.DOWN_PROJ),
-        offload=(Residual.GATE_PROJ,)),
-    'minimal_with_context_offload_mlpwi': RematPolicy(
-        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.DOWN_PROJ),
-        offload=(Residual.GATE_PROJ, Residual.UP_PROJ)),
-    'minimal_with_context_offload_all': RematPolicy(
-        offload=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
-    'minimal_with_context_mixer_normed_delta_proj_scan_conv_memory_offload': RematPolicy(
-        save=(Residual.DOWN_PROJ,),
-        offload=(*ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED,
-                 Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, Residual.DELTA_INVERSE,
-                 Residual.DELTA_MEMORY, Residual.GATE_PROJ, Residual.UP_PROJ)),
+    'minimal': _MINIMAL,
+    'minimal_with_context': _MINIMAL_WITH_CONTEXT,
+    'minimal_with_context_offload_q_proj': _offloaded(_MINIMAL_WITH_CONTEXT, Residual.Q_PROJ),
+    'minimal_with_context_offload_gate': _offloaded(_MINIMAL_WITH_CONTEXT, Residual.GATE_PROJ),
+    'minimal_with_context_offload_mlpwi': _offloaded(
+        _MINIMAL_WITH_CONTEXT, Residual.GATE_PROJ, Residual.UP_PROJ),
+    'minimal_with_context_offload_all': _offloaded(_MINIMAL_WITH_CONTEXT, *_MINIMAL_WITH_CONTEXT.save),
+    'minimal_with_context_mixer_normed_delta_proj_scan_conv_memory_offload': _offloaded(
+        _CONTEXT_MEMORY, *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED,
+        Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, Residual.DELTA_INVERSE, Residual.DELTA_MEMORY,
+        Residual.GATE_PROJ, Residual.UP_PROJ),
     'save_dot_except_mlp': RematPolicy(save=ATTENTION_RESIDUALS),
     'save_dot_with_context_except_mlp': RematPolicy(save=ATTENTION_CONTEXT_RESIDUALS),
     'save_dot_except_mlpwi': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.DOWN_PROJ)),
     'save_qkv_proj': RematPolicy(save=QKV_RESIDUALS),
     'save_out_proj': RematPolicy(save=(Residual.O_PROJ,)),
-    'minimal_offloaded': RematPolicy(offload=ATTENTION_RESIDUALS + MLP_RESIDUALS),
+    'minimal_offloaded': _offloaded(_MINIMAL, *_MINIMAL.save),
     'q_proj_offloaded': RematPolicy(offload=(Residual.Q_PROJ,)),
     'qkv_proj_offloaded': RematPolicy(offload=QKV_RESIDUALS),
 }
@@ -789,6 +798,14 @@ largest first, and Dew's `all_but_delta_memory`, which recomputes only a
 delta rule's memory (a config's name; the ladder's rung is the next, which
 `RETIRED_RUNGS` restores it as), `all_but_recurrence_memory`, which recomputes
 it and log-linear attention's level reads a level at a time,
+`minimal_with_context_delta_proj_scan_and_conv`, which keeps every product's output and the attention's
+context and recomputes only the norms (`Residual.NORMED`, `Residual.MIXER_NORMED`), elementwise values of what
+it keeps, and its sibling that keeps the MLP's gate and up projections' outputs in pinned host memory in place
+of the device (`..._offload_mlpwi`: a host whose link to the device hides the copies, an NVLink-C2C one, takes
+it by name; no rung, as a PCIe link's copies stall a step an in-device rung runs without them). Each host
+preset moves the names it holds on the host from its device preset's saves (`_offloaded`); one moving the
+gate's alone splits a packed feed-forward's value, each half where the preset places it
+(`residuals.gate_up_apart`),
 `minimal_with_mixer_normed_delta_proj_scan_and_conv`, which keeps a mixer's own norm's output
 (`Residual.MIXER_NORMED`) beside the next one's saves,
 `minimal_with_normed_delta_proj_scan_and_conv`, which keeps each pre-norm's output (`Residual.NORMED`)
@@ -851,13 +868,12 @@ def remat_policy(
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_recurrence_memory'],
     REMAT_POLICIES['minimal_with_context_mixer_normed_delta_proj_scan_and_conv'],
-    REMAT_POLICIES['minimal_with_mixer_normed_delta_proj_scan_and_conv'],
-    REMAT_POLICIES['minimal_with_normed_delta_proj_scan_and_conv'],
+    REMAT_POLICIES['minimal_with_context_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
     REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
-weakest first; each rung is slower and holds less (docs/performance.md).
+weakest first; each rung is slower and holds less on the device (docs/performance.md).
 'all_but_recurrence_memory' recomputes a delta rule's memory, as fla's
 backward always does, and log-linear attention's level reads a level at a
 time (a call's peak a level's reads, for each level's formed twice), the one
@@ -872,13 +888,13 @@ it with 28 GiB to spare took 'full' for want of it, recomputing every expert's
 products). Each rung recomputes all the one above it does, so a rung keeping
 the delta rule's memory, which 'all_but_recurrence_memory' recomputes, has no
 place on it;
-'minimal_with_mixer_normed_delta_proj_scan_and_conv' keeps a mixer's own
-norm's output (a gated delta net's gated norm) beside the next rung's saves,
-so its backward forms that norm again for no out projection's weight gradient;
-'minimal_with_normed_delta_proj_scan_and_conv' keeps each pre-norm's output
-beside the next rung's saves, so its backward replays no norm for the rows its
-projections' weight gradients read, where the next rung replays each layer's
-norms (a seam norm's included);
+'minimal_with_context_delta_proj_scan_and_conv' drops the norms' outputs (each
+pre-norm's and a mixer's own) and keeps the rest: its backward still recomputes
+no product and replays no attention, its norms formed again from values it
+keeps. A layer's norms' outputs, two [tokens, width] values and a delta net's
+gated norm's, hold more than an attention's context, so a rung keeping the
+norms without the context, which replays every attention's forward for it,
+holds more and recomputes more than this one (`RETIRED_RUNGS`);
 'minimal_with_delta_proj_scan_and_conv' keeps
 a gated delta net's projections' outputs beside the next rung's saves, so a
 step that fits with them recomputes no GEMM of those layers, where the next
@@ -888,13 +904,16 @@ recurrence's scan output and its short conv output beside 'minimal''s, so a
 step that does not fit recomputes the rest of a layer before its scan, faster
 than 'minimal_with_conv' for a little more held (docs/performance.md);
 'minimal_with_conv' keeps the conv alone.
+Every rung holds on the device alone, as a PCIe link's copies stall a step a
+rung that fits in device memory runs without them; the presets that hold
+residuals in pinned host memory are named, no rung.
 'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
 projection's output, a [tokens, width] value, and recomputes its gate and up
 projections, two [tokens, width] x [width, hidden] dots, whose [tokens,
 hidden] outputs are the MLP's largest: it holds what 'save_dot_except_mlp'
 holds, whose down projection's dot it does not recompute, so the ladder
 climbs to it in that one's place. A decoder
-without a recurrence skips both, as it would compile 'minimal''s step. A
+without a recurrence skips the recurrence's rungs, as it would compile 'minimal''s step. A
 decoder's own remat is where it starts, and it moves up one rung at a time
 (`CausalTransformer.recompute_more`),
 past a rung that keeps nothing more of its layers' names than the next, never
@@ -903,7 +922,11 @@ past a policy the ladder names."""
 
 RETIRED_RUNGS: Mapping[RematPolicy, RematPolicy] = {
     REMAT_POLICIES['save_dot_except_mlp']: REMAT_POLICIES['save_dot_except_mlpwi'],
-    REMAT_POLICIES['all_but_delta_memory']: REMAT_POLICIES['all_but_recurrence_memory']}
+    REMAT_POLICIES['all_but_delta_memory']: REMAT_POLICIES['all_but_recurrence_memory'],
+    REMAT_POLICIES['minimal_with_mixer_normed_delta_proj_scan_and_conv']:
+        REMAT_POLICIES['minimal_with_context_delta_proj_scan_and_conv'],
+    REMAT_POLICIES['minimal_with_normed_delta_proj_scan_and_conv']:
+        REMAT_POLICIES['minimal_with_context_delta_proj_scan_and_conv']}
 """Each rung an earlier `DECODER_REMAT` climbed to that this one does not hold, by the rung that took its
 place: a checkpoint's recorded climb to it restores it as itself (`decoder_recompute.restored`), so the run
 computes what the run it continues did, and climbs on from where its successor stands (`more`)."""
