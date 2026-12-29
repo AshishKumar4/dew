@@ -22,7 +22,7 @@ import numpy as np
 from flax import struct
 
 from dew.batch import COORDINATES_FIELD, FLAT, POSITIONS_FIELD, SEGMENTS_FIELD, VALIDITY_FIELD, Batch
-from dew.mesh import explicit_placement, inferred_like, mesh_axes, whole_along
+from dew.mesh import explicit_placement, inferred_like, kept_axes, mesh_axes, spec_axes, whole_along
 
 
 def document_spans(segments, count: int, *, xp=jnp):
@@ -471,7 +471,9 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
     `reduce` of the blocks' totals before it, the axis padded with `identity` to whole blocks. Where an
     Explicit mesh axis splits the scanned axis, each shard scans its own slice in local blocks and
     carries the preceding shards' totals across the split axes (`shard_map`), so any shard count and
-    length scan without cross-shard padding or reshapes. An empty axis scans to itself."""
+    length scan without cross-shard padding or reshapes; manual over every Explicit axis placing `x`, its
+    rows as they lie, so no axis left to the partitioner gathers a row's slices across another (a data
+    axis's). An empty axis scans to itself."""
     moved = jnp.moveaxis(x, axis, -1)
     *lead, length = moved.shape
     if length == 0:
@@ -489,8 +491,7 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
     assert placed is not None
     shards = math.prod(placed.mesh.shape[name] for name in seq_axes)
     local_blocks = max(1, min(length // shards, -(-SCAN_BLOCKS // shards)))
-    seq_spec = seq_axes[0] if len(seq_axes) == 1 else seq_axes
-    spec = jax.sharding.PartitionSpec(*(None,) * len(lead), seq_spec)
+    spec = kept_axes(placed.spec, set(placed.mesh.explicit_axes).__contains__)
 
     def per_shard(part):
         scanned = _local_blocked_scan(part, local_blocks, scan, reduce, combine, identity)
@@ -505,7 +506,7 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
         return combine(scanned, carry[..., None]).astype(part.dtype)
 
     joined = jax.shard_map(per_shard, mesh=placed.mesh, in_specs=spec, out_specs=spec,
-                           axis_names=frozenset(seq_axes), check_vma=False)(moved)
+                           axis_names=frozenset(spec_axes(spec)), check_vma=False)(moved)
     return jnp.moveaxis(joined, -1, axis)
 
 
