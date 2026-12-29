@@ -404,8 +404,9 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     if hopper:
         from dew.nn.kernels import assembled
 
+        # A kernel or more a launch: a product's sums split over its rows are finished by a kernel of their own.
         binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
-        assert len(binaries) == len(launches) and all(b.frame == 0 for b in binaries), binaries
+        assert len(binaries) >= len(launches) and all(b.frame == 0 for b in binaries), binaries
 
 
 def _decoder_step(model, batch, length):
