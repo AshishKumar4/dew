@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-import functools
 import logging
 import math
 import re
@@ -36,18 +35,17 @@ INLINED = frozenset({"pjit", "jit", "closed_call", "core_call"})
 """The call primitives whose body is printed in their place: a call that computes its body, no rule of its
 own (a custom derivative's call is refused, its rule not a value's)."""
 
-IMPORTS = ({"functools": "import functools", "Callable": "from collections.abc import Callable"},
-           {"jnp": "import jax.numpy as jnp", "np": "import numpy as np", "lax": "from jax import lax"},
+IMPORTS = ({"jnp": "import jax.numpy as jnp", "np": "import numpy as np", "lax": "from jax import lax"},
            {"activations": "from dew.nn import activations", "precision": "from dew.nn import precision",
             "_generated": "from dew.nn.derived import _generated"})
 """The imports a printed function or a generated module may read, by the name it reads, in the tree's
-sections (the standard library's, the third parties', Dew's) and order (`imports`)."""
+sections (the third parties', Dew's) and order (`imports`)."""
 
 
 def imports(text: str) -> list[str]:
     """The imports `text` reads (`IMPORTS`), each where it reads its name, a blank line between sections."""
-    # A name read as a module's (`np.`) or a generic's (`Callable[`), never a keyword argument's.
-    found = [_joined([line for name, line in section.items() if re.search(rf"(?<![\w.]){name}[.\[]", text)])
+    # A name read as a module's (`np.`), never a keyword argument's.
+    found = [_joined([line for name, line in section.items() if re.search(rf"(?<![\w.]){name}\.", text)])
              for section in IMPORTS]
     return [line for number, lines in enumerate(section for section in found if section)
             for line in ([""] if number else []) + lines]
@@ -75,12 +73,6 @@ class Ref:
 
 
 @dataclasses.dataclass(frozen=True)
-class PrimitiveRef(Ref):
-    """A helper's argument standing for the primitive each of its copies binds (a shift's direction,
-    `_component_sharing`): bound as a primitive is (`_called`)."""
-
-
-@dataclasses.dataclass(frozen=True)
 class Extent:
     operand: Ref
     axis: int
@@ -100,12 +92,11 @@ class Layout:
 
 @dataclasses.dataclass(frozen=True)
 class Literal:
-    dtype: str | Ref | DtypeOf
+    dtype: str | DtypeOf
     shape: tuple[int, ...]
     data: bytes
     """Its value's bytes in its dtype; a float written over an input's dtype (`DtypeOf`), its value's as
     float64 holds it exactly."""
-    integer: int | Ref | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -131,19 +122,7 @@ class StaticTuple:
     values: tuple[Operand, ...]
 
 
-@dataclasses.dataclass(frozen=True)
-class Switch:
-    """A choice of a body by a value the program computes (`lax.cond`'s equation, a range rescue run only
-    where a tile needs it): `lax.switch` of its index over its branches, each a function of its operands
-    printed before the function choosing it and named after it (`Body.render`), or, its body None, the
-    function its label names (a module's generated branches each printed once, `generate._emitted`)."""
-
-    index: Operand
-    branches: tuple[tuple[str, Body | None], ...]
-    operands: tuple[Operand, ...]
-
-
-type Operand = (Ref | Extent | Layout | Literal | Primitive | Call | ScalarParameter | StaticTuple | Switch
+type Operand = (Ref | Extent | Layout | Literal | Primitive | Call | ScalarParameter | StaticTuple
                 | int | str | np.dtype | enum.Enum | None)
 
 
@@ -154,8 +133,7 @@ class Binding:
     unpack: bool = False
     constant: bool = False
 
-    def lines(self, scope: str = "") -> list[str]:
-        """Its lines in the function `scope`, after which a switch names its branches (`Body.render`)."""
+    def lines(self) -> list[str]:
         names = ", ".join(self.targets)
         if self.unpack and len(self.targets) == 1:
             names += ","
@@ -167,11 +145,6 @@ class Binding:
                 lhs = wrapped("    (", list(self.targets), ",")
                 return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
             return wrapped(head + callee, arguments, ")")
-        if isinstance(self.value, Switch):
-            choices = _tuple(label if body is None else f"{scope}_{label}"
-                             for label, body in self.value.branches)
-            return wrapped(head + "lax.switch(", [expression(self.value.index), choices,
-                                                  *map(expression, self.value.operands)], ")")
         if self.constant and isinstance(self.value, Literal):
             assert isinstance(self.value.dtype, str)
             held = np.frombuffer(self.value.data, np.dtype(self.value.dtype)).reshape(self.value.shape)
@@ -186,24 +159,20 @@ class Body:
     outputs: tuple[Operand, ...]
 
     def render(self, name: str) -> str:
-        """Its text as the function `name`, each branch a switch of it chooses (`Switch`) a function printed
-        before it, named `name` and the branch's label."""
-        branches = "".join(body.render(f"{name}_{label}") + "\n\n" for statement in self.statements
-                           if isinstance(statement, Binding) and isinstance(statement.value, Switch)
-                           for label, body in statement.value.branches if body is not None)
+        """Its text as the function `name`."""
         lines = wrapped(f"def {name}(", list(self.inputs), "):")
         for statement in self.statements:
-            lines.extend([statement] if isinstance(statement, str) else statement.lines(name))
+            lines.extend([statement] if isinstance(statement, str) else statement.lines())
         lines.extend(wrapped("    return (", list(map(expression, self.outputs)),
                              ",)" if len(self.outputs) == 1 else ")"))
-        return branches + "\n".join(lines) + "\n"
+        return "\n".join(lines) + "\n"
 
 
 def _called(call: Call) -> tuple[str, list[str]]:
     """`call`'s callee and its arguments as written: a primitive of several operands bound through
     `_generated.bound`, its operands cast to vary alike first as JAX's own operations cast them; any other
     called as it is."""
-    if isinstance(call.callee, Primitive | PrimitiveRef) and len(call.operands) > 1:
+    if isinstance(call.callee, Primitive) and len(call.operands) > 1:
         return "_generated.bound", [expression(call.callee), *_arguments(call)]
     callee = call.callee
     return callee if isinstance(callee, str) else expression(callee) + ".bind", _arguments(call)
@@ -231,14 +200,9 @@ def expression(value: Operand) -> str:
     if isinstance(value, StaticTuple):
         return _tuple(map(expression, value.values))
     if isinstance(value, Literal):
-        if isinstance(value.integer, Ref):
-            assert not isinstance(value.dtype, DtypeOf)
-            dtype = value.dtype.name if isinstance(value.dtype, Ref) else f"jnp.dtype({value.dtype!r})"
-            return f"np.array({value.integer.name}, dtype={dtype})"
         if isinstance(value.dtype, DtypeOf):
             (real,) = np.frombuffer(value.data, np.float64)
             return f"np.array({_float(float(real))}, dtype={value.dtype.operand.name}.dtype)"
-        assert isinstance(value.dtype, str)
         held = np.frombuffer(value.data, np.dtype(value.dtype)).reshape(value.shape)
         return _value(held, np.dtype(value.dtype))
     return _param(value)
@@ -251,8 +215,7 @@ def _tuple(parts) -> str:
 
 def _literal(value, dtype=None) -> Literal:
     held = np.asarray(value, dtype=dtype)
-    scalar = int(held) if not held.ndim and jnp.issubdtype(held.dtype, jnp.integer) else None
-    return Literal(held.dtype.name, tuple(held.shape), held.tobytes(), scalar)
+    return Literal(held.dtype.name, tuple(held.shape), held.tobytes())
 
 
 @dataclasses.dataclass
@@ -326,12 +289,11 @@ class _Printer:
         return f"({'-' if negated else ''}{value}, jnp.zeros_like({value}))"
 
 
-def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
-           borrow_shapes: bool = False) -> tuple[str, bool]:
+def source(closed: core.Jaxpr, name: str, *, compensated: bool = False) -> tuple[str, bool]:
     """`closed` printed as a function `name` over its inputs returning its outputs as a tuple, and whether a
     sum was compensated (`compensated`: always False where it is not asked). Raises `Unprintable` for an
     equation no plain call writes."""
-    body, used = formed(closed, compensated=compensated, borrow_shapes=borrow_shapes)
+    body, used = formed(closed, compensated=compensated)
     text = body.render(name)
     held(loaded(text, name), closed)
     return text, used
@@ -339,7 +301,8 @@ def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
 
 def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool = False,
            borrow_placement: bool = False, rows: bool = False) -> tuple[Body, bool]:
-    """Collect bindings and their typed operands before rendering any component source. With
+    """`closed`'s bindings and their typed operands, before any text is rendered, and whether a sum was
+    compensated (`source`). With `borrow_shapes`, an extent of an input is read off it. With
     `borrow_placement`, a broadcast to the shape of the first input of the largest rank takes that input's
     placement as it runs (`_generated.placed_like`): a selection between it and the input is legal on an
     explicit mesh, where an unplaced broadcast is replicated. With `rows` (a rows form's, rows first), a
@@ -427,9 +390,6 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
             printer.names[out] = printer.fresh()
             printer.emit(printer.names[out], "activations.logistic", [printer.atom(operand)])
             continue
-        if primitive is lax.cond_p:
-            _switch(printer, equation)
-            continue
         if getattr(lax, f"{primitive.name}_p", None) is not primitive:
             raise Unprintable(f"no plain call writes a {primitive.name} equation")
         outputs = [printer.fresh() for _ in equation.outvars]
@@ -446,35 +406,6 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
                               else value) for key, value in keywords)
         printer.lines.append(Binding(tuple(outputs), Call(Primitive(primitive), operands, keywords),
                                      unpack=primitive.multiple_results))
-
-
-def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
-    """A `cond` equation printed as `lax.switch` of its index (`Switch`), each branch a function of the
-    operands printed by a printer of its own and labelled by this one's count; where this one reads extents
-    off its inputs (`formed`'s `borrow_shapes`), a branch reads them off its own."""
-    index, *operands = equation.invars
-    branches = []
-    for branch in equation.params["branches"]:
-        # A branch's program with its own constants (JAX's closed program is its jaxpr's alias), as `_body`
-        # reads an inlined one.
-        jaxpr: core.Jaxpr = branch.jaxpr
-        inner = _Printer()
-        inputs = inner.inputs(jaxpr.invars)
-        if printer.dimensions:
-            for var, arg in zip(jaxpr.invars, inputs, strict=True):
-                for axis, extent in enumerate(_shaped(var).shape):
-                    if isinstance(extent, int) and extent > 1:
-                        inner.dimensions.setdefault(extent, Extent(Ref(arg), axis))
-        for var, value in zip(jaxpr.constvars, branch.consts, strict=True):
-            inner.names[var] = inner.fresh("c")
-            inner.lines.append(Binding((inner.names[var],), _literal(value), constant=True))
-        _body(inner, jaxpr, None)
-        outputs = tuple(inner.operand(atom) for atom in jaxpr.outvars)
-        branches.append((printer.fresh("branch"), Body(tuple(inputs), tuple(inner.lines), outputs)))
-    chosen = Switch(printer.operand(index), tuple(branches), tuple(map(printer.operand, operands)))
-    targets = [printer.fresh() for _ in equation.outvars]
-    printer.names.update(zip(equation.outvars, targets, strict=True))
-    printer.lines.append(Binding(tuple(targets), chosen, unpack=True))
 
 
 def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
@@ -518,8 +449,7 @@ def _rank_free(printer: _Printer, key: str, value) -> Call | None:
 def _ended(printer: _Printer, equation: jcore.JaxprEqn, key: str, value) -> Layout | None:
     """A slice's limits where it borrows extents (`formed`'s `borrow_shapes`): each that is its operand's
     extent on its axis read off the operand (`operand.shape[axis]`), a slice to the end at whatever extent,
-    so forms alike but for it print alike (a range rescue's branch at each width a case takes, printed once,
-    `generate._hoisted`); None for any other parameter."""
+    so forms alike but for it print alike; None for any other parameter."""
     if not printer.dimensions or equation.primitive is not lax.slice_p or key != "limit_indices":
         return None
     (operand,) = equation.invars
@@ -703,9 +633,8 @@ def loaded_module(text: str, name: str) -> Mapping[str, object]:
     from dew.nn import activations, precision
     from dew.nn.derived import _generated
 
-    namespace: dict[str, object] = {"Callable": Callable, "jax": jax, "jnp": jnp, "np": np, "lax": lax,
-                                    "precision": precision, "activations": activations,
-                                    "functools": functools, "_generated": _generated}
+    namespace: dict[str, object] = {"jnp": jnp, "np": np, "lax": lax, "precision": precision,
+                                    "activations": activations, "_generated": _generated}
     exec(compile(text, f"<printed {name}>", "exec"), namespace)
     return namespace
 

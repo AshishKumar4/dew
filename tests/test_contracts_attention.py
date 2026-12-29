@@ -265,6 +265,95 @@ def test_a_quantized_attention_step_is_taken_again_with_no_trace():
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other), strict=True)
 
 
+class _CausalOnValues(nn.Module):
+    """Causal attention on Rime of zero queries and keys over `value`, its rows' cumulative means; and the
+    pullback of a `cotangent` taken within the call (`pulled`)."""
+
+    @nn.compact
+    def __call__(self, value):
+        zeros = jnp.zeros_like(value)
+        return attention.scaled_dot_product_attention(zeros, zeros, value, implementation="rime", causal=True)
+
+    def pulled(self, value, cotangent):
+        _, pullback = jax.vjp(lambda held: self.__call__(held), value)
+        return pullback(cotangent)[0]
+
+
+class _DeclaredOnValues(_CausalOnValues):
+    """`_CausalOnValues` whose call is a declared derivative's (`derivatives.declared_derivative`): its
+    forward saves the values, its backward pulls its cotangent back through the call again, a vjp traced
+    where the reverse runs, after the model's call returned."""
+
+    @nn.compact
+    def __call__(self, value):
+        from dew.nn.derivative_kinds import Protected
+        from dew.nn.derivatives import declared_derivative
+
+        def causal(held):
+            zeros = jnp.zeros_like(held)
+            return attention.scaled_dot_product_attention(zeros, zeros, held, implementation="rime",
+                                                          causal=True)
+
+        def backward(saved, cotangent):
+            return jax.vjp(causal, saved)[1](cotangent)
+
+        return declared_derivative(Protected(), causal, lambda held: (causal(held), held), backward)(value)
+
+
+def _launched(fn, *args) -> list:
+    """The Rime launches `fn` of abstract `args` lowers to for an H100 (compile-only), each by its name and
+    config, in program order."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    return [(call.name, call.config) for call in kernel_calls(lowered_for(fn, args, "sm90"))
+            if call.kind == "rime"]
+
+
+def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does():
+    """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
+    contexts), its attention on Rime, lowered for an H100: the rule at its call takes it to Rime's quantized
+    launch (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
+    lowering to the same launches, neither the plain model's."""
+    qwix = pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    direct, wrapped, plain = (
+        _launched(lambda x, model=model: model.apply({}, x), value)
+        for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
+                      Quantization(dtype="int8").apply(_CausalOnValues()), _CausalOnValues()))
+    assert direct == wrapped != plain, (direct, wrapped, plain)
+
+
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared"])
+def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
+    whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
+    there too, a declared derivative's backward pulling it back again, `_DeclaredOnValues`), lowered for an
+    H100: its forward and reverse launch what its call does within the provider (`pulled`), the quantized
+    launch's forward and straight-through reverse, never a plain attention's that a rule asked past its
+    provider takes."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    model = Quantization(dtype="int8").apply(_DeclaredOnValues() if staged == "declared"
+                                             else _CausalOnValues())
+    value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+
+    def past(x, cotangent):
+        called = functools.partial(model.apply, {})
+        _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, x)
+        return pullback(cotangent)[0]
+
+    def within(x, cotangent):
+        return model.apply({}, x, cotangent, method=_CausalOnValues.pulled)
+
+    assert _launched(past, value, value) == _launched(within, value, value)
+
+
 def _quantized_attention(**call):
     """An int8 Qwix model's call on Rime's quantized launch (`attention_quantized`) and its variables at
     `query`, `key`, `value` and `valid`, the call's other arguments `call`."""
@@ -297,17 +386,62 @@ def test_a_quantized_call_pulls_no_hidden_key_of_any_head_back():
         assert not reached[~np.asarray(valid)].any() and reached[np.asarray(valid)].all(), reached
 
 
+def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back():
+    """An int8 Qwix model's call on Rime's quantized launch, four query heads over two key heads, with a key
+    validity of each query head's own (`[B, H, K]`): each head's output and query gradient are those of its
+    own validity shared by every head, in its straight-through pullback as in its forward
+    (`attention_masks.by_key_head`)."""
+    model = _quantized_attention()
+    keys = jax.random.split(jax.random.key(20806), 3)
+    query = jax.random.normal(keys[0], (1, 64, 4, 64), jnp.bfloat16)
+    key, value = (jax.random.normal(each, (1, 64, 2, 64), jnp.bfloat16) for each in keys[1:])
+    at = jnp.arange(64)
+    valid = (at % 4 == jnp.arange(4)[:, None]) | (at < 8)
+    variables = model.init(jax.random.key(0), query, key, value, valid[None])
+
+    def pulled(valid):
+        def loss(query):
+            out = model.apply(variables, query, key, value, valid)
+            return jnp.sum(jnp.asarray(out, jnp.float32) ** 2), out
+
+        (_, out), d_query = jax.value_and_grad(loss, has_aux=True)(query)
+        return out, d_query
+
+    out, d_query = jax.jit(pulled)(valid[None])
+    for head in range(4):
+        alone, d_alone = jax.jit(pulled)(valid[None, head])
+        np.testing.assert_array_equal(out[:, :, head], alone[:, :, head], strict=True)
+        np.testing.assert_array_equal(d_query[:, :, head], d_alone[:, :, head], strict=True)
+
+
 def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wide():
     """An int8 Qwix model's call of bf16 queries and keys over fp32 values: its output and its
     straight-through pullback in the values' dtype (`attention_quantized`), so a query whose window holds its
-    own key alone reads past bf16 (1 + 2^-10 rounds to 1 there), and the value's gradient is its cotangent,
-    1 + 2^-10, whole."""
+    own key alone reads its value's code and its weight's, each 127 of 127.5, in fp32 whole: as exactly as
+    the fp32 reference staging the contract's roundings (the column's scale `max |v| / 127.5`, its column
+    `scale / 127.5`, the codes' product times it), against (1 + 2^-10) * (127 / 127.5)^2 in float64, never a
+    bf16 rounding of it (2^-9 away); and the value's gradient is its cotangent, 1 + 2^-10, whole."""
     model = _quantized_attention(causal=True, sliding_window=1)
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
-    value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
-    variables = model.init(jax.random.key(0), query, key, value, None)
+    wide = 1 + 2.0 ** -10
+    variables = model.init(jax.random.key(0), query, key, jnp.full((1, 16, 2, 64), wide, jnp.float32), None)
+
+    def draw(seed):
+        del seed
+        return (jnp.full((1, 16, 2, 64), wide, jnp.float32),)
+
+    def staged(value):
+        column = value * jnp.float32(1 / 127.5) * jnp.float32(1 / 127.5)
+        return jnp.float32(127 * 127) * column
+
+    def exact(value):
+        return jnp.full(value.shape, wide * (127 / 127.5) ** 2, jnp.float64)
+
+    assert_as_exact(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), staged, draw,
+                    "a quantized call's fp32 values read whole", seeds=FEWEST_SEEDS, truth_fn=exact)
+    value = draw(0)[0]
     out, pull = jax.vjp(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), value)
-    assert out.dtype == jnp.float32 and not np.any(np.asarray(out) == 1.0), out
+    assert out.dtype == jnp.float32, out.dtype
     np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 
 
@@ -374,15 +508,27 @@ def test_a_key_validity_of_other_rows_or_heads_than_the_calls_is_refused_whereve
             query, key, key, causal=True, key_valid=valid, implementation="rime"))
 
 
+SHARED_IDS = {
+    "a key validity": {"key_valid": jnp.asarray([True, False])},
+    "key places beside each row's query places": {
+        "causal": True, "sliding_window": 2, "places": (jnp.asarray([[0, 5], [0, 5]]), jnp.asarray([0, 5]))},
+    "the queries' documents beside each row's keys'": {
+        "segment_ids": jnp.asarray([[1, 2]]), "key_segment_ids": jnp.asarray([[1, 2], [2, 1]])},
+}
+
+
 @pytest.mark.mesh(devices=2)
-def test_a_key_validity_every_row_shares_is_read_whole_on_a_mesh_splitting_the_rows():
-    """A key validity every row shares (`[K]`, as long as the batch here) beside two rows split over fsdp:
-    each shard reads it whole (`attention_parallel.visibility_axes`), never as its rows' share of it, so
-    the call on the mesh is on par with it on one device, forward and back."""
+@pytest.mark.parametrize("shared", list(SHARED_IDS))
+def test_an_id_every_row_shares_is_read_whole_on_a_mesh_splitting_the_rows(shared):
+    """An id every row shares beside two rows split over fsdp, each as long as the batch here: a `[K]` key
+    validity, `[K]` key places beside `[B, Q]` query places (each leaf at its own rank), or one row's query
+    documents beside each row's keys' (both sides over their common rows, `documents.document_ids`). Each
+    shard reads the shared one whole (`attention_parallel.visibility_axes`), never as its rows' share of
+    it, so the call on the mesh is on par with it on one device, and both with the reference, forward and
+    back."""
     from dew.training import MeshSpec
 
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
-    valid = jnp.asarray([True, False])
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 4)
@@ -391,7 +537,7 @@ def test_a_key_validity_every_row_shares_is_read_whole_on_a_mesh_splitting_the_r
 
     def pulled(implementation):
         return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
-            q, k, v, key_valid=valid, implementation=implementation))
+            q, k, v, implementation=implementation, **SHARED_IDS[shared]))
 
     traced = jax.jit(pulled("rime"))
 
@@ -401,7 +547,7 @@ def test_a_key_validity_every_row_shares_is_read_whole_on_a_mesh_splitting_the_r
             return traced(*arguments)
 
     assert_as_exact(as_given(on_the_mesh), jax.jit(pulled("rime")), draw,
-                    "a shared key validity beside rows split over fsdp", seeds=FEWEST_SEEDS,
+                    f"{shared} every row shares beside rows split over fsdp", seeds=FEWEST_SEEDS,
                     truth_fn=pulled("reference"))
 
 
@@ -412,8 +558,7 @@ def _gated_attention(implementation, cos, sin, **options):
     from dew.nn.rope import rotation_prologue
 
     def call(query, key, value, gate, query_weight, key_weight):
-        _, tokens, _, width = query.shape
-        rotate = functools.partial(rotation_prologue, cos, sin, width, tokens,
+        rotate = functools.partial(rotation_prologue, cos, sin, query.shape[1],
                                    norm=RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False))
         return attention.scaled_dot_product_attention(
             query, key, value, implementation=implementation, causal=True,
@@ -841,10 +986,10 @@ def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_i
 
     def routed(implementation):
         def call(query, key, value, weight):
-            rotated = rotation_prologue(*angles, width, tokens, norm=norm, weight=weight)
+            rotated = rotation_prologue(*angles, tokens, norm=norm, weight=weight)
             q, k = {"key": (None, rotated), "another": (Hook(_doubled), None)}.get(sites, (rotated, None))
             if mixed:
-                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, width, tokens,
+                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, tokens,
                                       span="trailing" if sites == "spans" else "leading")
             return attention.scaled_dot_product_attention(query, key, value, implementation=implementation,
                                                            causal=True, query_prologue=q, key_prologue=k)
@@ -886,7 +1031,7 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
     weight = {"weightless": None, "offset": (scale - 1).astype(jnp.bfloat16),
               "master": scale}.get(case, scale.astype(jnp.bfloat16))
     scaling = {"scale": 0.5, "after": 1.5} if changed else {}
-    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight, **scaling)
+    hook = rotation_prologue(cos, sin, tokens, norm=norm, weight=weight, **scaling)
     launched = rime_prologues(hook, hook if changed else NO_HOOK, query, key)
     taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
     sides = [side.value for side in hook.sides]

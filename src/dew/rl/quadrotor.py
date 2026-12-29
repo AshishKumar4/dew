@@ -203,7 +203,7 @@ def _mixer(quadrotor: Quadrotor, dtype: jnp.dtype) -> jax.Array:
     return jnp.asarray(np.linalg.inv(rows), dtype)
 
 
-def hovering(quadrotor: Quadrotor, body: Body, position: jax.Array, orientation: jax.Array) -> Flight:
+def hovering(body: Body, position: jax.Array, orientation: jax.Array) -> Flight:
     """A drone at rest at `position` and `orientation`, its rotors at the speed that holds its weight, its
     battery as charged."""
     hover = jnp.sqrt(body.mass * GRAVITY / (4 * body.thrust_coefficient))

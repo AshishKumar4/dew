@@ -236,11 +236,33 @@ _ABC_STATE = type(vars(abc.ABC)["_abc_impl"])
 statement of the user's code holds (`members`)."""
 
 
+_ANNOTATION_SLOTS = ("__annotate__", "__annotate_func__")
+"""Where a class keeps the provider of its annotations on Python 3.14 (PEP 649): the function its compiler
+made of the class body's annotations, or any callable a user set in its place (`type.__annotate__`'s
+setter, a `functools.partial` among them)."""
+
+
+def _compiled_annotations(held, member) -> bool:
+    """Whether `member`, in `held`'s annotation slot (`_ANNOTATION_SLOTS`), is the scope Python 3.14's
+    compiler made of the class body's annotations, machinery as Python 3.12's `__annotations__` was
+    (`members`), which a generated field's description states (`generated_fields`). It is known by where it
+    came from: the class's creation (`type.__new__`) fills the cell the scope reads the class's names through
+    (`__classdict__`) with the class's own namespace and writes the scope into it (`__annotate_func__`),
+    which a class a generator made again from it (`slots=True`) holds as it is. Any other provider, whatever
+    it is and whatever names its closure reads, is the user's code, which a step reading the class's
+    annotations reaches (row 20957: skipped by name, a user's provider was dropped)."""
+    if not isinstance(held, type) or not isinstance(member, types.FunctionType):
+        return False
+    namespace = closed_over(member).get("__classdict__")
+    return type(namespace) is dict and namespace.get("__annotate_func__") is member
+
+
 def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]:
     """What a class or a module of the user's holds, by name, in order: a method as the function its
     descriptor wraps (`wrapped`), anything else as itself. Of Python's own entries (`__dict__`, `__doc__`,
     `__annotations__`) only the methods the user wrote (`__call__`), which a call runs; the rest are its
-    machinery's, the methods a dataclass makes among them, which the class's description states, the
+    machinery's, the methods a dataclass makes among them, which the class's description states, its
+    annotations' (`_compiled_annotations`, the dict Python 3.14 caches them in), the
     state `abc.ABCMeta` writes into every class it makes (`_ABC_STATE`), a Grain transform's among them, the
     descriptor Python makes for each of a class's own slots (mangled or not), and a generated field's
     default where the class attribute still holds it, which `generated_fields` states with its factory:
@@ -252,8 +274,14 @@ def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]
     found = []
     for name, member in sorted(vars(held).items()):
         member = wrapped(member)
+        if name in _ANNOTATION_SLOTS:
+            # The provider of its annotations, the user's whatever kind of callable, but the compiler's own
+            # scope (row 20989: a user's `functools.partial` was left out as Python's).
+            if not _compiled_annotations(held, member):
+                found.append((name, member))
+            continue
         if ((name.startswith("__") and name.endswith("__") and not hand_written(member, own))
-                or isinstance(member, _ABC_STATE)
+                or name == "__annotations_cache__" or isinstance(member, _ABC_STATE)
                 or (name in defaults and member is defaults[name])
                 or (isinstance(member, types.MemberDescriptorType) and member.__objclass__ is held)):
             continue

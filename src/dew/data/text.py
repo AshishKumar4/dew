@@ -1254,8 +1254,7 @@ def cached_tokenizer(source: epath.Path, files: Mapping[str, str], *, named: str
     if not local.is_dir():
         # Another process caching the same files writes the same bytes; whichever publishes second finds
         # the directory there.
-        with staged(local) as building:
-            copy_checked(source, epath.Path(building), files)
+        staged(local, lambda building: copy_checked(source, epath.Path(building), files))
     return str(local)
 
 

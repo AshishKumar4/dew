@@ -3,7 +3,13 @@ kernels that op's selectors serve and a site's own kernels, so a command line of
 other (api03), and a block naming them runs them."""
 
 import dataclasses
+import gc
+import threading
 import typing
+import weakref
+from concurrent import futures
+
+import pytest
 
 from dew import kernels
 from dew.nn.kernels import generation
@@ -19,6 +25,10 @@ def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
                                      for value in typing.get_args(member))
                for field in dataclasses.fields(kernels.Kernels)}
     assert set(offered) == set(generation.CHOICES) and offered == served
+    # A positional call past a retired choice's slot (`gemm_prologue`, the eleventh) fails, never naming the
+    # choice after it.
+    with pytest.raises(TypeError):
+        kernels.Kernels(*[None] * 10, "xla")
     for name, choices in offered.items():
         choice = generation.Choice(name)
         original = generation.kernel_named(choice)
@@ -206,6 +216,86 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
     assert compiled_by_xla.kernel == "mosaic"
 
 
+def _asked_kernel(asked: list[str], *needs: tuple[str, bool, str]):
+    """An op of one kernel, whose requirements each note in `asked` that they were asked, in order, and hold
+    or not as `needs` states them: their code, whether they hold, and their kind."""
+    from dew.nn.kernels import selection
+
+    def requirement(code: str, holds: bool, kind: str) -> "selection.Requirement[object]":
+        def asks(case: object) -> bool:
+            asked.append(code)
+            return holds
+
+        return selection.Requirement(code, asks, code, generation.INHERENT, kind)
+
+    return selection.Op(generation.Choice.GEMM_EPILOGUE, (
+        selection.Kernel("fused", tuple(requirement(*need) for need in needs), portable=True),))
+
+
+def test_reading_a_refusal_asks_each_requirement_after_the_first_once_and_lets_the_call_go():
+    """A forced kernel's refusals (`KernelRefused.refusals`) are its first, as the call met it, and those of
+    the requirements after it, asked as they are first read and never again: none before the first, whose
+    launches the call planned already, nor a measured preference, which forcing passes over. Once read, the
+    refusal holds the call no longer, nor does one that no requirement follows."""
+    from dew.nn.kernels import selection
+
+    class Call:
+        pass
+
+    def refused(*needs) -> "tuple[selection.KernelRefused, weakref.ref[Call], list[str]]":
+        asked: list[str] = []
+        call = Call()
+        with pytest.raises(selection.KernelRefused) as raised:
+            selection.decided(_asked_kernel(asked, *needs), call, "fused")
+        return raised.value.with_traceback(None), weakref.ref(call), asked
+
+    held, first = ("held", True, "capability"), ("first", False, "capability")
+    preferred = ("preferred", False, "measured")
+    refusal, call, asked = refused(held, first, preferred, ("later", False, "capability"), held)
+    assert asked == ["held", "first"]
+    for _ in range(2):
+        assert [each.code for each in refusal.refusals] == ["first", "later"]
+        assert asked == ["held", "first", "later", "held"]
+    gc.collect()
+    assert call() is None
+    last, call, asked = refused(held, first, preferred)
+    gc.collect()
+    assert call() is None
+    assert [each.code for each in last.refusals] == ["first"] and asked == ["held", "first"]
+
+
+def test_two_threads_read_one_refusal_at_once():
+    """Two threads reading a refusal neither has read yet, each held at its later requirement until the other
+    asks it too, each get every reason, asked of the refused call's own choices, and build what a call reads
+    once (`tuning.once_a_call`) for themselves, neither reading the other's."""
+    from dew.nn.kernels import selection, tuning
+
+    def held() -> None:
+        """What a table holds its builds for."""
+
+    both, turn = threading.Barrier(2), threading.Lock()
+    asking: list[int] = []
+    built: list[int] = []
+
+    def asks(case: object) -> bool:
+        both.wait(20)
+        with turn:
+            asking.append(threading.get_ident())
+            tuning.once_a_call(held, ("asked",), lambda: built.append(threading.get_ident()))
+        return generation.kernel_named(generation.Choice.RMS_NORM) != "xla"
+
+    first = selection.Requirement("first", lambda case: False, "first", generation.INHERENT)
+    norm = selection.Requirement("norm", asks, "the refused call's norm", generation.INHERENT)
+    op = selection.Op(generation.Choice.GEMM_EPILOGUE, (
+        selection.Kernel("fused", (first, norm), portable=True),))
+    with generation.chosen(rms_norm="xla"), pytest.raises(selection.KernelRefused) as raised:
+        selection.decided(op, "a call", "fused")
+    with futures.ThreadPoolExecutor(2) as readers:
+        read = [readers.submit(lambda: raised.value.refusals) for _ in range(2)]
+        assert [[each.code for each in reader.result(60)] for reader in read] == [["first", "norm"]] * 2
+    assert built == asking and len(set(built)) == 2
+
+
 def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gemm(monkeypatch):
     """A call placed on Rime's plugin in a process whose default backend is another reads its GPU's
     generation, as one on XLA's CUDA backend does; a GEMM's fused epilogue and prologue, which run in Rime's
@@ -226,8 +316,9 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
 
     with jax.default_device(RimeDevice()):
         assert generation.device_generation() == "sm100"
-        for stage in (fused_gemm.EPILOGUE, fused_gemm.PROLOGUE):
-            assert selection.decided(stage, fused_gemm.Tiling(())).kernel == "fused"
+        stored = fused_gemm.StoredConsumer(planned=fused_gemm.StoredLaunch(
+            64, jnp.dtype(jnp.bfloat16), lambda: None, lambda: None, lambda: True))
+        assert selection.decided(fused_gemm.EPILOGUE, stored).kernel == "fused"
         adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
         assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"
     opened = dict.fromkeys(("cpu", "cuda", "rime_cuda"))
@@ -381,11 +472,12 @@ def _inner_xla_grad(a, b):
 
 
 def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt():
-    """Call-scoped `kernels.use(...="xla")` inside a traced function expires before compile; wrapping the
-    forced-XLA op in `rime.xla_passthrough` keeps it on XLA under both `options.program(...).compiled(...)`
-    and direct `jax.jit(...).lower(...).compile()` across `jax.grad`, `jax.vmap` (including closed NumPy
-    operands), and static NumPy host scales, while keeping explicit `rime.*` composites and unmarked dots
-    on Rime right beside it and emitting no `rime.xla_passthrough` under Rime PJRT (`rime_cuda`)."""
+    """Call-scoped `kernels.use(...="xla")` inside a traced function expires before compile; marking the
+    forced-XLA op `rime_no_fusion` (`xla_passthrough`) keeps it on XLA under both
+    `options.program(...).compiled(...)` and direct `jax.jit(...).lower(...).compile()` across `jax.grad`,
+    `jax.vmap` (including closed NumPy operands), and static NumPy host scales, while keeping explicit
+    `rime.*` composites and unmarked dots on Rime right beside it (an H100's, where Rime takes every
+    product) and emitting no composite of its own under Rime PJRT (`rime_cuda`)."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -396,7 +488,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     from dew.nn.kernels import gemm, lowered as lowered_mod, options, xla_products
     from dew.telemetry import hlo, instrumentation
 
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     whole = NamedSharding(mesh, PartitionSpec())
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
     w = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
@@ -422,7 +514,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
         return norms.rms_normalized(a, host_scale, 1e-6, jnp.bfloat16, scale_offset=False,
                                     scale_after_cast=False, fp32_statistics=True, implementation="xla")
 
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         inner_lowered = jax.jit(_inner_xla_only).lower(x, x)
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
         direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
@@ -440,7 +532,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
             "norm_numpy": jax.jit(inner_xla_norm_numpy).lower(x).compile(),
         }
         override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
-    with generation.assumed("sm103", rime=True):
+    with generation.assumed("sm90", rime=True):
         rime_pjrt_lowered = jax.jit(_inner_xla_only).lower(x, x)
     assert "stablehlo.composite" not in lowered_mod.operations(rime_pjrt_lowered)
     for compiled in (inner_compiled, direct_compiled):
@@ -462,26 +554,167 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
 
     # Multi-device Explicit mesh preserves both call-scoped XLA choice and shard-local lowering
     # with zero cross-device collectives, and separates Explicit TP contraction reductions outside
-    # `rime.xla_passthrough` so `P(None, 'tp') @ P('tp', None)` stays on XLA too (row 20502).
+    # the marked local dot so `P(None, 'tp') @ P('tp', None)` stays on XLA too (row 20502).
     from jax.sharding import AxisType
     from sharded import collective_axes
 
-    exp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",),
+    exp_mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 2)), ("data",),
                     axis_types=(AxisType.Explicit,))
     x_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                  sharding=NamedSharding(exp_mesh, PartitionSpec("data", None)))
     w_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                  sharding=NamedSharding(exp_mesh, PartitionSpec()))
-    with generation.assumed("sm103"), jax.set_mesh(exp_mesh):
+    with generation.assumed("sm90"), jax.set_mesh(exp_mesh):
         exp_compiled = jax.jit(_inner_xla_only).lower(x_exp, w_exp).compile()
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
 
 
+def test_a_forced_xla_call_stays_xlas_on_a_mesh_of_auto_axes():
+    """A forced-XLA product over a mesh whose Auto axis splits its rows (`xla_passthrough`'s marker, which
+    Shardy and the SPMD partitioner place as any operation): each device's dot, forward and backward, stays
+    XLA's, marked `rime_no_fusion`, beside no Rime launch and no collective."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import collective_axes
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",), axis_types=(AxisType.Auto,))
+    rows = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(mesh, PartitionSpec("data", None)))
+    whole = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+    with generation.assumed("sm103"), jax.set_mesh(mesh):
+        forward = jax.jit(_inner_xla_only).lower(rows, whole).compile()
+        backward = jax.jit(jax.grad(_inner_xla_grad, argnums=0)).lower(rows, whole).compile()
+    for compiled in (forward, backward):
+        (module,) = hlo.compiled_modules(compiled)
+        found = list(hlo.instructions(module))
+        assert not any(op.custom_call_target == "__rime$kernel" for op in found)
+        products = [op for op in found if op.opcode == "dot" or (op.custom_call_target or "").startswith(
+            "__cublas$")]
+        assert products and all(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in products), products
+        assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
+
+
+def test_a_forced_xla_norm_marks_none_of_the_stream_it_forwards():
+    """A forced-XLA pre-norm of a product's stream (`norms.stream_rms_normalized`, `implementation="xla"`,
+    no branch: the stream returned as it came), both outputs live, compiled for a B300: the norm's own
+    operations carry `rime_no_fusion`, the product before it none, its dot Rime's Stage 5 fusion's to take,
+    however the marked lowering returns the stream it forwards."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn import norms
+    from dew.nn.kernels import compiling
+    from dew.telemetry import hlo
+
+    def step(x, w, scale):
+        return norms.stream_rms_normalized(x @ w, None, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                           scale_after_cast=False, fp32_statistics=True, implementation="xla")
+
+    held = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    with generation.assumed("sm103"):
+        compiled = compiling.xla_compiled(
+            lowered_for(step, (held, held, jax.ShapeDtypeStruct((256,), jnp.bfloat16)), "sm103"), None)
+    (module,) = hlo.compiled_modules(compiled)
+    found = list(hlo.instructions(module))
+    products = [op for op in found
+                if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas$")]
+    marked = [op for op in found if dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"]
+    assert products and marked, found
+    assert not any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1" for op in products), products
+
+
+def test_a_forced_xla_grouped_product_stays_marked_through_xlas_ragged_fallback():
+    """A call-scoped forced-XLA BF16 grouped product (`gemm` of 256 rows over four 256x256 experts,
+    `grouped_matmul="xla"`), forward and backward, compiled for a B300 with XLA's ragged-dot fusion and
+    Triton ragged dot off, so its ragged dots expand into loops of dense group dots (`RaggedDotRewriter`):
+    every dot or cuBLAS call it leaves, within those loops too, carries `rime_no_fusion`, and Rime's Stage 5
+    fusion took none: the module launches no kernel of Rime's."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn.kernels import compiling
+    from dew.nn.kernels.gemm import gemm
+    from dew.telemetry import hlo
+
+    def forward(x, w, sizes):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm(x, w, sizes, out_dtype=jnp.bfloat16)
+
+    def backward(x, w, sizes):
+        return jax.grad(lambda x, w: jnp.sum(forward(x, w, sizes).astype(jnp.float32)), argnums=(0, 1))(x, w)
+
+    held = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4,), jnp.int32))
+    options = {"xla_gpu_experimental_use_ragged_dot_fusion": False,
+               "xla_gpu_experimental_triton_ragged_dot": False}
+    for fn in (forward, backward):
+        with generation.assumed("sm103"):
+            compiled = compiling.xla_compiled(lowered_for(fn, held, "sm103"), options)
+        (module,) = hlo.compiled_modules(compiled)
+        found = list(hlo.instructions(module))
+        assert not [op.name for op in found if op.custom_call_target == "__rime$kernel"], fn.__name__
+        products = [op for op in found
+                    if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas$")]
+        assert products and all(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in products), [op.name for op in products]
+
+
+def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
+    """A forced-XLA norm (`xla_passthrough`'s marker) whose activation chooses Rime's GEMM itself
+    (`kernels.use(grouped_matmul="rime")`): the GEMM's launch is marked fusible and stays Rime's, the norm's
+    own arithmetic marked around it."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn import norms
+    from dew.nn.kernels import gemm
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    rows = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+    weight = np.eye(256, dtype=np.float32)
+
+    def projected(y):
+        # The norm's float32 row, multiplied and summed in bf16 as the GEMM takes it.
+        with kernels.use(grouped_matmul="rime"):
+            return gemm.gemm(y.astype(jnp.bfloat16), jnp.asarray(weight, jnp.bfloat16),
+                             out_dtype=jnp.bfloat16).astype(y.dtype)
+
+    def normed(x):
+        return norms.stream_rms_normalized(x, None, jnp.ones((256,), jnp.float32), 1e-6, x.dtype,
+                                           scale_offset=False, scale_after_cast=False, fp32_statistics=True,
+                                           implementation="xla", activation=projected)[1]
+
+    with compiling_for("sm103", mesh):
+        compiled = jax.jit(normed).lower(rows).compile()
+    (module,) = hlo.compiled_modules(compiled)
+    found = list(hlo.instructions(module))
+    launches = [op for op in found if op.custom_call_target == "__rime$kernel"]
+    assert launches and not any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in launches)
+    assert any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1" for op in found
+               if op.custom_call_target != "__rime$kernel")
+
+
 def test_explicit_tp_xla_passthrough_and_gemm_t():
     """Explicit TP contractions (`P(None,'tp') @ P('tp',None)`, `gemm.gemm_t` on `P('tp',None)`, and
-    2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots in `rime.xla_passthrough` and run
+    2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots marked `rime_no_fusion` and run
     `jax.lax.psum` outside it (row 20502)."""
     import jax
     import jax.numpy as jnp
@@ -799,7 +1032,7 @@ print(json.dumps({
 
 def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     """Covers rows 20504, 20505, and 20506 (+ F2 parameter barrier):
-    - Operand-sharded `compile_only_gpus('sm103')` direct `jax.jit` (with no ambient `assumed()` /
+    - Operand-sharded `compile_only_gpus('sm90')` direct `jax.jit` (with no ambient `assumed()` /
       `compiling_for`) still protects call-scoped XLA ops, while CPU lowering stays composite-free.
     - Effective Stage 5 pass exclusions enter `compiling.option_key`, `options.program_digest`, and
       `CompiledOnce.key` so `options.taking` never replays an unforced `__rime$kernel` executable.
@@ -816,7 +1049,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     from dew.nn.kernels import compiling, lowered as lowered_mod, options
     from dew.telemetry import hlo
 
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     whole = NamedSharding(mesh, PartitionSpec())
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
     s = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=whole)
@@ -830,7 +1063,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
 
     # Row 20505: ambient `kernels.use(...="xla")` changes `option_key`, `program_digest`, and
     # `CompiledOnce.key`, and explicit compile-time pass lists keep XLA last-value-wins semantics.
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         dot_prog = options.program(lambda a, b: a @ b)
         dot_lowered = jax.jit(lambda a, b: a @ b).lower(x, x)
         unforced_key = compiling.option_key(dot_lowered, None)
@@ -848,7 +1081,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     assert not any(op.custom_call_target == "__rime$kernel"
                    for op in hlo.instructions(hlo.compiled_modules(taken_exe)[0]))
 
-    with compiling_for("sm103", mesh), compiling.compiled_once():
+    with compiling_for("sm90", mesh), compiling.compiled_once():
         emb_dot = jax.jit(
             lambda a, b: a @ b,
             compiler_options={options.DISABLED_PASSES: options.RIME_FUSION_PASS},
@@ -870,7 +1103,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
                                            scale_after_cast=False, fp32_statistics=True,
                                            implementation="xla")
 
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         stream_grad_lowered = jax.jit(jax.grad(
             lambda a, sc, e: jnp.sum(stream_xla(a, sc, e)[1].astype(jnp.float32)), argnums=(0, 1)
         )).lower(x, s, eps_sds)
@@ -920,14 +1153,14 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     from dew.nn.kernels import compiling, options
     from dew.telemetry import hlo
 
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
     jitted_dot = options.jit(lambda a, b: a @ b)
     fetched_dot = options.Fetched(options.jit(lambda a, b: (a @ b) + (a @ b)))
     no_rime = options.without_pass(None, options.RIME_REWRITER_PASS)
     fusion_only = {options.DISABLED_PASSES: options.RIME_FUSION_PASS}
     fusion_and_cse = {options.DISABLED_PASSES: f"{options.RIME_FUSION_PASS},cse"}
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         default_ctx = jitted_dot.execution_context()
         lowered_dot = jitted_dot.lower(x, x)
         assert compiling.option_key(lowered_dot, None) == ""

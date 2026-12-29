@@ -26,18 +26,19 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import linen as nn
+from flax import linen as nn, struct
 from jax.typing import DTypeLike
 
 from .. import _cache
 from .._records import ADDED, scoped
 from ..batch import FROZEN
-from .activations import logistic
+from ..mesh import whole_along
+from .activations import logistic, silu
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
 from .precision import accumulated, at_least_fp32, rms_statistics, widened
@@ -46,10 +47,16 @@ from .sharding import (
     LogicalAxes,
     Replicas,
     constrained,
+    declared,
+    explicit_placement,
     over_replicas,
+    placed_zeros,
     residual_axes,
     rows_taken,
+    spec_partitions,
     sums_first,
+    varying_like,
+    with_partitions,
 )
 
 if TYPE_CHECKING:
@@ -351,26 +358,62 @@ def sum_slots(slots: tuple[jax.Array, ...]) -> jax.Array:
 class SpanOffsets(NamedTuple):
     """Compact stream-dtype representation of a spanned pass's FP32 sub-block offsets: carries
     `(entered, endpoints)` with batch axis at 1 (`[1, ...]` and `[blocks, ...]`, reusing
-    `SPANNED_ENDPOINTS`) instead of duplicating FP32 `[blocks, ...]` offset histories across passes."""
+    `SPANNED_ENDPOINTS`) instead of duplicating FP32 `[blocks, ...]` offset histories across passes.
+    Optional `gain` and `shift` (`[1, ...]`, from `PassTransition`) preserve lazy endpoint deduplication
+    while optional compact bottleneck `(transition, transition_weights)` lets `_dedup_window_passes` drop
+    `(gain, shift)` from saved forward window history and reconstruct them once in reverse without
+    splitting readout cotangents."""
 
     entered: jax.Array
     endpoints: jax.Array
     bundles: tuple[SpannedBundle, ...] = ()
     """During window capture, one set of saved values per scan in execution order."""
+    gain: jax.Array | None = None
+    shift: jax.Array | None = None
+    transition: jax.Array | None = None
+    transition_weights: jax.Array | None = None
+
+    def idly_transitioned(self, hidden: int, rows: int, dtype) -> SpanOffsets:
+        """These offsets with a pass transition that moves nothing: zero `(gain, shift)` and row weights
+        `[rows]` in at least fp32, as a pass keeps them, and zero bottleneck features `[..., hidden]` in
+        `dtype`, placed as the offsets are (their features' last axis whole, the weights replicated) and
+        varying as they vary, so a loop's scan carries the same leaves from its first pass, which no
+        transition reaches."""
+        entered, wide = self.entered, at_least_fp32(dtype)
+        zero = jnp.zeros_like(entered, wide)
+        placed = explicit_placement(jax.typeof(entered))
+        features = weights = None
+        if placed is not None:
+            entries = spec_partitions(placed.spec, entered.ndim)
+            features = jax.sharding.NamedSharding(
+                placed.mesh, with_partitions(placed.spec, (*entries[:-1], None)))
+            weights = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec())
+        held = varying_like(placed_zeros((*entered.shape[:-1], hidden), dtype, features, entered), entered)
+        return self._replace(gain=zero, shift=zero, transition=held,
+                             transition_weights=placed_zeros((rows,), wide, weights, entered))
 
     def materialize(self) -> jax.Array:
-        wide = at_least_fp32(self.endpoints.dtype)
-        opened = jnp.concatenate([self.entered, self.endpoints[:-1]], axis=0)
-        return self.endpoints.astype(wide) - opened.astype(wide)
+        if self.gain is None and self.shift is None:
+            wide = at_least_fp32(self.endpoints.dtype)
+            opened = jnp.concatenate([self.entered, self.endpoints[:-1]], axis=0)
+            return self.endpoints.astype(wide) - opened.astype(wide)
+        return jnp.stack(self.slots(), axis=0)
 
     def slots(self, dtype=None) -> tuple[jax.Array, ...]:
-        """Per-block offsets `(endpoints[i] - opened[i])` via one `lax.split`, avoiding full stacked FP32
-        offset materialization and per-slot pad-add transposes."""
+        """Per-block offsets `(endpoints[i] - opened[i])` via one `lax.split`, applying optional
+        `PassTransition` `(gain, shift)` lazily so endpoint dedup stays active without materializing
+        stacked FP32 histories."""
         wide = at_least_fp32(self.endpoints.dtype)
         eps = split_slots(self.endpoints)
         first = jnp.squeeze(self.entered, axis=0)
         prevs = (first, *eps[:-1])
         out = tuple(ep.astype(wide) - prev.astype(wide) for ep, prev in zip(eps, prevs, strict=True))
+        if self.gain is not None:
+            g = jnp.squeeze(self.gain, axis=0).astype(wide)
+            out = tuple(slot + g * slot for slot in out)
+        if self.shift is not None:
+            u = jnp.squeeze(self.shift, axis=0).astype(wide)
+            out = (*out[:-1], out[-1] + u)
         return out if dtype is None else tuple(o.astype(dtype) for o in out)
 
     def total(self) -> jax.Array:
@@ -385,11 +428,16 @@ class MemoryBank(NamedTuple):
     left them wrote (its offsets' sum, its last block's summary), with one axis before its rows
     (`[1, B, S, D]`). The pass that reads the bank moves the lanes toward `pending` at its own row before it
     reads them (`CrossPassMemory`), so no pass computes an update no pass reads; a first pass leaves its
-    lanes at zero."""
+    lanes at zero. Under `ResidualReads.write_control`, `writes` carries one `[1, B, S, H_i, d_i]` prior
+    pre-output-projection context per controlled attention layer in its native head geometry. Under
+    `ResidualReads.pass_transition`, `trajectory` carries the accumulated HelixLoop trajectory
+    `[1, B, S, ..., D]` (`anchor + sum_{j<=r-1} committed_delta_j`)."""
 
     point: jax.Array | SpanOffsets
     lanes: jax.Array
     pending: jax.Array | None = None
+    writes: tuple[jax.Array, ...] | None = None
+    trajectory: jax.Array | None = None
 
 
 def bank_point(bank):
@@ -571,6 +619,398 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
 
     logits = (score(entered, wi) + score(delta, ws)) * (entered.shape[-1] ** -0.5)
     return logistic(logits + mixed_table(weights, bias))[..., None].astype(delta.dtype)
+
+
+def transition_bottleneck(features: int, rank: int = 0) -> int:
+    """Bottleneck width of `PassTransition`: explicit `rank` when positive, else
+    `max(min(64, features), min(features // 4, 512))`."""
+    return rank if rank > 0 else max(min(64, features), min(features // 4, 512))
+
+
+class PassTransition(nn.Module):
+    """Local pass-boundary transition block (HelixLoop Local, arXiv 2612.24497v1 Eq. 2-3): reads the
+    accumulated trajectory state (`anchor + incoming_offsets`) and the current pass's summed sub-block
+    increment, projects through a per-knot gated bottleneck, and produces zero-initialized per-knot offset
+    rescale `dg = tanh(...)` (`g = 1 + dg`) and pass-exit shift `u`. Applied on later passes (`r >= 2`,
+    matching `StepGate` and `ResidualReads`) and starts identically at `(0, 0)` so step-0 passes preserve
+    the pretrained decoder bit-for-bit."""
+
+    rows: int
+    features: int
+    rank: int = 0
+    norm_eps: float = 1e-6
+
+    def setup(self):
+        width = self.features
+        hidden = transition_bottleneck(width, self.rank)
+        self.bottleneck = hidden
+        self.proj = self.param(
+            'proj',
+            declared(nn.initializers.normal((2 * width) ** -0.5), ('groups', 'embed', None)),
+            (self.rows, 2 * width, 5 * hidden),
+            jnp.float32,
+        )
+        self.scale_out = self.param(
+            'scale_out',
+            declared(nn.initializers.zeros, ('groups', None, 'embed')),
+            (self.rows, hidden, width),
+            jnp.float32,
+        )
+        self.shift_out = self.param(
+            'shift_out',
+            declared(nn.initializers.zeros, ('groups', None, 'embed')),
+            (self.rows, hidden, width),
+            jnp.float32,
+        )
+
+    def encode(self, summary: jax.Array, delta: jax.Array, weights: RowWeights,
+               compute_dtype: DTypeLike | None = None) -> jax.Array:
+        compute = jnp.dtype(delta.dtype if compute_dtype is None else compute_dtype)
+        proj = constrained(self.proj, jax.sharding.PartitionSpec())
+        return _transition_features(summary, delta, weights, proj, self.norm_eps, compute)
+
+    def decode(self, features: jax.Array, weights: RowWeights,
+               compute_dtype: DTypeLike | None = None) -> tuple[jax.Array, jax.Array]:
+        compute = jnp.dtype(features.dtype if compute_dtype is None else compute_dtype)
+        scale_out = constrained(self.scale_out, jax.sharding.PartitionSpec())
+        shift_out = constrained(self.shift_out, jax.sharding.PartitionSpec())
+        return _transition_decode(features, weights, scale_out, shift_out, compute)
+
+    def __call__(self, summary: jax.Array, delta: jax.Array, weights: RowWeights,
+                 compute_dtype: DTypeLike | None = None) -> tuple[jax.Array, jax.Array]:
+        compute = delta.dtype if compute_dtype is None else compute_dtype
+        return self.decode(self.encode(summary, delta, weights, compute), weights, compute)
+
+
+@functools.partial(jax.checkpoint, static_argnums=(4, 5))
+def _transition_features(summary: jax.Array, delta: jax.Array, weights: RowWeights, proj: jax.Array,
+                         eps: float, compute: jnp.dtype) -> jax.Array:
+    wide = at_least_fp32(delta.dtype)
+    s_wide, s_inv = _rows_and_inverse(summary, eps)
+    d_wide, d_inv = _rows_and_inverse(delta, eps)
+    joined = jnp.concatenate([s_wide * s_inv, d_wide * d_inv], axis=-1)
+    w_arr, p_rows = weighed_rows(weights, proj)
+    w_arr = jnp.asarray(w_arr, wide)
+    if w_arr.ndim == 1:
+        wp = jnp.tensordot(w_arr, p_rows.astype(wide), axes=1)
+        hidden = accumulated(jnp.matmul, joined.astype(compute), wp.astype(compute)).astype(wide)
+    else:
+        w_s = over_streams(w_arr, joined.ndim)
+        hidden = jnp.einsum('...i,kio,...k->...o', joined, p_rows.astype(wide), w_s)
+    q, k, v, c, beta_logit = jnp.split(hidden, 5, axis=-1)
+    beta = logistic(beta_logit)
+    return beta * (silu(q) * v) + (1.0 - beta) * k + c
+
+
+@functools.partial(jax.checkpoint, static_argnums=(4,))
+def _transition_decode(features: jax.Array, weights: RowWeights, scale_out: jax.Array, shift_out: jax.Array,
+                       compute: jnp.dtype) -> tuple[jax.Array, jax.Array]:
+    wide = at_least_fp32(features.dtype)
+    w_arr, (s_rows, u_rows) = weighed_rows(weights, (scale_out, shift_out))
+    w_arr = jnp.asarray(w_arr, wide)
+    if w_arr.ndim == 1:
+        ws = jnp.tensordot(w_arr, s_rows.astype(wide), axes=1)
+        wu = jnp.tensordot(w_arr, u_rows.astype(wide), axes=1)
+        dg = accumulated(jnp.matmul, features.astype(compute), ws.astype(compute)).astype(wide)
+        shift = accumulated(jnp.matmul, features.astype(compute), wu.astype(compute)).astype(wide)
+    else:
+        w_s = over_streams(w_arr, features.ndim)
+        feat_w = features.astype(wide)
+        dg = jnp.einsum('...r,krd,...k->...d', feat_w, s_rows.astype(wide), w_s)
+        shift = jnp.einsum('...r,krd,...k->...d', feat_w, u_rows.astype(wide), w_s)
+    return jnp.tanh(dg), shift
+
+
+WRITE_CONTROL_KEY = "__loop_write_control__"
+"""Internal `kv_store` key carrying one layer's `WriteSlot` into an attention mixer's output projection and
+returning that layer's controlled pre-projection context back across `DecoderBlock._rematted`."""
+
+WRITE_GATE_RANK = 16
+"""DeltaLoop §3.2 bottleneck rank for the channel gate over `(u_delta, feat)`."""
+
+
+def write_gate_rank(num_heads: int, head_dim: int) -> int:
+    """Effective bottleneck width for `WriteController`'s rank-16 SiLU channel gate."""
+    return min(WRITE_GATE_RANK, num_heads * head_dim)
+
+
+class WriteTables(NamedTuple):
+    """Per-layer `WriteController` tables stacked across knots/rows."""
+
+    w_beta: jax.Array
+    b_beta: jax.Array
+    w_gate_u: jax.Array
+    w_gate_f: jax.Array
+    b_gate_1: jax.Array
+    w_gate_out: jax.Array
+    b_gate_out: jax.Array
+    s_logit: jax.Array
+
+
+@struct.dataclass
+class WriteSlot:
+    """One attention layer's write-control input (`kv_store[WRITE_CONTROL_KEY]`): `prior=None` on pass 1
+    records the raw pre-output context unchanged; `prior` `[B, S, H, d_h]` on later passes applies
+    zero-init retrofit DeltaLoop directional erasure, rank-16 SiLU channel gating, and scale-anchored RMS
+    stabilization. Its `eps` is static, as `control_attention_write`'s program takes it, wherever the slot is
+    traced (a remat rung's operands, which hold the store it rides in)."""
+
+    prior: jax.Array | None
+    tables: WriteTables | None
+    weights: RowWeights | None
+    eps: float = struct.field(pytree_node=False, default=1e-6)
+
+
+def flatten_periodic_writes(stacked: tuple[jax.Array, ...], repeats: int) -> tuple[jax.Array, ...]:
+    """Flatten a periodic scan's `k_sub` stacked outputs (each `[repeats, B, S, H_j, d_j]`) back into flat
+    layer order (`repeats * k_sub` arrays of shape `[B, S, H_j, d_j]`)."""
+    per_slot = [split_slots(arr) for arr in stacked]
+    return tuple(per_slot[j][r] for r in range(repeats) for j in range(len(per_slot)))
+
+
+@struct.dataclass
+class WriteSpec:
+    """Write-control inputs for a span or run of layers (`decoder_stack._scanned_runs`): `positions` maps
+    each relative layer offset to its index in `prior`/`tables` (`-1` for non-attention layers), `prior` is
+    a tuple of `k` `[B, S, H_j, d_j]` arrays (or `[repeats, B, S, H_j, d_j]` when periodic, or None on pass
+    1), and `tables` is a tuple of `k` `WriteTables` matching `prior`'s leading axes (or None on pass 1)."""
+
+    positions: tuple[int, ...] = struct.field(pytree_node=False)
+    prior: tuple[jax.Array, ...] | None = None
+    tables: tuple[WriteTables, ...] | None = None
+    weights: Any = None
+    eps: float = struct.field(pytree_node=False, default=1e-6)
+    scanned_span: bool = struct.field(pytree_node=False, default=False)
+
+    def slot(self, relative_index: int) -> WriteSlot | None:
+        pos = self.positions[relative_index]
+        if pos < 0:
+            return None
+        prior = None if self.prior is None else self.prior[pos]
+        tables = None if self.tables is None else self.tables[pos]
+        return WriteSlot(prior, tables, self.weights, self.eps)
+
+    def at(self, prior: tuple[jax.Array, ...] | None, tables: tuple[WriteTables, ...] | None) -> WriteSpec:
+        """The spec over the same layers, its controlled layers' priors and tables `prior` and `tables`
+        (an iteration's of a scanned run's stacked ones)."""
+        return dataclasses.replace(self, prior=prior, tables=tables)
+
+    def window(self, start: int, period: int) -> WriteSpec | None:
+        """The spec of the `period` layers from `start`, relative to them; None where it controls none."""
+        controlled = tuple(offset for offset in range(period) if self.positions[start + offset] >= 0)
+        if not controlled:
+            return None
+        slots = [self.positions[start + offset] for offset in controlled]
+        positions = tuple(controlled.index(at) if at in controlled else -1 for at in range(period))
+        return WriteSpec(positions, None if self.prior is None else tuple(self.prior[slot] for slot in slots),
+                         None if self.tables is None else tuple(self.tables[slot] for slot in slots),
+                         self.weights, self.eps)
+
+    def run(self, start: int, period: int, repeats: int) -> WriteSpec | None:
+        """The spec of a scanned run from `start` of `repeats` periods of `period` layers, relative to its
+        period (`window`), each controlled layer's prior and tables over the repeats stacked on a leading
+        axis; None where it controls none. Every period controls the same layers, as a scan's body is one
+        period's."""
+        windows = [self.window(start + repeat * period, period) for repeat in range(repeats)]
+        first = windows[0]
+        if len({None if each is None else each.positions for each in windows}) > 1:
+            raise ValueError(f"a scanned run's periods control different layers: {self.positions}")
+        if first is None:
+            return None
+        return first.at(*jax.tree.map(lambda *rows: jnp.stack(rows),
+                                      *((each.prior, each.tables) for each in windows if each is not None)))
+
+
+class WriteCarry(NamedTuple):
+    """Output of a stack call that collected attention pre-projection writes beside its stream."""
+
+    stream: jax.Array
+    writes: tuple[jax.Array, ...]
+
+
+class WriteController(nn.Module):
+    """Zero-initialized retrofit form of DeltaLoop pre-output-projection write control (arXiv 2612.22671v1
+    §3.2): pass 1 bypasses untouched for exact step-0 pretrained parity, and later passes apply
+    scale-anchored RMS stabilization (`s_logit`), signed directional soft erasure of the prior pass's aligned
+    component (`w_beta`, `b_beta`), and DeltaLoop's rank-16 SiLU channel gate over `(u_delta, feat)`
+    (`w_gate_u`, `w_gate_f`, `b_gate_1`, zero-init `w_gate_out`, `b_gate_out`)."""
+
+    rows: int
+    num_heads: int
+    head_dim: int
+    norm_eps: float = 1e-6
+
+    def setup(self):
+        heads, width = self.num_heads, self.head_dim
+        total_dim = heads * width
+        feat = 3 * heads
+        gate_r = write_gate_rank(heads, width)
+        self.gate_rank = gate_r
+        axes = ('groups', None, None)
+        vec_axes = ('groups', None)
+        self.w_beta = self.param('w_beta', declared(nn.initializers.zeros, axes),
+                                 (self.rows, feat, heads), jnp.float32)
+        self.b_beta = self.param('b_beta', declared(nn.initializers.zeros, vec_axes),
+                                 (self.rows, heads), jnp.float32)
+        self.w_gate_u = self.param('w_gate_u', declared(nn.initializers.normal(total_dim ** -0.5), axes),
+                                   (self.rows, total_dim, gate_r), jnp.float32)
+        self.w_gate_f = self.param('w_gate_f', declared(nn.initializers.normal(feat ** -0.5), axes),
+                                   (self.rows, feat, gate_r), jnp.float32)
+        self.b_gate_1 = self.param('b_gate_1', declared(nn.initializers.zeros, vec_axes),
+                                   (self.rows, gate_r), jnp.float32)
+        self.w_gate_out = self.param('w_gate_out', declared(nn.initializers.zeros, axes),
+                                     (self.rows, gate_r, total_dim), jnp.float32)
+        self.b_gate_out = self.param('b_gate_out', declared(nn.initializers.zeros, vec_axes),
+                                     (self.rows, total_dim), jnp.float32)
+        self.s_logit = self.param('s_logit', declared(nn.initializers.zeros, vec_axes),
+                                  (self.rows, 1), jnp.float32)
+
+    def read_parameters(self) -> WriteTables:
+        whole = jax.sharding.PartitionSpec()
+        return WriteTables(
+            constrained(self.w_beta, whole),
+            constrained(self.b_beta, whole),
+            constrained(self.w_gate_u, whole),
+            constrained(self.w_gate_f, whole),
+            constrained(self.b_gate_1, whole),
+            constrained(self.w_gate_out, whole),
+            constrained(self.b_gate_out, whole),
+            constrained(self.s_logit, whole),
+        )
+
+    def __call__(self, context: jax.Array, prior: jax.Array | None,
+                 weights: RowWeights) -> tuple[jax.Array, jax.Array]:
+        slot = WriteSlot(prior, self.read_parameters(), weights, self.norm_eps)
+        return control_attention_write(context, slot)
+
+
+def control_attention_write(context: jax.Array, slot: WriteSlot) -> tuple[jax.Array, jax.Array]:
+    """Apply `slot`'s DeltaLoop pre-output write control to `context` `[B, S, H, d_h]`, returning
+    `(controlled_context, carried_prior)`."""
+    if slot.prior is None:
+        return context, context
+    assert slot.tables is not None and slot.weights is not None
+    out = _write_controlled(context, slot.prior, slot.tables, slot.weights, slot.eps)
+    return out, out
+
+
+@functools.partial(jax.checkpoint, static_argnums=(4,))
+def _write_controlled(context: jax.Array, prior: jax.Array, tables: WriteTables, weights: RowWeights,
+                      eps: float) -> jax.Array:
+    wide = at_least_fp32(context.dtype)
+    c = context.astype(wide)
+    p = prior.astype(wide)
+    ms_c = jnp.mean(c * c, axis=-1, keepdims=True)
+    ms_p = jnp.mean(p * p, axis=-1, keepdims=True)
+    n_c = jnp.sqrt(ms_c + eps)
+    n_p = jnp.sqrt(ms_p + eps)
+    p_hat = p / n_p
+    cos_cp = jnp.mean(c * p_hat, axis=-1, keepdims=True) / n_c
+    # Gather only the tiny [B, S, H] per-head statistics when Explicit TP splits the head axis.
+    ms_c_all = whole_along(ms_c[..., 0], 2)
+    ms_p_all = whole_along(ms_p[..., 0], 2)
+    n_c_all = jnp.sqrt(ms_c_all + eps)
+    n_p_all = jnp.sqrt(ms_p_all + eps)
+    cos_all = whole_along(cos_cp[..., 0], 2)
+    rho_c = jnp.sqrt(jnp.mean(ms_c_all, axis=-1, keepdims=True) + eps)[..., None]
+    rho_p = jnp.sqrt(jnp.mean(ms_p_all, axis=-1, keepdims=True) + eps)[..., None]
+    feat = jnp.concatenate([jnp.log(n_c_all), jnp.log(n_p_all), cos_all], axis=-1)
+    knots, t = weighed_rows(weights, tables)
+    knots = jnp.asarray(knots, wide)
+    if knots.ndim == 1:
+        # One call's knot weights weigh each table once: a single knot of unit weight on every row.
+        t = jax.tree.map(lambda table: jnp.tensordot(knots, table.astype(wide), axes=1)[None], t)
+        knots = jnp.ones((*c.shape[:2], 1), wide)
+    heads, head_dim = c.shape[2], c.shape[3]
+    w_gate_u = t.w_gate_u.astype(wide).reshape(t.w_gate_u.shape[0], heads, head_dim, -1)
+    w_gate_out = t.w_gate_out.astype(wide).reshape(t.w_gate_out.shape[0], -1, heads, head_dim)
+    b_gate_out = t.b_gate_out.astype(wide).reshape(t.b_gate_out.shape[0], heads, head_dim)
+    beta = jnp.einsum('bsi,kih->bskh', feat, t.w_beta.astype(wide)) + t.b_beta.astype(wide)
+    beta = jnp.tanh(jnp.einsum('bskh,bsk->bsh', beta, knots))[..., None]
+    s_val = jnp.tanh(jnp.einsum('bsk,k->bs', knots, t.s_logit.astype(wide)[..., 0]))[..., None, None]
+    rows = None
+    placed = explicit_placement(jax.typeof(c))
+    entries = None if placed is None else spec_partitions(placed.spec, c.ndim)
+    if placed is not None and entries is not None and entries[2] is not None:
+        # Under Explicit tensor parallelism each device contracts its own heads and reduces only the gate's
+        # rank, `[B, S, R]`, rather than gathering the whole `[B, S, H, d_h]` activation.
+        head = entries[2]
+
+        def by_heads(table: jax.Array, axis: int) -> jax.Array:
+            parts = [None] * table.ndim
+            parts[axis] = head
+            spec = jax.sharding.PartitionSpec(*parts)
+            return jax.sharding.reshard(table, jax.sharding.NamedSharding(placed.mesh, spec))
+
+        beta = jax.sharding.reshard(
+            beta, jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, (*entries[:3], None))))
+        w_gate_u, w_gate_out = by_heads(w_gate_u, 1), by_heads(w_gate_out, 2)
+        b_gate_out = by_heads(b_gate_out, 1)
+        rows = jax.sharding.NamedSharding(placed.mesh,
+                                          with_partitions(placed.spec, (entries[0], entries[1], None, None)))
+    log_ratio = jnp.clip(jnp.log(rho_p) - jnp.log(rho_c), -6.0, 6.0)
+    scale = jnp.exp(s_val * log_ratio)
+    u_base = scale * c
+    proj = jnp.mean(u_base * p_hat, axis=-1, keepdims=True)
+    u_delta = u_base - beta * proj * p_hat
+    hidden = (jnp.einsum('bshd,khdr->bskr', u_delta, w_gate_u, out_sharding=rows)
+              + jnp.einsum('bsf,kfr->bskr', feat, t.w_gate_f.astype(wide)) + t.b_gate_1.astype(wide))
+    gate = silu(jnp.einsum('bskr,bsk->bsr', hidden, knots))
+    dg = jnp.einsum('bsr,krhd->bskhd', gate, w_gate_out) + b_gate_out
+    dg = jnp.tanh(jnp.einsum('bskhd,bsk->bshd', dg, knots))
+    return (u_delta + dg * u_delta).astype(context.dtype)
+
+
+@runtime_checkable
+class WriteControlled(Protocol):
+    """A mixer whose attention forms its heads' context before its output projection, which write control
+    reads and moves (`WriteController`): its heads and their width there."""
+
+    @property
+    def write_control_shape(self) -> tuple[int, int]: ...
+
+
+@runtime_checkable
+class BranchedMixer(Protocol):
+    """A mixer of several branches over one call (`mixers.parallel.ParallelMixers`), each reading the
+    layer's store (`MixerCall.kv_store`) as the layer does: its branches' mixers, unbound."""
+
+    def branch_mixers(self) -> tuple[nn.Module, ...]: ...
+
+
+def write_control_shape(mixer: nn.Module) -> tuple[int, int] | None:
+    """The heads and width write control reads at a layer's `mixer`: its own (`WriteControlled`), or its one
+    branch's that holds a site (`BranchedMixer`), which the layer's slot reaches through the store every
+    branch reads; None where it holds none. A layer of two such branches, whose one slot would control
+    both alike, is refused."""
+    if isinstance(mixer, WriteControlled):
+        return mixer.write_control_shape
+    if not isinstance(mixer, BranchedMixer):
+        return None
+    shapes = [shape for branch in mixer.branch_mixers() if (shape := write_control_shape(branch)) is not None]
+    if len(shapes) > 1:
+        raise ValueError(f"{type(mixer).__name__} holds {len(shapes)} branches write control reads, and a "
+                         "layer's write control is one slot")
+    return shapes[0] if shapes else None
+
+
+@runtime_checkable
+class LayerMixers(Protocol):
+    """A loop's owner whose layers each run a mixer it names (`CausalTransformer.mixer_of`): the sites whose
+    writes write control steers (`write_controlled_layers`)."""
+
+    def mixer_of(self, index: int) -> nn.Module: ...
+
+
+def write_controlled_layers(model: nn.Module, span: tuple[int, int]) -> tuple[tuple[int, int, int], ...]:
+    """`(layer, heads, width)` of each layer in `span` whose mixer, or a branch of it, write control reads
+    (`write_control_shape`); refused for an owner whose layers name no mixer (a DiT's blocks, a U-Net
+    stage's), which holds no write site."""
+    if not isinstance(model, LayerMixers):
+        raise ValueError(f"ResidualReads(write_control=True) steers the writes of a decoder's attention "
+                         f"layers, and {type(model).__name__}'s layers name no mixer that writes")
+    return tuple((layer, *shape) for layer in range(*span)
+                 if (shape := write_control_shape(model.mixer_of(layer))) is not None)
 
 
 class CrossPassMemory(nn.Module):
@@ -863,6 +1303,15 @@ class ResidualReads:
     decoder's later passes as drawn, by its gate."""
     bridge_rank: int = dataclasses.field(default=32, repr=False, metadata={ADDED: True})
     """The rank of a bridge's trainable refinement of its alignment (`LoopBridge`)."""
+    pass_transition: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each later evaluation ends with a zero-initialized local pass-boundary transition block
+    (`PassTransition`, HelixLoop Local, arXiv 2612.24497v1) rescaling completed sub-block offsets and adding
+    a pass-exit correction before `core_read` and cross-pass memory updates."""
+    transition_rank: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
+    """Bottleneck width of `PassTransition`; 0 derives `max(min(64, d), min(d // 4, 512))`."""
+    write_control: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether later evaluations apply zero-initialized pre-output-projection write control
+    (`WriteController`, DeltaLoop, arXiv 2612.22671v1) on attention layers in the repeated block."""
 
     @classmethod
     def loop_res(cls, block_size: int, read_at: PassReads | TimeReads, **overrides) -> ResidualReads:
@@ -882,15 +1331,19 @@ class ResidualReads:
         if not isinstance(self.read_at, PassReads | TimeReads):
             raise TypeError(f"a residual read reads by pass (PassReads) or by time (TimeReads), got "
                             f"{type(self.read_at).__name__}")
-        for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
+        for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes),
+                           ("transition_rank", self.transition_rank)):
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
         switches = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
                     "anchored": self.anchored, "core_read": self.core_read, "sublayers": self.sublayers,
-                    "differential_attention": self.differential_attention}
+                    "differential_attention": self.differential_attention,
+                    "pass_transition": self.pass_transition, "write_control": self.write_control}
         for name, chosen in switches.items():
             if not isinstance(chosen, bool):
                 raise TypeError(f"{name} must be a boolean")
+        if self.transition_rank and not self.pass_transition:
+            raise ValueError("transition_rank requires pass_transition=True")
         if self.memory_timing not in ("reader", "writer"):
             raise ValueError(f"a memory's lanes move at the update row of the evaluation reading them or of "
                              f"the one writing their total, memory_timing 'reader' or 'writer', got "
@@ -1019,46 +1472,55 @@ class ResidualReads:
 
 
 def initial_bank(reads: ResidualReads, point: jax.Array | SpanOffsets, stream, *,
-                 keep_pending: bool = True):
+                 keep_pending: bool = True, writes: tuple[jax.Array, ...] | None = None,
+                 trajectory: jax.Array | None = None):
     """A first pass's bank of its offsets `point` `[blocks, B, S, D]`: under memory lanes, the lanes at zero
     in the `stream` dtype and the offsets' total pending (`MemoryBank.pending`), which the next evaluation
     moves them toward at its own row; under the writer's timing (`ResidualReads.memory_written`), each lane
-    that total in the `stream` dtype, which the next evaluation reads as it is; a memory-free point alone.
-    With `keep_pending=False` (internal `walk.latest` loops), `pending` is omitted and derived from
-    `point`."""
+    that total in the `stream` dtype, which the next evaluation reads as it is; under `write_control` or
+    `pass_transition` with no memory lanes, a `MemoryBank` with empty `(0, *tail)` lanes carrying `writes`
+    and/or `trajectory`; a plain point alone otherwise. With `keep_pending=False` (internal `walk.latest`
+    loops), `pending` is omitted and derived from `point`."""
     if not reads.memory_lanes:
-        return point
+        if writes is None and trajectory is None:
+            return point
+        tail_shape = point.entered.shape[1:] if isinstance(point, SpanOffsets) else point.shape[1:]
+        return MemoryBank(point, jnp.zeros((0, *tail_shape), stream), None, writes, trajectory)
     tail_shape = point.entered.shape[1:] if isinstance(point, SpanOffsets) else point.shape[1:]
     if reads.memory_written or keep_pending:
-        offsets = point.materialize() if isinstance(point, SpanOffsets) else point
-        total = jnp.sum(offsets, axis=0, keepdims=True)
+        total = (point.total()[None] if isinstance(point, SpanOffsets)
+                 else jnp.sum(point, axis=0, keepdims=True))
         start = total.astype(stream) if reads.memory_written else jnp.zeros_like(total, stream)
         pending = total if keep_pending else None
     else:
         start = jnp.zeros_like(point.entered if isinstance(point, SpanOffsets) else point[:1], stream)
         pending = None
     lanes = jnp.broadcast_to(start, (reads.memory_lanes, *tail_shape))
-    return MemoryBank(point, lanes, pending)
+    return MemoryBank(point, lanes, pending, writes, trajectory)
 
 
 READ_SITES = "loop_read_"
 """The prefix of each layer's residual read a loop declares (`read_modules`: `loop_read_<layer>`, and under
 `sublayers` `loop_read_mlp_<layer>`)."""
 
+WRITE_SITES = "loop_write_"
+"""The prefix of each attention layer's pre-output write controller (`read_modules`: `loop_write_<layer>`)."""
+
 SHIFT, STEP_GATE, MEMORY, KEYS = "loop_shift", "loop_step_gate", "loop_memory", "loop_keys"
-CORE_READ, CORE_KEYS, BRIDGE = "loop_core_read", "loop_core_keys", "loop_bridge"
+CORE_READ, CORE_KEYS = "loop_core_read", "loop_core_keys"
+BRIDGE, TRANSITION = "loop_bridge", "loop_transition"
 """The scopes a residual-read loop (`read_modules`) and a message loop (`cross_pass.message_modules`) declare
 beside their layers' reads: its anchor shift, step gate, cross-pass memory, its reads' source keys, its core
-read and that read's keys, and its bridge."""
+read and that read's keys, its bridge, and its pass-boundary transition."""
 
-READ_SCOPES = frozenset({SHIFT, STEP_GATE, MEMORY, KEYS, CORE_READ, CORE_KEYS, BRIDGE})
+READ_SCOPES = frozenset({SHIFT, STEP_GATE, MEMORY, KEYS, CORE_READ, CORE_KEYS, BRIDGE, TRANSITION})
 
 
 def read_scope(own: str) -> bool:
     """Whether the decoder's own subtree `own` is one a loop's reads or messages declare (`READ_SITES`,
-    `READ_SCOPES`): the one statement of those parameters' roles that the modules' setup names them by and a
-    gathered region's planning reads (`loop_gathering`)."""
-    return own.startswith(READ_SITES) or own in READ_SCOPES
+    `WRITE_SITES`, `READ_SCOPES`): the one statement of those parameters' roles that the modules' setup names
+    them by and a gathered region's planning reads (`loop_gathering`)."""
+    return own.startswith((READ_SITES, WRITE_SITES)) or own in READ_SCOPES
 
 
 def residual_reads(loop) -> ResidualReads | None:
@@ -1334,13 +1796,25 @@ def read_modules(model, reads: ResidualReads, num_layers: int, features: int, no
     if reads.bridge_init is not None:
         model.loop_bridge = LoopBridge(rows, features, reads.bridge_init, reads.bridge_rank,
                                        name=BRIDGE)
+    if reads.pass_transition:
+        model.loop_transition = PassTransition(rows, features, reads.transition_rank, norm_eps,
+                                               name=TRANSITION)
+    if reads.write_control:
+        controlled = write_controlled_layers(model, span)
+        if not controlled:
+            raise ValueError("ResidualReads(write_control=True) requires at least one attention layer with "
+                             "write_control_shape inside the repeated block")
+        model.loop_write_controls = {
+            layer: WriteController(rows, heads, head_dim, norm_eps, name=f'{WRITE_SITES}{layer}')
+            for layer, heads, head_dim in controlled
+        }
 
 
 def draw_reads(model, reads: ResidualReads, x) -> None:
     """Draw every read of a residual-read loop's `reads` (its rule as its caller classified it,
-    `residual_reads`) on stand-in sources, each as many as its layer reads, and its anchor shift and bridge
-    where it holds them: a model drawn at any count of passes, one among them, holds every parameter its loop
-    reads at any other."""
+    `residual_reads`) on stand-in sources, each as many as its layer reads, and its anchor shift, bridge,
+    pass transition, and write controllers where it holds them: a model drawn at any count of passes, one
+    among them, holds every parameter its loop reads at any other."""
     span = model.loop.span(model.num_layers)
     rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
     for mid, sites in ((False, model.loop_reads), (True, model.loop_mid_reads)):
@@ -1360,6 +1834,12 @@ def draw_reads(model, reads: ResidualReads, x) -> None:
         model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
     if reads.bridge_init is not None:
         model.loop_bridge(x, rows, x.dtype)
+    if reads.pass_transition:
+        model.loop_transition(x, x, rows, x.dtype)
+    if reads.write_control:
+        for ctrl in model.loop_write_controls.values():
+            dummy = jnp.zeros((*x.shape[:2], ctrl.num_heads, ctrl.head_dim), x.dtype)
+            ctrl(dummy, dummy, rows)
 
 
 def stacked_zeros(leaf: jax.Array, count: int, dtype=None) -> jax.Array:

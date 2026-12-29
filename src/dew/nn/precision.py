@@ -1135,24 +1135,41 @@ _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general
 `dot_general` (which every other contraction calls through)."""
 
 
-@_facts.traced_fact
+def _interception() -> Hashable:
+    """The scope Qwix's rule answers in (`qwix_rule`): the code JAX's `dot_general` runs as Qwix intercepts
+    it, which Qwix makes anew as each interception opens (`_JAX_CODE`), None where none does."""
+    code = jax.lax.dot_general.__code__
+    return None if code is _JAX_CODE[0] else code
+
+
+@_facts.scoped_fact(_interception)
 def qwix_rule(op: str = "dot_general"):
-    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`), None where none matches:
-    the one read of the rules a quantized model's own layers make (`dew.nn.attention_quantized.owner`),
-    unmatched as matched, which its method answers itself (`dew.quantization._keyed`)."""
+    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`) where Qwix intercepts this
+    thread's products (`_intercepting`), None elsewhere and where none matches: every quantized site's one
+    read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s layers, `_quantized`), alike under
+    Dew's quantization and a model Qwix quantizes directly, unmatched and unintercepted as matched. Its
+    answers hold within the scope they are read in (`_interception`): a value made outside Qwix's
+    interception holds on its None, asked again where one opens; a trace around a quantized model's call (a
+    `dew.jit` step) holds on what it reads itself, never on the rules the call's provider answers."""
+    if not _intercepting():
+        return None
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_current_rule(op)
 
 
+def _intercepting() -> bool:
+    """Whether Qwix intercepts this thread's products: within a quantized model's method as Dew's quantization
+    traces it (`_intercepted`), or within one Qwix quantizes directly (`qwix.quantize_model`, whose
+    interception of JAX's products changes `_JAX_CODE`)."""
+    return _intercepted() or (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE
+
+
 def _quantized(function: Callable) -> bool:
-    """Whether Qwix quantizes the contraction `function` at the module calling it: under its interception of
-    JAX's products (`_JAX_CODE` changed), a rule of its matching an op the contraction reaches, as Qwix's own
-    query answers it (`qwix.pallas.get_current_rule`, which its providers intercept). Qwix owns the products
-    it quantizes; a contraction no rule matches stays float, and Dew's sums govern it, so a quantized model's
-    kept-in-float parts compute as the unquantized model's."""
-    if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
-        return False
+    """Whether Qwix quantizes the contraction `function` at the module calling it: a rule of its matching an
+    op the contraction reaches where it intercepts (`qwix_rule`). Qwix owns the products it quantizes; a
+    contraction no rule matches stays float, and Dew's sums govern it, so a quantized model's kept-in-float
+    parts compute as the unquantized model's."""
     return any(qwix_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
 
 

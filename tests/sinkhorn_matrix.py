@@ -27,6 +27,10 @@ CHOICES = frozenset({"sinkhorn"})
 `sinkhorn` `rime` and every choice outside `CHOICES` at XLA."""
 KERNELS = {"sinkhorn": frozenset({"rime"})}
 """The kernels under test of each choice the cells run: Rime's Sinkhorn launch."""
+WIDE = ("sm90", 9, 20)
+"""A hyper-connection site past eight streams on an H100, nine at twenty alternations
+(`HyperConnections(hc_mult=9, hc_sinkhorn_iters=20)`, rows 19446 and 19725), whose comb its selector's own
+pick takes to Rime's launches (`a_wide_sites_comb_runs_rimes_launches_on_par`)."""
 
 
 def portable(logits):
@@ -94,4 +98,45 @@ def a_sinkhorn_normalized_softmax_is_on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as routes:
         assert_as_exact(jax.jit(with_gradients(_entry("rime"))), jax.jit(with_gradients(_entry("xla"))),
                         draw, "-".join(case), seeds=32, truth_fn=truth)
+    ran_alone(routes, ("sinkhorn", "rime"), CHOICES)
+
+
+def a_wide_sites_comb_runs_rimes_launches_on_par() -> None:
+    """`WIDE`'s hyper-connection site's comb on its H100 through the public call (`HyperConnection.comb`, its
+    production axes), nothing named: its compiled program runs Rime's Sinkhorn forward and backward as native
+    launches, and both are on par with the comb under XLA's loop (check 1) from float64 truth."""
+    from kernel_compile import native_kernels
+
+    from dew.nn.hyper_connections import HyperConnection, HyperConnections
+    from dew.nn.kernels import assembled
+
+    generation_name, streams, iters = WIDE
+    site = HyperConnection(HyperConnections(hc_mult=streams, hc_sinkhorn_iters=iters), emb_features=64)
+    shape = (*LEAD, streams, streams)
+
+    def comb(logits):
+        return site.apply({}, logits, method=HyperConnection.comb)
+
+    def named(kernel):
+        def run(*operands):
+            with generation.chosen(sinkhorn=kernel):
+                return with_gradients(comb)(*operands)
+        return run
+
+    def draw(seed):
+        rng = np.random.default_rng(19446 + seed)
+        return (2.0 * rng.normal(size=shape)).astype(np.float32), rng.normal(size=shape).astype(np.float32)
+
+    def truth(logits, cotangent):
+        with jax.default_device(jax.devices("cpu")[0]):
+            return named("xla")(logits, cotangent)
+
+    own = jax.jit(with_gradients(comb))
+    # Its compiled program runs Rime's Sinkhorn forward and backward as native launches, neither inlined as
+    # XLA's loop.
+    native = native_kernels(assembled.binaries(own.lower(*draw(0)).compile()))
+    assert {"rime_rows_sinkhorn_fwd", "rime_rows_sinkhorn_bwd"} <= native, native
+    with generation.routes() as routes:
+        assert_as_exact(own, jax.jit(named("xla")), draw, f"{generation_name}: {streams} streams, {iters} "
+                        "alternations", seeds=32, truth_fn=truth)
     ran_alone(routes, ("sinkhorn", "rime"), CHOICES)

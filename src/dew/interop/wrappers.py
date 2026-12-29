@@ -56,9 +56,8 @@ class WrapperLayout:
     prefix every component sits under (`root`: v5's `model.`, Llama 4's none), its language model's
     under it (`language`), the head beside them under `head`, the types its text and vision configs
     state (`text_type`, `vision_type`: `<wrapper>_text` and the tower's own where None), the keys it
-    states at its own scope (`keys`, the placeholder ids and the projector's geometry), what it adds
-    to its text decoder (`corrections`), and its head tying where the config leaves it unset
-    (`tied_default`)."""
+    states at its own scope (`keys`, the placeholder ids and the projector's geometry), and what it
+    adds to its text decoder (`corrections`)."""
 
     architecture: str
     keys: ConfigLayout[MultimodalTransformer]
@@ -70,7 +69,6 @@ class WrapperLayout:
     text_type: str | None = None
     vision_type: str | None = None
     corrections: tuple[TextCorrection, ...] = ()
-    tied_default: bool = True
     vision_keys: ConfigLayout[MultimodalTransformer] | None = None
     """Keys the wrapper states in its vision_config beside its tower's own: its merger's, which the tower
     holds in its vision_config (Qwen 3.5's `out_hidden_size`)."""

@@ -17,59 +17,6 @@ from reference_error import assert_as_exact, assert_within_roundings, seeds_for
 from dew.algebra import scan
 from dew.nn import means
 from dew.nn.derivatives import linear_tangent
-from dew.nn.derived import _generated
-from tools.algebra import format_cases
-
-
-def _rounding_tables(taken):
-    """A copy of each declared primal and tangent table that records which bodies run."""
-    from dew.nn.derived import format_cases as generated
-
-    def recording(name, form):
-        def run(*operands):
-            taken.append(name)
-            return form(*operands)
-        return run
-
-    tables = {}
-    for _, case in format_cases.ROUNDED.cases:
-        for name in (case.name, *map(case.tangent_name, case.tangents)):
-            table = _generated.table(generated, name)
-            bodies = {key: recording(name, fn) for key, fn in table.cases.items()}
-            tables[_generated.table_name(name)] = dataclasses.replace(table, cases=bodies)
-    return types.SimpleNamespace(**tables)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
-def test_generated_rounded_bodies_keep_the_written_surrogate_law(dtype):
-    from dew.nn import precision
-
-    taken = []
-    composed = format_cases.ROUNDED.assembled(_rounding_tables(taken))
-
-    def rounded(value):
-        return composed(value, dtype=dtype)
-
-    gradient = jax.grad(lambda x: jnp.sum(rounded(x) ** 2))
-    name = "rounded" if dtype == jnp.bfloat16 else "rounded_fp16"
-
-    for shape, generated in (((16, 32), True), ((3, 5), False)):  # generated geometry, the written fallback
-        taken.clear()
-        x = np.full(shape, 1.003, np.float32)
-        dx = np.full_like(x, 1.007)
-        primal, direction = jax.jit(lambda x, dx: jax.jvp(rounded, (x,), (dx,)))(x, dx)
-        np.testing.assert_array_equal(primal, precision.rounded_operand(x, dtype))
-        np.testing.assert_array_equal(direction, dx)
-        _, pullback = jax.vjp(rounded, jnp.asarray(x))
-        np.testing.assert_array_equal(pullback(jnp.asarray(dx))[0], dx)
-        _, higher = jax.jit(lambda x, dx: jax.jvp(gradient, (x,), (dx,)))(x, dx)
-        np.testing.assert_array_equal(higher, 2 * dx)
-        assert ({name, f"{name}_tangent"} <= set(taken)) if generated else not taken, taken
-    taken.clear()
-    x, dx, cotangent = normal_draw(6110, (16, 32), (16, 32), (16, 32))
-    assert_contract(rounded, (x,), (dx,), cotangent, f"the generated {name} surrogate",
-                    plain_fn=lambda value: precision.rounded_operand(value, dtype))
-    assert name in taken
 
 
 def _plain(outputs, totals, anchors):
@@ -104,8 +51,7 @@ def _declared_tangents() -> list[str]:
     """Every derived tangent's declaration (`tools.algebra.tangent_cases`), by name."""
     from tools.algebra import generate, tangent_cases
 
-    return [qualified.rsplit(".", 1)[1] for qualified in generate.DECLARATIONS
-            if qualified.rsplit(".", 1)[0] == tangent_cases.__name__]
+    return [qualified.removeprefix(f"{tangent_cases.__name__}.") for qualified in generate.DECLARATIONS]
 
 
 @pytest.mark.parametrize("name", _declared_tangents())
@@ -116,7 +62,6 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
     from tools.algebra import generate, tangent_cases
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
-    assert isinstance(form, generate.TangentForm)
     (primals,) = [case for case in form.cases.operands
                   if all(p.dtype == jnp.float32 for p in case) and len(case[0].shape) <= 3][-1:]
     shapes = [(3, 5, *(extent + 1 for extent in primal.shape[1:])) for primal in primals]
@@ -194,13 +139,12 @@ def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("case", ["explicit softplus", "mapped logistic", "decode_e4m3", "decode_e5m2"])
+@pytest.mark.parametrize("case", ["explicit softplus", "mapped logistic"])
 def test_derived_programs_match_unplaced_results_on_two_devices(case):
     """Exercise Explicit sharding and checked manual maps at their original per-shard shapes."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.nn import activations, precision
-    from dew.nn.derived import format_cases as format_cases_derived
 
     def derivatives(x):
         _, tangent = jax.jvp(precision.softplus, (x,), (jnp.ones_like(x),))
@@ -215,14 +159,9 @@ def test_derived_programs_match_unplaced_results_on_two_devices(case):
         with jax.set_mesh(mesh):
             actual = jax.jit(derivatives)(jax.device_put(x, NamedSharding(mesh, rows)))
     else:
-        if case == "mapped logistic":
-            function = jax.grad(lambda x: activations.logistic(x).sum())
-            x = jnp.linspace(-4.0, 4.0, 16, dtype=jnp.float32)
-            expected = jax.jit(function)(x)
-        else:
-            function = getattr(format_cases_derived, case)
-            x = jnp.tile(jnp.arange(256, dtype=jnp.uint8), 2).reshape(64, 8)
-            expected = jnp.concatenate([function(x[:32]), function(x[32:])])
+        function = jax.grad(lambda x: activations.logistic(x).sum())
+        x = jnp.linspace(-4.0, 4.0, 16, dtype=jnp.float32)
+        expected = jax.jit(function)(x)
         mapped = jax.shard_map(function, mesh=Mesh(devices, ("data",)), in_specs=rows,
                                out_specs=rows, check_vma=True)
         actual = jax.jit(mapped)(x)
@@ -284,46 +223,20 @@ def _launch(realized: str = "launch"):
     return bind(statement, made), eager, launched
 
 
-@dataclasses.dataclass(frozen=True)
-class _Whole:
-    """A tiling whose tiles are their operands whole (`derivatives.Tiling`)."""
-
-    def evaluate(self, function, *tiles):
-        return function(*tiles)
-
-    def doubled(self) -> "_Whole":
-        return self
-
-
-@pytest.mark.parametrize("realized", ["plain", "launch", "launch stating its pullback", "tile"])
+@pytest.mark.parametrize("realized", ["plain", "launch", "launch stating its pullback"])
 def test_a_launch_bound_to_its_twin_holds_every_order(realized):
     """The binder's witness: a seam bound to its twin in each realization holds every order of
     `contract_support.BOUND_ORDERS`, its value the realization's, its tangent the twin's."""
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    if realized == "tile":
-        def eager(x, y):
-            return x * jnp.tanh(y)
-
-        launched = eager
-        bound = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager),
-                     Realization(eager, tile=_Whole()))
-        primals = normal_draw(6504, (4, 8), (4, 8))
-        along = normal_draw(6505, (4, 8), (4, 8))
-        flat = bound
-    else:
-        bound, eager, launched = _launch(realized)
-        primals = normal_draw(6501, (4, 8), (8,), (8, 6))
-        along = normal_draw(6502, (4, 8), (8,), (8, 6))
-        # Its operands flat, as the contract's orders take them.
-        eager, launched, flat = ((lambda x, gain, weight, made=made: made(x, (gain, weight)))
-                                 for made in (eager, launched, bound))
+    bound, eager, launched = _launch(realized)
+    primals = normal_draw(6501, (4, 8), (8,), (8, 6))
+    along = normal_draw(6502, (4, 8), (8,), (8, 6))
+    # Its operands flat, as the contract's orders take them.
+    eager, launched, flat = ((lambda x, gain, weight, made=made: made(x, (gain, weight)))
+                             for made in (eager, launched, bound))
     (cotangent,) = normal_draw(6503, jax.eval_shape(eager, *primals).shape)
     np.testing.assert_array_equal(flat(*primals), launched(*primals))
-    if realized != "tile":
-        # Its tangent JAX's of the twin, the same program (a tile's is evaluated on its tiles, fused alike
-        # with no eager run of the twin's).
-        np.testing.assert_array_equal(jax.jvp(flat, primals, along)[1], jax.jvp(eager, primals, along)[1])
+    # Its tangent JAX's of the twin, the same program.
+    np.testing.assert_array_equal(jax.jvp(flat, primals, along)[1], jax.jvp(eager, primals, along)[1])
     assert_contract(flat, primals, along, cotangent, f"a {realized} bound to its twin",
                     plain_fn=launched)
 
@@ -636,76 +549,6 @@ def test_a_bound_meanings_tangent_through_an_effect_keeps_every_output(effect):
     _, (first, second) = jax.jvp(bound, (x,), (dx,))
     np.testing.assert_array_equal(np.asarray(first), np.asarray(dx))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
-
-
-def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
-    """A surrogate over a generated module whose table lacks or adds a declared case is refused."""
-    for change in ("missing", "extra"):
-        tables = _rounding_tables([])
-        table = _generated.table(tables, "rounded")
-        rows = dict(table.cases)
-        if change == "missing":
-            rows.pop(next(iter(rows)))
-        else:
-            rows["default", "sm90", ((((3, 5), "float32"),))] = next(iter(rows.values()))
-        setattr(tables, _generated.table_name("rounded"), dataclasses.replace(table, cases=rows))
-        with pytest.raises(ValueError):
-            format_cases.ROUNDED.assembled(tables)
-
-
-def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
-    """A launch over a tuple of sides declares each span its reader replays as its statement through its
-    layout (row 13588): its value as the meaning, its pullback as the meaning's reverse mode (row 16710), each
-    under the launch's contract; one closing over the enclosing trace's value is declared as none."""
-    from jax.core import ShapedArray
-    from reference_error import equations
-
-    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    def meaning(sides, w):
-        side, factor = sides
-        return side * factor * w
-
-    def declared_spans(closed):
-        return [equation for equation in equations(closed.jaxpr) if equation.primitive is marked_call_p
-                and isinstance(equation.params["kind"], KernelGlue) and equation.params["kind"].layout]
-
-    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=meaning)
-    launched = bind(statement, Realization(meaning, launch=True))
-    side, factor, w = jnp.arange(1.0, 4.0), jnp.float32(3.0), jnp.full((3,), 2.0)
-
-    def loss(side, factor, w):
-        return launched((side, factor), w).sum()
-
-    closed = jax.make_jaxpr(jax.value_and_grad(loss, argnums=(0, 1, 2)))(side, factor, w)
-    spans = declared_spans(closed)
-    assert spans, closed
-
-    def typed(atoms):
-        avals = [atom.aval for atom in atoms]
-        assert all(isinstance(aval, ShapedArray) for aval in avals), avals
-        return [jax.ShapeDtypeStruct(aval.shape, aval.dtype) for aval in avals
-                if isinstance(aval, ShapedArray)]
-
-    for span in spans:
-        kind = span.params["kind"]
-        assert kind.declared.contract == statement.contract, kind
-        replayed = jax.eval_shape(functools.partial(kind.layout, kind.declared.meaning), *typed(span.invars))
-        assert jax.tree.leaves(replayed) == typed(span.outvars), (span, replayed)
-    assert any(span.params["kind"].declared is statement for span in spans), spans
-    np.testing.assert_array_equal(np.asarray(spans[0].params["kind"].layout(meaning, side, factor, w)),
-                                  np.asarray(launched((side, factor), w)))
-
-    def enclosed(side, factor, w):
-        def closing(sides, w):
-            return sides[0] * factor * w
-
-        held = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=closing),
-                    Realization(closing, launch=True))
-        return held((side, side), w).sum()
-
-    assert not declared_spans(jax.make_jaxpr(jax.grad(enclosed))(side, factor, w))
 
 
 def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place():

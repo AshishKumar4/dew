@@ -461,8 +461,8 @@ def _split_walked(declaration: Scan, names: Sequence[str], affine, chunk: Mappin
     if stride == 1:
         count = next(iter(along.values())).shape[0]
         return along, {}, {}, every, {}, set(along), count
-    update_live = read_by(affine.update.jaxpr, affine.update.jaxpr.outvars)
-    readout_live = read_by(affine.readout.jaxpr, affine.readout.jaxpr.outvars)
+    update_live = read_by(affine.update.jaxpr.eqns, affine.update.jaxpr.outvars)
+    readout_live = read_by(affine.readout.jaxpr.eqns, affine.readout.jaxpr.outvars)
     update_names = {names[i] for i, v in enumerate(affine.update.jaxpr.invars[1:]) if v in update_live}
     update_names |= {name for name in along if name not in names}
     readout_names = {names[i] for i, v in enumerate(affine.readout.jaxpr.invars[1:]) if v in readout_live}

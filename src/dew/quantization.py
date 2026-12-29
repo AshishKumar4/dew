@@ -75,7 +75,6 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew import _facts
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew._records import scoped
 from dew.batch import merge, unboxed
@@ -103,14 +102,7 @@ from dew.nn.host_memory import fetched
 from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import (
-    at_least_fp32,
-    exact_float32,
-    float32_einsum,
-    qwix_rule,
-    twice_scaled,
-    uncontracted,
-)
+from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
@@ -339,12 +331,12 @@ class QuantizedTrace:
 
 def _keyed[**Arguments, Result](method: Callable[Arguments, Result],
                                  trace: QuantizedTrace) -> Callable[Arguments, Result]:
-    """`method` run under `trace` in `QUANTIZED_TRACE`, the rules its provider sets its own answers
-    (`_facts.answering` of `qwix_rule`): a trace around the quantized model's call (a `dew.jit` step) keys on
-    what it reads itself, where Qwix's rule answers None, never on the model's."""
+    """`method` run under `trace` in `QUANTIZED_TRACE`: a trace around the quantized model's call (a `dew.jit`
+    step) keys on it and on what it reads itself, never on the rules its provider answers within the call
+    (`dew.nn.precision.qwix_rule`, a fact of Qwix's interception alone)."""
     @functools.wraps(method)
     def keyed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        with _facts.answering(qwix_rule), QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):
+        with QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):
             return method(*args, **kwargs)
     return keyed
 

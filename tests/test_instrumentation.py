@@ -874,6 +874,81 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     assert landing > 1
 
 
+class _Swaps:
+    """A thread state of JAX's whose swaps are calls of Python's, so a sweep's interrupt lands between two of
+    them, where one lands as JAX's own compiled call returns."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def __getattr__(self, name: str):
+        return getattr(self.state, name)
+
+    def swap_local(self, value):
+        return self.state.swap_local(value)
+
+    def set_local(self, value) -> None:
+        self.state.set_local(value)
+
+
+def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_context_as_it_stood(monkeypatch):
+    """A kernel's refusal read where another mesh and another matmul precision stand, and interrupted at each
+    point it sets the refused call's own and puts the reader's back (`KernelRefused.refusals`,
+    `interrupts_let_within`, the meshes' and the settings' swaps): the reader's meshes, axes, settings and
+    handler stand as they did, and the next read gives every reason, asked of the refused call's mesh."""
+    from jax._src import core as jax_core, mesh as mesh_lib
+
+    from dew._cache import Carried
+    from dew._coordination import interrupts_held, interrupts_let, interrupts_let_within
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.generation import INHERENT, Choice
+    from dew.nn.programs import meshless
+
+    for module, state in ((mesh_lib, "device_context"), (jax_core, "axis_env_state")):
+        monkeypatch.setattr(module, state, _Swaps(getattr(module, state)))
+
+    def mesh(axis: str) -> jax.sharding.Mesh:
+        return jax.sharding.Mesh(np.asarray(jax.local_devices()[:1]), (axis,))
+
+    def axes() -> tuple[str, ...]:
+        return jax.sharding.get_abstract_mesh().axis_names
+
+    launch = selection.Op(Choice.GEMM_EPILOGUE, (selection.Kernel("fused", (
+        selection.Requirement("form", lambda case: case is None, "no form", INHERENT),
+        selection.Requirement("mesh", lambda case: axes() == ("read",), lambda case: axes()[0], INHERENT),
+    ), portable=True),))
+
+    def standing() -> tuple:
+        return (jax.sharding.get_abstract_mesh(), mesh_lib.get_concrete_mesh(), jax_core.get_axis_env(),
+                jax.config.jax_default_matmul_precision)
+
+    def refused() -> selection.KernelRefused:
+        with (jax.set_mesh(mesh("refused")), jax.default_matmul_precision("tensorfloat32"),
+              pytest.raises(selection.KernelRefused) as raised):
+            selection.decided(launch, "a call", "fused")
+        return raised.value
+
+    reading = selection.KernelRefused.refusals.fget
+    assert reading is not None
+    sweep = (reading, interrupts_let_within, interrupts_let, inspect.unwrap(interrupts_held),
+             inspect.unwrap(meshless), inspect.unwrap(Carried.__call__))
+    landing = 0
+    with jax.set_mesh(mesh("read")):
+        stood = standing()
+        while True:
+            refusal = refused()
+            with an_interrupt_at(landing, *sweep) as calls:
+                with contextlib.suppress(KeyboardInterrupt):
+                    reading(refusal)
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert standing() == stood, landing
+            assert [str(reason) for reason in refusal.refusals] == ["no form", "refused"], landing
+            if calls[0] <= landing:
+                break
+            landing += 1
+    assert landing > 1
+
+
 def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_work():
     """A let within another's work on the same hold (`interrupts_let`: a fit's start, `begun.compiling`,
     within its loop's, `StepCompiler.kept_after`) leaves the hold letting interrupts in as it found it: an
@@ -1193,10 +1268,12 @@ def test_an_interrupt_at_each_point_of_a_schemas_first_read_leaves_it_free_to_re
 
 def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_the_later_whole(tmp_path):
     """An interrupt landing at each point of a lowering's export (`Lowered.write`, its publication through
-    `dew._files.swapped`) where an earlier one was leaves the directory the earlier export whole or the later
-    one whole, never a mix (row 20842: each file was rewritten in place, so an export cut short left the
-    earlier one's programs beside some of the later one's)."""
-    from dew import _files
+    `dew._files.swapped`, its probes and teardown among it) where an earlier one was leaves the directory the
+    earlier export whole or the later one whole, never a mix, and nothing of the export beside it: no
+    staging, no earlier tree, no descriptor open (row 20842: each file was rewritten in place, so an export
+    cut short left the earlier one's programs beside some of the later one's; row 20874: one landing as the
+    staging was made or torn down left it, or its lock's descriptor)."""
+    from dew import _files, _records
     from dew.training._lowering import Lowered
 
     def held(directory: pathlib.Path) -> dict[str, bytes]:
@@ -1207,14 +1284,22 @@ def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_
                                ("step", jax.jit(lambda v: v * 2).lower(x))])
     later = Lowered("sm90", [("step", jax.jit(lambda v: v - 1).lower(x)),
                              ("step", jax.jit(lambda v: v * 3).lower(x))])
+    def descriptors() -> set[str]:
+        return set(os.listdir("/proc/self/fd"))
+
     later.write(tmp_path / "later")
     whole = held(tmp_path / "later")
     landing = 0
     while True:
         directory = tmp_path / f"programs-{landing}"
         earlier.write(directory)
-        before = held(directory)
-        exporting = (Lowered.write, Lowered._published, inspect.unwrap(_files.swapped))
+        before, opened = held(directory), descriptors()
+        # The calls `swapped` defines among them (its write's scope), and the scope's own frame.
+        nested = [types.SimpleNamespace(__code__=code) for code in _files.swapped.__code__.co_consts
+                  if isinstance(code, types.CodeType)]
+        exporting = (Lowered.write, Lowered._published, _files.swapped, *nested, _records.scoped.__wrapped__,
+                     _files._Swap.prepared, _files._Swap.committed, _files._Swap.given_back,
+                     _files._made_mode, _files._keeps_folder_group, _files._removed)
         with an_interrupt_at(landing, *exporting) as calls:
             try:
                 later.write(directory)
@@ -1224,6 +1309,51 @@ def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_
                 interrupted = False
         assert interrupted == (calls[0] > landing)
         assert held(directory) in (before, whole), f"an interrupt at {landing} left {sorted(held(directory))}"
+        left = [path.name for path in tmp_path.iterdir() if path.is_dir() and path.name.startswith(".dew-")]
+        assert not left and descriptors() <= opened, f"an interrupt at {landing} left {left}"
+        # No staging named the destination's past the export (`published_counterpart`).
+        assert _files._STAGED.get() is None, f"an interrupt at {landing} left {_files._STAGED.get()}"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_staged_write_publishes_it_whole_or_not_and_leaves_nothing_beside(
+        tmp_path):
+    """An interrupt landing at each point of a staged write (`dew._files.staged`: a tokenizer's cache, a
+    DDUF's unpacking), its mode's probe and its staging's making and removal among them, leaves the directory
+    written whole or absent, and nothing of the write beside it (row 20874's review: one landing past the
+    staging's or the probe's making, before its cleanup began, left a `.dew-*` folder beside the cache).
+    """
+    from dew import _files
+
+    def write(directory: pathlib.Path) -> None:
+        def written(staging: pathlib.Path) -> None:
+            (staging / "vocab.json").write_text("{}")
+            (staging / "merges.txt").write_text("")
+
+        _files.staged(directory, written)
+
+    # The staging's own frames among them: its making and publication, the calls `staged` defines.
+    nested = [types.SimpleNamespace(__code__=code) for code in _files.staged.__code__.co_consts
+              if isinstance(code, types.CodeType)]
+    writing = (write, _files.staged, *nested, _files._made_mode, _files._removed, _files.published)
+    landing = 0
+    while True:
+        directory = tmp_path / f"cache-{landing}"
+        with an_interrupt_at(landing, *writing) as calls:
+            try:
+                write(directory)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        written = sorted(path.name for path in directory.iterdir()) if directory.exists() else None
+        assert written in (None, ["merges.txt", "vocab.json"]), f"an interrupt at {landing} left {written}"
+        left = [path.name for path in tmp_path.iterdir() if path.name.startswith(".")]
+        assert not left, f"an interrupt at {landing} left {left}"
         if not interrupted:
             break
         landing += 1

@@ -84,7 +84,7 @@ def lazily(closed, values: Sequence) -> Callable[[jcore.Var], jax.Array]:
 
     def value(var: jcore.Var) -> jax.Array:
         if var not in env:
-            needed = programs.read_by(closed.jaxpr, {var})
+            needed = programs.read_by(closed.jaxpr.eqns, {var})
             for equation in closed.jaxpr.eqns:
                 if (any(out in needed for out in equation.outvars)
                         and not all(out in env for out in equation.outvars)):

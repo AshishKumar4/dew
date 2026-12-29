@@ -28,14 +28,14 @@ def ran(tmp_path):
     corpus, starts = token_files(tmp_path), itertools.count()
 
     def run(name, steps, *, rate=1e-2, room=LIMIT, kept="kept", processes=1, accumulation=2, share="0.9",
-            phased=False, diloco=False, afresh=False, failing=None):
+            phased=False, diloco=False, afresh=False, failing=None, sparse=False, slow_keep=False):
         if afresh:
             shutil.rmtree(tmp_path / name)
         return run_pool(
             "run", tmp_path / f"start-{next(starts)}", processes, timeout=300, script=WORKER,
             devices=2 if diloco else 1, run_dir=tmp_path / name, train=corpus.train, val=corpus.val,
             steps=steps, rate=rate, room=room, accumulation=accumulation, phased=phased or None,
-            diloco=diloco or None, failing=failing,
+            diloco=diloco or None, failing=failing, sorted=sparse or None, slow_keep=slow_keep or None,
             environment={"JAX_COMPILATION_CACHE_DIR": str(tmp_path / kept),
                          "JAX_RAISE_PERSISTENT_CACHE_ERRORS": str(failing is not None),
                          "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
@@ -168,6 +168,16 @@ def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(r
     assert not resumed["missed"], resumed["missed"]
 
 
+def test_a_cpu_step_that_sorts_is_kept_before_it_first_runs_and_its_next_process_takes_it(ran):
+    """A CPU run whose step sorts (a sparse decoder's tokens by expert, `expert_routes.expert_order`), its
+    packaging slower than its first step, keeps the step for its next process, which takes it, tracing and
+    compiling none: the step serializes after its sort ran (JAX 0.12.2.post54; under post53 XLA:CPU refused,
+    "`LessThan` is not serializable", row 20835's review)."""
+    ran("sorted", 2, accumulation=1, sparse=True, slow_keep=True)
+    (resumed,) = ran("sorted", 4, accumulation=1, sparse=True)
+    assert_taken(resumed)
+
+
 def test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written(ran):
     """A run over two phases whose cache refuses the first phase's step and is slow to take the second's: it
     raises that refusal, as JAX is asked to, once the second is written. It raised at the first of the writes
@@ -179,9 +189,8 @@ def test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written(ran):
 def test_a_run_with_less_room_resumes_at_the_step_its_search_settled_on_and_searches_again_afresh(ran):
     """A run whose devices had less room than the first to keep a step, so its search took another split or
     recomputed: resumed, it takes the step that search settled on, the one candidate it says it judged, and
-    started afresh it makes its own search, over the memory it finds. Each update is one step's, as a CPU
-    keeps no plan one of whose programs JAX's cache held, and a window's commit is one program at every
-    split."""
+    started afresh it makes its own search, over the memory it finds. Each update is one step's, and a
+    window's commit is one program at every split."""
     whole = functools.partial(ran, accumulation=1)
     (first,) = whole("run", 2)
     short = LIMIT - first["headroom"] - 1
@@ -200,7 +209,9 @@ def test_a_pools_processes_take_the_step_its_first_process_kept(ran, tmp_path):
     and both take it, tracing none, and end as the pool that nobody stopped. The share of a GPU's memory each
     would have its own pool take, by what each finds of its host's GPUs, is no part of a CPU's step. Where one
     process cannot read the cache and JAX raises that, both raise, neither left waiting for the other; so do
-    both where the first cannot write its step there, which its writer's thread kept to itself (row 19994)."""
+    both where the first cannot write its step there, which its writer's thread kept to itself (row 19994),
+    in a run that returns its best model: its peer went on to that model's restore, which the first, its
+    write's failure raised as its loop ended, never joined (row 20965)."""
     ran("alone", 4, kept="other", processes=2)
     first = ran("run", 2, processes=2)
     assert all("step" in report["traced"] for report in first), first

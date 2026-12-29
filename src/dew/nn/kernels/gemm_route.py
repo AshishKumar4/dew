@@ -29,7 +29,7 @@ from dew.nn.kernels._gemm.hooks import (
     column_local,
     launch_parts,
 )
-from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
+from dew.nn.kernels.gemm import _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
@@ -78,7 +78,8 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
-                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype) -> jax.Array | None:
+                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype,
+                 meaning: Callable | None = None) -> jax.Array | None:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
     times `rhs`'s through `epilogue`, mapped over each device's cells of the gradient (`sharding.manual_map`)
     where a mesh splits its rows (`lhs`'s columns: a feature split of the rows, an FSDP axis's), its columns
@@ -113,66 +114,21 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     kept, splits, splitting = found
     with typed_mesh(splitting):
         return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
-                             (tables, structure), epilogue, epilogue_sides, kept, splits, out_dtype=out_dtype)
+                             (tables, structure), epilogue, epilogue_sides, kept, splits,
+                             out_dtype=out_dtype, meaning=meaning, gather_orig=gather)
 
 
 def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
-    """`cells_mapped`'s split of a kernel gradient's `operands` (its rows, cotangent and group sizes, then its
-    prologue's sides on `prologue_axes` and its tables, then its epilogue's sides from `head`, on
-    `epilogue_axes`): each operand's dimension following the gradient's rows and its columns (`kept`: a
-    prologue side's along the rows' columns, its 'depth'), the one set of mesh axes splitting each (None where
-    none does), and an operand splitting one. The product's operands place their dimension; a hook's side
-    another way resharded to it (a gain split on `(fsdp, tensor)` beside features on `fsdp`), its split
-    placing a dimension the product's operands leave whole (or shadow) on the axes no earlier claim holds,
-    the rows' before the columns'. None where another dimension is split, a side's kept one by two sets of
-    the axes left it, or none."""
-    from dew.mesh import mesh_axes, placed_once
-    from dew.nn.sharding import explicit_spec
+    """`cells_mapped`'s split of a kernel gradient's `operands`, delegated to `gemm_xla.gradient_cell_splits`
+    so mapped primal and portable derivatives derive one identical Explicit cell placement."""
+    from dew.nn.kernels.gemm_xla import gradient_cell_splits
 
-    # The rows' columns are the gradient's rows; the cotangent's its columns.
-    prologued = {3 + place: axes.index('depth') for place, axes in enumerate(prologue_axes)
-                 if 'depth' in axes}
-    kept = {name: {own: 1, **(prologued if name == 'rows' else {}),
-                   **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
-                      if name in axes}}
-            for name, own in (('rows', 0), ('columns', 1))}
-    # Each dimension's splits: the product's operands' (its rows and cotangent, first), and its sides'.
-    product: dict[str, dict] = {'rows': {}, 'columns': {}}
-    sided: dict[str, dict] = {'rows': {}, 'columns': {}}
-    for place, operand in enumerate(operands):
-        spec = None if operand is None else explicit_spec(operand)
-        entries = () if spec is None else spec.spec.partitions
-        dims = {at[place]: name for name, at in kept.items() if place in at}
-        if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
-            return None
-        for at, name in dims.items():
-            if at < len(entries) and entries[at] is not None:
-                (product if place < 2 else sided)[name].setdefault(entries[at], operand)
-    names = ('rows', 'columns')
-    if any(len(product[name]) > 1 for name in names):
-        return None
-    # The product's operands place their dimensions first, the rows' before the columns' (`placed_once`);
-    # then, in the same order, its sides' splits place a dimension the product's leave whole (or shadowed,
-    # its own split's axes an earlier dimension's), each on the axes no earlier claim holds, the sides
-    # resharded: sides' splits alike on those axes one split, two that differ none.
-    splits = dict(zip(names, placed_once(tuple(next(iter(product[name]), None) for name in names)),
-                      strict=True))
-    reserved = {axis for entry in splits.values() for axis in mesh_axes(entry)}
-    for name in names:
-        if splits[name] is None:
-            free = {placed_once((entry,), reserved)[0] for entry in sided[name]} - {None}
-            if len(free) > 1:
-                return None
-            splits[name] = next(iter(free), None)
-            reserved |= set(mesh_axes(splits[name]))
-    splitting = next((operand for name in names for entry, operand in (*product[name].items(),
-                                                                         *sided[name].items())
-                      if set(mesh_axes(entry)) & set(mesh_axes(splits[name]))), None)
-    return None if splitting is None else (kept, splits, splitting)
+    return gradient_cell_splits(operands, prologue_axes, head, epilogue_axes, cell_only=True)
 
 
 def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
-                  epilogue_sides, kept: dict, splits: dict, *, out_dtype) -> jax.Array | None:
+                  epilogue_sides, kept: dict, splits: dict, *, out_dtype,
+                  meaning: Callable | None = None, gather_orig=None) -> jax.Array | None:
     """`cells_mapped`'s map over its `splits`' devices' cells on the mesh in context, each operand split along
     its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
     computes the translated logical hook, or a device's shard holds no whole cells of it."""
@@ -194,9 +150,8 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     if epilogue is not None or prologued:
         # Prove shard locality and bake whole-domain constants once through the live translated logical
         # program, never retracing shape-dependent user Python at a device's narrower shard.
-        held, summed = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
-                                    jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
-                                    out_dtype=out_dtype)
+        held, summed = _bound_whole(lhs, rhs, (prologue, prologue_arrays, prologue_axes), epilogue,
+                                    epilogue_sides, out_dtype=out_dtype)
         shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
                   for name, split in splits.items()}
         if prologued:
@@ -249,8 +204,21 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
 
     specs = tuple(None if operand is None else placed(place, operand)
                   for place, operand in enumerate(operands))
-    return manual_map(local, specs, jax.sharding.PartitionSpec(None, splits['rows'], splits['columns']))(
-        *operands)
+    out_spec = jax.sharding.PartitionSpec(None, splits['rows'], splits['columns'])
+    if meaning is not None and (formed is not prologue or bound is not epilogue):
+        # Primal runs per-shard with translated `LogicalProgram` (zero all-gather, whole-domain
+        # constants baked in); derivatives differentiate the original whole-domain `meaning` so
+        # `stop_gradient` and higher-order hook derivatives are preserved intact.
+        def mapped_primal(l_arg, r_arg, g_arg, pro_arg, tbl_arg, ep_arg):
+            flat_tbls, _ = jax.tree.flatten(tbl_arg)
+            return manual_map(local, specs, out_spec)(l_arg, r_arg, g_arg, *pro_arg, *flat_tbls, *ep_arg)
+
+        bound_call = bind(
+            Statement("test_a_grouped_gemm_holds_every_order", meaning=meaning),
+            Realization(mapped_primal, launch=True, pulled=_pulled_by(meaning)),
+        )
+        return bound_call(lhs, rhs, group_sizes, prologue_arrays, gather_orig, epilogue_arrays)
+    return manual_map(local, specs, out_spec)(*operands)
 
 
 def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,
@@ -271,15 +239,14 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
     return hooks, sides, (fn, axes, broadcast, parts)
 
 
-def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
-                 epilogue_sides: tuple, *, out_dtype) -> tuple[Hooks, jnp.dtype]:
+def _bound_whole(lhs, rhs, prologue: tuple, epilogue: Callable | None, epilogue_sides: tuple, *,
+                 out_dtype) -> tuple[Hooks, jnp.dtype]:
     """A kernel gradient's hooks and summation dtype before restricting them to a device's cells (its
     `grouped_matmul.tgmm_call`'s hooks: `transposed_hooks`, its prologue's ranges the gradient's depth), every
     operand abstract (its shape and dtype alone: nothing formed to bind them)."""
     def abstract(value, dtype=None):
         return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
 
-    del gather
     prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
     compute = product_dtype(lhs.dtype, rhs.dtype)
@@ -408,35 +375,45 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
                       summed_as=(pulled.dtype,), **options))
 
 
-def stores_consumer(rows, matrix, epilogue, after, outputs, *, precision, interpret_on_cpu,
-                    prologue, applied):
-    """Whether a dense projection stores a consumer in its launch: the projection and the same projection
-    storing it both on Rime's GEMMs, the consumer its epilogue program. An already formed operand is the
-    launch's input. Otherwise both arms load the prologue's side tiles. The epilogue sides are common to both.
-    """
-    from dew.nn.kernels import fused_gemm
-
-    stage = fused_gemm.stage_route(fused_gemm.EPILOGUE, (after,))
-    if stage.kernel != 'fused':
-        return False
+def _stored_call(rows, matrix, epilogue, *, precision, interpret_on_cpu, prologue, applied) -> tuple:
+    """A dense projection storing a consumer as `stored_launch` and `plain_on_rime` ask of it: its rows (an
+    already formed operand, the launch's input), its matrix as a bank, its epilogue sides and axes, and its
+    call's options, both arms loading the prologue's side tiles."""
     before = (prologue.fn, *hook_sides.split(prologue.sides, "prologue", None))
     if applied is not None:
         rows, before = applied, (None, (), ())
     sides, axes = hook_sides.split(epilogue.sides, "epilogue", None)
     options = {"transpose_rhs": False, "precision": precision, "interpret_on_cpu": interpret_on_cpu,
                "dense": True, "first": None, "gather": None, "before": before}
-    bank = jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)
-    if stage.forced is not None:
-        # A named epilogue needs only the hooked launch. The unhooked
-        # projection may be a measured XLA cell with no comparable tile.
-        with _cache.trial():
-            case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
-                         stages=(stage.choice,))
-            return bool(rime_route(case))
-    plain = (epilogue.fn, sides, axes)
-    found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,
-                      side_axes=axes, plain=plain)
-    return found is not None and found[0] == (grouped_matmul.RIME.name,) * 2
+    return rows, jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype), sides, axes, options
+
+
+def stored_launch(rows, matrix, epilogue, after, outputs, **call) -> selection.Refusal | None:
+    """The refusal the products' selection gives a dense projection storing its consumer `after` in its
+    launch (`fused_gemm.StoredLaunch.launch`): the stage's own requirement, raised there where the epilogue
+    is named (`grouped_matmul._chosen`), else any launch but Rime's GEMM; None where Rime's GEMM takes it."""
+    rows, bank, sides, axes, options = _stored_call(rows, matrix, epilogue, **call)
+    with _cache.trial():
+        case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
+                     stages=(generation.Choice.GEMM_EPILOGUE,))
+        try:
+            route = grouped_matmul._chosen(case, selected=None)
+        except selection.KernelRefused as refused:
+            return refused.first
+    if route.kernel == grouped_matmul.RIME.name:
+        return None
+    return route.refusal or selection.Refusal(
+        'launch', f"the products' selection runs {route.kernel}, not Rime's GEMM", row=generation.INHERENT)
+
+
+def plain_on_rime(rows, matrix, epilogue, **call) -> bool:
+    """Whether the plain projection, its own epilogue alone, runs Rime's GEMM as the one storing its consumer
+    does (`fused_gemm.StoredLaunch.plain_on_rime`): the unhooked projection may be a measured XLA cell with
+    no comparable tile."""
+    rows, bank, sides, axes, options = _stored_call(rows, matrix, epilogue, **call)
+    with _cache.trial():
+        case = _case(rows, bank, None, (epilogue.fn, sides, axes, (rows.dtype,)), (rows.dtype,), options)
+        return grouped_matmul._chosen(case, selected=None).kernel == grouped_matmul.RIME.name
 
 
 def _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
@@ -571,7 +548,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
                                            whole=launched_whole(lhs, sizes, table, *cotangents))
         route = rime_route(case)
         launched = route and grouped_matmul.case_launch(case, selected=route)
-        if callable(launched) and not _UNBUILT.get():
+        if callable(launched):
             return tuple(launched())
         return apart(lhs, sizes, table, *cotangents)
 

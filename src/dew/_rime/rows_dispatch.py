@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import NamedTuple, NotRequired, Protocol
+from typing import Concatenate, NamedTuple, NotRequired, Protocol
 
 import jax
 import jax.extend.core as jax_core
@@ -172,6 +172,20 @@ def target_facts(sm: str | None = None) -> tuple[int, int]:
     return target.multiprocessors or 0, target.shared_limit or 0
 
 
+def on_device[**P, R](plan: Callable[Concatenate[str, tuple[int, int], P], R]
+                      ) -> Callable[Concatenate[str, P], R]:
+    """`plan` of an SM tag, a device's facts and a call, as its callers ask it: of the tag and the call, on
+    the active target's facts (`target_facts`). It is planned once for each call and device, as two devices
+    of one tag can take a call in different launches."""
+    kept = functools.lru_cache(maxsize=512)(plan)
+
+    @functools.wraps(plan)
+    def asked(sm: str, *args: P.args, **kwargs: P.kwargs) -> R:
+        return kept(sm, target_facts(sm), *args, **kwargs)
+
+    return asked
+
+
 def io_dtype_tag(dtype: DTypeLike) -> str | None:
     """Map a Dew floating dtype to the native Rime planner IO tag, or None when unsupported."""
     return _IO_DTYPE_TAGS.get(jnp.dtype(dtype))
@@ -183,7 +197,6 @@ class ChannelWalk:
     backward all read the same plan for the device that will execute the scan."""
 
     sm: str
-    multiprocessors: int
     shape: tuple[int, ...]
     io_dtype: str
     gate_dtype: str
@@ -194,6 +207,8 @@ class ChannelWalk:
     biased: bool = False
     slots: tuple[int, int] | None = None
     wkv4: bool = False
+    facts: tuple[int, int] = dataclasses.field(default_factory=target_facts)
+    """The device's multiprocessors and opt-in shared memory (`target_facts`)."""
 
     def declined(self) -> str | None:
         """The planner's first reason for declining either direction."""
@@ -224,7 +239,7 @@ class ChannelWalk:
             group = dataclasses.replace(self, shape=(size, length, channels))
             plan = _channel_plan(group, backward=True)
             layout = plan["layout"]
-            if size * layout["blocks"] * layout["spans"] >= self.multiprocessors:
+            if size * layout["blocks"] * layout["spans"] >= self.facts[0]:
                 smallest = group
                 if sum(plan["scratch"]) <= operand_bytes:
                     return group
@@ -235,22 +250,25 @@ class ChannelWalk:
 def _channel_plan(walk: ChannelWalk, *, backward: bool):
     batch, length, channels = walk.shape
     given, held = walk.slots or (0, 0)
+    sms, shared = walk.facts
     return _rime.codegen_plan_channel_walk(
         walk.sm, batch, length, channels, io_dtype=walk.io_dtype, gate_dtype=walk.gate_dtype,
         gate_group=walk.group, states=walk.states, rows_dtype=walk.rows_dtype, biased=walk.biased,
-        has_starts=walk.starts, backward=backward, sm_count=walk.multiprocessors,
+        has_starts=walk.starts, backward=backward, sm_count=sms, smem_per_block_optin=shared,
         slots_given=given, slots_held=held, wkv4=walk.wkv4)
 
 
-@functools.lru_cache(maxsize=512)
-def recurrence_step_declined(sm: str, batch: int, heads: int, key_dim: int, value_dim: int,
-                             io_dtype: str, *, decay: str = "per_head", delta_rule: bool = True,
-                             has_skip: bool = False) -> str | None:
+@on_device
+def recurrence_step_declined(sm: str, facts: tuple[int, int], batch: int, heads: int, key_dim: int,
+                             value_dim: int, io_dtype: str, *, decay: str = "per_head",
+                             delta_rule: bool = True, has_skip: bool = False) -> str | None:
     """Why Rime's recurrence planner declines `rime.recurrence_step` on `sm` (its plan's verdict's reason);
     None where it plans it."""
+    sms, shared = facts
     return _rime.codegen_plan_recurrence_launch(
         sm, batch, 1, heads, key_dim, value_dim, kind="step", dtype=io_dtype, decay=decay,
-        delta_rule=delta_rule, has_skip=has_skip, has_state_in=True, has_state_out=True)["reason"]
+        delta_rule=delta_rule, has_skip=has_skip, has_state_in=True, has_state_out=True,
+        sm_count=sms, smem_per_block_optin=shared)["reason"]
 
 
 class StagedStepAttrs(TypedDict, closed=True):
@@ -358,18 +376,19 @@ class StagedStep:
         return attrs
 
 
-@functools.lru_cache(maxsize=512)
-def recurrence_step_staged_declined(sm: str, batch: int, tokens: int, heads: int, key_dim: int,
-                                    value_dim: int, step: StagedStep) -> str | None:
+@on_device
+def recurrence_step_staged_declined(sm: str, facts: tuple[int, int], batch: int, tokens: int, heads: int,
+                                    key_dim: int, value_dim: int, step: StagedStep) -> str | None:
     """Why Rime's planner declines `rime.recurrence_step_staged` of a call's `tokens` on `sm` in its form
     `step` (`codegen_plan_recurrence_step_staged`'s verdict's reason, planned without emitting it); None
     where it plans it. A history's dtype its tokens' where it has no conv."""
+    sms, shared = facts
     return _rime.codegen_plan_recurrence_step_staged(
         sm, batch, tokens, heads, key_dim, value_dim,
         io_dtype=step.io_dtype, state_dtype=step.state_dtype,
         hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
         cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, gate_dtype=step.gate_dtype,
-        **step.attrs())["reason"]
+        sm_count=sms, smem_per_block_optin=shared, **step.attrs())["reason"]
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct

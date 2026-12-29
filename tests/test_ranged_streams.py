@@ -281,7 +281,7 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         branch = jax.ShapeDtypeStruct((devices, rows, 2048), factors, sharding=split)
         ids = None
     with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
-          generation.chosen(rms_norm="rime", gated_read="rime")):
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
         lowered = jax.jit(step).lower(variables, streams, injection, branch, ids)
     calls = kernel_calls(lowered)
     norm, = (call for call in calls if call.name == "row_norm_fwd")
@@ -298,24 +298,29 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
     projection, = (each for each in launches
                    if (8192, 260) in each.inputs and streams_shape in each.inputs and joint in each.outputs)
     assert all((8192, 4) not in each.inputs for each in launches)
-    # The cost model joins the norm into its readers, each then taking its one row statistic, or runs it
-    # apart: each then reads its first result, the normed rows, whose sum with the branch is its second.
-    if projection.stats:
-        assert len(projection.stats) == 1, launches
-        shared = [each for each in launches if projection.stats <= each.stats]
-    else:
-        normed = [(each.name, 0) for each in launches
-                  if each.outputs == [(rows * 4, 2048), (rows * 4, 2048), (rows * 4,)]]
-        shared = [each for each in launches if any(each.reads(source, streams_shape) for source in normed)]
-        assert projection in shared, launches
-    # Gate and stream input rows have the same shape. Only the forward emits the narrower read.
-    assert any(each.inputs.count(streams_shape) == 2 and read_shape in each.outputs
-               for each in shared), launches
+    # Every reader of the streams takes the norm's first result, as the projection does. The cost model joins
+    # the norm into its readers, each then taking its one row statistic too, or runs it apart, that result
+    # then the normed rows.
+    normed = projection.sources[projection.inputs.index(streams_shape)]
+    assert normed is not None and normed[1] == 0 and len(projection.stats) <= 1, launches
+    source, = (each for each in launches if each.name == normed[0])
+    assert (rows * 4,) in source.outputs, launches
+
+    def takes_streams(each, at):
+        return (each.inputs[at], each.sources[at], each.stats) == (streams_shape, normed, projection.stats)
+
+    # The gate and the streams have one shape: the read's first operand is the gate's product, its second
+    # the streams, forward and in the pullback that makes both their cotangents.
+    reads = [each for each in launches if each.inputs[:2] == [streams_shape] * 2]
+    read, = (each for each in reads if each.outputs == [read_shape])
+    assert takes_streams(read, 1) and read.sources[0] not in (None, normed), launches
     if train:
-        # The gate pullback produces both wide cotangents. The weight pullback reduces over tokens.
-        assert any(read_shape in each.inputs and each.outputs.count(streams_shape) == 2
-                   for each in shared), launches
-        assert any(joint in each.inputs and (1, 8192, 260) in each.outputs for each in shared), launches
+        pullback, = (each for each in reads if each.outputs == [streams_shape] * 2)
+        assert takes_streams(pullback, 1) and pullback.sources[0] == read.sources[0], launches
+        assert pullback.inputs[2] == read_shape, launches
+        # The weight pullback reduces over tokens.
+        assert any(each.inputs[1] == joint and (1, 8192, 260) in each.outputs and takes_streams(each, 0)
+                   for each in launches), launches
 
 
 @pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",
@@ -364,35 +369,43 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
         compiled = lowered_for(call, args, "sm90" if hopper or kind == "one tile" else "sm103").compile()
     launches = _launches(compiled, rows)
     x, y = (rows, depth), (rows, width)
+    trains, weights = kind in ("train", "weights", "hopper"), kind in ("weights", "hopper")
+    # The forward and each gradient the call takes are native, by their input pairs and results, whatever
+    # the route, the gate or the tile.
+    made = [({x, matrix}, y)]
+    if trains:
+        made.append(({y, matrix}, x))
+    if weights:
+        made.append(({x, y}, matrix))
+    products = [[each for each in launches if pair <= set(each.inputs)
+                 and any(shape[-2:] == output for shape in each.outputs)] for pair, output in made]
+    assert all(products), (made, launches)
+    # A product that takes the norm's depth scale takes its row statistic.
     fused = [each.stats for each in launches if {matrix, (depth,), x} <= set(each.inputs)]
-    if hopper or (not fused and kind != "one tile"):
-        from dew.nn.kernels import assembled
-
+    if fused:
+        product, = fused
+        assert product, launches
+        if trains:
+            assert any(product & each.stats for each in launches
+                       if matrix not in each.inputs and x in each.inputs), launches
+        if weights:
+            assert any(product & each.stats for each in products[2]), launches
+    else:
+        assert kind != "one tile", launches
         # The cost model may choose a separate norm, whose first result each product of the rows then reads.
-        # Identify the forward and the pullbacks the call takes by their input pairs and results,
-        # irrespective of the chosen gate or tile.
         norms = [(each.name, slot) for each in launches for slot in (0, None)
                  if {x, (depth,)} <= set(each.inputs) and each.outputs[0] == x and (rows,) not in each.inputs]
-        made = [({x, matrix}, y)]
-        if kind in ("train", "weights", "hopper"):
-            made.append(({y, matrix}, x))
-        if kind in ("weights", "hopper"):
-            made.append(({x, y}, matrix))
-        for pair, output in made:
-            assert any(pair <= set(each.inputs) and any(shape[-2:] == output for shape in each.outputs)
-                       and (fused or x not in pair or any(each.reads(norm, x) for norm in norms))
-                       for each in launches), (pair, output, launches)
-        if hopper:
-            binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
-            assert len(binaries) == len(launches) and all(b.frame == 0 for b in binaries), binaries
-        return
-    product, = fused
-    assert product, launches
-    if kind in ("train", "weights"):
-        assert any(product & each.stats for each in launches
-                   if matrix not in each.inputs and x in each.inputs), launches
-    if kind == "weights":
-        assert any(product & each.stats for each in launches if {x, y} <= set(each.inputs)), launches
+        for (pair, _), found in zip(made, products, strict=True):
+            assert x not in pair or any(each.reads(norm, x) for each in found for norm in norms), launches
+        if trains:
+            # The norm's pullback takes the statistic its forward made.
+            assert any({name for name, _ in each.stats} & {name for name, _ in norms} for each in launches
+                       if {x, (depth,), (rows,)} <= set(each.inputs)), launches
+    if hopper:
+        from dew.nn.kernels import assembled
+
+        binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
+        assert len(binaries) == len(launches) and all(b.frame == 0 for b in binaries), binaries
 
 
 def _decoder_step(model, batch, length):

@@ -16,7 +16,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
-from low_precision_support import grouped_truth, nvfp4, nvfp4_quantized, routed
+from low_precision_support import grouped_truth, nvfp4, routed
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
@@ -60,19 +60,67 @@ def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.
     return bank, np.stack([values for _, values in matrices])
 
 
+def _nibbles(words) -> np.ndarray:
+    """Each of `words`' (`[..., n]` uint32) eight 4-bit codes, code `i` at bits `4i`: `[..., 8 n]`."""
+    words = np.asarray(words)
+    return ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
+
+
 def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
-    """`formats.NvFp4.quantized` against the tile's own codes (`bits.nvfp4_coded`, packed): its codes, block
-    scales and tensor scale, words K-major in OCP's natural order (word w holds depths 8w..8w+7:
-    `formats.staged_rows` each depth its own), `NvFp4.codes` reading back in depth order."""
+    """`formats.NvFp4.quantized` against the tile's own codes (`bits.nvfp4_coded`): its block scales and
+    tensor scale, its words K-major in OCP's natural order (word w's code i the depth 8w + i, at bits 4i),
+    and `NvFp4.codes` their values in depth order."""
     x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
     matrix = formats.NvFp4.quantized(x)
-    words, scales, scale = nvfp4_quantized(x)
-    natural = bits.nvfp4_decoded(words, jnp.full(scales.shape, bits.NVFP4_OWED, jnp.float8_e4m3fn))
-    np.testing.assert_array_equal(np.asarray(matrix.codes()), np.asarray(natural, np.float32))
+    codes, scales, scale = bits.nvfp4_coded(x)
+    codes = np.asarray(codes, np.uint8)
+    np.testing.assert_array_equal(np.asarray(matrix.codes()),
+                                  codes.view(ml_dtypes.float4_e2m1fn).astype(np.float32))
+    np.testing.assert_array_equal(_nibbles(matrix.words), codes.T)
     np.testing.assert_array_equal(np.asarray(matrix.scales.T, np.float32), np.asarray(scales, np.float32))
     assert float(matrix.scale) == float(scale)
     assert matrix.words.shape == (64, 256 // 8)
-    np.testing.assert_array_equal(formats.staged_rows(256), np.arange(256))
+
+    # NVFP4, ternary, and window packings share Rime's single validated Packing codec (row 20652).
+    import rime as _rime
+
+    from dew._rime.composites import packing
+    from dew.nn.kernels._gemm.ternary import TERNARY_PACKING
+    from dew.nn.kernels._gemm.window import WINDOW_PACKING
+
+    assert _rime.packing_parse(gemm.NVFP4_PACKING) == (16, 2, [(4, 1, 0)])
+    assert _rime.packing_parse(TERNARY_PACKING)[0] == formats.TERNARY_GROUP
+    assert len(_rime.packing_parse(WINDOW_PACKING)[2]) == 2
+    with pytest.raises(ValueError):
+        packing(16, 2, (4, 1, 0), (4, 1, 1))
+
+    # Compiled `sm103` dense and grouped packed NVFP4 GEMMs through `_nvfp4_read` must still hit
+    # Rime's paired `scaled_e2m1` hardware decode (`E2M1` + `HFMA2` in SASS) with zero spills.
+    from dew.nn.kernels import assembled, sass
+
+    dense_mat, _ = nvfp4(8, 512, 128, scale=0.25)
+    grp_bank, _ = nvfp4_bank(11, 4, 512, 128)
+    x_dense = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    x_grp = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
+    grp_sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(nvfp4="packed", grouped_matmul="rime")):
+        dense_exe = jax.jit(lambda a: gemm.nvfp4_product(a, dense_mat, out_dtype=jnp.bfloat16)).lower(
+            x_dense).compile()
+        grp_exe = jax.jit(lambda a, s: gemm.rime_read(
+            a, grp_bank.words, s, grp_bank.scales, read=gemm.NVFP4_READ, dense=False,
+        )).lower(x_grp, grp_sizes).compile()
+    for tag, exe in (("dense", dense_exe), ("grouped", grp_exe)):
+        entries = [
+            (b, elf)
+            for b, elf in assembled.carried_entries(exe.runtime_executable().carried_thunks())
+            if b.kind == "rime" and ("gemm" in b.kernel or "gmm" in b.kernel)
+        ]
+        assert entries, tag
+        for binary, elf in entries:
+            assert binary.frame == 0, (tag, binary)
+            listing = sass.sass_listing(elf)
+            assert listing is not None and "E2M1" in listing and "HFMA2" in listing, (tag, binary)
 
 
 ROUTES = [(None, "nvfp4", "xla", jnp.bfloat16), ("sm80", "nvfp4", "packed", jnp.float32),
@@ -433,9 +481,8 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
 
 
 def test_e8m0_bit_form_is_exact():
-    """`E8M0_SCALE_FORM` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal
+    """`bits.e8m0_decoded` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal
     `0x00` and `0xFF` NaN across fp32 and fp64 (row 9040)."""
-    # Exhaustive check of branchless E8M0_SCALE_FORM across all 256 bytes and high-byte noise.
     all_bytes = np.arange(256, dtype=np.uint32)
     exp_normal = np.ldexp(np.ones(254, dtype=np.float32), np.arange(1, 255) - 127)
     for high in (0, 0xAB00, 0xFFFF00, 0x12345600):
@@ -490,19 +537,15 @@ class _EarlierBank:
 
 
 def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
-    """`formats.NvFp4`'s form version, `formats.FORM` (the encoder's digest, `bits.BitForm.version`;
-    algebra.md 7.4, row 6101), held beside its words (`formats.stored`), checked by `formats.restored`."""
+    """`formats.NvFp4`'s form version, `formats.FORM` (`formats.form_version`, row 6101), held beside its
+    words (`formats.stored`), checked by `formats.restored`."""
     bank, _ = nvfp4_bank(3, 2, 256, 128)
     assert bank.form == formats.FORM
     stacked = jax.tree.map(lambda *layers: jnp.stack(layers), bank, bank)
     assert stacked.layer(jnp.int32(1)).form == formats.FORM
-    reordered = formats.form_version(bits.NVFP4_BFLOAT16_FORM.version,
-                                     formats.staged_rows(formats.NVFP4_STAGE)[::-1])
-    assert reordered != formats.FORM
     other = dataclasses.replace(bank, form=bytes(8))
-    for refused in (dataclasses.replace(bank, form=reordered), other):
-        with pytest.raises(ValueError):
-            refused.checked()
+    with pytest.raises(ValueError):
+        other.checked()
     _saved(tmp_path / "same", {"bank": bank})
     restored = _restore(tmp_path / "same", _template({"bank": bank}))["bank"]
     np.testing.assert_array_equal(np.asarray(restored.words), np.asarray(bank.words))
@@ -532,22 +575,30 @@ def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
             np.testing.assert_array_equal(np.asarray(restored.scales), np.asarray(stacked.scales))
 
 
+STAGED_WORD = (
+    0x4000100, 0x8000202, 0x4040401, 0x2800080, 0x1000000, 0x2000000, 0x4000000, 0x8000002,
+    0x4040001, 0x20000808, 0x4010000, 0x8020002, 0x4000001, 0x8000000, 0x4040005, 0x20000008,
+    0x40001000, 0x80002020, 0x40404010, 0x20080008, 0x10000000, 0x20000000, 0x40000000, 0x80000020,
+    0x40400010, 0x2008080, 0x40100000, 0x80200020, 0x40000010, 0x80000000, 0x40400050, 0x2000080)
+"""How an earlier Dew wrote an NVFP4 word: its bit `j` the parity of its codes' natural word's bits here."""
+
+
 def test_a_bank_an_earlier_dew_packed_in_its_staged_form_restores_in_natural_order(tmp_path):
     """A pre-cutover checkpoint's NVFP4 bank with no source weights beside it, its words an earlier Dew's
-    staged, bit-scrambled form (`formats.STAGED_FORM`: `bits.NVFP4_BFLOAT16_FORM`'s words of its codes in
-    the staged depth order, `formats.staged_depth`): `formats.restored` repacks each code at its own depth in
+    staged, bit-scrambled form (`STAGED_WORD` of its codes, word `w`'s code `c` of 128 depths the depth
+    `16c + w`, under the digest that Dew stored): `formats.restored` repacks each code at its own depth in
     this Dew's natural order (`formats.FORM`), its block and tensor scales as stored, so the restored bank is
     the one its codes make now."""
     bank, _ = nvfp4_bank(3, 2, 256, 128)
     words = np.asarray(bank.words)
-    # Its codes at their own depths (`[..., width, depth]` nibbles), then each staged position's depth's.
-    nibbles = ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
-    staged = formats.staged_form_rows(nibbles.shape[-1])
-    earlier = np.asarray(bits.packed(nibbles[..., staged].astype(np.uint32), bits.E2M1, np))
+    staged = _nibbles(words).reshape(*words.shape[:-1], -1, 8, 16).swapaxes(-1, -2)
+    scrambled = np.bitwise_or.reduce(staged << (4 * np.arange(8, dtype=np.uint32)), axis=-1)
+    parities = np.bitwise_count(scrambled[..., None] & np.asarray(STAGED_WORD, np.uint32)) & 1
+    earlier = np.packbits(parities, axis=-1, bitorder="little").view("<u4").reshape(words.shape)
     assert not np.array_equal(earlier, words)
     _saved(tmp_path / "staged", {"bank": _EarlierBank(
         jnp.asarray(earlier), jnp.asarray(bank.scales), jnp.asarray(bank.scale),
-        jnp.asarray(np.frombuffer(formats.STAGED_FORM, np.uint8)))})
+        jnp.asarray(np.frombuffer(bytes.fromhex("74c8719c0677ae08"), np.uint8)))})
     restored = _restore(tmp_path / "staged", _template({"bank": bank}))["bank"]
     assert isinstance(restored, formats.NvFp4) and restored.form == formats.FORM
     np.testing.assert_array_equal(np.asarray(restored.words), words)
@@ -583,7 +634,7 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
     return {route.kernel for route in routes if route.choice == "nvfp4"}
 
 
-@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (8192, "xla")])
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (4096, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
     """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
@@ -660,13 +711,13 @@ def test_a_packed_bank_decodes_in_one_pass_on_an_h100(fmt):
 
 @pytest.mark.parametrize("group_sizes", [None, (8, 8)], ids=["matrix", "expert bank"])
 def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_sizes):
-    """An NVFP4 product at the H100's 16-row decode cell (`grouped_cells.NVFP4_CELLS`), a matrix's or an
-    expert bank's, takes its packed launch over whole operands and decodes its matrix where a mesh XLA places
-    splits them (an automatic axis of two, `sharding.automatic_axes`), as every GEMM selector's launch reads
-    one device's operands whole (row 11642: a Linear forced XLA by hand beside it, and an expert bank's
-    product took the packed launch under such a mesh)."""
+    """An NVFP4 product of 16 rows on an H100, by a wide matrix or each of an expert bank's, takes its packed
+    launch over whole operands and decodes its matrix where a mesh XLA places splits them (an automatic axis
+    of two, `sharding.automatic_axes`), as every GEMM selector's launch reads one device's operands whole
+    (row 11642: a Linear forced XLA by hand beside it, and an expert bank's product took the packed launch
+    under such a mesh)."""
     if group_sizes is None:
-        matrix, sizes = nvfp4(0, 512, 128, scale=0.25)[0], None
+        matrix, sizes = nvfp4(0, 4096, 4096, scale=0.25)[0], None
     else:
         rng = np.random.default_rng(1)
         codes = rng.integers(0, 16, size=(len(group_sizes), 512, 128)).astype(np.uint8)
@@ -1208,8 +1259,9 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
                 return None
             stated = ir.DictAttr(op.attributes["composite_attributes"])
             attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
-            mode = ir.StringAttr(attrs["scale_mode"]).value
-            return mode, "prologue_b" in attrs, ir.StringAttr(attrs["gather_mode"]).value
+            mode, gathers = (ir.StringAttr(attrs[name]).value for name in ("scale_mode", "gather_mode"))
+            held = ir.RankedTensorType(op.operands[1].type).element_type
+            return mode, str(held), "prologue_b" in attrs, gathers
 
         return reached_operations(lowered, read)
 
@@ -1229,21 +1281,22 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
             ).lower(rows, sizes, gather)
         nv_modes = composite_modes(nv_lowered)
         mx_modes = composite_modes(mx_lowered)
-        assert nv_modes == [("nvfp4_w", False, "gathered_rows")], (sm, nv_modes)
-        assert mx_modes == [("mxfp8_w", False, "gathered_rows")], (sm, mx_modes)
-    # At 128 rows per matrix the native weight-only tiles win; 65,536 amortize decoding the bank.
-    # Charging only the weight-only alternative would decode the entire bank.
-    for each, depth in ((128, 512), (65536, 256)):
+        assert nv_modes == [("nvfp4_w", "ui8", False, "gathered_rows")], (sm, nv_modes)
+        assert mx_modes == [("mxfp8_w", "f8E4M3FN", False, "gathered_rows")], (sm, mx_modes)
+    # At 128 rows per matrix the native weight-only tiles win; charging only the weight-only alternative
+    # would decode the entire bank. At 65,536 a 4-bit bank is decoded to bfloat16 once, and an 8-bit one
+    # still in place, by the launch's own prologue.
+    for each, depth, packed in ((128, 512, True), (65536, 256, False)):
         large, large_values = nvfp4_bank(19, 4, depth, 128)
         large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
         tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
         with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
-            for matrix, mode in ((large, "nvfp4_w"), (large_mx, "mxfp8_w")):
+            for matrix, expected in (
+                    (large, ("nvfp4_w", "ui8", False) if packed else ("none", "bf16", False)),
+                    (large_mx, ("mxfp8_w" if packed else "none", "f8E4M3FN", not packed))):
                 lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
                     tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
-                ((chosen, decoding, gathers),) = composite_modes(lowered)
-                assert (chosen, gathers) == (mode if each == 128 else "none", "none")
-                assert not (decoding and each == 128)
+                assert composite_modes(lowered) == [(*expected, "none")]
 
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(

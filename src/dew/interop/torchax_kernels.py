@@ -201,8 +201,7 @@ def _dew_chunk_rule(original: Callable) -> Callable:
         narrow = given[0].dtype
         bound = 1.0 if use_qk_l2norm_in_kernel else None
         rounded_q, rounded_k, rounded_v = (x.astype(narrow) for x in (q, k, v))
-        if narrow != jnp.float32 and q.shape[1] > 1 and kernel_routed(rounded_q, rounded_k, rounded_v, decay,
-                                                                      write):
+        if narrow != jnp.float32 and q.shape[1] > 1 and kernel_routed(rounded_q, rounded_k, rounded_v, decay):
             q, k, v = rounded_q, rounded_k, rounded_v
         state = None if initial_state is None else jax_view(initial_state).astype(jnp.float32)
         # Attested causal over the queries' positions (`sequence_causality.CAUSAL_ATTENTION`): each token's

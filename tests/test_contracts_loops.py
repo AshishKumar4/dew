@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from contract_support import assert_contract, normal_draw
 from flax import linen as nn
+from map_judge import marked_seeds
 from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path, widened
 
 from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture, RematPolicy
@@ -256,8 +257,11 @@ def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="
                    "remat": CHUNKED if remat else None, "mixture": Mixture(experts=4, top_k=2), **fields})
 
 
-@pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
-def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blocks):
+@pytest.mark.parametrize("blocks", [
+    pytest.param(2, id="one-run", marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    # Its twelve layers' three programs take most of a task to trace and compile: two tasks draw its seeds.
+    pytest.param(4, id="two-runs", marks=pytest.mark.check1_shards(seeds=8, per_task=4))])
+def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blocks, request):
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
     4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward."""
@@ -267,8 +271,8 @@ def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blo
                         for remat in (True, False))
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
                     _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
-                    "a window's one history of endpoints",
-                    seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
+                    "a window's one history of endpoints", seeds=marked_seeds(request), terms=False,
+                    truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
 
 
 HOSTING = {"an offloaded residual": dataclasses.replace(REMAT_POLICIES["minimal_with_context_offload_q_proj"],

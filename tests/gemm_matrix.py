@@ -10,7 +10,10 @@ the gradient of every differentiable input (`reference_error.with_gradients`, a 
 the reference path's (check 1), the same call with the route forced to XLA's ragged dot, from the plain
 formula in float64: a product masked by each row's group, its hook applied. The cells run the one
 `generation.CHOICES` entry the call reports, `grouped_matmul`; the epilogue hooks are the call's own
-arguments, not `gemm_epilogue`, which is the fuser route's (`fused_gemm`).
+arguments. `gemm_epilogue`, which selects a projection's stated consumer (`fused_gemm.EPILOGUE`), runs in the
+stored squares' cells (`a_projections_stored_squares_are_on_par`, tests/test_gpu_gemm.py's): a projection
+summing its rounded rows' squares in its launch for the RMS norm after it, held to the rows squared and
+summed after XLA's product.
 
 The route is the case's kernel where it takes every product of the step, named
 (`generation.chosen(grouped_matmul=kernel)`: the selector's own pick of a draw's decode rows is XLA's dot,
@@ -49,12 +52,16 @@ SIZES = (100, 0, 156)
 SEEDS = 8
 REFERENCE = "xla"
 """The selector's name for XLA's ragged dot, the reference path's route."""
-CHOICES = frozenset({"grouped_matmul"})
+CHOICES = frozenset({"grouped_matmul", "gemm_epilogue"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that its routes run its case's kernel
 (`KERNELS`) and that any choice outside `CHOICES` runs at XLA, which none does."""
-KERNELS = {"grouped_matmul": frozenset({"rime"})}
+KERNELS = {"grouped_matmul": frozenset({"rime"}), "gemm_epilogue": frozenset({"fused"})}
 """The kernels under test of each choice the cells run, a cell its case's `kernel`: Rime's launches, a
-word-packed matrix's reading its words (`WORDS`) among them."""
+word-packed matrix's reading its words (`WORDS`) among them, and the stored squares' epilogue in them."""
+SQUARED = (("sm100", "bfloat16"), ("sm100", "float16"))
+"""The stored squares' cells (`a_projections_stored_squares_are_on_par`), a GPU and the rows' dtype each:
+every 16-bit dtype the epilogue takes, on the tier's GPU whose Rime launch stores summed outputs (a
+Blackwell's; an H100's and an A100's store none, their norms reading their rows)."""
 WORDS = {"window": window.WINDOW, "ternary": ternary.TERNARY_WEIGHT}
 """The word-packed matrices a case's `matrix` names beside the layouts, by their products' op: a lossless bf16
 window (`Bf16Window`) and ternary weights (`TernaryWeights`), each a dense `[depth, width]` matrix its own op
@@ -302,6 +309,108 @@ def a_gemm_training_step_is_on_par(case: tuple[str, ...]) -> None:
                         jax.jit(with_gradients(_call(combination, REFERENCE))), _drawn(combination),
                         "-".join(case), seeds=SEEDS, truth_fn=with_gradients(_plain(combination)))
     ran_alone(routes, ("grouped_matmul", combination["kernel"]), CHOICES)
+
+
+def _squared(epilogue: str, interpret: bool):
+    """A projection of rows by a `[DEPTH, WIDTH]` matrix beside its rounded rows' sums of squares, which the
+    RMS norm after it reads (`projections.squared_product`), as `run(x, matrix) -> (rows, sums)`, the sums
+    carrying no gradient: `fused` stores the sums in Rime's launch, its epilogue's (`gemm_epilogue`); `xla`
+    squares and sums the rows after XLA's product."""
+    from dew.nn.kernels.projections import squared_product
+    from dew.nn.norms import RMSNorm
+
+    def run(x, matrix):
+        if epilogue == "xla":
+            with generation.chosen(grouped_matmul=REFERENCE, gemm_epilogue=epilogue):
+                return _squares_after(gemm.gemm(x, matrix, out_dtype=x.dtype))
+        norm = RMSNorm()
+        rows = jax.ShapeDtypeStruct((x.shape[0], matrix.shape[1]), x.dtype)
+        read = norm.apply({"params": {"scale": jnp.ones(matrix.shape[1], jnp.float32)}}, rows,
+                          method=norm.square_read)
+        with generation.chosen(grouped_matmul="rime", gemm_epilogue=epilogue):
+            stored = squared_product(x, matrix, None, read, precision=None, interpret_on_cpu=interpret)
+        assert stored is not None, "the projection stores no squares"
+        return stored.rows, stored.total
+
+    return run
+
+
+def _squares_after(rows):
+    """`rows` beside their sums of squares in at least fp32, which carry no gradient."""
+    wide = rows.astype(jnp.promote_types(rows.dtype, jnp.float32))
+    return rows, jax.lax.stop_gradient(jnp.sum(wide * wide, axis=-1, keepdims=True))
+
+
+def _squares_truth(x, matrix):
+    """The projection and its sums of squares as written, in the inputs' dtype (float64 for the truth)."""
+    return _squares_after(jnp.matmul(x, matrix, precision=jax.lax.Precision.HIGHEST))
+
+
+def assert_compiled_stored_squares_feed_reduction(generation_name: str, dtype: str) -> None:
+    """Verify the compiled Rime GEMM for `dtype` on `generation_name` emits its partial-square
+    statistic tuple element and feeds it into the final total reduction rather than re-reducing
+    the projected rows after the GEMM (row 20969)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import fused_gemm
+    from dew.telemetry import hlo
+
+    x = jax.ShapeDtypeStruct((ROWS, DEPTH), dtype)
+    w = jax.ShapeDtypeStruct((DEPTH, WIDTH), dtype)
+    compiled = lowered_for(_squared("fused", interpret=False), (x, w), generation_name).compile()
+    (module,) = hlo.compiled_modules(compiled)
+    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
+    blocks = (WIDTH // fused_gemm.SUMMED.divisor, ROWS)
+    partials = {
+        op.name for op in entry.values()
+        if op.opcode == "get-tuple-element"
+        and tuple(op.proto.shape.dimensions) == blocks
+        and op.operands
+        and entry[op.operands[0]].custom_call_target == "__rime$kernel"
+    }
+    assert partials, f"compiled {generation_name} {dtype} GEMM emitted no {blocks} partial-square statistic"
+    rows_out = {
+        op.name for op in entry.values()
+        if op.opcode == "get-tuple-element"
+        and tuple(op.proto.shape.dimensions) == (ROWS, WIDTH)
+        and op.operands
+        and entry[op.operands[0]].custom_call_target == "__rime$kernel"
+    }
+    (root,) = (op for op in entry.values() if op.root)
+    assert root.opcode == "tuple" and len(root.operands) == 2, root
+    seen, stack = set(), [root.operands[1]]
+    while stack:
+        name = stack.pop()
+        if name in seen or name not in entry:
+            continue
+        seen.add(name)
+        if name in partials:
+            continue
+        stack.extend(entry[name].operands)
+    assert seen & partials, f"compiled {generation_name} {dtype} total does not consume GEMM partial squares"
+    assert not (seen & rows_out), f"compiled {generation_name} {dtype} total re-reads projected rows"
+
+
+def a_projections_stored_squares_are_on_par(generation_name: str, dtype: str, *,
+                                            interpret: bool = False) -> None:
+    """A projection storing its rounded rows' sums of squares in its launch (`projections.squared_product`,
+    `gemm_epilogue` fused) on `generation_name`'s GPU, its rows and sums and the gradients of its rows and
+    matrix on par with the rows squared and summed after XLA's product (check 1), from the plain formula in
+    float64; its routes run the stored epilogue on Rime's GEMM and its compiled GEMM's partial-statistic
+    output feeds the final reduction."""
+    def draw(seed):
+        rng = np.random.default_rng(17050 + seed)
+        return (jnp.asarray(rng.standard_normal((ROWS, DEPTH)), dtype),
+                jnp.asarray(rng.standard_normal((DEPTH, WIDTH)) / np.sqrt(DEPTH), dtype),
+                jnp.asarray(rng.standard_normal((ROWS, WIDTH)), dtype))
+
+    with generation.routes() as routes:
+        assert_as_exact(jax.jit(with_gradients(_squared("fused", interpret), has_aux=True)),
+                        jax.jit(with_gradients(_squared("xla", interpret), has_aux=True)), draw,
+                        f"stored squares {generation_name} {dtype}", seeds=SEEDS,
+                        truth_fn=with_gradients(_squares_truth, has_aux=True))
+    ran_alone(routes, ("gemm_epilogue", "fused"), CHOICES)
+    assert_compiled_stored_squares_feed_reduction(generation_name, dtype)
 
 
 def _projection_scope():

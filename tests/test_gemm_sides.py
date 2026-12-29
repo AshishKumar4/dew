@@ -294,7 +294,7 @@ def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_as_its_program():
     tables = jnp.asarray(draw.integers(-3, 4, (6, 128)), jnp.float32)
     sizes = jnp.asarray([100, 156], jnp.int32)
     hook = Hook(_first_table_centred, (Side(tables, ("whole", "columns")),))
-    summed = hooks.StatedEpilogue(_first_table_centred, (), out_forms=(
+    summed = hooks.StatedEpilogue(_first_table_centred, out_forms=(
         quantized.Form(32, transposed=True, summed=True),))
     order = jnp.asarray(draw.permutation(256), jnp.int32)
 

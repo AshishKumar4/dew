@@ -774,9 +774,6 @@ class TypedJobBuilder:
     def handle_of(self, node: AlgebraNode) -> int | None:
         return self._node_ids.get(node)
 
-    def has_pending(self) -> bool:
-        return bool(self._nodes or self._seeds or self._roots)
-
     def take_delta(
         self,
     ) -> tuple[list[TypedNodeEntry], list[TypedSeedEntry], list[tuple[str, int]]]:
@@ -902,27 +899,34 @@ def _pack_param_payload(
         "shaped_dims": shaped_dims,
         "shaped_axes": shaped_axes,
     }
-    if terms.contracted is not None and terms.batched is not None and param_index in products:
+    if param_index in products:
         prod = products[param_index]
         if len(prod.operands) > 1 and prod.operands[0] is not None and prod.operands[1] is not None:
-            lhs_dt, rhs_dt = prod.operands[0], prod.operands[1]
-            dot_arith, dot_tpu_preset, prec_names, asks_default = _rime_op_work._dot_mode_inputs(
-                terms.precision, lhs_dt, rhs_dt
-            )
-            entry["product"] = {
-                "lhs_contracted": list(terms.contracted[0]),
-                "rhs_contracted": list(terms.contracted[1]),
-                "lhs_batch": list(terms.batched[0]),
-                "rhs_batch": list(terms.batched[1]),
-                "lhs_dtype": _rime_proofs._dtype_name(lhs_dt),
-                "rhs_dtype": _rime_proofs._dtype_name(rhs_dt),
-                "made_dtype": _rime_proofs._dtype_name(prod.made),
-                "dot_arith": dot_arith,
-                "dot_tpu_preset": dot_tpu_preset,
-                "precision_names": prec_names,
-                "asks_default": asks_default,
-            }
+            entry["product"] = product_payload(terms, prod.operands[0], prod.operands[1], prod.made)
     return entry
+
+
+def product_payload(read: _rime_proofs.EquationTerms, lhs, rhs, made) -> ProductPricePayload | None:
+    """A product's pricing entry: its contracted and batch dimensions as `read` states them, its operands'
+    dtypes `lhs` and `rhs`, the dtype it makes, and the arithmetic its precision asks of them
+    (`op_work._dot_mode_inputs`); None for an equation of no product's dimensions."""
+    if read.contracted is None or read.batched is None:
+        return None
+    dot_arith, dot_tpu_preset, prec_names, asks_default = _rime_op_work._dot_mode_inputs(
+        read.precision, lhs, rhs)
+    return {
+        "lhs_contracted": list(read.contracted[0]),
+        "rhs_contracted": list(read.contracted[1]),
+        "lhs_batch": list(read.batched[0]),
+        "rhs_batch": list(read.batched[1]),
+        "lhs_dtype": _rime_proofs._dtype_name(lhs),
+        "rhs_dtype": _rime_proofs._dtype_name(rhs),
+        "made_dtype": _rime_proofs._dtype_name(made),
+        "dot_arith": dot_arith,
+        "dot_tpu_preset": dot_tpu_preset,
+        "precision_names": prec_names,
+        "asks_default": asks_default,
+    }
 
 
 def build_region_price_payload(

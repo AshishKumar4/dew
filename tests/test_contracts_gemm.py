@@ -248,11 +248,6 @@ def masked_grouped_product(rows, matrices):
     return jnp.einsum("rg,rk,gkn->rn", jax.nn.one_hot(groups, 3, dtype=rows.dtype), rows, matrices)
 
 
-def rms_producer(lhs, scale):
-    """An RMS norm as a GEMM's producer writes it: the operand over its root mean square, times its scale."""
-    return lhs * jax.lax.rsqrt(jnp.mean(jnp.square(lhs), axis=-1, keepdims=True) + 1e-6) * scale
-
-
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
 EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
                       "three experts": ([0.0, 0.0, -16.0], [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126]),
@@ -992,25 +987,64 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
     np.testing.assert_array_equal(np.asarray(found)[:, 0], np.ones(4, np.float32))
 
 
-@pytest.mark.parametrize("stated", ["meaning", "tiled"])
-def test_a_gemm_prologue_holds_every_order(stated):
-    """`gemm._prologued`: its derivatives its meaning's, the producer bound as the fused GEMM hands it
-    (`fused_gemm._whole_value`, `derivatives.bind`), on tiles as a custom-derivative producer runs it."""
-    from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.gemm import _prologued
+@pytest.mark.parametrize("form", ["summed in", "read at its routes", "8-bit compute"])
+def test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes(form):
+    """Rows 17136: a gathered grouped product of fp8 tokens, each token read at two routes, differentiates its
+    tokens: each route's cotangent through its matrix, summed into its token wide and rounded once, as the
+    program's own transpose of its gather and casts rounds it. Its tokens widened to fp32 (`gemm`'s fp32
+    compute) multiply and pull back at the compute dtype, their routes summed into each token by a scatter's
+    adds or read at each token's routes (`gathered`, the inverse table a mixture states); under an 8-bit
+    compute of another format (e5m2 for e4m3 tokens, an e4m3 output) at their own. JAX's lattice promotes no
+    8-bit float, so the pullback's dtypes are the products' (`at_least_fp32`, `dtype_lossless_in`), never the
+    lattice's."""
+    tokens_n, top_k, depth, width = 64, 2, 64, 64
+    gather = jnp.asarray(np.random.default_rng(17136).permutation(np.repeat(np.arange(tokens_n), top_k)),
+                         jnp.int32)
+    table = jnp.argsort(gather, stable=True).reshape(tokens_n, top_k).astype(jnp.int32)
+    sizes, rows = jnp.asarray([64, 64], jnp.int32), tokens_n * top_k
+    narrow = form == "8-bit compute"
+    compute, out_dtype = (jnp.float8_e5m2, jnp.float8_e4m3fn) if narrow else (jnp.float32, jnp.float32)
+    highest = None if narrow else jax.lax.Precision.HIGHEST
 
-    tiles = fused_gemm.ProducerTiles((jax.ShapeDtypeStruct((6, 16), jnp.float32),
-                                      jax.ShapeDtypeStruct((16,), jnp.float32)), (("depth",),))
-    prologued = _prologued(rms_producer, rms_producer, tiles if stated == "tiled" else None)
+    def draw(seed):
+        rng = np.random.default_rng(17136 + seed)
+        return (jnp.asarray(rng.standard_normal((tokens_n, depth)), jnp.float8_e4m3fn),
+                jnp.asarray(rng.standard_normal((2, depth, width)) / 8, compute if narrow else jnp.float32),
+                jnp.asarray(rng.standard_normal((rows, width)), out_dtype))
 
-    def inputs(seed: int, scale: float) -> tuple:
-        # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
-        (cotangent,) = normal_draw([396, seed], (6, 16))
-        return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
-                normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
+    def ours(x, w):
+        return gemm.gemm(x, w, sizes, gather=gather, gathered=table if form == "read at its routes" else None,
+                         compute=compute, precision=highest, out_dtype=out_dtype, interpret_on_cpu=True)
 
-    assert_drawn_contract(prologued, inputs, 1.0, f"a GEMM prologue  by its {stated}",
-                          truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
+    def program(x, w, dtype, read=True):
+        # Each expert's rows of the tokens as the forward casts them (`read`), multiplied in `dtype`.
+        taken = (x.astype(compute) if read else x).astype(dtype)[gather]
+        products = (jnp.matmul(taken[:64], w[0].astype(dtype), precision=jax.lax.Precision.HIGHEST),
+                    jnp.matmul(taken[64:], w[1].astype(dtype), precision=jax.lax.Precision.HIGHEST))
+        return jnp.concatenate(products)
+
+    def arm(product):
+        def run(x, w, dy):
+            out, pull = jax.vjp(product, x, w)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def dew(x, w, dy):
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            return arm(ours)(x, w, dy)
+
+    def truth(x, w, dy):
+        # The tokens' values as the forward casts them, each cast's derivative the identity (as JAX's): no
+        # rounding of the truth's cotangents, which a cast within it would round at its dtype.
+        wide = x.astype(jnp.float64)
+        cast = x.astype(compute).astype(jnp.float64) - wide
+        out, pull = jax.vjp(lambda x, w: program(x + cast, w, jnp.float64, read=False), wide,
+                            w.astype(jnp.float64))
+        return out, *pull(dy.astype(jnp.float64))
+
+    reference = arm(lambda x, w: program(x, w, jnp.float32).astype(out_dtype))
+    assert_as_exact(dew, reference, draw, f"gemm a gathered product's 8-bit tokens' gradient, {form}",
+                    truth_fn=truth, seeds=8)
 
 
 def _paired_draws(salt: int):
@@ -1040,34 +1074,6 @@ def test_a_packed_products_formed_rows_hold_every_order():
 
     assert_drawn_contract(formed, _paired_draws(16680), 1.0, "a packed product's formed rows",
                           truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
-
-
-def test_a_fused_gemm_epilogue_holds_every_order():
-    """`fused_gemm._declared`: its consumer's arithmetic, each call read through to its body as the fuser
-    tiles it, its derivative the consumer's as written; the consumer a SwiGLU (`activations.gated_hook`)."""
-    from dew.nn import activations
-    from dew.nn.kernels import fused_gemm
-
-    hook = activations.gated_hook("swiglu")
-
-    def consumer(values, acc):
-        return hook(acc, values[0])
-
-    shape = jax.ShapeDtypeStruct((6, 16), jnp.float32)
-    treedef = jax.tree.structure((shape,))
-    rewritten = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
-
-    def tiled(acc, *tiles):
-        return rewritten.inlined(jax.tree.unflatten(treedef, list(tiles)), acc)
-
-    epilogue = fused_gemm._declared(tiled, rewritten.written, treedef, jax.tree.structure(shape), shape,
-                                    (shape,), ((0, 1),))
-
-    def plain(gate, up):
-        return jax.nn.silu(gate) * up
-
-    assert_drawn_contract(epilogue, _paired_draws(397), 1.0, "a fused GEMM epilogue", truth_fn=plain,
-                          plain_fn=plain, taking=BOUND_ORDERS)
 
 
 def test_a_stored_expert_primal_holds_every_order():
@@ -1801,3 +1807,135 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty():
     _, pullback = jax.vjp(categorical_probabilities(), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
+
+
+def _no_fusion_dots(lowered) -> list[str]:
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations
+
+    def read_dot(op):
+        if op.name != "stablehlo.dot_general":
+            return None
+        if "mhlo.frontend_attributes" not in op.attributes:
+            return ""
+        attrs = ir.DictAttr(op.attributes["mhlo.frontend_attributes"])
+        return ir.StringAttr(attrs["rime_no_fusion"]).value if "rime_no_fusion" in attrs else ""
+
+    return reached_operations(lowered, read_dot)
+
+
+def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
+    """Reusing a resolved `Route(kernel='rime', forced='rime')` via `gemm(selected=route)` outside
+    `generation.chosen(grouped_matmul='rime')` preserves `explicit=true` through whole and row-sharded B300
+    compiles instead of deferring plain BF16 products to XLA, while unpinned calls still defer."""
+    import dataclasses
+
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import assembled, gemm, generation, selection
+    from dew.nn.kernels.hooks import Hook
+
+    layer = Dense(768, use_bias=False, dtype=jnp.bfloat16)
+    b300 = generation.compile_only_gpus("sm103")[0]
+    specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 768), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(b300),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (named_route,) = [r for r in routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert named_route.kernel == "rime" and named_route.forced == "rime", named_route
+
+    with generation.assumed("sm103"), jax.default_device(b300):
+        unpinned = jax.jit(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)).lower(*specs)
+        pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(*specs)
+        applied_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   prologue=Hook(lambda t: t), applied=x, selected=named_route)
+        ).lower(*specs)
+    assert [b for b in assembled.binaries(unpinned.compile()) if b.kind == "rime"] == []
+    for label, lowered in (("whole", pinned), ("applied", applied_pinned)):
+        bins = [b for b in assembled.binaries(lowered.compile()) if b.kind == "rime"]
+        assert bins and all(b.kernel.startswith("rime_gemm_") for b in bins), (label, bins)
+
+    # Reusing a forced Rime route on a call Rime refuses must raise `KernelRefused` instead of
+    # silently falling back to auto/XLA when revalidating outside `generation.chosen`.
+    non_local_ep = Hook(lambda y: y - jnp.mean(y, axis=-1, keepdims=True))
+    with generation.assumed("sm103"), jax.default_device(b300), pytest.raises(selection.KernelRefused):
+        jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   epilogue=non_local_ep, selected=named_route)
+        ).lower(*specs)
+
+    gpu_mesh = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=2)), ("data",),
+                    axis_types=(AxisType.Explicit,))
+    x_sh = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec("data", None)))
+    w_sh = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
+        sharded_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(x_sh, w_sh)
+    sharded_bins = [b for b in assembled.binaries(sharded_pinned.compile()) if b.kind == "rime"]
+    assert sharded_bins and all(b.kernel.startswith("rime_gemm_") for b in sharded_bins), sharded_bins
+
+    # Reusing a forced XLA route outside `chosen(grouped_matmul="xla")` on H100 must keep XLA passthrough
+    # (`rime_no_fusion`) so Rime's PJRT never steals the dot, and refuse contradictory `gemm_epilogue="fused"`
+    # stages identically to a fresh forced-XLA call.
+    h100 = generation.compile_only_gpus("sm90")[0]
+    with (generation.assumed("sm90"), jax.default_device(h100),
+          generation.chosen(grouped_matmul="xla"), generation.routes() as xla_routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (xla_route,) = [r for r in xla_routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert xla_route.kernel == "xla" and xla_route.forced == "xla", xla_route
+
+    with generation.assumed("sm90"), jax.default_device(h100):
+        xla_replayed = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=xla_route)
+        ).lower(*specs)
+    assert _no_fusion_dots(xla_replayed) == ["1"], _no_fusion_dots(xla_replayed)
+    assert [b for b in assembled.binaries(xla_replayed.compile()) if b.kind == "rime"] == []
+
+    for choices, sel in (
+        ({"grouped_matmul": "xla", "gemm_epilogue": "fused"}, None),
+        ({"gemm_epilogue": "fused"}, xla_route),
+        ({"gemm_epilogue": "fused"}, dataclasses.replace(xla_route, forced=None)),
+    ):
+        with (generation.assumed("sm90"), jax.default_device(h100),
+              generation.chosen(**choices), pytest.raises(selection.KernelRefused)):
+            jax.jit(
+                lambda x, w, s=sel: gemm.gemm(
+                    x, w, None, out_dtype=jnp.bfloat16,
+                    epilogue=Hook(lambda a: a * 2.0),
+                    stages=(generation.Choice.GEMM_EPILOGUE,), selected=s,
+                )
+            ).lower(*specs)
+
+    # Reusing a forced B300 Rime route on a SiLU-epilogue GEMM differentiated under ambient
+    # `grouped_matmul="xla"` must keep Rime for both primal and default-precision pullback
+    # accumulator recompute, while keeping derivative handoffs for promoted wide recompute.
+    ct_spec = jax.ShapeDtypeStruct((384, 768), jnp.bfloat16)
+
+    def silu_with_vjp(x, w, ct, *, precision):
+        out, pull = jax.vjp(
+            lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, precision=precision,
+                                   epilogue=Hook(jax.nn.silu), selected=named_route),
+            x, w,
+        )
+        return out, pull(ct)
+
+    with generation.assumed("sm103"), jax.default_device(b300), generation.chosen(grouped_matmul="xla"):
+        silu_vjp = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.DEFAULT)
+        ).lower(*specs, ct_spec)
+        silu_vjp_wide = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.HIGHEST)
+        ).lower(*specs, ct_spec)
+    assert all(flag != "1" for flag in _no_fusion_dots(silu_vjp)), _no_fusion_dots(silu_vjp)
+    silu_bins = [b for b in assembled.binaries(silu_vjp.compile()) if b.kind == "rime"]
+    assert len([b for b in silu_bins if b.kernel.startswith("rime_gemm_")]) >= 2, silu_bins
+    wide_bins = [b for b in assembled.binaries(silu_vjp_wide.compile()) if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gemm_") for b in wide_bins), wide_bins

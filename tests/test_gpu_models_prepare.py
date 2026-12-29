@@ -235,7 +235,7 @@ if mode == "gpu":
         "memory": site_doc["memory"],
         "at_run_memory": mem_doc["memory"],
     }))
-elif mode in ("cpu-seed", "cpu-prepare", "cpu-plain"):
+elif mode in ("cpu-seed", "cpu-prepare"):
     def affine(x):
         return x * 2.0 + 1.0
 
@@ -270,11 +270,11 @@ else:
 """
 
 
-def test_gpu_target_prepare_reuses_persistent_compilation_cache_and_keeps_cpu_uncached(tmp_path):
+def test_gpu_and_cpu_target_prepares_reuse_the_persistent_compilation_cache_and_run_what_it_served(tmp_path):
     """Compile-only GPU prepares in `truths_ahead.CompiledTruths.compile_site` read and write JAX's
     persistent compilation cache, serializing whole executables with identical memory analysis across
-    processes, while CPU (`host=True`) prepares stay uncached so serialized XLA:CPU executables keep
-    their kernels."""
+    processes, and a CPU (`host=True`) prepare reads it as any compile does: the XLA:CPU executable it
+    serves serializes with its kernels (JAX 0.12.2.post53), and another process runs it."""
     from process_support import fresh
 
     cache = tmp_path / "xla-cache"
@@ -288,15 +288,12 @@ def test_gpu_target_prepare_reuses_persistent_compilation_cache_and_keeps_cpu_un
     assert first["has_elf"] == {"step": True} and second["has_elf"] == {"step": True}
     assert second["trees"] == first["trees"]
 
-    # Host CPU prepares remain uncached so serialized XLA:CPU executables load and run cleanly: a cache
-    # holding the prepare's own program (a plain compile of it writes it) is read by none of the prepare's
-    # compiles, and serves a plain compile of the program after it, each a fresh process; a fourth runs the
-    # prepared executable.
+    # A cache holding a host prepare's program (a plain compile of it writes it) serves the prepare, a fresh
+    # process; a third, reading another cache, runs the executable it served.
     cpu_store, cpu_cache = tmp_path / "cpu-store", tmp_path / "cpu-cache"
     seeded = fresh(CACHE_REUSE_WORKER, "cpu-seed", str(cpu_store), cache_dir=cpu_cache)
     assert seeded["cache_misses"] >= 1, seeded
     prepared = fresh(CACHE_REUSE_WORKER, "cpu-prepare", str(cpu_store), cache_dir=cpu_cache)
-    assert prepared == {"cache_hits": 0, "cache_misses": 0}, prepared
-    assert fresh(CACHE_REUSE_WORKER, "cpu-plain", str(cpu_store), cache_dir=cpu_cache)["cache_hits"] >= 1
+    assert prepared == {"cache_hits": 1, "cache_misses": 0}, prepared
     assert fresh(CACHE_REUSE_WORKER, "cpu-run", str(cpu_store), cache_dir=tmp_path / "other")["ok"]
 

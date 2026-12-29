@@ -89,7 +89,6 @@ from dew.training._candidates import (
 from dew.training._lowering import KernelReport, Lowered, routed
 from dew.training._windows import allocated_window, window_shapes
 from dew.training.ahead import handed as handed_ahead, pretrace_key_for, reproducing, stepping_whole
-from dew.training.candidate import Held
 from dew.training.distributed import (
     link_figure,
     link_figures,
@@ -1599,10 +1598,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # Neither loss shapes nor option-only replays outlive a search.
             self._loss_shapes.clear()
             self._plan_traces.clear()
-        # An executable XLA:CPU loaded from JAX's cache serializes without its kernels
-        # (`dew._cache.uncached`), so a CPU's step is kept by the process that built it.
-        whole = planned.whole or next(iter(mesh.devices.flat)).platform != "cpu"
-        if (name is not None and self._last_pretrace is not None and whole
+        if (name is not None and self._last_pretrace is not None
                 and time.perf_counter() - began >= jax.config.jax_persistent_cache_min_compile_time_secs):
             keep = self._keeping(name, stepping, state, batch, planned, plan, links, reads, keep)
         return planned, Compiled(split, plan, memory, planned.executable, CountedFlops(flops, split), links,
@@ -2294,8 +2290,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # The guided executable in the unguided one's place, as JAX's jit keeps its program's under
             # AutoPGLE: the one the run steps, the unguided one freed with the search and the step kept
             # for a refit. An empty profile replaces nothing, and every kept lowering stays.
-            self._executables.hold(asked, Held(planned.executable, whole=False),
-                                   code_bytes(planned.executable))
+            self._executables.hold(asked, planned.executable, code_bytes(planned.executable))
             forget(unguided)
         return planned
 

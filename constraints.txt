@@ -4,16 +4,18 @@
 #
 # Dew's JAX build, which pyproject.toml requires: jax 0.12.2, which no release
 # has yet, with fixes no release has either, built from AshishKumar4/jax's
-# branch release/0.12.2.post53 and served by Dew's package index; the
+# branch release/0.12.2.post55 and served by Dew's package index; the
 # fixes, and why Dew needs each, are that branch's commits over upstream,
 # one a family.
 # Every CI and development install takes this one build.
 # Return to a release once one ships the fixes.
+# This release's staging index: /simple lists it once this pin is on main. The next pin removes both.
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post55/4f865a92efac64a6/simple/
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
-jax==0.12.2.post53
-rime==0.2.23rc13
+jax==0.12.2.post55
+rime==0.2.23rc14
 
 # The CA bundle requests, httpx and the Hub verify TLS with: 2026.10.19 dropped emSign ECC Root CA - G3,
 # whose intermediates' private keys were compromised in October 2026 (tests/test_trust_store.py).

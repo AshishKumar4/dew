@@ -225,21 +225,18 @@ def stored_paths(path: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     return (path,) if run is None else tuple((*stack, layer, *path[depth + 2:]) for layer in run[0])
 
 
-_STAGE_SITES: contextvars.ContextVar[tuple[DecoderBank, ...]] = contextvars.ContextVar(
-    'stage_sites', default=())
-
-
 @contextlib.contextmanager
 def held_by_stage(sites: Sequence[DecoderBank]) -> Iterator[None]:
     """Trace over a state that holds `sites`' runs stacked by stage (`StackView.stage_form`), for the
-    rules that read a leaf as the stored layers it stacks (`stacked_layers`)."""
-    with _records.scoped(_STAGE_SITES, tuple(sites)):
+    rules that read a leaf as the stored layers it stacks (`stacked_layers`): a context of Dew's
+    (`_cache.STAGE_SITES`), carried with the run's tables to a rule JAX traces past the block."""
+    with _cache.STAGE_SITES(tuple(sites)):
         yield
 
 
 def stage_sites() -> tuple[DecoderBank, ...]:
     """The stage-local sites in context (`held_by_stage`), empty outside a stage-local run."""
-    return _STAGE_SITES.get()
+    return _cache.STAGE_SITES.value
 
 
 def stacked_layers(path: tuple) -> tuple[tuple[tuple, ...], int] | None:
@@ -247,16 +244,19 @@ def stacked_layers(path: tuple) -> tuple[tuple[tuple, ...], int] | None:
     its leading dimensions stack them, where `path` is a stage-local run's under the sites in
     context (`held_by_stage`), a pipeline's or one stage's scan's, a periodic run's by position
     (`StackView.staged_layers`): a parameter's, or a mirror's of one (an optimizer's moment, an
-    average), whose path ends in the parameter's. None for any other leaf, whose rule reads it as
-    it is."""
+    average), whose path ends in the parameter's; a nested model's under its own site, below its root
+    (`DecoderBank.root`). None for any other leaf, whose rule reads it as it is."""
+    sites = sorted(stage_sites(), key=lambda site: len(site.root), reverse=True)
     for index, entry in enumerate(path[:-1]):
         if not (isinstance(entry, jax.tree_util.DictKey) and entry.key == 'stages'):
             continue
         before = tuple(key.key for key in path[:index] if isinstance(key, jax.tree_util.DictKey))
         inside = tuple(key.key for key in path[index + 1:-1] if isinstance(key, jax.tree_util.DictKey))
-        for site in _STAGE_SITES.get():
-            held = site.view.staged_layers(inside)
-            if held is None or before[len(before) - len(site.namespace):] != site.namespace:
+        for site in sites:
+            held, depth = site.view.staged_layers(inside), len(before) - len(site.namespace)
+            if held is None or before[depth:] != site.namespace:
+                continue
+            if site.root and before[:depth][-len(site.root) - 1:-1] != site.root:
                 continue
             layers, stacked, named = held
             paths = tuple((*path[:index], jax.tree_util.DictKey(layer), *path[index + 1 + named:])
@@ -1473,11 +1473,15 @@ class _StageRowPlan(NamedTuple):
     lead_spec: jax.sharding.PartitionSpec
     out_spec: jax.sharding.PartitionSpec
     lead_axes: tuple[str, ...]
+    host: bool
+    """Whether the stack lies in host memory, its row sliced there and fetched alone (`fetched_at`)."""
 
 
 def _take_stage_row(stacked: jax.Array, indices: jax.Array, plan: _StageRowPlan) -> jax.Array:
     """Select a single indexed row across Explicit split leading axes inside one option-aware
     `options.program`, passing normalized indices as a dynamic operand so repeated row reads compile once."""
+    from dew.nn.host_memory import fetched_at
+
     def take_one(local, positions):
         owns = jnp.ones((), dtype=bool)
         local_offsets: list[jax.Array] = []
@@ -1492,9 +1496,19 @@ def _take_stage_row(stacked: jax.Array, indices: jax.Array, plan: _StageRowPlan)
             start = rank * local_dim
             owns = owns & (pos >= start) & (pos < start + local_dim)
             local_offsets.append(jnp.clip(pos - start, 0, local_dim - 1))
-        inner_mesh = jax.sharding.get_abstract_mesh()
-        inner_out = jax.sharding.NamedSharding(inner_mesh, plan.out_spec)
-        row = local.at[tuple(local_offsets)].get(out_sharding=inner_out)
+        if plan.host:
+            # Fetched by its owner alone: another shard's transfer would bring a row it does not hold, a
+            # shared one a reader pruned among them (the review of row 20984's head: every shard fetched
+            # its clipped row, the owner's kept). The rest contribute zeros (`_broadcast_owned_bits`).
+            def fetch():
+                return fetched_at(local, tuple(local_offsets), tuple(range(len(local_offsets))))
+
+            fetched = jax.eval_shape(fetch)
+            row = jax.lax.cond(owns, fetch, lambda: jnp.zeros(fetched.shape, fetched.dtype,
+                                                             out_sharding=fetched.sharding))
+        else:
+            inner_out = jax.sharding.NamedSharding(jax.sharding.get_abstract_mesh(), plan.out_spec)
+            row = local.at[tuple(local_offsets)].get(out_sharding=inner_out)
         return _broadcast_owned_bits(row, owns, plan.lead_axes)
 
     return jax.shard_map(
@@ -1516,21 +1530,21 @@ def leading_row(stacked, index: tuple[int, ...]):
     from dew.nn.host_memory import fetched_at, on_host
     from dew.nn.kernels.options import program
 
-    if isinstance(stacked, jax.Array) and on_host(stacked):
-        # A gather uses device indices. Slice just this entry before moving it out of host memory.
+    # A host array's row is sliced there and fetched alone, as a gather would use device indices; where an
+    # Explicit axis splits its leading axes, on its owning shard as a device array's is (row 20984).
+    host = isinstance(stacked, jax.Array) and on_host(stacked)
+    placed = isinstance(stacked, jax.Array) and explicit_spec(stacked) is not None
+    raw = explicit_placement(jax.typeof(stacked)) if placed else None
+    exp = frozenset() if raw is None else frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
+    leading = () if raw is None else spec_partitions(raw.spec, stacked.ndim)[:len(index)]
+    lead_parts_exp = tuple(tuple(a for a in mesh_axes(entry) if a in exp) for entry in leading)
+    lead_axes = tuple(a for axes in lead_parts_exp for a in axes)
+    if host and not lead_axes:
         with typed_mesh(stacked):
             return program(fetched_at, static_argnums=(2,))(stacked, index, tuple(range(len(index))))
-    placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
-    if placed is None:
+    if raw is None:
         return stacked[index]
-    raw = explicit_placement(jax.typeof(stacked))
-    assert raw is not None
     out_sharding = drop_leading(raw, len(index))
-    parts = spec_partitions(raw.spec, stacked.ndim)
-    lead_parts = parts[:len(index)]
-    exp = frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
-    lead_parts_exp = tuple(tuple(a for a in mesh_axes(entry) if a in exp) for entry in lead_parts)
-    lead_axes = tuple(a for axes in lead_parts_exp for a in axes)
     if not lead_axes:
         return stacked.at[index].get(out_sharding=out_sharding)
     lead_spec = jax.sharding.PartitionSpec(
@@ -1540,7 +1554,7 @@ def leading_row(stacked, index: tuple[int, ...]):
     normalized = jnp.asarray([pos % stacked.shape[dim] for dim, pos in enumerate(index)], dtype=jnp.int32)
     plan = _StageRowPlan(
         raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
-        out_sharding.spec, lead_axes,
+        out_sharding.spec, lead_axes, host,
     )
     with typed_mesh(stacked):
         return program(_take_stage_row, static_argnums=(2,))(stacked, normalized, plan)
@@ -2073,8 +2087,7 @@ class ExpertBox(nn.LogicallyPartitioned):
     parameter's, and the dispatch its mixture states (`expert_routes.EXPERT_DISPATCHES`), which decides with
     the bank's placement whether a step exchanges its experts' rows or gathers the bank whole
     (`expert_routes.exchange_axes`), so a run's memory and its placement read the decision the dispatch
-    takes (row 19577). Unboxed
-    as every box is (`dew.batch.unboxed`, `nn.unbox`): its value alone."""
+    takes (row 19577). Unboxed as every box is (`dew.batch.unboxed`, `nn.unbox`): its value alone."""
 
     dispatch: str = struct.field(default="auto", pytree_node=False)
 
@@ -2145,21 +2158,16 @@ def drawn_axes(init: Callable[..., Mapping], *inputs) -> dict[Suffix, LogicalAxe
     return boxed_axes(abstract_draw(init, *inputs))
 
 
-def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) -> dict[Suffix, LogicalAxes]:
-    """`table`'s boxes placement reads under `rules`: those that name an axis the rules place, and those
-    that name none at all, a parameter its module keeps whole on every device. A box whose names the
-    rules never mention keeps the shape heuristic, as an undeclared parameter does, where its names alone
-    would leave it whole: a Flax model boxing with its own names (MaxText's 'activation_*', 'kv'). Only
-    placement filters: what a parameter's axes are (an optimizer's matrix, a diagnostic) reads the whole
-    table."""
-    named = {name for name, _ in rules}
-    return {path: names for path, names in table.items()
-            if named.intersection(names) or all(name is None for name in names)}
+def ruled(axes: LogicalAxes, rules: LogicalAxisRules) -> bool:
+    """Whether placement reads a box of `axes` under `rules`: one that names an axis the rules place, or none
+    at all, a parameter its module keeps whole on every device. A box whose names the rules never mention
+    keeps the shape heuristic, as an undeclared parameter does, where its names alone would leave it whole: a
+    Flax model boxing with its own names (MaxText's 'activation_*', 'kv')."""
+    return all(name is None for name in axes) or any(name in axes for name, _ in rules)
 
 
-STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS, _STAGE_SITES})
-"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, and
-the stage-local sites, `stage_sites`)."""
+STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS})
+"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`)."""
 
 
 @_facts.traced_fact
@@ -2197,19 +2205,27 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
           ) -> Iterator[None]:
     """Read `table`'s boxed axes ahead of the suffix table while the block runs, and the expert banks'
     `dispatches` (`declared_dispatch`) where given, else those bound already. The facts read within reach
-    every enclosing recording but the block's own answers, each read of the tables it binds (`boxed_at`'s
-    and `current_boxes`', `dispatched_at`'s and `current_dispatches`' where it binds dispatches), which its
-    tables give, not the context around it: recorded, a trace reading a parameter's axes under its caller's
-    table and again within its own block kept the block's answer alone, and held where the caller's table
-    boxed the parameter as the block did (`dew.nn.kernels.generation.chosen`'s, alike). A table made from
-    the one bound (`current_boxes`, `current_dispatches`) is read where it is made. Each table is bound in a
-    context of JAX's (`dew._cache.BOXED`, `dew._cache.DISPATCHED`), which its caches, a rule's carried
-    context (`dew._cache.captured`) and a worker's shipped launch hold by its digest; an axes-only block
-    inherits dispatches."""
+    every enclosing recording but the block's own answers, each read of a table it binds, which its tables
+    give, not the context around it: recorded, a trace reading a parameter's axes under its caller's table
+    and again within its own block kept the block's answer alone, and held where the caller's table boxed the
+    parameter as the block did. A table made from the one bound (`also_boxed`) is read where it is made. Each
+    is bound in a context of JAX's (`dew._cache.BOXED`, `dew._cache.DISPATCHED`), which its caches, a rule's
+    carried context (`dew._cache.captured`) and a worker's shipped launch hold by its digest."""
     with (_facts.answering(boxed_at, current_boxes, dispatched_at, current_dispatches),
           _cache.BOXED(_cache.Bound(table)),
           contextlib.nullcontext() if dispatches is None else _cache.DISPATCHED(_cache.Bound(dispatches))):
         yield
+
+
+def also_boxed(axes: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] | None = None
+               ) -> contextlib.AbstractContextManager[None]:
+    """`axes`, and the expert banks' `dispatches`, read ahead of the tables bound while the block runs
+    (`boxed`). With none, the tables stay bound as they are: a trace within records each entry it reads of
+    them, never a table whole."""
+    if not axes and not dispatches:
+        return contextlib.nullcontext()
+    return boxed({**current_boxes(), **axes},
+                 {**current_dispatches(), **dispatches} if dispatches else None)
 
 
 ADAPTER_RANK = "adapter_rank"
@@ -2253,17 +2269,19 @@ def looked_up(path, ndim: int) -> bool:
     return next((axis for axis in axes[:-1] if axis is not None), None) == "vocab"
 
 
-def declared_axes(path, ndim: int) -> LogicalAxes | None:
+def declared_axes(path, ndim: int, rules: LogicalAxisRules | None = None) -> LogicalAxes | None:
     """The axes of the parameter at `path`, or None for one its module names no axes of: those it was
     boxed in where it was made, from the run's table (`boxed`), matched by its whole path, a variables leaf
     by its own and a leaf of a tree that mirrors the params collection (an optimizer moment, a gradient)
     under `params`. A stage-local run's leaf (`stacked_layers`) has its first layer's axes, after a
     dimension it names none of for each it stacks the layers over. A leaf of fewer dimensions than its
-    parameter (a factored moment) takes the trailing names.
+    parameter (a factored moment) takes the trailing names. Under `rules`, the axes placement reads (`ruled`);
+    what a parameter's axes are (an optimizer's matrix, a diagnostic) reads every box.
     """
     names = parameter_path(path)
     stacked, keys = _declared_keys(path)
-    axes = next((declared for key in keys if (declared := boxed_at(key)) is not None), None)
+    axes = next((declared for key in keys if (declared := boxed_at(key)) is not None
+                 and (rules is None or ruled(declared, rules))), None)
     if axes is None:
         return None
     if ndim - stacked > len(axes):

@@ -53,6 +53,7 @@ from dew.gauss_newton import gauss_newton, solved_directions
 from dew.held_updates import holds_state, refuse_untold, update_applied, update_status
 from dew.laprop import laprop
 from dew.mesh import LogicalAxes
+from dew.muon_axes import BATCH_AXES, SELECTION_AXES, matrix_sides, stacked_numbers
 from dew.newton_schulz import (
     NEWTON_SCHULZ,
     Preconditioning,
@@ -80,52 +81,6 @@ from dew.optim_schedules import (
 )
 from dew.registry import Aliases, JsonDict, optimizers, record_argument, schedules
 
-# Attention stores its projections either as one matrix over the flattened
-# head space or as a dimension per head. The head dimensions count as one
-# side of the matrix, so both layouts get the same orthogonalized update.
-HEAD_AXES = frozenset({'heads', 'head_dim', 'kv'})
-
-# An expert dimension stacks whole matrices, one per expert, so it is a batch
-# axis, as a block-diagonal kernel's group dimension is ('groups', DeepSeek
-# V4's grouped output projection). Each names neither side, and optax
-# orthogonalizes each expert or group on its own (optax/contrib/_muon.py:56-74).
-# No rule shards 'groups', so a group stack stays whole on every device.
-BATCH_AXES = frozenset({'exp', 'groups'})
-
-# A parameter that maps into or out of a discrete index is a lookup, so AdamW
-# keeps the embeddings, the head and the router
-# (docs/research/frontier-training.md:257). An expert dimension is one of
-# these when it is the output, counting the experts a router scores, and a
-# batch axis when it leads, stacking one matrix per expert.
-SELECTION_AXES = frozenset({'vocab', 'output'})
-
-
-def _matrix_sides(axes: LogicalAxes) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-    """Split a declared parameter's axes into a contracted and an output side, None where they are
-    not two.
-
-    A dimension continues the side before it when the declaration leaves it
-    unnamed, as the spatial dimensions of a patch embedding are. It also
-    continues that side when it and its predecessor are both head
-    dimensions. What is left has to be two sides, one contracted and one
-    output, as MaxText's per-name table produces for its own trees (maxtext utils/muon_utils.py:100-175).
-    """
-    sides: list[list[int]] = []
-    for dimension, name in enumerate(axes):
-        if name in BATCH_AXES:
-            continue
-        previous = axes[dimension - 1] if dimension else None
-        continues = bool(sides) and (
-            name is None or (name in HEAD_AXES and previous in HEAD_AXES))
-        if continues:
-            sides[-1].append(dimension)
-        else:
-            sides.append([dimension])
-    if len(sides) != 2:
-        return None
-    return tuple(sides[0]), tuple(sides[1])
-
-
 FRESH_LEARNING_RATE = 2e-4
 """The peak rate a module drawn fresh beside a loaded base trains at where a run names no groups
 (`OptimConfig.fresh_groups`), on the run's own schedule's shape: a base fine-tunes at a rate a fresh
@@ -143,16 +98,12 @@ def _decays(path: jax.tree_util.KeyPath, param) -> bool:
     """Whether weight decay takes the parameter at `path` by default: all but the biases and the vectors,
     nanoGPT's split (model.py, `GPT.configure_optimizers`), with Megatron Core's and timm's `bias` of any
     rank (core/optimizer/__init__.py, optim/_param_groups.py), a per-head one included. A stage-local run's
-    leaf is read as a layer of it (`layers_of`)."""
-    return param.ndim - layers_of(path)[1] >= 2 and parameter_path(path)[-1:] != ("bias",)
-
-
-def _shifted(numbers: optax.contrib.MuonDimensionNumbers, stacked: int) -> optax.contrib.MuonDimensionNumbers:
-    """`numbers` of a layer's leaf on a leaf that stacks layers over its `stacked` leading dimensions,
-    which Muon reads as batch axes and orthogonalizes each matrix of on its own."""
-    def moved(axes):
-        return tuple(axis + stacked for axis in axes) if isinstance(axes, Sequence) else axes + stacked
-    return optax.contrib.MuonDimensionNumbers(moved(numbers.reduction_axis), moved(numbers.output_axis))
+    leaf is read as a layer of it (`layers_of`), and a stack of vectors over declared batch axes
+    (`BATCH_AXES`: a group's or an expert's) as its vectors."""
+    stacked = layers_of(path)[1]
+    declared = declared_axes(path, param.ndim)
+    stacks = 0 if declared is None else sum(axis in BATCH_AXES for axis in declared[stacked:])
+    return param.ndim - stacked - stacks >= 2 and parameter_path(path)[-1:] != ("bias",)
 
 
 def muon_partition(params) -> dict[str, str]:
@@ -217,15 +168,16 @@ def _placement(path: jax.tree_util.KeyPath, param) -> tuple[optax.contrib.MuonDi
     if named is not None:
         if SELECTION_AXES & {axis for axis in named if axis is not None} or named[-1] in BATCH_AXES:
             return None, "adamw: a lookup into or out of a discrete index"
-        sides = _matrix_sides(named)
+        sides = matrix_sides(named)
         if sides is not None:
-            return _shifted(optax.contrib.MuonDimensionNumbers(*sides), stacked), "muon"
+            return stacked_numbers(optax.contrib.MuonDimensionNumbers(*sides), stacked), "muon"
         # Its stacking axes set aside (`BATCH_AXES`: a group stack), two dimensions declared on one side
         # (('groups', 'attention', None), DeepSeek V4's grouped output projection) are each stacked
         # matrix as its two dimensions make it, as an undeclared one is: contracted into the output side.
         matrix = [dimension for dimension, name in enumerate(named) if name not in BATCH_AXES]
         if len(matrix) == 2 and len(matrix) < len(named):
-            return _shifted(optax.contrib.MuonDimensionNumbers((matrix[0],), (matrix[1],)), stacked), "muon"
+            numbers = optax.contrib.MuonDimensionNumbers((matrix[0],), (matrix[1],))
+            return stacked_numbers(numbers, stacked), "muon"
     if rank == 3 and param.shape[stacked + 1] == 1:
         return None, "adamw: a per-channel filter, [channels, 1, taps], a vector a channel"
     # A matrix whose declaration names one side (`('embed', None)`, a projection the rules shard on one
@@ -241,7 +193,7 @@ def _placement(path: jax.tree_util.KeyPath, param) -> tuple[optax.contrib.MuonDi
             f"{jax.tree_util.keystr(path)} has rank {rank} and no declared logical axes, so Muon "
             "cannot tell which of its axes form the matrix. Declare its axes where its module draws it "
             "(nn.with_logical_partitioning, dew.nn.sharding.declared).")
-    return _shifted(optax.contrib.MuonDimensionNumbers(), stacked), "muon"
+    return stacked_numbers(optax.contrib.MuonDimensionNumbers(), stacked), "muon"
 
 
 def _muon_groups(learning_rate, weight_decay=0.0, adam_weight_decay=None, *, ns_coeffs=NEWTON_SCHULZ,
@@ -931,7 +883,8 @@ def scale_by_m3(*, beta1: float, beta2: float, beta3: float, alpha: float, eps: 
         held = jax.tree_util.tree_flatten_with_path(moment)[0]
         given = jax.tree.leaves(numbers, is_leaf=lambda node: node is None or muon_leaf(node))
         numbers = jax.tree.unflatten(jax.tree.structure(moment), [
-            _shifted(optax.contrib.MuonDimensionNumbers(), layers_of(path)[1]) if shape is None else shape
+            stacked_numbers(optax.contrib.MuonDimensionNumbers(), layers_of(path)[1]) if shape is None
+            else shape
             for (path, _), shape in zip(held, given, strict=True)])
         return orthogonalized(moment, numbers, NEWTON_SCHULZ, ns_steps, 1e-8,
                               algorithm=dot_algorithm(ns_precision))

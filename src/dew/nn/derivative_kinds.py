@@ -10,11 +10,9 @@ and not the declarations' (`dew._code`)."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from jax._src import core as jax_core
-from jax._src.interpreters import partial_eval
 from jax.extend.core import create_call_primitive
 
 if TYPE_CHECKING:
@@ -95,54 +93,17 @@ class Surrogate:
 
 @dataclasses.dataclass(frozen=True)
 class KernelGlue:
-    """A kernel derivative's XLA around its launches: rewritten as any other math, its launches opaque. A
-    launch the binder binds with a meaning (`dew.nn.derivatives.bind`, `Realization.launch`) carries that
-    statement (`declared`), its call's statics and the call's layout (`layout(function, *arrays)`: any
-    function, the meaning among them, called as the span calls its own over the span's arrays, its operand
-    tree, keywords and constants placed: a call of tuples of sides and tables as a flat one), and the types
-    of the arrays it was bound over (`operands`), so a reader of its span reaches the meaning its
-    derivatives are XLA's of, and takes the span for it only where its operands are still those (a
-    transformation's span, a batch's or a pruned one's, reads others); none is compared or hashed, so every
-    such span keys as its function alone (a call's meaning made at each use keys no span apart). A launch's
-    forward and its pullback are spans declared so too (`dew.nn.derivatives._launched`): the forward with
-    the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
-    its meaning's reverse mode (the binder's wide pullback, whatever pullback the launch runs), at the
-    forward's saved values and operands and the outputs' cotangent. A span whose call returns fewer results
-    than its function holds the places of those it returns among the function's (`kept`: a span returns a
-    value once and a saving rule's no operand it saves, `marked`; dead-code elimination drops a result no one
-    reads, `_dropped`), None where it returns them all; one whose call reads fewer arrays than it was bound
-    over, the places among `operands` of those it reads (`read`: dead-code elimination drops an operand its
-    body never reads, a norm's pullback its input, whose type alone its reverse takes), None where it reads
-    them all."""
-
-    declared: Statement | None = dataclasses.field(default=None, compare=False)
-    statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
-    layout: Callable | None = dataclasses.field(default=None, compare=False)
-    operands: tuple = dataclasses.field(default=(), compare=False)
-    kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
-    read: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
-
-    def given(self, types: Sequence) -> tuple[int, ...] | None:
-        """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:
-        those it still reads (`read`); None where they are other types (a transformed span's: a batch's, a
-        linearization's), whose call states nothing of its statement."""
-        places = tuple(range(len(self.operands))) if self.read is None else self.read
-        if len(places) != len(types) or not all(jax_core.typematch(own, self.operands[place])
-                                                for own, place in zip(types, places, strict=True)):
-            return None
-        return places
+    """A kernel derivative's XLA around its launches: rewritten as any other math, its launches opaque."""
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
     """`kind`'s classification alone, every statement of its span's call dropped: a protected span's named
-    operation (`computes`), statement and statics, a launch's statement, statics and layout. What a span is
+    operation (`computes`), statement and statics. What a span is
     bound with once its body or its operands no longer hold what those state: one whose operands a lifted
     value leads (`dew.nn.derivatives.marked`), one a wide pullback widened (`dew.nn.widening`). A protected
     span of a kind of its own is a plain protected one so: its kind is stated of the operands it was bound
     over, which a widened body reads no more (row 15982: rebuilt bare, its kind raised)."""
-    if isinstance(kind, Protected):
-        return Protected()
-    return KernelGlue() if isinstance(kind, KernelGlue) else kind
+    return Protected() if isinstance(kind, Protected) else kind
 
 
 @dataclasses.dataclass(frozen=True)
@@ -182,8 +143,7 @@ class Quantized:
     the compute dtype, `precision.rounded_operand`'s, rounded where the quantization reads them); its scales
     written in the tcgen05 tile order a template product reads (`formats.scales_tiled`) where `tiled`.
     With `slices`, the indices of the successive residual quantizations each block stores, in order.
-    A fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
-    inlined, it lowers to its body."""
+    Inlined, it lowers to its body."""
     format: str
     block: int
     transposed: bool
@@ -206,40 +166,6 @@ alone, the one route whose rule reads the surrogate's own value."""
 marked_call_p = create_call_primitive("marked_call")
 """A marked span: a call of its body's jaxpr (`call_jaxpr`) under its `kind`, whose JVP, linearization,
 transpose, batching, partial evaluation, checkpointing and dead-code elimination are JAX's call primitive's,
-each a marked call of the same kind (a declared launch's kind told the results it keeps, `_dropped`);
-lowered by inlining its body, so it costs nothing compiled, inside a Pallas kernel's body too (Dew's JAX
-build lowers a call primitive there as its body)."""
+each a marked call of the same kind; lowered by inlining its body, so it costs nothing compiled, inside a
+Pallas kernel's body too (Dew's JAX build lowers a call primitive there as its body)."""
 
-_calls_dropped = partial_eval.dce_rules[marked_call_p]
-
-
-def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
-    """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
-    the places among its function's results of those it still returns (`KernelGlue.kept`) and among the
-    arrays it was bound over of those it still reads (`KernelGlue.read`). A declared kind on a call of other
-    results than it counts is a transformation's of its span (a JVP's, a partial evaluation's pieces, which
-    JAX binds under the same kind), whose call states no statement: undeclared; one on a call of other
-    operands than it counts keeps its places as they were, which no longer name its operands' (a reader
-    takes its span only where they do)."""
-    used_inputs, cleaned = _calls_dropped(used_outputs, live_inputs, equation)
-    if cleaned is None:
-        return used_inputs, cleaned
-    kind = equation.params["kind"]
-    if (isinstance(kind, KernelGlue) and kind.declared is not None
-            and not (all(used_outputs) and all(used_inputs))):
-        params = dict(cleaned.params)
-        places = range(len(used_outputs)) if kind.kept is None else kind.kept
-        if len(places) != len(used_outputs):
-            params["kind"] = undeclared(kind)
-        else:
-            given = range(len(used_inputs)) if kind.read is None else kind.read
-            params["kind"] = dataclasses.replace(
-                kind, kept=kind.kept if all(used_outputs) else tuple(
-                    place for place, used in zip(places, used_outputs, strict=True) if used),
-                read=kind.read if all(used_inputs) or len(given) != len(used_inputs) else tuple(
-                    place for place, used in zip(given, used_inputs, strict=True) if used))
-        cleaned = cleaned.replace(params=params)
-    return used_inputs, cleaned
-
-
-partial_eval.dce_rules[marked_call_p] = _dropped

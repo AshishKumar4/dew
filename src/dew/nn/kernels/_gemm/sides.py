@@ -72,7 +72,7 @@ def split(sides: tuple[Side, ...], hook: str,
     return tuple(arrays), tuple(axes_of)
 
 
-def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tuple:
+def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array | None, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
     value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), a `whole` axis
     as the tuple of its entries its hook takes (`axes.entries`), a block of the depth
@@ -160,20 +160,13 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
 
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import tuning
-    from dew.nn.kernels._gemm.hooks import (
-        ColumnLocal,
-        Formed,
-        Parted,
-        Residualized,
-        StatedEpilogue,
-        StatedPrologue,
-    )
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, Formed, Parted, Residualized, StatedEpilogue
 
     if fn is None or isinstance(fn, Parted | Formed | Residualized | tuning.Prepared):
         return fn, arrays, axes_of
     if isinstance(fn, ColumnLocal):
         inner = fn.hook
-    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+    elif isinstance(fn, StatedEpilogue):
         inner = fn.fn
     else:
         inner = fn
@@ -191,7 +184,7 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
         extra_axes.append(side_axes)
     if isinstance(fn, ColumnLocal):
         wrapped: Callable = dataclasses.replace(fn, hook=lifted.fn)
-    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+    elif isinstance(fn, StatedEpilogue):
         wrapped = dataclasses.replace(fn, fn=lifted.fn)
     else:
         wrapped = lifted.fn
@@ -271,7 +264,7 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     """A kernel gradient's `epilogue` over its whole gradient `sums` (`[groups, depth, width]`) as a launch
     runs it a tile at a time: each group's matrix one tile, its group axis mapped apart (`jax.vmap`), never
     merged with its depth, which a mesh may split (`P(None, 'tensor', None)`), and each of its side operands
-    (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`gradient_tile`: a tile, a row's
+    (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`tile_dims`: a tile, a row's
     value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735).
     Each side placed on the dimensions it spans as the sums are on an Explicit mesh, so the hook reads them
     alike: a column's scale split on another axis than the sums' columns (row 18017)."""
@@ -294,16 +287,9 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     return jax.vmap(epilogue)(sums, *laid)
 
 
-def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
-    """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
-    gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
-    or a column's a column (row 17735)."""
-    return gradient_side(axes).tile_shape(tile)
-
-
 def tile_dims(axes: tuple) -> tuple[int, ...]:
     """The dimensions of its tile a kernel gradient's epilogue side on `axes` spans as every launch and XLA's
-    program hand it (`gradient_tile`): both, a row's value its rows', or a column's its columns'."""
+    program hand it: both, a row's value its rows', or a column's its columns' (row 17735)."""
     rowed, columned = _held(axes)
     return (0, 1) if rowed and columned else (0,) if rowed else (1,)
 

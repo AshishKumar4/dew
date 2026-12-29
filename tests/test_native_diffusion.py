@@ -54,10 +54,10 @@ def run_checks(*checks: tuple[object, ...]) -> None:
 
 PIPELINES = {
     "sd": ("sd1", (("sd", "--streamed"), ("sd", "--grids"))),
-    "xl": (None, (("xl", "--streamed"), ("xl", "--case", "negative-policy"))),
+    "xl": (None, (("xl", "--streamed"), ("xl", "--case", "negative-policy"), ("xl-inpaint",))),
     "safety": (None, (("safety", "--streamed"),)),
     "sd-image": ("sd2", (("img2img",), ("inpaint",))),
-    "xl-image": ("sdxl-inpaint", (("xl-img2img",), ("xl-inpaint",))),
+    "xl-image": ("sdxl-inpaint", (("xl-img2img",),)),
     "refiner": ("refiner", (("refiner",),)),
 }
 """The multilevel UNet geometry, where given, and pipeline checks sharing each worker."""

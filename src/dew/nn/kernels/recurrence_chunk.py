@@ -521,8 +521,8 @@ def _shaped(*arrays) -> tuple:
 def _ported_case(hooks: recurrence.Hooks, shaped: tuple, options: dict, product: str) -> "PortCase":
     """`_on_kernels`' call's case for `product` (`port_case`), from its operands' shapes `shaped` (`_shaped`:
     `(query, key, value, g, beta, state, starts, reads)`) and its `options`."""
-    query, key, value, g, beta, state, starts, reads = shaped
-    return port_case(query, key, value, g, beta, state, starts, product=product, delta=hooks.delta,
+    query, key, value, g, _, state, starts, reads = shaped
+    return port_case(query, key, value, g, state, starts, product=product, delta=hooks.delta,
                      decayed=hooks.decay != 'none', turns=hooks.turns, reads=reads, erase=hooks.erase,
                      state_read=_read_state(hooks), own=hooks.own_weight, **options)
 
@@ -956,7 +956,7 @@ calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms
 update."""
 
 
-def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
+def port_case(query, key, value, g, state=None, starts=None, *, max_segments: int | None = None,
               wide: bool = False, product: str = 'forward', delta: bool = True, decayed: bool = True,
               forked: Forked | None = None, readout: bool = True, apart: int = 0, turns: int = 0,
               transition: bool = False, reads=None, erase: str = 'tied',
@@ -1171,17 +1171,17 @@ def transferred(query, key, value, g, beta, starts=None, *,
     return transfer
 
 
-def _layer_case(query, key, value, g, beta, *, groups: int | None = None) -> PortCase:
+def _layer_case(query, key, value, g, *, groups: int | None = None) -> PortCase:
     """The delta rule's forward as the layer runs it. Given `groups`, the operands
     are a server's pieces `[A, W, ...]` in lanes (`dew.nn.lanes`), and the call the one that walks them: a
     group's in its one row, as many documents as lanes, each entering a memory of a table and leaving its own
     (`Chunk.leaves`)."""
     varying = not isinstance(value, jax.ShapeDtypeStruct) and bool(jax.typeof(value).mat.varying)
     if groups is None:
-        return port_case(query, key, value, g, beta, varying=varying)
+        return port_case(query, key, value, g, varying=varying)
     count, width = value.shape[0] // groups, value.shape[1]
     operands = (jax.ShapeDtypeStruct((groups, count * width, *x.shape[2:]), x.dtype)
-                for x in (query, key, value, g, beta))
+                for x in (query, key, value, g))
     memories = (groups, count, value.shape[2], key.shape[-1], value.shape[-1])
     state = jax.ShapeDtypeStruct(memories, at_least_fp32(value.dtype))
     slots = jax.ShapeDtypeStruct((groups, count), jnp.int32)
@@ -1190,11 +1190,11 @@ def _layer_case(query, key, value, g, beta, *, groups: int | None = None) -> Por
     return port_case(*operands, state=state, forked=forked, varying=varying)
 
 
-def kernel_routed(query, key, value, g, beta, *, groups: int | None = None) -> bool:
+def kernel_routed(query, key, value, g, *, groups: int | None = None) -> bool:
     """Whether the delta rule's selector gives a layer's call over these operands a kernel (`_layer_case`),
     unreported: the call reports its own. What a layer rounds its operands for, the projections' dtype for a
     kernel, as fla's layer hands them over, the wide one for the portable math."""
-    return selected(GATED_DELTA, _layer_case(query, key, value, g, beta, groups=groups)).name != 'xla'
+    return selected(GATED_DELTA, _layer_case(query, key, value, g, groups=groups)).name != 'xla'
 
 
 def lanes_walked(dtype: jnp.dtype, keys: tuple[int, int], values: tuple[int, int], *, per_key: bool) -> bool:
@@ -1204,9 +1204,8 @@ def lanes_walked(dtype: jnp.dtype, keys: tuple[int, int], values: tuple[int, int
     forms select that does not (`LEAVES`, `PORT_FORKED`) keeps each piece a row of its own."""
     pieces = (2, recurrence.CHUNK_SIZE)
     query, value = (jax.ShapeDtypeStruct((*pieces, *heads), dtype) for heads in (keys, values))
-    gate = jax.ShapeDtypeStruct((*pieces, values[0]), at_least_fp32(dtype))
-    decay = jax.ShapeDtypeStruct((*pieces, *keys), gate.dtype) if per_key else gate
-    apart, laned = (_layer_case(query, query, value, decay, gate, groups=groups) for groups in (None, 1))
+    decay = jax.ShapeDtypeStruct((*pieces, *(keys if per_key else values[:1])), at_least_fp32(dtype))
+    apart, laned = (_layer_case(query, query, value, decay, groups=groups) for groups in (None, 1))
     return selected(GATED_DELTA, apart).refused(laned) is None
 
 
@@ -1253,7 +1252,7 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     """
     if state is not None and state.ndim == 5:
         # A forked call's table (`Chunk.loads`) handed here, refused as the selector refuses the call.
-        raise KernelRefused(GATED_DELTA.choice, 'fla', PORT_FORKED, iter(()))
+        raise KernelRefused(GATED_DELTA.choice, 'fla', PORT_FORKED)
     dtype = jnp.result_type(query, key, value)
     query, key, value, beta = (x.astype(dtype) for x in (query, key, value, beta))
     g = g.astype(jnp.float32)
@@ -1525,7 +1524,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     wide_read = not narrow or hooks.skip
 
     def product_kernel(product: str) -> str:
-        return scan_kernel(query, key, value, g, beta, state, starts, chunk_size=chunk_size,
+        return scan_kernel(query, key, value, g, state, starts, chunk_size=chunk_size,
                            max_segments=max_segments, product=product, wide=wide_read, forked=forked)
 
     def run(kernel, query, key, value, g, beta, rate, skip, state, starts, firsts, *walked):
@@ -1679,7 +1678,7 @@ def rwkv6(hooks: recurrence.Hooks) -> bool:
             and not (hooks.delta or hooks.write_gate or hooks.gates or hooks.rated))
 
 
-def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_size: int,
+def scan_kernel(query, key, value, g, state=None, starts=None, *, chunk_size: int,
                 max_segments: int | None = None, product: str = 'forward', wide: bool = True,
                 forked: Forked | None = None, report: bool = True) -> str:
     """The kernel the scan's selector (`SCAN`) gives a rated scan over these operands (`_rated_scan`'s:
