@@ -261,6 +261,38 @@ class _Spelled:
     held: str | _Mode
 
 
+def test_a_factorys_scalar_argument_reads_as_the_member_its_parameter_declares():
+    """A record of a factory function reads each scalar argument as its parameter's annotation reads it, as a
+    field's own does: a union of data and an enum, the enum's member by its value; an enum or a duration
+    declared alone, optional or not, the member (row 21204: a function's text was passed as written but where
+    it declared a duration, `"fast"` handed to a `Mapping[str, JSON] | Mode` parameter as the text). A union
+    of two members either text spells keeps it as written."""
+    from dew.registry import from_record
+
+    made = {"_moded_by": (_Moded, "fast", _Mode.FAST), "_mode_by": (_Moded, "fast", _Mode.FAST),
+            "_timed_by": (_Timed, "0:05:00", datetime.timedelta(minutes=5)),
+            "_spelled_by": (_Spelled, "fast", "fast")}
+    for factory, (built, argument, held) in made.items():
+        record = {"class": f"{__name__}:{factory}", "fields": {"held": argument}}
+        assert from_record(built, record) == built(held), (factory, from_record(built, record))
+
+
+def _moded_by(held: Mapping[str, JSON] | _Mode) -> _Moded:
+    return _Moded(held)
+
+
+def _mode_by(held: _Mode | None = None) -> _Moded:
+    return _Moded(held)
+
+
+def _timed_by(held: datetime.timedelta) -> _Timed:
+    return _Timed(held)
+
+
+def _spelled_by(held: str | _Mode) -> _Spelled:
+    return _Spelled(held)
+
+
 def _logits(model):
     """`model`'s logits over a `ModelInputs` from its variables, compiled whole: applied op by op, each of a
     multimodal forward's operations compiled on its own, about 1,400 of them (row 8943)."""
