@@ -69,18 +69,11 @@ def _answered(op: str, token, path: tuple | None):
     return qwix_pallas.get_rule_at(op, path)
 
 
-def held_rules() -> HeldRules | None:
+def held_rules() -> HeldRules:
     """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`): what a
     declared derivative's call holds for its rule, which JAX may trace past Qwix's interception or within
-    another provider's module (`dew._cache.QWIX_RULES`); none within its providers' own handlers, where
-    their interception answers no query (`qwix.pallas.active_rules` is none), so a rule JAX traces once the
-    handler returns reads its rules where it runs."""
+    another provider's module (`dew._cache.QWIX_RULES`)."""
     token = interception_token()
-    if token is not None and _rules_held(token) is None:
-        from qwix import pallas as qwix_pallas
-
-        if not qwix_pallas.active_rules():
-            return None
     path = _path(token)
     rules = tuple((op, _answered(op, token, path)) for op in _RULED)
     return HeldRules(_facts.stated(rules), rules)
