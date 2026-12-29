@@ -866,7 +866,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
             end = walk.last if pick is None else jax.tree.map(lambda held: held[0], walk.estimates)
             # Halfway from the first pass's point (its lanes at zero) to the chosen one, lanes and total too.
             bank = jax.tree.map(lambda first, chosen: first + 0.5 * (chosen - first), walk.first, end)
-            predicted = query(site, walk.anchor, bank, time)
+            predicted = query(site, walk.anchor, bank, time, walk.store)
             assert isinstance(predicted, MemoryBank) and isinstance(end, MemoryBank)
             error = np.asarray(predicted.point, np.float64) - np.asarray(end.point, np.float64)
             expected += np.sum(np.square(error))
