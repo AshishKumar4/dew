@@ -1089,12 +1089,15 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
         assert runs.sharding.is_equivalent_to(split, runs.ndim)
 
 
-def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory():
+@pytest.mark.parametrize("widest", [128, 40], ids=["tiles", "less than a tile"])
+def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(widest):
     """A decode step's ranking of nine queries a row over 321 windows, its kernels interpreted on this CPU for
     an H100 (`generation.assumed(..., interpreted=True)`) and no server's workspace: its passes are sized by
     the assumed GPU's own memory (`qsa._planned`, `qsa._workspace`), so where it states room for passes of
-    128 windows at most the program ranks the table in passes no wider, and computes, on this CPU, the
-    slots its run on the GPU's whole memory does, bit for bit."""
+    128 windows at most the program ranks the table in passes no wider, and so where it states room for 40,
+    fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
+    tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory
+    does, bit for bit."""
     from jax.core import ShapedArray
 
     from dew.nn import programs, qsa
@@ -1116,18 +1119,46 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory():
         return indexer.apply(variables, q, b, None, s, p, method=lambda m, *a: decode_slots(spec, *a, m))
 
     own = sum(leaf.size * leaf.dtype.itemsize for leaf in (query, blocks, start, place))
-    room = own + qsa._pass_scratch(query, blocks, 128, kept, observing=False)
+    room = own + qsa._pass_scratch(query, blocks, widest, kept, observing=False)
     narrow = generation.gpu_target("sm90").replace(memory=room)
     with generation.assumed(narrow, interpreted=True):
         program = jax.make_jaxpr(ranked)(query, blocks, start, place)
         passes = ranked(query, blocks, start, place)
     widths = {aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
               if isinstance(aval := var.aval, ShapedArray) and aval.ndim == 3 and aval.shape[:2] == (2, 9)}
-    assert widths and max(widths) <= 128 + kept, widths
+    assert widths and max(widths) <= widest + kept, widths
     with generation.assumed(generation.gpu_target("sm90"), interpreted=True):
         whole = ranked(query, blocks, start, place)
     for got, want in zip(passes, whole, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
+def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_traced_past_an_unpriced_one(
+        monkeypatch, priced):
+    """A chunked ranking over 384 windows within room for passes of 200 (`qsa._chunk_width`): where each pass
+    is priced (`launches.mixed_seconds`, here a launch and a scores tile apiece), two passes of 192, whole
+    tiles of the scores launch (`qsa.RANK_TILE`), for less than two of the room's own 200, though narrower;
+    where a pass's price is none (Rime's planner prices no scores launch yet), no other width is traced past
+    the first, and the room's widest runs."""
+    from dew.nn import qsa
+    from dew.nn.kernels import launches
+    from dew.nn.qsa import QSA, QSAIndexer
+
+    asked = []
+
+    def mixed(question, function, *operands):
+        asked.append(question[1])
+        return launches.Mixed(0.5 + -(-question[1] // qsa.RANK_TILE) if priced else None)
+
+    monkeypatch.setattr(launches, "mixed_seconds", mixed)
+    spec = QSA(2, 16, 16 * 4, 4)
+    places = jax.ShapeDtypeStruct((1, 9), jnp.int32)
+    operands = (jax.ShapeDtypeStruct((1, 9, 2, 16), jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, 384, 16), jnp.bfloat16), None, places, places)
+    chosen = qsa._chunk_width(spec, QSAIndexer(spec, dtype=jnp.bfloat16), operands, total=384,
+                              observing=False, widest=200)
+    assert (chosen, asked) == ((192, [200, 192, 128, 64]) if priced else (200, [200]))
 
 
 @pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])

@@ -336,6 +336,8 @@ class Server:
         with self.programs.context():
             self._hold_layout(model, variables)
             model, shapes = self.programs.fitted(model, variables)
+        # Every step traced under the room `fitted` sized, which `Programs.context` binds as it is entered.
+        with self.programs.context():
             self.model = model
             held = {leaf_name(path) for path, _ in
                     jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}

@@ -328,7 +328,9 @@ class Programs:
         ledgers held to it (`PagedRows.held_to`); as it is where the caller named the pool's pages. A pool
         sized by its rows alone asked for 77 GB beside an 8B decoder's weights on an 80 GB GPU, at 256 rows
         of 2,048 slots (row 20303). Its steps' room (`workspace`) is what its devices hold as stated less
-        `weights` and all the state at the pool's pages (`steps_room`), the least of every process's."""
+        `weights` and all the state at the pool's pages (`steps_room`), the least of every process's; a mesh
+        its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less its copy of the
+        weights."""
         rows, shapes = self.rows, self.shapes(model, weights)
         rows.check(shapes.decoder)
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
@@ -365,6 +367,11 @@ class Programs:
         _, said = self.agreed("a server's steps' room", lambda: steps_room(
             devices, capacity=capacity, state=(weights, placed, kept)), int)
         self.workspace = min(said)
+        if (apart := self.apart) is not None:
+            # A mesh its prompts prefill on holds its copy of the weights alone between its calls: its room.
+            _, said = self.agreed("a server's prefill room", lambda: steps_room(
+                list(apart.whole.addressable_devices), capacity=capacity, state=apart.variables), int)
+            apart.workspace = min(said)
         return model, shapes
 
     def made(self, model: nn.Module, shapes: Slots, weights: Variables) -> PoolPrograms:

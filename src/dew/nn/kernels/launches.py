@@ -6,6 +6,7 @@ import dataclasses
 import functools
 import threading
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 from jax._src import config as jax_config, core as jax_core
@@ -170,29 +171,40 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
                                within=(kernel_names.pricing,))
 
 
-def mixed_seconds(asked, function: Callable, *operands) -> float | None:
+class Mixed(NamedTuple):
+    """A computation's price on the GPU a call is chosen for (`mixed_seconds`): its `seconds`, None where it
+    has none; and, where Rime's planner declined its launches, why (`declined`), which the same computation
+    at other shapes may not meet, where an unpriced one's kinds of launch and work go unpriced at every
+    shape."""
+
+    seconds: float | None
+    declined: str | None = None
+
+
+def mixed_seconds(asked, function: Callable, *operands) -> Mixed:
     """`function`'s seconds at `operands` on the GPU a call is chosen for, as its routes trace it: its Rime
     launches as Rime's planner quotes them (`composites.quote`, `asked` its key), the XLA work around them as
-    Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); None where no GPU is targeted, a
-    launch is declined or unpriced, or any XLA work is. What a caller weighing ways to run one computation
-    (a ranking's pass widths, `dew.nn.qsa`) reads of each."""
+    Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); none where no GPU is targeted,
+    Rime's planner states no price for a launch (it prices its GEMMs' alone) or declines one, or XLA's work
+    is unpriced. What a caller weighing ways to run one computation (a ranking's pass widths, `dew.nn.qsa`)
+    reads of each."""
     from dew._rime import composites, pricing, rows_dispatch
 
     sm = rows_dispatch.target_sm()
     if sm is None:
-        return None
+        return Mixed(None)
     target = generation.gpu_target()
     flat = pricing.flattened_live(priced_trace(function, *operands).jaxpr, _opened_for_pricing)
     if flat is None:
-        return None
+        return Mixed(None)
     launched = 0.0
     if any(programs.is_rime_composite(equation) for equation in flat.eqns):
         quoted = composites.quote(sm, asked, function, *operands)
         if quoted.reason is not None or quoted.seconds is None:
-            return None
+            return Mixed(None, quoted.reason)
         launched = quoted.seconds
     around = pricing.segments_priced(flat, target, _opened_for_pricing, programs.is_rime_composite)
-    return None if around is None else launched + around[0]
+    return Mixed(None if around is None else launched + around[0])
 
 
 def _opened_for_pricing(equation: jax_core.JaxprEqn):
