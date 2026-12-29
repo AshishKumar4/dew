@@ -578,33 +578,42 @@ def _pass_scratch(query: jax.Array, blocks: jax.Array | PagedEntries, width: int
 
 def _widest_pass(query: jax.Array, blocks: jax.Array | PagedEntries, kept: int, observing: bool, own: int,
                  total: int) -> int:
-    """The most windows, at most `total`, a ranking pass may score on a shard within the room it is admitted:
-    its scratch (`_pass_scratch`, priced as the program that runs it forms its scores: `least` beside its
-    winners alone, `stride` more each window) within its caller's admitted workspace (`dew._cache.WORKSPACE`,
-    a server's steps' room), else, on its own, beside its operands' `own` bytes on its device
-    (`_passes_held`, asked as on the GPU a ranking is planned for, `_planned`); 0 where its winners alone pass
-    it."""
-    from dew import _cache
-
+    """The most windows, at most `total`, a ranking pass may score on a shard within the room it is admitted
+    (`_passes_held`): its scratch priced as the program that runs it forms its scores (`_pass_scratch`:
+    `least` beside its winners alone, `stride` more each window), beside its operands' `own` bytes."""
     least = _pass_scratch(query, blocks, 0, kept, observing)
     stride = _pass_scratch(query, blocks, 1, kept, observing) - least
-    if (held := _cache.WORKSPACE.value) is not None:
-        return max(0, min(total, (held - least) // stride))
-    with _planned():
-        return _passes_held(own + least, stride, total)
+    return _passes_held(own, least, stride, total)
 
 
-@_facts.traced_fact
-def _passes_held(base: int, stride: int, total: int) -> int:
-    """The most windows, at most `total`, a ranking pass may score where its device holds `base` bytes beside
-    them and `stride` more each (`generation.device_memory`: the assumed GPU's where one is assumed); 0 where
-    it holds not even `base`, `total` where no device states its memory. A fact of that count, the device's
-    bytes read once and held by no trace: a host whose hypervisor adds and takes memory states another
-    figure at each start, which moves no count the table's width bounds."""
+def _admitted_workspace():
+    """The scope a ranking's pass count answers in (`_passes_held`): its caller's admitted workspace
+    (`dew._cache.WORKSPACE`) read whole, so a recording opened around an admitting block holds none of the
+    block's answers, as the context's own setting keeps its reads (`FactContext`)."""
+    from dew import _cache
+
+    return _cache.WORKSPACE.context.value
+
+
+@_facts.scoped_fact(_admitted_workspace)
+def _passes_held(own: int, least: int, stride: int, total: int) -> int:
+    """The most windows, at most `total`, a ranking pass may score within its room, `least` bytes beside its
+    winners alone and `stride` more each window: within its caller's admitted workspace
+    (`dew._cache.WORKSPACE`, a server's steps' room), else, on its own, beside its operands' `own` bytes on
+    its device (`generation.device_memory`, asked as on the GPU a ranking is planned for, `_planned`); 0
+    where its winners alone pass it, `total` where no device states its memory. A fact of that count alone,
+    its room's bytes read detached from every recording: a host whose memory moves states another figure at
+    each start (a CPU server's workspace among them), which moves no count the table's width bounds."""
+    from dew import _cache
     from dew.nn.kernels import generation
 
-    memory = generation.device_memory()
-    return total if memory is None else max(0, min(total, (memory - base) // stride))
+    with _facts.detached():
+        room = _cache.WORKSPACE.value
+        if room is None:
+            with _planned():
+                memory = generation.device_memory()
+            room = None if memory is None else memory - own
+    return total if room is None else max(0, min(total, (room - least) // stride))
 
 
 @contextlib.contextmanager

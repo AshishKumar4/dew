@@ -1134,6 +1134,43 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+def test_a_rankings_trace_holds_on_the_width_its_workspace_admits_never_its_bytes():
+    """A decode step's ranking of nine queries a row over 321 windows traced within a server's admitted
+    workspace (`dew._cache.WORKSPACE`) of room for passes of 100 windows: what its trace holds on is the
+    width the workspace admits (`qsa._passes_held`), never the workspace's bytes, so it holds under another
+    start's workspace a byte larger, admitting the same width, and no longer under one admitting 64."""
+    from dew import _cache, _facts
+    from dew.nn import qsa
+    from dew.nn.qsa import QSA, QSAIndexer, decode_slots
+
+    per, kept, heads, width, total = 4, 16, 2, 16, 321
+    spec = QSA(heads, width, kept * per, per)
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(21021)
+    blocks = jnp.asarray(rng.normal(size=(2, total, width)), jnp.bfloat16)
+    query = jnp.asarray(rng.normal(size=(2, 9, heads, width)), jnp.bfloat16)
+    place = jnp.asarray(np.tile([[300 * per + 1], [210 * per + 2]], (1, 9)) - np.arange(9) * per, jnp.int32)
+    start = jnp.zeros_like(place)
+    variables = indexer.init(jax.random.key(0), jnp.zeros((1, 1, width), jnp.bfloat16),
+                             method=lambda m, x: m.pooled(m(x)[1]))
+
+    def ranked(q, b, s, p):
+        return indexer.apply(variables, q, b, None, s, p, method=lambda m, *a: decode_slots(spec, *a, m))
+
+    def room(windows: int) -> int:
+        return qsa._pass_scratch(query, blocks, windows, kept, observing=False)
+
+    with _cache.WORKSPACE(room(100)), _facts.recording() as reads:
+        jax.make_jaxpr(ranked)(query, blocks, start, place)
+    held = _facts.of(qsa._passes_held, reads)
+    assert [answer for _, answer in held.values()] == [100], held
+    assert not [key for key in _facts.of(_cache.context_value, reads) if _cache.WORKSPACE.label in str(key)]
+    with _cache.WORKSPACE(room(100) + 1):
+        assert _facts.still(reads)
+    with _cache.WORKSPACE(room(64)):
+        assert not _facts.still(reads)
+
+
 @pytest.mark.parametrize("way", ["priced", "unpriced", "declined at its widest"])
 def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_past_an_unpriced_one(way):
     """A chunked ranking over 384 windows within room for passes of 200 (`qsa._cheapest_width` of the widths
