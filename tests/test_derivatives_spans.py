@@ -138,19 +138,27 @@ def _ruled(x, body: str):
     return x * (2.0 if attention_quantized.owner() is None else 3.0)
 
 
-def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
+@pytest.mark.parametrize("suspended", [False, True], ids=["read in the span", "within a suspended dispatch"])
+def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces, suspended):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
     reads the rule through its fact, None for the plain one (`dew.nn.qwix_rules.qwix_rule`), so it holds a
-    program for each answer, the selected sibling's never the plain one's, each taken again."""
+    program for each answer, the selected sibling's never the plain one's, each taken again; and so where it
+    reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`, as a quantized
+    attention's launch runs), the rules at that boundary read through their fact in the span's own scope
+    before they are held within (`dew.nn.qwix_rules.held_rules`)."""
     pytest.importorskip("qwix")
     from flax import linen as nn
 
+    from dew import _cache
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
     from dew.quantization import Quantization
 
-    span = derivatives.marked(Algebra(), lambda x: _ruled(x, "body"))
+    def body(x):
+        return _ruled(x, "body")
+
+    span = derivatives.marked(Algebra(), (lambda x: _cache.unintercepted(body)(x)) if suspended else body)
 
     class Sibling(nn.Module):
         @nn.compact
