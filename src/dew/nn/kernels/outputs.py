@@ -3,7 +3,7 @@ dimensions each descends from are both derived from, so a template cannot state 
 shapes it emits, and a buffer its kernel defines reads which operand axes it scales with
 (`dew.training.live_buffers.Assignment.live`'s `dims`, through its custom call's `OUTPUT_DIMS`). A dimension
 is a product of operand axes and constant sizes (`axis`, `Dim.__mul__`), divided or padded by a constant
-(`Dim.__floordiv__`, `Dim.ceil_div`, `Dim.padded`): a packed row of a batch's sequences is the product of
+(`Dim.__floordiv__`, `Dim.padded`): a packed row of a batch's sequences is the product of
 their axes, a chunk count its sequence's axis over the chunk. An output stated as a plain
 `jax.ShapeDtypeStruct` states none (unknown)."""
 
@@ -29,12 +29,11 @@ whose rows no operand carries), null for an output stated with none (its dimensi
 @dataclasses.dataclass(frozen=True, eq=False)
 class Dim:
     """An output dimension: the product of its `axes` (each an operand and one of its axes) and `constant`,
-    divided by `divisor` (rounded up where `ceil`) and rounded up to a multiple of `multiple`."""
+    divided by `divisor` and rounded up to a multiple of `multiple`."""
 
     axes: tuple[tuple[jax.Array, int], ...]
     constant: int = 1
     divisor: int = 1
-    ceil: bool = False
     multiple: int = 1
     stated: int | None = None
     opaque: bool = False
@@ -45,8 +44,7 @@ class Dim:
         if self.stated is not None:
             return self.stated
         product = self.constant * math.prod(operand.shape[index] for operand, index in self.axes)
-        quotient = -(-product // self.divisor) if self.ceil else product // self.divisor
-        return whole(quotient, self.multiple)
+        return whole(product // self.divisor, self.multiple)
 
     def __mul__(self, other: Dim | int) -> Dim:
         if self.opaque or (isinstance(other, Dim) and other.opaque):
@@ -62,11 +60,9 @@ class Dim:
     __rmul__ = __mul__
 
     def __floordiv__(self, divisor: int) -> Dim:
-        return self._divided(divisor, ceil=False)
-
-    def ceil_div(self, divisor: int) -> Dim:
-        """It over `divisor`, rounded up (a tile count over a ragged edge)."""
-        return self._divided(divisor, ceil=True)
+        if self.divisor != 1 or self.multiple != 1:
+            raise ValueError("a dimension is divided once, before it is padded")
+        return dataclasses.replace(self, divisor=divisor)
 
     def sized(self, size: int) -> Dim:
         """It at `size`, which its launch computes of its axes otherwise than a product, a quotient or a
@@ -79,11 +75,6 @@ class Dim:
         if self.multiple != 1:
             raise ValueError("a dimension is padded once")
         return dataclasses.replace(self, multiple=multiple)
-
-    def _divided(self, divisor: int, *, ceil: bool) -> Dim:
-        if self.divisor != 1 or self.multiple != 1:
-            raise ValueError("a dimension is divided once, before it is padded")
-        return dataclasses.replace(self, divisor=divisor, ceil=ceil)
 
 
 def opaque(size: int) -> Dim:

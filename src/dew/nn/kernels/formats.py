@@ -83,16 +83,6 @@ class WindowLayout:
         """The uint32 words a group holds a column: its bytes' then its nibbles' (one block)."""
         return self.byte_words + self.block_words
 
-    @property
-    def weight_bytes(self) -> float:
-        """The bytes a weight costs, its group's words and meta over its depths."""
-        return 4 * (self.words + self.meta_words) / self.group
-
-    @property
-    def base_half(self) -> int:
-        """The 16-bit half of a group's meta (`Bf16Window.meta_halves`) its base is."""
-        return 2 * self.base_word
-
     def byte_depth(self, group, word, code):
         """The depth the byte plane gives word `word`'s byte `code` (`0..3`) of its `byte_block`-deep
         `group`: each byte's sixteen-depth slice holds the group's words in order, as a stage decode reads
@@ -1535,15 +1525,6 @@ class Bf16Window(_Packed):
         """Words and exponent metadata both travel with their column."""
         planes = column_axes(axes)
         return {"words": planes, "meta": planes}
-
-    @property
-    def meta_halves(self) -> jax.Array:
-        """Its meta words as their 16-bit halves, low half first (`[..., width, depth // 16]` uint16: a
-        group's base, a zero, its four escapes' bits and two zeros), the stream a stage decode reads beside
-        its words, a 256-deep step's a 32-byte row (`packed.weight_format('window')`)."""
-        meta = jnp.asarray(self.meta, jnp.uint32)
-        halves = jnp.stack([meta & 0xFFFF, meta >> 16], axis=-1).astype(jnp.uint16)
-        return halves.reshape(*meta.shape[:-1], 2 * meta.shape[-1])
 
     def columns(self, spans: Sequence[tuple[int, int]]) -> "Bf16Window":
         """Its output columns in `spans` (`[start, end)` each, side by side) as a window of their own: each

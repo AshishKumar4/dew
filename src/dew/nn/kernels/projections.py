@@ -1442,8 +1442,8 @@ _mx_projection = bind(
     Realization(_mx_value, kind=Surrogate()))
 
 
-def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret, rounded=None,
-                          kept=False, held: _Holds | None = None, *, dense: bool = False) -> _ChainValue:
+def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, rounded=None, kept=False,
+                          held: _Holds | None = None, *, dense: bool = False) -> _ChainValue:
     """`_scaled_chain_value` of a gated expert MLP's groups (`recipe_chain`'s `group_sizes`), whose
     up epilogue would store the hidden activation's scales transposed from each group's first row, which a
     dense call's stores take alone: the gate's and up's products one product of their matrices side by side
@@ -1502,8 +1502,8 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
 
     dense = not grouped
     if grouped or kept:
-        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
-                                     rounded, kept, held, dense=dense)
+        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, rounded, kept,
+                                     held, dense=dense)
     nv = recipe == "nvfp4"
     code = jnp.float4_e2m1fn if nv else jnp.float8_e4m3fn
     raw = x.codes if isinstance(x, MxFp8) else x

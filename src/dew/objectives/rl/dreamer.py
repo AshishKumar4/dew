@@ -442,8 +442,8 @@ def _shifted(stoch: jax.Array) -> jax.Array:
     return jnp.concatenate([jnp.zeros_like(stoch[:, :1]), stoch[:, :-1]], 1)
 
 
-def lambda_return(last: jax.Array, term: jax.Array, reward: jax.Array, value: jax.Array, boot: jax.Array,
-                  discount: float, lam: float) -> jax.Array:
+def lambda_return(last: jax.Array, term: jax.Array, reward: jax.Array, boot: jax.Array, discount: float,
+                  lam: float) -> jax.Array:
     """The code's lambda-returns `[B, T - 1]` of sequences `[B, T]` (agent.py:482-490): from the last
     bootstrap backward, each step's reward plus the discounted blend of its bootstrap and the next
     return, cut where the episode ended (`last`) or terminated (`term`)."""
@@ -826,8 +826,8 @@ class DreamerV3Objective(ReleasesModel, Objective[Ratio, Variables]):
         slow_values = twohot_mean(slow.value(features), self.bins)
         weight = jax.lax.stop_gradient(jnp.cumprod(cont, 1))
         boot = slow_values if self.slow_targets else values
-        returns = jax.lax.stop_gradient(lambda_return(jnp.zeros_like(cont), 1 - cont, rewards, boot, boot,
-                                                      1.0, self.lam))
+        returns = jax.lax.stop_gradient(lambda_return(jnp.zeros_like(cont), 1 - cont, rewards, boot, 1.0,
+                                                      self.lam))
         return features, actions, weight, boot, slow_values, slow, returns
 
     def _return_bounds(self, held: Mapping[str, jax.Array], returns: jax.Array,
@@ -947,10 +947,9 @@ class DreamerV3Objective(ReleasesModel, Objective[Ratio, Variables]):
 
         # The critic toward the replay's own lambda-returns, bootstrapped by imagination's (agent.py:449-480).
         replay_logits = model.value(feature)
-        replay_values = twohot_mean(replay_logits, self.bins)
         replay_boot = returns[:, 0].reshape(rows, length)
-        replay_returns = jax.lax.stop_gradient(lambda_return(last, terminal, reward, replay_values,
-                                                             replay_boot, 1 - 1 / self.horizon, self.lam))
+        replay_returns = jax.lax.stop_gradient(lambda_return(last, terminal, reward, replay_boot,
+                                                             1 - 1 / self.horizon, self.lam))
         replay_slow = twohot_mean(slow.value(feature), self.bins)
         replay_targets = jnp.concatenate([replay_returns, jnp.zeros_like(replay_returns[:, -1:])], 1)
         replay_value = (twohot_loss(replay_logits, replay_targets, self.bins)

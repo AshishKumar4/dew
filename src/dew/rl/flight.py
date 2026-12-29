@@ -488,7 +488,7 @@ def started(racing: Racing, key: jax.Array, difficulty: jax.Array, ramp: jax.Arr
     clear = jnp.linalg.norm(pillars[:, :2] - position[:2], axis=-1) > pillars[:, 2] + racing.radius + 1.5
     course = dataclasses.replace(course, obstacles=pillars.at[:, 2].multiply(clear))
     body = drawn_body(racing.quadrotor, body_key, ramp)
-    flight = dataclasses.replace(hovering(racing.quadrotor, body, position, orientation), velocity=velocity)
+    flight = dataclasses.replace(hovering(body, position, orientation), velocity=velocity)
     shortest, longest = racing.delays
     hover = jnp.concatenate([(body.mass * GRAVITY)[None], jnp.zeros(3)])
     rate_limit = racing.rate_limit * (1 + ramp * racing.rate_spread

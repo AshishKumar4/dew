@@ -383,9 +383,8 @@ class Module:
     as its schema states one (`xla.HloModuleProto`'s fields): its name, its computations, each after those it
     calls, its entry computation's id and name, each scheduled computation's instructions by id in the order
     XLA's schedule runs them (`schedule`, by computation id: none for a module XLA did not schedule), which
-    entry parameters its outputs alias (`input_output_alias`, an `xla.HloInputOutputAliasProto`) and which
-    its caller donates (`buffer_donor`, an `xla.HloBufferDonorProto`); and the bindings' module it was read
-    from (`native`), which also holds the module's own frontend attributes."""
+    entry parameters its outputs alias (`input_output_alias`, an `xla.HloInputOutputAliasProto`); and the
+    bindings' module it was read from (`native`), which also holds the module's own frontend attributes."""
 
     name: str
     computations: tuple[Computation, ...]
@@ -393,7 +392,6 @@ class Module:
     entry_computation_name: str
     schedule: Mapping[int, tuple[int, ...]]
     input_output_alias: Any
-    buffer_donor: Any
     native: NativeModule
 
 
@@ -424,7 +422,7 @@ def walk(module: NativeModule | Module | bytes) -> Module:
         number for instruction in each.instructions for number in instruction.called_computation_ids))
     return Module(native.name, tuple(calls), entry.unique_id, entry.name, sequences,
                   message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto()),
-                  message_class("xla.HloBufferDonorProto").FromString(native.buffer_donor_proto()), native)
+                  native)
 
 
 def computations_held(module: NativeModule | Module | bytes) -> tuple[Computation, ...]:

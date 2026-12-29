@@ -533,9 +533,9 @@ def test_rimes_two_sources_rotate_each_ones_keys_at_its_own_angles():
 
     # The second source's tokens at places of their own, apart from the first's.
     first, second = jnp.arange(LENGTH), jnp.arange(LENGTH) + 5
-    query_hook = rotation_prologue(*rotary_freqs(second, 32, 10000.0, dtype=jnp.float32), 32, LENGTH)
+    query_hook = rotation_prologue(*rotary_freqs(second, 32, 10000.0, dtype=jnp.float32), LENGTH)
     key_hook = rotation_prologue(*rotary_freqs(jnp.concatenate([first, second]), 32, 10000.0,
-                                               dtype=jnp.float32), 32, 2 * LENGTH)
+                                               dtype=jnp.float32), 2 * LENGTH)
     hooks = {"query_prologue": query_hook, "key_prologue": key_hook}
     assert_as_exact(jax.jit(_pulled("rime", apart=True, **hooks)),
                     jax.jit(_pulled("rime", apart=False, **hooks)), _sourced,
