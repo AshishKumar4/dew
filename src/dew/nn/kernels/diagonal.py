@@ -226,10 +226,13 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
 
         def run(kernel, x, g, state, starts):
             if kernel != 'rime':
-                # The portable math on the plan's rows and channels, typed as the native map's results.
-                x, g, *documents = walked_as(plan, (x, along), (g, along),
-                                             *(() if starts is None else ((starts, along[:2]),)))
-                out, final = _diagonal_portable(x, g, state, documents[0] if documents else None, chunk_size)
+                # The portable math on the plan's rows and channels, its entering state among them, typed as
+                # the native map's results; a given state's final placed as it was given.
+                x, g, *rest = walked_as(plan, (x, along), (g, along),
+                                        *(() if state is None else ((state, along[::2]),)),
+                                        *(() if starts is None else ((starts, along[:2]),)))
+                entering = None if state is None else rest.pop(0)
+                out, final = _diagonal_portable(x, g, entering, rest[0] if rest else None, chunk_size)
                 if state is not None:
                     return walked_as(plan, (out, along))[0], placed_like(final, state)
                 return tuple(walked_as(plan, (out, along), (final, along[::2])))

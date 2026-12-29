@@ -934,6 +934,49 @@ def test_a_channel_walks_routes_type_their_results_alike(kind, split):
     assert typed("rime") == typed("xla")
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_portable_channel_walk_moves_its_carry_onto_its_plan_rather_than_gather_its_rows(kind):
+    """A channel walk on the portable route over four compile-only H100s, its tokens' rows split by an
+    Explicit `rows` axis and its given carry's by `cache`, the rule table placing rows on `rows`: the plan
+    (`diagonal.channel_plan`) resolves the conflict to `rows`, the carry moves onto it before the walk, so
+    no device gathers the tokens' rows to walk them all, and the final comes back placed as the carry was
+    given (row 21118: the walk took the carry as given, its rows conflicting, and ran every row on every
+    device)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    devices = np.asarray(generation.compile_only_gpus("sm90", 4)).reshape(2, 2)
+    mesh = Mesh(devices, ("rows", "cache"), axis_types=(AxisType.Explicit,) * 2)
+
+    def placed(*shape, spec=P()):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec))
+
+    rows, length, width = 4, 64, 256
+    tokens = placed(rows, length, width, spec=P("rows"))
+    if kind == "wkv4":
+        walk, operands = wkv4, (placed(width), placed(width), tokens, tokens,
+                                placed(rows, 3, width, spec=P("cache")))
+    else:
+        walk, operands = diagonal_scan, (tokens, tokens, placed(rows, width, spec=P("cache")))
+    with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: "xla"}),
+          nn.logical_axis_rules((("activation_batch", "rows"),))):
+        traced = jax.jit(walk).trace(*operands)
+        compiled = traced.lower().compile()
+    gathered = [op for op in hlo_instructions(compiled).values() if collective(op.op) == "all-gather"
+                and any(shape[:2] == (rows, length) for shape in op.shapes)]
+    assert not gathered, gathered
+    _, final = traced.out_info
+    assert spec_partitions(final.sharding.spec, len(final.shape))[0] == "cache", final.sharding
+
+
 @pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])
 @pytest.mark.parametrize("split", ["tokens", "values", "documents", "time"])
 def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(split, given):
