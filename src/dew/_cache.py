@@ -609,6 +609,12 @@ def _context(default_value=None, *, priced: bool = True):
     return context
 
 
+def fact_contexts() -> tuple:
+    """Dew's contexts read only through a fact of their value (`FactContext`, `FACT_STATES`): what the key of
+    a trace held with the facts it read leaves out, a restart's among them (`dew.nn.kernels.restarts`)."""
+    return tuple(context for context in _CONTEXTS if STATE_INDEX[context] in FACT_STATES)
+
+
 def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
     """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
     return FactContext(_context(default_value, priced=priced))
@@ -1413,6 +1419,15 @@ STAGE_SITES = _context(())
 read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): carried with the tables to a
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
+
+WORKSPACE = _fact_context(None, priced=False)
+"""The bytes one device holds for a program's temporaries as its caller admits it: a server's steps' room,
+what its devices hold as stated beside its weights and state (`dew.inference.serving_room.steps_room`,
+agreed among its processes), the same at every start, since a JAX trace cache keys on it (a user context:
+a value that changes with each start's live spare traced a restarted server's steps again); None
+where a call runs on its own, which sizes its scratch by its device's memory beside its own operands
+(`dew.nn.qsa`'s ranking passes). Read through a fact of its value (`FactContext`), so a program reading none
+of it holds under every value; registered after `STAGE_SITES` so existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
