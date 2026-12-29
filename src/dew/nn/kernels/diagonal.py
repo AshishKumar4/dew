@@ -153,7 +153,7 @@ def walked_as(plan: P, *named: tuple[jax.Array, tuple[str | None, ...]]) -> list
     if not explicit:
         return [x for x, _ in named]
     kept = kept_axes(plan, explicit.__contains__)
-    walk = {"rows": kept[0], "channels": kept[2]}
+    walk: dict[str | None, MeshAxes] = {"rows": kept[0], "channels": kept[2]}
     return [jax.sharding.reshard(x, P(*(walk.get(dimension) for dimension in dimensions)))
             for x, dimensions in named]
 

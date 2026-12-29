@@ -956,8 +956,8 @@ def test_a_portable_channel_walk_moves_its_carry_onto_its_plan_rather_than_gathe
     devices = np.asarray(generation.compile_only_gpus("sm90", 4)).reshape(2, 2)
     mesh = Mesh(devices, ("rows", "cache"), axis_types=(AxisType.Explicit,) * 2)
 
-    def placed(*shape, spec=P()):
-        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec))
+    def placed(*shape, spec=None):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, spec or P()))
 
     rows, length, width = 4, 64, 256
     tokens = placed(rows, length, width, spec=P("rows"))
