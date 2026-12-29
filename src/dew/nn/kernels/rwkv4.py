@@ -25,7 +25,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import placed_like, varying_like
 
-from .diagonal import channel_case, channel_op, channel_spec, channel_walk, checkpoint_stride
+from .diagonal import channel_case, channel_op, channel_plan, channel_walk, checkpoint_stride
 from .generation import Choice
 from .recurrence_chunk import _per_product
 from .selection import select
@@ -112,14 +112,18 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         if kernel == 'xla':
             return recurrent_wkv4(time_decay, time_first, key, value, state, starts)
         decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
-        tokens = channel_spec(key, value)
-        channel = P(tokens[2])
+        channel = P(plan[2])
         operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
-        specs = (tokens, tokens, channel, channel, tokens, P(tokens[0], None))
-        return channel_walk(_walk, operands, specs, (tokens, tokens), state)
+        specs = (plan, plan, channel, channel, plan, P(plan[0], None))
+        return channel_walk(_walk, operands, specs, (plan, plan), state)
 
     given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
-    case = channel_case(key, value, *given, starts=starts, wkv4=True)
+    # One plan of rows and channels for the choice, the native map and the portable walk (`channel_plan`).
+    along, carried = ("rows", "time", "channels"), ("rows", None, "channels")
+    plan = channel_plan(key, value, (key, along), (value, along), (time_decay, along[2:]),
+                        (time_first, along[2:]), *(() if state is None else ((state, carried),)),
+                        *(() if starts is None else ((starts, along[:2]),)))
+    case = channel_case(key, value, *given, starts=starts, wkv4=True, spec=plan)
     chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
     return _per_product(chosen, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
 

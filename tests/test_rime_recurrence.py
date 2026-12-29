@@ -852,6 +852,34 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("split", ["values", "documents"])
+def test_the_native_wkv4_walk_runs_the_rows_its_operands_split_on_each_device(split):
+    """RWKV4 on Rime's walk over two compile-only H100s whose Explicit axis splits only the values', or only
+    the packed documents', rows beside whole keys: the walk's one plan (`diagonal.channel_plan`) splits its
+    rows as they do, so each device's launch walks its own rows, as the portable walk keeps them (row
+    21118: the rule table's plan alone kept every row on every device, gathering the split operand)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
+
+    def placed(*shape, split=False, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("parts") if split else P()))
+
+    rows, length, width = 8, 256, 128
+    starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
+    operands = (placed(width), placed(width), placed(rows, length, width),
+                placed(rows, length, width, split=split == "values"))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="rime"):
+        lowered = jax.jit(lambda starts, *operands: wkv4(*operands, starts=starts)).trace(
+            starts, *operands).lower()
+    call, = [each for each in kernel_calls(lowered) if each.kind == "rime" and each.name == "wkv4"]
+    assert call.operands[0] == (rows // 2, length, width), call.operands
+
+
 @pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])
 @pytest.mark.parametrize("split", ["tokens", "values", "documents", "time"])
 def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(split, given):
