@@ -1381,6 +1381,32 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
+@pytest.mark.parametrize("hooks", [FORMED[0], WHOLE], ids=["delta rule", "write gate and skip"])
+def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dtype(hooks):
+    """A call of bf16 queries and keys and fp32 values on Rime's launches, at an H100's facts and lowered to
+    their composites' meaning off a GPU: its launches take the operands' common dtype, fp32, the one its
+    planner is asked of (`port_case`; `rime_rule`'s `dtype`), and a skip's wide read of its values none
+    narrower: its output and every operand's gradient as exact as the portable math's (check 1). Launched
+    in the keys' bf16, its values rounded to it, they were not."""
+    from generation_support import rime_routes
+
+    def drawn(seed):
+        (given,) = draw(hooks, packed=False, seed=seed, value_width=16)
+        given = dataclasses.replace(given, query=jnp.asarray(given.query, jnp.bfloat16),
+                                    key=jnp.asarray(given.key, jnp.bfloat16))
+        return given, cotangents(given, seed)
+
+    def on(kernel):
+        def run(given):
+            with rime_routes("sm90"):
+                return chunk_on(kernel, hooks, given, chunk_size=CHUNK)
+        return run
+
+    assert_as_exact(jax.jit(with_gradients(on('rime'))), jax.jit(with_gradients(on('xla'))), drawn,
+                    "16-bit keys and fp32 values on Rime's launches", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+
+
 def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
     zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)

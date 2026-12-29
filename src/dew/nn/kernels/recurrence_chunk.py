@@ -444,8 +444,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             weighed = own_weight if kernel == 'rime' else None
             tokens = (query, key, wide if kernel == 'rime' and hooks.skip else own, g, beta, state)
             out, final = _on_port(hooks, kernel, tokens, turn, starts, firsts, carried, scale=scale,
-                                  max_segments=max_segments, wide=wide_out,
-                                  decay_bound=decay_bound, erase=(erase_left, correction), own=weighed)
+                                  max_segments=max_segments, wide=wide_out, decay_bound=decay_bound,
+                                  erase=(erase_left, correction), own=weighed, launched=operand)
             if own_weight is not None and weighed is None:
                 out = _own_written(out, query, key, beta, own_weight, wide, scale=scale, work=work)
         else:
@@ -480,14 +480,15 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
 
 
 def _on_port(hooks: recurrence.Hooks, kernel: str, tokens: tuple, turn, starts, firsts, carried, *, scale,
-             max_segments, wide: bool, decay_bound, erase: tuple, own=None):
+             max_segments, wide: bool, decay_bound, erase: tuple, own=None, launched=None):
     """A call's `tokens` `(query, key, value, g, beta, state)` on the port's or Rime's launches (`kernel`'s
     `_ported_rule`), a turned call's documents each in its own frame (`_turned_or_plain`), the launches
-    unturned, Rime's weighing each token's own write by `own` `[Hv, Dk]` where given: their output and final
-    memory."""
+    unturned, Rime's weighing each token's own write by `own` `[Hv, Dk]` where given and launching in the
+    call's operands' dtype `launched` (`rime_rule`): their output and final memory."""
     ported = functools.partial(_ported_rule, kernel, decayed=hooks.decay != 'none',
                                max_segments=max_segments, scale=scale, wide=wide, decay_bound=decay_bound,
-                               erase=erase, delta=hooks.delta, state_read=_read_state(hooks), own=own)
+                               erase=erase, delta=hooks.delta, state_read=_read_state(hooks), own=own,
+                               launched=launched)
 
     def ported_launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
         del skip  # Added after, as the ports' launches take none.
@@ -1270,7 +1271,7 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
 
 def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts, *, decayed: bool,
                  max_segments, scale, wide: bool, decay_bound, erase: tuple, forked: Forked | None = None,
-                 delta: bool = True, state_read: tuple[str, int] = ('after', 1), own=None):
+                 delta: bool = True, state_read: tuple[str, int] = ('after', 1), own=None, launched=None):
     """The delta rule on `kernel`, fla's port (`fla_rule`) or Rime's chunked launches (`rime_rule`, its decay
     none where the call `decayed` nothing), for a call the port's rule takes, its output fp32 where its caller
     reads it `wide`. A read or an untied erase's laid reader `c`
@@ -1278,7 +1279,8 @@ def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts,
     reads none of (`FLA_PORT`); a forked call's documents (`forked`) each enter their slot of `state`'s table
     of memories on Rime's (`PortCase.slots`), the linear rule (`delta` false) writes its values at their gate
     there, each query reads the state `state_read` names (`_read_state`) and Rime's output launch weighs each
-    token's own write by `own` `[Hv, Dk]` where given (none on fla's port, `_own_written` after it)."""
+    token's own write by `own` `[Hv, Dk]` where given (none on fla's port, `_own_written` after it), in the
+    dtype `launched` (`rime_rule`'s)."""
     erase_left, correction = erase
     if kernel == 'fla':
         assert own is None, "fla's port weighs no token's own write; its caller adds it (`_own_written`)"
@@ -1286,12 +1288,13 @@ def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts,
                         scale=scale, wide=wide, firsts=firsts, decay_bound=decay_bound)
     reads = None if correction is None or erase_left is not None else -correction
     return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts, scale=scale,
-                     reads=reads, forked=forked, delta=delta, state_read=state_read, own=own, wide=wide)
+                     reads=reads, forked=forked, delta=delta, state_read=state_read, own=own, wide=wide,
+                     dtype=launched)
 
 
 def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: float | None = None, reads=None,
               forked: Forked | None = None, delta: bool = True, state_read: tuple[str, int] = ('after', 1),
-              own=None, wide: bool = False):
+              own=None, wide: bool = False, dtype=None):
     """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
     operands; `g` None where the rule decays nothing; `reads` `[B, T, Hk, Dk]` the reads its keys' writes
     correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`): rows
@@ -1304,10 +1307,12 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
     whether it gives starts or its firsts alone (`rime_delta.document_tables`), the final memory the ones they
     leave where it returns those (`Forked.leaves`); the linear rule's where not `delta`; each query reading
     the state `state_read` names. Where given, `own` weighs its current write. The output is fp32 where
-    its caller reads it `wide`. The launches read the values in the queries' and keys' dtype; values read
-    wider for a skip's sum take their gradient at their width (`rime_delta.rule`)."""
-    dtype = jnp.result_type(query, key)
+    its caller reads it `wide`. The launches take `dtype`, the call's operands' common one (theirs where
+    None): its queries and keys cast to it and its values where narrower; values its caller reads wider for
+    a skip's sum (`_read_once`) stay so, their gradient returned at their width (`rime_delta.rule`)."""
+    dtype = jnp.dtype(jnp.result_type(query, key, value) if dtype is None else dtype)
     query, key = query.astype(dtype), key.astype(dtype)
+    value = value.astype(jnp.promote_types(value.dtype, dtype))
     scale = key.shape[-1] ** -0.5 if scale is None else scale
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     firsts, loads, stores = (None,) * 3 if forked is None else (forked.firsts, forked.loads, forked.stores)
@@ -1527,10 +1532,12 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
         if kernel == 'rime':
             # The linear rule on Rime's launches, its write gate the step, the skip added after in `work` to
             # its output, fp32 where the caller reads it wide; the rule reads the values' wide read where the
-            # skip reads it too, its gradient summing with the skip's before it rounds (`rime_delta.rule`).
+            # skip reads it too, its gradient summing with the skip's before it rounds (`rime_delta.rule`),
+            # every operand in the call's common dtype, its launches'.
             values, tokens = _read_once(value, work)
             out, final = rime_rule(query, key, values if hooks.skip else tokens, g, beta, state,
-                                   starts=starts, scale=1.0, forked=documents, delta=False, wide=wide_read)
+                                   starts=starts, scale=1.0, forked=documents, delta=False, wide=wide_read,
+                                   dtype=operand)
             return recurrence.skipped(hooks, out, values, {'skip': skip}, work).astype(output_dtype), final
         if kernel == 'tpu':
             x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
