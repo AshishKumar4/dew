@@ -45,14 +45,14 @@ DRAWS_HELD = 4096
 """The most draws `_DRAWS` holds, the least recently read let go past it, as `derivatives.SPANS_HELD`."""
 
 
-def drawn_types(init: Initializer, shape: Sequence[int], dtype: DTypeLike | None = None) -> Draw:
+def drawn_types(init: Initializer, shape: Sequence[int], dtype: DTypeLike | None = None) -> Draw | jax.Array:
     """The types of `init`'s draw at `shape` and `dtype` (a box's names among them), traced once a process
     where a statement holds the initializer (`_drawn`), else traced here, Flax's logical axis rules unbound
     (`sharding.abstract`): what a reader of a parameter held in another shape than its draw's reads of the
     draw (`dense.lookup_table`'s padded rows)."""
     from dew.nn.sharding import abstract
 
-    drawn = (tuple(shape),) if dtype is None else (tuple(shape), dtype)
+    drawn: tuple = (tuple(shape),) if dtype is None else (tuple(shape), dtype)
     held = _drawn(init, drawn)
     return abstract(lambda: init(jax.random.key(0), *drawn)) if held is None else held
 
