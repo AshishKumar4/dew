@@ -36,13 +36,14 @@ def bank_axes(kernel: LogicalAxes, factor: str, ndim: int, *, whole: bool,
     """The logical axes of a bank's low-rank `factor` of `ndim` dimensions under its kernel's `kernel`
     (`factor_axes`), () under a kernel that names none: of its every expert where `whole`; when `grouped`
     (shared factors across contiguous expert blocks, `group_size > 1`), kept replicated `('groups', None,
-    None)` so FSDP does not all-gather small grouped factor banks before local slicing; else of some experts
+    None)` so FSDP does not all-gather small grouped factor banks before local slicing, a set's variants
+    (`ndim` past three) unnamed beside its groups, as no axis names an array twice; else of some experts
     alone (`'groups'` leading axis)."""
     axes = factor_axes(kernel, factor, 3, batch=1)
     if not axes:
         return ()
     if grouped:
-        return ('groups', *('groups',) * (ndim - 3), None, None)
+        return ('groups', *(None,) * (ndim - 3), None, None)
     return (axes[0] if whole else 'groups', *('groups',) * (ndim - 3), *axes[1:])
 
 
