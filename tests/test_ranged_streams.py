@@ -404,9 +404,13 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     if hopper:
         from dew.nn.kernels import assembled
 
-        # A kernel or more a launch: a product's sums split over its rows are finished by a kernel of their own.
+        # A kernel a launch, and one more for a weight gradient whose rows are split, which adds up the sums
+        # its launch's second result holds.
         binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
-        assert len(binaries) >= len(launches) and all(b.frame == 0 for b in binaries), binaries
+        finishes = [b for b in binaries if b.kernel.startswith("rime_tgmm_finish_")]
+        split = [each for each in products[2] if len(each.outputs) == 2]
+        assert (len(binaries) - len(finishes), len(finishes)) == (len(launches), len(split)), binaries
+        assert all(b.frame == 0 for b in binaries), binaries
 
 
 def _decoder_step(model, batch, length):
