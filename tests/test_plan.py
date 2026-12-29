@@ -318,7 +318,7 @@ def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure(
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import compile_only_gpus
 
-    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2))
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 80 * 2**30))
     trainer = fine_tune(mesh)
     compiler = trainer._compiler
     compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
