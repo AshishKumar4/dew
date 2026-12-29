@@ -129,6 +129,15 @@ def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_conte
             assert isinstance(options.kernel_context().key, options.PriceContext), dispatches
 
 
+def _ruled(x, body: str):
+    """`x` twice where Qwix answers no rule of the quantized attention here (`attention_quantized.owner`),
+    thrice where it does: a marked span's evaluation, told by `body`."""
+    from dew.nn import attention_quantized
+
+    jax.monitoring.record_event("/test/span", body=body)
+    return x * (2.0 if attention_quantized.owner() is None else 3.0)
+
+
 def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
@@ -137,15 +146,11 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     pytest.importorskip("qwix")
     from flax import linen as nn
 
-    from dew.nn import attention_quantized, derivatives
+    from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
     from dew.quantization import Quantization
 
-    def body(x):
-        jax.monitoring.record_event("/test/span", body="body")
-        return x * (2.0 if attention_quantized.owner() is None else 3.0)
-
-    span = derivatives.marked(Algebra(), body)
+    span = derivatives.marked(Algebra(), lambda x: _ruled(x, "body"))
 
     class Sibling(nn.Module):
         @nn.compact
@@ -188,8 +193,7 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     class Child(nn.Module):
         @nn.compact
         def __call__(self, x):
-            jax.monitoring.record_event("/test/span", body="child")
-            return x * (2.0 if attention_quantized.owner() is None else 3.0)
+            return _ruled(x, "child")
 
     span = derivatives.marked(Algebra(), lambda x: Child().apply({}, x))
 

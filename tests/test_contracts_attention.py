@@ -209,7 +209,12 @@ def test_a_quantized_attention_holds_its_reverse_orders():
 
 
 def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
-    pytest.importorskip("qwix")
+    """An int8 quantized model's attention under a zero fill of every logit (`mask_fill`), whose quantized
+    launch runs with Qwix's dispatch suspended (`dew._cache.unintercepted`) and its reverse taken once the
+    model's call returned: the rules its call answered are held within it, so it weighs the hidden values
+    as the unmasked call does, forward and back; and so it does within another provider's module (an fp8
+    one Qwix quantizes directly), its own provider's rule read there, computing as on its own."""
+    qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     class Model(nn.Module):
@@ -219,17 +224,32 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
             return attention.scaled_dot_product_attention(
                 zeros, zeros, value, implementation="rime", causal=causal, mask_fill=0.0 if causal else None)
 
-    model = Quantization(dtype="int8").apply(Model())
+    class Around(nn.Module):
+        inner: nn.Module
+
+        @nn.compact
+        def __call__(self, value, causal):
+            return self.inner(value, causal)
+
     value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
-    variables = model.init(jax.random.key(0), value, causal=False)
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.float8_e4m3fn, act_qtype=jnp.float8_e4m3fn)
+    int8 = Quantization(dtype="int8").apply(Model())
 
-    def run(*, causal):
-        out, pull = jax.vjp(lambda x: model.apply(variables, x, causal), value)
-        return out, *pull(jnp.ones_like(out).at[:, 1:].set(0))
+    def runs(model):
+        variables = model.init(jax.random.key(0), value, causal=False)
 
+        def run(*, causal):
+            out, pull = jax.vjp(lambda x: model.apply(variables, x, causal), value)
+            return out, *pull(jnp.ones_like(out).at[:, 1:].set(0))
+
+        return run(causal=True), run(causal=False)
+
+    own, nested = runs(int8), runs(qwix.quantize_model(Around(int8), qwix.QtProvider([rule])))
     # Every logit is zero. A zero fill therefore gives exactly the unmasked scores.
-    for actual, expected in zip(run(causal=True), run(causal=False), strict=True):
-        np.testing.assert_array_equal(actual, expected, strict=True)
+    for (filled, unmasked), (within, within_unmasked) in zip(zip(*own), zip(*nested), strict=True):
+        np.testing.assert_array_equal(filled, unmasked, strict=True)
+        np.testing.assert_array_equal(within, filled, strict=True)
+        np.testing.assert_array_equal(within_unmasked, unmasked, strict=True)
 
 
 def test_a_quantized_attention_step_is_taken_again_with_no_trace():
