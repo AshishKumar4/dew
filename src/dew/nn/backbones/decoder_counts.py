@@ -15,13 +15,7 @@ from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projectio
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
-from ..pass_rules import (
-    ResidualReads,
-    residual_reads,
-    transition_bottleneck,
-    write_gate_rank,
-    write_sites,
-)
+from ..pass_rules import ResidualReads, residual_reads, transition_bottleneck, write_gate_rank, write_sites
 from ..protocols import ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index

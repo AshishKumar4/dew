@@ -894,8 +894,9 @@ class WriteController(nn.Module):
                  weights: RowWeights) -> tuple[jax.Array, jax.Array]:
         slot = WriteSlot(None if prior is None else (prior,), (self.read_parameters(),), weights,
                          eps=self.norm_eps)
-        out, held = control_attention_write(context, slot, None)
-        return out, held.written[0]
+        out, _ = control_attention_write(context, slot, None)
+        # The site's write is its controlled context (`control_attention_write`).
+        return out, out
 
 
 def control_attention_write(context: jax.Array, slot: WriteSlot, name: str | None
