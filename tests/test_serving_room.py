@@ -584,7 +584,8 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
     alone, shared = taken
     assert 3 * 2 * shared <= 2 * available < 3 * 2 * alone
     ballast, rooms = 1 << 20, []
-    for weights in (server.variables, {**server.variables, "ballast": jnp.zeros((ballast,), jnp.uint8)}):
+    for weights in (server.variables,
+                    {**server.variables, "ballast": {"bytes": jnp.zeros((ballast,), jnp.uint8)}}):
         rows.held_to(whole)
         programs.fitted(server.model, weights)
         rooms.append((programs.workspace, rows.count))

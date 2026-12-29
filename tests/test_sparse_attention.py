@@ -16,6 +16,7 @@ whole FP8 step at an element, so check 1's control did not resolve within
 cotangents' too, first.
 """
 
+import collections
 import contextlib
 import itertools
 from functools import partial
@@ -1128,17 +1129,24 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks(queries):
     def observed(v, *operands):
         return indexer.apply(v, *operands, method=lambda m, *a: piece_bits(spec, *a, m), mutable=[SELECTIONS])
 
-    with _cache.WORKSPACE(qsa._pass_scratch(held[0], held[1], 256, spec.blocks, observing=True)):
-        program = jax.make_jaxpr(observed)(variables, *held)
-    found = list(programs.equations(program.jaxpr))
+    def traced(room: int | None) -> list:
+        with _cache.WORKSPACE(room):
+            return list(programs.equations(jax.make_jaxpr(observed)(variables, *held).jaxpr))
+
+    def branching(found: list) -> collections.Counter:
+        return collections.Counter(name for eqn in found if (name := eqn.primitive.name) in {"while", "cond"})
+
+    found = traced(qsa._pass_scratch(held[0], held[1], 256, spec.blocks, observing=True))
     widths = {shape[-1] for eqn in found for var in eqn.outvars
               if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, queries, 4)}
     assert 256 in widths and not any(width >= 512 for width in widths), widths
-    names = {eqn.primitive.name for eqn in found}
+    # Against the call in one pass (no room stated off a GPU): a piece's passes loop to its rows' live
+    # windows, a decode step's add no loop or branch.
+    passes, whole = branching(found), branching(traced(None))
     if queries == 1:
-        assert not names & {"while", "cond"}, names
+        assert passes == whole, (passes, whole)
     else:
-        assert "while" in names, names
+        assert passes["while"] > whole["while"], (passes, whole)
 
 
 def _check_sm103_chunked_qsa_compile():
@@ -1334,7 +1342,6 @@ def _check_observed_live_chunks_and_explicit_slots(
 ) -> None:
     """Verify rows 19555 (explicit `selection_bounds` dispatched by `selection_margins.margin`), 19556
     (runtime chunk count with `effects_barrier` + unordered counts), plus 19554/19557."""
-    import collections
     from collections.abc import Mapping
 
     from reference_error import assert_within_roundings
