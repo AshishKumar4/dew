@@ -11,6 +11,7 @@ import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,7 @@ from serving_support import (
 )
 
 from dew import _cache
-from dew.inference import TextGeneration, serving_caches, serving_kernel, serving_sizes
+from dew.inference import TextGeneration, serving_caches, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize, Dispatched, Held, Piece
 from dew.inference.serving_room import (
@@ -52,6 +53,7 @@ from dew.inference.serving_room import (
     stand_in,
 )
 from dew.inference.serving_sizes import Padding
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import options
 from dew.nn.kv_cache import CURSOR, KVCache, leaf_name, pooled_in
 from dew.sampling import Sampling, Speculative
@@ -1098,35 +1100,39 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     assert {size.rows for size in sizes_run(one)} == {1}
 
 
-def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept, monkeypatch):
+class ToldForwards(CausalTransformer):
+    """A decoder that tells the tokens `[rows, width]` of each forward as it is traced, on any thread."""
+
+    traced: ClassVar[list[tuple[int, ...]]] = []
+
+    def hidden_and_mtp_inputs(self, tokens, *args, **kwargs):
+        self.traced.append(tokens.shape)
+        return super().hidden_and_mtp_inputs(tokens, *args, **kwargs)
+
+
+def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept):
     """The first prompt of a server that prepared nothing waits for one compile, of a step that prompts beside
     drawing rows take too, whose rows' forward feeds none where none draws. Once those forwards have come to a
     compile's seconds, a step that holds none compiles behind it, and the next lone prompt runs in that. Each
     request draws what it draws alone."""
-    lone, request, fed = flow_task("biased"), ((1, 2, 3), 2), []
-    made = serving_kernel.decode_ops
+    lone, request = flow_task("biased"), ((1, 2, 3), 2)
+    model = ToldForwards(**{field.name: getattr(lone.model, field.name) for field in dataclasses.fields(
+        lone.model) if field.init and field.name not in ("parent", "name")})
+    server = clocked(Server.from_task(dataclasses.replace(lone, model=model), slots=8, capacity=128,
+                                      cache=DenseKV()), 100, {64: 100, 128: 101, 256: 103})
 
-    def watched(*args, **options):
-        """The step's calls of the model, each forward of the rows' last draws told as it is traced."""
-        ops = made(*args, **options)
+    def fed() -> int:
+        """The forwards traced that feed each of the eight rows its last draw."""
+        return model.traced.count((8, 1))
 
-        def advance(*given):
-            fed.append(given)
-            return ops.advance(*given)
-
-        return dataclasses.replace(ops, advance=advance)
-
-    monkeypatch.setattr(serving_kernel, "decode_ops", watched)
-    server = clocked(Server.from_task(lone, slots=8, capacity=128, cache=DenseKV()), 100,
-                     {64: 100, 128: 101, 256: 103})
-    tickets, ran, traced = [], [], [len(fed)]
+    tickets, ran, traced = [], [], [fed()]
     for key in range(6):
         tickets += served(server, [request], first=key)
         server.programs.drained()
         # Half of each step's 200 s are the rows' own.
         server.programs.padding.compile_s = 250.0
         ran.append({size.alone for size in sizes_run(server)})
-        traced.append(len(fed))
+        traced.append(fed())
     assert ran == [{False}] * 4 + [{False, True}] * 2
     # The first prompt's step holds the rows' forward; the one compiled in its place holds none.
     assert traced[0] < traced[1] == traced[-1]

@@ -1792,8 +1792,8 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
         acceptance=None if state.acceptance is None else _learned(state.acceptance, plan, matched, offered,
                                                                   active))
     return Block(following, walked, emitted, recorded.behavior, recorded.raw, keep, terminated, stopped, head,
-                 *(jnp.where(active, places, 0) for places in (offered, matched)),
-                 active & emitted_last & (matched == offered))
+                 offered=jnp.where(active, offered, 0), matched=jnp.where(active, matched, 0),
+                 bonus=active & emitted_last & (matched == offered))
 
 
 def _committed_state(ops: DecodeOps, state: DecoderState, after: DecoderState,
