@@ -475,7 +475,7 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
     rows as they lie, so no axis left to the partitioner gathers a row's slices across another (a data
     axis's). An empty axis scans to itself."""
     moved = jnp.moveaxis(x, axis, -1)
-    *lead, length = moved.shape
+    length = moved.shape[-1]
     if length == 0:
         return x
     placed = explicit_placement(jax.typeof(moved))
