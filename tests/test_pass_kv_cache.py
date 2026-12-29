@@ -359,13 +359,13 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
                     truth_fn=jax.jit(uncached(jnp.float64)))
 
 
-SHIFTED = jnp.broadcast_to(jnp.arange(LENGTH) + 5, (ROWS, LENGTH))
+SHIFTED = np.broadcast_to(np.arange(LENGTH, dtype=np.int32) + 5, (ROWS, LENGTH))
 """A row's tokens at places five past their slots."""
 
 
 def _shifted(lo: int, hi: int):
     """The coordinates of a call of a row's tokens `lo` to `hi` at their places (`SHIFTED`)."""
-    return coordinates(positions=SHIFTED[:, lo:hi])
+    return coordinates(positions=jnp.asarray(SHIFTED[:, lo:hi]))
 
 
 def _shifted_calls(model, calls):
