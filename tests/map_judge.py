@@ -15,10 +15,14 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import psutil
 from check1_wire import CELL, DRAWS, LATER, POOL, RECORDS, STAGES, judged
 from tool_support import load
+
+if TYPE_CHECKING:
+    from check1_judge import Verdict
 
 HOST = load("host", "tools/armada")
 
@@ -32,7 +36,7 @@ class PoolRefused(AssertionError):
         self.held = held
 
 
-REACHED: list[tuple[str, object]] = []
+REACHED: list[tuple[str, "Verdict | None"]] = []
 """The sites the running test has reached as a map task, in order: each its label and what its verdict reads
 (`check1_judge.Verdict`), None for a site whose test judges its own units (`sharded`) or decides its verdict
 itself (`judged_in_its_body`). Written beside their records as the test's manifest once its call is done
@@ -94,7 +98,8 @@ def _file(site: str) -> str:
 
 
 def record_units(label: str, payload: Callable[[int, int], object], upto: int | None = None,
-                 phases: Callable[[], dict] | None = None, offset: int = 0, verdict: object = None) -> bool:
+                 phases: Callable[[], dict] | None = None, offset: int = 0,
+                 verdict: "Verdict | None" = None) -> bool:
     """Where DRAWS names a range `start:stop`, `payload(start, stop)` written to RECORDS as the site's record
     of those units (pickled whole, then moved into place), and True; else False. With `upto`, the units
     the site takes at most (a check's own, reference_error's `conditioning`): the range is cut there, and a
@@ -270,7 +275,7 @@ def manifested(test: str) -> None:
     _published(path, pickle.dumps({"test": named, "commit": commit(), "sites": reached}))
 
 
-def manifests(test: str) -> list[tuple[str, object]] | None:
+def manifests(test: str) -> list[tuple[str, "Verdict | None"]] | None:
     """Where POOL names a directory, the sites `test`'s map tasks reached, each its label and verdict
     (`manifested`): the one list every map task's manifest holds, refused (PoolRefused) where two tasks
     reached different sites or a manifest is another commit's. None where POOL is unset or no map task wrote
