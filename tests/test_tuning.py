@@ -128,8 +128,8 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     fresh process reading picks (`tuning.reading`) its device's stored pick, beside another checkout's
     kernel, every launch then settled. Nothing measures on a CPU or beside other work; under deterministic
     ops a process reads none, launches its heuristics and settles nothing. (Each launch's space is its
-    heuristic alone, so its stored pick is that config: a stored pick other than a launch's heuristic is
-    read in tests/test_tuning_store.py, `_choice`.)"""
+    heuristic alone, so its stored pick is that config: a fresh process taking a stored pick other than a
+    launch's heuristic is `test_a_fresh_process_takes_a_two_config_launchs_stored_pick_over_its_heuristic`.)"""
     found, again = traced(64), traced(64)
     assert found and [each.keyed.autotuning_cache_key for each in found] == [
         each.keyed.autotuning_cache_key for each in again]
@@ -155,21 +155,53 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     with tuning.pinned({kind: _Other(1)}), pytest.raises(tuning.Unpinnable) as refused:
         taken(64)
     assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
-    # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch with a
-    # relief its next config (one it takes as a pin, never its heuristic), each other launch its heuristic.
+    # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch's config.
     timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
-    chosen = {type(launch.op): relief(launch)[min(1, len(relief(launch)) - 1)] for launch in found}
     picks = pick_store.dumps_picks(jax.devices()[0].device_kind, tuple(
-        (launch.keyed, tuning.Timings({chosen[type(launch.op)]: timing})) for launch in found))
+        (launch.keyed, tuning.Timings({launch.config: timing})) for launch in found))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
     stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
-    assert stored == {op.__name__: list(dataclasses.astuple(config)) for op, config in chosen.items()}
-    assert stored[kind.__name__] != heuristics[kind.__name__] and tuned is True
+    assert stored == heuristics and tuned is True
     assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
     repeatable, settled, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
     assert repeatable == heuristics and settled is False
+
+
+READ_TWO = """
+import json, sys
+import jax
+from test_tuning import stored_here
+from test_tuning_store import TILE, _HookedKernel
+from dew.nn.kernels import tuning
+# The picks argv[1] holds stored first, where given.
+if len(sys.argv) > 1:
+    stored_here(sys.argv[1])
+with tuning.reading(), tuning.seen() as found:
+    jax.make_jaxpr(lambda x: _HookedKernel()(x, None))(TILE)
+print(json.dumps([each.config for each in found]))
+"""
+
+
+def test_a_fresh_process_takes_a_two_config_launchs_stored_pick_over_its_heuristic(tmp_path):
+    """A launch of two configs (test_tuning_store's `_HookedKernel`: its heuristic and one other), its
+    device's stored pick the other: a fresh process reading picks (`tuning.reading`) launches the stored
+    config, never its heuristic, which a process ignoring its picks would; under deterministic ops it reads
+    none and launches its heuristic."""
+    from test_tuning_store import TILE, _HookedKernel
+
+    op = _HookedKernel()
+    keyed = op.keyed(op.bind(TILE, None))
+    heuristic = keyed.heuristics_config
+    other = next(config for config in keyed.autotuning_configs if config != heuristic)
+    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
+                                   metadata={})
+    picks = pick_store.dumps_picks(jax.devices()[0].device_kind, ((keyed, tuning.Timings({other: timing})),))
+    flags = f"{keeping_picks()} {READ_ONLY}".strip()
+    assert fresh(READ_TWO, picks, cache_dir=tmp_path / "cache", flags=flags) == [other]
+    repeatable = fresh(READ_TWO, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
+    assert repeatable == [heuristic]
 
 
 def with_foreign(text: str) -> str:
