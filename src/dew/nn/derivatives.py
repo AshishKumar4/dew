@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import ad_util, util as jax_util
+from jax._src import ad_util, config as jax_config, util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.api_util import resolve_kwargs
@@ -79,14 +79,29 @@ programs.register_call(marked_call_p)
 
 @dataclasses.dataclass(eq=False)
 class _Framed:
-    """What a marked call's body's transforms read (`_framed`): `shared` where its first read no rule in a
-    module of its own, one transform then serving every call; else `frames`, its transforms by the module
-    each is taken in, the body itself (None) the first one's, an equal body each other's, none of them the
-    body's own key; None while its first is traced, which `lock` holds every other call of it to."""
+    """What a marked call's body's transform of one specialization reads (`_framed`, `_specialized`): `shared`
+    where its first read no rule in a module of its own, one transform then serving every call; else
+    `frames`, its transforms by the module each is taken in, the body itself (None) the first one's, an
+    equal body each other's, none of them the body's own key; None while its first is traced, which `lock`
+    holds every other call of it to."""
 
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     shared: bool = False
     frames: dict | None = None
+
+
+def _specialized(value) -> Hashable:
+    """What JAX's transform of a call reads of `value`, its arguments and parameters beside the body: each
+    leaf's kind (an array, a known zero, an undefined primal, an accumulator) and type, a flag or a static
+    as it is; with JAX's trace context (`_framed`), at least as fine as JAX keys its caches of the transform
+    by, but for an accumulator's reference, which `_framed` never shares, so no two specializations JAX
+    traces apart share one note (`_Framed`)."""
+    if isinstance(value, dict):
+        return tuple((name, _specialized(each)) for name, each in sorted(value.items()))
+    if isinstance(value, list | tuple):
+        return tuple(_specialized(each) for each in value)
+    aval = getattr(value, "aval", None)
+    return value if aval is None else (type(value).__name__, aval)
 
 
 def _framed(rule: Callable) -> Callable:
@@ -98,12 +113,18 @@ def _framed(rule: Callable) -> Callable:
     apart; elsewhere one serves every call, as for any call primitive."""
     from dew.nn import qwix_rules
 
-    framed: weakref.WeakKeyDictionary[object, _Framed] = weakref.WeakKeyDictionary()
+    framed: weakref.WeakKeyDictionary[object, dict[Hashable, _Framed]] = weakref.WeakKeyDictionary()
     lock = threading.Lock()
 
     def transformed(*args, call_jaxpr, **params):
+        # Each specialization of the body JAX transforms apart (its tangents' known zeros, its cotangents'
+        # and accumulators' structure and types) read on its own: one may read a rule another never reaches.
+        specialization = _specialized((args, params)), jax_config.trace_context()
         with lock:
-            state = framed.get(call_jaxpr) or framed.setdefault(call_jaxpr, _Framed())
+            states = framed.get(call_jaxpr) or framed.setdefault(call_jaxpr, {})
+            # One accumulating into references JAX keys by their aliasing, which no note states: framed.
+            state = states.get(specialization) or states.setdefault(specialization, _Framed(
+                frames={} if any(getattr(arg, "ref", None) is not None for arg in args) else None))
         if state.shared:
             return rule(*args, call_jaxpr=call_jaxpr, **params)
         with state.lock:

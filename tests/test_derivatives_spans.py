@@ -348,6 +348,18 @@ def test_a_pullback_applied_in_its_callers_module_reads_a_helpers_suspended_rule
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
+def _applying():
+    """A module applying a pullback it is handed to a cotangent within its own call."""
+    from flax import linen as nn
+
+    class Apply(nn.Module):
+        @nn.compact
+        def __call__(self, pull, cotangent):
+            return pull(cotangent)[0]
+
+    return Apply
+
+
 def _helped_span(afresh: bool = False):
     """A marked span over a declared derivative whose backward enters a helper (`helper`) of the module its
     pullback is applied in, or, `afresh`, applies a model of its own whose leaf (`leaf`) is one, the helper
@@ -425,10 +437,7 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_ea
             pulled.append(pull)
             return out
 
-    class Apply(nn.Module):
-        @nn.compact
-        def __call__(self, pull, cotangent):
-            return pull(cotangent)[0]
+    Apply = _applying()
 
     class Parent(nn.Module):
         @nn.compact
@@ -442,6 +451,40 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_ea
     model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
     outputs = model.apply({}, jnp.ones((4,), jnp.float32))
     for each, scale in zip(outputs, (2.0, 2.0, 3.0 if afresh else 2.0, 3.0), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+
+
+def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_each_applying_modules_helper():
+    """One held marked span of two outputs, its plain one's derivative reading no rule and its other a
+    declared derivative's, whose backward enters a helper of the module its pullback is applied in: a
+    module differentiates it through its plain output alone first (`plain`), then through its other twice,
+    in two modules (`second`, `third`) under a rule matching only `third/helper`. The transpose through the
+    other output is a specialization of its own (`dew.nn.derivatives._specialized`), which reads the
+    helper's rule, so it is made for each module it is applied in: the second applies none, the third
+    int8."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    helped = _helped_span()
+    span = derivatives.marked(Algebra(), lambda x: (x * 2.0, helped(x)))
+
+    Apply = _applying()
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            _, plain = jax.vjp(lambda x: span(x)[0], x)
+            _, other = jax.vjp(lambda x: span(x)[1], x)
+            ones = jnp.ones_like(x)
+            return (Apply(name="plain")(plain, ones), Apply(name="second")(other, ones),
+                    Apply(name="third")(other, ones))
+
+    rule = qwix.QtRule(module_path="third/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each, scale in zip(model.apply({}, jnp.ones((4,), jnp.float32)), (2.0, 2.0, 3.0), strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
