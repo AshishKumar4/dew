@@ -53,8 +53,8 @@ from dew.inference.banks import (
     placed_stack,
     without_banks,
 )
-from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
-from dew.nn.backbones.layer_names import holds_banks, layer_index
+from dew.nn.backbones.decoder_stack import DecoderBank
+from dew.nn.backbones.layer_names import LAYER_ROWS, holds_banks, layer_index, rowed
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
 from dew.objectives.drawn import held_traced, held_untraced

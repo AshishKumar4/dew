@@ -81,6 +81,7 @@ from dew.nn.kv_cache import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mla import IndexerFront, sow_selection
 from dew.nn.norms import RMSNorm, unweighted_rmsnorm
+from dew.nn.pass_rules import WRITE_CONTROL_KEY, control_attention_write
 from dew.nn.precision import at_least_fp32, float32_dot_general, widened
 from dew.nn.residuals import ATTENTION_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, Scaling, rotary_freqs, rotate
@@ -717,6 +718,11 @@ class DeepseekV4Attention(FakeQuantizing):
                 index_head_dim=self.index_head_dim, index_topk=self.index_topk,
                 dtype=self.dtype, precision=self.precision, name='compressor')
 
+    @property
+    def write_control_shape(self) -> tuple[int, int]:
+        """Pre-`o_b_proj` grouped latent shape `(o_groups, o_lora_rank)` for `WriteController`."""
+        return (self.o_groups, self.o_lora_rank)
+
     @nn.nowrap
     def _window(self, rows: int) -> KVSpec:
         """The sliding window's cache for `rows` rows (`KVSpec`): the shared key head as its keys and its
@@ -906,7 +912,7 @@ class DeepseekV4Attention(FakeQuantizing):
                 values = jnp.concatenate([values, entries], axis=1)
                 allowed = jnp.concatenate([allowed, selected], axis=-1)
 
-        output = self._attend(query, keys, values, allowed, cos, sin)
+        output = self._attend(query, keys, values, allowed, cos, sin, kv_store=kv_store)
         return output if valid is None else jnp.where(valid[..., None], output, 0)
 
     def _queries(self, x, cos, sin, place):
@@ -931,7 +937,7 @@ class DeepseekV4Attention(FakeQuantizing):
         keys = constrain(projected if cos is None else _rotate_rope(projected, cos, sin), RESIDUAL)
         return self.fp8(keys, 32) if self.kv_qat else keys
 
-    def _attend(self, query, keys, values, allowed, cos, sin):
+    def _attend(self, query, keys, values, allowed, cos, sin, *, kv_store=None):
         # One shared key/value head under every query head, its logits in fp32 scaled after the
         # product, the per-head sink beside them, softmax in fp32 and the sink dropped (:708-736).
         # A quantized cache reads its keys and values back each as stored; otherwise they are one.
@@ -939,17 +945,20 @@ class DeepseekV4Attention(FakeQuantizing):
                                       sinks=self.sinks, precision=self.precision, wide_logits=True)
         # The values are the rotated keys, so the rope slice of the output is
         # turned back at the query's position (:853-859).
-        return self._output(_rotate_rope(checkpoint_name(context, Residual.CONTEXT), cos, -sin))
+        return self._output(_rotate_rope(checkpoint_name(context, Residual.CONTEXT), cos, -sin),
+                            kv_store=kv_store)
 
-    def _output(self, context):
+    def _output(self, context, *, kv_store=None):
         """The heads' context `[B, S, H, head_dim]` through the grouped output projection: each head
-        group's own `o_a_proj` block, then `o_b_proj` over them all."""
+        group's own `o_a_proj` block, optional DeltaLoop write control, then `o_b_proj` over them all."""
         batch, length = context.shape[:2]
         # The heads joined before they are cut into groups: a reshape of the heads' axes straight into the
         # groups' is no merge or split of whole axes, which JAX places where an Explicit axis splits the rows.
         joined = context.reshape(batch, length, -1)
         grouped = jnp.moveaxis(joined.reshape(batch, length, self.o_groups, -1), 2, 0)
         mixed = jnp.moveaxis(self.o_a_proj(grouped), 0, 2)
+        if kv_store is not None and WRITE_CONTROL_KEY in kv_store:
+            mixed, kv_store[WRITE_CONTROL_KEY] = control_attention_write(mixed, kv_store[WRITE_CONTROL_KEY])
         return checkpoint_name(self.o_b_proj(mixed.reshape(batch, length, -1)), Residual.O_PROJ)
 
     @property

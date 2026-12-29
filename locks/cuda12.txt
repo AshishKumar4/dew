@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post55/4f865a92efac64a6/simple/
+--extra-index-url https://pypi.dewml.dev/staging/rime-0.2.23rc15/0ea4a78ca5c7c29a/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
@@ -6005,9 +6005,9 @@ rich-rst==2.2.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64'
     --hash=sha256:1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9 \
     --hash=sha256:b1e6a67f8f694a6f36035624bf73e2b1a0a4be13edaf3ba5e654d9758b61073a
     # via cyclopts
-rime==0.2.23rc14 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:271cfd649bfc6f64cff1b1e4048c91689ed007c758fbaf742c380dea90b2bcac \
-    --hash=sha256:456ebf4bb2f9e5a610ad7fcb3e850fcae3a24006bea9745878000266fd6e68f6
+rime==0.2.23rc15 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:9860f2f9b4e9e47d2db963998ab5cff8040b34b934c59b8170fabe90c1a39192 \
+    --hash=sha256:b1e8c832f1b3c834fef49d7439906215980ba6254450b29fc0fc934788a961eb
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)

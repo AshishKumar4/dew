@@ -897,8 +897,8 @@ class RimeRead:
 
 
 NVFP4_PACKING = _rime_packing(
-    formats.NVFP4_LAYOUT.group, formats.NVFP4_LAYOUT.words_per_group, (formats.NVFP4_LAYOUT.width, 1, 0))
-"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`formats.NVFP4_LAYOUT`): each 16 depths of a row
+    NVFP4_BLOCKS.depth, NVFP4_BLOCKS.depth // bits.E2M1.codes_per_word, (bits.E2M1.width, 1, 0))
+"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`bits.packed`'s order): each 16 depths of a row
 two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural order."""
 
 
