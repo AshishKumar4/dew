@@ -553,7 +553,8 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
         pool = [jax.ShapeDtypeStruct((most + 1, size), jnp.uint8, sharding=lies)
                 for size, lies in ((near, here), (far, here.with_memory_kind("pinned_host")))]
         other = jax.ShapeDtypeStruct((beside,), jnp.uint8, sharding=pool[1].sharding)
-        return pages_held(jax.devices()[:devices], most, host=host, pool=pool, state=(pool, other))[0]
+        return pages_held(jax.devices()[:devices], most, host=host, capacity=host, pool=pool,
+                          state=(pool, other))[0]
 
     for near, far in ((1000, 0), (0, 1000), (500, 500)):
         assert (held(1, near, far), held(2, near, far), held(1, near, far, 1500)) == (3, 1, 2)

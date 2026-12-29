@@ -65,19 +65,33 @@ def _rooms(devices: Sequence[Device], host: int, pool, state) -> list[tuple[int,
     return [(host, sum(pages), sum(every))]
 
 
-def steps_room(devices: Sequence[Device], *, host: int, state) -> int:
+def _capacity(devices: Sequence[Device], capacity: int) -> int:
+    """The bytes one of `devices` holds in all as stated, whatever its allocator gives now: the least
+    allocator limit of any (`bytes_limit`) where they state their memory, else its part of the `capacity`
+    bytes this process may hold of its host (a CPU's). What the steps' workspace is sized by, so it is the
+    same at every start and in a compile made ahead (`dew._cache.WORKSPACE`), a compiled step's peak
+    against what its allocator gives judged where it runs."""
+    memory = [device_memory(device) for device in devices]
+    if stated(memory):
+        return min(held["bytes_limit"] for held in memory)
+    return capacity // len(devices)
+
+
+def steps_room(devices: Sequence[Device], *, host: int, capacity: int, state) -> int:
     """The bytes `devices` hold for a server's steps' temporaries beside its `state` (trees of arrays or of
-    placed shapes) where it sizes no pool to them (`pages_held`'s): its first room's (`_rooms`) less the
-    state."""
-    room, _, taken = _rooms(devices, host, (), state)[0]
-    return room - taken
+    placed shapes) where it sizes no pool to them (`pages_held`'s): their stated capacity (`_capacity`) less
+    the state that lies in it (`_rooms`' first room's)."""
+    _, _, taken = _rooms(devices, host, (), state)[0]
+    return _capacity(devices, capacity) - taken
 
 
-def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) -> tuple[int, int]:
+def pages_held(devices: Sequence[Device], most: int, *, host: int, capacity: int, pool,
+               state) -> tuple[int, int]:
     """The pages a pool on each of `devices` holds for as long as its server lives: the `most` its rows could
-    come to, or as many as fit where that is fewer; and the bytes its devices hold for the steps' temporaries
-    beside it, its first room's (`_rooms`: its devices' where they state their memory) less the rest of the
-    state and the pool at those pages, the steps' workspace (`dew._cache.WORKSPACE`). `pool` is the pool laid
+    come to, or as many as fit where that is fewer, by the room each allocator has to give now; and the
+    bytes its devices hold for the steps' temporaries beside it, their stated capacity (`_capacity`) less
+    the rest of the state and the pool at those pages that lie there (`_rooms`' first room's), the steps'
+    workspace (`dew._cache.WORKSPACE`), the same at every start that holds as many. `pool` is the pool laid
     at the most (`laid`), and `state` all a server places beside its weights, the pool among it: trees of
     arrays or of placed shapes. The pool takes two thirds at most of the room that the rest of the state and
     its null page leave, the last third the steps' (row 20318). Devices with no such room for one page, or
@@ -92,9 +106,9 @@ def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) 
         if left < 0 or held < 1:
             raise ValueError(f"a server's pool has no room for a page of {page} bytes and the steps over it: "
                              f"of {room} bytes beside the weights, the rest of its state leaves {left}")
-    room, whole, taken = rooms[0]
+    _, whole, taken = rooms[0]
     page = whole // laid(most)
-    return held, room - (taken - page * most) - page * held
+    return held, _capacity(devices, capacity) - (taken - page * most) - page * held
 
 
 def placed_after(executable: jax.stages.Compiled | None, sent: int) -> Terms:

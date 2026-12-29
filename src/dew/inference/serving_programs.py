@@ -29,7 +29,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew._coordination import agreed_values, spanned, within
-from dew._devices import device_memory
+from dew._devices import device_memory, host_memory_bytes
 from dew._pool import host_resources, share_among, sharing_key
 from dew._records import JSON
 from dew.batch import Variables
@@ -337,10 +337,11 @@ class Programs:
         devices = list(self.landing.addressable_devices)
         # What each process may take of its host, among the server's others there.
         share = share_among(*self.agreed("a server's hosts", sharing_key, dict))
-        host = host_resources(share=share)[1]
+        # And what it may hold of it as stated, which sizes the steps' workspace alike at every start.
+        host, capacity = host_resources(share=share)[1], host_memory_bytes() // share.processes
         if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
-            _, said = self.agreed("a server's steps' room",
-                                  lambda: steps_room(devices, host=host, state=placed), int)
+            _, said = self.agreed("a server's steps' room", lambda: steps_room(
+                devices, host=host, capacity=capacity, state=placed), int)
             self.workspace = min(said)
             return model, shapes
         pooled = pooled_in(placed.decoder.cache)
@@ -349,7 +350,8 @@ class Programs:
         # The states its rows' prefixes leave are kept beside the rows' own (row 20331).
         kept = state_store(placed.decoder, rows.states * self.groups) if rows.stateful else None
         _, said = self.agreed("a server's pool", lambda: pages_held(
-            devices, rows.count, host=host, pool=pool, state=(placed, kept)), lambda held: [*held])
+            devices, rows.count, host=host, capacity=capacity, pool=pool, state=(placed, kept)),
+            lambda held: [*held])
         count, self.workspace = (min(each) for each in zip(*said, strict=True))
         if count == rows.count:
             return model, shapes
