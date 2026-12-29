@@ -70,11 +70,20 @@ def _answered(op: str, token, path: tuple | None):
 
 
 def held_rules() -> HeldRules:
-    """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`): what a
-    declared derivative's call holds for its rule, which JAX may trace past Qwix's interception or within
-    another provider's module, and a call Qwix's dispatch is suspended around holds within it
-    (`dew._cache.QWIX_RULES`, `dew._cache.unintercepted`). Each is read through the rule's fact in the
-    caller's scope (`_rule_here`), so a recording around the call holds on the rules it holds."""
+    """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`), read only:
+    what a declared derivative's call holds for its rule, which JAX may trace past Qwix's interception or
+    within another provider's module (`dew._cache.QWIX_RULES`); its call's own reads reach the recordings
+    around it, as its rule runs outside what it holds."""
+    token = interception_token()
+    path = _path(token)
+    rules = tuple((op, _answered(op, token, path)) for op in _RULED)
+    return HeldRules(_facts.stated(rules), rules)
+
+
+def suspended_rules() -> HeldRules:
+    """`held_rules` read through the rule's fact in the caller's scope (`_rule_here`): what a call Qwix's
+    dispatch is suspended around holds within it (`dew._cache.unintercepted`), where every read answers
+    them and none reaches a recording around the call, which holds on these instead."""
     place = None if (path := _path(interception_token())) is None else ("here", path)
     rules = tuple((op, _rule_here(op, place)) for op in _RULED)
     return HeldRules(_facts.stated(rules), rules)

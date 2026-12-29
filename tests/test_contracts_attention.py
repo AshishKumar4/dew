@@ -212,8 +212,9 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
     """An int8 quantized model's attention under a zero fill of every logit (`mask_fill`), whose quantized
     launch runs with Qwix's dispatch suspended (`dew._cache.unintercepted`) and its reverse taken once the
     model's call returned: the rules its call answered are held within it, so it weighs the hidden values
-    as the unmasked call does, forward and back; and so it does within another provider's module (an fp8
-    one Qwix quantizes directly), its own provider's rule read there, computing as on its own."""
+    as the unmasked call does, forward and back; and so it does within another provider's module (an int8
+    one Qwix quantizes directly, whose interception stands beside its own), the rules both answer held
+    alike. An fp8 provider's rule is one Rime's quantized attention refuses (`AttentionCase.quantized`)."""
     qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
@@ -232,7 +233,7 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
             return self.inner(value, causal)
 
     value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
-    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.float8_e4m3fn, act_qtype=jnp.float8_e4m3fn)
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     int8 = Quantization(dtype="int8").apply(Model())
 
     def runs(model):
@@ -244,12 +245,11 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
 
         return run(causal=True), run(causal=False)
 
-    own, nested = runs(int8), runs(qwix.quantize_model(Around(int8), qwix.QtProvider([rule])))
     # Every logit is zero. A zero fill therefore gives exactly the unmasked scores.
-    for (filled, unmasked), (within, within_unmasked) in zip(zip(*own), zip(*nested), strict=True):
-        np.testing.assert_array_equal(filled, unmasked, strict=True)
-        np.testing.assert_array_equal(within, filled, strict=True)
-        np.testing.assert_array_equal(within_unmasked, unmasked, strict=True)
+    for model in (int8, qwix.quantize_model(Around(int8), qwix.QtProvider([rule]))):
+        filled, unmasked = runs(model)
+        for actual, expected in zip(filled, unmasked, strict=True):
+            np.testing.assert_array_equal(actual, expected, strict=True)
 
 
 def test_a_quantized_attention_step_is_taken_again_with_no_trace():

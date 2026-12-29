@@ -1346,7 +1346,7 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
     """`function` run with a quantization provider's interception off, where Qwix is loaded (its
     `disable_interceptions`, qwix/_src/interception.py): a trace of Dew's own, a quantized attention's
     forward and backward, whose products are no model's for a rule to quantize. The rules Qwix answers at
-    its call are held within it (`QWIX_RULES`, `dew.nn.qwix_rules.held_rules`) while its providers stand
+    its call are held within it (`QWIX_RULES`, `dew.nn.qwix_rules.suspended_rules`) while its providers stand
     (`QWIX_AROUND`), Qwix's dispatch suspended there: the quantized operation it realizes reads its call's
     rules, and so does a declared call within it, whenever JAX traces that call's rule. `function` itself
     where no provider can intercept."""
@@ -1357,9 +1357,9 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
 
     @functools.wraps(function)
     def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        from dew.nn.qwix_rules import held_rules, interception_token
+        from dew.nn.qwix_rules import interception_token, suspended_rules
 
-        with QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()):
+        with QWIX_RULES(suspended_rules()), QWIX_AROUND(interception_token()):
             return disabled(*args, **kwargs)
 
     return held
