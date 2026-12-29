@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.layout import counted_back, prefix_sum
+from dew.mesh import whole_along
 from dew.nn.attention import AttentionImpl
 from dew.nn.attention_masks import KeyBits, visibility_mask, whole_beside
 from dew.nn.documents import CrossDocuments, document_begins, document_ids, document_mask
@@ -212,17 +213,18 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
         held = (None if (masking.valid is None and runs is None) or masking.window is None
                 else masking.key_places if masking.query_places is None
                 else (masking.query_places, masking.key_places))
-        # Every operand of its pairwise visibility whole beside the queries' sequence, settled once
-        # (`whole_beside`): an Explicit axis splitting it would place each visibility and the counts'
-        # differences on it twice, a query's side and a key's.
-        (mask, documents, valid, runs, held, blocks, images, slots, real, first_ids,
-         first_valid) = whole_beside(masking.query, (
-             masking.mask, documents, masking.valid, runs, held, groups.block_groups, groups.image_groups,
-             masking.query_slots, real, shared.documents, shared.valid))
+        # Each operand of its pairwise visibility a key's side reads whole beside the queries' sequence,
+        # settled once (`whole_beside`; a caller's mask along its keys alone): an Explicit axis splitting it
+        # would place each visibility and the counts' differences on it twice, a query's side and a key's.
+        # A query's own (its runs, its slots) and a mask's queries stay as they lie.
+        mask = None if masking.mask is None else whole_along(masking.mask, -1)
+        documents, valid, held, blocks, images, real, first_ids, first_valid = whole_beside(masking.query, (
+            documents, masking.valid, held, groups.block_groups, groups.image_groups, real, shared.documents,
+            shared.valid))
         # What the call shows each query of its own keys, as its attention reads it (`_attended`).
         seen = visibility_mask(masking.query.shape[1], masking.key.shape[-3], masking.causal, masking.window,
                                mask, documents, block_groups=blocks, image_groups=images, key_valid=valid,
-                               key_runs=runs, places=held, query_slots=slots)
+                               key_runs=runs, places=held, query_slots=masking.query_slots)
         # Its first pass's keys by their own documents too, never the call's alone (`sources`' ids).
         prior = seen if documents is None or first_ids is None else seen & document_mask(
             CrossDocuments(document_ids(documents)[0], first_ids))[:, None]
