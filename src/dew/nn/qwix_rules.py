@@ -231,14 +231,13 @@ a program made under it is made under is held for no later call (`dew._facts.unr
 def _entry() -> tuple:
     """Where a program begins as Qwix decides its products: the active providers' dispatch keys (their kinds,
     rules and own options) in the order their dispatch falls through them (`qwix.pallas.active_rules`), the
-    calling module's path (`_path`), and a declared call's held rules (`_rules_held`), each stated, none where
-    there is none."""
+    calling module's path as their rules are read there (`_path`: a declared call's own where its held rules
+    answer, past Qwix's interception too), and a declared call's held rules (`_rules_held`), each stated,
+    none where there is none: a rule read where the program began placed beneath it (`_from_begin`), asked
+    again beneath wherever the program is taken, another call's held rules answering at that call."""
     token = interception_token()
     held = _rules_held(token)
-    statement = None if held is None else held.statement
-    if token is None:
-        return (), None, statement
-    return _stack(token), _path(token), statement
+    return () if token is None else _stack(token), _path(token), None if held is None else held.statement
 
 
 def _stack(token) -> Hashable:

@@ -253,10 +253,10 @@ def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_c
             return Leaf(self.traced, name="leaf")(x)
 
     def applied(x):
-        return Child(False).apply({}, x)
+        return Child(traced=False).apply({}, x)
 
     def told(x):
-        return Child(True).apply({}, x)
+        return Child(traced=True).apply({}, x)
 
     body = derivatives.declared_derivative(
         Protected(), applied, lambda x: (told(x), None),
