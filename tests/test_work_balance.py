@@ -24,7 +24,7 @@ from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, orderi
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
-from dew.data.pipeline import LAID_DOCUMENTS, Phases, Pipeline, Rejected
+from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
 from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
@@ -209,6 +209,21 @@ def test_a_balanced_read_resumes_from_any_step_into_the_batches_it_would_have_gi
                       Pipeline(Memory([laid(each) for each in rows(lengths)])),
                       Pipeline(Memory(rows(lengths))).map(Laid())))
     assert flat == coordinated == windows and sorted(itertools.chain(*flat)) == list(range(36))
+
+
+def test_a_mix_of_windows_their_own_steps_lay_out_deals_and_states_them_by_their_documents():
+    """A balanced batch over a mix whose members each lay their windows out (`Laid`: a grouped decision
+    window's rows, their documents under `LAID_DOCUMENTS`, no token field's segment ids) reads each row's
+    work from its documents, as what arrives from its members holds it (`balance.arriving_work`), deals
+    every row once, and its plan states that work beside its dealing (row 21112: the mix's own stages named
+    no step laying windows out, its rows read for token segment ids they lack and its plan stating no
+    `balance_work`)."""
+    lengths = [(index * 5) % 8 + 1 for index in range(40)]
+    members = tuple(Pipeline(Memory(rows(lengths)[part::2])).map(Laid()) for part in (0, 1))
+    mixed = Pipeline(Mixture(members, (1.0, 1.0))).batch(4, balance=WorkBalance(steps=3))
+    assert balance.balance_rules(mixed) == {"balance": WorkBalance.DEALING, "balance_work": WorkBalance.LAID}
+    given = resumed_pass(compile(mixed, read="memory", loading=READ), 9, range(1, 8), ids)
+    assert sorted(itertools.chain(*given)) == list(range(36))
 
 
 @pytest.mark.mesh(devices=2)

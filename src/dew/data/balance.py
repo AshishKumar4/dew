@@ -43,6 +43,7 @@ from dew.data.pipeline import (
     Shuffle,
     WorkBalance,
     chains,
+    children,
     lays_out_windows,
 )
 from dew.data.staging import Stage
@@ -50,13 +51,6 @@ from dew.layout import token_fields, token_layout
 
 if TYPE_CHECKING:
     from dew.data.lowering import _Build
-
-
-def laid_out(pipeline: Pipeline) -> bool:
-    """Whether a step before the chain's batch lays its windows out itself (`LaysOutWindows`: a decision's
-    rows, `dew.decision.rows.PackedRows`), holding their documents under `LAID_DOCUMENTS`; a memory read's
-    steps among those it ran as it held its rows (`_written`)."""
-    return lays_out_windows(_written(pipeline.source, pipeline.stages[:pipeline.batch_at]))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -71,18 +65,27 @@ class RowWork:
 
 def row_work_of(balance: WorkBalance, pipeline: Pipeline) -> RowWork:
     """What a balanced batch reads its rows' work of (`RowWork`): the field it names (`WorkBalance.field`),
-    else the documents of windows a step lays out itself (`laid_out`), else the first token field of the
-    last pack before the batch (a memory read's held one among them), or of the packed source's, else the
-    default."""
-    if balance.field is not None:
-        return RowWork(balance.field)
-    if laid_out(pipeline):
+    else what its rows arrive at the batch holding it in (`arriving_work`)."""
+    return RowWork(balance.field) if balance.field is not None else arriving_work(pipeline)
+
+
+def arriving_work(pipeline: Pipeline) -> RowWork:
+    """What the rows arriving at `pipeline`'s batch hold their work in (`RowWork`): the documents of windows
+    a step before it lays out itself (`LaysOutWindows`), else the first token field of the last pack before
+    it, a memory read's steps among those it ran as it held its rows (`_written`); else, a chain combining
+    others (a mixture's, phases', a concatenation's), what theirs arrive holding it in, one for all as the
+    batch stacks their rows together; else the packed source's first token field, else the default."""
+    stages = _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
+    if lays_out_windows(stages):
         return RowWork(LAID_DOCUMENTS, laid=True)
-    # A memory read's packs among the stages it ran as it held its rows (`_written`).
-    packs = [stage for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
-             if isinstance(stage, Pack)]
-    if packs:
+    if packs := [stage for stage in stages if isinstance(stage, Pack)]:
         return RowWork(packs[-1].fields[0])
+    if nested := children(pipeline):
+        works = {arriving_work(child) for child in nested}
+        if len(works) > 1:
+            raise ValueError(f"a balanced batch reads each row's work one way, and the chains it combines "
+                             f"arrive holding it apart: {sorted(map(str, works))}")
+        return works.pop()
     if isinstance(pipeline.source, PackedLayout):
         return RowWork(pipeline.source.packed_layout()[0].fields[0])
     return RowWork(TOKEN_FIELDS[0])

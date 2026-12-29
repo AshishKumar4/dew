@@ -304,6 +304,28 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert priced_gathers([*gathered, across], mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure():
+    """A run over an FSDP mesh that states no FSDP link hands its fit search that link's figure for the
+    placement it spans (`StepCompiler.link_rates`: the one `link_figure` keeps by `link_topology`, a
+    resumed run's as its rung recorded it), so a candidate's FSDP gathers are priced at it, not unbounded;
+    a stated link at its statement (row 21108: only a stated rate priced them, every default run's search
+    keeping its incumbent)."""
+    from test_compile_ahead import fine_tune
+
+    from dew.distributed.placement import link_topology
+    from dew.mesh import FSDP_AXIS
+    from dew.nn.sharding import Link
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    measured = fine_tune(mesh)._compiler
+    measured._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.5e10}
+    assert measured.link_rates(mesh) == {FSDP_AXIS: 2.5e10}
+    stated = fine_tune(mesh, links={FSDP_AXIS: Link(1.0e11, None)})._compiler
+    assert stated.link_rates(mesh) == {FSDP_AXIS: 1.0e11}
+
+
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
     """Choose residuals before compiling the finer split, retrying without them only on a miss."""
     from types import SimpleNamespace

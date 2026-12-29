@@ -1103,8 +1103,8 @@ class StepCompiler[L, E](Ladder[L, E]):
     @property
     def gather_rate(self) -> float | None:
         """The bytes a second one device receives in an FSDP all-gather where the run states its FSDP link
-        (`stated_links`), which a fit search prices a lighter remat's microbatches by (`FitSearch.lighter`);
-        None where it states none."""
+        (`stated_links`), which a recorded rung is keyed by (`rungs.recorded_rung`); None where it states
+        none, a search pricing its gathers at the link's measured figure (`link_rates`)."""
         link = self.stated_links.get(FSDP_AXIS)
         return None if link is None else link.bytes_per_second
 
@@ -1119,25 +1119,34 @@ class StepCompiler[L, E](Ladder[L, E]):
         devices = list(mesh.devices.flat)
         peaks = [peak for device in devices if (peak := gpu_target(device.device_kind).bf16_peak) is not None]
         peak = max(peaks) if len(peaks) == len(devices) else None
-        links = {}
-        for axis in (TENSOR_AXIS, SEQUENCE_AXIS):
-            if mesh.shape.get(axis, 1) == 1:
-                continue
-            ahead_links = self._ahead_links
-            stated = ahead_links.get(axis, self.stated_links.get(axis))
-            if stated is not None:
-                links[axis] = Link(stated.bytes_per_second, stated.flops_per_second)
-                if axis not in ahead_links:
-                    self._bandwidths[mesh, axis] = stated.bytes_per_second
-                continue
-            if deviceless(devices[0]):
-                links[axis] = Link(None, peak)
-                continue
-            if (mesh, axis) not in self._bandwidths:
-                self._bandwidths[mesh, axis] = None if peak is None else link_figure(
-                    mesh, axis, self._resumed_links)
-            links[axis] = Link(self._bandwidths[mesh, axis], peak)
-        return links
+        return {axis: self._link(mesh, axis, peak, measured=peak is not None)
+                for axis in (TENSOR_AXIS, SEQUENCE_AXIS) if mesh.shape.get(axis, 1) > 1}
+
+    def link_rates(self, mesh: Mesh) -> dict[str, float]:
+        """The bytes a second of each link of `mesh` a weight gather may cross (`repricing.updated`): its
+        tensor and sequence axes' (`links`) and its FSDP axis's, stated, a step compiled ahead's, or
+        measured over the devices that hold it (`link_figure`, keyed by the placement it spans); none
+        over a compile-only GPU. The FSDP figure decides only a fit's pricing, so a device the peak table
+        does not name measures it too."""
+        links = self.links(mesh)
+        if mesh.shape.get(FSDP_AXIS, 1) > 1:
+            links[FSDP_AXIS] = self._link(mesh, FSDP_AXIS, None, measured=True)
+        return {axis: rate for axis, link in links.items() if (rate := link.bytes_per_second) is not None}
+
+    def _link(self, mesh: Mesh, axis: str, peak: float | None, *, measured: bool) -> Link:
+        """`mesh`'s `axis`'s link (`links`): stated or a step compiled ahead's as stated, else none over a
+        compile-only GPU, else its figure where `measured`, once a mesh (`link_figure`)."""
+        ahead_links = self._ahead_links
+        stated = ahead_links.get(axis, self.stated_links.get(axis))
+        if stated is not None:
+            if axis not in ahead_links:
+                self._bandwidths[mesh, axis] = stated.bytes_per_second
+            return Link(stated.bytes_per_second, stated.flops_per_second)
+        if deviceless(mesh.devices.flat[0]):
+            return Link(None, peak)
+        if (mesh, axis) not in self._bandwidths:
+            self._bandwidths[mesh, axis] = link_figure(mesh, axis, self._resumed_links) if measured else None
+        return Link(self._bandwidths[mesh, axis], peak)
 
     def compile(self, stepping: Stepping, state: TrainState, batch: Batch,
                 trials: Trials | None = None) -> Compiled:
@@ -1956,9 +1965,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, gather_rate=self.gather_rate,
-            link_rates={axis: link.bytes_per_second for axis, link in self.links(mesh).items()
-                        if link.bytes_per_second is not None})
+            frontier=frontier, link_rates=self.link_rates(mesh))
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
