@@ -1357,6 +1357,11 @@ class LogitsChain:
     def greedy(self) -> bool:
         return bool(self.transforms) and type(self.transforms[-1]) is Greedy
 
+    @property
+    def likeliest(self) -> bool:
+        """Whether the chain is a Greedy alone, whose draw is the argmax of the model's own distribution."""
+        return self.greedy and len(self.transforms) == 1
+
     def kept(self, state: StepState, logits: jax.Array) -> Kept | None:
         """The chain's distribution over `logits` `[rows, vocab]` held as its tokens alone, where the chain
         keeps a few: at most `k` past a `TopK`, the one token a `Greedy` picks. None where it bounds none. A
@@ -1442,10 +1447,10 @@ def finish(stopping: Finishing) -> Callable[[StepState, jax.Array], Finish]:
 
 def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *, width: int, vocab: int
                   ) -> bool:
-    """Whether a policy's `transforms` or criteria read the tokens a row holds (`StepState.tokens`, `valid`),
-    as a penalty, a banned n-gram or a stop string does, and not its scores, its counts and its last draw
-    alone: told by a trace of them, a caller's own among them, over a row of `width` slots and `vocab`
-    scores."""
+    """Whether a policy's `transforms` or criteria read the tokens a row holds (`StepState.tokens`), as a
+    penalty, a banned n-gram or a stop string does, and not its scores, its counts (`StepState.valid`'s among
+    them) and its last draw alone: told by a trace of them, a caller's own among them, over a row of `width`
+    slots and `vocab` scores."""
     def drawn(state: StepState, logits: jax.Array, token: jax.Array) -> tuple[jax.Array, Finish]:
         return chain(transforms)(state, logits), finish(stopping)(state, token)
 
@@ -1460,8 +1465,8 @@ def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *,
     program = jax.make_jaxpr(drawn)(*jax.eval_shape(held)).jaxpr
     read = {operand for equation in program.eqns for operand in equation.invars
             if not isinstance(operand, core.Literal)}
-    # The state's first two leaves are its tokens and which of them are real.
-    return any(slots in read for slots in program.invars[:2])
+    # The state's first leaf is its tokens.
+    return program.invars[0] in read
 
 
 def criterion(stopping: Finishing | Sequence[Stopping]) -> Callable[[StepState, jax.Array], jax.Array]:

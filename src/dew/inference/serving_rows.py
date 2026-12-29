@@ -123,17 +123,17 @@ class RowField(NamedTuple):
 
 def row_fields(width: int, grouped: Sequence[str], *, key: KeyData, slots: int, pages: int, capacity: int,
                passes: int, opening: np.ndarray | None, context: tuple[int, int, DTypeLike] | None,
-               laned: bool = False) -> dict[str, RowField]:
+               laned: bool = False, told: bool = True) -> dict[str, RowField]:
     """What each row of an admission holds, by name: its piece padded to `width` tokens with the `grouped`
     fields some piece carries (prompts without groups keep the causal call); its request's data, the slot
     past its group's `slots` where it admits none; its `key`, its table of `pages`, its history of `capacity`
-    slots and its count of a looped model's `passes`, every one where its request gives none; where rows
+    slots where the policy is `told` its rows' tokens (`Programs.reads_history`) and its count of a looped
+    model's `passes`, every one where its request gives none; where rows
     draft by price what each opens at (`opening`); and its cross-attention's context (its slots, features and
     dtype), which every piece carries, so a row going on over a former occupant's slot reads its own. Where
     several pieces are one prompt's (`laned`, `StepSizes.lane`), each names the place its own tokens take in
-    the row's history, and whether that is empty before them, in the whole history's stead."""
-    history = {"places": RowField(()), "opens": RowField((), np.bool_)} if laned else {
-        "history": RowField((capacity,)), "history_valid": RowField((capacity,), np.bool_)}
+    the row's history, in the whole history's stead."""
+    history = {"places": RowField(())} if laned else {"history": RowField((capacity,))} if told else {}
     return {
         "tokens": RowField((width,)), VALIDITY_FIELD: RowField((width,), np.bool_),
         **dict.fromkeys(grouped, RowField((width,), fill=-1)),
@@ -154,16 +154,14 @@ class Shared(NamedTuple):
     """The row's slot within its group."""
     place: int
     """Where the first of them lies in the row's history (`Admission.places`)."""
-    opens: bool
-    """Whether they are the first of the row's the history holds."""
     tokens: np.ndarray
 
 
 def shared_fields(lane: int, *, slots: int) -> dict[str, RowField]:
     """What each lane of `lane` tokens a row shares holds as it is written in the row's history, in the order
     `serving_kernel.remembered` takes them, the slot past its group's `slots` where it writes none."""
-    return {"slots": RowField((), fill=slots), "places": RowField(()), "opens": RowField((), np.bool_),
-            "tokens": RowField((lane,)), "real": RowField((lane,), np.bool_)}
+    return {"slots": RowField((), fill=slots), "places": RowField(()), "tokens": RowField((lane,)),
+            "real": RowField((lane,), np.bool_)}
 
 
 def admission_of(held: Mapping[str, jax.Array], grouped: Sequence[str]) -> Admission:
@@ -178,7 +176,9 @@ class NextPiece(NamedTuple):
     """A seated row's next prompt piece as every process reads it to size a step (`Server._sized`): the tokens
     of its prompt it covers, `start` to `end`; `least`, the end of the shortest it could be instead; `most`,
     the tokens it is padded to at most where it holds no more of them than that (`Row.cut`, else the server's
-    `chunk`; 0 for no bound); its prompt's `length`; the group `fields` it carries; and the row's `seat`."""
+    `chunk`; 0 for no bound); its prompt's `length`; the group `fields` it carries; the row's `seat`; and
+    the seats of the rows it goes `after`: those still to write a page it reads (`Pages.reserve`'s `whole`),
+    whose pieces run in its step or before it."""
 
     start: int
     end: int
@@ -187,6 +187,7 @@ class NextPiece(NamedTuple):
     length: int
     fields: tuple[str, ...]
     seat: int
+    after: Sequence[int] = ()
 
     @property
     def final(self) -> bool:
@@ -263,6 +264,9 @@ class Row:
     writing: tuple[bytes, ...] = ()
     """The hashes of the full prompt pages the row writes that no page names yet (`Pages.reserve`),
     which a prompt sharing them waits for until the row publishes them or ends."""
+    awaits: tuple[int, ...] = ()
+    """The pages the row shares that one seated before it in its step was still to write
+    (`Reserved.awaits`)."""
     leaving: tuple[bytes, ...] = ()
     """The hashes of the pages after which the row has still to leave its state (`snapshots`), which a prompt
     sharing them waits for (`Pages.leaving`)."""
@@ -279,8 +283,8 @@ class Row:
     """The prompt tokens after which the row's slot holds its drafter's last states (`Admission.ran`): those
     its own pieces ran, and a shared prefix's where a state was restored with them."""
     told: bool = False
-    """Whether its slot's history on the device holds its tokens, where pieces write it: what the slot's last
-    row left there went as the first of its own were written (`Admission.opens`)."""
+    """Whether its slot's history on the device holds the tokens no piece of its own brings
+    (`Server._recalled`), or a piece of it has gone since it was seated, before which those are written."""
     snapshots: tuple[int, ...] = ()
     """The prompt lengths, page boundaries past its shared prefix, after which the row's state is kept for a
     later prompt that shares its pages (`PagedRows.boundaries`)."""
@@ -670,7 +674,7 @@ class PagedRows:
                 reserved = part.reserve(row.prompt, total, salt, whole=whole, session=row.session)
                 if reserved is not None:
                     row.salt, row.unkeyed = salt, False
-                    row.pages, row.prefilled, entry, row.writing = reserved
+                    row.pages, row.prefilled, entry, row.writing, row.awaits = reserved
                     row.held = row.due = row.prefilled
                     row.restore = None if entry is None else group * self.states + entry
                     row.ran = 0 if entry is None else row.prefilled

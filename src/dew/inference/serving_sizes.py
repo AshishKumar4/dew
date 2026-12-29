@@ -56,6 +56,10 @@ class Reading(NamedTuple):
     """The tokens its rows feed it."""
     timed: tuple[tuple[int, float], ...]
     """The tokens each timed step read of prompts, the fewest first, and its seconds past a draw's."""
+    forward: float = 0.0
+    """The seconds past a draw's that a step reading any prompt takes whatever it reads: none where the
+    prompts run in the drawing rows' forward, a forward's own where they run in one of their own
+    (`StepSizes.two_forwards`)."""
 
     @property
     def token(self) -> float:
@@ -69,12 +73,12 @@ class Reading(NamedTuple):
         most their share between the two timed on either side; past the largest timed, each more as long as
         its own took, or as the fastest's where those take less. So a server tries a step that might cost
         less, and goes by what it then takes."""
-        fewer, less = max((each for each in self.timed if each[0] <= tokens), default=(0, 0.0))
+        fewer, less = max((each for each in self.timed if each[0] <= tokens), default=(0, self.forward))
         more, longer = min((each for each in self.timed if each[0] >= tokens), default=(0, 0.0))
         if fewer == tokens:
             return less
         if not more:
-            return less + min(self.token, less / fewer) * (tokens - fewer)
+            return less + min(self.token, (less - self.forward) / fewer) * (tokens - fewer)
         least = max(less, self.token * (self.fed + tokens) - self.drawing)
         return min(least, less + (longer - less) * (tokens - fewer) / (more - fewer))
 
@@ -134,32 +138,39 @@ class Padding:
         del self.spent[chosen]
         return chosen
 
-    def _beside(self, iterations: int) -> list[tuple[int, float, float, int]]:
+    def _beside(self, iterations: int, apart: bool = False) -> list[tuple[int, float, float, int]]:
         """Each step timed that reads prompts beside rows that draw: its prompts' tokens, its seconds past the
         longest step that only draws over no more rows and slots than it, as a larger one's seconds say
         nothing of it, an iteration one of the `iterations` a call of those runs; that one's; and the tokens
-        its own rows feed."""
+        its own rows feed. Where the prompts run in a forward of their own (`apart`), a step of theirs alone
+        (`Dense.alone`) times that forward too, its seconds all past a draw's."""
         draws = [(held, seconds / iterations) for (size, held), seconds in self.took.items() if size is None]
         timed = []
         for (size, held), seconds in self.took.items():
             within = [drew for drawn, drew in draws if all(map(operator.le, drawn, held))]
-            if size is not None and size.rows and not size.alone and within and seconds > max(within):
-                timed.append((size.rows * size.piece.width, seconds - max(within), max(within),
-                              held.rows * held.tokens))
+            if size is None or not size.rows or not within or (size.alone and not apart):
+                continue
+            past = seconds if size.alone else seconds - max(within)
+            if past > 0:
+                timed.append((size.rows * size.piece.width, past, max(within), held.rows * held.tokens))
         return timed
 
-    def reading(self, width: int, iterations: int) -> Reading:
+    def reading(self, width: int, iterations: int, apart: bool = False) -> Reading:
         """What the tokens of prompts a step reads cost it, by every step timed that reads any (`_beside`), a
         draw as long as one beside the most of them. Until one has been timed, an iteration is taken to last
-        as long as `width` tokens do."""
-        timed = self._beside(iterations)
+        as long as `width` tokens do, and a prompts' forward of its own (`apart`) as an iteration and its
+        tokens. That forward's fixed seconds are at most a draw's, which reads the same weights, and at most
+        the least any timed one took."""
+        timed = self._beside(iterations, apart)
         if not timed:
-            return Reading(1.0, width, ((width, 1.0),))
+            return (Reading(1.0, width, ((width, 2.0),), 1.0) if apart
+                    else Reading(1.0, width, ((width, 1.0),)))
         _, _, drawing, fed = max(timed)
         least: dict[int, float] = {}
         for tokens, past, _, _ in timed:
             least[tokens] = min(past, least.get(tokens, past))
-        return Reading(drawing, fed, tuple(sorted(least.items())))
+        return Reading(drawing, fed, tuple(sorted(least.items())),
+                       min(drawing, *least.values()) if apart else 0.0)
 
     def completed(self, iteration: int, slots: int, requests: Iterable[tuple[int, int, int, int]],
                   occupied: dict[int, int]) -> None:
@@ -212,8 +223,8 @@ class Padding:
 
         return lost
 
-    def lost_in_rows(self, left: Sequence[Sequence[int]], beside: int, width: int, iterations: int
-                     ) -> Callable[[int, int], float]:
+    def lost_in_rows(self, left: Sequence[Sequence[int]], beside: int, width: int, iterations: int, *,
+                     apart: bool = False, queued: int = 0) -> Callable[[int, int], float]:
         """What prompts padded a row each and the `beside` rows that draw lose (`_lost`) where a step reads a
         count of rows a group, each padded to a width or cut to it, what is left of its prompt the next
         steps': called with both. `left` holds the tokens left of the prompts of each group with any, of the
@@ -222,8 +233,14 @@ class Padding:
         A row goes to the oldest prompt that waits as soon as the one before in it ends. The first step reads
         every row it is given at the width; each after it the fewest that hold what is left, at the least
         width: a prompt of 300 tokens goes in 256 and 64, not in 512. Between two steps in which some prompt
-        ends every one is alike, so it plays out those alone, however long the prompts are."""
-        reading, prompts = self.reading(width, iterations), sum(map(len, left))
+        ends every one is alike, so it plays out those alone, however long the prompts are.
+
+        Prompts that prefill in a forward of their own (`apart`) hold the devices from everything else while
+        their steps run: every row waits out the whole of them, these prompts', the rows' beside them and the
+        `queued` prompts' that wait for a later step, so what they lose counts the steps' seconds once for
+        each. A forward's fixed seconds are then paid once by many prompts read together where that costs the
+        first of them less than it saves the rest."""
+        reading, prompts = self.reading(width, iterations, apart), sum(map(len, left))
         past, drawing, most = functools.cache(reading.past), reading.drawing, max(map(sum, left))
         coming = self._coming()
 
@@ -265,8 +282,11 @@ class Padding:
             assert opening is not None, "prompts that wait"
             first = past(rows * padded)
             share = 0.0 if 2 * rows * padded >= most else coming(padded) / rows
-            return _lost(prompts, beside, drawing + first, behind - prompts * (drawing + opening),
-                         spent + first - opening, share)
+            waits = _lost(prompts, beside, drawing + first, behind - prompts * (drawing + opening),
+                          spent + first - opening, share)
+            if not apart:
+                return waits
+            return waits + max(1.0, share) * (prompts + beside + queued) * (clock + first - opening)
 
         return lost
 
@@ -365,11 +385,24 @@ class StepSizes:
         """Whether an admitting step runs more than its prompts' forward: a block's draft and verify."""
         return self.block > 1
 
+    @property
+    def two_forwards(self) -> bool:
+        """Whether an admitting step's prompts run in a forward of their own beside the rows', on the rows'
+        devices: not mixed into theirs (`Dense.mixed`), nor on a mesh of their own (`apart`)."""
+        return not (self.rows.placement.mixed or self.apart)
+
+    def alone(self, *, drawing: bool, final: bool) -> bool:
+        """Whether a step whose pieces end a prompt (`final`) or end none runs their forward and feeds no row
+        (`Dense.alone`), beside rows that are `drawing` or none: beside none a step that drafts and verifies
+        blocks has none to draw until a prompt ends, and one that samples a token a step feeds nothing to the
+        rows' own forward, each prompt that ends drawing its first from its prefill."""
+        return not drawing and (not final if self.iterates else self.two_forwards)
+
     def iterations(self, admitted: AdmittedSize | None) -> int:
-        """The iterations a call runs: a decoding one's `decode_steps`; one of a call that admits prompts, so
-        the slots fill at an iteration a call and a prompt's first token is read as it is drawn, whatever a
-        decoding call runs; none where it runs its prompts' pieces alone (`Dense.alone`)."""
-        return self.decode_steps if admitted is None else int(not admitted.alone)
+        """The iterations a call draws in: a decoding one's `decode_steps`; one of a call that admits prompts,
+        so the slots fill at an iteration a call and a prompt's first token is read as it is drawn, whatever a
+        decoding call runs; none where it runs its prompts' pieces `alone` and rows draw blocks."""
+        return self.decode_steps if admitted is None else int(not (self.iterates and admitted.alone))
 
     @property
     def continuing(self) -> bool:
@@ -567,7 +600,7 @@ class StepSizes:
                       for piece, end in held.items() for slots in continuing)
             for (piece, end), count, carried, own in itertools.product(
                     itertools.chain(held.items(), beside), counts, fields, owns):
-                for lone in {False, self.iterates and end < last}:
+                for lone in {False, self.alone(drawing=False, final=end >= last)}:
                     size = AdmittedSize(count, piece, carried, own, lone)
                     earliest[size] = min(earliest.get(size, end), end)
         # Only the steps that fit need their widths and reaches. Programs.admitting_calls adds the

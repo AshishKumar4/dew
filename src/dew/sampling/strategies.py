@@ -165,6 +165,12 @@ def recorded_head(transform) -> int:
     return transform.head if isinstance(transform, decoding.LogitsChain) else 0
 
 
+def _likeliest(transform) -> bool:
+    """Whether `transform` draws the argmax of the model's own distribution (`LogitsChain.likeliest`), which
+    `categorical.likeliest` draws, scores and checks in two walks of it."""
+    return isinstance(transform, decoding.LogitsChain) and transform.likeliest
+
+
 def headed(draws: Draws, head: Head | None) -> Draws:
     """`draws` carrying `head`, `[rows, budget, count]`, where it records one."""
     return draws if head is None else dataclasses.replace(draws, head_ids=head.ids,
@@ -381,8 +387,7 @@ def draw(state: StepState, logits: jax.Array,
     raw = logits.astype(jnp.float32)
     undefined = "the model produced an active row without a distribution to score"
     greedy = transform if isinstance(transform, decoding.LogitsChain) and transform.greedy else None
-    if greedy is not None and len(greedy.transforms) == 1 and model.dtype == raw.dtype:
-        # The model's own distribution's argmax: drawn, scored and checked in two walks of it.
+    if _likeliest(transform) and model.dtype == raw.dtype:
         token, selected, sound = categorical.likeliest(model)
         checkify.check(jnp.all(sound | ~state.active), undefined)
         return token, jnp.zeros(token.shape, jnp.float32), selected, Head.point(token, head) if head else None
@@ -1099,11 +1104,22 @@ def _coordinates(state: DecoderState, step: StepState, slots: jax.Array, held: j
     return base[:, None] + slots
 
 
+class _Best(NamedTuple):
+    """What a chain of the argmax alone (`LogitsChain.likeliest`) draws of each row's distribution and all a
+    block reads of it (`categorical.likeliest`): its likeliest `token`, that one's log probability (`raw`)
+    and whether the row holds a distribution (`sound`)."""
+
+    token: jax.Array
+    raw: jax.Array
+    sound: jax.Array
+
+
 class _Drafted(NamedTuple):
     """What one drafting pass leaves for the verification that follows it.
 
     `candidates` is the block's proposed tokens, `opening` the target's
-    distribution the first was drawn from, `drafts` the scores after the chain
+    distribution the first was drawn from, or its `_Best` where the chain
+    draws that alone, `drafts` the scores after the chain
     the draft drew each candidate after it from, over the vocabulary or the few tokens the chain keeps
     (`decoding.Kept`), `likelihoods` the log probability
     it drew each with, and `steps` the `StepState` at each slot. `offered`
@@ -1116,7 +1132,7 @@ class _Drafted(NamedTuple):
     """
 
     candidates: list[jax.Array]
-    opening: jax.Array
+    opening: jax.Array | _Best
     drafts: list[jax.Array | Kept]
     likelihoods: list[jax.Array]
     steps: list[StepState]
@@ -1168,10 +1184,12 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         return dataclasses.replace(before, active=drawing if ended is None else drawing & ~ended)
 
     opening = after(0, dataclasses.replace(step, active=active))
-    first = transform(opening, state.logits.astype(jnp.float32))
+    logits, best = state.logits.astype(jnp.float32), _likeliest(transform)
+    first = _Best(*categorical.likeliest(logits)) if best else transform(opening, logits)
     # A row holding its pending token draws none at the opening: its logits are those before the token, which
     # its history already holds (row 17289's review); it drafts on from it.
-    token = jnp.where(held, pending, select(keys[:, 0], first, opening.active & ~held))
+    token = jnp.where(held, pending, first.token if isinstance(first, _Best) else
+                      select(keys[:, 0], first, opening.active & ~held))
     every = jnp.ones(step.rows, bool)
     # A pending token's history already holds it: the criteria that saw it last block see it again.
     chain = _Chain(dataclasses.replace(state, selection={}) if plan.share_selection else state, state.hidden,
@@ -1376,9 +1394,10 @@ def chain_tree(ops: DecodeOps) -> DraftTree | None:
 def _taken(key: jax.Array, log_ratio: jax.Array) -> jax.Array:
     """Whether each row accepts a candidate whose target-over-draft log ratio is `log_ratio` `[rows]`: with
     probability `min(1, exp(log_ratio))`, each row its own key's uniform `key` `[rows]` whatever rows it is
-    drawn beside (`counted`)."""
+    drawn beside (`counted`). The uniform is below one and may be zero, so one the target gives no chance, a
+    ratio of -inf, is taken by none."""
     uniform = jax.vmap(jax.random.uniform)(counted(key))
-    return jnp.log(uniform) <= log_ratio
+    return jnp.log(uniform) < log_ratio
 
 
 def _positive_part(p: jax.Array, q: jax.Array) -> jax.Array:
@@ -1506,6 +1525,65 @@ def _emission(matched: jax.Array, replacement: jax.Array, proposed: jax.Array, s
     return emitted, recorded, jax.tree.map(lambda *slot: jnp.stack(slot, axis=1), *heads) if heads else None
 
 
+class _Judged(NamedTuple):
+    """What the target makes of a block's candidates: how many of them each row keeps, its first among them
+    (`matched`), and how many it was `offered`; the token drawn after those it keeps (`replacement`); and at
+    each of the block's `width + 1` slots the token `emitted`, the likelihoods `recorded` for it and, where
+    the chain records them, its distribution's likeliest tokens (`head`)."""
+
+    matched: jax.Array
+    offered: jax.Array
+    replacement: jax.Array
+    emitted: jax.Array
+    recorded: _Scored
+    head: Head | None
+
+
+def _judged(plan: Speculative, drafted: _Drafted, logits: jax.Array, verified: jax.Array,
+            proposed: jax.Array, keys: jax.Array, transform, walking: jax.Array,
+            draws: Callable[[jax.Array], jax.Array]) -> _Judged:
+    """The block's `proposed` tokens tested against the target's distributions, that of its first slot by the
+    state's `logits` and the rest by the `verified` ones (arXiv 2211.17192, algorithm 1), and the token after
+    those kept drawn in the rows that `draws` says, by how many each keeps, draw one."""
+    if isinstance(drafted.opening, _Best):
+        return _judged_by_best(drafted, drafted.opening, verified, proposed, walking, recorded_head(transform))
+    count_head = recorded_head(transform)
+    scored, heads = [], []
+    for at, token in enumerate(drafted.candidates):
+        raw = (logits if at == 0 else verified[:, at - 1]).astype(jnp.float32)
+        target = drafted.opening if at == 0 else transform(drafted.steps[at], raw)
+        scored.append(_Scored.of(target, raw, token))
+        if count_head:
+            heads.append(Head.of(target, count_head))
+    matched, offered = _matched(plan, keys, scored, drafted, walking)
+    target, raw, last = _ended(drafted, verified, matched, matched < offered, transform)
+    replacement = select(keys[:, 2 * plan.block], last, draws(matched))
+    return _Judged(matched, offered, replacement, *_emission(
+        matched, replacement, proposed, scored, _Scored.of(target, raw, replacement),
+        [*heads, Head.of(target, count_head)] if count_head else []))
+
+
+def _judged_by_best(drafted: _Drafted, opening: _Best, verified: jax.Array, proposed: jax.Array,
+                    walking: jax.Array, count_head: int) -> _Judged:
+    """`_judged` where the chain draws the argmax of the model's own distribution: a candidate is kept while
+    it is the target's likeliest token, `opening`'s at the first slot, and the token after those kept is the
+    target's there. All the slots are drawn, scored and checked in the two walks `categorical.likeliest`
+    takes of the verified logits, where a point mass a slot, two scores of it and a check each walked the
+    vocabulary."""
+    best = _Best(*(jnp.concatenate([first[:, None], rest], axis=1) for first, rest in zip(
+        opening, categorical.likeliest(verified.astype(jnp.float32)), strict=True)))
+    offers = jnp.stack(drafted.offered, axis=1)
+    # The first slot is the target's own draw, or a pending token it drew a block ago.
+    agreed = (offers & (proposed == best.token[:, :-1])).at[:, 0].set(True)
+    matched = jnp.where(walking, 1, jnp.argmin(jnp.pad(agreed, ((0, 0), (0, 1))), axis=1).astype(jnp.int32))
+    kept = jnp.arange(proposed.shape[1] + 1)[None, :] < matched[:, None]
+    return _Judged(matched, jnp.where(walking, 1, jnp.sum(offers, axis=1, dtype=jnp.int32)),
+                   jnp.take_along_axis(best.token, matched[:, None], axis=1)[:, 0],
+                   jnp.where(kept, jnp.pad(proposed, ((0, 0), (0, 1))), best.token),
+                   _Scored(jnp.zeros_like(best.raw), best.raw, best.sound),
+                   Head.point(best.token, count_head) if count_head else None)
+
+
 def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated: jax.Array,
                budget: int | jax.Array, stopping, matched: jax.Array, held: jax.Array
                ) -> tuple[StepState, jax.Array, jax.Array, jax.Array]:
@@ -1560,8 +1638,9 @@ class _SpeculativeCarry(NamedTuple):
 class Block(NamedTuple):
     """What one speculative block leaves (`block_step`): the target state after its emitted tokens, the
     `StepState` they leave, its `plan.block + 1` slots of tokens per row with both log probabilities
-    each records, the slots each row keeps, which rows ended so far, and which a criterion finished in
-    this block."""
+    each records, the slots each row keeps, which rows ended so far, which a criterion finished in
+    this block, and how many candidates each row was `offered` and how many it `matched`, its first among
+    both, none for a row that drew no block (`Survival`)."""
 
     state: DecoderState
     step: StepState
@@ -1573,6 +1652,44 @@ class Block(NamedTuple):
     stopped: jax.Array
     head: Head | None = None
     """Each slot's target's likeliest tokens where its chain records them (`_emission`)."""
+    offered: jax.Array | None = None
+    matched: jax.Array | None = None
+    """Both None for a tree's block, whose candidates at a place are several."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Survival:
+    """What became of the speculative blocks some rows drew, on the host: how many (`blocks`), and at each
+    place of a block, `[plan.block]`, how many were `offered` a candidate there, how many `tested` it
+    against the target, `kept` it and `rejected` it. The first place holds the target's own token, kept
+    untested; a place after a rejected one is offered and never tested, and `kept / tested` is a place's
+    acceptance given the places before it. `bonus` counts the blocks that kept every candidate they were
+    offered, whose last token the target drew after them all, and `emitted` the tokens the rows took, fewer
+    than the kept ones where a budget or a criterion ended a row within its block."""
+
+    blocks: int
+    offered: np.ndarray
+    tested: np.ndarray
+    kept: np.ndarray
+    rejected: np.ndarray
+    bonus: int
+    emitted: int
+
+    @classmethod
+    def of(cls, block: int, offered: np.ndarray, matched: np.ndarray, emitted: int) -> Survival:
+        """Of blocks at most `block` wide, by each one's `offered` and `matched` counts (`Block`), zero where
+        no block was drawn."""
+        offered, matched = np.ravel(offered), np.ravel(matched)
+        places = np.arange(block)
+        reached = np.sum(offered[:, None] > places, axis=0)
+        kept = np.sum(matched[:, None] > places, axis=0)
+        rejected = np.bincount(matched[matched < offered], minlength=block)
+        return cls(int(kept[0]), reached, np.where(places > 0, kept + rejected, 0), kept, rejected,
+                   int(np.sum((matched > 0) & (matched == offered))), emitted)
+
+    def __add__(self, other: Survival) -> Survival:
+        return Survival(*(getattr(self, field.name) + getattr(other, field.name)
+                          for field in dataclasses.fields(self)))
 
 
 def _block(carry: _SpeculativeCarry, plan: Speculative | TreeSpeculative, ops: DecodeOps, transform, stopping,
@@ -1632,8 +1749,7 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
         most = fed if most is None else jnp.minimum(most, fed)
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending,
                        block_size, most)
-    state, states, candidates = drafted.state, drafted.steps, drafted.candidates
-    proposed = jnp.stack(candidates, axis=1)
+    state, proposed = drafted.state, jnp.stack(drafted.candidates, axis=1)
     # A slot is fed where a token past it is drawn: its scores are the next token's, so the budget's last
     # token, which ends the row, is fed by none, and a row writes no slot past its footprint
     # (`dew.inference.serving_rows.written_slots`), nor feeds one past its own depth.
@@ -1642,22 +1758,14 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
                      for at in range(block_size)], axis=1)
     after, verified, seen = verify(state, proposed, fed, staging=True)
 
-    count_head = recorded_head(transform)
-    scored, heads = [], []
-    for at, token in enumerate(candidates):
-        raw = (state.logits if at == 0 else verified[:, at - 1]).astype(jnp.float32)
-        target = drafted.opening if at == 0 else transform(states[at], raw)
-        scored.append(_Scored.of(target, raw, token))
-        if count_head:
-            heads.append(Head.of(target, count_head))
-    matched, offered = _matched(plan, keys, scored, drafted, walking)
-    target, raw, last = _ended(drafted, verified, matched, matched < offered, transform)
-    done = jnp.any(jnp.stack(drafted.ending, axis=1)
-                   & (jnp.arange(block_size)[None, :] < matched[:, None]), axis=1)
-    replacement = select(keys[:, 2 * plan.block], last, active & ~done & (origin + matched < budget))
-    emitted, recorded, head = _emission(
-        matched, replacement, proposed, scored, _Scored.of(target, raw, replacement),
-        [*heads, Head.of(target, count_head)] if count_head else [])
+    def draws(matched: jax.Array) -> jax.Array:
+        """The rows that draw a token after the `matched` they keep: none a criterion or its budget ends."""
+        done = jnp.any(jnp.stack(drafted.ending, axis=1)
+                       & (jnp.arange(block_size)[None, :] < matched[:, None]), axis=1)
+        return active & ~done & (origin + matched < budget)
+
+    matched, offered, replacement, emitted, recorded, head = _judged(
+        plan, drafted, state.logits, verified, proposed, keys, transform, walking, draws)
     walked, count, terminated, stopped = _committed(block_size, step, emitted, terminated, budget,
                                                     stopping, matched, held)
     first = held.astype(jnp.int32)[:, None]
@@ -1676,7 +1784,8 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
         following, pending=jnp.where(emitted_last, replacement, -1),
         acceptance=None if state.acceptance is None else _learned(state.acceptance, plan, matched, offered,
                                                                   active))
-    return Block(following, walked, emitted, recorded.behavior, recorded.raw, keep, terminated, stopped, head)
+    return Block(following, walked, emitted, recorded.behavior, recorded.raw, keep, terminated, stopped, head,
+                 *(jnp.where(active, places, 0) for places in (offered, matched)))
 
 
 def _committed_state(ops: DecodeOps, state: DecoderState, after: DecoderState,

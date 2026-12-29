@@ -167,6 +167,7 @@ from dew.inference.serving_rows import (
     admission_of,
     admitted_writes,
     group_spans,
+    padded_count,
     padded_counts,
     piece_end,
     shared_fields,
@@ -197,7 +198,7 @@ from dew.nn.protocols import (
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
-from dew.sampling.strategies import Sample, Speculative
+from dew.sampling.strategies import Sample, Speculative, Survival
 from dew.sampling.text import (
     Generation,
     Sampling,
@@ -227,6 +228,9 @@ class _InFlight(NamedTuple):
     launched: float
     start: int
     """Iterations dispatched before the call. A row can finish at any iteration within it."""
+    sure: Mapping[int, int]
+    """The draws each row takes in the call at least, by its seat, unless a criterion ends it sooner: one an
+    iteration it draws in."""
 
 
 def drafted_tables(model: nn.Module, sampling: Sampling) -> Callable[[Variables], Variables] | None:
@@ -334,6 +338,12 @@ class Server:
         self.preempted = 0
         """The rows preempted so a row seated before them drew on in their pages (`_grown`), each prefilled
         again with its draws and drawing on from them."""
+        plan = rows.placement.plan
+        self.survival = None if plan is None else Survival.of(
+            plan.block, np.zeros(0, np.int32), np.zeros(0, np.int32), 0)
+        """What became of the blocks this process's rows took since the server was made, at each place of one
+        (`dew.sampling.strategies.Survival`), none a row lost as it was preempted or withdrawn; None where
+        rows sample a token a step."""
         self._seats = 0
         """Rows seated so far, each row's place among them its `Row.seat`."""
         self.sizes = StepSizes(rows, capacity, self.admission // self.groups, decode_steps,
@@ -398,7 +408,10 @@ class Server:
     def prepare(self, prompts: Iterable[int | Prompt] = ()) -> None:
         """Compile now what serving would wait on as it met it: the decoding step, and the admitting step for
         `prompts`, each a count of tokens or a prompt as `submit` takes it, seated alone and as many as a step
-        seats of a burst that fills the server (`serving_sizes.Padding`).
+        seats of a burst that fills the server (`serving_sizes.Padding`), prompts of each length in turn.
+        Where prompts prefill in a forward of their own (`StepSizes.two_forwards`) it compiles counts between
+        those too, each a quarter of the next: a wave smaller than a burst then runs in a step of about its
+        size, neither a prompt a step nor padded to the burst's.
         They read every slot of every row and feed each its widest reachable block, so a step waits on no
         compile, however far its rows draw and however many come together. A step that reads fewer slots, runs
         fewer rows or seats another number compiles behind them once they have spent as long in its place as
@@ -423,6 +436,10 @@ class Server:
         # Each process has read prompts of its own: where these may part from them is `_pieces`' (`reaches`).
         kept = [() if paged is None else paged.boundaries(row) for row in rows]
 
+        def pieces(row: Row, ends: Sequence[int], *, fitted: bool, alone: bool = False) -> dict[Piece, int]:
+            return self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0, kept=ends,
+                                fitted=fitted, alone=alone)
+
         def admitted(fitted: bool) -> dict[AdmittedSize, Iterable[Held]]:
             """The steps of each prompt's pieces, where `fitted` as serving would cut them in the room the
             devices have now, beside rows that draw and beside none, whose step runs them alone."""
@@ -431,10 +448,9 @@ class Server:
                     and not any(row.groups for row in rows)):
                 return self._lanes_taken([len(row.prompt) for row in rows])
             padded = self.sizes.admitted([
-                (row, self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0,
-                                   kept=ends, fitted=fitted, alone=alone))
+                (row, pieces(row, ends, fitted=fitted, alone=alone))
                 for row, ends in zip(rows, kept, strict=True)
-                for alone in {False, fitted and self.sizes.iterates}])
+                for alone in {False, fitted and (self.sizes.iterates or self.sizes.two_forwards)}])
             if lane is not None:
                 # Staggered arrivals can pair an opening chunk with the tail of an earlier one.
                 # Even one prepared prompt then needs a program for unlike pieces.
@@ -450,15 +466,27 @@ class Server:
         judges = 2 if self.sizes.repeatable else 1
         self.programs.judged(size for size in admitted(fitted=False) if size.rows <= judges)
         sizes = admitted(fitted=True)
+        coming: Counter[int] = Counter()
+        if self.sizes.two_forwards:
+            # How many prompts of a burst that fills an admission, the named in turn, have a piece of each
+            # width.
+            widths = [{piece.width for piece in pieces(row, ends, fitted=True)}
+                      for row, ends in zip(rows, kept, strict=True)]
+            coming.update(width for each in itertools.islice(itertools.cycle(widths), self.admission)
+                          for width in each)
         fitting: list[AdmittedSize] = []
         for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
                                          key=lambda size: size[1:]):
             fits: list[AdmittedSize] = []
             if not self.sizes.repeatable:
                 # One prompt, and the most the devices have room for of what a full burst's steps take.
-                one, *_ = every = self._in_a_burst(list(more))
+                one, *_ = every = self._in_a_burst(list(more), coming)
                 if (most := self.programs.fitting(every[::-1])[0]) is not None:
-                    fitting += dict.fromkeys((one, most))
+                    counts = {one.rows, most.rows}
+                    if self.sizes.two_forwards:
+                        counts |= {padded_count(most.rows >> shift, self.sizes.share)
+                                   for shift in range(0, most.rows.bit_length(), 2)}
+                    fitting += [size for size in every if size.rows in counts]
                 continue
             # As many rows as a step has room for, worked up to from one as a step does.
             for size in more:
@@ -574,12 +602,14 @@ class Server:
         return self._splits and self.rows.chunk is None and self.mixed_refusal is None
 
     def _least_lost(self, left: Sequence[Sequence[int]], width: int, *, drawing: int, counted: bool,
-                    cuts: bool) -> tuple[list[int], int, Callable[[int, int], float] | None]:
+                    cuts: bool, queued: int = 0
+                    ) -> tuple[list[int], int, Callable[[int, int], float] | None]:
         """The numbers of prompts a group's share of a step may take of those with so many tokens `left`, the
         most first, up to the one that loses them and the `drawing` rows beside them least between them; what
         each is padded to, the `width` that holds each one's next piece or, where the step `cuts` them, a
         narrower that loses them less; and what each number at each width loses
-        (`serving_sizes.Padding.lost_in_rows`).
+        (`serving_sizes.Padding.lost_in_rows`), the `queued` prompts that wait for a later step among them
+        where the prompts hold the devices in a forward of their own.
 
         Every number, and None, where a step takes as many as it may: a server told how many or whose steps
         hang on no clock (`StepSizes.spreads`), and rows at their own counts of a loop's passes (`counted`),
@@ -590,19 +620,23 @@ class Server:
         # Until steps have been timed an iteration is taken to last as long as the longest prompt's tokens,
         # however far a step cuts them.
         lost = self.programs.padding.lost_in_rows(
-            left, drawing, shape_bucket(max(map(max, left)), LEAST_PIECE), self.sizes.iterations(None))
+            left, drawing, shape_bucket(max(map(max, left)), LEAST_PIECE), self.sizes.iterations(None),
+            apart=self.sizes.two_forwards, queued=queued)
         doublings = ((width - 1) // LEAST_PIECE).bit_length() if cuts else 0
         widths = [width, *(LEAST_PIECE << power for power in reversed(range(doublings)))]
         least, rows = min(itertools.product(widths, counts), key=lambda size: lost(size[1], size[0]))
         return [count for count in counts if count <= rows], least, lost
 
-    def _in_a_burst(self, sizes: list[AdmittedSize]) -> list[AdmittedSize]:
+    def _in_a_burst(self, sizes: list[AdmittedSize], coming: Counter[int]) -> list[AdmittedSize]:
         """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
-        first, those up to the count a step of theirs takes (`_least_lost`); each, where they lie in lanes, as
-        `_lanes_taken` chose them."""
+        first, those up to the count a step of theirs takes (`_least_lost`): of the prompts of a burst, as
+        many as are `coming` at their width where a step takes one width of them (`_bucketed`); each, where
+        they lie in lanes, as `_lanes_taken` chose them."""
         if sizes[0].laned:
             return sizes
         most, width = sizes[-1].rows, sizes[0].piece.width
+        if self.sizes.two_forwards:
+            most = min(most, max(1, -(-coming[width] // self.groups)))
         counts, _, _ = self._least_lost([[width] * most], width, drawing=0, counted=sizes[0].counted,
                                         cuts=False)
         return [size for size in sizes if size.rows <= counts[0]]
@@ -852,7 +886,8 @@ class Server:
             end, pad = ends(), rows.chunk or 0
             while True:
                 piece = self.sizes.piece([(begin, end, pad)])
-                size = AdmittedSize(1, piece, fields, row.passes is not None, alone and end < length)
+                size = AdmittedSize(1, piece, fields, row.passes is not None,
+                                    alone and self.sizes.alone(drawing=False, final=end == length))
                 fits, known, _ = self.programs.fitting([size]) if fitted else (size, {}, None)
                 if fits is not None or (cut := shorter(size, ends(cut=1) - begin, known)) is None:
                     pieces[piece] = min(pieces.get(piece, end), end)
@@ -1484,6 +1519,12 @@ class Server:
                 self._retiring.clear()
                 return
             if any(held["running"] for held in said):
+                if all(held["ending"] or not held["running"] for held in said):
+                    # The call in flight ends every row at its budget: another would draw for none of them.
+                    # Read it, and seat the requests that wait in the slots it leaves.
+                    self._settle()
+                    self._retiring.clear()
+                    continue
                 size, admitting, lacking = self._sized(said)
                 waiting_step = waiting_step or lacking
                 if size is not None:
@@ -1514,8 +1555,7 @@ class Server:
 
         def admitted() -> tuple[tuple[Admission | None, list[np.ndarray], list[list[Shared]]], dict]:
             recalled = self._recalled()
-            admission = self._admit([waiting if group in admitting else []
-                                     for group, waiting in enumerate(pending)], size)
+            admission = self._admit(pending, admitting, size)
             if isinstance(self.rows, PagedRows):
                 # A history whose entry a prompt's state took this seating keeps nothing (`States.withdrawn`).
                 withdrawn = self.rows.withdrawn()
@@ -1557,7 +1597,8 @@ class Server:
                 call, self._handed, self._resident, self._carried)
             # On its way home as it is made, so the step that reads it waits for no copy.
             told.words.copy_to_host_async()
-            made = _InFlight(error, told, ran, self.programs.step_of(call), launched, self.steps)
+            made = _InFlight(error, told, ran, self.programs.step_of(call), launched, self.steps,
+                             self._sure(pending, call.size))
             self._capture(captures)
             self._captures = []
         if timed is not None:
@@ -1569,6 +1610,18 @@ class Server:
         # been read: the slot is free for the next seating.
         self._retiring.clear()
         self._pending = made
+
+    def _sure(self, pending: Sequence[Sequence[tuple[int, Row]]], size: AdmittedSize | None
+              ) -> dict[int, int]:
+        """The draws each row takes at least in the call of `size` its step just made (`_InFlight.sure`): one
+        an iteration for each whose prompt has ended, but for a row whose last piece, among the step's
+        `pending`, ran in the forward the others' blocks are verified in, which draws from the next call
+        on."""
+        placement = self.rows.placement
+        later = {row.seat for waiting in pending for _, row in waiting} if (
+            placement.plan is not None and placement.mixed) else set()
+        return {row.seat: self.sizes.iterations(size) for row in self._rows.values()
+                if row.prefilled == len(row.prompt) and row.seat not in later}
 
     def _finished_said(self) -> JSON:
         """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
@@ -1607,7 +1660,7 @@ class Server:
                     for name, field in shared_fields(self.sizes.lane, slots=size).items()}
             for position, lanes in enumerate(recalled):
                 for index, lane in enumerate(lanes[first:first + size], position * size):
-                    held["slots"][index], held["places"][index], held["opens"][index] = lane[:3]
+                    held["slots"][index], held["places"][index] = lane.slot, lane.place
                     at = index, slice(len(lane.tokens))
                     held["tokens"][at], held["real"][at] = lane.tokens, True
             written("remembered", list(held.values()))
@@ -1733,7 +1786,8 @@ class Server:
         on before the step (`Programs.agreed`): whether this process has work, each of its groups' pieces
         (`_next_piece`) and the states it restores; the slots of the rows it retired (`_retired`), which
         every process stops before the step (`step`); and whether a row runs here, and whether a slot here
-        waits only for the call in flight to be read (`_retiring`), which `step` reads and seats again.
+        waits only for the call in flight to be read (`_retiring`), which `step` reads and seats again; and
+        whether every row here is `ending`, its budget spent by the draws it is sure to take in that call.
 
         Before it seats, each drawing row takes the pages its next call's draws reach (`_grown`), the rows
         seated last preempted where the pool lacks them. `reach` is the most slots one of its rows holds once
@@ -1776,24 +1830,36 @@ class Server:
         pieces: dict[int, list[NextPiece]] = {}
         reach = max((row.due for row in self._rows.values()), default=0)
         prefilling = self._prefilling()
+        # The seat still to write each page a row beside it awaits, whose piece runs in that one's step at the
+        # soonest.
+        awaited = {(row.group, page) for _, row in prefilling for page in row.awaits}
+        writers = {page: row.seat for _, row in prefilling
+                   for page in awaited & self.rows.unwritten(row)} if awaited else {}
         for slot, row in prefilling:
             group, piece = slot // size, self._next_piece(row)
             reach = max(reach, self._due(row, piece.end))
             if len(pending[group]) < share:
                 pending[group].append((slot, row))
-                pieces.setdefault(group, []).append(piece)
+                pieces.setdefault(group, []).append(piece._replace(after=sorted(
+                    {writers[row.group, page] for page in row.awaits if (row.group, page) in writers})))
         # Whether a seated row runs a count of a looped model's passes of its own (`Row.passes`).
         counted = any(row.passes is not None for row in self._rows.values())
         # Whether work is left once the seating dropped each request cancelled as it waited (row 17725: read
         # before it, a cancelled request's place in the queue launched a call that drove no row).
         busy = self._busy()
+        # The rows the call in flight ends at their budgets, which draw nothing in the next.
+        sure = {} if self._pending is None else self._pending.sure
+        ending = sum(len(row.tokens) + sure.get(row.seat, 0) >= row.budget for row in self._rows.values())
         # A repeatable step always takes its exact shape. Its processes exchange no program lists.
         stands = not self.sizes.repeatable
         return pending, {"busy": busy, "pieces": list(pieces.items()),
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
-                         "retired": retired, "running": len(self._rows), "retiring": bool(self._retiring),
+                         "retired": retired, "running": len(self._rows),
+                         "ending": 0 < len(self._rows) == ending,
+                         "retiring": bool(self._retiring),
                          "holding": bool(self._holding), "deepest": self._deepest(),
-                         "drawing": len(self._rows) - len(prefilling), "served": list(self._served),
+                         "drawing": len(self._rows) - len(prefilling) - ending,
+                         "served": list(self._served),
                          "decodes": list(self.programs.over.decodes) if stands else [],
                          "admits": ({repr(size): list(compiled)
                                      for size, compiled in list(self.programs.over.admits.items())}
@@ -1855,12 +1921,14 @@ class Server:
         return end if end < len(row.prompt) else min(row.most, end + fed)
 
     def _sized(self, said: Sequence[Mapping]
-               ) -> tuple[AdmittedSize | None, tuple[int, ...], Lacking | None]:
+               ) -> tuple[AdmittedSize | None, Mapping[int, Sequence[int]], Lacking | None]:
         """The size of this step's admission of the pieces every process said wait (`_seated`), and the groups
-        whose rows it takes: as many of each group's as the devices have room for the step's workspace beside
-        what lies there (`Programs.fitting`) and as lose them and the rows that draw least (`Padding`), each
-        cut to a width where that does (`_least_lost`), the oldest first, the rest a later step's; where one a
-        group is already too many, the group's alone whose row was seated first. Where that one row's own
+        whose rows it takes, each with its waiting rows' seats in the order the step takes them: as many of
+        each group's as the devices have room for the step's workspace beside what lies there
+        (`Programs.fitting`) and as lose them and the rows that draw least (`Padding`), each cut to a width
+        where that does (`_least_lost`), the oldest first, the rest a later step's, and where prompts prefill
+        in a forward of their own those of one width before any narrower (`_bucketed`); where one a group is
+        already too many, the group's alone whose row was seated first. Where that one row's own
         piece passes the room, it is cut to what fits, for this step alone (`Row.cut`), or where there is none
         shorter its request fails (`_cut`), and no size: the rows are to be seated again, as where a piece is
         cut to a width. The next step reads its own room from the server's `chunk` on. No step known to pass
@@ -1879,6 +1947,11 @@ class Server:
             settled, self.sizes.group, (each for held in said for each in held["served"]),
             {group: count for held in said for group, count in held["occupied"] if group in waiting})
         self._served.clear()
+        alike, queued = {group: len(rows) for group, rows in waiting.items()}, 0
+        if waiting and self.sizes.two_forwards:
+            queued = sum(alike.values())
+            waiting, alike = self._bucketed(waiting)
+            queued -= sum(alike.values())
 
         def taken(groups: Iterable[int], rows: int | None = None) -> list[NextPiece]:
             """The first `rows` pieces that wait in each of `groups`, each as much of its prompt as the step
@@ -1895,12 +1968,14 @@ class Server:
             return AdmittedSize(
                 rows, self.sizes.piece([(piece.start, piece.end, piece.most) for piece in pieces]),
                 tuple(sorted({name for piece in pieces for name in piece.fields})), counted,
-                # Pieces that end no prompt, where no row draws, run no iteration after them.
-                self.sizes.iterates and not drawing and not any(piece.final for piece in pieces))
+                self.sizes.alone(drawing=drawing > 0, final=any(piece.final for piece in pieces)))
+
+        def order(groups: Iterable[int]) -> dict[int, list[int]]:
+            return {group: [piece.seat for piece in waiting[group]] for group in groups}
 
         groups: tuple[int, ...] = tuple(sorted(waiting))
         if not groups:
-            return sized(0, groups), groups, None
+            return sized(0, groups), {}, None
         self.programs.asked_again(said)
         every, stands = [piece for rows in waiting.values() for piece in rows], not self.sizes.repeatable
         cut = max(piece.end - piece.start for piece in every)
@@ -1909,8 +1984,9 @@ class Server:
 
         def padded():
             return self._least_lost(
-                [[piece.length - piece.start for piece in rows] for rows in waiting.values()],
-                width, drawing=drawing, counted=counted, cuts=self._cuts)
+                [[piece.length - piece.start for piece in rows[:alike[group]]]
+                 for group, rows in waiting.items() if alike[group]],
+                width, drawing=drawing, counted=counted, cuts=self._cuts, queued=queued)
 
         if lane is not None and not any(
                 piece.fields or (piece.most and piece.most < lane) for piece in every):
@@ -1942,18 +2018,47 @@ class Server:
             groups = (first,)
             size, known, lacking = fitted((1,), groups)
         if size is None and lacking is not None:
-            return sized(0, ()), (), lacking
+            return sized(0, ()), {}, lacking
         if size is None:
             piece = waiting[first][0]
             self._cut(first, piece, shorter(sized(1, groups), piece.least - piece.start, known))
-            return None, (), None
+            return None, {}, None
         if size.laned:
-            return size, groups, lacking
+            return size, order(groups), lacking
         longer = [(group, piece) for group in groups for piece in waiting[group][:size.rows]
                   if piece.end - piece.start > size.piece.width]
         for group, piece in longer:
             self._cut(group, piece, size.piece.width)
-        return None if longer else size, groups, lacking
+        return None if longer else size, order(groups), lacking
+
+    def _bucketed(self, waiting: Mapping[int, Sequence[NextPiece]]
+                  ) -> tuple[dict[int, list[NextPiece]], dict[int, int]]:
+        """The pieces of `waiting` a step of the prompts' own forward may take, by group, and how many of each
+        group's are padded to the step's width: that of the piece seated first of all, which no step passes
+        over, and of its fields. Those of that width come first, the oldest before the rest, and after them
+        the narrower, which a step takes in the rows its bucket leaves over. A wider one waits for a step of
+        its own width, as beside it each of these would be padded to it, and with it each that reads a page
+        it is to write (`NextPiece.after`): however few of these a step takes, a page's writer is before its
+        reader."""
+        def width(piece: NextPiece) -> int:
+            return self.sizes.piece([(piece.start, piece.end, piece.most)]).width
+
+        first = min(waiting, key=lambda group: (waiting[group][0].seat, group))
+        oldest = waiting[first][0]
+        step = width(oldest)
+        taken: dict[int, list[NextPiece]] = {}
+        alike: dict[int, int] = {}
+        for group, rows in waiting.items():
+            fits = [piece for piece in rows if piece.fields == oldest.fields and width(piece) <= step]
+            held: list[NextPiece] = []
+            # Oldest first within each, as `sorted` keeps what it finds equal in order.
+            for piece in sorted(fits, key=lambda piece: width(piece) < step):
+                if {*piece.after} <= {before.seat for before in held}:
+                    held.append(piece)
+            if held:
+                taken[group] = held
+                alike[group] = sum(width(piece) == step for piece in held)
+        return taken, alike
 
     def _cut(self, group: int, piece: NextPiece, most: int | None) -> None:
         """Cut `piece`, the next of a row of `group`'s, to `most` tokens for this step (`Row.cut`,
@@ -2077,7 +2182,7 @@ class Server:
                 owed.append((len(row.prompt), np.asarray([row.unfed], row.prompt.dtype)))
             for start, tokens in owed:
                 found[self._local.index(slot // size)].append(
-                    Shared(slot % size, self._place(row, start), not row.told, tokens))
+                    Shared(slot % size, self._place(row, start), tokens))
                 row.told = True
         return found
 
@@ -2119,6 +2224,7 @@ class Server:
         row.resumed = len(drawn)
         row.pages, row.prefilled, row.held, row.due, row.synced = [], 0, 0, 0, 0
         row.restore, row.ran, row.snapshots, row.cut, row.prefetched = None, 0, (), None, False
+        row.awaits = ()
         row.told = False
         self._retiring.add(slot)
         retired.append(slot)
@@ -2151,18 +2257,21 @@ class Server:
                 settled(ticket, ended)
         return left
 
-    def _admit(self, pending: list[list[tuple[int, Row]]], admitted: AdmittedSize) -> Admission | None:
-        """This step's admission of the `pending` pieces (`_seated`), at the size every process agreed on
-        (`_sized`), None for no rows: padded to the fewest rows that hold every group's pieces, not to the
-        whole admission, so a request arriving alone prefills one row. The admission's rows come group by
-        group, as the slots do, and each names its slot within its group."""
+    def _admit(self, pending: Sequence[Sequence[tuple[int, Row]]], order: Mapping[int, Sequence[int]],
+               admitted: AdmittedSize) -> Admission | None:
+        """This step's admission of the `pending` pieces (`_seated`), each group's rows by their seats in the
+        `order` and at the size every process agreed on (`_sized`), None for no rows: padded to the fewest
+        rows that hold every group's pieces, not to the whole admission, so a request arriving alone prefills
+        one row. The admission's rows come group by group, as the slots do, and each names its slot within its
+        group."""
         if not (share := admitted.rows):
             return None
         size, width, capacity = self.slots // self.groups, admitted.piece.width, self.capacity
         # This process's rows of the admission, its groups' in order (`local_groups`).
+        seated = {row.seat: (slot, row) for waiting in pending for slot, row in waiting}
         chosen = [(position * share + index, *piece) for position, group in enumerate(self._local)
-                  for index, piece in enumerate(itertools.islice(
-                      self._pieces_of(pending[group], admitted), share))]
+                  for index, piece in enumerate(itertools.islice(self._pieces_of(
+                      [seated[seat] for seat in order.get(group, ())], admitted), share))]
         for _, _, row, end in chosen:
             row.due = self._due(row, end)
         for _, _, row, _ in chosen:
@@ -2170,7 +2279,8 @@ class Server:
         count = share * len(self._local)
         held = {name: np.full((count, *field.shape), field.fill, field.dtype)
                 for name, field in self.programs.carries(admitted).items()}
-        keys: list[jax.Array | np.ndarray] = list(held.pop("keys"))
+        del held["keys"]
+        keys: dict[int, jax.Array] = {}
         seeds = np.zeros((count,), np.int64)
         seeded = np.zeros((count,), bool)
         folds = np.zeros((count,), np.int32)
@@ -2199,15 +2309,13 @@ class Server:
             row.read += -(-len(piece) // LEAST_PIECE) * LEAST_PIECE
             self._book_capture(slot, row)
             final = held["final"][index] = row.prefilled == len(row.prompt)
+            row.told = True
             if admitted.laned:
                 held["places"][index] = self._place(row, end - len(piece))
-                held["opens"][index], row.told = not row.told, True
-            else:
-                row.told = True
+            elif (told := held.get("history")) is not None:
                 # Its history its prompt and every draw, a waiting one's last (`Row.unfed`) among them.
                 history = row.prompt if row.unfed < 0 else np.append(row.prompt, row.unfed)
-                held["history"][index, capacity - len(history):] = history
-                held["history_valid"][index, capacity - len(history):] = True
+                told[index, capacity - len(history):] = history
             # A preempted row draws on from its draws (`_preempted`), its grammar where they left it.
             held["steps"][index], held["pending"][index] = row.resumed + (row.unfed >= 0), row.unfed
             if final and row.resumed and self.grammar is not None:
@@ -2261,7 +2369,7 @@ class Server:
         over them (row 19309: held grew by every call's whole block)."""
         if self._pending is None:
             return
-        error, told, ran, step, launched, start = self._pending
+        error, told, ran, step, launched, start, _ = self._pending
         waited = not (isinstance(told.words, Settled) and told.words.is_ready())
         failed, draws = told.read(held_here(told.words))
         self._pending, now = None, time.perf_counter()
@@ -2275,6 +2383,12 @@ class Server:
         drew: dict[int, Row] = {}
         if draws is None:
             return
+        if self.survival is not None and draws.offered is not None and draws.matched is not None:
+            # Of the rows still in the seats they ran in: one preempted since draws its blocks again.
+            live = [place for place, row, seat in ran
+                    if row.seat == seat and self._rows.get(row.slot) is row]
+            self.survival += Survival.of(len(self.survival.offered), draws.offered[:, live],
+                                         draws.matched[:, live], int(draws.drawn[:, live].sum()))
         # Python's own numbers, made of every row's at once: a step of many rows waits on this loop.
         columns = [leaf.tolist() for leaf in (
             draws.drawn, draws.stopped, draws.token, draws.behavior, draws.raw)]

@@ -359,9 +359,9 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
 
 
 def test_a_policy_says_whether_it_reads_the_tokens_its_rows_hold():
-    """A policy of scores, counts and its last draw alone reads no row's tokens, one that penalizes, bans or
-    stops by them does, and so does a caller's own transform or criterion that looks at them: a server writes
-    a shared prefix into its rows' histories for those alone."""
+    """A policy of scores, counts (a length's among them) and its last draw alone reads no row's tokens, one
+    that penalizes, bans or stops by them does, and so does a caller's own transform or criterion that looks at
+    them: a server writes its prompts into its rows' histories for those alone."""
     def last_seen(state, logits):
         """A caller's own: the token drawn last scores a little less."""
         return logits.at[jnp.arange(state.rows), state.tokens[:, -1]].add(-1.0)
@@ -373,7 +373,8 @@ def test_a_policy_says_whether_it_reads_the_tokens_its_rows_hold():
     scores = (decoding.Temperature(0.7), decoding.TopK(5), decoding.TopP(0.9), decoding.MinP(0.1))
     stops = (decoding.EndOfSequence(jnp.asarray([3])), decoding.MaxNewTokens(4))
     assert not reads(scores, *stops) and not reads((decoding.Greedy(),), *stops)
+    assert not reads((*scores, decoding.MinLength(4, jnp.asarray([3]))), decoding.MaxLength(6))
     for transform in (decoding.RepetitionPenalty(1.2), decoding.FrequencyPenalty(0.5),
                       decoding.NoRepeatNGram(2), last_seen):
         assert reads((*scores, transform), *stops), transform
-    assert reads(scores, decoding.MaxLength(6))
+    assert reads(scores, lambda state, token: state.tokens[:, -2] == token)

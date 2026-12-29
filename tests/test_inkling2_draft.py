@@ -179,6 +179,43 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
     assert not np.array_equal(logits(other, source.variables), logits(other, other))
 
 
+def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_its_blocks(source):
+    """At zero temperature a server drafting from the tables it folded and packed at its start emits each
+    request's greedy walk, and counts, place by place, what became of the candidates its rows were offered
+    (`Server.survival`): each block's first is the target's own, kept untested; each later one a block came to
+    was kept or ended it; a block that kept all it was offered drew a bonus after them; and the tokens the
+    rows took are the requests' budgets."""
+    from serving_support import assert_drawn_alone, served
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.sampling.strategies import Survival
+
+    walk, drafting = (TextGeneration(source.model, source.variables, sampling=Sampling(
+        temperature=0.0, pad_token_id=0, strategy=strategy)) for strategy in (Sample(), Speculative(block=4)))
+    requests = [(tuple(int(token) for token in draw(0)['input_ids'][row, :SPLIT]), budget)
+                for row, budget in enumerate((9, 6))]
+    server = Server.from_task(drafting, slots=2, capacity=64)
+    assert_drawn_alone(served(server, requests), walk, requests)
+    told = server.survival
+    assert told.emitted == sum(budget for _, budget in requests)
+    assert told.blocks == told.offered[0] == told.kept[0] and told.tested[0] == told.rejected[0] == 0
+    np.testing.assert_array_equal(told.tested[1:], (told.kept + told.rejected)[1:])
+    assert np.all(told.offered >= told.tested) and np.all(np.diff(told.kept) <= 0)
+    assert told.bonus + told.rejected.sum() == told.blocks
+    assert told.emitted <= told.kept.sum() + told.blocks
+
+    # Three rows' blocks and a row that drew none: one kept whole, one ended at its third place, one offered
+    # nothing past its first.
+    told = Survival.of(4, np.array([4, 4, 1, 0]), np.array([4, 2, 1, 0]), 8)
+    twice = told + told
+    for counts, times in ((told, 1), (twice, 2)):
+        assert (counts.blocks, counts.bonus, counts.emitted) == (3 * times, 2 * times, 8 * times)
+        for held, want in ((counts.offered, [3, 2, 2, 2]), (counts.tested, [0, 2, 2, 1]),
+                           (counts.kept, [3, 2, 1, 1]), (counts.rejected, [0, 0, 1, 0])):
+            np.testing.assert_array_equal(held, times * np.array(want))
+
+
 def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
     """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
     its start and again within each reload, the tables its steps hand each draft (which reads no readout

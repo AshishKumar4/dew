@@ -149,7 +149,10 @@ class Programs:
         self.prng, self._made_under = self.rows.placement.prng, _cache.carried()
         self.mesh, self.groups = mesh, row_groups(mesh)
         self._admitted = None if mesh is None else NamedSharding(mesh, P(batch_axes(mesh) or None))
-        self._keyed_on = keyed_on(self._admitted)
+        self._keyed_on, blank = keyed_on(self._admitted), key_data(self.prng)
+        self._unkeyed = jax.device_put(np.zeros(blank.shape, blank.dtype), self._keyed_on)
+        """The key data a row whose request came with a seed names (`row_keys`), one array for all of them:
+        a blank sent for each row was a transfer a lane of every admission."""
         self.local = local_groups(self._admitted, slots, self.groups)
         """The groups of slots on this process's devices, which it seats and reads: every group on one
         process; on a mesh over several, each process its own."""
@@ -169,8 +172,9 @@ class Programs:
         from dew.nn.kernels import tuning_run
 
         self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
-        self.reads_history: bool
-        """Whether the policy reads the tokens its rows hold (`decoding.reads_history`, as `open` finds)."""
+        self.reads_history = True
+        """Whether the policy reads the tokens its rows hold (`decoding.reads_history`), as taken until `open`
+        finds it does not."""
         self.over: PoolPrograms
         """The programs that step the rows over the server's cache (`open`)."""
         self.bindings: Bindings = {}
@@ -251,14 +255,17 @@ class Programs:
         """`local`'s arrays placed as an admission's are (`placed`), by their names."""
         return dict(zip(local, self.placed(list(local.values())), strict=True))
 
-    def row_keys(self, keys: Sequence[jax.Array | np.ndarray], *rows: np.ndarray) -> jax.Array:
+    def row_keys(self, keys: Mapping[int, jax.Array], seeds: np.ndarray, *rows: np.ndarray) -> jax.Array:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
         the server's own context but for its mesh, as each process makes its own rows', and as they are
-        compiled ahead (`compile`). `keys` lie wherever their requests put them, or on the host: each
-        goes to one device first, so every mix of them is one program's, and each group's from there to its
-        devices by a copy alone, never through the host, so a key still being computed holds no call back."""
+        compiled ahead (`compile`). `keys` holds those that came as keys, by their rows, wherever their
+        requests put them: each goes to one device first, beside the blank a row of the `seeds` names there
+        (`_unkeyed`), so every mix of them is one program's, and each group's from there to its devices by a
+        copy alone, never through the host, so a key still being computed holds no call back."""
         with self.context(), jax.set_mesh(None):
-            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng, len(self.local))
+            given = jax.device_put(dict(keys), self._keyed_on)
+            made = row_keys(tuple(given.get(row, self._unkeyed) for row in range(len(seeds))), seeds, *rows,
+                            self.prng, len(self.local))
         if self._admitted is None:
             return made[0]
         each, *shape = made[0].shape
@@ -270,7 +277,7 @@ class Programs:
 
     def carries(self, size: AdmittedSize) -> dict[str, RowField]:
         """Fields of the rows given to an admitting step of this size (`row_fields`)."""
-        return self._fields(size.piece.width, size.fields, laned=size.laned)
+        return self._fields(size.piece.width, size.fields, laned=size.laned, told=self.reads_history)
 
     def blank(self, size: AdmittedSize) -> Admission:
         """Shapes of this admission, placed as a step's. No array is made."""
