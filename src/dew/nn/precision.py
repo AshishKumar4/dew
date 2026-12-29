@@ -1212,13 +1212,12 @@ def qwix_rule(op: str = "dot_general"):
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
     unintercepted as matched. A fact (`_rule_here`) whose answers hold within the scope they are read in
-    (`_scope`), asked again at the module it was read at, so a child module a program applies is asked at
-    the child's own path wherever the program is replayed: two providers' entries two scopes, a program
-    holding where it began (`qwix_entry`); a value made outside Qwix's interception holds on its None, asked
-    again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on what it reads
-    itself, never on the rules the call's provider answers."""
+    (`_scope`): two providers' entries two scopes, a program holding where it began (`qwix_entry`); a value
+    made outside Qwix's interception holds on its None, asked again where one opens; a trace around a
+    quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the rules the call's
+    provider answers."""
     token = interception_token()
-    rule = _rule_here(op, _path(token))
+    rule = _rule_here(op)
     if token is None or _rules_held(token) is not None:
         return rule
     from qwix import pallas as qwix_pallas
@@ -1228,13 +1227,11 @@ def qwix_rule(op: str = "dot_general"):
 
 
 @_facts.scoped_fact(_scope)
-def _rule_here(op: str, path: tuple[str, ...] | None):
-    """Qwix's rule for `op` as it answers at the module `path` names (`_answered`), read only: what a
-    recording holds and asks again there (`qwix_rule`'s fact), whichever module a replay is called in; one
-    read where no path answers (`_path`: outside Qwix's interception, or a declared call's held rules) asked
-    again at the calling module, where a provider may have opened since."""
+def _rule_here(op: str):
+    """Qwix's rule for `op` as it answers at the calling module (`_answered`), read only: what a recording
+    holds and asks again (`qwix_rule`'s fact)."""
     token = interception_token()
-    return _answered(op, token, _path(token) if path is None else path)
+    return _answered(op, token, _path(token))
 
 
 _UNSTATED = "unstated"

@@ -261,8 +261,9 @@ def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_i
     """Two Dense layers Qwix quantizes directly under providers of different rules for one op (int8, fp8), in
     one `dew.jit` step: each reads its own provider's rule (`dew.nn.precision.qwix_rule`, its scope each
     provider entered its own, `_scope`), so the step computes as JAX's jit computes the two layers apart (a
-    compile of Qwix's fake quantization rounds as no eager run does), is taken again at its next call with
-    no trace, and, its second layer's rule another, is traced again and computes as the new layers apart."""
+    compile of Qwix's fake quantization rounds as no eager run does), and is taken again at its next call
+    with no trace. (A provider swapped within the step's closure between its calls is no call of its own,
+    as under `jax.jit`.)"""
     qwix = pytest.importorskip("qwix")
     import dew
     from dew.nn.dense import Dense
@@ -281,10 +282,10 @@ def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_i
         return qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
 
     x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
-    int8, fp8, again8 = quantized(jnp.int8), quantized(jnp.float8_e4m3fn), quantized(jnp.int8)
-    variables = Stacked(int8, fp8).init(jax.random.key(1), x)
-    held = [Stacked(int8, fp8)]
-    step = dew.jit(lambda x: held[0].apply(variables, x))
+    int8, fp8 = quantized(jnp.int8), quantized(jnp.float8_e4m3fn)
+    model = Stacked(int8, fp8)
+    variables = model.init(jax.random.key(1), x)
+    step = dew.jit(lambda x: model.apply(variables, x))
 
     def apart(first, second):
         @jax.jit
@@ -298,9 +299,6 @@ def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_i
     np.testing.assert_array_equal(np.asarray(first), np.asarray(apart(int8, fp8)), strict=True)
     with executable_only():
         np.testing.assert_array_equal(np.asarray(step(x)), np.asarray(first), strict=True)
-    held[0] = Stacked(int8, again8)
-    np.testing.assert_array_equal(np.asarray(step(x)), np.asarray(apart(int8, again8)), strict=True)
-    assert not np.array_equal(np.asarray(apart(int8, again8)), np.asarray(first))
 
 
 def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_module():
@@ -537,16 +535,10 @@ x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
 variables = ruled_child.Child().init(jax.random.key(1), x)
 
 
-class Entry(nn.Module):
-    @nn.compact
-    def __call__(self, x):
-        return step(variables, x)
-
-
 class Outer(nn.Module):
     @nn.compact
     def __call__(self, x):
-        return Entry(name="entry")(x)
+        return step(variables, x)
 
 
 class Own(qwix.QtProvider):
@@ -565,8 +557,9 @@ print(json.dumps({"traced": traced, "out": np.asarray(out).tolist()}))
 
 def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_providers_own(tmp_path):
     """A restarted step (`answering`) of an installed package's code applying a child model, its rule
-    matched at the child's root alone, called within a named module of a model Qwix quantizes directly, in
-    new processes over one compilation cache: under int8 it is traced and kept, and under int8 again traced
+    matched at a root's path, called at the root of a model Qwix quantizes directly (whose path the child's
+    root states alike, as a fact is asked again where its program is called), in new processes over one
+    compilation cache: under int8 it is traced and kept, and under int8 again traced
     not at all; under fp8, the same path and shapes, its program holds the provider stack it began under
     (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it is traced again and computes
     as a process keeping nothing. Under a provider stating none of its dispatch (a subclass of Qt's opting
