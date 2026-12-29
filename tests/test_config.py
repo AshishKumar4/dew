@@ -214,6 +214,33 @@ def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_o
         run(Loop(3, layers=(0, 1))).check_resume(saved)
 
 
+def test_a_runs_looped_model_resumes_a_record_written_before_its_loops_added_field():
+    """A run's model whose loop leaves a field added after runs were saved with it at its default
+    (`Loop.pass_kv_window`, `dew._records.ADDED`) resumes the record of the same run written before the field
+    was, which holds none of it, and that record's run resumes its record; a loop setting the field is
+    refused, its model another."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+
+    def run(loop: Loop) -> RunConfig:
+        return RunConfig(model=ModelConfig(functools.partial(
+            CausalTransformer, vocab_size=64, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
+            max_seq_len=16, loop=loop)))
+
+    def written_before(record):
+        # The record as a Dew before the field wrote it: the field nowhere in it.
+        if isinstance(record, dict):
+            return {name: written_before(value) for name, value in record.items() if name != "pass_kv_window"}
+        return [written_before(value) for value in record] if isinstance(record, list) else record
+
+    plain = run(Loop(3, layers=(0, 2)))
+    legacy = written_before(plain.record())
+    plain.check_resume(legacy)
+    RunConfig.read(legacy).check_resume(plain.record())
+    with pytest.raises(ValueError):
+        run(Loop(3, layers=(0, 2), pass_kv_window=1)).check_resume(legacy)
+
+
 def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resumes_either_way():
     """A run's loop leaving its passes' recomputation to its fit search (`Loop(remat="auto")`, row 17771):
     a point's `loop.remat` of 'auto' sets it (`RunConfig.override`, a sweep's and a saved point's way in),

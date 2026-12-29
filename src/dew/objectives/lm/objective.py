@@ -2262,9 +2262,9 @@ class LMObjective(TokenScorer):
         masses = owned_masses(mass_weights, owned, rows if documents is None else rows * documents.shape[1])
         inputs = _inputs(prepared)
 
-        def query(_site, anchor, at, tau):
+        def query(_site, anchor, at, tau, store):
             model = self._scored_trunk(self.model)
-            return model.apply(thaw(params), anchor, at, tau, inputs.tokens, train=True,
+            return model.apply(thaw(params), anchor, at, tau, inputs.tokens, train=True, store=store,
                                rngs=query_rngs(step.key), method="refined", **inputs.kwargs(),
                                **progressed(model, self.progress(step)))
 
