@@ -154,10 +154,11 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     (`Schedule.unpriced`)."""
     equations, leaf_bytes = fused_equations(programs.pruned(closed))
     found = _rime.facts_price_fused_equations(equations, leaf_bytes, target, min_kernels=1.0)
-    work, extra = found["work"], found["extra"]
-    # Rime's stub states its dict's values as objects: its work, and its seconds past the schedule's.
-    assert isinstance(work, facts.Work) and isinstance(extra, float), found
-    return cost.Seconds(work, facts.Fused(target), extra)
+    work, extra, seconds = found["work"], found["extra"], found["seconds"]
+    # Rime's stub states its dict's values as objects: its work, and its seconds, past the schedule's and
+    # in all (the schedule's price of the work and those), which the price holds as its value.
+    assert isinstance(work, facts.Work) and isinstance(extra, float) and isinstance(seconds, float), found
+    return cost.Seconds(work, facts.Fused(target), extra, seconds)
 
 
 def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]:
@@ -167,13 +168,6 @@ def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]
         return [], "token", 0
     name, itemsize = _rime_proofs.dtype_name_and_bytes(atom.aval.dtype)
     return [int(extent) for extent in atom.aval.shape], name, itemsize
-
-
-def _array_dtype(atom: jcore.Var | jcore.Literal):
-    """A product's operand's or result's dtype: an array's, as a product's are."""
-    aval = atom.aval
-    assert isinstance(aval, ShapedArray), aval
-    return aval.dtype
 
 
 def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
@@ -187,8 +181,6 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     jaxpr = closed.jaxpr
     written = terms.written_equations(jaxpr)
     reached = programs.read_by([equation for equation, _ in written], jaxpr.outvars)
-    read = [(equation, operation) for equation, operation in written
-            if any(var in reached for var in equation.outvars)]
     named: dict[jcore.Var, int] = {}
     literals: dict[Hashable, int] = {}
     parameters: dict[Hashable, int] = {}
@@ -199,7 +191,9 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
         return named.setdefault(atom, len(named))
 
     equations = []
-    for equation, operation in read:
+    for equation, operation in written:
+        if not any(var in reached for var in equation.outvars):
+            continue
         given, made = list(map(_typed, equation.invars)), list(map(_typed, equation.outvars))
         stated = _rime_proofs.equation_terms(equation.primitive, equation.params)
         spec = {"prim_name": equation.primitive.name, "in_ids": list(map(identity, equation.invars)),
@@ -216,9 +210,9 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
         elif operation.kind == "reduction":
             spec["reduce_axes"] = list(stated.axes)
         elif operation.kind == "product":
-            lhs, rhs = (_array_dtype(atom) for atom in equation.invars)
+            lhs, rhs = map(programs.dtype_of, equation.invars)
             spec["product"] = _rime_algebra.product_payload(stated, lhs, rhs,
-                                                            _array_dtype(equation.outvars[0]))
+                                                            programs.dtype_of(equation.outvars[0]))
         if operation is not None:
             given = terms.interned_parameters(equation, operation)
             interned = _keys.parameters_key(equation.primitive, given)

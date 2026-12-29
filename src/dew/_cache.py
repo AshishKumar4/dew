@@ -416,10 +416,9 @@ persistent cache, which no program reads."""
 
 @contextlib.contextmanager
 def uncached() -> Iterator[None]:
-    """Compile with JAX's persistent cache neither read nor written, for programs kept to be handed to a
-    later process (`dew.training.ahead.keeping`): an executable XLA loaded from that cache serializes
-    without its kernels (on a CPU it then loads and fails at its first call), so each kept one is
-    compiled anew. A compile ahead for a compile-only client uses the cache as any compile does.
+    """Compile with JAX's persistent cache neither read nor written: each program within the block built
+    anew, as a reading of what a fresh compile alone states takes it (an XLA:GPU executable's buffer
+    assignment, which one the cache serves does not hold).
 
     JAX settles whether a process uses its cache at its first compile and keeps that; its
     `reset_cache` forgets it, so the compiles inside settle it again with the cache turned off, and

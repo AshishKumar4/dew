@@ -1327,7 +1327,7 @@ def _form_refused(detail: str) -> selection.KernelRefused:
     """The refusal of a call chosen onto an in-context memory's mini-batched form that the form does not take
     (`generation.Choice.MEMORY_FORM`, its kernel "form"), Dew's forced-kernel contract (`KernelRefused`)."""
     return selection.KernelRefused(generation.Choice.MEMORY_FORM.value, "form",
-                                   selection.Refusal("memory_form", detail), iter(()))
+                                   selection.Refusal("memory_form", detail))
 
 
 __all__ = ["CARRY", "Gate", "InContextMemory", "LinearMemory", "MLPMemory", "Objective",

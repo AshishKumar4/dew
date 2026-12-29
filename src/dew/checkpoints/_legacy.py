@@ -11,6 +11,7 @@ collection): the one migration a resume, a frozen collection's read and a saved 
 from __future__ import annotations
 
 import collections
+import functools
 import types
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
@@ -21,7 +22,10 @@ import numpy as np
 import orbax.checkpoint as ocp
 from flax.core import FrozenDict
 
+from dew.batch import merge
+from dew.checkpoints._bank_rows import bank_of, rows_of
 from dew.checkpoints._packed import _names
+from dew.nn.backbones.layer_names import group_layers
 
 Path = tuple[str, ...]
 
@@ -95,13 +99,76 @@ def layered_banks[Tree: Mapping](template: Tree | None, stored) -> tuple[Tree | 
     return template, layered
 
 
+def _under(tree: Mapping, held: Mapping, *, inside: bool) -> dict:
+    """The part of `tree` whose leaves lie at paths `held` holds (`inside`), or the rest of it."""
+    kept = {}
+    for name, value in tree.items():
+        if name not in held:
+            part = {} if inside else value
+        elif isinstance(value, Mapping) and isinstance(held[name], Mapping):
+            part = _under(value, held[name], inside=inside)
+        else:
+            part = value if inside else {}
+        if not isinstance(part, Mapping) or part:
+            kept[name] = part
+    return kept
+
+
+def cut_banks(template: Mapping, stored: Mapping) -> tuple[Mapping, Callable[[Mapping], Mapping] | None]:
+    """`layered_banks`' inverse: `template`, one level of a stored collection's read, with the leaves of its
+    layers that `stored` holds in a bank under the run's name (a one-stage run's frozen model, or one its
+    CPU owned) read as that bank (`bank_of`), each by the layers that ask it, all of a run's or some, whose
+    leaves need not be the same ones; and what makes the layers of the read (`rows_of`). The template and None
+    where it holds none so. So a run continues over a layout that keeps those layers apart, a pipeline's
+    stages among them (row 20966), and a template may ask for one layer of a run (row 21057)."""
+    reads, taken = dict(template), {}
+    for name, bank in stored.items():
+        layers = group_layers(name) if isinstance(bank, Mapping) else None
+        if layers is None or len(layers) == 1 or name in template:
+            continue
+        rows = {at: row for at, index in enumerate(layers)
+                if isinstance(layer := reads.get(f"layers_{index}"), Mapping)
+                and (row := _under(layer, bank, inside=True))}
+        if not rows:
+            continue
+        held = {_names(path): tuple(leaf.shape) for path, leaf in jax.tree_util.tree_leaves_with_path(bank)}
+        asked: dict[Path, dict[int, jax.ShapeDtypeStruct]] = {}
+        for at, row in rows.items():
+            for path, leaf in jax.tree_util.tree_leaves_with_path(row):
+                asked.setdefault(_names(path), {})[at] = leaf
+        taken[name] = {at: f"layers_{layers[at]}" for at in rows}, rows, asked
+        banks = {path: bank_of(held.get(path), len(layers), wanted) for path, wanted in asked.items()}
+        # Every leaf some layer asks, in that layer's containers.
+        reads[name] = jax.tree_util.tree_map_with_path(
+            lambda path, _, banks=banks: banks[_names(path)], functools.reduce(merge, rows.values()))
+        for each in taken[name][0].values():
+            reads[each] = _under(reads[each], bank, inside=False)
+            if not reads[each]:
+                del reads[each]
+    if not taken:
+        return template, None
+
+    def layered(read: Mapping) -> dict:
+        tree = {name: value for name, value in read.items() if name not in taken}
+        for name, (names, rows, asked) in taken.items():
+            cut = {_names(path): rows_of(leaf, asked[_names(path)])
+                   for path, leaf in jax.tree_util.tree_leaves_with_path(read[name])}
+            for at, each in names.items():
+                tree[each] = merge(tree.get(each, {}), jax.tree_util.tree_map_with_path(
+                    lambda path, _, at=at, cut=cut: cut[_names(path)][at], rows[at]))
+        return tree
+    return reads, layered
+
+
 def banked_read(template: Mapping | None, stored
                 ) -> tuple[Mapping | None, Callable[[Mapping], Mapping] | None]:
-    """`template` as a read of `stored` (Orbax's metadata of it) takes it, and what stacks that read back
-    into `template`'s banks (`dew.inference.banks.stacked_bank`): the banks of each subtree that `stored`
-    holds on their layers alone, an earlier Dew's frozen model (`layered_banks`), read over their layers, the
-    first such subtree down each path; None where none is, the read `template`'s own. Every tier's read of a
-    collection takes it alike: the frozen store's and a local step's inline trees (rows 19635, 19826)."""
+    """`template` as a read of `stored` (Orbax's metadata of it) takes it, and what lays that read back
+    as `template` holds it: the banks of each subtree that `stored` holds on their layers alone, an earlier
+    Dew's frozen model (`layered_banks`), read over their layers and stacked
+    (`dew.inference.banks.stacked_bank`), and the layers it holds banked read as their banks and cut
+    (`cut_banks`), the first such subtree down each path; None where none is, the read `template`'s own.
+    Every tier's read of a collection takes it alike: the frozen store's and a local step's inline trees
+    (rows 19635, 19826)."""
     from dew.inference.banks import stacked_bank, stacked_like
 
     banks, layered = layered_banks(template, stored)
@@ -109,6 +176,9 @@ def banked_read(template: Mapping | None, stored
         return layered, lambda read: stacked_like(banks, read, stacked_bank)
     if template is None or not isinstance(stored, Mapping):
         return template, None
+    reads, cut = cut_banks(template, stored)
+    if cut is not None:
+        return reads, cut
     reads, stacks = dict(template), {}
     for name, value in template.items():
         if isinstance(value, Mapping) and isinstance(stored.get(name), Mapping):

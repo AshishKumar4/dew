@@ -101,7 +101,11 @@ REVIEWED = {
         "dew.registry:parameter_type:sys.modules"),
         "a module already imported, by its name or a record-named class's: whether it is, or its namespace, "
         "which a class's annotations are evaluated among, as `dew.registry:imported:module`"),
+    "dew._annotations:_global:getattr(builtins, name)":
+        "one of Python's builtins by the name the code a statement reads loads it by (`dew._annotations`)",
     **dict.fromkeys((
+        "dew._annotations:_called:sys.modules", "dew._annotations:_readers:sys.modules",
+        "dew._annotations:_stepped:sys.modules",
         "dew._cache:unintercepted:sys.modules", "dew._devices:_seen:sys.modules",
         "dew._devices:backend_open:sys.modules", "dew._devices:flags_hold:sys.modules",
         "dew._code:_tied:sys.modules",

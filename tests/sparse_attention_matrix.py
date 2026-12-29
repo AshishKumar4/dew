@@ -10,6 +10,7 @@ from reference_error import assert_as_exact
 
 from dew.nn import sparse_selection
 from dew.nn.kernels import generation, selection
+from dew.nn.precision import at_least_fp32
 
 CHOICES = frozenset({"sparse_attention", "top_k", "indexer_scores", "selected_bits"})
 """The `generation.CHOICES` entries the family runs, which the matrices' own test reads with every other
@@ -110,22 +111,27 @@ def _scores_draw(dtype, paged: bool, seed: int):
 def _written_scores(query, *keys_and_live, paged: bool):
     """The scores written out on their own: each live window's key (a paged cache's at its table's page and
     its place in it), each head's agreement with it past its relu, summed over the heads and scaled; zero
-    past a row's live windows."""
+    past a row's live windows; at fp32 at least, and at the operands' own width past it (a truth arm's
+    widened float64 kept)."""
     if paged:
         pool, table, live = keys_and_live
         at = jnp.arange(WINDOWS)
         keys = pool[table[:, at // (SIZE // PER)], at % (SIZE // PER)]
     else:
         keys, live = keys_and_live
-    wide = jnp.einsum("blhr,bwr->blhw", query.astype(jnp.float32), keys.astype(jnp.float32))
+    width = at_least_fp32(query.dtype)
+    wide = jnp.einsum("blhr,bwr->blhw", query.astype(width), keys.astype(width))
     scores = jnp.sum(jnp.maximum(wide, 0), axis=2) * SCALE
     return jnp.where(jnp.arange(WINDOWS) < live[:, None, None], scores, 0)
 
 
 def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
-    """`sparse_selection.summed_agreements` on `case`'s GPU, its selector's route Rime's launch
-    (`INDEXER_SCORES`), over dense keys and a paged cache's live windows, on par with the scores written
-    out on their own (`_written_scores`, check 1)."""
+    """`sparse_selection.summed_agreements` on `case`'s GPU over dense keys and a paged cache's live
+    windows, on par with the scores written out on their own (`_written_scores`, check 1), its executable
+    making Rime's launch and no dot of XLA's own where it runs on the GPU (`truths_ahead.library_arm`,
+    checked on the executable that runs, prepared or the run's own, never by a trace's routes)."""
+    from truths_ahead import library_arm
+
     from dew.nn.paged_entries import PagedEntries
 
     combination = dict(zip(AXES["sparse_attention"], case, strict=True))
@@ -139,9 +145,8 @@ def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
                 keys, live = keys_and_live
             return sparse_selection.summed_agreements(query, keys, SCALE, live=live)
 
-        with generation.assumed(combination["generation"]), generation.routes() as routes:
-            assert_as_exact(jax.jit(ours), jax.jit(functools.partial(_written_scores, paged=paged)),
+        with generation.assumed(combination["generation"]):
+            assert_as_exact(library_arm(jax.jit(ours), "__rime$kernel", kernel="indexer"),
+                            jax.jit(functools.partial(_written_scores, paged=paged)),
                             functools.partial(_scores_draw, dtype, paged),
                             f"indexer_scores {'-'.join(case)} {'paged' if paged else 'dense'}", seeds=SEEDS)
-        taken = {route.kernel for route in routes if route.choice is generation.Choice.INDEXER_SCORES}
-        assert taken == {"rime"}, routes

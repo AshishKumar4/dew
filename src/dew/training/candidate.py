@@ -6,7 +6,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
@@ -33,9 +33,6 @@ class ProbeCosts(Costs):
     def __init__(self):
         super().__init__()
         self.roles: dict[str, Costs] = collections.defaultdict(Costs)
-        self.whole = True
-        """Whether each program the candidate took was built in this process, by this probe (`compiling`) or
-        the one whose executable it took (`Held.whole`)."""
 
     @contextlib.contextmanager
     def measuring(self):
@@ -48,20 +45,6 @@ class ProbeCosts(Costs):
         role = ("certification" if refusals.is_certification(called) else
                 {"step": "step", "committing": "commit"}.get(called, "other"))
         self.roles[role].heard("compiled", seconds, metadata, cache)
-
-    @contextlib.contextmanager
-    def compiling(self, programs: int) -> Iterator[None]:
-        """A block that compiles `programs`: `whole` holds past it where it heard as many built. JAX's cache
-        may hold one, or JAX itself, from an earlier compile of this process, of which it says nothing."""
-        built, hits = self._own()
-        yield
-        built_since, hits_since = self._own()
-        self.whole &= hits_since == hits and built_since - built >= programs
-
-    def _own(self) -> tuple[int, int]:
-        """The programs built and loaded so far, certifications aside."""
-        rows = [row for role, row in list(self.roles.items()) if role != "certification"]
-        return sum(row.built for row in rows), sum(row.hits for row in rows)
 
     def backend(self) -> dict[str, JSON]:
         return {name: {"built": row.built, "hits": row.hits, "misses": row.misses,
@@ -76,14 +59,6 @@ class ExecutableKey(NamedTuple):
     program: Hashable
     options: str
     devices: tuple
-
-
-class Held(NamedTuple):
-    """An executable a run's searches hold for each other, and whether this process built the programs of the
-    plan it was compiled in (`dew.training.planning.Probe.whole`): a search that takes it hears no compile."""
-
-    executable: jax.stages.Compiled
-    whole: bool
 
 
 def compiled_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,

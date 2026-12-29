@@ -126,25 +126,43 @@ _SECTION_FIELDS = (
     _Field("scaled", lambda model: model.loop.rule.scaled, _records.boolean),
     _Field("norm_eps", lambda model: model.norm_eps, _records.number),
 )
+_OPTIONAL_FIELDS = (
+    _Field("pass_transition", lambda model: model.loop.rule.pass_transition, _records.boolean),
+    _Field("transition_rank", lambda model: model.loop.rule.transition_rank, _records.integer),
+    _Field("write_control", lambda model: model.loop.rule.write_control, _records.boolean),
+)
+_OPTIONAL_DEFAULTS: Mapping[str, int | bool] = {
+    "pass_transition": False,
+    "transition_rank": 0,
+    "write_control": False,
+}
+_ALL_FIELDS = (*_SECTION_FIELDS, *_OPTIONAL_FIELDS)
 """Every field a section states, the one statement its writer (`_stated`), its reader (`looped`) and its
 refusal of a field past them read, each exactly once."""
 
 FIELDS = tuple(field.name for field in _SECTION_FIELDS)
-"""Every field a section states (`_stated`) and its reading reads (`looped`), each exactly once."""
+"""Required fields a section states (`_stated`) and its reading reads (`looped`)."""
+
+ALL_FIELDS = tuple(field.name for field in _ALL_FIELDS)
 
 
 def _stated(model) -> Mapping[str, object]:
-    """The section `model`'s residual-read loop by time states (`section`), each of its `FIELDS`."""
-    return {field.name: field.of(model) for field in _SECTION_FIELDS}
+    """The section `model`'s residual-read loop by time states (`section`), emitting the optional fields only
+    when non-default so releases written before them stay unchanged."""
+    out: dict[str, object] = {field.name: field.of(model) for field in _SECTION_FIELDS}
+    for field in _OPTIONAL_FIELDS:
+        value = field.of(model)
+        if value != _OPTIONAL_DEFAULTS[field.name]:
+            out[field.name] = value
+    return out
 
 
 def looped(stated: Mapping[str, object], decoder) -> Loop:
     """The loop a config section states (`section`), over `decoder`, whose norms' epsilon the section states
-    too and must match: each of its `FIELDS`, and a field past them (an option changing what the loop
-    computes that this extension reads none of) refused by name."""
+    too and must match: each of its `FIELDS`, and a field past `ALL_FIELDS` refused by name."""
     norm_eps = decoder.norm_eps
     held = _records.record(stated, SECTION)
-    unread, missing = sorted(set(held) - set(FIELDS)), [name for name in FIELDS if name not in held]
+    unread, missing = sorted(set(held) - set(ALL_FIELDS)), [name for name in FIELDS if name not in held]
     if unread:
         raise ValueError(f"{SECTION} states {unread}, which the residual-read loop checkpoint extension "
                          "reads none of: a loop computing by them is no loop it restates")
@@ -153,6 +171,8 @@ def looped(stated: Mapping[str, object], decoder) -> Loop:
                          "reads")
     # Each value as its field's reader read it, its type that reader's.
     read: dict[str, Any] = {field.name: field.value(held) for field in _SECTION_FIELDS}
+    for field in _OPTIONAL_FIELDS:
+        read[field.name] = field.value(held) if field.name in held else _OPTIONAL_DEFAULTS[field.name]
     if read["norm_eps"] != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
                          f"{norm_eps}")
@@ -160,7 +180,9 @@ def looped(stated: Mapping[str, object], decoder) -> Loop:
         read["block_size"], TimeReads(read["knots"], anchor_shift=read["anchor_shift"]),
         previous_weight=read["previous_weight"], adapter_rank=read["adapter_rank"],
         memory_lanes=read["memory_lanes"], memory_timing=read["memory_timing"],
-        identity_keys=read["identity_keys"], core_read=read["core_read"], scaled=read["scaled"])
+        identity_keys=read["identity_keys"], core_read=read["core_read"], scaled=read["scaled"],
+        pass_transition=read["pass_transition"], transition_rank=read["transition_rank"],
+        write_control=read["write_control"])
     return Loop(read["num_passes"], step_norm=False, layers=(read["loop_start"], read["loop_end"]),
                 rule=reads, sampler=read["sampler"], router_deltas=read["router_deltas"])
 

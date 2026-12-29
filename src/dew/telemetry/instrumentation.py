@@ -1104,8 +1104,7 @@ def _call_counts(instruction: _Instruction, caller: _Computation,
     return counts
 
 
-def _bounded_calls(instruction: _Instruction, caller: _Computation,
-                   computations: dict[str, _Computation]) -> frozenset[str]:
+def _bounded_calls(instruction: _Instruction, computations: dict[str, _Computation]) -> frozenset[str]:
     """The computations `instruction` runs a number of times that is a stated bound, not its count: a
     loop's body whose condition is a counted bound beside another predicate (`_counted_trips`), which runs
     at most those trips; none for a loop XLA states the trips of, or one its counter alone ends."""
@@ -1742,6 +1741,7 @@ class Overlap(NamedTuple):
     asynchronous: bool
     kernels: int
     work: float | None
+    buffers: tuple[int, ...] = ()
 
     @property
     def overlapped(self) -> bool:
@@ -1784,7 +1784,8 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
                     and not ops[other].endswith(("-start", "-done"))]
             completed = described[wrapped.get(name, order[end])]
             found.append(Overlap(kind, computation, name, described[name].traced | completed.traced,
-                                 sum(completed.buffers), op.endswith("-start"), len(work), _summed(work)))
+                                 sum(completed.buffers), op.endswith("-start"), len(work),
+                                 _summed(work), completed.buffers))
     return tuple(found)
 
 
@@ -1829,7 +1830,7 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
                       sum(flops.hardware for flops, _ in sized if flops.bounded))
     for instruction in computation.counts():
         branches = _branches(instruction)
-        stated = _bounded_calls(instruction, computation, computations)
+        stated = _bounded_calls(instruction, computations)
         for callee, times in _call_counts(instruction, computation, computations).items():
             if callee in computations and times and callee not in branches:
                 called = _inclusive(callee, computations, memo)

@@ -469,6 +469,7 @@ class GpuTarget(_facts.TargetView):
 
     @property
     def fp8_peak(self) -> float | None:
+        """Its dense FP8 rate as `bf16_peak` reads bf16's, for a caller's own roofline."""
         return self.peaks.get("fp8")
 
     def tensor_rate(self, mode: str) -> float | None:

@@ -1,7 +1,7 @@
 """A local step another process lost, read from the processes that hold its replicas: each array's grid of
 shards by process (`Grid`), which holder sends which shard (`_sources`), whether the holders cover every
-shard (`_covered`), and the arrays rebuilt from them (`_from_replicas`). `dew.checkpoints` recovers a lost
-local step through them."""
+shard (`_covered`), the leaves the step wrote among those a restore asks (`_written`, `_merged`), and the
+arrays rebuilt from them (`_from_replicas`). `dew.checkpoints` recovers a lost local step through them."""
 
 from __future__ import annotations
 
@@ -169,6 +169,23 @@ def _summed(values: jax.Array, mask: jax.Array, mesh: jax.sharding.Mesh, along: 
     if lanes:
         return summed
     return summed != 0 if values.dtype == np.bool_ else jax.lax.bitcast_convert_type(summed, values.dtype)
+
+
+def _written(state_tree: Mapping[str, StateLeaf], placed: Mapping[str, str]) -> Mapping[str, StateLeaf]:
+    """`state_tree` without the arrays a local step did not write (`placed`, its leaves' `placement` by
+    path): leaves a restore's template holds made, which the restore keeps as they are (`restore`), so
+    where they lie is no step's (row 5628)."""
+    def kept(path: jax.tree_util.KeyPath, leaf):
+        unwritten = isinstance(leaf, jax.Array) and jax.tree_util.keystr(path) not in placed
+        return None if unwritten else leaf
+
+    return jax.tree_util.tree_map_with_path(kept, dict(state_tree))
+
+
+def _merged(written: Mapping[str, StateLeaf], whole: Mapping[str, StateLeaf]) -> dict:
+    """`written` (`_written`'s, a leaf the step never wrote None) with each such leaf `whole`'s."""
+    return jax.tree.map(lambda leaf, given: given if leaf is None else leaf, dict(written), dict(whole),
+                        is_leaf=lambda leaf: leaf is None)
 
 
 def _zeros(leaf):

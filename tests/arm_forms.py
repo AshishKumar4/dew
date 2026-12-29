@@ -572,7 +572,7 @@ class _LibraryChecked(_Adapting):
     (`_layers`), so its pairing is decided as the bare arm's (`_ynn_decided`). Its other attributes are the
     arm's (row 14096)."""
 
-    def __init__(self, fn, mark: tuple[str, str], label: str):
+    def __init__(self, fn, mark: tuple[str, str, str | None], label: str):
         self.fn, self.mark, self.label, self.executables = fn, mark, label, {}
 
     def __call__(self, *inputs):

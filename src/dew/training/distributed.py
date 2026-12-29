@@ -40,7 +40,9 @@ from dew.data.ramp import RampedStream
 from dew.distributed.batches import Signature
 from dew.distributed.host import transfer, transferred
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
-from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes, bound_rules
+from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes, bound_rules, mesh_axes, spec_partitions
+from dew.nn.backbones.layer_names import over_rows
+from dew.nn.host_memory import bank_row
 from dew.nn.kernels.begun import Compiling, compiling
 from dew.nn.kernels.options import OuterProgram, Placements, owned_program
 from dew.nn.numerics import Numerics
@@ -459,6 +461,8 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
         if take:
             # Donated to the state (`placed_start`): each its own buffers, as no buffer is donated twice.
             return leaf if position in owned else transferred_copy(leaf, target)
+        if leaf.sharding == target:
+            return leaf  # Read where it lies, by a program that takes nothing of it over.
         # An array the tree keeps at several places copied once: a bank whose rows a placed run left its
         # objective (`dew.objectives.drawn.held_traced`), each row the bank whole beside its index.
         copied = copies.get((id(leaf), target))
@@ -472,6 +476,10 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
             leaves, jax.tree.leaves(where), jax.tree.leaves(takes), strict=True))]))
 
 
+_put_apart = functools.partial(jax.device_put, may_alias=False)
+"""A leaf put where it is in buffers of its own: one function, as `over_rows` tells copies by."""
+
+
 def transferred_copy(leaf: jax.Array, target: NamedSharding | None = None) -> jax.Array:
     """A copy of `leaf` in buffers of its own, made by a transfer (`may_alias=False`), placed by `target`, or
     where `leaf` is as it is, committed to its devices or not, where None: `jax.device_put` otherwise reuses
@@ -482,7 +490,7 @@ def transferred_copy(leaf: jax.Array, target: NamedSharding | None = None) -> ja
     array (`placed_held`; `Trainer.initial_state`, whose arrays a step then places as it places any
     uncommitted one), and the parameters its average starts from and the loss scale it is given."""
     if target is None:
-        return jax.device_put(leaf, may_alias=False)
+        return over_rows(_put_apart, leaf)
     return transferred(leaf, target, borrow=False, phase="placing a held input")
 
 
@@ -498,7 +506,8 @@ def _placements[Held](held: Held, variables: Variables, shardings: Placement[Var
                       shared: Mapping[int, NamedSharding] | None) -> tuple[Held, Held]:
     """Where each leaf of `held` goes (`placed_held`), and whether the state takes it over: a leaf of a
     variable's path and shape, placed where the state keeps it, that `shared` does not keep as it is, by its
-    position among `held`'s leaves."""
+    position among `held`'s leaves. A bank the tree holds rows of (`BankRow`) is no variable's: it stays as it
+    lies (`_bank_lies`), and the start reads the rows it keeps."""
     shared = shared or {}
     kept = {path: (sharding, leaf.shape) for (path, leaf), sharding in zip(
         jax.tree_util.tree_leaves_with_path(variables), jax.tree.leaves(shardings), strict=True)}
@@ -515,9 +524,51 @@ def _placements[Held](held: Held, variables: Variables, shardings: Placement[Var
 
     leaves, structure = jax.tree_util.tree_flatten_with_path(held)
     targets = [variable(path, leaf) for path, leaf in leaves]
-    where = [shared.get(i) or target or replicated for i, target in enumerate(targets)]
+    # A row's one leaf is its bank, so the tree's leaves and its rows go in one order.
+    banks = [bank_row(node) for node in jax.tree.leaves(held, is_leaf=bank_row)]
+    where = [shared.get(i) or target or (_bank_lies(leaves[i][1], mesh) if banks[i] else replicated)
+             for i, target in enumerate(targets)]
     takes = [target is not None and i not in shared for i, target in enumerate(targets)]
     return structure.unflatten(where), structure.unflatten(takes)
+
+
+def _bank_lies(bank, mesh: Mesh) -> NamedSharding:
+    """Where a start over `mesh` reads a held bank's rows from: the bank as it lies, split as it is and in its
+    own memory, where it lies on `mesh`; else laid over that in that memory, each dimension split over those
+    of the axes that split it which `mesh` has and which split it evenly there, each beside those before it
+    (row 21009: a bank in host memory split over a pipeline's stages was copied whole into every device's
+    memory, for the rows of it one of them holds). Another mesh over the same devices is another (row
+    21055)."""
+    source = getattr(bank, "sharding", None)
+    if not isinstance(source, NamedSharding):
+        return NamedSharding(mesh, P())
+    if source.mesh == mesh:
+        return source
+
+    def split(part, extent: int) -> tuple[str, ...] | None:
+        kept: tuple[str, ...] = ()
+        for axis in mesh_axes(part):
+            if axis in mesh.shape and extent % math.prod(mesh.shape[each] for each in (*kept, axis)) == 0:
+                kept = (*kept, axis)
+        return kept or None
+
+    shape = np.shape(bank)
+    return NamedSharding(mesh, P(*map(split, spec_partitions(source.spec, len(shape)), shape)),
+                         memory_kind=source.memory_kind)
+
+
+def banks_traced[Held](held: Held, mesh: Mesh) -> Held:
+    """`held` as the trace of a start over `mesh` takes it: each bank it holds rows of (`BankRow`) that lies
+    on another mesh by its shape alone, where the start reads it from (`_bank_lies`). A trace maps a bank's
+    stages by its type, so one over the bank as another run left it read it by that run's axes (row 21055)."""
+    def lying(leaf):
+        source = getattr(leaf.bank, "sharding", None) if bank_row(leaf) else None
+        if not isinstance(source, NamedSharding) or source.mesh == mesh:
+            return leaf
+        return dataclasses.replace(leaf, bank=jax.ShapeDtypeStruct(
+            leaf.bank.shape, leaf.bank.dtype, sharding=_bank_lies(leaf.bank, mesh)))
+
+    return jax.tree.map(lying, held, is_leaf=bank_row)
 
 
 def _split[Held](takes: Held, placed: Held) -> tuple[Held, Held]:

@@ -68,6 +68,7 @@ from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, d
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
+from dew.nn.backbones.layer_names import restacking
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
@@ -146,6 +147,7 @@ from dew.training.display import TRAINER_SHOWN, TrainingDisplay
 from dew.training.distributed import (
     HELD_APART,
     Produced,
+    banks_traced,
     check_batch,
     check_stream,
     in_trainer_scope,
@@ -536,17 +538,16 @@ class Trainer(Generic[Loss, Effects]):
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
         """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`), a
-        frozen model's runs banked (`execution.held_banks`'s, a drawn one's stacked here): the state built
-        first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`). A run the held
-        tree hands stacked as the state keeps it (`execution.staged_held`), which the draw reads on its
-        layers, is stacked back as the very operand (`restacking`), which the start's donation takes over."""
-        from dew.nn.backbones.layer_names import restacking
+        frozen model's runs on one stage banked (`execution.held_banks`): built first, so the layout reads the
+        shapes its draw recorded. A run held stacked as the state keeps it (`execution.staged_held`), read on
+        its layers by the draw, is stacked back as the operand (`restacking`) the start's donation takes."""
         from dew.training.execution import banked_frozen
 
         with restacking():
             state = self.initial_state(initializer, key)
-            state = dataclasses.replace(state, variables=banked_frozen(
-                self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
+            if self._staging.stages == 1:
+                state = dataclasses.replace(state, variables=banked_frozen(
+                    self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
             return self._staging.laid(self._staging.state(state, self._staging.staged))
 
     @property
@@ -811,10 +812,8 @@ class Trainer(Generic[Loss, Effects]):
                                                          dataclasses.replace(shardings, variables=placement)))
         _log.info("the state holds %.2f GiB on its fullest device between steps",
                   max(self.validation.device_bytes.values()) / 2 ** 30)
-        if self.validation.by_shape:
-            # A parameter whose module declares no axes keeps the shape heuristic (training.md, the layout).
-            _log.info("the layout placed %d parameters by their shape, their modules declaring no axes: %s",
-                      len(self.validation.by_shape), ", ".join(self.validation.by_shape))
+        for said in self.validation.shaped():
+            _log.info("%s", said)
         return shardings, self.validation
 
     def _validation(self, placed: TrainState) -> Validation:
@@ -899,10 +898,9 @@ class Trainer(Generic[Loss, Effects]):
         self._ahead_handed = None
 
     def _started(self, resume: Resume = "auto", known: Resumed | None = None) -> Start:
-        """What placing the state reads before it places anything: the objective's held tree and the key,
-        resolved once (the shapes and the values one input through one overridable method, the objective
-        asked once for what it holds); the state's shapes; the checkpoint a run resumes from as `resume` says
-        (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
+        """What placing the state reads before it places anything: the objective's held tree and the key, the
+        shapes and the values one input through one overridable method; the state's shapes; the checkpoint a
+        run resumes from (`Checkpoints.resumed`), every process's alike; and its checked placement."""
         from dew.training.execution import held_initializer
 
         initializer, _ = held_initializer(self.objective, self.objective.initializer, lambda: self._staging)
@@ -918,8 +916,8 @@ class Trainer(Generic[Loss, Effects]):
             # The kept trace's owner: the class, or the instance where it overrides `initial_state`, which may
             # read its own fields (row 8956: two instances of one subclass shared the first's).
             owner = Held(self) if type(self).initial_state is not Trainer.initial_state else type(self)
-            draw = traced_draw(self._staged_start, initializer, key, HELD_APART, stated and (stated, owner),
-                               owner=self._draws)
+            draw = traced_draw(self._staged_start, banks_traced(initializer, self.state_mesh), key,
+                               HELD_APART, stated and (stated, owner), owner=self._draws)
         abstract, checkpoints = draw.abstract, self.checkpoints
         # Each process lists the checkpoints itself, one listing may lag another's: all resume or none.
         # A fit has already chosen its step and admitted the cursor; a placement admits its step here.
@@ -1305,10 +1303,14 @@ class Trainer(Generic[Loss, Effects]):
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
+            def best() -> None:
+                nonlocal trained
+                trained = self._best_model(trained, run)
+
             # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
             # (`dew._cleanup.exited`).
             def closing(primary: BaseException | None) -> None:
-                error = self._closed(run, primary, profiler)
+                error = self._closed(run, primary, profiler, best if plan.restore_best else None)
                 # After the run's log, tracker and outcome closed: a plan still running off the loop is
                 # waited for, which a run that failed or stopped need not wait on to close.
                 if self._later is not None:
@@ -1326,11 +1328,8 @@ class Trainer(Generic[Loss, Effects]):
             with self._taking():
                 # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
                 with exited(closing), streaming.noting(self):
-                    trained = self._compiler.kept_after(
-                        lambda: self._training_loop(plan, run, profiler, profile, scope, state))
-                    trained = dataclasses.replace(trained, compute=None)
-                    if plan.restore_best and run.preempted is None:
-                        trained = self._best_model(trained, run)
+                    trained = dataclasses.replace(self._compiler.kept_after(lambda: self._training_loop(
+                        plan, run, profiler, profile, scope, state)), compute=None)
                 if run.preempted is not None:
                     raise Preempted(run.preempted)
                 returned = (trained if self._staging.stages > 1 else
@@ -1579,9 +1578,9 @@ class Trainer(Generic[Loss, Effects]):
         live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
         return live
 
-    def _closed(self, run: FitRun, primary: BaseException | None,
-                profiler: Profiler | None) -> BaseException | None:
-        """Drain outstanding work and close all resources, preserving the first failure."""
+    def _closed(self, run: FitRun, primary: BaseException | None, profiler: Profiler | None,
+                best: Callable[[], None] | None) -> BaseException | None:
+        """Drain outstanding work, close all resources, preserving the first failure, and report the run."""
         paused = time.perf_counter()
         profile, checkpoints = self.profile, self.checkpoints
         if run.notice is not None:
@@ -1615,7 +1614,7 @@ class Trainer(Generic[Loss, Effects]):
         run.source, run.train, run.taken, run.start_compiling = None, None, None, None
         close = stop_trace = cleanups = unread = None
         run.other += time.perf_counter() - paused
-        return reported_outcome(self, error, run)
+        return reported_outcome(self, error, run, best)
 
     def _starting(self, run: FitRun, dataset: Loader, initial: TrainState | None,
                   scope: contextlib.ExitStack
@@ -2120,12 +2119,11 @@ class Trainer(Generic[Loss, Effects]):
 
     def _best_model(self, final: TrainState, run: FitRun) -> TrainState:
         """`final` with the model state of the step the run ranked best (`MODEL_STATE`): read from
-        its best checkpoint, a weights-only one included, or without `Checkpoints` from the copy the
-        run held (`HeldBest`)."""
+        its best checkpoint, a weights-only one included, its save landed as the run closed (`_closed`), or
+        without `Checkpoints` from the copy the run held (`HeldBest`)."""
         checkpoints = self.checkpoints
         if checkpoints is None:
             return run.best.state(final)
-        checkpoints.wait()  # the best may be the last step's save, still in flight
         template = {name: jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), value)
             for name in MODEL_STATE if (value := getattr(final, name)) is not None}

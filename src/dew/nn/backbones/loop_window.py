@@ -407,6 +407,22 @@ def _with_endpoints(bank, endpoints):
     return bank._replace(point=point) if isinstance(bank, MemoryBank) else point
 
 
+def _strip_window_bank(bank):
+    """Saved per-step window input bank: drops duplicated `endpoints`, `bundles`, and FP32 `(gain, shift)`
+    while retaining compact `transition` bottleneck features so reverse replay reconstructs `(gain, shift)`
+    outside `jax.vjp` and carries `(d_gain, d_shift)` into one combined readout pullback per pass."""
+    pt = _window_offsets(bank)
+    stripped = (pt._replace(endpoints=(), bundles=(), gain=None, shift=None)
+                if pt.transition is not None else pt._replace(endpoints=(), bundles=()))
+    return bank._replace(point=stripped) if isinstance(bank, MemoryBank) else stripped
+
+
+def _restore_window_bank(bank, endpoints, gain, shift):
+    """Restore shared `endpoints` and reconstructed FP32 `(gain, shift)` on a window step's input bank."""
+    pt = _window_offsets(bank)._replace(endpoints=endpoints, bundles=(), gain=gain, shift=shift)
+    return bank._replace(point=pt) if isinstance(bank, MemoryBank) else pt
+
+
 def _split_window_params(model: nn.Module, views) -> tuple[dict, dict]:
     selected, static, is_active = window_param_trees(model, views)
     active = {}
@@ -468,16 +484,18 @@ def _split_diff(tree):
 
 @dataclasses.dataclass(frozen=True)
 class _StagedWindow:
-    """Single typed staged contract for `_dedup_window_passes` (plain meaning, forward capture, and reverse
-    replay programs, unified hoisted index maps, saved output avals, and whether its passes' history lies in
-    host memory, `hosted`, `spanned.offloads`'s)."""
+    """Single typed staged contract for `_dedup_window_passes` (plain meaning, forward capture, reverse
+    replay, an optional compact transition's decoder, unified hoisted index maps, saved output avals, and
+    whether its passes' history lies in host memory, `hosted`, `spanned.offloads`'s)."""
 
     plain: Callable
     forward: Callable
     replay: Callable
+    decode: Callable | None
     idx_plain: tuple[int, ...]
     idx_fwd: tuple[int, ...]
     idx_rep: tuple[int, ...]
+    idx_dec: tuple[int, ...]
     sown_avals: object
     extra_avals: object
     hosted: bool
@@ -514,7 +532,7 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
 
         new_carry, sown_i, extra_i = jax.lax.cond(s_i >= 1, run_s, skip_s, carry)
         ends = _window_offsets(new_carry[1]).endpoints
-        return new_carry, (*kept((x_in, _with_endpoints(b_in, ()), bf_in, ends, extra_i)), sown_i)
+        return new_carry, (*kept((x_in, _strip_window_bank(b_in), bf_in, ends, extra_i)), sown_i)
 
     final_carry, (x_ins, b_no_ep_ins, bf_ins, out_eps, extras, sows_all) = jax.lax.scan(
         step, (x0, b0, bf0), (rows_in, steps_in, rngs_in))
@@ -551,7 +569,15 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
                                  lambda _: _step_entry(out_eps, jnp.maximum(t - 1, 0)), None)
             x_in, b_no_ep, bf_in, ep_out, extra_i = _step_entry(
                 (x_ins, b_no_ep_ins, bf_ins, out_eps, extras), t)
-            b_in = _with_endpoints(b_no_ep, ep_in)
+            if staged.decode is None:
+                b_in = _with_endpoints(b_no_ep, ep_in)
+            else:
+                # A compact transition's (gain, shift), decoded again outside the step's pullback.
+                held = _window_offsets(b_no_ep)
+                h_d = [hoisted_in[i] for i in staged.idx_dec]
+                gain_in, shift_in = staged.decode(w, s, o, rng_i, held.transition, held.transition_weights,
+                                                  *h_d)
+                b_in = _restore_window_bank(b_no_ep, ep_in, gain_in, shift_in)
 
             def step_diff(w_, s_d, o_d, x_, b_, bf_, r_, op_d, h_d):
                 h_all = rebuild_h(h_d)
@@ -603,7 +629,12 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         lambda leaf: isinstance(leaf, jax.Array | np.ndarray),
     )
 
-    def run_step(module, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, span_exchange=None):
+    def run_step(module, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, span_exchange=None, *,
+                 decode_transition=None):
+        if decode_transition is not None:
+            feat, tw = decode_transition
+            dg, sh = module.loop_transition.decode(jnp.squeeze(feat, axis=0), tw, feat.dtype)
+            return dg[None], sh[None]
         inputs_, prelude_, injected_, theta_, ambient_ = rebuild_ops(op_in)
         at_cut = step_i == cut_in
         with _cache.ambient_as(ambient_):
@@ -647,9 +678,24 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         plain_prog, hoist_plain = jax.closure_convert(plain_fn, *base_sample)
         replay_prog, hoist_rep = jax.closure_convert(
             replay_fn, *base_sample, _window_offsets(bank).endpoints, extra_avals)
-        hoisted_all, (idx_plain, idx_fwd, idx_rep) = _unify_hoisted(hoist_plain, hoist_fwd, hoist_rep)
-        staged = _StagedWindow(plain_prog, fwd_prog, replay_prog, tuple(idx_plain), tuple(idx_fwd),
-                               tuple(idx_rep), sown_avals, extra_avals, offloads(model))
+        pt0 = _window_offsets(bank)
+        if pt0.transition is not None:
+            def decode_fn(w, s, o, rng_i, feat, tw):
+                (dg, sh), _ = apply({"params": _merge_window_params(s, w), **o}, rng_i,
+                                    None, None, None, None, None, None, None,
+                                    decode_transition=(feat, tw))
+                return dg, sh
+
+            decode_prog, hoist_dec = jax.closure_convert(
+                decode_fn, active_params, static_params, others, rng_0,
+                pt0.transition, pt0.transition_weights)
+        else:
+            decode_prog, hoist_dec = None, []
+        hoisted_all, (idx_plain, idx_fwd, idx_rep, idx_dec) = _unify_hoisted(
+            hoist_plain, hoist_fwd, hoist_rep, hoist_dec)
+        staged = _StagedWindow(plain_prog, fwd_prog, replay_prog, decode_prog,
+                               tuple(idx_plain), tuple(idx_fwd), tuple(idx_rep), tuple(idx_dec),
+                               sown_avals, extra_avals, offloads(model))
 
         def value(w, s, o, rngs_in, x0, b0, bf0, rows_in, steps_in, cut_in, op_in, hoisted_in):
             h_p = [hoisted_in[i] for i in staged.idx_plain]

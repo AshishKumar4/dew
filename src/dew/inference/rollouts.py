@@ -795,11 +795,10 @@ class SafetensorsReload:
         published = _published(self.source, variables, jnp.dtype(self.dtype))
         publishes = jax.process_index() == 0
         # The pool's other processes read every tensor as the publisher does and write their small files to a
-        # directory discarded, so none touches the live one the engine reads, every step of it agreed
-        # (`pooled_destination`, as a saved run's export is).
+        # directory discarded, so none touches the live one the engine reads, every step of it agreed, the
+        # write's among them (`pooled_destination`, as a saved run's export is).
         with reading_home("weight export", writes=publishes):
-            pooled_destination(self.directory, lambda destination: agreed(
-                "weight export", lambda: published.save(destination)), publishes=publishes)
+            pooled_destination(self.directory, published.save, publishes=publishes)
 
     def __call__(self, variables: Variables, version: int) -> None:
         self.write(variables)

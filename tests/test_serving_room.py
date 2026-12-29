@@ -1634,31 +1634,23 @@ def timed_depths(server, *, kept=False) -> dict[int, list]:
     return {width: runs[0] for width, runs in depths.items()}
 
 
+def priced(price: float, **options) -> TextGeneration:
+    """The `depths` flow's task drafting blocks of three at `price` a further token (`Speculative.price`)."""
+    lone = flow_task("depths")
+    return dataclasses.replace(lone, sampling=dataclasses.replace(lone.sampling, strategy=Speculative(
+        block=3, price=price, **options)))
+
+
 def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     """A server prices a further drafted token at its share of a step's time: it times its steps over a full
-    cache, every row drafting as many tokens as the step is wide in every block of it (row 19706), writes none
-    of the pages a prompt left, draws as before, and refuses to while a request runs or once released; a step
-    whose device checks fail raises (row 19654). A row that kept every candidate drafts its whole block at a
-    price below a token's worth, one that kept none feeds its first token alone, and a free draft is always
-    worth its block."""
+    cache, every row drafting as many tokens as the step is wide in every block of it (row 19706), on either
+    side of a cache rebuild, writes none of the pages a prompt left, draws as before, and refuses to while a
+    request runs or once released; a step whose device checks fail raises (row 19654)."""
     from jax.experimental import checkify
 
     from dew.inference.serving_kernel import joined
-    from dew.sampling.decoding import MaxNewTokens
-    from dew.sampling.strategies import draft_depth
 
-    plan = Speculative(block=5, price=0.3)
-    kept, tested = np.array([40.0, 0.0, 20.0]), np.array([40.0, 40.0, 40.0])
-    paid, dear, free = (np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=price)))
-                        for price in (0.3, 0.9, 0.0))
-    assert paid[0] == 5 and paid[1] == 1 and dear[2] < paid[2] < 5 and (free == 5).all()
-
-    def pricing(price: float, **options) -> TextGeneration:
-        lone = flow_task("depths")
-        return dataclasses.replace(lone, sampling=dataclasses.replace(lone.sampling, strategy=Speculative(
-            block=3, price=price, **options)))
-
-    lone = pricing(0.3)
+    lone = priced(0.3)
     server = Server.from_task(lone, slots=2, capacity=64,
                               cache=PagedKV(page_size=1, pages=60, prefix_cache=True))
     # Two prompts of 40 tokens over 60 pages: the second's begin where the first's end, over the pool's last.
@@ -1675,37 +1667,6 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     assert (reached > 64 - server.sizes.written).all(), reached
     assert_drawn_alone(served(server, left), lone, left)
     assert server.prefix_hits > hits
-    # No candidate is worth drafting at this price. Timing still feeds every slot of both blocks,
-    # even where the two-row schedule allows none. Identical logits make every offered candidate stick.
-    dear = pricing(1.2, schedule=((2, 1),))
-    dear = dataclasses.replace(dear, sampling=dataclasses.replace(dear.sampling, stopping=(MaxNewTokens(2),)))
-    dear = dear.bind(jax.tree.map(np.zeros_like, dear.variables))
-    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=22, repeatable=True)
-    requests = [((1, 2, 3), 7)]
-    costly.prepare([3])
-    answers = served(costly, requests)
-    assert len(answers[0].tokens) == 2
-    assert_drawn_alone(answers, dear, requests)
-    assert {call.placement.width for call in costly.programs.calls.values()} == {1}
-    pool = costly.programs.over
-    assert {held.tokens for held in pool.decodes.union(*pool.admits.values())} == {1}
-    # The cache holds 21 complete blocks of three and the pending draw.
-    assert timed_depths(costly, kept=True) == {width: [[width, width]] * 21 for width in (1, 3)}
-    # Even rejecting every offer forever leaves the first candidate worth drafting at this price.
-    cheap = pricing(0.05)
-    eager = Server.from_task(cheap, slots=1, capacity=64, repeatable=True)
-    eager.prepare([3])
-    assert_drawn_alone(served(eager, requests), cheap, requests)
-    compiled = eager.programs.over
-    assert min(h.tokens for h in compiled.decodes.union(*compiled.admits.values())) >= 2
-    # With no schedule the timed and live one-token steps have the same placement, but only
-    # the live step has a stopping pytree. Both must still run after preparation.
-    short = dataclasses.replace(lone, sampling=dataclasses.replace(
-        lone.sampling, stopping=(MaxNewTokens(2),)))
-    prepared = Server.from_task(short, slots=1, capacity=64, repeatable=True)
-    prepared.prepare([3])
-    assert timed_depths(prepared) == {1: [[1]], 3: [[3]]}
-    assert_drawn_alone(served(prepared, requests), short, requests)
     from test_speculative import longrope_predictor
 
     model = longrope_predictor()
@@ -1723,14 +1684,63 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
         server.draft_price()
     assert server.released
     server.reload(lone.variables)
-    tickets = submitted(server, requests)
+    tickets = submitted(server, left)
     with pytest.raises(ValueError):
         server.draft_price()
     server.run()
-    assert_drawn_alone(tickets, lone, requests)
+    assert_drawn_alone(tickets, lone, left)
     server.release()
     with pytest.raises(ValueError):
         server.draft_price()
+
+
+def test_a_server_drafts_as_deep_as_its_price_pays():
+    """A row that kept every candidate drafts its whole block at a price below a token's worth, one that kept
+    none feeds its first token alone, and a free draft is always worth its block. A server whose price and
+    schedule leave no candidate worth drafting compiles and runs its one-token steps alone, and still times
+    both of its steps' blocks whole; one whose price is so low that a row rejecting every offer drafts
+    compiles no one-token step; and the timed steps run beside the live ones a server prepared."""
+    from dew.sampling.decoding import MaxNewTokens
+    from dew.sampling.strategies import draft_depth
+
+    plan = Speculative(block=5, price=0.3)
+    kept, tested = np.array([40.0, 0.0, 20.0]), np.array([40.0, 40.0, 40.0])
+    paid, dear, free = (np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=price)))
+                        for price in (0.3, 0.9, 0.0))
+    assert paid[0] == 5 and paid[1] == 1 and dear[2] < paid[2] < 5 and (free == 5).all()
+
+    # No candidate is worth drafting at this price. Timing still feeds every slot of both blocks,
+    # even where the two-row schedule allows none. Identical logits make every offered candidate stick.
+    dear = priced(1.2, schedule=((2, 1),))
+    dear = dataclasses.replace(dear, sampling=dataclasses.replace(dear.sampling, stopping=(MaxNewTokens(2),)))
+    dear = dear.bind(jax.tree.map(np.zeros_like, dear.variables))
+    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=22, repeatable=True)
+    requests = [((1, 2, 3), 7)]
+    costly.prepare([3])
+    answers = served(costly, requests)
+    assert len(answers[0].tokens) == 2
+    assert_drawn_alone(answers, dear, requests)
+    assert {call.placement.width for call in costly.programs.calls.values()} == {1}
+    pool = costly.programs.over
+    assert {held.tokens for held in pool.decodes.union(*pool.admits.values())} == {1}
+    # The cache holds 21 complete blocks of three and the pending draw.
+    assert timed_depths(costly, kept=True) == {width: [[width, width]] * 21 for width in (1, 3)}
+    # Even rejecting every offer forever leaves the first candidate worth drafting at this price.
+    cheap = priced(0.05)
+    eager = Server.from_task(cheap, slots=1, capacity=64, repeatable=True)
+    eager.prepare([3])
+    assert_drawn_alone(served(eager, requests), cheap, requests)
+    compiled = eager.programs.over
+    assert min(h.tokens for h in compiled.decodes.union(*compiled.admits.values())) >= 2
+    # With no schedule the timed and live one-token steps have the same placement, but only
+    # the live step has a stopping pytree. Both must still run after preparation.
+    short = priced(0.3)
+    short = dataclasses.replace(short, sampling=dataclasses.replace(
+        short.sampling, stopping=(MaxNewTokens(2),)))
+    prepared = Server.from_task(short, slots=1, capacity=64, repeatable=True)
+    prepared.prepare([3])
+    assert timed_depths(prepared) == {1: [[1]], 3: [[3]]}
+    assert_drawn_alone(served(prepared, requests), short, requests)
 
 
 # --- the rules a step's size is settled by ------------------------------------------------------------------

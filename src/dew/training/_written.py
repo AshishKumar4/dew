@@ -8,7 +8,7 @@ import dataclasses
 import functools
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -200,16 +200,22 @@ def written[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken,
         trainer.tracker.log(scalars, taken.step)
 
 
-def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None,
-                           run: FitRun) -> BaseException | None:
-    """Agree the run's cleanup, report its goodput and its outcome.
+def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, run: FitRun,
+                           best: Callable[[], None] | None) -> BaseException | None:
+    """Agree the run's cleanup, read the `best` model it returns where it asks for one, report its goodput
+    and its outcome.
 
     Every rank reaches the cleanup agreement, so a rank that failed alone
-    is heard here. Goodput is only reported for a run that reached this
-    point without an error, since its numbers describe a run that ran.
+    is heard here, whatever failed there: its loop, a write its plans began
+    (`StepCompiler.kept_after`) or its cleanup. The best model's restore, which
+    every rank takes part in, begins past it, on all of them or none. Goodput
+    is only reported for a run that reached this point without an error, since
+    its numbers describe a run that ran.
     """
     try:
         agree_process_phase(error, phase="fit cleanup")
+        if best is not None and run.preempted is None:
+            agreed("best model", best)
     except BaseException as failure:
         if error is None:
             error = failure

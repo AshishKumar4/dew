@@ -1263,14 +1263,17 @@ def _write(path: Path, drawn: Drawn, meta: dict[str, Any]) -> None:
     """`drawn` and `meta` in one file, written whole or not at all, every array at its own dtype."""
     import numpy as np
 
-    from dew._files import replacing
+    from dew._files import replaced
 
     arrays = drawn.arrays()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with replacing(path) as partial, partial.open("wb") as file:
-        # Stored as arr_0 (the metadata), arr_1, ... in the names' order.
-        np.savez(file, np.array(json.dumps({**meta, "loss": drawn.loss, "names": list(arrays)})),
-                 *[np.asarray(array) for array in arrays.values()])
+    def write(partial) -> None:
+        with partial.open("wb") as file:
+            # Stored as arr_0 (the metadata), arr_1, ... in the names' order.
+            np.savez(file, np.array(json.dumps({**meta, "loss": drawn.loss, "names": list(arrays)})),
+                     *[np.asarray(array) for array in arrays.values()])
+
+    replaced(path, write)
 
 
 def _read(path: Path) -> Drawn:

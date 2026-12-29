@@ -2,8 +2,9 @@
 `xla_mainloop`): the program a call runs where no launch takes it, and every derivative's tangent."""
 
 import dataclasses
+import itertools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -201,6 +202,63 @@ class Transposed:
     unreduced: frozenset[str] = frozenset()
 
 
+def _topo_axes(claims: Sequence[tuple[str, ...]]) -> tuple[str, ...] | None:
+    """Derive one stable topological axis order from all surviving `claims`, or None on an order cycle."""
+    nodes: list[str] = []
+    edges: dict[str, list[str]] = {}
+    indegree: dict[str, int] = {}
+    for claim in claims:
+        for axis in claim:
+            if axis not in indegree:
+                nodes.append(axis)
+                edges[axis] = []
+                indegree[axis] = 0
+        for prev, nxt in itertools.pairwise(claim):
+            if nxt not in edges[prev]:
+                edges[prev].append(nxt)
+                indegree[nxt] += 1
+    rank = {axis: idx for idx, axis in enumerate(nodes)}
+    ready = [axis for axis in nodes if indegree[axis] == 0]
+    order: list[str] = []
+    while ready:
+        ready.sort(key=rank.__getitem__)
+        axis = ready.pop(0)
+        order.append(axis)
+        for nxt in edges[axis]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                ready.append(nxt)
+    return tuple(order) if len(order) == len(nodes) else None
+
+
+def _reconcile_side_splits(base_axes: tuple[str, ...], entries, forbid: set[str],
+                           dim_size: int, mesh, *, cell_only: bool) -> tuple[tuple[str, ...] | None, bool]:
+    """Combine compatible, divisible side axis claims extending `base_axes`; returns `(axes, conflict)`."""
+    from dew.mesh import mesh_axes
+
+    base_set = set(base_axes)
+    other_forbid = forbid - base_set
+
+    def fits(axes: tuple[str, ...]) -> bool:
+        return mesh is None or dim_size % math.prod(mesh.shape[a] for a in axes) == 0
+
+    fitting: list[tuple[str, ...]] = []
+    for entry in entries:
+        clean = tuple(a for a in mesh_axes(entry) if a not in other_forbid)
+        if not clean or set(clean) <= base_set:
+            continue
+        union = tuple(dict.fromkeys((*base_axes, *clean)))
+        if fits(union) and clean not in fitting:
+            fitting.append(clean)
+    if not fitting:
+        return None, False
+    claims = [base_axes, *fitting] if base_axes else fitting
+    ordered = _topo_axes(claims)
+    if ordered is None or not fits(ordered):
+        return None, cell_only
+    return ordered, False
+
+
 def gradient_cell_splits(
     operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple, *,
     cell_only: bool = False, reserved=(), dim_reserved: dict | None = None, mesh=None,
@@ -208,8 +266,9 @@ def gradient_cell_splits(
     """Derive one Explicit `(rows, columns)` cell split for a kernel gradient (`gemm_route._kept_splits` and
     `transposed_mainloop` alike, rows 17944, 20945): product operands (`lhs`, `rhs`) place their dimensions
     first (`placed_once`), then hook sides (`prologue` `'depth'`, `epilogue` `'rows'`/`'columns'`) place any
-    dimension left whole or shadowed on free axes, rows before columns. With `cell_only=True`, returns None
-    when any non-cell dimension is split, sides disagree on free axes, or no split applies."""
+    dimension left whole or extend existing free splits with compatible, divisible axes, rows before columns.
+    With `cell_only=True`, returns None when any non-cell dimension is split, sides conflict, or no split
+    applies."""
     from dew.mesh import MeshAxes, mesh_axes, placed_once
 
     prologued = {3 + place: axes.index('depth') for place, axes in enumerate(prologue_axes)
@@ -242,22 +301,20 @@ def gradient_cell_splits(
         placed_once(product_entries, reserved),
         strict=True,
     ))
+    mesh = mesh or next((s.mesh for op in operands
+                         if op is not None and (s := explicit_spec(op)) is not None), None)
     used = set(reserved) | {axis for entry in splits.values() for axis in mesh_axes(entry)}
     for name, op_idx in (('rows', 0), ('columns', 1)):
-        if splits[name] is None:
-            forbid = used if dim_reserved is None else used | set(dim_reserved.get(name, ()))
-            free = {placed_once((entry,), forbid)[0] for entry in sided[name]} - {None}
-            if len(free) > 1:
-                if cell_only:
-                    return None
-                continue
-            candidate = next(iter(free), None)
-            if candidate is not None and mesh is not None:
-                shards = math.prod(mesh.shape[axis] for axis in mesh_axes(candidate))
-                if operands[op_idx].shape[1] % shards != 0:
-                    candidate = None
-            splits[name] = candidate
-            used |= set(mesh_axes(splits[name]))
+        forbid = used if dim_reserved is None else used | set(dim_reserved.get(name, ()))
+        merged, conflict = _reconcile_side_splits(
+            mesh_axes(splits[name]), sided[name], forbid, operands[op_idx].shape[1], mesh,
+            cell_only=cell_only,
+        )
+        if conflict:
+            return None
+        if merged is not None:
+            splits[name] = merged[0] if len(merged) == 1 else merged
+            used |= set(merged)
     splitting = next((operand for name in names for entry, operand in (*product[name].items(),
                                                                          *sided[name].items())
                       if set(mesh_axes(entry)) & set(mesh_axes(splits[name]))), None)
@@ -284,21 +341,23 @@ def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arr
 
     explicit = set(mesh.explicit_axes)
 
-    def _formed_occupied(operand):
+    def _formed_axes(operand):
         current = explicit_placement(jax.typeof(operand))
         if current is None:
             return None, frozenset(), frozenset()
         dim0 = frozenset(
             a for a in mesh_axes(spec_partitions(current.spec, operand.ndim)[0]) if a in explicit
         )
-        return current, dim0, dim0 | frozenset(current.spec.unreduced) | frozenset(current.spec.reduced)
+        return current, dim0, frozenset(current.spec.unreduced) | frozenset(current.spec.reduced)
 
-    l_cur, l_dim0, l_occ = _formed_occupied(left)
-    r_cur, r_dim0, r_occ = _formed_occupied(right)
+    l_cur, l_dim0, l_aux = _formed_axes(left)
+    r_cur, r_dim0, r_aux = _formed_axes(right)
+    # Only both-sided contracted axes remain contracted across devices; a one-sided dim-0 axis is
+    # gathered off dim 0 before contraction anyway, so free dimensions may claim it directly.
     found = gradient_cell_splits(
         operands, prologue_axes, 3 + len(prologue_arrays), epilogue_axes,
         reserved=l_dim0 & r_dim0,
-        dim_reserved={'rows': l_occ, 'columns': r_occ},
+        dim_reserved={'rows': l_aux, 'columns': r_aux},
         mesh=mesh,
     )
     assert found is not None
@@ -309,14 +368,21 @@ def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arr
             shards = math.prod(mesh.shape[axis] for axis in mesh_axes(split))
             if operand.shape[1] % shards != 0:
                 split = None
-        entries = (list(spec_partitions(current.spec, operand.ndim))
-                   if current is not None else [None] * operand.ndim)
+        orig_entries = (tuple(spec_partitions(current.spec, operand.ndim))
+                        if current is not None else (None,) * operand.ndim)
+        entries = list(orig_entries)
+        split_axes = mesh_axes(split)
+        split_set = set(split_axes)
+        if split_set and (set(mesh_axes(entries[0])) & split_set):
+            kept_dim0 = tuple(a for a in mesh_axes(entries[0]) if a not in split_set)
+            entries[0] = None if not kept_dim0 else kept_dim0[0] if len(kept_dim0) == 1 else kept_dim0
         cur_exp = tuple(a for a in mesh_axes(entries[1]) if a in explicit)
-        if cur_exp == mesh_axes(split):
+        if cur_exp != split_axes:
+            kept_non_exp = tuple(a for a in mesh_axes(entries[1]) if a not in explicit)
+            merged = (*kept_non_exp, *split_axes)
+            entries[1] = None if not merged else merged[0] if len(merged) == 1 else merged
+        if tuple(entries) == orig_entries:
             return operand, split
-        kept_non_exp = tuple(a for a in mesh_axes(entries[1]) if a not in explicit)
-        merged = (*kept_non_exp, *mesh_axes(split))
-        entries[1] = None if not merged else merged[0] if len(merged) == 1 else merged
         spec = (with_partitions(current.spec, tuple(entries))
                 if current is not None else jax.sharding.PartitionSpec(*entries))
         return jax.sharding.reshard(operand, jax.sharding.NamedSharding(mesh, spec)), split

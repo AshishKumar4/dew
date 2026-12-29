@@ -14,7 +14,6 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
 from dew._records import scoped
-from dew.nn import programs
 from dew.nn.kernels import generation, kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
@@ -165,9 +164,8 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
     raised there). It is priced for the caller's GPU, which only that mesh may name (a compile-only GPU's, on
     a host of none), not for this process's default device. Its kernels' names state their identities as a
     pricing trace's (`kernel_names.pricing`), which a run's naming them on its own mesh replaces."""
-    target = generation.gpu_target()
-    with programs.meshless(), generation.as_target(target), kernel_names.pricing():
-        return jax.make_jaxpr(function)(*operands, **keywords)
+    with kernel_names.pricing():
+        return generation.unplaced(lambda: jax.make_jaxpr(function)(*operands, **keywords))
 
 
 def mixed_seconds(asked, function: Callable, *operands) -> float | None:

@@ -1807,3 +1807,135 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty():
     _, pullback = jax.vjp(categorical_probabilities(), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
+
+
+def _no_fusion_dots(lowered) -> list[str]:
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations
+
+    def read_dot(op):
+        if op.name != "stablehlo.dot_general":
+            return None
+        if "mhlo.frontend_attributes" not in op.attributes:
+            return ""
+        attrs = ir.DictAttr(op.attributes["mhlo.frontend_attributes"])
+        return ir.StringAttr(attrs["rime_no_fusion"]).value if "rime_no_fusion" in attrs else ""
+
+    return reached_operations(lowered, read_dot)
+
+
+def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
+    """Reusing a resolved `Route(kernel='rime', forced='rime')` via `gemm(selected=route)` outside
+    `generation.chosen(grouped_matmul='rime')` preserves `explicit=true` through whole and row-sharded B300
+    compiles instead of deferring plain BF16 products to XLA, while unpinned calls still defer."""
+    import dataclasses
+
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import assembled, gemm, generation, selection
+    from dew.nn.kernels.hooks import Hook
+
+    layer = Dense(768, use_bias=False, dtype=jnp.bfloat16)
+    b300 = generation.compile_only_gpus("sm103")[0]
+    specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 768), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(b300),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (named_route,) = [r for r in routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert named_route.kernel == "rime" and named_route.forced == "rime", named_route
+
+    with generation.assumed("sm103"), jax.default_device(b300):
+        unpinned = jax.jit(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)).lower(*specs)
+        pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(*specs)
+        applied_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   prologue=Hook(lambda t: t), applied=x, selected=named_route)
+        ).lower(*specs)
+    assert [b for b in assembled.binaries(unpinned.compile()) if b.kind == "rime"] == []
+    for label, lowered in (("whole", pinned), ("applied", applied_pinned)):
+        bins = [b for b in assembled.binaries(lowered.compile()) if b.kind == "rime"]
+        assert bins and all(b.kernel.startswith("rime_gemm_") for b in bins), (label, bins)
+
+    # Reusing a forced Rime route on a call Rime refuses must raise `KernelRefused` instead of
+    # silently falling back to auto/XLA when revalidating outside `generation.chosen`.
+    non_local_ep = Hook(lambda y: y - jnp.mean(y, axis=-1, keepdims=True))
+    with generation.assumed("sm103"), jax.default_device(b300), pytest.raises(selection.KernelRefused):
+        jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   epilogue=non_local_ep, selected=named_route)
+        ).lower(*specs)
+
+    gpu_mesh = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=2)), ("data",),
+                    axis_types=(AxisType.Explicit,))
+    x_sh = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec("data", None)))
+    w_sh = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
+        sharded_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(x_sh, w_sh)
+    sharded_bins = [b for b in assembled.binaries(sharded_pinned.compile()) if b.kind == "rime"]
+    assert sharded_bins and all(b.kernel.startswith("rime_gemm_") for b in sharded_bins), sharded_bins
+
+    # Reusing a forced XLA route outside `chosen(grouped_matmul="xla")` on H100 must keep XLA passthrough
+    # (`rime_no_fusion`) so Rime's PJRT never steals the dot, and refuse contradictory `gemm_epilogue="fused"`
+    # stages identically to a fresh forced-XLA call.
+    h100 = generation.compile_only_gpus("sm90")[0]
+    with (generation.assumed("sm90"), jax.default_device(h100),
+          generation.chosen(grouped_matmul="xla"), generation.routes() as xla_routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (xla_route,) = [r for r in xla_routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert xla_route.kernel == "xla" and xla_route.forced == "xla", xla_route
+
+    with generation.assumed("sm90"), jax.default_device(h100):
+        xla_replayed = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=xla_route)
+        ).lower(*specs)
+    assert _no_fusion_dots(xla_replayed) == ["1"], _no_fusion_dots(xla_replayed)
+    assert [b for b in assembled.binaries(xla_replayed.compile()) if b.kind == "rime"] == []
+
+    for choices, sel in (
+        ({"grouped_matmul": "xla", "gemm_epilogue": "fused"}, None),
+        ({"gemm_epilogue": "fused"}, xla_route),
+        ({"gemm_epilogue": "fused"}, dataclasses.replace(xla_route, forced=None)),
+    ):
+        with (generation.assumed("sm90"), jax.default_device(h100),
+              generation.chosen(**choices), pytest.raises(selection.KernelRefused)):
+            jax.jit(
+                lambda x, w, s=sel: gemm.gemm(
+                    x, w, None, out_dtype=jnp.bfloat16,
+                    epilogue=Hook(lambda a: a * 2.0),
+                    stages=(generation.Choice.GEMM_EPILOGUE,), selected=s,
+                )
+            ).lower(*specs)
+
+    # Reusing a forced B300 Rime route on a SiLU-epilogue GEMM differentiated under ambient
+    # `grouped_matmul="xla"` must keep Rime for both primal and default-precision pullback
+    # accumulator recompute, while keeping derivative handoffs for promoted wide recompute.
+    ct_spec = jax.ShapeDtypeStruct((384, 768), jnp.bfloat16)
+
+    def silu_with_vjp(x, w, ct, *, precision):
+        out, pull = jax.vjp(
+            lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, precision=precision,
+                                   epilogue=Hook(jax.nn.silu), selected=named_route),
+            x, w,
+        )
+        return out, pull(ct)
+
+    with generation.assumed("sm103"), jax.default_device(b300), generation.chosen(grouped_matmul="xla"):
+        silu_vjp = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.DEFAULT)
+        ).lower(*specs, ct_spec)
+        silu_vjp_wide = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.HIGHEST)
+        ).lower(*specs, ct_spec)
+    assert all(flag != "1" for flag in _no_fusion_dots(silu_vjp)), _no_fusion_dots(silu_vjp)
+    silu_bins = [b for b in assembled.binaries(silu_vjp.compile()) if b.kind == "rime"]
+    assert len([b for b in silu_bins if b.kernel.startswith("rime_gemm_")]) >= 2, silu_bins
+    wide_bins = [b for b in assembled.binaries(silu_vjp_wide.compile()) if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gemm_") for b in wide_bins), wide_bins

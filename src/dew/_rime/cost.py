@@ -52,19 +52,22 @@ def schedule_name(schedule: object) -> str:
 @dataclasses.dataclass(frozen=True, eq=False)
 class Seconds:
     """A form's work priced by its schedule. Compare the time of the combined work plus any extra
-    seconds, breaking ties by the schedule's secondary cost."""
+    seconds, breaking ties by the schedule's secondary cost. Its `priced` seconds, where its pricer told
+    them (Rime's fused pricing, `pricing.priced`), are its value, the schedule asked of the work only to
+    break a tie."""
 
     work: Work
     schedule: Schedule = dataclasses.field(repr=False)
     extra: float = 0.0
+    priced: float | None = dataclasses.field(default=None, repr=False)
+
+    @functools.cached_property
+    def value(self) -> float:
+        return self.schedule(self.work) + self.extra if self.priced is None else self.priced
 
     @functools.cached_property
     def key(self) -> tuple[float, float]:
-        return self.schedule(self.work) + self.extra, self.schedule.tiebreak(self.work)
-
-    @property
-    def value(self) -> float:
-        return self.key[0]
+        return self.value, self.schedule.tiebreak(self.work)
 
     def __add__(self, other: Seconds) -> Seconds:
         return Seconds(self.work + other.work, self.schedule, self.extra + other.extra)

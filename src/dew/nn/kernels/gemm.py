@@ -190,13 +190,13 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         del gathered  # the rows' cotangent's statement alone (`_pulled`)
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         shared = {'several': several, 'paired': paired, 'first': first, 'scatter': scatter, **plain,
-                  'summed_as': summed_as, 'stages': stages}
+                  'summed_as': summed_as, 'selected': selected, 'stages': stages}
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, **shared)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
-                     selected=selected, **shared)
+                     **shared)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside, gathered):
@@ -210,7 +210,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
                            several, paired=paired, first=first, beside=beside, scatter=scatter)
         return tuple(out[residuals:]) if residuals else out
 
-    selected_value = _grouped_bound(value)
+    selected_value = _grouped_bound(value, selected=selected)
 
     def forward(*operands):
         return held_outputs(selected_value(*operands), named, several, residuals)
@@ -225,7 +225,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
     # Bound by its meaning; its launch states its forward and its pullback (`_pulled`).
-    pulled = _grouped_bound(backward)
+    pulled = _grouped_bound(backward, selected=selected)
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
         selected_value, launch=True, forward=forward, pulled=pulled, zero_cotangents=True,
         unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
@@ -300,12 +300,14 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
     return held if name is None else checkpoint_name(held, name)
 
 
-def _grouped_bound(function):
-    """Preserve the named product and prologue pullback when a primal, forward or pullback runs later."""
+def _grouped_bound(function, *, selected: generation.Route | None = None):
+    """Preserve the named product (including a reused `Route.forced` pin) and prologue pullback when a
+    primal, forward or pullback runs later."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels._gemm import pulled
 
-    return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
+    with grouped_matmul.route_scope(selected):
+        return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -840,10 +842,10 @@ class RimeRead:
     rows: str | None = None
 
 
-NVFP4_PACKING = _rime_packing(16, 2, (4, 1, 0))
-"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`dew._rime.composites.packing(16, 2, (4, 1, 0))`):
-each 16 depths of a row two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural
-order."""
+NVFP4_PACKING = _rime_packing(
+    NVFP4_BLOCKS.depth, NVFP4_BLOCKS.depth // bits.E2M1.codes_per_word, (bits.E2M1.width, 1, 0))
+"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`bits.packed`'s order): each 16 depths of a row
+two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural order."""
 
 
 @functools.cache
@@ -1802,7 +1804,8 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
 def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
                              epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
                              transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
-                             stages: tuple[generation.Choice, ...], derived: bool, paired=None):
+                             stages: tuple[generation.Choice, ...], derived: bool, paired=None,
+                             selected: generation.Route | None = None):
     """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
     from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.projections import device_rows as rows_held
@@ -1825,7 +1828,7 @@ def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_ar
         paired=device_share(paired), first=device_share(first), gather=None, scatter=None,
         summed_as=summed_as)
     case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
-    return grouped_matmul.row_programs(case, lhs.shape[0])
+    return grouped_matmul.row_programs(case, lhs.shape[0], selected=selected)
 
 
 @combined.through
@@ -1892,7 +1895,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
             epilogue_arrays, epilogue_axes, dtypes, first, several=several, transpose_rhs=transpose_rhs,
             precision=precision, dense=dense, summed_as=summed_as, stages=stages, derived=derived,
-            paired=paired)
+            paired=paired, selected=selected)
         if programs is None:
             return None
         count = len(prologue_arrays)
@@ -1908,8 +1911,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
                          rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-                         dense=dense, paired=rest[-2], first=rest[-1], summed_as=summed_as, stages=stages,
-                         derived=derived, bound=programs, unreduced=unreduced)
+                         dense=dense, paired=rest[-2], first=rest[-1], summed_as=summed_as,
+                         selected=selected, stages=stages, derived=derived, bound=programs,
+                         unreduced=unreduced)
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
                            (*prologue_axes, *epilogue_axes), dense=dense, extra=(paired, first),
@@ -1939,15 +1943,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     native_batched = functools.partial(
         _native_batched_gemm, dtypes=dtypes, several=several, transpose_rhs=transpose_rhs,
         interpret_on_cpu=interpret_on_cpu, precision=precision, summed_as=summed_as)
-    call = batched.batched_gemm(
-        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        run_folded,
-        portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
-        named=selected is not None, required=bool(grouped_matmul.required(stages)),
-        native_batched=native_batched,
-        out_forms=quantized.forms_of(stated_forms(epilogue), dtypes) or None)
-    return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                beside)
+    with grouped_matmul.route_scope(selected):
+        call = batched.batched_gemm(
+            lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
+            run_folded, portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
+            named=selected is not None, required=bool(grouped_matmul.required(stages)),
+            native_batched=native_batched,
+            out_forms=quantized.forms_of(stated_forms(epilogue), dtypes) or None)
+        return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
+                    beside)
 
 
 def _native_batched_gemm(lhs_3d, rhs_3d, *, dtypes, several: bool, transpose_rhs: bool,
@@ -2080,7 +2084,7 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
         accs = as_tuple(_gemm(lhs, matrices[0], group_sizes, prologue, prologue_arrays, prologue_axes, None,
                                (), (), (acc.dtype,) * count, several=count > 1,
                                paired=matrices[1] if count > 1 else None, summed_as=(acc.dtype,) * count,
-                               **plain))
+                               derived=True, **plain))
     # Each typed as the stand-in is, whatever its own operands vary over: a recomputed product reads its rows
     # in the product's order, no scatter table among its operands, though its cotangent is the scattered
     # one's, read back through it.

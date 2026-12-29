@@ -47,15 +47,17 @@ initialized by the model rebuilt from its record."""
 
 
 def declared_factors(module: nn.Module, axes: LogicalAxes, shapes: Sequence[tuple[int, ...]], *,
-                     whole: bool, variants: int, dispatch: str) -> None:
+                     whole: bool, variants: int, dispatch: str, grouped: bool = False) -> None:
     """Declare an expert bank's factors, of `shapes` (`[experts, in, r]` and `[experts, r, out]`), in its
     setup, each with the bank's `axes` on its side of the rank (`expert_low_rank.bank_axes`), boxed with its
-    mixture's `dispatch` (`sharding.ExpertBox`): of its every expert where `whole`, else of some alone, and
-    over a set each expert's `variants`."""
+    mixture's `dispatch` (`sharding.ExpertBox`): of its every expert where `whole`, replicated when `grouped`
+    (shared factors across contiguous expert blocks), else of some alone, and over a set each expert's
+    `variants`."""
     for factor, init, (experts, *side) in zip(LOW_RANK_FACTORS, (INIT_A_EXPERTS, INIT_B), shapes,
                                               strict=True):
         shape = (experts, *(variants,) * (variants > 1), *side)
-        boxed = declared(init, bank_axes(axes, factor, len(shape), whole=whole) or None, dispatch)
+        boxed = declared(init, bank_axes(axes, factor, len(shape), whole=whole, grouped=grouped) or None,
+                         dispatch)
         module.param(factor, boxed, shape, FACTOR_DTYPE)
 
 

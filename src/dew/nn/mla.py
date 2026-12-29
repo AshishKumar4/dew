@@ -927,11 +927,10 @@ class MultiHeadLatentAttention(LinearProducts):
         rotated at its row's angles, its no-position channels passed through, as `_rotated` turns the
         query's rope heads and the latent's shared one before `_expand` broadcasts it; the query then times
         its YaRN scale in its dtype, as `_scaled_query` scales it after the rotation."""
-        width = self.qk_nope_head_dim + self.qk_rope_head_dim
         scale = self.query_scale
-        return (rotation_prologue(freqs_cos, freqs_sin, width, tokens, span='trailing',
+        return (rotation_prologue(freqs_cos, freqs_sin, tokens, span='trailing',
                                   after=scale if scale != 1.0 else None),
-                rotation_prologue(freqs_cos, freqs_sin, width, tokens, span='trailing'))
+                rotation_prologue(freqs_cos, freqs_sin, tokens, span='trailing'))
 
     def _dense_visibility(self, metadata, positions, places, segment_ids, valid, causal: bool, batch: int,
                           length: int) -> tuple[jax.Array | None, bool]:

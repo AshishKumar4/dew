@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn import fake_quant
-from dew.nn.kernels import bits, formats, generation
+from dew.nn.kernels import formats, generation
 
 
 def routed(product, *operands, cotangent=None, gpu: str | None = None, choice: str, kernel: str, **chosen):
@@ -48,14 +48,6 @@ def nvfp4(seed: int, depth: int, width: int, *, scale: float) -> tuple[formats.N
     matrix = formats.NvFp4.of(jnp.asarray(magnitudes, jnp.float32), jnp.asarray(block, jnp.float8_e4m3fn),
                               scale)
     return matrix, magnitudes * np.repeat(block, 16, axis=0) * scale
-
-
-def nvfp4_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A tile `x` `[depth, columns]` of float32 values as NVFP4 (`bits.nvfp4_coded`), its codes packed
-    (`bits.packed`: `[depth / 8, columns]` uint32, the stored order `bits.nvfp4_decoded` reads), its block
-    scales and its tensor scale."""
-    codes, scales, tensor = bits.nvfp4_coded(x)
-    return bits.packed(codes.T, bits.E2M1).T, scales, tensor
 
 
 def spread(rng: np.random.Generator | int, shape: tuple[int, ...], block: int) -> jnp.ndarray:

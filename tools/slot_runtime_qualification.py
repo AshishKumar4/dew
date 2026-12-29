@@ -479,13 +479,16 @@ class Partial:
     def write(self, seed, values, spent):
         import numpy as np
 
-        from dew._files import replacing
+        from dew._files import replaced
 
         record = self.directory / f"{seed}.npz"
-        # The sidecar lands before the record is published whole (`replacing`).
-        with replacing(record) as staged, open(staged, "wb") as handle:
-            np.savez(handle, **values)
+        def write(staged) -> None:
+            with open(staged, "wb") as handle:
+                np.savez(handle, **values)
             record.with_suffix(".json").write_text(json.dumps(spent) + "\n")
+
+        # The sidecar lands before the record is published whole (`replaced`).
+        replaced(record, write)
 
 
 def precision():

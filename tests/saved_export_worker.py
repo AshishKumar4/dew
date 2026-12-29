@@ -150,22 +150,22 @@ def refused_exports(run, destination: Path, restoring, model, variables, extensi
     if rank == 0:
         blocked.write_text("a file, no directory of its own")
     report["unstaged"] = written("an export the publisher cannot stage", blocked)
-    # The publisher's disk full past its first shard, its shards' files replaced through `replacing`.
-    replacing = safetensors_io.replacing
+    # The publisher's disk full past its first shard, its shards' files replaced through `replaced`.
+    replaced = safetensors_io.replaced
     shards: list[Path] = []
 
-    def filling(path):
+    def filling(path, write):
         shards.append(Path(path))
         if len(shards) > 1:
             raise OSError(errno.ENOSPC, "no space left on device")
-        return replacing(path)
+        return replaced(path, write)
 
     if rank == 0:
-        safetensors_io.replacing = filling
+        safetensors_io.replaced = filling
     try:
         report["full"] = written("an export whose disk fills", destination)
     finally:
-        safetensors_io.replacing = replacing
+        safetensors_io.replaced = replaced
 
     # An entry no export writes in the publisher's release, found when it validates the tree it replaces:
     # its replacement refused there, after every process wrote its share.
