@@ -11,7 +11,6 @@ the save on every process, each on its own or on a `PeerFailure` naming the firs
 
 from __future__ import annotations
 
-import contextlib
 import time
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
@@ -22,14 +21,7 @@ from etils import epath
 from orbax.checkpoint._src.futures import future
 
 from dew._cleanup import attempted
-from dew._coordination import (
-    PeerFailure,
-    agreed,
-    agreeing_apart,
-    by_rank,
-    every_process,
-    from_every_process,
-)
+from dew._coordination import PeerFailure, agreed, agreeing_apart, by_rank, every_process, from_every_process
 from dew._interrupts import HEARD
 from dew.checkpoints._published import generation
 from dew.checkpoints._room import says_full
@@ -50,16 +42,17 @@ def _failures(writes: Sequence[future.Future], until: float | None) -> list[_Fai
     running at `until` (`time.monotonic`) is cancelled and waited for, so none writes past this."""
     failures = []
     for write in writes:
-        if isinstance(write, future.ChainedFuture):
-            if chained := _failures(write._futures, until):
-                failures += chained
-                continue
+        if isinstance(write, future.ChainedFuture) and (chained := _failures(write._futures, until)):
+            failures += chained
+            continue
         try:
             write.result(None if until is None else max(until - time.monotonic(), 0.0))
         except TimeoutError as late:
             write.cancel()
-            with contextlib.suppress(Exception):
+            try:
                 write.result()
+            except Exception as ended:
+                late.add_note(f"stopped: {ended!r}")
             failures.append(_Failure(late))
         except Exception as failed:
             commit = write._f if isinstance(write, future.CommitFutureAwaitingContractedSignals) else write
@@ -106,9 +99,9 @@ class _Writes:
             write.cancel()
 
 
-def writer_of(manager: ocp.CheckpointManager) -> ocp.AsyncCheckpointer:
-    """The checkpointer `manager` writes its saves through."""
-    writer = manager._checkpointer
+def writer_of(steps: ocp.CheckpointManager) -> ocp.AsyncCheckpointer:
+    """The checkpointer the manager of `steps` writes its saves through."""
+    writer = steps._checkpointer
     assert isinstance(writer, ocp.AsyncCheckpointer), "a manager that saves asynchronously"
     return writer
 

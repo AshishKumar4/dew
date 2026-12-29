@@ -132,7 +132,7 @@ def lacks_room(checkpoints: Checkpoints, failed: Exception) -> bool:
     return checkpoints.faults != "raise" and bool(says_full(failed))
 
 
-def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[], object]) -> None:
+def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[], bool]) -> None:
     """`save`, this process's local save of `step`, `size` bytes, handed to its writer, on every process or on
     none: a disk already short of room is settled where the save is waited for (`landed`), any other failure
     raised on each, before one waits for a save another never began."""

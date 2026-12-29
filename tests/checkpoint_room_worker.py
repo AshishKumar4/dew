@@ -75,6 +75,7 @@ def one_process_full(args) -> dict:
     run ended at, the skips reported and whether any write was still running as its save was settled."""
     import jax
     import orbax.checkpoint as ocp
+    from orbax.checkpoint import future
     from orbax.checkpoint._src.path import atomicity
     from room_support import nospace
     from test_checkpoint_room import Based
@@ -92,13 +93,13 @@ def one_process_full(args) -> dict:
             saving[0] = step
             super().save(step, *args, **options)
 
-    class Refused(ocp.future.NoopFuture):
+    class Refused(future.NoopFuture):
         """A write under way that finds no space."""
 
         def result(self, timeout=None):
             raise nospace(saving[0])
 
-    class Slow(ocp.future.NoopFuture):
+    class Slow(future.NoopFuture):
         """A write under way that ends a second after it began."""
 
         def __init__(self):
@@ -114,7 +115,7 @@ def one_process_full(args) -> dict:
             raise nospace(4)
         writes = await write(self, *args, **options)
         refused = rank == 1 and saving[0] in (1, 3)
-        return [ocp.future.ChainedFuture([Refused(), Slow()], lambda: None), *writes] if refused else writes
+        return [future.ChainedFuture([Refused(), Slow()], lambda: None), *writes] if refused else writes
 
     def finalize(self, directory):
         if rank == 0 and saving[0] == 5:
