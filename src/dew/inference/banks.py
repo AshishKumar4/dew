@@ -385,6 +385,11 @@ class SafetensorsBanks(LayerBanks):
     def shapes(self) -> Variables:
         return self._shapes
 
+    def layer_bytes(self, index: int, *, namespace: tuple[str, ...] = ()) -> int:
+        """The bytes layer `index`'s leaves hold, for a caller sizing the layers it keeps on a device."""
+        return sum(math.prod(leaf.shape) * np.dtype(leaf.dtype).itemsize
+                   for leaf in jax.tree.leaves(one_layer(self._shapes, index, namespace=namespace)))
+
     def entry(self, placement: Placement) -> Variables:
         with self._requests:
             self._check_open()
