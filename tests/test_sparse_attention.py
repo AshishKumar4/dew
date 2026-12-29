@@ -1155,12 +1155,13 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-def test_a_rankings_widest_pass_holds_on_the_width_its_workspace_admits_never_its_bytes():
-    """A decode step's ranking of nine queries a row over 321 windows within a server's admitted workspace
-    (`dew._cache.WORKSPACE`) of room for passes of 100 windows: its widest pass (`qsa._widest_pass`) is 100,
-    and what it reads of its room is that width alone (`qsa._passes_held`), never the workspace's bytes, so
-    it holds under another start's workspace a byte larger, admitting the same width, and no longer under
-    one admitting 64."""
+def test_a_decode_rankings_trace_holds_on_the_width_its_workspace_admits_never_its_bytes():
+    """A decode step's ranking of nine queries a row over 321 windows traced within a server's admitted
+    workspace (`dew._cache.WORKSPACE`) of room for passes of 100 windows, as a server's step traces it: what
+    its trace holds on of the workspace is the width it admits (`qsa._passes_held`), never its bytes, which
+    its declared derivatives' capture carries to no rule traced later (`dew._cache.captured`), so the trace
+    holds under another start's workspace a byte larger, admitting the same width, as a restart replays it
+    (`dew._facts.still`), and is traced again under one admitting 64."""
     from dew import _cache, _facts
     from dew.nn import qsa
 
@@ -1171,8 +1172,8 @@ def test_a_rankings_widest_pass_holds_on_the_width_its_workspace_admits_never_it
         return qsa._pass_scratch(query, blocks, windows, ranking.kept, observing=False)
 
     with _cache.WORKSPACE(room(100)), _facts.recording() as reads:
-        widest = qsa._widest_pass(query, blocks, ranking.kept, False, ranking.own, 321)
-    assert widest == 100, widest
+        jax.make_jaxpr(ranking.ranked)(*ranking.operands)
+    assert [answer for _, answer in _facts.of(qsa._passes_held, reads).values()] == [100], reads
     assert not [key for key in _facts.of(_cache.context_value, reads) if _cache.WORKSPACE.label in str(key)]
     with _cache.WORKSPACE(room(100) + 1):
         assert _facts.still(reads)
