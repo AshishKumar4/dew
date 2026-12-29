@@ -78,6 +78,7 @@ from dew.lora_trees import (
     _bound_experts,
     _component,
     _components,
+    _Factors,
     _factors,
     _holds,
     _insert,
@@ -353,7 +354,7 @@ class LoRA:
         if self.expert_groups is not None and not matched_expert_bank:
             raise ValueError("LoRA: expert_groups was set, but no targeted module is an expert bank")
         bases = {} if base is None else dict.fromkeys(_components(bound) or {""}, base)
-        trained_sources = (_with_loop_layouts(_source_layouts(layouts, fused_experts=fused), variables)
+        trained_sources = (_with_loop_layouts(model, _source_layouts(layouts, fused_experts=fused), variables)
                            if layouts else _own_layouts(variables))
         trained = _trained(trained_sources, self.trained, variables)
         return Adapter.bound(model, overlay(source, leaves), targets, self.rslora, self.dropout, bound,
@@ -376,7 +377,7 @@ class LoRA:
         stated = {"targets": sorted(wanted), "rank": self.rank, "alpha": scaling, "rslora": self.rslora,
                   "dropout": self.dropout,
                   "trained": sorted(_trained(
-                      _with_loop_layouts(_source_layouts(layouts, fused_experts=fused), shapes)
+                      _with_loop_layouts(model, _source_layouts(layouts, fused_experts=fused), shapes)
                       if layouts else _own_layouts(shapes),
                       self.trained, shapes))}
         targets = adapter.targets.values()
@@ -453,7 +454,7 @@ class LoRA:
             config = _Config.read(json.loads(FilePath(where).read_text()), where)
             fused = config.expert_groups is not None
             bound = bound_layouts(model, shapes, layouts or {}, fused_experts=fused)
-            sources = (_with_loop_layouts(_source_layouts(layouts, fused_experts=fused), shapes)
+            sources = (_with_loop_layouts(model, _source_layouts(layouts, fused_experts=fused), shapes)
                        if layouts else _own_layouts(shapes))
             tensors, _ = read_file(path / PEFT_WEIGHTS)
             return _place(model, bound, variables, shapes,
@@ -465,7 +466,7 @@ class LoRA:
         configs = _diffusers_configs(tensors, metadata.get(DIFFUSERS_METADATA), str(file))
         fused = any(c.expert_groups is not None for c in configs.values())
         bound = bound_layouts(model, shapes, layouts or {}, fused_experts=fused)
-        sources = (_with_loop_layouts(_source_layouts(layouts, fused_experts=fused), shapes)
+        sources = (_with_loop_layouts(model, _source_layouts(layouts, fused_experts=fused), shapes)
                    if layouts else _own_layouts(shapes))
         return _place(model, bound, variables, shapes, _entries(_components(sources), tensors, configs, ""),
                       base, sources)
@@ -2052,14 +2053,41 @@ def _entries(components: frozenset[str], tensors: Mapping[str, np.ndarray],
     return entries, trained
 
 
-def _same_pair(module: str, rows: dict[int, Sequence[np.ndarray]], row: int, pair: Sequence[np.ndarray]
-               ) -> None:
-    """Hold one expert's factor `pair` for row `row` of its bank's factors (`rows`, each row's first): a
-    group's experts (`expert_groups`) each write its one pair's copy, refused where they part."""
-    held = rows.setdefault(row, pair)
-    if not all(np.array_equal(first, factor) for first, factor in zip(held, pair, strict=True)):
-        raise ValueError(f"{module} writes another pair than the experts sharing its factor row {row}: a "
-                         "group's experts hold one pair")
+@dataclasses.dataclass(frozen=True)
+class _BankRows:
+    """The factors of an expert bank whose experts a file writes apart (`_place`): the bank's `factors` and
+    `rank`, and each of its rows' pair as the first expert writing the row wrote it (`rows`), from which
+    `place` assembles the bank's factors once."""
+
+    factors: _Factors
+    rank: int
+    rows: dict[int, tuple[np.ndarray, np.ndarray]] = dataclasses.field(default_factory=dict)
+
+    def hold(self, module: str, row: int, factors: _Factors, a: np.ndarray, b: np.ndarray) -> None:
+        """Hold `module`'s matrices `a` and `b` at its expert's `row` (`factors`, its own binding), the
+        file's own whatever the base's placement: a group's experts (`expert_groups`) each write its one
+        pair's copy, a later one refused where it parts from the row's first."""
+        shape_a, shape_b = factors.shapes(self.rank)
+        pair = (dataclasses.replace(factors.a, expert_index=None).restore(a, shape_a[1:]),
+                dataclasses.replace(factors.b, expert_index=None).restore(b, shape_b[1:]))
+        held = self.rows.get(row)
+        if held is None:
+            self.rows[row] = pair
+        elif not all(np.array_equal(first, factor) for first, factor in zip(held, pair, strict=True)):
+            raise ValueError(f"{module} writes another pair than the experts sharing its factor row {row}: "
+                             "a group's experts hold one pair")
+
+    def place(self, leaves: dict, abstract: bool) -> None:
+        """Write the bank's factors into `leaves`: their shapes where the load is `abstract`, else each held
+        row's pair in its row of the bank's factors, a row no expert writes zero."""
+        if abstract:
+            self.factors.declare(leaves, self.rank)
+            return
+        banks = tuple(np.zeros(shape, FACTOR_DTYPE) for shape in self.factors.shapes(self.rank))
+        for row, pair in self.rows.items():
+            for bank, factor in zip(banks, pair, strict=True):
+                bank[row] = factor
+        _insert_factors(leaves, self.factors.module, *banks)
 
 
 def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Variables, shapes: Variables,
@@ -2091,8 +2119,7 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     targets: dict[Path, Target] = {}
     bound: dict[str, WeightLayout] = {}
     leaves: dict = {}
-    written: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
-    filled: dict[Path, dict[int, Sequence[np.ndarray]]] = {}
+    banked: dict[Path, _BankRows] = {}
     # The components whose config states expert groups, each struck off as it adapts a bank.
     unbanked = {_component(components, entry.module)[0] for entry in entries
                 if entry.config.expert_groups is not None}
@@ -2136,31 +2163,20 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              f"and its bank's other experts of {target.rank} and {target.alpha}: one factor "
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
-        shape_a, shape_b = factors.shapes(rank)
-        row, pair = factors.a.expert_index, None
-        if row is not None:
-            # One expert's matrices, the file's own whatever the base's placement, its group's pair alike.
-            pair = [dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
-                    for laid, matrix, shape in zip((factors.a, factors.b), (a, b), (shape_a, shape_b),
-                                                   strict=True)]
-            _same_pair(entry.module, filled.setdefault(factors.module, {}), row, pair)
-        if abstract:
+        if (row := factors.a.expert_index) is not None:
+            # One expert's slice of its bank's factors, which the bank assembles once its experts are read.
+            banked.setdefault(factors.module, _BankRows(factors, rank)).hold(entry.module, row, factors, a, b)
+        elif abstract:
             factors.declare(leaves, rank)
-            continue
-        if pair is None:
+        else:
+            shape_a, shape_b = factors.shapes(rank)
             _insert_factors(leaves, factors.module, factors.a.restore(a, shape_a),
                             factors.b.restore(b, shape_b))
-            continue
-        # Its slices of its bank's factors, every expert of which the file writes.
-        banks = written.setdefault(factors.module, (np.zeros(shape_a, FACTOR_DTYPE),
-                                                    np.zeros(shape_b, FACTOR_DTYPE)))
-        for bank, factor in zip(banks, pair, strict=True):
-            bank[row] = factor
     if unbanked:
         raise ValueError(f"the adapter's config states expert_groups for {sorted(unbanked)}, whose targets "
                          "hold no expert bank")
-    for module, banks in written.items():
-        _insert_factors(leaves, module, *banks)
+    for bank in banked.values():
+        bank.place(leaves, abstract)
     trained = {name: _source_layout(sources, name) for name in tensors}
     source = _holding(model, variables,
                       frozenset(path for layout in trained.values() for path in layout.paths))
@@ -2205,8 +2221,9 @@ def _restored(shapes: Variables, trained: Mapping[str, WeightLayout],
             if expert is None:
                 restored[path] = value
             elif (experts := slices.get(path)) is not None:
-                rows = restored.setdefault((*path[:-1], KEPT_EXPERTS),
-                                           np.empty((len(experts), *value.shape), leaf.dtype))
+                # The bank's trained experts, made once at its first expert's row.
+                if (rows := restored.get(kept := (*path[:-1], KEPT_EXPERTS))) is None:
+                    rows = restored[kept] = np.empty((len(experts), *value.shape), leaf.dtype)
                 rows[experts.index(expert)] = value
     for (path, expert), (name, value) in written.items():
         if expert is not None and (whole := written.get((path, None))) is not None:
@@ -2314,21 +2331,25 @@ def _own_layouts(variables: Variables) -> dict[str, WeightLayout]:
             for path, leaf in leaves_by_path(unboxed(variables).get("params", {})).items()}
 
 
-def _with_loop_layouts(layouts: Mapping[str, WeightLayout],
+def _with_loop_layouts(model: nn.Module, layouts: Mapping[str, WeightLayout],
                        variables: Variables) -> dict[str, WeightLayout]:
     """`layouts` extended with native layouts for freshly attached loop parameters (`read_scope`,
     `pass_delta`, `loop_theta`, `loop_rule_*`) not already bound by the pretrained source, so `LoRA.trained`
-    can keep newly added loop parameters trainable alongside a frozen base."""
+    can keep newly added loop parameters trainable alongside a frozen base: each classed by its path within
+    `model`'s decoder (`loop_release.decoder_root`, a media wrapper's language model's), each named by its
+    whole path, as apply and import read it."""
+    from dew.interop.loop_release import decoder_root
     from dew.nn.pass_rules import read_scope
 
+    root = decoder_root(model)[1:]
     covered = {path for layout in layouts.values() for path in layout.paths}
     merged = dict(layouts)
     for path, leaf in leaves_by_path(unboxed(variables).get("params", {})).items():
-        full = ("params", *path)
-        if full in covered:
+        full, own = ("params", *path), path[len(root):]
+        if full in covered or path[:len(root)] != root:
             continue
-        is_loop = (read_scope(path[0]) or path[-1] == "pass_delta"
-                   or path[0] == "loop_theta" or path[0].startswith("loop_rule_"))
+        is_loop = (read_scope(own[0]) or own[-1] == "pass_delta"
+                   or own[0] == "loop_theta" or own[0].startswith("loop_rule_"))
         if is_loop:
             name = ".".join(path)
             merged[name] = WeightLayout(name, (full,), tuple(np.shape(leaf)))

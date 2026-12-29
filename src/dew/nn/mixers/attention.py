@@ -2367,8 +2367,8 @@ class CausalSelfAttention(nn.Module):
             attention = gated(attention, gate, self.ctx.output_gate_activation)
         attention = constrain(attention, HEADS)
         if kv_store is not None and WRITE_CONTROL_KEY in kv_store:
-            attention, kv_store[WRITE_CONTROL_KEY] = control_attention_write(
-                attention, kv_store[WRITE_CONTROL_KEY], self.name)
+            attention, kv_store[WRITE_CONTROL_KEY] = control_attention_write(attention,
+                                                                             kv_store[WRITE_CONTROL_KEY])
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)

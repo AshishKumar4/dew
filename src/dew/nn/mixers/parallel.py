@@ -19,6 +19,7 @@ from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
 from dew.nn.kv_cache import CacheSpec, cache_of
 from dew.nn.kv_rings import later_cache_of
 from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
+from dew.nn.pass_rules import in_branch
 from dew.nn.precision import scaled
 from dew.nn.protocols import (
     AttendsPassWindow,
@@ -64,9 +65,9 @@ class ParallelMixers(nn.Module):
     def setup(self):
         self.mixers = tuple(factory(name=name) for name, factory, _, _, _ in self.branches)
 
-    def branch_mixers(self) -> tuple[nn.Module, ...]:
-        """Each branch's mixer, unbound, as its factory builds it (`pass_rules.BranchedMixer`)."""
-        return tuple(factory(name=name, parent=None) for name, factory, _, _, _ in self.branches)
+    def branch_mixers(self) -> Mapping[str, nn.Module]:
+        """Each branch's mixer, unbound, as its factory builds it, by name (`pass_rules.BranchedMixer`)."""
+        return {name: factory(name=name, parent=None) for name, factory, _, _, _ in self.branches}
 
     @property
     def reads(self) -> frozenset[str]:
@@ -149,7 +150,8 @@ class ParallelMixers(nn.Module):
                 **({'prediction_phase': prediction_phase} if phased and prediction_phase != 'ordinary'
                    else {}),
                 **({'routes': parts[name]} if name in parts else {})}
-            output = scaled(mixer(scaled(x, into), call, **options), out)
+            branch = functools.partial(mixer, scaled(x, into), call, **options)
+            output = scaled(in_branch(call.kv_store, name, branch), out)
             total = output if total is None else total + output
         return total
 
