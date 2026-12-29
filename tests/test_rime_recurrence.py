@@ -1035,7 +1035,8 @@ def test_the_portable_diagonal_walk_cuts_its_chunks_from_each_devices_channels()
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(diagonal_scan="xla"):
         infos = jax.tree.leaves([jax.jit(diagonal_scan).trace(*operands).out_info,
                                  jax.jit(tangent).trace(*operands, *operands).out_info])
-    assert [spec_partitions(info.sharding.spec, len(info.shape))[-1] for info in infos] == ["tensor"] * 4
+    # The scan's outputs and final state, its jvp's primals and tangents: each by its channels.
+    assert [spec_partitions(info.sharding.spec, len(info.shape))[-1] for info in infos] == ["tensor"] * 6
 
 
 @COMPILES_ON_CPU
