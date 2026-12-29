@@ -140,11 +140,43 @@ def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) 
     return depth_fn(groups, word, code)
 
 
+@dataclasses.dataclass(frozen=True)
+class NaturalWordLayout:
+    """Natural little-endian packed word layout for block-scaled codes (code `i` at bits `i * width`)."""
+
+    group: int
+    width: int
+    word_bits: int = bits.WORD
+
+    @property
+    def codes_per_word(self) -> int:
+        return self.word_bits // self.width
+
+    @property
+    def words_per_group(self) -> int:
+        return self.group // self.codes_per_word
+
+    @property
+    def mask(self) -> int:
+        return (1 << self.width) - 1
+
+    def depth(self, group, word, code):
+        return group * self.group + word * self.codes_per_word + code
+
+    def shifts(self, xp=jnp):
+        return self.width * xp.arange(self.codes_per_word, dtype=xp.uint32)
+
+
+NVFP4_LAYOUT = NaturalWordLayout(formats_of.NVFP4.depth, bits.E2M1.width)
+"""The single natural-order word layout shared by `NvFp4` encoding, reference decoding, depth mapping, and
+Rime's packed operand descriptor (`gemm.NVFP4_PACKING`)."""
+
+
 def natural_depth(group, word, code):
     """The depth word `word`'s code `code` of 16-deep block `group` holds in OCP's natural order (`NvFp4`):
     its own, a word's eight codes eight consecutive depths, code `i` at bits `4i`, as Blackwell's
     block-scaled MMA, Rime's packed reads and every exporter read them."""
-    return group * formats_of.NVFP4.depth + word * 8 + code
+    return NVFP4_LAYOUT.depth(group, word, code)
 
 
 def staged_rows(depth: int) -> np.ndarray:
@@ -446,12 +478,13 @@ def _e2m1_values(codes: jax.Array) -> jax.Array:
 
 
 def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32) -> jax.Array:
-    """Each word's eight E2M1 codes (`[..., words]` uint32 along a K-major row, code `i` at bits `4i`) as
-    their values in `dtype`, `[..., 8 * words]`, a word's codes its consecutive depths: the one word-to-code
-    decode (row 8718), which reads the words where they lie."""
-    shifts = 4 * jnp.arange(8, dtype=jnp.uint32)
-    nibbles = (jnp.asarray(words, jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
-    return _e2m1_values(nibbles.reshape(*nibbles.shape[:-2], 8 * nibbles.shape[-2])).astype(dtype)
+    """Each word's packed E2M1 codes (`[..., words]` uint32 along a K-major row, `NVFP4_LAYOUT`) as
+    their values in `dtype`, `[..., codes_per_word * words]`, a word's codes its consecutive depths:
+    the one word-to-code decode (row 8718), which reads the words where they lie."""
+    nibbles = (jnp.asarray(words, jnp.uint32)[..., None] >> NVFP4_LAYOUT.shifts()) & jnp.uint32(
+        NVFP4_LAYOUT.mask)
+    return _e2m1_values(nibbles.reshape(
+        *nibbles.shape[:-2], NVFP4_LAYOUT.codes_per_word * nibbles.shape[-2])).astype(dtype)
 
 
 @functools.cache
@@ -535,10 +568,11 @@ def _staged_words(codes, xp=jnp):
         fp32 = codes.astype(xp.float32)
         words = fp32.view(np.uint32) if xp is np else jax.lax.bitcast_convert_type(fp32, jnp.uint32)
         nibbles = bits.encoded(words, bits.E2M1, xp)
-    # OCP's natural order: eight consecutive depths a word, code `i` at bits `4i`.
+    # OCP's natural order (`NVFP4_LAYOUT`): `codes_per_word` consecutive depths per uint32 word.
     *lead, depth, width = nibbles.shape
-    grouped = nibbles.reshape(*lead, depth // 8, 8, width)
-    shifts = (4 * xp.arange(8, dtype=xp.uint32))[:, None]
+    codes_per_word = NVFP4_LAYOUT.codes_per_word
+    grouped = nibbles.reshape(*lead, depth // codes_per_word, codes_per_word, width)
+    shifts = NVFP4_LAYOUT.shifts(xp)[:, None]
     return (grouped << shifts).sum(axis=-2, dtype=xp.uint32)
 
 
