@@ -989,7 +989,6 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     """RWKV4 on its portable route over values an Explicit `parts` axis splits by rows: the walk's operands
     are placed once, at the channel walk's boundary (`rwkv4._walked`), and the recurrence scans each device's
     own rows (row 21146: the meaning placed its operands again and scanned every row)."""
-    from jax.core import ShapedArray
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
     from dew.nn.kernels import generation
@@ -1008,9 +1007,9 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="xla"):
         closed = jax.make_jaxpr(wkv4)(*operands)
     scans = [eqn for eqn in equations(closed.jaxpr) if eqn.primitive.name == "scan"]
-    carried = {aval.shape[0] for eqn in scans
-               for aval in eqn.params["jaxpr"].in_avals[eqn.params["num_consts"]:][:eqn.params["num_carry"]]
-               if isinstance(aval, ShapedArray)}
+    # A scan's operands are its constants', carry's and scanned slices' (its flat tree, `ft_in`).
+    carried = {var.aval.shape[0] for eqn in scans
+               for var in eqn.params["ft_in"].update(eqn.invars).unpack()[1]}
     assert scans and carried == {rows // 2}, carried
 
 
