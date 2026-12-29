@@ -121,8 +121,9 @@ def test_the_closest_place_is_asked_without_its_copies_where_they_hold_what_it_m
     clearing it. A 4B step 389 GiB short at no recomputation missed by 4.1 GiB at full, its copies holding
     7.0: only the start was asked without them, twice, and the run moved its optimizer state to the host."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.training.ladder import Jump
     from dew.training.memory import MemoryMiss
-    from dew.training.planning import FitSearch, Jump, PlanRefused, Probe
+    from dew.training.planning import FitSearch, PlanRefused, Probe
 
     class Stated(FitSearch):
         """A search whose compiles' verdicts are stated: the start short by 389, full recomputation by 4 with

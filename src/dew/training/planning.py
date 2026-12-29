@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import numpy as np
@@ -57,8 +57,12 @@ from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
 from dew.training.ladder import (
     Ask,
+    Beside,
+    Jump,
     Ladder,
+    Lower,
     Parted,
+    Quotes,
     Rung,
     Tiled,
     placed,
@@ -633,12 +637,6 @@ class Parting:
         self.estimate = min(freed) * whole // held if held else min(freed)
 
 
-type Quotes = dict[tuple[int, int], tuple[int, int, int]]
-"""Places and splits (each by its index among the places and the candidate splits) by a quote of them: what
-the place frees, the split whose profile priced it and what the start was short by there
-(`FitSearch.quoted`)."""
-
-
 class Shortfall(NamedTuple):
     """A miss's read of the remats it may climb (`FitSearch.by_shortfall`): them in the order to ask them,
     the lightest read as fitting first (None where none is), and whether every process priced them
@@ -647,36 +645,6 @@ class Shortfall(NamedTuple):
     ordered: list[Rung]
     read: Rung | None
     priced: bool
-
-
-class Jump(NamedTuple):
-    """The place a start's schedule reads as fitting (`FitSearch.jumped`): its rung, the index among the
-    candidate splits of the split it reads it at (where its walk begins, `walked`'s `first`), what the
-    schedule prices it to free and what the start fell short by there, which a miss at it is read against
-    (`FitSearch.moved`)."""
-
-    rung: Rung
-    first: int
-    freed: int
-    short: int
-    coarsest: int = 0
-    """Its walk's lowest split past a fit: above the finest below `first` a process priced short."""
-    closest: bool = False
-    """Whether no place cleared its shortfall where the schedule priced every one: this the place priced to
-    free the most, asked once, a miss of it the search's refusal (row 19633)."""
-    defaults: tuple[Rung, ...] = ()
-    """A closest place's own at each other options setting the ladder holds, which no schedule prices
-    (`kept_at`: a pair of compiles measures what options change): XLA's default effort first, then XLA's
-    defaults, each asked where those before it miss, before the search refuses (`asked_closest`)."""
-
-
-class Lower(Protocol):
-    """A search's step at a split, whether it keeps its narrow copies, the Newton-Schulz stacks it joins at a
-    time (`ns_group`) and whether it keeps its gathered weights (`gathered`), at the objective's rung, lowered
-    (`FitSearch.lower`)."""
-
-    def __call__(self, split: int, narrow: bool, ns_group: int | None, gathered: bool = False,
-                 loop_gathered: bool = False) -> Candidate: ...
 
 
 def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
@@ -822,6 +790,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     settles and drops every one but its plan's (`released_unplanned`)."""
     initial: tuple[ProbeCosts, Recorded] | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
+    idle: compiling.Meanwhile | None = None
+    """What this thread lowers while the start's step compiles (`beside_start`), its first ask's alone."""
+    beside: Beside = dataclasses.field(default_factory=Beside)
+    """The steps lowered beside a compile, each owed to the first ask of it (`beside_start`)."""
+    tuned: bool = False
+    """Whether it tunes launches on the devices (`TrainerAdvanced.tune_kernels`): none lowered beside one."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused
@@ -1028,11 +1002,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         it."""
         return compiled_key(lowered, unlimited(options), local_devices(self.mesh))
 
-    def measured(self, split: int, candidate: Candidate) -> tuple[
+    def measured(self, split: int, candidate: Candidate, idle: compiling.Meanwhile | None = None) -> tuple[
             jax.stages.CompilerOptions | None, Candidate, jax.stages.Compiled | None, Probe,
             jax.stages.Compiled | None]:
-        """Compile or load a candidate. Admission includes its sampled step and any separate commit.
-        Return the actual lowering and executable after spill handling, along with the measured program."""
+        """Compile or load a candidate, this thread doing `idle` as it compiles, its sampled step and commit
+        admitted with it: the lowering and executable past spills, and the measured program."""
         from dew.training._candidates import forget_unplanned, keeping_last
 
         options = self.compiled_options(candidate)
@@ -1054,7 +1028,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             missed = any(not probe.fits for probe in self.probes)
             early = None if candidate.sampled is None or missed else candidate.sampled()
             programs = [(candidate.lowered, options)] + ([] if early is None else [(early, options)])
-            firsts = compiling.attempts(programs)
+            firsts = compiling.attempts(programs, meanwhile=idle)
             relower, first = Relowered(lambda: self.relowering(split)), candidate
             # Each step a spill relowered but the last let go (`keeping_last`), every one where it raises.
             executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
@@ -1195,7 +1169,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if any(self.gather(room is not None and room < 0)):
                     _log.info("split %d cannot hold even the queued inputs", split)
                     return False
-        ledger, recorded = self.initial or (ProbeCosts(), Recorded())
+        owed, idle, self.idle = self.beside.owed(key), self.idle, None
+        ledger, recorded = self.initial or owed or (ProbeCosts(), Recorded())
         self.initial = None
         with recording(recorded), ledger.measuring():
             if key not in self.lowered:
@@ -1207,7 +1182,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 self.chosen = self.compiled_options(self.lowered[key])
                 return self.let_go(split, key, self.lowered[key])
             refused = len(self.refusals)
-            self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
+            self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key], idle)
         failure = self.refusals[-1] if len(self.refusals) > refused else None
         refused_by = (None if probe.fits or (failure is None and judged is not None)
                       else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
@@ -1416,7 +1391,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # gathered no place the climb reads, its name the sharded one's). A walk's gathered fold is none of
         # the climb's (`folded`).
         self.asked, named = [start], [self.rung()]
+        if cold and not self.tuned and is_gpu(self.mesh.devices.flat[0].platform):
+            self.idle = functools.partial(self.beside_start, candidates, first)
         split, resumed, priced = self.start_walked(candidates, first, named)
+        self.idle = None
         if split is None and start.loop_gathered:
             start = self.sharded(start)
             self.asked, named = [start], [self.rung()]
@@ -1589,6 +1567,39 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         axes = sorted(set().union(*self.gather([] if read is None else read.axes)))
         rates = {axis: self.link_rate(axis) for axis in axes}
         return None if read is None else read.updated(self.mesh, rates)
+
+    def lowered_here(self, split: int) -> tuple[ProbeCosts, Recorded] | None:
+        """The step here lowered at `split` microbatches once (`lowered`), its commit and prepare with it, and
+        what that took and recorded; where lowered before, what one beside a compile owes (`Beside.owed`)."""
+        key = (split, self.rung())
+        if key in self.lowered or key in self.beside.held:
+            return self.beside.owed(key)
+        measured = ProbeCosts(), Recorded()
+        with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
+            lowered = self.lowering(split)
+            if lowered.commit is not None:
+                commit = lowered.commit()
+                lowered = dataclasses.replace(lowered, commit=lambda: commit)
+            if lowered.prepare is not None:
+                prepared = lowered.prepare()
+                lowered = dataclasses.replace(lowered, prepare=lambda: prepared)
+            self.lowered[key] = lowered
+        return measured
+
+    def beside_start(self, candidates: Sequence[int], first: int, compiling: Callable[[], bool]) -> None:
+        """While a cold start's step compiles at `candidates[first]` on a GPU (`compiling.attempts`), its next
+        split here, which its miss asks next, lowered once and held for that ask (`Beside`) by every process
+        or none (row 20727: a two-B300 start missed after 80 s of XLA, then lowered that step for 47 s)."""
+        if first + 1 >= len(candidates) or not all(self.gather(compiling())):
+            return
+        key = (split := candidates[first + 1], self.rung())
+        if not all(self.gather(lowered := self.beside.hold(key, lambda: self.lowered_here(split)))):
+            if lowered:  # Another's raised: this process asks the step afresh, as no lowering beside had it.
+                self.beside.held.pop(key)
+                self.lowered.pop(key, None)
+            return
+        if (measured := self.beside.held[key].result()) is not None:
+            self.kernels["lowered_beside"] = {"split": split, "seconds": dict(measured[0].elapsed)}
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), may

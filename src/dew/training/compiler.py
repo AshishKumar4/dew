@@ -1965,7 +1965,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh), known=self._known)
+            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh), known=self._known,
+            tuned=settings.tune_kernels)
         self._known = {}
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it

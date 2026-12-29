@@ -604,7 +604,9 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     (row 16509), where the search, which reads memory alone, took four microbatches recomputing nothing. The
     four are priced and never compiled (`FitSearch.outpaced`, row 20727: a cold start on two GPUs compiled
     them first, 98 s, then the remat that replaced them). Its kernels XLA's, which the pricing reads as any
-    program, to compile in a group's time."""
+    program, to compile in a group's time. While its start compiles, it lowers the step its miss asks next,
+    its next split recomputing nothing (`FitSearch.beside_start`; row 20727: a two-B300 start traced and
+    lowered that step for 47 s after its 80 s miss)."""
     from dew.nn.kernels.generation import chosen
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
@@ -614,6 +616,8 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
+    # Lowered beside its start's compile: its next split, at the start's place.
+    assert plan["lowered_beside"]["split"] == 2, (plan["lowered_beside"], asked)
     # Recomputing nothing, the step misses at two microbatches.
     assert (2, None, False) in asked, (whole4, kept2, asked)
     assert [split for split, _, fits in asked if fits] == [2], (whole4, kept2, asked)
@@ -645,6 +649,31 @@ def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figu
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         planned(trainer, HYBRID_TEXT)
     assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
+
+
+def test_a_step_lowered_beside_a_compile_raises_what_its_lowering_raised_only_where_it_is_asked():
+    """A step lowered ahead of its ask, beside a compile (`ladder.Beside`), holds what its lowering raised (a
+    finer split no kernel admits): the compile beside it never raises that, a start that fits never reads it,
+    and the ask of that step raises it; a step lowered whole owes its work to its first ask alone, and its
+    lowering, which asks its step itself, reads nothing held for it until it settles."""
+    from dew.telemetry.derivations import Recorded
+    from dew.training.candidate import ProbeCosts
+    from dew.training.ladder import Beside
+
+    beside, work = Beside(), (ProbeCosts(), Recorded())
+    refused = ValueError("no kernel admits the split's shape")
+
+    def refusing() -> tuple[ProbeCosts, Recorded]:
+        raise refused
+
+    assert (beside.hold((2, "finer"), refusing), beside.hold((4, "finest"), lambda: work)) == (False, True)
+    # A lowering that asks its own step (`FitSearch.lowered_here`'s) reads none held for it yet.
+    assert beside.hold((8, "asked"), lambda: beside.owed((8, "asked")) or work)
+    assert beside.owed((8, "asked")) == work
+    with pytest.raises(ValueError) as raised:
+        beside.owed((2, "finer"))
+    assert raised.value is refused
+    assert (beside.owed((4, "finest")), beside.owed((4, "finest")), beside.held) == (work, None, {})
 
 
 CONTEXT = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"
