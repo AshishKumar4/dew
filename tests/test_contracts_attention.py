@@ -120,6 +120,37 @@ def test_an_attention_over_a_sequence_axis_of_one_device_computes_its_sequences_
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_whole_sequence_calls_key_rotation_reads_its_angles_as_its_keys_lie():
+    """A causal call of whole sequences on XLA's route (`implementation="xla"`, which rotates before its
+    product) on an Explicit mesh of a sequence axis of one device and a data axis of two, its queries'
+    positions split over the data axis, its keys and values whole, and a key rotation (`rotation_prologue`)
+    whose angles lie split over the data axis as the queries do: the angles read as the keys lie, whole,
+    so the rotated keys stay whole beside the split queries, where the angles split them and their logits
+    held the axis twice; it computes what the call off any mesh does, bit for bit."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.rope import rotation_prologue
+
+    rng = np.random.default_rng(21065)
+    query, key, value = (jnp.asarray(rng.normal(size=(2, 16, 2, 16)), jnp.float32) for _ in range(3))
+    angles = np.arange(16)[:, None] * 0.1 * (np.arange(8) + 1)[None]
+    cos, sin = jnp.asarray(np.cos(angles), jnp.float32), jnp.asarray(np.sin(angles), jnp.float32)
+
+    def attended(query, key, value, cos, sin):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, implementation="xla",
+                                                      key_prologue=rotation_prologue(cos, sin, 16))
+
+    alone = jax.jit(attended)(query, key, value, cos, sin)
+    mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(1, 2), ("sequence", "data"),
+                axis_types=(AxisType.Explicit,) * 2)
+    with jax.set_mesh(mesh):
+        positions = NamedSharding(mesh, PartitionSpec("data"))
+        found = jax.jit(attended)(jax.device_put(query, NamedSharding(mesh, PartitionSpec(None, "data"))),
+                                  key, value, jax.device_put(cos, positions), jax.device_put(sin, positions))
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(alone), strict=True)
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_cached_calls_slots_over_rows_an_explicit_mesh_splits_are_each_rows_own():
     """The slots a cached call's tokens are stored at (`inputs.fork_slots`), its rows' validity split over an
     Explicit mesh's data axis of two: each row's count before its first slot is placed as its tokens are,

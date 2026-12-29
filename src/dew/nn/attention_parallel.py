@@ -178,44 +178,53 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     """A call of whole sequences' operands (`dew.nn.sharding.sequence_shards` 1), `query`, `key`, `value`,
     `mask`, `bias`, its queries' and keys' `prologues` (two `hooks.Hook`s or None, whose sides a route
     taking none applies beside them) and its visibility `ids` in their order, as an Explicit mesh may have
-    typed them: the sequence axis off each (`mesh.sequence_whole`); and where queries' and keys' positions
-    share an axis besides, which their logits would hold twice, that axis off theirs, their values' and
-    their prologues' sides' (`_sides_unshared`), each device still taking its own queries' rows over the
-    axes they alone split, a dense mask or bias placed as the logits then are, and every id, read at queries
-    and keys alike, with its positions whole, its rows and heads kept (`visibility_axes`)."""
+    typed them: the sequence axis off each (`mesh.sequence_whole`); where queries' and keys' positions share
+    an axis besides, which their logits would hold twice, that axis off theirs, each device still taking its
+    own queries' rows over the axes they alone split; then every operand read beside their positions placed
+    as they are: the values' positions on the keys' axes alone, a dense mask or bias as the logits, each
+    prologue's sides' positions as its operand's (`_sides_aligned`), and every id, read at queries and keys
+    alike, with its positions whole, its rows and heads kept (`visibility_axes`)."""
     # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
     names = tuple(ids)
     query, key, value, mask, bias, prologues, held = sequence_whole(
         (query, key, value, mask, bias, prologues, tuple(ids.values())))
     if shared := _token_axes(query) & _token_axes(key):
-        def positions_unshared(entries: tuple) -> tuple:
-            return entries[0], _without(entries[1], lambda axis: axis not in shared), *entries[2:]
-
-        query, key, value = (_repartitioned(each, positions_unshared) for each in (query, key, value))
-        prologues = tuple(_sides_unshared(hook, shared) for hook in prologues)
-        queries, keys = _token_axes(query), _token_axes(key)
-        mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
-        held = tuple(
-            each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
-            for name, each in zip(names, held, strict=True))
+        query, key = (_repartitioned(each, _positions_on(lambda axis: axis not in shared))
+                      for each in (query, key))
+    queries, keys = _token_axes(query), _token_axes(key)
+    value = _repartitioned(value, _positions_on(keys.__contains__))
+    mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
+    prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
+    held = tuple(
+        each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
+        for name, each in zip(names, held, strict=True))
     return query, key, value, mask, bias, prologues, *held
 
 
-def _sides_unshared(hook, shared: set[str]):
-    """A prologue `hook` (`hooks.Hook`, or None) with its sides' positions (their `queries` and `keys`
-    dimensions, `Side.axes`) on none of the `shared` mesh axes, as its operand's are; every other placement
-    as it was."""
+def _positions_on(keep):
+    """An edit of an operand's partitions `[B, S, ...]` (`_repartitioned`'s) keeping on its positions only the
+    mesh axes `keep` holds, every other dimension as it was."""
+    def edited(entries: tuple) -> tuple:
+        return entries[0], _without(entries[1], keep), *entries[2:]
+
+    return edited
+
+
+def _sides_aligned(hook, positions: set[str]):
+    """A prologue `hook` (`hooks.Hook`, or None) with its sides' positions (their `queries` or `keys`
+    dimension, `Side.axes`: a rotation's angles name its operand's tokens `queries`, whichever it rotates)
+    on none but the mesh axes its operand's lie on (`positions`), every other placement as it was."""
     if hook is None:
         return None
 
-    def unshared(side):
-        def positions(entries: tuple) -> tuple:
-            return tuple(_without(entry, lambda axis: axis not in shared) if axis in ("queries", "keys")
-                         else entry for entry, axis in zip(entries, side.axes, strict=True))
+    def aligned(side):
+        def edited(entries: tuple) -> tuple:
+            return tuple(_without(entry, positions.__contains__) if axis in ("queries", "keys") else entry
+                         for entry, axis in zip(entries, side.axes, strict=True))
 
-        return dataclasses.replace(side, value=_repartitioned(side.value, positions))
+        return dataclasses.replace(side, value=_repartitioned(side.value, edited))
 
-    return dataclasses.replace(hook, sides=tuple(unshared(side) for side in hook.sides))
+    return dataclasses.replace(hook, sides=tuple(aligned(side) for side in hook.sides))
 
 
 def _repartitioned(x, edit):

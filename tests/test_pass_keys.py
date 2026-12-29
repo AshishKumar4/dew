@@ -482,7 +482,9 @@ def test_a_later_passs_bidirectional_blocks_on_a_sequence_axis_of_one_h100_compi
     def pulled(variables, first, later, segments, places, groups, cotangent):
         call = MixerCall(metadata=AttentionMetadata(
             coordinates=coordinates(segments=segments, positions=places), block_groups=groups))
-        return with_gradients(_passes_under(layer, call))(variables, first, later, cotangent)
+        out, pull = jax.vjp(_passes_under(layer, call), variables, first, later)
+        # The cotangent as the output lies: a call of whole sequences returns its tokens whole.
+        return out, pull(jax.sharding.reshard(cotangent, jax.typeof(out).sharding.spec))
 
     def typed(shape, dtype, spec):
         return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
