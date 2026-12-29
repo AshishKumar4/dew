@@ -17,6 +17,7 @@ import rime as _rime
 from flax import linen as nn
 from jax._src.state import types as state_types
 from jax.core import ShapedArray
+from jax.sharding import AxisType
 
 from dew.nn import programs
 from dew.nn.backbones.decoder_block import RematPolicy, Rematted
@@ -56,9 +57,6 @@ class Value:
     """One value of one invocation of a traced body (`named_saves`), however many variables name it."""
 
 
-TAGGED = "xla_metadata_value"
-"""The identity that tags a value with metadata (`jax.experimental.xla_metadata.set_xla_metadata`)."""
-
 POSITIONAL = frozenset({"cumlogsumexp", "cummax", "cummin", "cumprod", "cumsum", "pbroadcast", "pmax",
                         "pmin", "ppermute", "psum", "pvary", "rev"})
 """The operations beside the entrywise ones (`dew.nn.programs.entrywise`) whose result is an operand's shape,
@@ -71,8 +69,19 @@ def _launch_statements(body: jcore.Jaxpr) -> dict[jcore.Var, str]:
     result: a Rime launch's tags on its results (`dew._rime.composites.common`), its own operation holding
     none (row 21101)."""
     return {equation.invars[0]: stated for equation in body.eqns
-            if equation.primitive.name == TAGGED and isinstance(equation.invars[0], jcore.Var)
-            and (stated := dict(equation.params["xla_metadata_kvs"]).get(OUTPUT_DIMS))}
+            if (tags := programs.metadata_tag(equation)) and isinstance(equation.invars[0], jcore.Var)
+            and (stated := tags.get(OUTPUT_DIMS))}
+
+
+def _placed_bytes(aval: ShapedArray) -> int | None:
+    """The bytes each device holds of a value of `aval` an Explicit mesh places (its sharding's spec over the
+    mesh's axes), None where its placement is not stated (an Auto or Manual mesh's, or none)."""
+    mesh, spec = aval.sharding.mesh, aval.sharding.spec
+    if AxisType.Explicit not in mesh.axis_types:
+        return None
+    split = math.prod(mesh.shape[axis] for entry in spec if entry is not None
+                      for axis in ((entry,) if isinstance(entry, str) else entry))
+    return math.prod(aval.shape) * aval.dtype.itemsize // split
 
 
 def _positional(equation) -> bool:
@@ -333,11 +342,13 @@ class _Provenance:
                 self.named(equation, values, times, local=local, pricing=pricing)
             elif equation.primitive is offered_p:
                 self.named(equation, values, times, local=local, pricing=pricing, offered=True)
-            elif name in programs.MOVES or name == TAGGED:
-                # A placement or a tag hands each operand on as it is, each result its operand's value: its
-                # rows, fill and taint alike (row 21101: a step on an explicit mesh constrains every value).
+            elif name in programs.MOVES or programs.metadata_tag(equation) is not None:
+                # A placement or a tag hands each operand on as it is, each result its operand's value alone:
+                # its rows, fill and taint, none another operand's (row 21101: a step on an explicit mesh
+                # constrains every value).
                 for var, out in zip(equation.invars, equation.outvars, strict=True):
                     values[out] = _token(values, var)
+                continue
             elif name in ("scan", "shard_map") or called is not None:
                 leaning = self.entered(equation, called, values, times, local=local, pricing=pricing)
             elif name == "cond":
@@ -367,10 +378,13 @@ class _Provenance:
             priced = self.offers if offered else self.found
             total = priced.get(named, (0, 0))
             scaled = held in self.reached if coded else held not in self.tainted
+            # A device's bytes of it: as an Explicit mesh places it, else its share of the rows'.
+            placed = _placed_bytes(aval)
             shared = 1 if local or (coded and not scaled) else self.share
+            device = math.prod(aval.shape) * aval.dtype.itemsize * shared if placed is None else placed
             # An offered residual's bytes its value's at the offer's scale (`dew.nn.residuals.offer`).
-            held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * shared
-                             * (self.ratio if scaled else 1) * (equation.params["scale"] if offered else 1))
+            held_bytes = int(device * (self.ratio if scaled else 1)
+                             * (equation.params["scale"] if offered else 1))
             priced[named] = (total[0] + times * held_bytes,
                              total[1] + times * (0 if maker is None else _made(maker)))
 
@@ -515,6 +529,12 @@ class _Provenance:
         reaches = self.reaches(equation.invars, values)
         for index, out in enumerate(equation.outvars):
             if out in values:
+                # A call's result its body made, which a tag on it states anew (an exchange's, whose
+                # collective in its body states nothing of the rows, `expert_exchange.LANDED`).
+                if (stated := tagged.get(out)) is not None and values[out] not in self.rowed and any(
+                        each is not None for each in operands) and (
+                        led := _rows_out(equation, operands, index, fills, stated)) is not None:
+                    self.rowed[values[out]] = led
                 continue
             values[out] = made = Value()
             self.makers[made] = equation
