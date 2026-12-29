@@ -1212,12 +1212,14 @@ def qwix_rule(op: str = "dot_general"):
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
     unintercepted as matched. A fact (`_rule_here`) whose answers hold within the scope they are read in
-    (`_scope`): two providers' entries two scopes, a program holding where it began (`qwix_entry`); a value
-    made outside Qwix's interception holds on its None, asked again where one opens; a trace around a
-    quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the rules the call's
-    provider answers."""
+    (`_scope`), each recording asking it again at the module it was read at as placed from where that
+    recording began (`_from_begin`): a held span taken in a sibling module asks at the sibling's, a
+    restarted program at the child root it applies wherever it is called; two providers' entries two scopes,
+    a program holding where it began (`qwix_entry`); a value made outside Qwix's interception holds on its
+    None, asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on
+    what it reads itself, never on the rules the call's provider answers."""
     token = interception_token()
-    rule = _rule_here(op)
+    rule = _rule_here(op, None if (path := _path(token)) is None else ("at", path))
     if token is None or _rules_held(token) is not None:
         return rule
     from qwix import pallas as qwix_pallas
@@ -1226,12 +1228,39 @@ def qwix_rule(op: str = "dot_general"):
     return qwix_pallas.get_current_rule(op)
 
 
-@_facts.scoped_fact(_scope)
-def _rule_here(op: str):
-    """Qwix's rule for `op` as it answers at the calling module (`_answered`), read only: what a recording
-    holds and asks again (`qwix_rule`'s fact)."""
+def _placed_path(token, place: tuple | None) -> tuple | None:
+    """The module path `place` names (`_rule_here`'s): `("at", path)` that path, `("within", suffix)` the
+    calling module's path and `suffix` beneath it, None the calling module's (`_path`), as a read where no
+    path answers (outside Qwix's interception, a declared call's held rules) is asked again."""
+    here = _path(token)
+    if place is None or place[0] == "at":
+        return here if place is None else place[1]
+    return None if here is None else (*here, *place[1])
+
+
+def _from_begin(question: tuple, opened) -> tuple:
+    """`_rule_here`'s question as a recording that opened as `opened` holds it (`dew._facts.Located`): the
+    path read beneath the module the recording began at (`_entry`'s path) as `("within", suffix)`, asked
+    again beneath wherever its value is taken (a held span's sibling); any other path, a child root's a
+    program applies, `("at", path)`, asked there wherever it is taken."""
+    op, place = question
+    path = _placed_path(interception_token(), place)
+    if place is None or path is None:
+        return question
+    begun = opened.get(_entry)
+    start = None if begun is None else begun[1]
+    if start is None or tuple(path[:len(start)]) != tuple(start):
+        return op, ("at", tuple(path))
+    return op, ("within", tuple(path[len(start):]))
+
+
+@_facts.scoped_fact(_scope, located=_from_begin)
+def _rule_here(op: str, place: tuple | None):
+    """Qwix's rule for `op` as it answers at the module `place` names (`_placed_path`, `_answered`), read
+    only: what a recording holds and asks again (`qwix_rule`'s fact), placed from where it began
+    (`_from_begin`)."""
     token = interception_token()
-    return _answered(op, token, _path(token))
+    return _answered(op, token, _placed_path(token, place))
 
 
 _UNSTATED = "unstated"

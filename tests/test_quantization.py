@@ -535,10 +535,16 @@ x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
 variables = ruled_child.Child().init(jax.random.key(1), x)
 
 
-class Outer(nn.Module):
+class Entry(nn.Module):
     @nn.compact
     def __call__(self, x):
         return step(variables, x)
+
+
+class Outer(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return Entry(name="entry")(x)
 
 
 class Own(qwix.QtProvider):
@@ -557,11 +563,12 @@ print(json.dumps({"traced": traced, "out": np.asarray(out).tolist()}))
 
 def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_providers_own(tmp_path):
     """A restarted step (`answering`) of an installed package's code applying a child model, its rule
-    matched at a root's path, called at the root of a model Qwix quantizes directly (whose path the child's
-    root states alike, as a fact is asked again where its program is called), in new processes over one
-    compilation cache: under int8 it is traced and kept, and under int8 again traced
-    not at all; under fp8, the same path and shapes, its program holds the provider stack it began under
-    (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it is traced again and computes
+    matched at the child's root alone, called within a named module of a model Qwix quantizes directly, in
+    new processes over one compilation cache (the child's rule asked again at the child's root, where its
+    recording began elsewhere, `dew.nn.precision._from_begin`): under int8 it is traced and kept, and under
+    int8 again traced not at all; under fp8, the same path and shapes, its program holds the provider stack
+    it began under (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it is traced
+    again and computes
     as a process keeping nothing. Under a provider stating none of its dispatch (a subclass of Qt's opting
     into no key) it reaches its keeping and is kept for no process: traced again in the next, computing
     alike, the cache holding no record more."""

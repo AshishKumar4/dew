@@ -43,6 +43,14 @@ _SCOPES: dict[Scope, None] = {}
 _SCOPED: dict[str, Scope] = {}
 """Each scoped fact's scope by the fact's name, as its recorded keys lead with it (`replay`)."""
 
+type Located = Callable[[tuple, Mapping[Scope, Hashable]], tuple]
+"""A scoped fact's question as a recording opened as `opened` holds it (`scoped_fact`'s `located`), from its
+question as read here: what it asks again where that recording's value is taken."""
+
+_LOCATED: dict[str, tuple[Located, Callable]] = {}
+"""Each fact whose question a recording holds as it was placed (`Located`), its reader beside it, by the
+fact's name: what `replay` places each one again by."""
+
 _LOCK = threading.Lock()
 """Guards concurrent reads and writes of shared `Facts` recording dicts when a block's context is copied
 into worker threads."""
@@ -174,15 +182,38 @@ def entered() -> None:
         reader()
 
 
-def _reaching(scope: Scope | None) -> tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]:
+def _reaching(scope: Scope | None) -> tuple[_Open, ...]:
     """The open recordings a fact of `scope` read now reaches: every one for an unscoped fact, a scoped one's
     those opened within the scope it answers in now (its token as they opened as now), so an answer a
     library gives within its own call never reaches a recording around the call."""
     recordings = _RECORDINGS.get()
     if scope is None or not recordings:
-        return tuple(each.reads for each in recordings)
+        return recordings
     now = scope()
-    return tuple(each.reads for each in recordings if scope in each.opened and each.opened[scope] == now)
+    return tuple(each for each in recordings if scope in each.opened and each.opened[scope] == now)
+
+
+def _key(name: str, question: tuple, named: Mapping) -> tuple:
+    """A fact's key in a recording: its name and question. A positional question made of scalars has no
+    shared parts; its empty keyword mapping states as (), just as a restored recording expects."""
+    return name, (question, ()) if not named and _plain(question) else stated((question, named))
+
+
+def _placed(held: Facts, opened: Mapping[Scope, Hashable]) -> dict[Hashable, tuple[Callable[[], Hashable],
+                                                                                 Hashable]]:
+    """`held`, facts a recording read, as a recording opened as `opened` holds them: each fact whose question
+    a recording holds as it was placed (`_LOCATED`) placed for this one, asked again as it places it."""
+    placed = {}
+    for key, answered in held.items():
+        if not (isinstance(key, tuple) and isinstance(key[0], str) and key[0] in _LOCATED):
+            placed[key] = answered
+            continue
+        located, reader = _LOCATED[key[0]]
+        question, named = key[1]
+        asked, named = located(tuple(question), opened), dict(named)
+        placed[_key(key[0], asked, named)] = (
+            lambda asked=asked, named=named: stated(reader(*asked, **named))), answered[1]
+    return placed
 
 
 def detached() -> contextlib.AbstractContextManager[None]:
@@ -236,10 +267,11 @@ def replay(reads: Facts) -> None:
     for key, answered in copied(reads).items():
         scope = _SCOPED.get(key[0]) if isinstance(key, tuple) and isinstance(key[0], str) else None
         by_scope.setdefault(scope, {})[key] = answered
+    placed = [(each.reads, _placed(held, each.opened))
+              for scope, held in by_scope.items() for each in _reaching(scope)]
     with _LOCK:
-        for scope, held in by_scope.items():
-            for recorded in _reaching(scope):
-                recorded.update(held)
+        for recorded, held in placed:
+            recorded.update(held)
 
 
 @contextlib.contextmanager
@@ -293,35 +325,39 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
     return _declared(reader, None)
 
 
-def scoped_fact[**Question, Answer](scope: Scope) -> Callable[[Callable[Question, Answer]],
-                                                               Callable[Question, Answer]]:
+def scoped_fact[**Question, Answer](scope: Scope, *, located: Located | None = None
+                                    ) -> Callable[[Callable[Question, Answer]], Callable[Question, Answer]]:
     """Declare a reader a fact (`traced_fact`) whose answers hold within the context `scope` names (a
     library's call that sets them: Qwix's rule within its interception, `dew.nn.precision.qwix_rule`): a read
     records into the recordings opened within the scope it is read in alone (`_reaching`), as a replay does,
-    so a value made around the call holds on what it reads itself, never on the call's own answers."""
+    so a value made around the call holds on what it reads itself, never on the call's own answers. With
+    `located`, each recording holds its question as placed for it (a module's path from where the recording
+    opened), so a value taken elsewhere asks it again where it is taken; `replay` places it again."""
     _SCOPES[scope] = None
-    return lambda reader: _declared(reader, scope)
+    return lambda reader: _declared(reader, scope, located)
 
 
-def _declared[**Question, Answer](reader: Callable[Question, Answer],
-                                  scope: Scope | None) -> Callable[Question, Answer]:
-    """`reader` declared a fact (`traced_fact`) of `scope` (`scoped_fact`), None for none."""
+def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Scope | None,
+                                  located: Located | None = None) -> Callable[Question, Answer]:
+    """`reader` declared a fact (`traced_fact`) of `scope` (`scoped_fact`), None for none, each recording
+    holding its question as `located` places it for that recording where given."""
     name = f"{reader.__module__}.{reader.__qualname__}"
     if scope is not None:
         _SCOPED[name] = scope
+    if located is not None:
+        _LOCATED[name] = (located, reader)
 
     @functools.wraps(reader)
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
         if recordings := _reaching(scope):
-            # A positional question made of scalars has no shared parts. Its empty
-            # keyword mapping states as (), just as a restored recording expects.
-            args = (question, ()) if not named and _plain(question) else stated((question, named))
-            key = name, args
-            answered = (lambda: stated(reader(*question, **named))), stated(answer)
+            held = stated(answer)
+            placed = [(each.reads, question if located is None else located(question, each.opened))
+                      for each in recordings]
             with _LOCK:
-                for recorded in recordings:
-                    recorded[key] = answered
+                for recorded, asked in placed:
+                    recorded[_key(name, asked, named)] = (
+                        lambda asked=asked: stated(reader(*asked, **named))), held
         return answer
 
     return read
