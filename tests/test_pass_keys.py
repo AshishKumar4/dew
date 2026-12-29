@@ -329,8 +329,8 @@ def test_cudnn_runs_named_runs_of_keys_as_its_bias():
 
     named = jax.jit(_pulled("cudnn", apart=False))
     (module,) = hlo.compiled_modules(named.lower(*draw(0)).compile())
-    emitted = [op.custom_call_target for op in hlo.instructions(module)
-               if op.custom_call_target.startswith("__cudnn$fmha")]
+    emitted = [target for op in hlo.instructions(module)
+               if (target := op.custom_call_target) is not None and target.startswith("__cudnn$fmha")]
     assert any("Bias" in each and "Backward" not in each for each in emitted), emitted
     assert any("Bias" in each and "Backward" in each for each in emitted), emitted
     assert_as_exact(named, jax.jit(_pulled("xla", apart=False)), draw, "cuDNN named over runs of keys",
