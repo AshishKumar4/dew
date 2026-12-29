@@ -29,15 +29,25 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 
 from dew import _cache
-from dew._coordination import agreed, spanned, within
-from dew._records import scoped
+from dew._coordination import PoolDiffers, agreed, agreed_values, participants, spanned, together, within
+from dew._interrupts import Letting, interrupts_firm, interrupts_held, interrupts_held_but
+from dew._records import JSON, scoped
 from dew.batch import Variables
-from dew.inference.engine import Timed, Waiting, admitted, checked, compiled_behind, reloaded, settled
+from dew.inference.engine import (
+    Timed,
+    Waiting,
+    admitted,
+    checked,
+    compiled_behind,
+    reloaded,
+    settled,
+    stream_behind,
+)
 from dew.inference.tasks import held, held_devices
 from dew.nn.inputs import mesh_of
 from dew.nn.protocols import StagedStacks
@@ -142,8 +152,31 @@ class Metered(Protocol):
         ...
 
 
+@runtime_checkable
+class PooledScoring[Row](Protocol):
+    """A scoring task that says what its pass has the processes of a pool run together, over weights they
+    hold together, so they enter none of them alone (`ScoringServer._agreed`). Of a task that says nothing,
+    they agree whether each has a row."""
+
+    def enters(self, rows: Sequence[Row]) -> JSON:
+        """What every process beside this one's pass of `rows` (as its plan finalized them, `finalized`)
+        enters alike: its program, and whatever its call takes that is not a process's own rows. Of no rows,
+        what a process with none left enters beside its peers' pass, where the task pads its part of it
+        (`Scoring.forward` and `compile_passes` of none), else None."""
+        ...
+
+
+class _Served(NamedTuple):
+    """A task and the weights it scores with, one pair, and its `version` among those a server has served,
+    the same on every process, which reload together (`ScoringServer.reload`)."""
+
+    task: Scoring
+    variables: Variables
+    version: int
+
+
 class _Request[Row, Payload, Output, Answer]:
-    def __init__(self, scored: ScoringRequest[Row, Payload], served: tuple[Scoring, Variables]) -> None:
+    def __init__(self, scored: ScoringRequest[Row, Payload], served: _Served) -> None:
         self.scored = scored
         self.served = served
         """The task that laid the request out, and its weights: the pair that scores it."""
@@ -176,7 +209,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         # Placed as given: the task's pass reads the weights at the storage it was handed them in.
         ready_process(lambda: held_devices(variables))
         placed = held(variables)
-        self._served = (task, placed)
+        self._served = _Served(task, placed, 0)
         """The task and the weights it scores with, one pair: a request keeps the pair that admitted
         it, and a reload replaces both at once, so an answer never pairs one task with another's
         weights."""
@@ -193,6 +226,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         self.programs: tuple[object, ...] = ()
         """The shapes of the programs compiled ahead of the passes that run them, one each: every pass's up
         front (`from_task`), and those the requests waiting run (`compile_waiting`)."""
+        self._stream = stream_behind("scoring-compiles-behind", self._processes)
+        """The stream its compiles behind the passes agree in, over several processes (`_compile_behind`)."""
         self._behind: tuple[threading.Thread, Future] | None = None
         """The thread compiling the programs a warm-up compiles behind its first pass's
         (`compile_waiting(behind=True)`), or every program the task states behind a lazy server's first
@@ -220,11 +255,11 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
 
     @property
     def task(self) -> Scoring[Request, Row, Payload, Output, Answer]:
-        return self._served[0]
+        return self._served.task
 
     @property
     def variables(self) -> Variables:
-        return self._served[1]
+        return self._served.variables
 
     def metrics(self) -> dict[str, float]:
         """What the task it serves reports of its passes so far (`Metered`), the share of their tokens its
@@ -251,51 +286,104 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         refuses raises its ValueError here, and the others go on."""
         # Laid out by the task served now, which scores it with its weights, whatever reloads meanwhile.
         served = self._served
-        waiting: _Request[Row, Payload, Output, Answer] = _Request(served[0].admit(request), served)
+        waiting: _Request[Row, Payload, Output, Answer] = _Request(served.task.admit(request), served)
         # Queued under an engine's fence (`dew.inference.engine.Kind.admitting`), refused once it closes: the
         # queue alone changes under it, an answer and its callbacks after it.
-        with self.admitting():
+        # Held until whoever steps the server is told of what waits.
+        with interrupts_held():
+            with self.admitting():
+                if waiting.scored.rows:
+                    self._waiting.append(waiting)
+                else:
+                    self._waiting.check()
             if waiting.scored.rows:
-                self._waiting.append(waiting)
-            else:
-                self._waiting.check()
+                self.arrived()
         if not waiting.scored.rows:
             # A request of no rows needs no pass: it is answered as it is admitted.
             waiting.future.set_running_or_notify_cancel()
             waiting.future.admitted = waiting.future.finished = time.perf_counter()
-            settled(waiting.future, served[0].answer(waiting.scored.payload, []))
-            return waiting.future
-        self.arrived()
+            settled(waiting.future, served.task.answer(waiting.scored.payload, []))
         return waiting.future
 
     def step(self) -> None:
-        """Run one pass over the waiting rows, and answer every request whose last row it scores."""
+        """Run one pass over the waiting rows, and answer every request whose last row it scores. On the main
+        thread an interrupt lands as it returns, so a request whose rows it took is answered."""
         self._waiting.check()
-        chosen, plan = self._chosen()
-        if not chosen:
-            return
-        task, variables = chosen[0][0].served
-        rows = [request.scored.rows[index] for request, index in chosen]
-        requests = list(dict.fromkeys(request for request, _ in chosen))
-        with self._context():
+        with interrupts_held(), within(self._processes):
+            self._passed(_nothing)
+
+    def _passed(self, landing: Callable[[], None]) -> _Served | None:
+        """Run one pass over the waiting rows (`step`), with interrupts held, chosen past `landing` and
+        entered by every process of the server's alike (`_agreed`): the pair it scored by, None where no row
+        waited on any."""
+        chosen: list[tuple[_Request[Row, Payload, Output, Answer], int]] = []
+
+        def taken() -> list[tuple[_Served, Sequence[Row]]]:
+            landing()
+            # Past the requests cancelled as they waited, which take a whole look where they are its first.
+            while self._waiting.queue:
+                held, plan = self._chosen()
+                if held:
+                    chosen.extend(held)
+                    rows = [request.scored.rows[index] for request, index in held]
+                    return [(held[0][0].served, finalized(plan, rows))]
+            return []
+
+        try:
+            entered = self._agreed("scoring pass", taken)
+            if not entered:
+                return None
+            (served, ran), = entered
             waiting = self._behind[0] if self.pooled and self._behind is not None else None
-            with scoped(_WARMING, waiting):
-                try:
-                    ran = finalized(plan, rows)
-                    for (request, index), output in zip(chosen, task.forward(variables, ran), strict=True):
-                        request.outputs[index] = output
-                    done = [request for request in requests if request.taken == len(request.outputs)]
-                    answers = [task.answer(request.scored.payload, request.outputs) for request in done]
-                except BaseException as failure:
-                    # The pass's requests and every waiting one learn why, as for an output too few or too
-                    # many; the step's caller does too.
-                    self.fail(failure, requests)
-                    raise
+            with (interrupts_firm() if self.pooled else interrupts_held(), self._context(),
+                  scoped(_WARMING, waiting)):
+                for (request, index), output in zip(chosen, served.task.forward(served.variables, ran),
+                                                    strict=True):
+                    request.outputs[index] = output
+                done = [request for request in dict.fromkeys(request for request, _ in chosen)
+                        if request.taken == len(request.outputs)]
+                answers = [served.task.answer(request.scored.payload, request.outputs) for request in done]
+        except BaseException as failure:
+            # The pass's requests, waiting until it answers them, and every other learn why, as for an output
+            # too few or too many; the step's caller does too.
+            self.fail(failure)
+            raise
         now = time.perf_counter()
         for request, answer in zip(done, answers, strict=True):
             self._waiting.queue.remove(request)
             request.future.finished = now
             settled(request.future, answer)
+        return served
+
+    def _agreed(self, phase: str, find: Callable[[], list[tuple[_Served, Sequence[Row]]]], *,
+                behind: bool = False) -> list[tuple[_Served, Sequence[Row]]]:
+        """The passes this process runs of those it `find`s, each a served pair's and its rows: over several
+        processes as many as any has, one with fewer entering the rest with no row, over the pair served as
+        it began. What they ask of each (`PooledScoring.enters`), its pair and whether it runs `behind` are
+        held to one another's before any enters it: a pass is one program over the weights they share, and
+        one that ran another beside it would hold the rest in a collective it never came to."""
+        if not self.pooled:
+            return find()
+        idle: tuple[_Served, Sequence[Row]] = (self._served, ())
+
+        def asked(served: _Served, rows: Sequence[Row]) -> JSON:
+            task = served.task
+            enters = task.enters(rows) if isinstance(task, PooledScoring) else "rows" if rows else None
+            return [served.version, enters, behind]
+
+        # A process's own passes, then what it asks of one it has no row for.
+        own, words = agreed_values(phase, find, lambda own: [asked(*each) for each in (*own, idle)])
+        every = [each for each in words if isinstance(each, list)]
+        most = max(len(each) for each in every) - 1
+        for index in range(most):
+            asks = [each[min(index, len(each) - 1)] for each in every]
+            other = next((rank for rank, ask in enumerate(asks) if ask != asks[0]), None)
+            if other is not None:
+                ranks = participants()
+                raise PoolDiffers(f"the {phase} differs between the processes: process {ranks[other]} enters "
+                                  f"{asks[other]}, and process {ranks[0]} {asks[0]}", phase=phase,
+                                  process=ranks[other])
+        return [*own, *[idle] * (most - len(own))]
 
     def _chosen(self) -> tuple[list[tuple[_Request[Row, Payload, Output, Answer], int]],
                                PassPlan[Row] | None]:
@@ -323,14 +411,29 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         """Warm the programs needed by the queue now without consuming any rows. The warm-up uses
         the same finalized pass shapes as `step`, including the widths of individual requests.
         With `behind=True`, compile the first pass here and the rest in the background. `run`
-        waits for that block to finish and propagates its failure before returning."""
+        waits for that block to finish and propagates its failure before returning. The processes of
+        a server over several warm the passes they run together (`_agreed`), as one operation
+        (`together`)."""
         from dew.nn.kernels.options import compiling_together
 
         if compiling_together():
             raise ValueError("a warm-up compiles its programs before it returns, or behind its steps on a "
                              "thread of its own; within a block compiling at once (compiled_together) it "
                              "compiles none before the block ends")
-        self._joined()
+
+        def warmed() -> None:
+            # Let in where one process compiles alone, and none in a pool's shared hold: its peers wait for
+            # this one in their compiles of the programs they share.
+            with interrupts_held_but() as let:
+                self._warmed(let, behind)
+
+        with within(self._processes):
+            together("scoring programs ahead", warmed)
+
+    def _warmed(self, let: Letting, behind: bool) -> None:
+        """Compile the programs the queue needs now (`compile_waiting`), interrupts `let` in as it does."""
+        if (unmade := self._joined(let)) is not None:
+            raise unmade
         # The known workload is the server's preparation: no ladder of shapes its passes do not take compiles
         # behind its steps (`from_task`'s), a later request's pass compiling its own as it runs.
         self._lazy = False
@@ -346,38 +449,52 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 return False
             return True
 
-        # Each pair's passes, a task's and the weights it scores with, by the pair (one a request keeps), the
-        # passes of a pair whose requests a reload's interleaved compiled together.
-        passes: dict[int, tuple[tuple[Scoring, Variables], list[Sequence[Row]]]] = {}
-        while left:
-            placed, plan = self._selected(itertools.islice(left, self.rows), taken, admitted)
-            for request in dropped:
-                left.remove(request)
-            dropped.clear()
-            while left and taken.get(left[0], left[0].taken) == len(left[0].scored.rows):
-                left.popleft()
-            if placed:
-                served = placed[0][0].served
-                rows = [request.scored.rows[index] for request, index in placed]
-                passes.setdefault(id(served), (served, []))[1].append(finalized(plan, rows))
-        pairs = list(passes.values())
-        if behind and pairs:
-            (served, (first, *rest)), *later = pairs
-            self._held(self._compiled([(served, [first])]))
-            self._behind = compiled_behind(self._context, lambda: self._compiled([(served, rest), *later]),
-                                           name="scoring-compiles-behind")
-        else:
-            self._held(self._compiled(pairs))
+        def found() -> list[tuple[_Served, Sequence[Row]]]:
+            passes: list[tuple[_Served, Sequence[Row]]] = []
+            while left:
+                placed, plan = self._selected(itertools.islice(left, self.rows), taken, admitted)
+                for request in dropped:
+                    left.remove(request)
+                dropped.clear()
+                while left and taken.get(left[0], left[0].taken) == len(left[0].scored.rows):
+                    left.popleft()
+                if placed:
+                    rows = [request.scored.rows[index] for request, index in placed]
+                    passes.append((placed[0][0].served, finalized(plan, rows)))
+            return passes
 
-    def _compiled(self, pairs: Sequence[tuple[tuple[Scoring, Variables], Sequence[Sequence[Row]]]]) -> list:
+        # Each pair's passes, a task's and the weights it scores with (one a request keeps), the passes of a
+        # pair whose requests a reload's interleaved compiled together. One of no row here is its task's to
+        # lay beside its peers' (`Scoring.compile_passes`).
+        warmed: dict[int, tuple[_Served, list[Sequence[Row]]]] = {}
+        for served, rows in self._agreed("scoring passes to warm", found, behind=behind):
+            own = warmed.setdefault(served.version, (served, []))[1]
+            if rows:
+                own.append(rows)
+        pairs = list(warmed.values())
+        if behind and pairs:
+            (served, own), *later = pairs
+            self._held(let(lambda: self._compiled([(served, own[:1])])))
+            self._compile_behind(lambda: self._compiled([(served, own[1:]), *later]))
+        else:
+            self._held(let(lambda: self._compiled(pairs)))
+
+    def _compile_behind[T](self, compiling: Callable[[], T]) -> None:
+        """Run `compiling` behind the passes (`compiled_behind`), the server's until it has ended (`_joined`),
+        its votes over several processes beside the passes' own."""
+        self._behind = compiled_behind(self._context, compiling, name="scoring-compiles-behind",
+                                       stream=self._stream)
+
+    def _compiled(self, pairs: Sequence[tuple[_Served, Sequence[Sequence[Row]]]]) -> list:
         """Compile each pair's passes' programs (`Scoring.compile_passes`) under the server's context: their
         shapes, for `programs` once their compiles settle (`_held`), which within a block compiling them at
-        once (`compiled_together`) is as it ends, after the shapes are stated."""
+        once (`compiled_together`) is as it ends, after the shapes are stated. Over several processes a pair
+        of no pass here too, whose task agrees with its peers' how many they compile."""
         shapes: list = []
         with self._context():
-            for (task, variables), rows in pairs:
-                if rows:
-                    shapes.extend(task.compile_passes(variables, rows))
+            for served, rows in pairs:
+                if rows or self.pooled:
+                    shapes.extend(served.task.compile_passes(served.variables, rows))
         return shapes
 
     def _held(self, shapes: Sequence[object]) -> None:
@@ -387,17 +504,17 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             if program not in self.programs:
                 self.programs += (program,)
 
-    def _joined(self, raising: bool = True) -> None:
-        """Wait on the programs a warm-up compiles behind (`compile_waiting(behind=True)`), raising where they
-        failed and `raising`."""
-        behind, self._behind = self._behind, None
-        if behind is None:
-            return
-        thread, settled_by = behind
-        failure = settled_by.exception()
+    def _joined(self, let: Letting) -> BaseException | None:
+        """Wait, interrupts held but `let` in as it does, for the programs a warm-up compiles behind
+        (`_compile_behind`), and give what they failed by: the server's until they have ended, so a wait an
+        interrupt ends leaves them for the next."""
+        if self._behind is None:
+            return None
+        thread, settled_by = self._behind
+        failure = let(settled_by.exception)
         thread.join()
-        if raising and failure is not None:
-            raise failure
+        self._behind = None
+        return failure
 
     def _selected(self, requests: Iterable[_Request[Row, Payload, Output, Answer]],
                   taken: dict[_Request[Row, Payload, Output, Answer], int],
@@ -412,7 +529,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         for request in requests:
             if placed and request.served is not placed[0][0].served:
                 break
-            task = request.served[0]
+            task = request.served.task
             taken.setdefault(request, request.taken)
             while taken[request] < len(request.scored.rows):
                 # The pass grows a row at a time, each placed once (`Scoring.planned`); its first row
@@ -457,27 +574,39 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     def run(self) -> None:
         """Step until no request waits, and wait on the programs a warm-up compiles behind
         (`compile_waiting`), or a lazy server's every other once its first pass answered (`from_task`),
-        raising where they failed; a step that raises leaves them settled too, its own failure raised."""
-        try:
-            while self._waiting.queue:
-                self.step()
-                if self._lazy:
-                    self._lazy = False
-                    task, variables = self._served
-                    self._behind = compiled_behind(self._context, functools.partial(task.compile, variables),
-                                                   name="scoring-compiles-behind")
-        except BaseException:
-            self._joined(raising=False)
-            raise
-        self._joined()
+        raising where they failed; a step that raises leaves them settled too, its own failure raised. What
+        ends it otherwise, an interrupt, stops the server as a step's failure does, every waiting request
+        settled with it (`fail`), what compiles behind left the server's. The processes of a server over
+        several run it as one operation (`together`), each pass entered by all of them or none (`_agreed`),
+        and an interrupt any takes lands between two passes, as it waits for the programs behind, or as they
+        end, on each."""
+        with interrupts_held_but() as let, within(self._processes):
+            def passed() -> BaseException | None:
+                while (served := self._passed(lambda: let(_nothing))) is not None:
+                    if self._lazy:
+                        self._lazy = False
+                        self._compile_behind(functools.partial(served.task.compile, served.variables))
+                return self._joined(let)
+
+            try:
+                unmade = together("scoring run", passed)
+            except BaseException as failure:
+                self.fail(failure)
+                if isinstance(failure, Exception):
+                    self._joined(let)
+                raise
+        if unmade is not None:
+            raise unmade
 
     def reload(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables) -> None:
         """Serve `task` with `variables` in place of the current pair, both at once, for every request
         submitted after: a request is scored by the pair that laid it out, so its answer pairs one
         task with its own weights, as a task's calibration is fitted to the weights it came with.
         The tree must match the served one (`dew.inference.engine.checked`), and its leaves are
-        copied onto the served placement before the swap. Over several processes each reloads together, or
-        none does (`dew.inference.engine.admitted`). Safe against a `step` on another thread."""
+        copied onto the served placement before the swap. Safe against a `step` on another thread. The
+        processes of a server over several reload it at one point between their steps, as one operation
+        (`together`): each or none (`dew.inference.engine.admitted`), an interrupt one takes landing past the
+        swap on all."""
         # A stage-local run's store is read on its stored layers, as the served tree holds them, by the
         # layers its task's model names.
         from dew.nn.backbones.layer_names import stacked_by_stage, stored_layers
@@ -490,12 +619,13 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
             return checked(stored_layers(task.model, variables, lazily=True), self.variables)
 
-        def placed() -> Variables:
-            return reloaded(incoming, self.variables, pooled=self.pooled)
+        def swapped() -> None:
+            incoming = admitted(laid, pooled=self.pooled)
+            held = agreed("reloaded weights", lambda: reloaded(incoming, self.variables, pooled=self.pooled))
+            self._served = _Served(task, held, self._served.version + 1)
 
         with within(self._processes):
-            incoming = admitted(laid, pooled=self.pooled)
-            self._served = (task, agreed("reloaded weights", placed))
+            together("a scoring server's reload", swapped)
 
     @contextlib.contextmanager
     def _context(self) -> Iterator[None]:
@@ -506,16 +636,15 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
               placing(None if self.mesh is None else FORWARD)):
             yield
 
-    def fail(self, failure: BaseException, taken: Sequence[_Request[Row, Payload, Output, Answer]] = ()
-             ) -> None:
-        """Stop serving after `failure`: every waiting request, and `taken`'s, settles with it, and a
-        later submission or step is refused."""
-        for request in self._waiting.failed(failure, *taken):
+    def fail(self, failure: BaseException) -> None:
+        """Stop serving after `failure`: every waiting request, one a pass took among them, settles with it,
+        and a later submission or step is refused."""
+        for request in self._waiting.failed(failure):
             settled(request.future, failure)
 
 
 def _nothing() -> None:
-    """No engine to wake."""
+    """No engine to wake (`ScoringServer.arrived`), or nothing to do but let an interrupt in."""
 
 
 _WARMING: contextvars.ContextVar[threading.Thread | None] = _cache.untraced(

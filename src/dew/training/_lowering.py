@@ -34,8 +34,9 @@ from typing import NoReturn
 
 import jax
 
-from dew._coordination import agreed, agreed_outcome, agreed_same, interrupts_held, interrupts_let
+from dew._coordination import agreed, agreed_outcome, agreed_same
 from dew._files import Entries, local_directory, swapped
+from dew._interrupts import interrupts_held, interrupts_let
 from dew._records import JSON, listed, record as read_record
 from dew.nn.kernels import generation, refusals, targets
 from dew.nn.kernels.generation import Route

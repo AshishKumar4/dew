@@ -17,25 +17,32 @@ import collections
 import concurrent.futures.thread
 import contextlib
 import contextvars
-import dataclasses
 import hashlib
 import itertools
 import json
 import logging
 import os
-import signal
 import socket
 import sys
 import threading
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 
 from dew import _cache, _environment
+from dew._interrupts import (
+    HEARD,
+    interrupts_held,
+    interrupts_held_but,
+    interrupts_keep,
+    interrupts_landed,
+    interrupts_let,
+)
 from dew._records import JSON, scoped
+from dew._waits import Notice
 
 if TYPE_CHECKING:
     from jax._src.distributed import State
@@ -99,6 +106,12 @@ def from_every_process(value) -> list:
     return [json.loads(word) for word in _agree("every process's value", None, json.dumps(value))]
 
 
+def by_rank[T](answers: Sequence[T]) -> dict[int, T]:
+    """The `answers` of an agreement (`agreed_values`, `from_every_process`), each by the rank that gave it:
+    its place among them is its rank only where the whole pool agrees (`participants`)."""
+    return dict(zip(participants(), answers, strict=True))
+
+
 def spans_part_of_pool(devices: Iterable) -> bool:
     """Whether `devices` are some processes' of a pool and not every one's, on any backend (a stage of one
     process's devices, `dew.training.stages`; a CPU-owned state's companion mesh spans every process, as its
@@ -129,6 +142,10 @@ def seen_by_every_process(directory: str) -> list[bool]:
     """Whether each process of the pool, in rank order, finds a file process 0 writes in the local
     `directory` (made if absent): whether they all read it as one directory, on a filesystem they
     share, rather than each on a disk of its own."""
+    return together("the shared directory's look", lambda: _seen(directory))
+
+
+def _seen(directory: str) -> list[bool]:
     mark = os.path.join(directory, f".dew-shared-{broadcast_from_process_zero(os.urandom(8).hex())}")
 
     def written() -> None:
@@ -168,7 +185,8 @@ def agreed[T](phase: str, operation: Callable[[], T]) -> T:
 
     A rank that fails reports its error at the agreement point instead of
     raising alone, so its peers hear about it there rather than hanging at
-    the next collective. The peers raise `PeerFailure`; the failing rank
+    the next collective. The peers raise `PeerFailure`, or `PeerCancelled`
+    where it was cancelled (an interrupt, an exit); the failing rank
     re-raises its own error. On one process this is a plain call.
     """
     return agreed_count(phase, operation, lambda _: True)[0]
@@ -218,7 +236,7 @@ def agreed_values[T](phase: str, operation: Callable[[], T],
 
 def _unheard(failure: BaseException) -> BaseException:
     """`failure`, an operation's on its way to its agreement, which takes it there; one a round every
-    process took has carried already (a peer's, `PeerFailure`, or this process's own, `HEARD`) raised as it
+    process took has carried already (a peer's, or this process's own, `HEARD`) raised as it
     is instead: every process that took that round unwinds as this one does, so a further round would wait
     for processes gone (train 1383's review F3: a peer's failure heard in a gather's round, then its write
     agreement taken alone)."""
@@ -228,8 +246,8 @@ def _unheard(failure: BaseException) -> BaseException:
 
 
 def _heard(failure: BaseException) -> bool:
-    """Whether a round every process took carried `failure` already: a peer's (`PeerFailure`), or this
-    process's own, which its agreement marked (`HEARD`)."""
+    """Whether a round every process took carried `failure` already: a peer's (`PeerFailure`,
+    `PeerCancelled`), or this process's own, which its agreement marked (`HEARD`)."""
     return vars(failure).get(HEARD) == participants()
 
 
@@ -288,9 +306,10 @@ def _shown(text: str, limit: int = 4096) -> str:
     return text if len(text) <= limit else text[:limit - 32] + " ... [truncated]"
 
 
-class PeerFailure(RuntimeError):
-    """Raised when another process failed at a phase agreement that this process passed: the agreement's
-    `phase` and the first `rank` that failed there."""
+class _FromPeer(BaseException):
+    """What a process raises of another's end at an agreement: its `phase`, and the first `rank` that ended
+    there. Heard as every process took the round (`HEARD`): an enclosing agreement it unwinds through takes
+    no round of its own, which the other process skips (`_unheard`)."""
 
     def __init__(self, message: str, *, phase: str, rank: int):
         super().__init__(message)
@@ -298,15 +317,21 @@ class PeerFailure(RuntimeError):
         vars(self)[HEARD] = participants()
 
 
-class PeerCancelled(BaseException):
-    """Raised where another process's work at an outcome agreement (`agreed_outcome`) was cancelled (an
-    interrupt, an exit: no `Exception`): the agreement's `phase` and the first `rank` cancelled there. As the
-    cancellation it reports, never an `Exception`, so a caller going on past ordinary failures stops on
-    every process alike, never going on where that process unwinds (row 17461)."""
+class PeerFailure(_FromPeer, RuntimeError):
+    """Raised when another process failed at a phase agreement that this process passed: the agreement's
+    `phase` and the first `rank` that failed there."""
 
-    def __init__(self, message: str, *, phase: str, rank: int):
-        super().__init__(message)
-        self.phase, self.rank = phase, rank
+
+class PeerCancelled(_FromPeer):
+    """Raised where another process's work at a phase agreement was cancelled (an interrupt, an exit: no
+    `Exception`): the agreement's `phase` and the first `rank` cancelled there. As the cancellation it
+    reports, never an `Exception`, so a caller going on past ordinary failures stops on every process alike,
+    never going on where that process unwinds (row 17461)."""
+
+    @classmethod
+    def told(cls, said: str, *, phase: str, rank: int) -> PeerCancelled:
+        """The cancellation of `rank` at `phase`, as its word `said` there."""
+        return cls(f"Process phase {phase} was cancelled on rank {rank}: {said}", phase=phase, rank=rank)
 
 
 class PoolDiffers(ValueError):
@@ -384,7 +409,7 @@ def _place() -> str:
     return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
 
 
-def first_ready(ready: Callable[[], bool], changed: threading.Event, *, phase: str) -> None:
+def first_ready(ready: Callable[[], bool], changed: Notice, *, phase: str) -> None:
     """Return on every process of a pool once `ready` holds on one of them, all waiting here together, at one
     place among their agreements. A process that waited by itself for work of its own would hold one that goes
     on at their next agreement (row 19762).
@@ -453,6 +478,9 @@ def agree_process_phase(error: BaseException | None, *, phase: str,
     return _agree(phase, error, str(int(available))).count("1")
 
 
+CANCELLED = "! cancelled: "
+"""How a cancelled rank's word at an agreement begins, any other failure's by its first sign alone."""
+
 OUTCOME = "outcome of"
 """What an outcome's words name their agreement by (`agreed_outcome`), so a round crossing another is told."""
 
@@ -483,8 +511,8 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
             raise error
         return error if isinstance(error, Exception) else None
     tag = f" ({OUTCOME} {phase})"
-    kind = "cancelled" if cancelled else "fatal" if fatal else "recoverable"
-    word = f"= {tag}" if error is None else f"! {kind}: {_shown(f'{type(error).__name__}: {error}')}{tag}"
+    kind = CANCELLED if cancelled else "! fatal: " if fatal else "! recoverable: "
+    word = f"= {tag}" if error is None else f"{kind}{_shown(f'{type(error).__name__}: {error}')}{tag}"
     with interrupts_held():
         while True:
             published = error is not None and publish_failure(error, f"phase {phase}")
@@ -500,7 +528,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
 
         def severity(said: str) -> int:
             """0 for a cancellation, 1 for another failure that ends every rank, 2 for one they go on past."""
-            if said.startswith("! cancelled: "):
+            if said.startswith(CANCELLED):
                 return 0
             return 1 if not said.endswith(tag) or said.startswith("! fatal: ") else 2
 
@@ -508,11 +536,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
         rank = min(failed, key=lambda held: (severity(failed[held]), held))
         ending, named = severity(failed[rank]) < 2, failed[rank][2:].removesuffix(tag)
         if severity(failed[rank]) == 0 and not cancelled:
-            stop = PeerCancelled(f"Process phase {phase} was cancelled on rank {rank}: {named}", phase=phase,
-                                 rank=rank)
-            # Heard as every process took this round (`HEARD`): an enclosing agreement it unwinds through
-            # takes no round of its own, which the cancelled process skips (`_unheard`; row 17461's review).
-            vars(stop)[HEARD] = participants()
+            stop = PeerCancelled.told(named.removeprefix("cancelled: "), phase=phase, rank=rank)
             if error is not None:
                 raise stop from error
             raise stop
@@ -532,10 +556,15 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
 
     A rank that failed passes its error instead, and every rank raises: that
     one its own error, noted with the first failure, the others a
-    RuntimeError naming it. Its published failure (`publish_failure`) is
-    withdrawn once every rank has met the agreement.
+    `PeerFailure` naming it. Where a rank was cancelled (its error no
+    `Exception`), every rank not cancelled itself raises `PeerCancelled`
+    naming the first that was, its own failure the cause. The published
+    failure (`publish_failure`) is withdrawn once every rank has met the
+    agreement.
     """
-    word = f"= {word}" if error is None else f"! {_shown(f'{type(error).__name__}: {error}')}"
+    cancelled = error is not None and not isinstance(error, Exception)
+    word = f"= {word}" if error is None else (
+        f"{CANCELLED if cancelled else '! '}{_shown(f'{type(error).__name__}: {error}')}")
     with interrupts_held():
         published = error is not None and publish_failure(error, f"phase {phase}")
         words = _round(word, phase)
@@ -544,6 +573,10 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
             return [said[2:] for said in words]
         if published:
             withdraw_failure()
+        stopped = [rank for rank in failed if words[rank].startswith(CANCELLED)]
+        if stopped and not cancelled:
+            raise PeerCancelled.told(words[stopped[0]].removeprefix(CANCELLED), phase=phase,
+                                     rank=participants()[stopped[0]]) from error
         first = participants()[failed[0]]
         context = f"Process phase {phase} failed on rank {first}: {words[failed[0]][2:]}"
         if error is not None:
@@ -799,13 +832,6 @@ def withdraw_failure() -> bool:
     return True
 
 
-HEARD = "dew_pool_heard"
-"""The mark an error this process raised at an agreement its peers heard carries (`_agree`, in its
-`__dict__`), which leaving the program on it (`end_pool_on_failure`) reads to publish it no more: the pool
-knows it, and its service may be gone. On the error itself, so no list keeps errors and their tracebacks
-alive."""
-
-
 def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
                  timeout: float | None) -> Callable[[], None]:
     """End `thread` before Python finalizes, and return what withdraws that.
@@ -915,183 +941,124 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
     return thread
 
 
-@contextlib.contextmanager
-def interrupts_held() -> Iterator[None]:
-    """Within the block, no interrupt lands on this thread: on the main thread, where Python runs a signal's
-    handler, the interrupt's (SIGINT's: Python's `KeyboardInterrupt`, or the one the program set) is set
-    aside for one that keeps what arrives, and handed what arrived as the block ends, as if it had landed
-    there; elsewhere none lands, nor where the program set no handler of Python's. So what a block publishes
-    for another thread and what it starts to end that (a count's future and its thread,
-    `dew.telemetry.instrumentation.counting`; a rung record's pending write and what writes it,
-    `dew.training.rungs.kept_counted`; a thread's start and its registration, `begun_behind`) stands whole
-    or not at all, never a future nothing ends or a wait nothing wakes. A lock the main thread takes with
-    `with` is taken so too (`_BEGINNING`, a rung record's `_WRITING_HELD`): from Python 3.14 the statement
-    calls the lock's `__enter__` as a call, past which Python runs a signal's handler before the block's exit
-    is armed, and an interrupt landing there leaves the lock held for ever. A block inside another keeps what
-    arrives for the outer one, the holds' one handler (`_Interrupts`) routing it."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    standing = signal.getsignal(signal.SIGINT)
-    if isinstance(standing, _Interrupts):
-        interrupts, outermost = standing, False
-    elif callable(standing):
-        # One handler for every hold, the outermost's: an inner hold, and a block it lets interrupts into
-        # (`interrupts_let`), only switches what it does, never the handler itself.
-        interrupts, outermost = _Interrupts(standing), True
-    else:
-        yield
-        return
-    hold, heard = _Hold(), None
-    try:
-        interrupts.holds.append(hold)
-        if outermost:
-            signal.signal(signal.SIGINT, interrupts)
-        yield
-    except BaseException as failure:
-        heard = vars(failure).get(HEARD)
-        raise
-    finally:
-        try:
-            if outermost:
-                # The program's handler put back while this hold still keeps what arrives: CPython runs one
-                # pending as a handler changes by the handler it replaces, which keeps it here. Put back, the
-                # holds' handler is held by this call alone, and the program's handler by it, however the
-                # rest of this ends.
-                signal.signal(signal.SIGINT, interrupts.program)
-        finally:
-            if hold in interrupts.holds:
-                interrupts.holds.remove(hold)
-        # Handed on past the hold: to the enclosing one, or to the program's handler, back in its place.
-        if hold.arrived:
-            try:
-                (interrupts.program if outermost else interrupts)(signal.SIGINT, hold.arrived[0])
-            except BaseException as landed:
-                # Over a failure the pool heard, heard with it: the others unwind it as this rank does its
-                # interrupt, and meet it at no further agreement (`_unheard`).
-                if heard is not None:
-                    vars(landed)[HEARD] = heard
-                raise
+def together[T](phase: str, operation: Callable[[], T]) -> T:
+    """`operation()`, work the ranks do together in more than one agreement (a release's making, write and
+    publication; the rounds a checkpoint store opens in), so an interrupt one rank takes ends it on every rank
+    or on none.
+
+    Interrupts are held from its call to its end, let in only by what an agreement within it runs as this
+    rank's own part (`interrupts_let` inside it), whose failure the others hear there, and by no compile,
+    whose program the others may be entering (`interrupts_let_compiling`). One landing between two
+    agreements, or as one ended here and not yet elsewhere, would take this rank away from the next, where the
+    others wait for it (rows 21032 to 21034). One kept past the last such part lands as the operation ends, on
+    every rank (`landed_together`), before any goes on to what follows it. A rank alone lets them in
+    throughout."""
+    if len(participants()) == 1:
+        return operation()
+    with interrupts_held(shared=True):
+        return landed_together(phase, operation)
 
 
-def interrupts_let[T](work: Callable[[], T]) -> T:
-    """`work()`, called within a block the innermost hold encloses (`interrupts_held`), interrupts landing in
-    it as they would outside it, handed to the handler the holds set aside, what any of them kept before it
-    among them as it begins, and held again as its call returns or raises: the hold's one handler switched,
-    never swapped. So an operation that owns what it begins (a build's drain, `StepCompiler.kept_after` of
-    `dew.training.compiler`) holds interrupts from before it begins anything and lets them in for its work
-    alone: one lands in the work, or past the drain, never between, where it would leave the work to the
-    next operation's drain. A call, not a block: a block's exit is a call of its own, as it begins one
-    landing still let in, raised there before the block's own code runs again (row 20855: a generator's
-    block, its exit begun, skipped its drain, and the interrupt's traceback kept the suspended drain)."""
-    main = threading.current_thread() is threading.main_thread()
-    standing = signal.getsignal(signal.SIGINT) if main else None
-    if not isinstance(standing, _Interrupts) or not standing.holds or standing.firm:
-        return work()
-    hold = standing.holds[-1]
-    # An attribute's read and store call nothing, so no interrupt lands before the protected call begins.
-    # A let within another's work on the same hold (a fit's start inside its loop's) leaves it letting them in
-    # as it found it: one ending it held, and a later step's interrupt waited for the next let or the fit's
-    # end (the review of row 20855's landing).
-    was, hold.forwarding = hold.forwarding, True
-    try:
-        # What any enclosing hold kept lands here, the first point any of them lets one in, as one arriving
-        # now would: kept by the outer one alone, it waited for it to end, the work blocked till then (the
-        # review of row 20854's head: a compile interrupted as it took its slot waited for another's).
-        if arrived := [frame for each in standing.holds for frame in each.arrived]:
-            for each in standing.holds:
-                each.arrived.clear()
-            standing.program(signal.SIGINT, arrived[0])
-        return work()
-    finally:
-        hold.forwarding = was
-
-
-def interrupts_let_within[T](context: contextlib.AbstractContextManager[None],
-                             work: Callable[[], T]) -> T:
-    """`work()` within `context`, entered and left with interrupts held, so none leaves this thread in a
-    context half set or half put back; one landing in `work` lands as it would around the call: let in, or
-    kept where an enclosing hold keeps it. A call, not a block, as `interrupts_let` is."""
-    around = _innermost_hold()
-    kept = around is not None and not around.forwarding
-    with interrupts_held(), context:
-        return work() if kept else interrupts_let(work)
-
-
-@interrupts_held()
-def admitting[T](phase: str, placed, work: Callable[[Callable[[], None]], T]) -> T:
-    """`work(admitted)`, work each rank begins on its own (reads, checks) and goes on with as a collective, a
-    read onto where `placed`'s leaves are placed: it calls `admitted` between the two, where the outcome of
-    the first is agreed (`agreed`), once, by every rank that holds a device of them (`placed_on`), so none
-    enters the collective past another's failure; one that never calls it agrees as it ends. A tree placed on
-    one rank's devices, or on none, agrees nothing.
-
-    A call, which owns its agreement: interrupts are held through it, let in for the first part alone
-    (`interrupts_let`) and kept from the agreement to its end (`_Hold.firm`). One landing before the
-    agreement is this rank's failure, told there; one landing later is handed on once this rank has done
-    with the others what it told them it would, never between, which would leave them waiting in the
-    collective, or for a word this rank never gives. One rank's work lets them in throughout."""
-    ranks, hold = placed_on(placed), _innermost_hold()
-    pending = len(ranks) > 1
-
-    def agree(error: BaseException | None = None) -> None:
-        nonlocal pending
-        if pending:
-            # A store calls nothing, so none lands between it and the agreement.
-            if hold is not None:
-                hold.firm = True
-            pending = False
-            with within(ranks):
-                agree_process_phase(None if error is None else _unheard(error), phase=phase)
-
-    try:
-        done = interrupts_let(lambda: work(agree))
-    except BaseException as failure:
-        agree(failure)
-        raise
-    agree()
+def landed_together[T](phase: str, operation: Callable[[], T]) -> T:
+    """`operation()`, the last work of `phase` the ranks share, its outcome agreed (`agreed`), so what one
+    alone fails at or is cancelled in ends `phase` on every one, none left waiting for it; then the
+    interrupts they hold landed (`_landed`)."""
+    done = agreed(phase, operation)
+    _landed(phase)
     return done
 
 
-class _Interrupts:
-    """SIGINT's handler while any hold stands (`interrupts_held`), the holds' own, owning the program's
-    handler it stands in for and the holds, the innermost last: an interrupt is kept by the innermost hold,
-    or handed to the program's handler where the innermost lets them in (`interrupts_let`). Nothing else
-    holds it, so the program's handler is let go with it once put back."""
+def _landed(phase: str, *, here: bool = True) -> None:
+    """The interrupts the ranks hold, landed at a point all of them reach (`interrupts_landed`), just past an
+    agreement of theirs: what the program's handler raises on one ends `phase` there on every one, that one
+    on it and the others, where it is a cancellation, on `PeerCancelled`, which no caller that goes on past an
+    `Exception` takes for a failure (`agreed_outcome`).
 
-    def __init__(self, program: Callable[[int, types.FrameType | None], None]):
-        self.program = program
-        self.holds: list[_Hold] = []
-
-    @property
-    def firm(self) -> bool:
-        """Whether any hold keeps what arrives whatever a call within it lets in (`_Hold.firm`)."""
-        return any(hold.firm for hold in self.holds)
-
-    def __call__(self, number: int, frame: types.FrameType | None) -> None:
-        if self.holds and (self.firm or not self.holds[-1].forwarding):
-            self.holds[-1].arrived.append(frame)
-        else:
-            self.program(number, frame)
+    They all came to that agreement before any lands what it holds, so one that a rank takes while it waits
+    for a slower one counts. That landing is the cutoff: a later one is the program's, as one after `phase`
+    is, which every rank has ended alike. A rank whose own are not `here` to land, but an enclosing hold's,
+    takes the round alone, which every rank takes alike."""
+    error = None
+    try:
+        if here:
+            interrupts_landed()
+    except BaseException as landed:
+        error = landed
+    agreed_outcome(error, phase=phase, survives=False)
 
 
-@dataclasses.dataclass(eq=False)
-class _Hold:
-    """An interrupt hold of the main thread's (`interrupts_held`): the frames the interrupts it kept arrived
-    in, whether a block within it lets them in (`interrupts_let`), and whether it is `firm`: keeping them to
-    its end whatever a call within it lets in, a compile's among them (`admitting`, past its agreement)."""
-
-    arrived: list[types.FrameType | None] = dataclasses.field(default_factory=list)
-    forwarding: bool = False
-    firm: bool = False
+type Admitted = Callable[[str], None]
+"""What `admitting` hands its work to call before each collective it enters, naming it."""
 
 
-def _innermost_hold() -> _Hold | None:
-    """The main thread's innermost hold (`interrupts_held`), None on another thread or where none stands."""
-    if threading.current_thread() is not threading.main_thread():
-        return None
-    standing = signal.getsignal(signal.SIGINT)
-    return standing.holds[-1] if isinstance(standing, _Interrupts) and standing.holds else None
+def every_process() -> tuple[int, ...]:
+    """Every JAX process, whichever of them share this one's agreements (`participants`): those a library's
+    own barrier waits for, as the one Orbax ends a restore of a shared store at."""
+    return tuple(range(jax.process_count()))
+
+
+def admitting[T](phase: str, placed, work: Callable[[Admitted], T], *, among: tuple[int, ...] = ()) -> T:
+    """`work(admitted)`, work each rank begins on its own (reads, checks) and goes on with as collectives, a
+    read onto where `placed`'s leaves are placed: it calls `admitted`, naming the next, before each of them,
+    where the outcome of what came before is agreed (`_entering`) by every rank that holds a device of
+    `placed` (`placed_on`) or takes part in it otherwise (`among`), so none enters a collective past another's
+    failure, or one the others do not; and one agreement more ends it, which what a rank fails at between two
+    collectives, or past the last, reaches in its peers' next. A tree placed on one rank's devices, or on
+    none, agrees nothing.
+
+    A call, which owns its agreements: interrupts are held through it, let in for the part before the first
+    alone (`interrupts_let`) and kept from there to its end. One landing before that agreement is this
+    rank's failure, told there; one landing later lands once this rank has done with the others what it told
+    them it would, never between, which would leave them waiting in the collective, or for a word this rank
+    never gives: past that last agreement, on every one of those ranks (`_landed`), so none goes on to what
+    follows the work while another unwinds from it; or, within a hold of the caller's (a pool's fit, an
+    operation of several rounds, `together`), where that lands them, on every rank that shares it. One rank's
+    work lets them in throughout."""
+    enclosed = interrupts_keep()
+    with interrupts_held() as firmly:
+        ranks = tuple(sorted({*placed_on(placed), *among}))
+
+        def agree(entering: str = "its end", error: BaseException | None = None) -> None:
+            if len(ranks) > 1:
+                firmly()
+                with within(ranks):
+                    _entering(phase, None if error is None else _unheard(error), entering)
+
+        try:
+            done = interrupts_let(lambda: work(agree))
+        except BaseException as failure:
+            agree(error=failure)
+            raise
+        agree()
+        if len(ranks) > 1:
+            with within(ranks):
+                _landed(phase, here=not enclosed)
+        return done
+
+
+def _entering(phase: str, error: BaseException | None, entering: str) -> None:
+    """An agreement (`_agree`) whose ranks all go on to one thing, `entering`: refused on every rank where
+    they name others, as one that has ended would else leave another in a collective alone."""
+    with interrupts_held():
+        words = _agree(phase, error, entering)
+        other = next((at for at, word in enumerate(words) if word != words[0]), None)
+        if other is not None:
+            ranks = participants()
+            refused = PoolDiffers(f"the {phase} differs between the processes: process {ranks[other]} comes "
+                                  f"to {words[other]}, and process {ranks[0]} to {words[0]}", phase=phase,
+                                  process=ranks[other])
+            vars(refused)[HEARD] = ranks
+            raise refused
+
+
+def admitting_same[Own, T](phase: str, own: Callable[[], Own], work: Callable[[Own], T]) -> T:
+    """`work(found)`, work the ranks do together once each one's `own` part found the same (`agreed_same`),
+    its interrupts let in for that part alone and kept from the vote to the end, as `admitting` keeps them:
+    none lands in a collective, its compile or a vote the others wait in (row 21035)."""
+    with interrupts_held() as firmly:
+        found = agreed_same(phase, lambda: interrupts_let(own))
+        firmly()
+        return work(found)
 
 
 class Produced[T](concurrent.futures.Future[T]):
@@ -1220,6 +1187,39 @@ def produced[T](pool: concurrent.futures.Executor, work: Callable[[], T]) -> Pro
             made.set_exception(refused)
             raise
     return made
+
+
+class Beginning(Protocol):
+    """What `producing` gives its block: `work` begun on one of its threads."""
+
+    def __call__[T](self, work: Callable[[], T]) -> Produced[T]: ...
+
+
+@contextlib.contextmanager
+def producing(workers: int, name: str) -> Iterator[Beginning]:
+    """A block that begins work on up to `workers` threads of its own, `name`d so (`produced`), ended as the
+    block is, once all of it has. Work begins, and the threads are told to end, with interrupts held, and
+    one is let in as their end is waited for, or an outcome is: Python's pool takes its locks and waits for
+    each thread it starts by conditions of its own, and one landing there raises for a lock no longer held,
+    an ordinary failure to the caller."""
+    pool = concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix=name)
+    # What still runs alone: an outcome, a chunk of weights on a device, is its caller's to let go.
+    running: dict[concurrent.futures.Future, Callable[[], bool]] = {}
+
+    def begin[T](work: Callable[[], T]) -> Produced[T]:
+        with interrupts_held():
+            made = produced(pool, work)
+            running[made] = made.ended
+            made.add_done_callback(running.pop)
+        return made
+
+    try:
+        yield begin
+    finally:
+        with interrupts_held_but() as let:
+            pool.shutdown(wait=False)
+            for ended in tuple(running.values()):
+                let(ended)
 
 
 _BEGINNING = threading.Lock()
@@ -1367,3 +1367,145 @@ def _left(client, *, heard: bool) -> None:
         sys.stderr.write(f"ranks {silent} did not leave on the failure within {LEAVING_SECONDS:.0f} s; "
                          "process 0 leaves, ending the pool's coordination service\n")
         sys.stderr.flush()
+
+
+_CLOSED = "closed"
+"""The word that ends a wait of the thread a `SharedStop` answers on, written by its own process."""
+
+
+_UNBOUNDED_MS = 100 * 365 * 24 * 3600 * 1000
+"""A wait no process outlives, in milliseconds: the coordination client's blocking read takes a time and has
+no form without one, and what ends one this long is the service's failure, never the time."""
+
+
+class SharedStop:
+    """One count at which the processes of a loop stop together, where any one of them asks to.
+
+    Each process of the loop passes the same points and counts them (`reached`). One that asks for a stop
+    tells every process's own thread, which waits for that word at the coordination service and answers with
+    the count its process has passed. From its answer on, that process waits at its next point for the stop:
+    the count past the greatest any answered, so none has passed it, which the last to answer tells each. The
+    thread answers wherever its process is, in a device collective or past the loop's last point, so no
+    process waits on what another's steps do; and a point no stop is asked at costs its count alone, no call
+    and no vote.
+
+    A stop past the loop's last point is never reached, and the loop runs whole: what asked for it is still
+    to be landed as its processes end what follows the loop together (`landed_together`). A process says its
+    count as it closes, whether its loop ended or failed, so none waits for one that never comes; and each
+    thread waits on words to its own process alone, which that process writes to end it, whatever the others
+    do."""
+
+    def __init__(self) -> None:
+        # Its place at the service, one for the processes and the loop at hand: the first one's word.
+        self._place = f"dew/stop/{from_every_process(os.urandom(8).hex())[0]}"
+        self._client, self._ranks, self._rank = _client(), participants(), jax.process_index()
+        self._asked = False
+        self._turn = threading.Condition(threading.Lock())
+        """Guards what its process and its thread share, below; no call to the service is made holding it."""
+        self._passed = self._asking = 0
+        """The points this process has passed, and the stops its processes have reached and gone past."""
+        self._closed = False
+        self._answered: int | None = None
+        self._stop: int | None = None
+        self._lost: BaseException | None = None
+        """What ended its thread before `close`, as the coordination service's failure does."""
+        self._answers = threading.Thread(target=self._answer, name="dew-shared-stop", daemon=True)
+        with interrupts_held():
+            self._answers.start()
+            self._at_exit = stop_at_exit(self._answers, self._leave, timeout=None)
+
+    def reached(self, *, asked: bool) -> bool:
+        """Pass the loop's next point: whether every process stops at it. One this process is `asked` to stop
+        at it passes too, before it tells the others, so they stop at a later one however soon any answers;
+        and it waits for the stop only at a point past the count it answered, the first that may be it."""
+        with interrupts_held(), self._turn:
+            self._passed += 1
+        if asked and not self._asked:
+            self._asked = True
+            for rank in self._ranks:
+                self._tell("asked", rank, "")
+        with interrupts_held(), self._turn:
+            self._turn.wait_for(lambda: self._answered is None or self._answered >= self._passed
+                                or self._stop is not None or self._lost)
+            if self._lost is not None:
+                raise self._lost
+            return self._stop is not None and self._passed >= self._stop
+
+    def again(self) -> None:
+        """Go on past the stop the processes reached together, which ended none of them, to the next asked."""
+        self._asked = False
+        with interrupts_held(), self._turn:
+            self._asking, self._answered, self._stop = self._asking + 1, None, None
+            self._turn.notify_all()
+
+    def close(self) -> None:
+        """End the thread that answers. The last process to close removes the words all of them wrote."""
+        self._leave()
+        self._answers.join()
+        self._at_exit()
+        with contextlib.suppress(jax.errors.JaxRuntimeError):  # as in `_leave`
+            self._client.key_value_set(f"{self._place}/closed/{self._rank}", "")
+            if len(self._client.key_value_dir_get(f"{self._place}/closed")) == len(self._ranks):
+                self._client.key_value_delete(self._place)
+
+    def _leave(self) -> None:
+        """Say this process's count, and end each wait of its thread's by the word that closes it, each told
+        whatever became of the others: the service itself may be what failed."""
+        with interrupts_held():
+            with self._turn:
+                self._closed = True
+                self._turn.notify_all()
+            with contextlib.suppress(jax.errors.JaxRuntimeError):
+                self._say()
+            for kind in ("asked", "stop"):
+                with contextlib.suppress(jax.errors.JaxRuntimeError):
+                    self._tell(kind, self._rank, _CLOSED)
+
+    def _key(self, kind: str) -> str:
+        return f"{self._place}/{self._asking}/{kind}"
+
+    def _tell(self, kind: str, rank: int, word: str) -> None:
+        self._client.key_value_set(f"{self._key(kind)}/{rank}", word, allow_overwrite=True)
+
+    def _told(self, kind: str) -> str:
+        """The word of `kind` to this process, however long the loop runs before it is written."""
+        return self._client.blocking_key_value_get(f"{self._key(kind)}/{self._rank}", _UNBOUNDED_MS)
+
+    def _words(self, kind: str) -> dict[int, str]:
+        """The words of `kind` written so far, by the process each is of or to."""
+        return {int(key.rpartition("/")[2]): word for key, word in
+                self._client.key_value_dir_get(self._key(kind))}
+
+    def _say(self) -> None:
+        """Say this process's count for the stop asked, once: a point it passes from here on waits for the
+        stop. A process that then finds every count said, as the last to say its own always does, tells the
+        stop to each that waits for one, those that heard it asked; two that find so tell the same."""
+        with interrupts_held(), self._turn:
+            if self._answered is not None:
+                return
+            self._answered = self._passed
+        self._tell("passed", self._rank, str(self._answered))
+        if len(passed := self._words("passed")) < len(self._ranks):
+            return
+        stop = max(map(int, passed.values())) + 1
+        for rank, word in self._words("asked").items():
+            if word != _CLOSED:
+                self._tell("stop", rank, str(stop))
+
+    def _answer(self) -> None:
+        """The thread's work, until `close`: each stop asked for answered, and its count taken once every
+        process has. What ends it before then, as the coordination service's failure does, is the loop's,
+        raised at its next point: a loop that waited there for a thread already gone would never leave."""
+        try:
+            while not self._closed and self._told("asked") != _CLOSED:
+                self._say()
+                if (stop := self._told("stop")) == _CLOSED:
+                    return
+                with self._turn:
+                    self._stop, asking = int(stop), self._asking
+                    self._turn.notify_all()
+                    self._turn.wait_for(lambda asking=asking: self._closed or self._asking > asking)
+        except BaseException as failure:
+            with self._turn:
+                self._lost = failure
+                self._turn.notify_all()

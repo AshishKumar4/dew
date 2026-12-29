@@ -19,6 +19,7 @@ import jax
 from jax.core import ShapedArray
 
 from dew import _builds, _cache, _files, _keys
+from dew._interrupts import interrupts_held
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -221,13 +222,13 @@ def hooked_program(body) -> tuple[str, bool]:
     device whatever mesh its values' types name, and a lowering worker typing a carried literal under no mesh
     named a fused epilogue's kernel apart from its parent's, which typed it under its manual one."""
 
-    with _PROGRAMS_LOCK:
+    with interrupts_held(), _PROGRAMS_LOCK:
         found = _PROGRAMS.get(body)
     if found is None:
         with _keys.unplaced():
             key, portable = _hook_key(body)
         found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
-        with _PROGRAMS_LOCK:
+        with interrupts_held(), _PROGRAMS_LOCK:
             _PROGRAMS[body] = found
     return found
 

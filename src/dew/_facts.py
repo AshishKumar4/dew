@@ -12,6 +12,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 type Facts = Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]
@@ -159,7 +160,7 @@ def copied(reads: Facts) -> Facts:
     O(1) without recopying."""
     if isinstance(reads, MappingProxyType):
         return reads
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         return MappingProxyType(dict(reads))
 
 
@@ -198,7 +199,7 @@ def replay(reads: Facts) -> None:
     for key, answered in copied(reads).items():
         scope = _SCOPED.get(key[0]) if isinstance(key, tuple) and isinstance(key[0], str) else None
         by_scope.setdefault(scope, {})[key] = answered
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         for scope, held in by_scope.items():
             for recorded in _reaching(scope):
                 recorded.update(held)
@@ -281,7 +282,7 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer],
             args = (question, ()) if not named and _plain(question) else stated((question, named))
             key = name, args
             answered = (lambda: stated(reader(*question, **named))), stated(answer)
-            with _LOCK:
+            with interrupts_held(), _LOCK:
                 for recorded in recordings:
                     recorded[key] = answered
         return answer

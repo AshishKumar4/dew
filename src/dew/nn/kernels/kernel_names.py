@@ -14,6 +14,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from dew import _cache, _records
+from dew._interrupts import interrupts_held
 
 if TYPE_CHECKING:
     from dew.nn.kernels.options import PriceContext
@@ -41,7 +42,7 @@ def bind_caller(module, output, digest: str) -> None:
     from jax.extend.mlir import ir
 
     key = id(module)
-    with _BINDING_LOCK:
+    with interrupts_held(), _BINDING_LOCK:
         if key not in _BINDINGS:
             _BINDINGS[key] = {}
             weakref.finalize(module, _BINDINGS.pop, key)

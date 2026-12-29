@@ -225,6 +225,100 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
     assert [report["step"] for report in reports] == [steps, steps]
 
 
+def test_a_pool_holds_an_interrupt_through_an_evaluation_it_survives_until_it_agrees_it(tmp_path):
+    """A two-process fit that goes on past an evaluation's failure, its first evaluation failing on rank 0
+    alone on its host (an `OSError`) and rank 1 interrupted inside that evaluation's agreed outcome: rank 1
+    holds the interrupt through the vote and goes through the survival with its peer (`Evaluator._survived`),
+    and the interrupt lands no sooner than the pool stops on it together, firm through the survival's compile
+    and collectives (the review of row 20864's head: landed as the vote ended, then in the compile past it,
+    rank 1 unwound while its peer waited in the survival's collectives)."""
+    tokens = np.arange(65, dtype=np.uint16) % 64
+    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
+    reports = run_pool("interrupted_survived_validation", tmp_path / "pool", 2, devices=1, tokens=train.train,
+                       held_tokens=train.train, seq_len=4, timeout=300,
+                       script=Path(__file__).with_name("bounded_validation_worker.py"))
+    assert [report["stopped"] for report in reports] == ["PeerCancelled", "KeyboardInterrupt"], reports
+    assert reports[0]["survived"] == reports[1]["survived"] == [1], reports
+
+
+@pytest.mark.parametrize("service", ["true", "false"])
+def test_a_pool_stops_at_one_step_on_an_interrupt_one_process_takes(tmp_path, service):
+    """Two-process fits over data that never runs out, whose steps after the first agree nothing, with JAX's
+    preemption service on and off, rank 1 alone interrupted as it dispatches a step: both ranks run the same
+    steps. One in the middle ends both short, rank 1 on its interrupt and rank 0 on the cancellation; one
+    asked at the run's last point between steps, or in its last step, lets both run whole and ends both the
+    same way, though rank 1 closes before rank 0's thread hears of it; one the program's handler takes
+    without raising ends neither; and one a preemption notice meets leaves both preempted. No thread that
+    answers outlives its fit, nor any word of theirs at the coordination service, and the next fit of the
+    same pool runs whole."""
+    tokens = np.arange(65, dtype=np.uint16) % 64
+    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
+    reports = run_pool("interrupted_steps", tmp_path / "pool", 2, devices=1, tokens=train.train,
+                       seq_len=4, timeout=600, environment={"JAX_ENABLE_PREEMPTION_SERVICE": service},
+                       script=Path(__file__).with_name("bounded_validation_worker.py"))
+    assert [report["words"] for report in reports] == [[], []], reports
+    first, second = (report["fits"] for report in reports)
+    whole = max(first["whole"]["steps"], 4)
+    assert first.keys() == second.keys() and ("preempted" in first) == (service == "true")
+    for case, ended in first.items():
+        assert ended["steps"] == second[case]["steps"], (case, first, second)
+        assert not ended["answering"] and not second[case]["answering"], (case, first, second)
+        cut = case in ("middle", "preempted")
+        assert 3 <= ended["steps"] < whole if cut else ended["steps"] == whole, (case, first, second)
+    raised = {case: (ended["raised"], second[case]["raised"]) for case, ended in first.items()}
+    cancelled = ("PeerCancelled", "KeyboardInterrupt")
+    assert raised == {"middle": cancelled, "last": cancelled, "end": cancelled, "late": cancelled,
+                      "handled": (None, None),
+                      **({"preempted": ("Preempted", "Preempted")} if service == "true" else {}),
+                      "whole": (None, None)}, raised
+    assert (first["handled"]["handled"], second["handled"]["handled"]) == (0, 1)
+
+
+def test_a_pools_fit_closes_whole_on_an_interrupt_one_process_takes_as_it_closes(tmp_path):
+    """Two-process fits that return their best model, rank 1 alone interrupted inside an agreement of the
+    fit's close, its cleanup's, the best model's, or its end's once it has come to it: both read that
+    model and report, then both stop, rank 1 on its interrupt and rank 0 on the cancellation (row 21031:
+    replayed as the cleanup's vote ended, it took rank 1 past the best model's read, which rank 0 waited
+    in). A fit whose caller's last work of the state it returns fails on rank 0 alone, or is interrupted
+    there, ends on both alike, each on its own or on its peer's (row 21033's review: rank 1 waited at
+    the fit's end for a rank that had left it)."""
+    tokens = np.arange(65, dtype=np.uint16) % 64
+    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
+    first, second = run_pool("interrupted_close", tmp_path / "pool", 2, devices=1, tokens=train.train,
+                             held_tokens=train.train, seq_len=4, timeout=300,
+                             script=Path(__file__).with_name("bounded_validation_worker.py"))
+    for phase in ("fit cleanup", "best model", "training run"):
+        assert (first[phase]["stopped"], second[phase]["stopped"]) == (
+            "PeerCancelled", "KeyboardInterrupt"), (phase, first, second)
+    for ended, stopped in (("failed return", ("OSError", "PeerFailure")),
+                           ("cancelled return", ("KeyboardInterrupt", "PeerCancelled"))):
+        assert (first[ended]["stopped"], second[ended]["stopped"]) == stopped, (ended, first, second)
+
+
+def test_a_pool_on_the_examples_clock_stops_together_wherever_an_interrupt_lands_in_its_reads(tmp_path):
+    """A two-process fit on the examples clock, whose every read the pool agrees (`_fit.pooled_read`), an
+    interrupt landing on rank 1 at each place in their code, their agreement among them: each landing ends
+    the fit on both ranks together, rank 1 on its interrupt and rank 0 on the peer's; never one rank alone in
+    a read's agreement (the review of row 20864's head: landed before the read, rank 1 left while its peer
+    waited there)."""
+    # Documents for both ranks' shares: each reads its own of them.
+    tokens = np.arange(160, dtype=np.uint16) % 5
+    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64, eos_id=4)
+    reports = run_pool("swept_pooled_read", tmp_path / "pool", 2, devices=1, tokens=train.train,
+                       held_tokens=train.train, seq_len=4, timeout=900,
+                       script=Path(__file__).with_name("bounded_validation_worker.py"))
+    first, second = (report["swept"] for report in reports)
+    assert len(first) == len(second) > 2, reports
+    # Rank 0 hears rank 1's interrupt as the cancellation it is, in a read as at the fit's end, which no
+    # caller goes on past as a failure.
+    stopped = ("PeerCancelled", "KeyboardInterrupt")
+    together = (("fit", "fit"), stopped)
+    for landing, ended in enumerate(zip(first, second, strict=True)):
+        assert ended in together, (landing, ended, [report["raised"] for report in reports])
+    assert stopped in zip(first, second, strict=True), (first, second)
+    assert first[-1] == second[-1] == "fit"
+
+
 @pytest.mark.parametrize("mode, stop", [("interrupted_validation", "KeyboardInterrupt"),
                                         ("interrupted_early_validation", "KeyboardInterrupt"),
                                         ("unrestored_validation", "RuntimeError"),
@@ -254,10 +348,12 @@ def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survi
         # The rollback's injected failure rides the interrupt, the failure the run ends with, on every rank.
         assert all(report["noted"] for report in reports), reports
     if mode in ("halted_close_run", "interrupted_read_run", "agreed_read_run"):
-        # A direct scoring, which no trainer's outcome follows: rank 0 hears of rank 1's fatal close, or of
-        # its interrupted read, at the close every rank meets (row 17357), not only at the read, and its
-        # caller, going on past ordinary scoring failures, goes on past it on no rank (row 17461).
-        assert reports[0]["phase"] == "iterator cleanup", reports
+        # A direct scoring, which no trainer's outcome follows: rank 0 hears of rank 1's fatal close at the
+        # close every rank meets (row 17357), and of its interrupted read as the cancellation it is at the
+        # read, which it carries through the close, and its caller, going on past ordinary scoring failures,
+        # goes on past it on no rank (row 17461).
+        heard = "iterator cleanup" if mode == "halted_close_run" else "iterator next batch 0"
+        assert reports[0]["phase"] == heard, reports
         assert [report["went_on"] for report in reports] == [[], []], reports
 
 
@@ -456,7 +552,9 @@ def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_togethe
     each process asking over its states in its own order, so the second and third passes find one process's
     part held and the other's not: both fill together, each computing only the part it does not hold and
     keeping the one it holds, and each answers as a server keeping none does (rows 19871, 19896: a pool's
-    server kept none, then each process took its own fill length into the one call)."""
+    server kept none, then each process took its own fill length into the one call). A process of one request
+    warms and pads the pass its peer's second runs, and one keeping no part, its processes' passes unlike,
+    refuses them on both before either enters its own (row 21033's review)."""
     from reference_error import assert_rows_near
 
     reports = run_pool("served_kept_parts", tmp_path, 2, timeout=300,
@@ -464,8 +562,10 @@ def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_togethe
     # Each computes its own misses alone: its first state, then the second where its order meets it new.
     assert [report["computed"] for report in reports] == [[1, 1, 2], [1, 2, 2]], reports
     for report in reports:
-        for numbers, alone in zip(report["numbers"], report["alone"], strict=True):
+        for numbers, alone in (*zip(report["numbers"], report["alone"], strict=True),
+                               *report["uneven"]["whole"], *report["uneven"]["behind"]):
             assert_rows_near(np.asarray(numbers), np.asarray(alone), "kept", scaled=1e-5)
+        assert report["unlike"], report
 
 
 @pytest.mark.distributed
@@ -1800,8 +1900,8 @@ def test_the_front_door_answers_the_same_rows_on_a_pool(tmp_path):
         # Each request's rows split over every axis of its mesh but the sequence's and the stages'.
         assert report["image_axes"] == report["token_axes"] == [request_rows(report["mesh_axes"])]
         assert report["image_rows"] == report["rows"] == 3
-        assert set(report["rejected"]) == {"prompts", "guidance", "steps", "row_count",
-                                           "prepared", "prepared_rows", "request_kind", "budget"}
+        assert set(report["rejected"]) == {"prompts", "guidance", "steps", "row_count", "prepared",
+                                           "prepared_rows", "request_kind", "budget", "served"}
         assert "fsdp" in report["parameter_axes"]
     assert single["image_rows"] == single["rows"] == 6
     np.testing.assert_allclose(
@@ -2082,43 +2182,143 @@ def test_a_pools_release_whose_write_reads_home_ends_together_wherever_an_interr
     """A release two ranks publish together, its write reading home an array spanning both ranks' devices
     (`collective.read_home`), an interrupt landing on rank 1 at each point of the call, the read's preflight,
     its plan's vote, its gather and their agreements among them: each landing ends the call on both ranks
-    together, rank 1 on its interrupt and rank 0 on the peer's failure, the release unpublished; or lets
-    both publish it, rank 1 raising its interrupt past the publication (the review of row 20985's head: a
+    together, rank 1 on its interrupt and rank 0 on the peer's, the release unpublished, or whole where it
+    came past the commit; or lets both publish it, rank 1 raising its interrupt past the call's last
+    agreement, no failure of it left published to end the pool later (the review of row 20985's head: a
     landing in the read's vote or past it left rank 0 waiting in the vote or the gather)."""
     first, second = run_pool("swept_release", tmp_path / "pool", 2, devices=1, timeout=900,
                              script=INTERRUPTED)
     swept = list(zip(first["swept"], second["swept"], strict=True))
     assert len(swept) > 2, (first, second)
-    # Rank 0 hears rank 1's interrupt as the peer's failure of the round it lands in (`PeerFailure`), or of
-    # the outcome its read agrees (`PeerCancelled`).
-    stopped = (("PeerFailure", "KeyboardInterrupt"), ("PeerCancelled", "KeyboardInterrupt"))
-    together = (("published", "published"), ("published", "KeyboardInterrupt"), *stopped)
+    # Rank 0 hears rank 1's interrupt as the cancellation it is (`PeerCancelled`), whichever round tells it.
+    stopped = ("PeerCancelled", "KeyboardInterrupt")
+    together = (("published", "published"), ("published", "KeyboardInterrupt"), stopped)
     for landing, ended in enumerate(swept):
         assert ended in together, (landing, swept)
-        assert first["held"][landing] == (ended[0] == "published"), (landing, first)
-    assert set(stopped) & set(swept) and swept[-1] == ("published", "published"), swept
+        assert first["held"][landing] or ended == stopped, (landing, first)
+    unpublished = {ended for ended, held in zip(swept, first["held"], strict=True) if not held}
+    assert stopped in unpublished and swept[-1] == ("published", "published"), swept
+
+
+def ended_alike(first: list[str], second: list[str]) -> list[tuple[str, str]]:
+    """Each landing of an interrupt on rank 1 (`interrupt_sweep`), told as both ranks ended: on rank 1's
+    interrupt and rank 0's hearing it as the cancellation it is, or both having finished, rank 1 raising its
+    interrupt past its last agreement. Neither was left in a round the other never took, nor did rank 1 leave
+    a failure published of what both ended alike, which would end the pool later."""
+    stopped = ("PeerCancelled", "KeyboardInterrupt")
+    swept = list(zip(first, second, strict=True))
+    assert set(swept) <= {("done", "done"), ("done", "KeyboardInterrupt"), stopped}, swept
+    assert stopped in swept and swept[-1] == ("done", "done"), swept
+    return swept
+
+
+@pytest.mark.distributed
+def test_a_pools_host_read_of_a_run_ends_on_every_rank_or_on_none_wherever_an_interrupt_lands(tmp_path):
+    """A run read by two ranks as host arrays, whole, by one that keeps local steps too, and by its variables,
+    each through a store neither has opened, a frozen collection read after the step's own, an interrupt
+    landing on rank 1 at each point of the call (row 21033): each landing ends the read on both, or lets both
+    finish it (`ended_alike`), and one rank 1 came past the read's last collective with ends it on both (row
+    21033's review: raised as the call returned, on rank 1 alone, it left rank 0 to go on into the next
+    collective by itself). So does a failure of one rank's own between the two reads. Orbax ends each of
+    its restores at a barrier of every process, which the other rank entered alone."""
+    from stage_save_worker import held_state
+
+    from dew.batch import FROZEN
+    from dew.checkpoints import Checkpoints
+
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, held_state({FROZEN: {"layers_0": {"scale": jnp.arange(4.0)}}}))
+    first, second = run_pool("swept_reads", tmp_path / "pool", 2, devices=1, timeout=900, script=INTERRUPTED,
+                             run_dir=tmp_path / "run")
+    for name in ("restored", "tiered", "hosted"):
+        swept, owed = ended_alike(first[name], second[name]), second["owed"][name]
+        assert any(owed) and {ended for ended, late in zip(swept, owed, strict=True) if late} == {
+            ("PeerCancelled", "KeyboardInterrupt")}, (name, swept, owed)
+    assert (first["failed"], second["failed"]) == (["PeerFailure"] * 3, ["OSError"] * 3)
+
+
+@pytest.mark.distributed
+def test_ranks_apart_from_a_pools_first_restore_the_local_copy_one_of_them_lost(tmp_path):
+    """Two ranks of three, neither the pool's first, that share their agreements alone restore a local step
+    one of them lost its copy of: the other's, whichever that is, is found by its rank, read by it, and
+    handed to the one that lost it, the pool's first rank taking no part (the review of row 20864's head: a
+    rank's place among the two was read as its rank, so the one with no copy was asked for it)."""
+    apart, *pair = run_pool("apart_local", tmp_path / "pool", 3, devices=1, script=INTERRUPTED)
+    assert apart == {}
+    for rank, report in enumerate(pair, start=1):
+        assert report == {str(lost): {"head": [1.0, 2.0, 3.0, 4.0],
+                                      "from": f"/process{3 - lost} (a replica)" if rank == lost
+                                      else f"/process{rank}"} for lost in (1, 2)}, report
+
+
+@pytest.mark.distributed
+def test_what_a_pool_does_in_several_rounds_ends_on_every_rank_or_on_none_wherever_an_interrupt_lands(
+        tmp_path):
+    """Work two ranks do together in several agreements, an interrupt landing on rank 1 at each point between
+    them: a rollout's weights pushed through a shared directory, written there alone, and sent over an
+    emulated NCCL as both read them home, and a release staged into one by one rank and into a scratch one by
+    the other (rows 21032 and 21034). Each landing ends the call on both, or lets both finish it
+    (`ended_alike`). A push stopped as its weights are written asks no engine to load them."""
+    first, second = run_pool("swept_operations", tmp_path / "pool", 2, devices=1, timeout=900,
+                             script=INTERRUPTED)
+    for name in ("push", "written", "sent", "staged"):
+        ended_alike(first[name], second[name])
+    asked = dict(zip(first["push"], first["loaded"], strict=True))
+    assert not all(loaded for ended, loaded in zip(first["push"], first["loaded"], strict=True)
+                   if ended != "done"), asked
+    assert all(loaded for ended, loaded in zip(first["push"], first["loaded"], strict=True)
+               if ended == "done"), asked
+
+
+@pytest.mark.distributed
+def test_a_pooled_servers_run_ends_on_every_rank_or_on_none_wherever_an_interrupt_lands(tmp_path):
+    """Two ranks of three step servers over weights the two hold, one interrupted (row 21033's review): at
+    each point of a scoring server's run in turn, which ends on both or finishes on both (`ended_alike`), its
+    programs behind the server's until they end; as a server of generations settles its run's last call,
+    which one rank left alone; and between two of a rollout server's rounds, which left the other waiting.
+    One whose rank alone withdrew a request ends both before the other enters its pass alone. Each leaves
+    every request settled. A load of the next version interrupted anywhere leaves both serving one; a first
+    one that fails on one rank past its build is built again on both, and one that fails on one past the
+    change of its weights stops both."""
+    first, second, _ = run_pool("swept_servers", tmp_path / "pool", 3, devices=1, timeout=600,
+                                script=INTERRUPTED)
+    for name in ("scored", "reloaded", "loaded"):
+        ended_alike(first[name], second[name])
+    assert first["serving"] == second["serving"] and first["stopped"] == second["stopped"] == [True]
+    assert (first["built"], second["built"]) == (["PeerFailure", "done", 0, 1], ["OSError", "done", 0, 1])
+    assert (first["broken"], second["broken"]) == ("PeerFailure", "OSError")
+    for report, ended in ((first, "PeerCancelled"), (second, "KeyboardInterrupt")):
+        assert (report["uneven"], report["run"], report["rounds"]) == ("PoolDiffers", ended, ended), report
+        assert not any((*report["left"], *report["undrawn"], *report["lost"])), report
 
 
 @pytest.mark.distributed
 def test_an_interrupt_at_each_point_of_one_ranks_part_of_a_pools_read_leaves_no_peer_waiting(tmp_path):
     """An interrupt landing on one rank at each point of a read two ranks make together past each one's own
-    part (`_coordination.admitting`) ends the call on both: wherever it lands, either both join the read, the
-    interrupted rank raising once it has, or neither does, the peer hearing it at their agreement (row
+    part (`_coordination.admitting`) ends the call on both: wherever it lands, either both join the read or
+    neither does, and the peer hears it as the cancellation it is at an agreement of theirs, before the read
+    or past it (row
     20965's review: one landing as the rank agreed spent its word unsaid, one landing past it left the peer in
     the read alone, and one landing between a round's two barriers left the peer at the second). Where the
     peer's own part fails at the agreement the interrupt lands around, both end there, neither meeting the
-    other's failure again at the next."""
+    other's failure again at the next. One the interrupted rank comes past the read with ends the call on
+    both (row 21033's review: it was raised there alone, its peer going on)."""
     first, second = run_pool("admitted_read", tmp_path / "pool", 2, devices=1, script=INTERRUPTED)
     assert len(first["swept"]) == len(second["swept"]) > 2, (first, second)
     for landing, (peer, own, *joined) in enumerate(zip(first["swept"], second["swept"], first["joined"],
                                                        second["joined"], strict=True)):
         assert own in ("read", "KeyboardInterrupt"), (landing, second)
-        assert joined == [peer == "read"] * 2 and peer in ("read", "PeerFailure"), (landing, first, second)
-    assert set(first["failed"]) == {"OSError"}, first
+        assert joined[0] == joined[1] and peer in ("read", "PeerCancelled"), (landing, first, second)
+        assert joined[0] or peer == "PeerCancelled", (landing, first)
+        assert not second["owed"][landing] or (joined[0] and (peer, own) == (
+            "PeerCancelled", "KeyboardInterrupt")), (landing, first, second)
+    assert any(second["owed"]), second
+    # Where both fail at one agreement, the cancellation is what both end on.
+    assert set(first["failed"]) == {"OSError", "PeerCancelled"}, first
     assert set(second["failed"]) == {"PeerFailure", "KeyboardInterrupt"}, second
     assert not first["failed_joined"] and not second["failed_joined"]
     assert first["swept"][-1] == second["swept"][-1] == "read"
-    assert {"read", "PeerFailure"} <= set(first["swept"]), first
+    assert set(first["swept"]) == {"read", "PeerCancelled"}, first
 
 
 @pytest.mark.distributed

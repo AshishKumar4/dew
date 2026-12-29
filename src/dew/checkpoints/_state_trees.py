@@ -21,8 +21,8 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 from dew import _records
-from dew._coordination import interrupts_held
 from dew._devices import deviceless
+from dew._interrupts import interrupts_held
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
 from dew.distributed.held_rows import NO_TABLES, HeldRows, check_planes, table_groups
