@@ -46,13 +46,11 @@ class _Located:
     """Where a declared call's held rules answer from: its providers' `get_rule_at` handlers captured
     (`qwix.pallas.captured_rules`), which answer at any module whenever they are asked, and the module the
     call stood in (`root`, an identity of its tree holding none of it, `_Tree`; `path`), where a read its
-    rule makes in no module of its own is placed (`_here`); and the marked spans staged around the call
-    (`staged`, `dew.nn.derivatives.staging`), whose programs hold it."""
+    rule makes in no module of its own is placed (`_here`)."""
 
     captured: _Captured
     root: _Tree
     path: tuple[str, ...]
-    staged: tuple
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,12 +100,16 @@ def _here(token) -> tuple | None:
     (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
     (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
     in the module its rules were bound in (`entered`), or in none, is the call's own module's (`HeldRules`);
-    one in any other module is that module's own: a module the rule enters there (whose rule, read where
-    the rule is taken, no program holding the call shares: `dew.nn.derivatives.unshared`), a model it
-    applies afresh. None where none answers."""
+    one in any other module is that module's own: a model the rule applies afresh, and a module it enters
+    there, whose rule, read where the rule is taken, its transform's trace notes (`watched`). None where
+    none answers."""
     held = _rules_held(token)
     if held is None:
-        return None if token is None else _frame()
+        if token is None:
+            return None
+        frame = _frame()
+        _taken_here(frame)
+        return frame
     located = held.located
     if located is None:
         return None
@@ -118,9 +120,7 @@ def _here(token) -> tuple | None:
     if entered is not None and frame[0] is entered[0]:
         if frame[1] == entered[1]:
             return located.root, located.path
-        from dew.nn.derivatives import unshared
-
-        unshared(located.staged)
+        _taken_here(frame)
     return frame
 
 
@@ -131,6 +131,41 @@ def _frame() -> tuple | None:
 
     root = qwix_pallas.current_module_root()
     return None if root is None else (root, qwix_pallas.current_module_path())
+
+
+_WATCHED: contextvars.ContextVar[tuple[list, ...]] = _cache.untraced(
+    contextvars.ContextVar("dew_qwix_rules_watched", default=()))
+"""The notes of the transforms this thread is tracing (`watched`), innermost last."""
+
+
+@contextlib.contextmanager
+def watched() -> Iterator[list]:
+    """Within the block, a note (truthy once taken) of whether a rule was read in a module it runs in, as
+    that module's own (`_here`): a read Qwix's providers answer live there, or one a held binding answers
+    in a module entered within the one it was bound in. A transform traced within (a marked call's JVP,
+    linearization or transpose, `dew.nn.derivatives._framed`) that took one answers where it is taken."""
+    note: list = []
+    watching = _WATCHED.set((*_WATCHED.get(), note))
+    try:
+        yield note
+    finally:
+        _WATCHED.reset(watching)
+
+
+def _taken_here(frame: tuple | None) -> None:
+    """Note, for every transform being traced (`watched`), that a rule was read at `frame`'s module."""
+    if frame is not None:
+        for note in _WATCHED.get():
+            note.append(frame[1])
+
+
+def frame_key() -> Hashable:
+    """Where a transform traced now is taken, as a rule read in a module of its own answers by it
+    (`watched`): the current module's path and the providers' statement (`_stack`); None outside every
+    module, and where no code imported Qwix."""
+    if sys.modules.get("qwix") is None or (frame := _frame()) is None:
+        return None
+    return frame[1], _stack(interception_token())
 
 
 def _path(token) -> tuple | None:
@@ -169,8 +204,6 @@ def held_rules() -> HeldRules:
     statement = _facts.stated((rules, stack))
     if here is None:
         return HeldRules(statement, None, stack)
-    from dew.nn.derivatives import staging
-
     root, path = here
     outer = None if held is None else held.located
     if outer is None:
@@ -181,7 +214,7 @@ def held_rules() -> HeldRules:
         captured = outer.captured
     # A tree's own identity, never the tree: the call's held one where it stood in that.
     tree = root if isinstance(root, _Tree) else _Tree()
-    return HeldRules(statement, _Located(captured, tree, path, staging()), stack)
+    return HeldRules(statement, _Located(captured, tree, path), stack)
 
 
 def _scope() -> tuple:

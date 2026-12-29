@@ -1298,15 +1298,6 @@ class Same:
         return isinstance(other, Same) and other.value is self.value
 
 
-def dropped(cache: collections.OrderedDict[Hashable, Held], key: Hashable) -> None:
-    """`cache` (`holding`'s) holding nothing at `key`: neither the value made there nor any kept beside it
-    under other answers (`(key, answers)`), so the next reader makes it again."""
-    with _HOLDING:
-        for held in [held for held in cache if held == key or isinstance(held, tuple) and len(held) == 2
-                     and held[0] == key]:
-            del cache[held]
-
-
 def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: Hashable,
                    made: Callable[[], Value], held: int) -> Value:
     """`cache`'s value at `key`, made (`made()`) within a recording of the facts it reads (`recording`) where

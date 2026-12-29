@@ -33,6 +33,7 @@ import functools
 import inspect
 import logging
 import math
+import threading
 import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -41,6 +42,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util, util as jax_util
+from jax._src.interpreters import ad
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.api_util import resolve_kwargs
@@ -73,6 +75,41 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 programs.register_call(marked_call_p)
+
+
+def _framed(rule: Callable) -> Callable:
+    """`rule`, JAX's JVP, linearization or transpose of a marked call (`marked_call_p`'s, a call primitive's),
+    taking the call's body as JAX caches its transform: by the body (`call_jaxpr`), one trace for every
+    call of a held span. Where that trace read a rule in a module it runs in (`qwix_rules.watched`: a
+    pullback applied within a module entering one of its own), its transform answers where it is taken, so
+    it is made for each module it is taken in (`qwix_rules.frame_key`), over a body alike that JAX caches
+    apart; elsewhere one serves every call, as for any call primitive."""
+    from dew.nn import qwix_rules
+
+    framed: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    lock = threading.Lock()
+
+    def transformed(*args, call_jaxpr, **params):
+        with lock:
+            frames = framed.get(call_jaxpr)
+        if frames is None:
+            with qwix_rules.watched() as read:
+                made = rule(*args, call_jaxpr=call_jaxpr, **params)
+            with lock:
+                framed[call_jaxpr] = {qwix_rules.frame_key(): call_jaxpr} if read else {}
+            return made
+        if not frames:
+            return rule(*args, call_jaxpr=call_jaxpr, **params)
+        key = qwix_rules.frame_key()
+        with lock:
+            body = frames.get(key) or frames.setdefault(key, call_jaxpr.replace())
+        return rule(*args, call_jaxpr=body, **params)
+
+    return transformed
+
+
+for _rules in (ad.primitive_jvps, ad.primitive_linearizations, ad.fancy_transposes):
+    _rules[marked_call_p] = _framed(_rules[marked_call_p])
 
 __all__ = [
     "Realization",
@@ -1261,15 +1298,10 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
     fresh: dict[str, _HeldSpan] = {}
 
     def made() -> _HeldSpan | None:
-        staged = _STAGING.set((*_STAGING.get(), key))
-        try:
-            closed, record = recorded(trace)
-        finally:
-            _STAGING.reset(staged)
+        closed, record = recorded(trace)
         fresh["traced"] = _HeldSpan(closed, returned["structure"], returned["zeros"], record)
-        # A program that may not be held is kept as none (`_holdable`), so no later call takes it, and one
-        # whose call's rule is read in a module only where it is taken (`unshared`).
-        if _holdable(closed) and key not in _UNSHARED:
+        # A program that may not be held is kept as none (`_holdable`), so no later call takes it.
+        if _holdable(closed):
             # The pullbacks its outputs hold, which every call taking it holds alike (`_HELD_PULLBACKS`).
             _HELD_PULLBACKS.update(_pullbacks(returned["structure"]))
             return fresh["traced"]
@@ -1285,31 +1317,6 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         taken = fresh["traced"]
     taken.record.replay()
     return taken.closed, taken.structure, taken.zeros
-
-
-_STAGING: contextvars.ContextVar[tuple[Hashable, ...]] = _cache.untraced(
-    contextvars.ContextVar("dew_spans_staging", default=()))
-"""The keys of the marked spans whose programs this thread is tracing (`_traced_span`), innermost last."""
-
-_UNSHARED: set[Hashable] = set()
-"""The keys of marked spans no call shares (`unshared`): each traced at its own call, held as none."""
-
-
-def staging() -> tuple[Hashable, ...]:
-    """The keys of the marked spans whose programs this thread is tracing, which a value made now is part of
-    (a declared call's held rules, `dew.nn.qwix_rules.held_rules`)."""
-    return _STAGING.get()
-
-
-def unshared(keys: Sequence[Hashable]) -> None:
-    """No later call takes the programs of the marked spans `keys` names: a declared call within them read
-    its rule in a module only where it is taken (a pullback applied within its caller's module entering one
-    of its own, `dew.nn.qwix_rules._here`), which the program, held from its first call and its derivative
-    traced once with it (JAX's caches of its linearization and transpose), would answer alike everywhere.
-    Each is traced at every call from now on, held as none (`_traced_span`)."""
-    for key in keys:
-        _UNSHARED.add(key)
-        _cache.dropped(_SPANS.held, key)
 
 
 def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hashable | None:

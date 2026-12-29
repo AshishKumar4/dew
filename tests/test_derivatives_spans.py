@@ -348,13 +348,9 @@ def test_a_pullback_applied_in_its_callers_module_reads_a_helpers_suspended_rule
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
-def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_called_it():
-    """One marked span over a declared derivative whose backward enters a helper of the module its pullback
-    is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
-    `right/helper`: neither sibling's call answers a rule, but the left's pullback reads the rule at its
-    own helper, `left/helper`, which no program holding the call may share (`dew.nn.derivatives.unshared`),
-    so `right` takes a program of its own, whose pullback reads it at `right/helper`."""
-    qwix = pytest.importorskip("qwix")
+def _helped_span():
+    """A marked span over a declared derivative whose backward enters a helper (`helper`) of the module its
+    pullback is applied in, which scales the cotangent as `_scaled` does where it runs."""
     from flax import linen as nn
 
     from dew.nn import derivatives
@@ -365,9 +361,21 @@ def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_c
         def __call__(self, x):
             return _scaled(x)
 
-    span = derivatives.marked(Algebra(), derivatives.declared_derivative(
+    return derivatives.marked(Algebra(), derivatives.declared_derivative(
         Protected(), _scaled, lambda x: (_scaled(x), None),
         lambda saved, cotangent: (Helper(name="helper")(cotangent),)))
+
+
+def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_called_it():
+    """One marked span over a declared derivative whose backward enters a helper of the module its pullback
+    is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
+    `right/helper`: neither sibling's call answers a rule, so both take one program, but its pullback, which
+    reads the rule at a helper of the module it is applied in, is transposed for each module it is applied in
+    (`dew.nn.derivatives._framed`): the left's reads `left/helper`, the right's `right/helper`."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    span = _helped_span()
 
     class Sibling(nn.Module):
         @nn.compact
@@ -384,6 +392,44 @@ def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_c
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     (left, left_slope), (right, right_slope) = model.apply({}, jnp.ones((4,), jnp.float32))
     for each, scale in ((left, 2.0), (left_slope, 2.0), (right, 2.0), (right_slope, 3.0)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+
+
+def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_each_ones_helper():
+    """A parent takes both siblings' pullbacks of one held marked span over a declared derivative first, then
+    applies each through a module of its own, `first` and `second`, whose helper the backward enters, under
+    a rule matching only `second/helper`: the span's one program and JAX's one linearization of it serve
+    both, but its transpose read a rule in a module it entered, so it is made for each module it is applied
+    in (`dew.nn.derivatives._framed`): the first applies none, the second int8."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    span = _helped_span()
+    pulled = []
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(span, x)
+            pulled.append(pull)
+            return out
+
+    class Apply(nn.Module):
+        @nn.compact
+        def __call__(self, pull, cotangent):
+            return pull(cotangent)[0]
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            left, right = Sibling(name="left")(x), Sibling(name="right")(x)
+            ones = jnp.ones_like(left)
+            return left, right, Apply(name="first")(pulled[0], ones), Apply(name="second")(pulled[1], ones)
+
+    rule = qwix.QtRule(module_path="second/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    outputs = model.apply({}, jnp.ones((4,), jnp.float32))
+    for each, scale in zip(outputs, (2.0, 2.0, 2.0, 3.0), strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
