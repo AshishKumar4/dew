@@ -290,11 +290,13 @@ def judged_from_records(test: str) -> bool:
     manifest of `test`, a site it reached judges its own units (`map_judge.sharded`), or its body decides a
     site's verdict itself (`map_judge.judged_in_its_body`: a failure it expects)."""
     sites = manifests(test)
-    if sites is None or any(verdict is None for _, verdict in sites):
+    if sites is None:
         return False
-    verdicts = dict(sites)
+    verdicts = {label: verdict for label, verdict in sites if verdict is not None}
+    if len(verdicts) < len(sites):
+        return False
     deferred = {verdict.defers_to for verdict in verdicts.values()}
-    for label, verdict in sites:
+    for label, verdict in verdicts.items():
         if label in deferred:
             continue
         try:
