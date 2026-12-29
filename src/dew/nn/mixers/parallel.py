@@ -18,6 +18,7 @@ from dew.nn.flops import counted_flops, parameter_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
 from dew.nn.kv_cache import CacheSpec, cache_of
 from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
+from dew.nn.pass_rules import in_branch
 from dew.nn.precision import scaled
 from dew.nn.protocols import (
     ProjectionGroup,
@@ -136,7 +137,8 @@ class ParallelMixers(nn.Module):
                 **({'prediction_phase': prediction_phase} if phased and prediction_phase != 'ordinary'
                    else {}),
                 **({'routes': parts[name]} if name in parts else {})}
-            output = scaled(mixer(scaled(x, into), call, **options), out)
+            branch = functools.partial(mixer, scaled(x, into), call, **options)
+            output = scaled(in_branch(call.kv_store, name, branch), out)
             total = output if total is None else total + output
         return total
 

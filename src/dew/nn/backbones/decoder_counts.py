@@ -43,13 +43,14 @@ def trained_flops(decoder: CausalTransformer, lengths) -> float:
 
 
 def read_flops(model, lengths, evaluations: int, features: int | None = None, *, trained=False,
-               streams: int = 1, token_time: bool = False) -> float:
+               streams: int = 1, own_time: bool = False) -> float:
     """`evaluations` later evaluations' residual reads (`pass_rules.ResidualReads`) of a looped `model` (a
     decoder, a DiT, a U-Net's middle stage): each layer's scores of its sources against its query, a
     `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
     (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Each of the block's
-    `streams` residual streams reads alike (`block_streams`); a write controller's tables a token's own
-    time apart (`token_time`, a packed refinement's) at every row. Zero for any other loop."""
+    `streams` residual streams reads alike (`block_streams`); a write controller's tables at every row where
+    each row or token reads at a time of its own (`own_time`, a refinement term's query), else one mixture of
+    them, the time the call shares (a pass's, a teacher's continuation's). Zero for any other loop."""
     loop, reads = model.loop, residual_reads(model.loop)
     if reads is None or evaluations < 1:
         return 0.0
@@ -76,8 +77,8 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     write_flops = 0.0
     if reads.write_control:
         # Each site's controller contracts its knots' tables a token apart: a pass's or a scalar time's one
-        # mixture of them, a token's own time every row of them (`weighed_rows`).
-        knots = reads.read_at.rows if token_time else 1
+        # mixture of them, a row's or a token's own time every row of them (`weighed_rows`).
+        knots = reads.read_at.rows if own_time else 1
         for site in write_sites(model, span):
             gate_r = write_gate_rank(site.heads, site.width)
             total_dim = site.heads * site.width
@@ -127,13 +128,14 @@ def stack_exits(decoder: CausalTransformer) -> int:
     return 1 + int(loop.exit_gate) + loop.exiting_passes * (1 + int(gates_block))
 
 
-def refined_flops(decoder: CausalTransformer, lengths, *, token_time: bool = False) -> float:
+def refined_flops(decoder: CausalTransformer, lengths, *, own_time: bool = False) -> float:
     """One later evaluation of a residual-read loop's block (`CausalTransformer.refined`): its layers' work
-    and their reads', the prelude and the coda none of it, its time a token's own where `token_time`."""
+    and their reads', the prelude and the coda none of it, its time a row's or a token's own where
+    `own_time`."""
     assert decoder.loop is not None
     first, end = decoder.loop.span(decoder.num_layers)
     return (sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end])
-            + read_flops(decoder, lengths, 1, streams=block_streams(decoder), token_time=token_time)
+            + read_flops(decoder, lengths, 1, streams=block_streams(decoder), own_time=own_time)
             + _router_changes(decoder, lengths) + differential_flops(decoder, lengths))
 
 

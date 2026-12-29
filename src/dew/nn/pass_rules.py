@@ -754,9 +754,10 @@ class WriteSlot:
     records each site's raw pre-output context unchanged; a site's prior `[B, S, H, d_h]` on later passes
     applies zero-init retrofit DeltaLoop directional erasure, rank-16 SiLU channel gating, and
     scale-anchored RMS stabilization. Each site's attention leaves its carried context in `written`, its
-    place's, which the layer's write is. Its `names` and `eps` are static, as `control_attention_write`'s
-    program takes them, wherever the slot is traced (a remat rung's operands, which hold the store it rides
-    in)."""
+    place's, which the layer's write is. `branch` is the path of the branch the call runs in below the
+    layer's mixer (`in_branch`), which names the site an attention there writes. Its `names`, `branch` and
+    `eps` are static, as `control_attention_write`'s program takes them, wherever the slot is traced (a
+    remat rung's operands, which hold the store it rides in)."""
 
     prior: tuple[jax.Array, ...] | None
     tables: tuple[WriteTables, ...] | None
@@ -764,10 +765,32 @@ class WriteSlot:
     names: tuple[str | None, ...] = struct.field(pytree_node=False, default=(None,))
     written: tuple[jax.Array | None, ...] = ()
     eps: float = struct.field(pytree_node=False, default=1e-6)
+    branch: tuple[str, ...] = struct.field(pytree_node=False, default=())
 
-    def site(self, name: str | None) -> int:
-        """The place of the site its attention `name`s (a branch's module name; any for a layer of one)."""
-        return 0 if self.names == (None,) else self.names.index(name)
+    @property
+    def site(self) -> int:
+        """The place of the site the call's attention writes: its branch's path (`site_name`; any for a
+        layer of one)."""
+        return 0 if self.names == (None,) else self.names.index(site_name(self.branch))
+
+
+def site_name(path: Sequence[str]) -> str:
+    """A write site's name: its attention's branch path below its layer's mixer, each branch below the one
+    holding it (`WriteSite.name`), as a parallel layer names its routed sites (`routed_children`)."""
+    return "/".join(path)
+
+
+def in_branch[Out](store: dict | None, branch: str, run: Callable[[], Out]) -> Out:
+    """`run()`, a parallel layer's `branch` called over the layer's `store`: the write slot it carries
+    (`WRITE_CONTROL_KEY`) placed in the branch for the call (`WriteSlot.branch`), so an attention there
+    writes the site its path names, and back at the layer's place after it."""
+    slot = None if store is None else store.get(WRITE_CONTROL_KEY)
+    if slot is None:
+        return run()
+    store[WRITE_CONTROL_KEY] = dataclasses.replace(slot, branch=(*slot.branch, branch))
+    out = run()
+    store[WRITE_CONTROL_KEY] = dataclasses.replace(store[WRITE_CONTROL_KEY], branch=slot.branch)
+    return out
 
 
 def flatten_periodic_writes(stacked: tuple[jax.Array, ...], repeats: int) -> tuple[jax.Array, ...]:
@@ -894,17 +917,16 @@ class WriteController(nn.Module):
                  weights: RowWeights) -> tuple[jax.Array, jax.Array]:
         slot = WriteSlot(None if prior is None else (prior,), (self.read_parameters(),), weights,
                          eps=self.norm_eps)
-        out, _ = control_attention_write(context, slot, None)
+        out, _ = control_attention_write(context, slot)
         # The site's write is its controlled context (`control_attention_write`).
         return out, out
 
 
-def control_attention_write(context: jax.Array, slot: WriteSlot, name: str | None
-                            ) -> tuple[jax.Array, WriteSlot]:
-    """Apply `slot`'s DeltaLoop pre-output write control to `context` `[B, S, H, d_h]` at the site its
-    attention `name`s (`WriteSlot.site`), returning the controlled context and the slot with it carried as
+def control_attention_write(context: jax.Array, slot: WriteSlot) -> tuple[jax.Array, WriteSlot]:
+    """Apply `slot`'s DeltaLoop pre-output write control to `context` `[B, S, H, d_h]` at the site the call's
+    attention writes (`WriteSlot.site`), returning the controlled context and the slot with it carried as
     that site's write (`WriteSlot.written`)."""
-    at = slot.site(name)
+    at = slot.site
     if slot.prior is None:
         out = context
     else:
@@ -999,9 +1021,9 @@ class BranchedMixer(Protocol):
 
 
 class WriteSite(NamedTuple):
-    """An attention a loop's write control steers (`WriteController`): its `layer`, its module's `name` where
-    its layer's mixer holds more than one such site (a parallel layer's branches), None where it holds one,
-    and its heads and their width before its output projection."""
+    """An attention a loop's write control steers (`WriteController`): its `layer`, its `name` where its
+    layer's mixer holds more than one such site (`site_name`, its branch path below the mixer), None where it
+    holds one, and its heads and their width before its output projection."""
 
     layer: int
     name: str | None
@@ -1010,17 +1032,20 @@ class WriteSite(NamedTuple):
 
     @property
     def controller(self) -> str:
-        """Its controller's module name: its layer's alone for a layer of one site (`WRITE_SITES`)."""
-        return f'{WRITE_SITES}{self.layer}' + ('' if self.name is None else f'_{self.name}')
+        """Its controller's module name: its layer's alone for a layer of one site (`WRITE_SITES`), else its
+        layer's and its branch path's, each branch's name in turn."""
+        return f'{WRITE_SITES}{self.layer}' + ('' if self.name is None else f'_{self.name.replace("/", "_")}')
 
 
-def _write_leaves(mixer: nn.Module) -> list[tuple[str | None, tuple[int, int]]]:
-    """The attentions write control reads at a layer's `mixer`, each its module's name and its heads and
-    width: its own (`WriteControlled`), or each branch's that holds one (`BranchedMixer`)."""
+def _write_leaves(mixer: nn.Module) -> list[tuple[tuple[str, ...], tuple[int, int]]]:
+    """The attentions write control reads at a layer's `mixer`, each its branch path below the mixer and its
+    heads and width: its own (`WriteControlled`, the empty path), or each branch's that holds one, below the
+    branch's name (`BranchedMixer`), a branch of branches' each below both."""
     if isinstance(mixer, WriteControlled):
-        return [(mixer.name, mixer.write_control_shape)]
+        return [((), mixer.write_control_shape)]
     if isinstance(mixer, BranchedMixer):
-        return [leaf for branch in mixer.branch_mixers() for leaf in _write_leaves(branch)]
+        return [((branch.name, *path), shape) for branch in mixer.branch_mixers()
+                for path, shape in _write_leaves(branch)]
     return []
 
 
@@ -1042,7 +1067,8 @@ def write_sites(model: nn.Module, span: tuple[int, int]) -> tuple[WriteSite, ...
     sites = []
     for layer, mixer in zip(range(*span), model.mixers_in(span), strict=True):
         leaves = _write_leaves(mixer)
-        sites += [WriteSite(layer, None if len(leaves) == 1 else name, *shape) for name, shape in leaves]
+        sites += [WriteSite(layer, None if len(leaves) == 1 else site_name(path), *shape)
+                  for path, shape in leaves]
     return tuple(sites)
 
 

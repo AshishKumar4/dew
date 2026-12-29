@@ -1703,10 +1703,10 @@ class CausalTransformer(LinearProducts):
                        attention_metadata=attention_metadata, per_layer_input=ple)
 
     @nn.nowrap
-    def refined_flops(self, lengths, *, token_time: bool = False) -> float:
+    def refined_flops(self, lengths, *, own_time: bool = False) -> float:
         """One `refined` query's work: the block's layers' and their reads' (`decoder_counts.refined_flops`),
-        its time a token's own where `token_time` (a packed example's `tau`)."""
-        return decoder_counts.refined_flops(self, lengths, token_time=token_time)
+        its time a row's or a token's own where `own_time` (a refinement term's drawn `tau`)."""
+        return decoder_counts.refined_flops(self, lengths, own_time=own_time)
 
     def exit_states(self, x):
         """The stack's residual `x` as it leaves for the head and the exit gate: hyper-connections' streams
