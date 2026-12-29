@@ -131,7 +131,8 @@ def _arrays(shape) -> list[str]:
 def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     """A compiled program's launches of Rime's GEMMs that do more than their product, by the whole name JAX
     traced each under, its module's path in it, below the function compiled (`jit(...)`, which a program's
-    wrapper names), and by the arrays each reads, in no order, and writes, by their types
+    wrapper names), without the scope of the composite each was planned as (`instrumentation.traced_site`),
+    and by the arrays each reads, in no order, and writes, by their types
     (`bf16 bf16 s32 s32 -> f32`). One does more where its plan says it computes more (Rime's
     `describe_custom_call_attributes`), or where it reads an integer array beside a grouped product's
     offsets: its rows through a combine's table, which no plan says yet (row 21180; row 21170: a mixture's
@@ -144,6 +145,7 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     import rime
 
     from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import traced_site
 
     found: dict[str, Counter[str]] = {}
     for module in hlo.compiled_modules(program):
@@ -156,7 +158,8 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
             fused = rime.describe_custom_call_attributes(config["attributes"])["fused"]
             read = sorted(each for operand in op.operands for each in arrays[op.computation, operand])
             if fused or (fused is not None and read.count("s32") > 1):
-                launches = found.setdefault(op.proto.metadata.op_name.partition("/")[2], Counter())
+                site = traced_site(op.proto.metadata.op_name).partition("/")[2]
+                launches = found.setdefault(site, Counter())
                 launches[f"{' '.join(read)} -> {' '.join(written)}"] += 1
     return found
 

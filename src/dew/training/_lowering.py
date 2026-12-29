@@ -30,7 +30,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 import jax
 
@@ -40,8 +40,12 @@ from dew._interrupts import interrupts_held, interrupts_let
 from dew._records import JSON, listed, record as read_record
 from dew.nn.kernels import generation, refusals, targets
 from dew.nn.kernels.generation import Route
-from dew.nn.kernels.lowered import KernelCall, kernel_launches
-from dew.telemetry.instrumentation import sizes
+from dew.nn.kernels.lowered import KernelCall, compiled_launches, kernel_launches
+from dew.telemetry.instrumentation import Launched, launching, sizes
+
+if TYPE_CHECKING:
+    from dew._coordination import Produced
+    from dew.training.planning import Planned
 
 _log = logging.getLogger(__name__)
 
@@ -49,28 +53,35 @@ _log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class KernelReport:
     """Which kernels a step runs: each dispatch's decision over the step's trace (`routes`: its choice,
-    kernel, the kernel it preferred and why that refused, its site; `generation.routes`) beside the
-    launches its lowered program makes (`calls`, `kernel_launches`: how many of each kernel, its config and
-    the FLOPs it states). The run log, the run record (`StepCompiled.kernels`, through `Planned`'s) and
-    the lowering tool (`Lowered.kernels`, tools/kernel_picks.py) read this one report, and the FLOP count
-    sizes each call as its `unsized` does (`instrumentation.sizes`)."""
+    kernel, the kernel it preferred and why that refused, its site; `generation.routes`) beside its program's
+    kernel calls (`calls`: how many of each kernel, its config and the FLOPs it states). A lowering's calls
+    are candidates (`kernel_launches`): a Rime composite among them is the launch its trace planned, which
+    XLA's Rime pass may still leave to XLA after partitioning (a cuBLAS GEMM in its place); a compiled
+    program's are its launches (`launched`, `realized`), each tagged with the composite it was planned as.
+    The run log, the run record (`StepCompiled.plan`'s candidates, `StepLaunched`'s launches) and the
+    lowering tool (`Lowered.kernels`, tools/kernel_picks.py) read this one report, and the FLOP count sizes
+    each call as its `unsized` does (`instrumentation.sizes`)."""
 
     routes: tuple[Route, ...]
     calls: tuple[tuple[KernelCall, float], ...]
-    """Each kernel call the lowered program makes, once, with the times it runs (`kernel_launches`)."""
+    """Each kernel call the program makes, once, with the times it runs (`kernel_launches`,
+    `lowered.compiled_launches`)."""
+    launched: bool = False
+    """Whether `calls` are a compiled program's launches, or its lowering's candidates."""
 
     def record(self) -> KernelRecord:
-        """Its JSON: each distinct route with its count, each kernel's launches, configs, stated FLOPs
-        (None where any of its launches states none) and `padded`, the share of its launches' tile grids
-        their tails pad, over its calls (`refusals.Launch.padded`; None where any states none), and
-        `unsized`, the launches whose work the FLOP count cannot size (`instrumentation.sizes`); a count
-        a loop of no static trip count leaves unknown is None, as the FLOP count's is."""
+        """Its JSON: each distinct route with its count, and its calls (`launches` where `launched`, else
+        `candidates`), each kernel's by the composite it was planned as (`planned`), with its calls, configs,
+        stated FLOPs (None where any of its calls states none) and `padded`, the share of its launches' tile
+        grids their tails pad, over its calls (`refusals.Launch.padded`; None where any states none), and
+        `unsized`, the calls whose work the FLOP count cannot size (`instrumentation.sizes`); a count a loop
+        of no static trip count leaves unknown is None, as the FLOP count's is."""
         routes = Counter(self.routes)
-        launches: dict[tuple[str, str], dict] = {}
+        launches: dict[tuple[str, str, str], dict] = {}
         for call, runs in self.calls:
-            entry = launches.setdefault((call.kind or "", call.name), {
-                "kind": call.kind, "name": call.name, "calls": 0.0, "configs": [], "flops": 0.0,
-                "padded": 0.0})
+            entry = launches.setdefault((call.kind or "", call.name, call.planned or ""), {
+                "kind": call.kind, "name": call.name, "planned": call.planned, "calls": 0.0, "configs": [],
+                "flops": 0.0, "padded": 0.0})
             entry["calls"] += runs
             if call.config not in entry["configs"]:
                 entry["configs"].append(call.config)
@@ -94,7 +105,7 @@ class KernelReport:
 
         return {"routes": [{**asdict(route), "count": count}
                            for route, count in sorted(routes.items(), key=order)],
-                "launches": [launches[key] for key in sorted(launches)],
+                (LAUNCHES if self.launched else CANDIDATES): [launches[key] for key in sorted(launches)],
                 "unsized": _known(sum(runs for call, runs in self.calls
                                       if not sizes(call.kind, call.flops)))}
 
@@ -104,20 +115,30 @@ class KernelReport:
 
 
 KernelRecord = dict[str, JSON]
-"""A lowered program's kernels as a run records them (`KernelReport.record`): `routes`, each distinct route
-with its count; `launches`, each kernel's launches; `unsized`, the launches the FLOP count cannot size."""
+"""A program's kernels as a run records them (`KernelReport.record`): `routes`, each distinct route with its
+count; `launches` (a compiled program's) or `candidates` (a lowering's), each kernel's calls; `unsized`, the
+calls the FLOP count cannot size."""
+
+LAUNCHES, CANDIDATES = "launches", "candidates"
+"""A record's calls (`KernelReport.record`): a compiled program's launches, or a lowering's candidates."""
 
 
 def kernel_summary(record: KernelRecord) -> str:
     """One line of a program's kernels from its record (`KernelReport.record`), as the run log and a
-    profile's report print it: each kernel's launches, and the dispatches off their preferred kernel."""
+    profile's report print it: each kernel's launches (or a lowering's candidates), the Rime composites a
+    kernel of another ran in Rime's place, and the dispatches off their preferred kernel."""
+    named = LAUNCHES if LAUNCHES in record else CANDIDATES
     entries, routes = (listed(record[name], name, read=read_record, what=f"kernel {name}")
-                       for name in ("launches", "routes"))
+                       for name in (named, "routes"))
     launches = ", ".join(f"{entry['name']} x{'?' if entry['calls'] is None else entry['calls']}"
                          for entry in entries)
+    elsewhere = sorted({f"{entry['planned']} by {entry['name']}" for entry in entries
+                        if entry.get("planned") and entry["kind"] != "rime"})
     off = sorted({f"{route['choice']}: {route['kernel']} not {route['preferred']}"
                   for route in routes if route["kernel"] != route["preferred"]})
-    return f"kernels: {launches or 'none'}" + (f"; off their preferred: {'; '.join(off)}" if off else "")
+    return (f"{'kernels' if named == LAUNCHES else 'kernel candidates'}: {launches or 'none'}"
+            + (f"; planned on Rime, run by another: {'; '.join(elsewhere)}" if elsewhere else "")
+            + (f"; off their preferred: {'; '.join(off)}" if off else ""))
 
 
 def _known(count: float) -> int | None:
@@ -133,6 +154,46 @@ def kernel_report(routes, *lowered: jax.stages.Lowered) -> KernelReport:
     the program (`planning.Planned.released`)."""
     return KernelReport(tuple(routes), tuple((replace(call, ir=b""), runs) for program in lowered
                                              for call, runs in kernel_launches(program)))
+
+
+def launched_report(routes, *launched: Sequence[Launched]) -> KernelReport:
+    """The `KernelReport` of a step whose trace reported `routes` and whose compiled programs launch
+    `launched`, each program's (`instrumentation.launched_calls`): what it runs, each call tagged with the
+    Rime composite it was planned as (`lowered.compiled_launches`)."""
+    return KernelReport(tuple(routes), tuple(call for each in launched for call in compiled_launches(each)),
+                        launched=True)
+
+
+def realized(report: KernelReport, *compiled: jax.stages.Compiled) -> KernelReport:
+    """`report`'s routes beside what `compiled`, the programs its step lowered, launch once compiled
+    (`launched_report`), each read by its FLOP count's own read of its module (`instrumentation.launching`),
+    waited for: a lowering's Rime candidate run by another kernel shows as what ran it."""
+    return launched_report(report.routes, *(launching(each).result() for each in compiled))
+
+
+class LaunchedStep(NamedTuple):
+    """A compiled step's routes and its launches as its FLOP count's read gives them (`launched_step`)."""
+
+    routes: tuple[Route, ...]
+    launches: Produced[tuple[Launched, ...]]
+
+    def report(self) -> KernelReport:
+        """Its `KernelReport` (`launched_report`), its launches waited for."""
+        return launched_report(self.routes, self.launches.result())
+
+
+def launched_step(planned: Planned | None, executable: jax.stages.Compiled) -> LaunchedStep:
+    """What `executable`, a run's step, launches (`instrumentation.launching`: its FLOP count's read, begun
+    here where its plan's count is not, never on this thread), beside its plan's routes (none for a host
+    step's, which plans none), logged once read."""
+    routes = () if planned is None else planned.candidate.kernels.routes
+    launched = LaunchedStep(routes, launching(executable))
+    launched.launches.add_done_callback(lambda read: _logged(launched) if read.exception() is None else None)
+    return launched
+
+
+def _logged(launched: LaunchedStep) -> None:
+    _log.info("the step's %s", launched.report().summary())
 
 
 def routed[Made, *Arguments](lower: Callable[[*Arguments], Made], *arguments: *Arguments
@@ -236,8 +297,9 @@ class Lowered(SystemExit):
     and no traceback, the step's kernels logged (`dew lower` target:check's dry run). `programs` are the
     step's programs, each lowered with its name: a device step's one, a host step's each (the CPU's and the
     accelerator's, `dew.training.compiler.HostRun`, as its steady steps call them); `kernels` is their
-    kernel report (`KernelReport`: the dispatches' routes and the lowered launches); `options` the XLA options
-    a device step's plan compiles it under at its base rung, a compile's limit aside, under which its
+    kernel report (`KernelReport`: the dispatches' routes and the lowering's candidates, which no compile here
+    realizes); `options` the XLA options a device step's plan compiles it under at its base rung, a
+    compile's limit aside, under which its
     program is the step compiled ahead's (`dew.training.ahead.AheadOfTime.program`). A step for devices
     this host is not compiles ahead (`dew.training.ahead`).
     """

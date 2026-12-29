@@ -455,8 +455,10 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         # Its results' own operation states them, the composite alone: a scope would state them on every
         # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
         # A launch its call chose stays Rime's within a forced-XLA call around it (`xla_passthrough`): its
-        # mark stated off, which a nested call's lowering keeps over the marked call's.
-        with set_xla_metadata(**{NO_FUSION: "0"}):
+        # mark stated off, which a nested call's lowering keeps over the marked call's. Traced in a scope of
+        # its name, its decomposition's operations among it: the traced name XLA keeps on whatever runs it
+        # after partitioning, Rime's launch or what Rime leaves it to (`instrumentation.RIME_COMPOSITES`).
+        with set_xla_metadata(**{NO_FUSION: "0"}), jax.named_scope(name):
             made = composite(*operands, **clean)
         if not stated:
             return made

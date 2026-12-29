@@ -310,10 +310,10 @@ class ProfileReport:
     missing), whose surviving kernels no full-window figure may be read from (`device` says why). The
     window holds no checkpoint, validation or log read but its own, so their time is outside every
     figure here.
-    `kernels` is the step's chosen kernels as its plan recorded them (`StepCompiled`'s plan, its
-    `KernelReport.record`: each dispatch's route and each kernel's launches), None where its record holds
-    none; `losses` the three largest shares of a step its analytic work did not take (`step_losses`),
-    largest first.
+    `kernels` is the step's kernels as its run recorded them (`KernelReport.record`: each dispatch's route
+    and each kernel's launches, `StepLaunched`'s, or where the run's end recorded none, its plan's candidates,
+    `StepCompiled`'s), None where its records hold none; `losses` the three largest shares of a step its
+    analytic work did not take (`step_losses`), largest first.
     `directory` is the profile's, its `report.json` beside the run."""
 
     directory: str
@@ -379,7 +379,10 @@ class ProfileReport:
         ran = [entry["value"] for entry in compiled
                if program is not None and entry["value"].get("signature") == program]
         plan = ran[-1].get("plan") if ran else None
-        kernels = plan.get("kernels") if isinstance(plan, dict) else None
+        # What it launched where the run's end recorded it (`StepLaunched`), else its plan's candidates.
+        launched = [entry["value"]["kernels"] for entry in entries
+                    if entry["type"] == "StepLaunched" and entry["value"]["signature"] == program]
+        kernels = launched[-1] if launched else plan.get("kernels") if isinstance(plan, dict) else None
         manifest = json.loads((capture / "manifest.json").read_text())
         reasons = manifest.get("capture_reasons") or []
         planes = {} if reasons else device_events(capture)[0]

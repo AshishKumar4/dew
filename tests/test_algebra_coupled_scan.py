@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra import SATURATION, scan
+from dew.algebra import scan
 from dew.nn.kernels.recurrence_coupled import declaration
 
 TOKENS, STATE, WIDTH, CHUNK = 96, 16, 8, 32
@@ -39,7 +39,7 @@ def draws(packed: bool):
 def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():
     """A float32 pair replayed and differentiated over float64 tokens carries the pair in float64."""
     with jax.enable_x64(new_val=True):
-        forms = scan.derive_scan(DECLARED, saturation=SATURATION)
+        forms = scan.derive_scan(DECLARED)
         tokens = draws(packed=True)(0)
         chunk = {name: value[:CHUNK].astype(jnp.float64) if jnp.issubdtype(value.dtype, jnp.floating)
                  else value[:CHUNK] for name, value in zip(OPERANDS, tokens, strict=True)}

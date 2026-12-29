@@ -76,7 +76,7 @@ def _stated_counts(function, generation: str, *shapes) -> tuple[list[dict], inst
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh), routes() as found:
         lowered = jax.jit(function).trace(*shapes).lower(lowering_platforms=("cuda",))
-    stated = [entry for entry in kernel_report(found, lowered).record()["launches"]
+    stated = [entry for entry in kernel_report(found, lowered).record()["candidates"]
               if entry["name"].startswith("stated")]
     return stated, instrumentation.hlo_flops(lowered.as_text(dialect="hlo"))
 
@@ -106,6 +106,35 @@ def test_a_switch_over_triton_launches_counts_its_costliest_branch(generation):
                                      jax.ShapeDtypeStruct((16, 128), jnp.float32))
     assert sum(entry["flops"] for entry in stated) == 21, stated
     assert counted is not None and (counted.hardware, counted.unsized) == (21, 0), counted
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["unnamed", "named on Rime"])
+def test_a_compiled_gemm_reports_the_kernel_that_ran_its_rime_candidate(explicit):
+    """A plain bf16 product traced for a B300 (sm103), planned on Rime: its lowering's report holds Rime's
+    GEMM as a candidate, never a launch, and its compiled report each launch by what ran it, tagged with the
+    composite it was planned as: Rime's own where its executable carries Rime's kernel, else the kernel XLA
+    ran in Rime's place, which an unnamed product on a B300 is (XLA's GEMM fusion or cuBLAS's: XLA's Rime
+    pass leaves it to XLA after partitioning). Its lowering's report named that launch Rime's (row 21016)."""
+    from kernel_compile import lowered_for, native_kernels
+
+    from dew._rime import composites
+    from dew.nn.kernels import assembled
+    from dew.training._lowering import realized
+
+    def product(x, w):
+        return composites.gemm(x, w, output_dtype=jnp.bfloat16, explicit=explicit)
+
+    with routes() as found:
+        lowered = lowered_for(product, (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2, "sm103")
+    candidates = kernel_report(found, lowered)
+    assert [(entry["kind"], entry["planned"]) for entry in candidates.record()["candidates"]] == [
+        ("rime", "rime.gemm")]
+    compiled = lowered.compile()
+    launches = realized(candidates, compiled).record()["launches"]
+    planned = {entry["kind"] for entry in launches if entry["planned"] == "rime.gemm"}
+    ran_rime = bool(native_kernels(assembled.binaries(compiled)))
+    assert planned and ("rime" in planned) == ran_rime, (launches, ran_rime)
+    assert ran_rime == explicit, launches
 
 
 def _expert_layer_step(rows: int):

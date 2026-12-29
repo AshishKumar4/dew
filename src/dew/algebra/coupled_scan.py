@@ -54,7 +54,7 @@ from jax.custom_batching import custom_vmap
 from typing_extensions import TypeIs
 
 from dew._rime import terms
-from dew.algebra import engine, linear_scan, scaled
+from dew.algebra import linear_scan, scaled
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _back,
@@ -74,7 +74,7 @@ from dew.nn.precision import at_least_fp32, power2
 from dew.nn.sharding import varying_like
 
 
-def derive_coupled(declaration, *, saturation: engine.Saturation) -> Derived:
+def derive_coupled(declaration) -> Derived:
     """A pair's chunk forms (the module's account), `scan.derive_scan`'s contract: `init(shapes)` a zero
     decay and pair (`[2, keys, values]`, the first state first), `prepare(chunk)` a chunk's values that read
     no state, `step(state, prepared)` the pair after the chunk, `mapped(prepared, state)` its outputs from
@@ -88,11 +88,11 @@ def derive_coupled(declaration, *, saturation: engine.Saturation) -> Derived:
     if declaration.reads != "after" or declaration.group != 1:
         raise Refused("a pair's readout reads the first state after its token's update alone")
     carried = at_least_fp32(jnp.dtype(dtype))
-    def extracted(update, readout, limits, tokens):
-        parts = linear_scan.coupled_parts(update, readout, limits)
+    def extracted(update, readout, tokens):
+        parts = linear_scan.coupled_parts(update, readout)
         return parts, _bounds(declaration, names, tokens, parts)
 
-    decomposed = _decomposed(declaration, names, saturation, extracted)
+    decomposed = _decomposed(declaration, names, extracted)
 
     def affine_of(chunk: Mapping) -> linear_scan.Coupled:
         parts, (decay, weight) = decomposed(chunk)

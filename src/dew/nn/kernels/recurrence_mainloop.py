@@ -213,14 +213,12 @@ class Transition(NamedTuple):
 @functools.lru_cache(maxsize=FORMS_HELD)
 def _delta_forms(form: Transition):
     """Derive the chunk program from the token update and the typed operands the walk receives."""
-    from dew.algebra import SATURATION
-
     names, scale, bound = form.names, form.scale, form.bound
     reset = RESET in names
     if "p" in names:
         declaration = recurrence_coupled.declaration(
             scale, form.width, form.columns, form.work, reset, bound)
-        return scan.derive_scan(declaration, saturation=SATURATION)
+        return scan.derive_scan(declaration)
 
     def update(h, q, k, v, g, beta, own=None, c=None, e=None, a=None):
         del q, own
@@ -254,7 +252,7 @@ def _delta_forms(form: Transition):
     declaration = scan.Scan(update, readout, declared, walked="time", state=(form.state, form.work),
                             reset=RESET if reset else None, ranges=ranges, reads=form.reads,
                             group=form.group, readout_stride=form.readout_stride)
-    return scan.derive_scan(declaration, saturation=SATURATION)
+    return scan.derive_scan(declaration)
 
 
 @functools.lru_cache(maxsize=FORMS_HELD)
