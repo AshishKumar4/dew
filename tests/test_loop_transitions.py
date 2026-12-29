@@ -826,7 +826,7 @@ def test_an_adapter_set_of_grouped_expert_lora_holds_a_factor_a_group_and_runs_e
     source = PretrainedDecoder.load(HF / "qwen3-moe-tiny", dtype=jnp.float32, param_dtype=jnp.float32)
     modules = ("gate_proj", "up_proj", "down_proj")
     adapters = {f"{groups}": source.adapt(LoRA(rank=2, modules=modules, alpha=4.0, expert_groups=groups),
-                                          key=jax.random.key(400 + groups)) for groups in (1, 2)}
+                                          key=jax.random.key(400 + groups)).adapter for groups in (1, 2)}
     drawn = {name: dataclasses.replace(adapter, variables=_drawn_factors(adapter.variables,
                                                                          jax.random.key(410 + int(name))))
              for name, adapter in adapters.items()}
