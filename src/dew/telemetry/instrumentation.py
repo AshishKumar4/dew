@@ -1009,11 +1009,25 @@ RIME_COMPOSITES = "rime."
 scope of that name (`dew._rime.composites.common._emitted`): the traced name XLA keeps on whatever runs it
 after partitioning, Rime's launch (`__rime$kernel`) or, where Rime leaves the composite to XLA, the library
 call or the fusion its decomposition compiles to (a cuBLAS GEMM), from which a compiled launch's composite is
-read (`_planned`)."""
+read (`_planned`). Where JAX traced it is its traced name without those scopes (`traced_site`)."""
 
-_PLANNED = re.compile(rf"(?<![\w.]){re.escape(RIME_COMPOSITES)}\w+")
-"""A Rime composite's scope in a traced name (`RIME_COMPOSITES`), bare or under a transformation's
-(`jvp(rime.gemm)`, as JAX names a scope it transforms)."""
+_COMPOSITE_SCOPE = re.compile(rf"(?:\w+\()*({re.escape(RIME_COMPOSITES)}\w+)\)*")
+"""A Rime composite's scope, one part of a traced name (`RIME_COMPOSITES`), bare or under a transformation's
+(`jvp(rime.gemm)`, as JAX names a scope it transforms), the composite's name its group."""
+
+
+def _composite_scopes(op_name: str) -> list[str]:
+    """The Rime composites whose scopes the traced name `op_name` holds (`_COMPOSITE_SCOPE`), outermost
+    first."""
+    return [found[1] for part in op_name.split("/") if (found := _COMPOSITE_SCOPE.fullmatch(part))]
+
+
+def traced_site(op_name: str) -> str:
+    """Where JAX traced an operation of the traced name `op_name`, whichever Rime composite it was traced
+    within: its name without the composites' scopes (`_COMPOSITE_SCOPE`), as JAX named it before a launch was
+    traced in one."""
+    return "/".join(part for part in op_name.split("/") if not _COMPOSITE_SCOPE.fullmatch(part))
+
 
 UNSIZED = "dew_unsized"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is its common walk's
@@ -1237,7 +1251,7 @@ def _planned(instructions: Iterable[_Instruction]) -> str | None:
     the innermost composite's scope its traced name holds; None where none holds one."""
     for each in instructions:
         for traced in each.traced:
-            if scopes := _PLANNED.findall(traced.op_name):
+            if scopes := _composite_scopes(traced.op_name):
                 return scopes[-1]
     return None
 
