@@ -8,7 +8,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
 import jax
@@ -28,11 +28,13 @@ from dew._coordination import (
 )
 from dew._files import is_uri
 from dew._records import JSON, json_value, record
+from dew.checkpoints._state_trees import _item_metadata
 from dew.mesh import LogicalAxes
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
     from dew.checkpoints._laid import _Laid
+    from dew.checkpoints._payloads import _StepFacts
     from dew.data.dataset import DataPartition
     from dew.distributed.held_rows import HeldRows
 
@@ -200,6 +202,15 @@ def _row(table: dict, index: int) -> bytes:
     """Return one row of a `gather_positions` table, without its padding."""
     row = np.asarray(table['rows'][index], np.uint8)
     return row[:int(table['lengths'][index])].tobytes()
+
+
+def position_table(facts: _StepFacts, restored: Callable[[dict], dict]) -> dict[str, np.ndarray] | None:
+    """A step's saved data position table as host arrays (`Checkpoints.position`), read by `restored`; None
+    where it saved none, or saved its position in its tree."""
+    metadata = _item_metadata(facts)
+    if "position" not in metadata or (facts.custom_metadata or {}).get("tree"):
+        return None
+    return jax.tree.map(np.asarray, dict(restored({"position": dict(metadata["position"])})["position"]))
 
 
 def read_position(table: dict, where: str, share: DataPartition) -> bytes:

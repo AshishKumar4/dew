@@ -1642,8 +1642,8 @@ def counting(compiled: jax.stages.Compiled) -> Produced[StepFlops | None]:
 def launching(compiled: jax.stages.Compiled) -> Produced[tuple[Launched, ...] | None]:
     """The kernels `compiled` launches (`launched_calls`), read by its FLOP count's own read of its module
     (`counting`), begun as that is: the one read of a step's module the count makes serves both, none on the
-    thread that compiled it. None where no module states them: Rime's plan (`hlo.rime_compiled`), whose
-    launches are unread, not none."""
+    thread that compiled it. None where no module states them, which leaves them unread, not none: Rime's
+    plan (`hlo.rime_compiled`), or an executable holding no module (`hlo.compiled_modules`)."""
     return _count(compiled).launches
 
 
@@ -1691,16 +1691,17 @@ def _waiting() -> None:
 def _count_into(compiled: jax.stages.Compiled, held: _Count) -> None:
     """`compiled`'s count (`hlo_flops`) and its launches (`launched_calls`), from one read of its module, into
     `held`, or the error that ended it (`_failed`): Rime's plan, of which no module is, its plugin's count
-    (`rime_flops`) and its launches unread (None), which no reader takes for none launched."""
+    (`rime_flops`); an executable holding no module, neither. Launches no module states are unread (None),
+    which no reader takes for none launched."""
     try:
         launches: tuple[Launched, ...] | None
         if hlo.rime_compiled(compiled):
             flops, launches = rime_flops(compiled), None
+        elif (module := _native_held(compiled)) is None:
+            flops, launches = None, None
         else:
-            module = _native_held(compiled)
-            read = ({}, None) if module is None else _read(module, described=False)
-            flops = None if module is None else _module_flops(module, *read)
-            launches = tuple(_module_launches(*read))
+            read = _read(module, described=False)
+            flops, launches = _module_flops(module, *read), tuple(_module_launches(*read))
     except BaseException as failed:
         _failed(compiled, held, failed)
     else:

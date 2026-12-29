@@ -394,20 +394,22 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
         jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
-def test_a_resume_read_by_its_own_process_crosses_no_wire(tmp_path):
-    """A resume each process reads of its own step, no copy lost, hands its fields on as read: its data
-    position's table neither encoded nor decoded (`Checkpoints._resumed`'s wire, row 21193: every resume
-    encoded and decoded its table as for a holder's transfer), only a holder's read for a process that lost
-    its local copy crossing it; and the position read is the one saved."""
+def test_a_data_position_its_own_process_reads_crosses_no_wire(tmp_path):
+    """A resume's data position each process reads of its own step, no copy lost, is the cursor saved, read
+    by its own table reader (`position_table`) as host arrays, no wire crossed (`Checkpoints._resumed`; row
+    21193: every resume encoded and decoded its table as for a holder's transfer): only a holder's read
+    for a process that lost its local copy crosses one."""
     from dew.checkpoints._replicas import _Wire
-    from dew.training import Trainer
+    from dew.checkpoints._step_records import position_table, read_position
 
     def crossed(_):
         pytest.fail("a read of its own process crossed the wire")
 
-    checkpoints = Checkpoints(str(tmp_path / "run"))
-    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints).fit(
-        dataset(), steps=2, checkpoint_every=2)
+    state = make_trainer().fit(dataset(), steps=2, log_every=100)
+    writer = Checkpoints(str(tmp_path / "run"))
+    writer.save(2, state, b"cursor at 2", share=DataPartition())
+    writer.wait()
     resumed = Checkpoints(str(tmp_path / "run"))
-    assert resumed._resumed(2, "window size", lambda facts, restored: 3, _Wire(crossed, crossed))[0] == 3
-    assert resumed.position(2, DataPartition()) == checkpoints.position(2, DataPartition()) is not None
+    table, where = resumed._resumed(2, "data position", position_table, _Wire(crossed, crossed))
+    assert read_position(table, where, DataPartition()) == b"cursor at 2"
+    assert resumed.position(2, DataPartition()) == b"cursor at 2"

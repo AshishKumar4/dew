@@ -137,50 +137,66 @@ def test_a_compiled_gemm_reports_the_kernel_that_ran_its_rime_candidate(explicit
     assert ran_rime == explicit, launches
 
 
-class _RimePlan:
-    """A program Rime's plugin compiled, as its count reads it: placed on Rime's device, its cost stated,
-    no HLO module of it (`dew.telemetry.hlo.rime_compiled`)."""
+class _Moduleless(jax.stages.Compiled):
+    """A compiled program no module of which a count can read, placed on `platform`: Rime's plan (its
+    plugin's, `dew.telemetry.hlo.rime_compiled`), its cost stated; or a compile-only executable holding no
+    runtime one (`dew.telemetry.hlo.compiled_modules`)."""
 
-    input_shardings = (SimpleNamespace(device_set=[SimpleNamespace(platform="rime_cuda")]),)
-    output_shardings = ()
+    def __init__(self, platform: str):
+        self.placed = (SimpleNamespace(device_set=[SimpleNamespace(platform=platform)]),)
+
+    @property
+    def input_shardings(self):
+        return self.placed
+
+    @property
+    def output_shardings(self):
+        return ()
 
     def cost_analysis(self):
         return {"hardware_flops": 64.0, "bounded_flops": 0.0, "unsized_launches": 0.0}
 
+    def runtime_executable(self):
+        return None
 
-def test_a_rime_plans_launches_are_unread_and_no_step_report_states_them_as_none():
-    """Rime's plan states its FLOPs (`rime_flops`) but no module to read its launches from: its launches are
+
+@pytest.mark.parametrize("platform", ["rime_cuda", "cpu"], ids=["rime plan", "compile-only"])
+def test_a_program_no_module_states_leaves_its_launches_unread_and_its_candidates_standing(platform):
+    """A program whose launches no module states, Rime's plan or an executable holding no module, has them
     unread (None), not none launched (row 21189: read as an empty tuple, a run's report said it launched
-    nothing in place of its lowering's candidates), so a step of it reports none (`LaunchedStep.report`) and
+    nothing in place of its lowering's candidates): a step of it reports none (`LaunchedStep.report`), and
     a lowering's report of it stays its candidates (`realized`)."""
     from dew.training._lowering import LaunchedStep, realized
 
-    plan = _RimePlan()
-    assert instrumentation.launching(plan).result() is None
-    assert instrumentation.counting(plan).result() == instrumentation.StepFlops(64.0, 64.0, 0.0, 64.0)
-    assert LaunchedStep((), (("step", instrumentation.launching(plan)),)).report() is None
+    program = _Moduleless(platform)
+    assert instrumentation.launching(program).result() is None
+    assert LaunchedStep((), (("step", instrumentation.launching(program)),)).report() is None
     candidates = kernel_report(())
-    assert realized(candidates, plan) is candidates and not candidates.launched
+    assert realized(candidates, program) is candidates and not candidates.launched
 
 
-def test_a_steps_launches_are_read_for_every_program_its_plan_dispatches():
-    """A step's launches are read for each program its plan holds by its role (`Planned.inventory`: the step,
-    its prepare, its sampled step, its commit), all reported as the step's (row 21195: the step's program
-    alone was read, its companions' launches left out); a host step's, which plans none, its one program."""
+def test_a_steps_report_holds_the_launches_of_every_program_its_plan_dispatches():
+    """A step's report holds the launches of each program its plan holds by its role (`Planned.inventory`:
+    the step, its prepare, its sampled step, its commit), here one matmul of its own shape each (row 21195:
+    the step's program alone was read, its companions' launches left out of what the run records); a host
+    step's, which plans none, its one program's."""
     from dew.training._lowering import launched_step
 
-    programs = {role: jax.jit(lambda x, scale=scale: x * scale).lower(jnp.ones(4)).compile()
-                for scale, role in enumerate(("step", "prepare", "commit"), start=2)}
+    shapes = {"step": (16, 32, 8), "prepare": (24, 16, 40), "commit": (8, 48, 24)}
+    programs = {role: jax.jit(jnp.matmul).lower(jax.ShapeDtypeStruct((m, k), jnp.float32),
+                                                jax.ShapeDtypeStruct((k, n), jnp.float32)).compile()
+                for role, (m, k, n) in shapes.items()}
     planned = SimpleNamespace(candidate=SimpleNamespace(kernels=SimpleNamespace(routes=())),
                               inventory=lambda: tuple(programs.items()))
-    launched = launched_step(planned, programs["step"])
-    assert [role for role, _ in launched.launches] == ["step", "prepare", "commit"]
-    assert [read.result() for _, read in launched.launches] == [
-        instrumentation.launching(program).result() for program in programs.values()]
-    report = launched.report()
-    assert report is not None and report.launched
-    host = launched_step(None, programs["step"])
-    assert [role for role, _ in host.launches] == ["step"]
+
+    def launched(report) -> tuple[int, float]:
+        """The calls and FLOPs a report's launches hold."""
+        launches = report.record()["launches"]
+        return sum(each["calls"] for each in launches), sum(each["flops"] for each in launches)
+
+    assert launched(launched_step(planned, programs["step"]).report()) == (
+        len(shapes), sum(2.0 * m * k * n for m, k, n in shapes.values()))
+    assert launched(launched_step(None, programs["step"]).report()) == (1, 2.0 * 16 * 32 * 8)
 
 
 def _expert_layer_step(rows: int):

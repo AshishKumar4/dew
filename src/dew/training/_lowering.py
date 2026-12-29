@@ -170,7 +170,8 @@ def realized(report: KernelReport, *compiled: jax.stages.Compiled) -> KernelRepo
     """`report`'s routes beside what `compiled`, the programs its step lowered, launch once compiled
     (`launched_report`), each read by its FLOP count's own read of its module (`instrumentation.launching`),
     waited for: a lowering's Rime candidate run by another kernel shows as what ran it. `report` as it is,
-    its lowering's candidates, where a program's launches are unread (Rime's plan)."""
+    its lowering's candidates, where a program's launches are unread (Rime's plan, or an executable holding
+    no module)."""
     read = [launching(each).result() for each in compiled]
     known = [each for each in read if each is not None]
     return report if len(known) < len(read) else launched_report(report.routes, *known)
@@ -186,7 +187,7 @@ class LaunchedStep(NamedTuple):
 
     def report(self) -> KernelReport | None:
         """Its `KernelReport` over every role's launches (`launched_report`), each waited for; None where a
-        role's are unread (Rime's plan, `instrumentation.launching`), which no report states as none."""
+        role's are unread (`instrumentation.launching`), which no report states as none."""
         read = [launches.result() for _, launches in self.launches]
         known = [each for each in read if each is not None]
         return None if len(known) < len(read) else launched_report(self.routes, *known)
@@ -207,7 +208,7 @@ def launched_step(planned: Planned | None, executable: jax.stages.Compiled) -> L
 
 def _logged(routes: tuple[Route, ...], role: ProgramRole, read: Produced[tuple[Launched, ...] | None]
             ) -> None:
-    """A role's launches logged once read, where read; Rime's plan's unread."""
+    """A role's launches logged once read, where a module states them."""
     if read.exception() is None and (launches := read.result()) is not None:
         _log.info("the step's %s %s", role, launched_report(routes, launches).summary())
 

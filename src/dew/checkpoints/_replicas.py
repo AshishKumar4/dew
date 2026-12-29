@@ -231,6 +231,10 @@ class _Wire[T](NamedTuple):
     sent: Callable[[T], JSON]
     taken: Callable[[JSON], T]
 
+    def crossed(self, carry: Callable[[Callable[[], JSON]], JSON], read: Callable[[], T]) -> T:
+        """What `read` gives the holder, carried to every process (`carry`) across this wire."""
+        return self.taken(carry(lambda: self.sent(read())))
+
 
 _AS_IS = _Wire[JSON](lambda value: value, lambda value: value)
 """A value that is its own JSON."""
