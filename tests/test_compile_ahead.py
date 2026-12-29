@@ -966,9 +966,9 @@ def _check_prepare_code_pretrace_and_streaming(
         memory as memory_mod,
         streaming as streaming_mod,
     )
-    from dew.training.repricing import update_seconds
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
+    from dew.training.repricing import update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -999,9 +999,9 @@ def _check_prepare_code_pretrace_and_streaming(
     step, prep = (roofline(lowered, h100, planned.candidate.share)
                   for lowered in (planned.candidate.program, prep_lowered))
     assert step is not None and prep is not None and prep > 0
-    assert update_seconds(cand_with_prep, 2, h100) == pytest.approx(2 * step + prep)
+    assert update_seconds(cand_with_prep, 2, h100) == 2 * step + prep
     unprepared = dataclasses.replace(cand_with_prep, prepare=None)
-    assert update_seconds(unprepared, 2, h100) == pytest.approx(2 * step)
+    assert update_seconds(unprepared, 2, h100) == 2 * step
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
