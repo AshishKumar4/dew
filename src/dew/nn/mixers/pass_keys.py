@@ -229,10 +229,12 @@ def both(values: jax.Array, shared: PassKV | OwnWindow | None) -> jax.Array:
     if shared is None or jnp.ndim(values) == 0 or jnp.shape(values)[-1] == 1:
         return values
     if isinstance(shared, OwnWindow):
-        # A row's own keys' at their slots, its values `[B or 1, ..., K]` laid over the call's rows.
+        # A row's own keys' at their slots, its values laid over the call's rows as a score's `[B or 1,
+        # H or 1, Q or 1, K]`, one of fewer axes broadcast from the right (`[Q, K]` every row's and head's).
+        values = jnp.reshape(values, (*(1,) * (4 - jnp.ndim(values)), *jnp.shape(values)))
         rows, own = shared.places.shape
-        laid = jnp.broadcast_to(values, (rows, *jnp.shape(values)[1:]))
-        at = jnp.clip(shared.places, 0, laid.shape[-1] - 1).reshape(rows, *(1,) * (laid.ndim - 2), own)
+        laid = jnp.broadcast_to(values, (rows, *values.shape[1:]))
+        at = jnp.clip(shared.places, 0, laid.shape[-1] - 1).reshape(rows, 1, 1, own)
         return jnp.concatenate([laid, jnp.take_along_axis(
             laid, jnp.broadcast_to(at, (*laid.shape[:-1], own)), axis=-1)], axis=-1)
     return jnp.concatenate([values, values], axis=-1)

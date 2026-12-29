@@ -306,11 +306,13 @@ def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies(c
     assert set(paged) == kernels, routes
 
 
-def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
-    """A layer's position bias over its paged cache's 16 slots (`AttentionMetadata.position_bias`), its calls
-    reaching 8 of them (`kv_cache.reaching`): a later pass's cached call reads it at its first pass's
-    store's slots and at its own keys' of its window (`pass_keys.both`), as its uncached passes read it over
-    their own tokens: each call's output on par (check 1)."""
+@pytest.mark.parametrize("heads", [True, False], ids=["each-head", "every-row"])
+def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot(heads):
+    """A layer's position bias over its paged cache's 16 slots (`AttentionMetadata.position_bias`), a head's
+    own `[1, H, Q, K]` or one `[Q, K]` every row and head reads, its calls reaching 8 of them
+    (`kv_cache.reaching`): a later pass's cached call reads it at its first pass's store's slots and at its
+    own keys' of its window (`pass_keys.both`), as its uncached passes read it over their own tokens: each
+    call's output on par (check 1), a chunk of other than its rows' count of queries among them."""
     capacity, length, rows, features = 16, 7, 2, 32
     calls = [(0, 4), (4, 5), (5, 7)]
 
@@ -323,14 +325,14 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
         keys = jax.random.split(jax.random.key(seed), 4)
         params = layer(jnp.float32).init(keys[0], jnp.zeros((rows, length, features)), MixerCall())
         first, later = (jax.random.normal(at, (rows, length, features)) for at in keys[1:3])
-        return params, first, later, jax.random.normal(keys[3], (1, 4, capacity, capacity))
+        return params, first, later, jax.random.normal(keys[3], ((1, 4) if heads else ()) + (capacity,) * 2)
 
     def cached(params, first, later, table):
         # The first pass's call, then the later pass's beside its store (`kv_rings.with_first`'s form).
         module, outputs = layer(jnp.float32), []
         held, own = materialized(module.cache_spec(rows)), materialized(module.cache_spec(rows, later=True))
         for lo, hi in calls:
-            call = MixerCall(decode=True, metadata=AttentionMetadata(position_bias=table[:, :, lo:hi]))
+            call = MixerCall(decode=True, metadata=AttentionMetadata(position_bias=table[..., lo:hi, :]))
             with reaching(8):
                 held = module.apply({**params, "cache": held}, first[:, lo:hi], call,
                                     mutable=["cache"])[1]["cache"]
@@ -347,7 +349,7 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
         def passes(params, first, later, table):
             def upto(length):
                 store = {}
-                call = MixerCall(metadata=AttentionMetadata(position_bias=table[:, :, :length, :length]),
+                call = MixerCall(metadata=AttentionMetadata(position_bias=table[..., :length, :length]),
                                  kv_store=store)
                 module.apply(params, first[:, :length], call)
                 return module.apply(params, later[:, :length], dataclasses.replace(call, kv_store=store))

@@ -3,16 +3,18 @@ one reading a resume, an average of runs and an export compare models by (`compu
 
 from collections.abc import Callable, Collection, Mapping
 
-from dew._records import class_record
+from dew._records import ADDED, class_record
 from dew.registry import (
     Annotation,
     Configured,
     computing_fields,
     constructor_fields,
+    declared_type,
     imported,
     member_fields,
     record_class,
     recorded_class,
+    to_record,
 )
 
 
@@ -28,9 +30,26 @@ def computing_parts(member: type | Callable[..., Configured], ours: Mapping[str,
     runs = declared.keys() - {*computing_fields(member, kept=kept)}
     mine, other = ({name: value for name, value in fields.items() if name not in runs}
                    for fields in (ours, theirs))
+    # A field added after records were written (`ADDED`) that one of them predates is its default there,
+    # as the record it holds reads back (a loop's `pass_kv_window` beside a record written before it).
+    for name, default in _added_defaults(member).items():
+        for held, lacking in ((mine, other), (other, mine)):
+            if name in held and name not in lacking and name not in runs:
+                lacking[name] = default
     for name in mine.keys() & other.keys():
         mine[name], other[name] = _computing_part(declared.get(name), mine[name], other[name], kept)
     return mine, other
+
+
+def _added_defaults(member: type | Callable[..., Configured]) -> dict[str, object]:
+    """Each field of `member`'s record class added after records of it were written (`ADDED`), by name, at its
+    default as a record writes it (`to_record`); none for a member of no record class."""
+    held = record_class(member)
+    if held is None:
+        return {}
+    return {field.name: to_record(field.default_factory() if callable(field.default_factory)
+                                  else field.default, declared_type(held, field.name))
+            for field in constructor_fields(held) if field.metadata.get(ADDED)}
 
 
 def _computing_part[Held](annotation: Annotation, ours: Held, theirs: Held, kept: Collection[str]
