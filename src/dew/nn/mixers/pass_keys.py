@@ -459,7 +459,7 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
             CrossDocuments(document_ids(documents)[0], first_ids))[:, None]
         return _masked(masking, laid.key, laid.value, laid.key_places,
                        windowed(seen, prior, width, real, first_valid),
-                       mask_kernel(masking.query, laid.key, decode=False))
+                       mask_kernel(masking.query, laid.key, laid.value, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
                    valid=masking.valid, real=real, runs=runs, window=masking.window, width=width)
     # The call's own request, its kernel reading both sources' runs, or the mask they mean where it reads
@@ -494,10 +494,12 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     # call's, never the store's length.
     mine = in_window(visible, width, own.places[:, :own.places.shape[1] - queries])
     places = jnp.broadcast_to(masking.key_places, (rows, keys))
-    key = jnp.concatenate([masking.key, own.keys], axis=-3)
-    laid = _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
+    key, value = (jnp.concatenate([held, others], axis=-3)
+                  for held, others in ((masking.key, own.keys), (masking.value, own.values)))
+    laid = _masked(masking, key, value,
                    jnp.concatenate([places, jnp.take_along_axis(places, at, axis=-1)], axis=-1),
-                   jnp.concatenate([seen, mine], axis=-1), mask_kernel(masking.query, key, decode=True))
+                   jnp.concatenate([seen, mine], axis=-1),
+                   mask_kernel(masking.query, key, value, decode=True))
     # A step whose store a caller's mask, validity, runs or forks read is no plain step: it reads both laid.
     if queries > 1 or masking.mask is not masking.cursor:
         return laid

@@ -1466,7 +1466,7 @@ def _scaled_dot_product_attention_body(
             segment_ids=segment_ids, lengths=key_value_seq_lengths, starts=key_value_seq_starts)
         if materialized or (visibility and implementation == 'cudnn'):
             implementation = kernel_for_materialized_mask(
-                implementation, query, key, dtype=dtype, precision=precision,
+                implementation, query, key, value=value, dtype=dtype, precision=precision,
                 force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits)
     kernel = functools.partial(
         attention_kernel, dtype=dtype, precision=precision,
@@ -2411,8 +2411,9 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
     return causal, sliding_window, mask, lengths, built, None
 
 
-def kernel_for_materialized_mask(implementation: AttentionImpl, query, key, *, dtype=None, precision=None,
-                                 force_fp32_for_softmax=True, wide_logits: bool = False) -> AttentionImpl:
+def kernel_for_materialized_mask(implementation: AttentionImpl, query, key, *, value, dtype=None,
+                                 precision=None, force_fp32_for_softmax=True,
+                                 wide_logits: bool = False) -> AttentionImpl:
     """The kernel a call that built an explicit mask runs: a kernel the call names, which runs the mask as
     xla does, cuDNN as its dense bias where it takes the call, else refused by its own requirements (a
     pinned kernel kept); else the attention selector's (`_masked_kernel`): one a run's context forces
@@ -2430,16 +2431,16 @@ def kernel_for_materialized_mask(implementation: AttentionImpl, query, key, *, d
         return implementation
     if implementation == 'cudnn':
         # Named: its built mask as its dense bias (jax's `combine_bias_and_mask`), or its own refusal.
-        return _masked_kernel(implementation, 'cudnn', query, key, ('cudnn',), dtype=dtype,
+        return _masked_kernel(implementation, 'cudnn', query, key, ('cudnn',), value=value, dtype=dtype,
                               precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
                               as_bias=True, wide_logits=wide_logits)
     return _masked_kernel(implementation, None if implementation == 'auto' else 'xla', query, key,
-                          ('xla', 'reference'), dtype=dtype, precision=precision,
+                          ('xla', 'reference'), value=value, dtype=dtype, precision=precision,
                           force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits)
 
 
-def mask_kernel(implementation: AttentionImpl, query, key, *, as_bias: bool, dtype=None, precision=None,
-                force_fp32_for_softmax=True, softcap=None, sinks: bool = False,
+def mask_kernel(implementation: AttentionImpl, query, key, *, value, as_bias: bool, dtype=None,
+                precision=None, force_fp32_for_softmax=True, softcap=None, sinks: bool = False,
                 wide_logits: bool = False) -> AttentionImpl:
     """The kernel a call that built its mask runs, decided where the call builds it: where the mask suits
     cuDNN's dense bias (`as_bias`: a window's band, a forward-only cache call over several queries) and the
@@ -2448,18 +2449,20 @@ def mask_kernel(implementation: AttentionImpl, query, key, *, as_bias: bool, dty
     reference path; elsewhere `kernel_for_materialized_mask`'s. A kernel a run's context forces
     (`generation.chosen`) is taken as forced."""
     if not (as_bias and implementation in ('auto', 'cudnn')):
-        return kernel_for_materialized_mask(implementation, query, key, dtype=dtype, precision=precision,
+        return kernel_for_materialized_mask(implementation, query, key, value=value, dtype=dtype,
+                                            precision=precision,
                                             force_fp32_for_softmax=force_fp32_for_softmax,
                                             wide_logits=wide_logits)
     return _masked_kernel(implementation, None if implementation == 'auto' else implementation, query, key,
-                          ('cudnn', 'xla', 'reference'), dtype=dtype, precision=precision,
+                          ('cudnn', 'xla', 'reference'), value=value, dtype=dtype, precision=precision,
                           force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
                           as_bias=True, wide_logits=wide_logits)
 
 
 def _masked_kernel(implementation: AttentionImpl, named: str | None, query, key,
-                   preference: tuple[str, ...], *, dtype, precision, force_fp32_for_softmax, softcap=None,
-                   sinks: bool = False, as_bias: bool = False, wide_logits: bool = False) -> AttentionImpl:
+                   preference: tuple[str, ...], *, value, dtype, precision, force_fp32_for_softmax,
+                   softcap=None, sinks: bool = False, as_bias: bool = False,
+                   wide_logits: bool = False) -> AttentionImpl:
     """The attention selector's kernel for a call of `implementation` with a mask (`selection.selected`,
     reporting nothing: the dispatch that runs it reports its route): `named` where it takes the call, else
     one a run's context forces, else `preference`'s first that takes it, the reference path where xla hands
@@ -2468,7 +2471,7 @@ def _masked_kernel(implementation: AttentionImpl, named: str | None, query, key,
     any other an arbitrary mask (`AttentionCase.mask`), which cuDNN is measured slower at."""
     form = {"bias": True, "dense_bias": True} if as_bias else {"mask": True}
     case = dataclasses.replace(
-        attention_case(query, key, dtype=dtype, precision=precision,
+        attention_case(query, key, value=value, dtype=dtype, precision=precision,
                        force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap,
                        sinks=True if sinks else None, wide_logits=wide_logits, named=implementation,
                        planned=False),

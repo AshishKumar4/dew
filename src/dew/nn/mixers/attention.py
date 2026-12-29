@@ -1390,9 +1390,9 @@ class CausalSelfAttention(nn.Module):
             positions = jnp.asarray(positions)
         return positions, append, prefix
 
-    def _mask_kernel(self, query, key, decode: bool) -> AttentionImpl:
+    def _mask_kernel(self, query, key, value, decode: bool) -> AttentionImpl:
         """Kernel for materialized masks (`xla`, or cuDNN additive bias on multi-query cached prefills)."""
-        return mask_kernel(chosen_attention(), query, key, as_bias=decode and query.shape[1] > 1,
+        return mask_kernel(chosen_attention(), query, key, value=value, as_bias=decode and query.shape[1] > 1,
                            dtype=self.ctx.dtype, precision=self.ctx.precision,
                            force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                            softcap=self.ctx.attn_logit_softcap,
@@ -1468,7 +1468,7 @@ class CausalSelfAttention(nn.Module):
         groups = _Groups(read_groups.get("block_groups"), read_groups.get("image_groups"))
         if whole_blocks:
             causal, window, groups = False, None, groups._replace(block_groups=None)
-        masked = functools.partial(self._mask_kernel, query, key, decode)
+        masked = functools.partial(self._mask_kernel, query, key, value, decode)
         cached = isinstance(documents, CrossDocuments)
         if (cached or groups != _Groups()) and chosen_attention() != 'auto':
             implementation = masked()
@@ -1571,7 +1571,7 @@ class CausalSelfAttention(nn.Module):
                 # A selection written out as a mask (a layer some interceptor watches, an adapter's; one whose
                 # weights are observed or biased), as wide as the slots its keys are read at.
                 masking = masking.within(kept.mask.shape[-1])
-            implementation = self._mask_kernel(masking.query, masking.key, decode)
+            implementation = self._mask_kernel(masking.query, masking.key, masking.value, decode)
         # A choice among the slots its call reaches, read over as many keys as its attention is handed.
         runs = kept.runs.over(masking.key.shape[-3]) if isinstance(kept.runs, KeyBits) else kept.runs
         return masking._replace(mask=kept.mask, runs=runs, causal=False, window=None, documents=None,
@@ -2141,7 +2141,7 @@ class CausalSelfAttention(nn.Module):
                                key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
         # A padding query reads one key, so its (unused) output stays finite.
         keep = keep | ((slots < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
-        return attention(implementation=self._mask_kernel(queries, keys, decode=True), mask=keep)
+        return attention(implementation=self._mask_kernel(queries, keys, values, decode=True), mask=keep)
 
     def _indexed_written(self, store: KVStore, x, key_input, rotary_positions, positions, token_rows):
         """A QSA layer's mixed call's indexer queries `[groups, T, heads, width]`, turned by their places, its
@@ -2217,17 +2217,20 @@ class CausalSelfAttention(nn.Module):
         """Whether `query` can run as one work list via `store.attend_rows` from the `sinks` it launches with
         (a head's, or each query's own by their shape; None without any), its rows by `groups` where they are
         a mixed call's pieces (`PieceTiles`), a relative bias scoring its logits over `band_width` columns."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap, sinks, groups=groups,
-                                  band_width=band_width):
+        named = chosen_attention()
+        # A kernel the run names besides Rime's runs the call's own route, which validates it.
+        if named not in ('auto', 'rime') or not store.attends_rows(
+                query, self.ctx.attn_logit_softcap, sinks, groups=groups, band_width=band_width):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
         # The work list's launches its store plans (`attends_rows`): the case asks whether its attention is
-        # Rime's.
+        # Rime's, of the call it is, each query reading its row's keys up to its own slot (spans a kernel of
+        # dense rows refuses, FlashAttention-2 where it is a GPU's dense default among them).
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,
                               force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=chosen_attention(),
-                              planned=False)
+                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=named,
+                              query_slots=jax.ShapeDtypeStruct(query.shape[:2], jnp.int32), planned=False)
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
