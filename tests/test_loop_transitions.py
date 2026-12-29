@@ -182,8 +182,8 @@ def _differentiated(fn):
 def _trained(model: CausalTransformer, layer_scan: str, *, counted: bool = True):
     """`model`'s training call of `PASSES` passes under `layer_scan`, with its gradients: the count given
     (`loop_passes`, traced, as a training step draws it) where `counted`, else every pass run (the loop's
-    `steps`, `PASSES` too), whose program no count steers: a reference's and its float64 truth's, so their
-    rounding and terms are compiled once for every draw, not walked a draw at a time (`float64_terms`)."""
+    `steps`, `PASSES` too), whose program no count steers: a float64 truth's, the same function, so its terms
+    are compiled once for every draw, not walked a draw at a time (`float64_terms`)."""
     def logits(variables, ids):
         with generation.chosen(layer_scan=layer_scan):
             return model.apply(variables, ids, train=True,
@@ -347,22 +347,27 @@ def _trained_terms(reference: CausalTransformer):
     return terms
 
 
+# Each path declares 320 seeds, its looks from 64 to 1,600 draws (`parity_stages.looks`), which its draws
+# decide among: CI draws a look's wave only where the looks before leave it undecided, and the weighed check's
+# units join the last look's wave alone. Declared at 64, its two looks (64 and 320) put every draw past the
+# first 64 in that last wave, beside the weighed check's 1,280, each map task of which modelled its
+# reference's rounding (`rounding_bound.rounding_scale`, its walk compiled a task at a time).
 @pytest.mark.parametrize("label", [
     pytest.param("an eager loop scanned", id="eager-scanned",
                  marks=pytest.mark.check1_shards(
-                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+                     seeds=320, per_task=128, conditioning=256, conditioning_per_task=64)),
     pytest.param("an eager loop under a remat rung", id="eager-remat",
                  marks=pytest.mark.check1_shards(
-                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+                     seeds=320, per_task=128, conditioning=256, conditioning_per_task=64)),
     pytest.param("a recomputed loop", id="recomputed",
                  marks=pytest.mark.check1_shards(
-                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+                     seeds=320, per_task=128, conditioning=256, conditioning_per_task=64)),
     pytest.param("a recomputed cut window", id="recomputed-cut",
                  marks=pytest.mark.check1_shards(
-                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+                     seeds=320, per_task=128, conditioning=256, conditioning_per_task=64)),
     pytest.param("a cut window stepped a chunk of a span at a time", id="chunked-cut",
                  marks=pytest.mark.check1_shards(
-                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64))])
+                     seeds=320, per_task=128, conditioning=256, conditioning_per_task=64))])
 def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     """A loop whose transitions and write control are drawn nonzero computes its logits and their gradients
     alike on every path a training call takes: its passes scanned as run plainly, and under a remat rung
@@ -376,7 +381,7 @@ def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     # A GDN's decay leaves and a later prelude layer's hyper-connection bases, a few elements a layer, sum
     # their tokens' terms, one element ruling a draw's error: their pooled ratios' draws heavy-tailed about
     # parity, which the weighed check judges in units of the reference's rounding there.
-    assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain", counted=False)),
+    assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
                     _routed_draw(_looped()[0], 0x7E0), label, seeds=marked_seeds(request),
                     truth_fn=_trained(float64_twin(reference), "plain", counted=False),
                     terms=_trained_terms(reference),
@@ -575,7 +580,7 @@ def test_a_bfloat16_transitioned_loop_scans_its_cut_window_as_it_runs_plainly():
     their cotangents meet) computes its logits and gradients alike to the cut window run plainly."""
     looped = _hybrid(LOOP, dtype=jnp.bfloat16)
     cut = _hybrid(dataclasses.replace(LOOP, remat=False), dtype=jnp.bfloat16)
-    assert_as_exact(_trained(looped, "scanned"), dew_path(_trained(cut, "plain", counted=False)),
+    assert_as_exact(_trained(looped, "scanned"), dew_path(_trained(cut, "plain")),
                     _active_draw(looped, 0x7E1), "a bfloat16 recomputed cut window", seeds=TRAINED_SEEDS,
                     truth_fn=_trained(float64_twin(cut), "plain", counted=False))
 
