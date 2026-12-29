@@ -231,7 +231,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
         named, compiled = [], []
         fake.asked, fake.current = [], fit
         # Each place's roofline and a microbatch's gathers its compile reads, exposed and hideable.
-        fake.cheaper = lambda split, priced: roofline + split * priced.gathered < priced.seconds
+        fake.cheaper = lambda split, priced: roofline < priced.fewest
         fake.update_priced = lambda split, target: Updated(roofline, *((each, each) for each in gathers))
         # The lightest's miss reads the last as the lightest fitting, past the one between, or prices them
         # and reads none, or prices none.
@@ -243,7 +243,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2), fitted.exposed[1] + fitted.hideable[1])
+        priced = Priced(None, 2, fitted.least(2))
         return unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")

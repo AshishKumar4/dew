@@ -15,7 +15,6 @@ import functools
 import gc
 import json
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -1551,8 +1550,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         update is the faster (row 16509): the fit's split at a lighter remat compiled at XLA's default
         effort where the fit's is XLA's effort (`unpipelined`), then a coarser split at the heavier remat its
         miss there reads as fitting (`by_shortfall`), then finer splits at the lighter remats that keep a
-        recurrence the fit replays (`lighter`); each compiled only where its update's roofline is below the
-        fit's (`Priced`), every process alike, the first that fits taken only where its own update at most
+        recurrence the fit replays (`lighter`); each compiled only where its roofline is below the fit's
+        update at fewest (`Priced`, `cheaper`), every process alike, the first that fits taken only where its own update at most
         is below the fit's at fewest (`repricing.faster`). A GPU's step alone, its weight gathers read and
         each on its axis's link (`repricing.updated`); after fits."""
         from dew.nn.kernels.generation import device_target
@@ -1584,13 +1583,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         read = self.update_priced(split, target)
         if not all(self.gather(read is not None)) or read is None:
             return split
-        priced = Priced(target, split, read.most(split), read.exposed[1] + read.hideable[1],
-                        read.least(split))
+        priced = Priced(target, split, read.least(split))
         taken = None if not defaulted else unpipelined(self, defaulted, split, named, priced)
-        # The coarser and finer places screened by the fit's most, none where that is unbounded (a gather's
-        # link or runs unread).
-        if taken is None and not all(self.gather(math.isfinite(priced.seconds))):
-            return split
         if taken is None and coarse is not None:
             taken = self.coarser(coarse, heavier, split, named, priced)
         return taken if taken is not None else self.lighter(finer, lighter, split, named, priced)
@@ -1607,8 +1601,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                        {**self.link_rates, FSDP_AXIS: self.gather_rate})
 
     def cheaper(self, split: int, priced: Priced) -> bool:
-        """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates
-        faster than the fit `priced` reads (`Priced`), every process alike."""
+        """Whether the step at the place the search stands on, at `split` microbatches (lowered here), may
+        update faster than the fit `priced` reads at fewest (`Priced`): its roofline alone below, a bound its
+        gathers, unread until it compiles, only add to; every process alike."""
         key, measured = (split, self.rung()), None
         if key in self.lowered and self.lowered[key].program is None:
             return True  # A miss whose lowering was let go, crossed: `fits_here` reads its miss again.
@@ -1623,14 +1618,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     prepared = lowered.prepare()
                     lowered = dataclasses.replace(lowered, prepare=lambda: prepared)
                 self.lowered[key] = lowered
-        seconds = update_seconds(self.lowered[key], split, priced.target)
-        cost = None if seconds is None else seconds + split * priced.gathered
-        if not all(self.gather(cost is not None and cost < priced.seconds)):
+        cost = update_seconds(self.lowered[key], split, priced.target)
+        if not all(self.gather(cost is not None and cost < priced.fewest)):
             return False
         if measured is not None:
             self.initial = measured
-        _log.info("the step fit at %d microbatches updates in %.3g s by its roofline; compiling it at %s at "
-                  "%d, %.3g s", priced.split, priced.seconds, self.rung(), split, cost)
+        _log.info("the step fit at %d microbatches updates in no less than %.3g s; compiling it at %s at %d, "
+                  "its roofline %.3g s", priced.split, priced.fewest, self.rung(), split, cost)
         return True
 
     def coarser(self, coarse: int, heavier: Sequence[Rung], split: int, named: list[str],

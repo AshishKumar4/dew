@@ -42,14 +42,12 @@ def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float
 
 class Priced(NamedTuple):
     """A fit's update as the search prices others against it (`FitSearch.repriced`): its device's `target`,
-    `split`, its most `seconds` (`Updated.most`), a microbatch's gathers at most (`gathered`), which a place
-    is screened by before it compiles (`FitSearch.cheaper`), and its `fewest` seconds (`Updated.least`), which
-    a place that fits is taken only where its own most is below (`faster`)."""
+    `split` and `fewest` seconds (`Updated.least`), which a place is screened by before it compiles, its own
+    roofline alone, a bound its gathers only add to (`FitSearch.cheaper`), and once it fits taken only where
+    its own update at most is below (`faster`)."""
 
     target: GpuTarget
     split: int
-    seconds: float
-    gathered: float
     fewest: float
 
 
@@ -156,7 +154,7 @@ def unpipelined(search: FitSearch, lighter: Sequence[Rung], split: int, named: l
     while rungs:
         place = rungs.pop(0)
         search.at(place)
-        if not search.cheaper(split, priced._replace(seconds=priced.fewest, gathered=0.0)):
+        if not search.cheaper(split, priced):
             break
         if place not in search.asked:
             search.asked.append(place)
