@@ -27,7 +27,7 @@ from dew._canonical import Graph, canonical
 from dew._hashing import array_header
 from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
 from dew._records import ADDED, JSON, MOVED_PATHS, earlier_described_fields, json_value, listed, record
-from dew._stated import Left, Unestablished, config_key, stated
+from dew._stated import Left, Unestablished, config_key, imported_code, stated
 from dew.data.compilation import checkout_now, once
 
 _log = logging.getLogger(__name__)
@@ -253,6 +253,29 @@ class Annotated(NamedTuple):
     agreed: str
 
 
+class Imported(NamedTuple):
+    """The user's modules that the code of a step, or of a value it holds, imports as it runs
+    (`dew._stated.imported_code`), read without running them: what their files say (`code`), what stands in
+    the loaded ones that no file proves (`standing`), and whether `held` states each of those modules already
+    (`attested`)."""
+
+    code: str
+    standing: str
+    attested: bool
+
+    @property
+    def stated(self) -> JSON:
+        return [self.code, self.standing]
+
+
+def _files(imported: JSON) -> JSON:
+    """What a recorded `StepIdentity.imported`, a step's or a mix member's steps', says of the files alone
+    (`Imported.code`)."""
+    if not isinstance(imported, list):
+        return imported
+    return imported[0] if imported and isinstance(imported[0], str) else [*map(_files, imported)]
+
+
 @dataclasses.dataclass(frozen=True)
 class StepIdentity:
     """What a step computes (`semantic`), and the bytes of each external
@@ -276,6 +299,9 @@ class StepIdentity:
     """What that code reads of annotations (`typing.get_type_hints(RowSchema)`), each read as it answers,
     beside `held`, which holds none of it, so a position saved before Dew recorded them is told from one that
     did (`Plan.check`); no record holds it."""
+    imported: tuple[Imported, ...] = ()
+    """The code of the user's modules that code imports as it runs, or reads through a package of no file
+    (`__init__.py`), beside `held` too; no record holds it."""
     refusals: tuple[str, ...] = ()
     """Why code it runs has no statement, where some has none; no record holds it."""
 
@@ -322,7 +348,8 @@ class StepIdentity:
         code = (0,) if function and declared is None and modules else ()
         named = cls(name, config, exact, modules, declared, dependencies, code,
                     tuple(digest for digest in held if digest is not None),
-                    () if declared else tuple(walk.annotated), () if declared else tuple(walk.refusals))
+                    () if declared else tuple(walk.annotated), () if declared else tuple(walk.imported),
+                    () if declared else tuple(walk.refusals))
         if cache and not named.keyable(function=function, external=external):
             raise ValueError(f"cache prefix step {name} needs identity='name@version'")
         return named
@@ -330,7 +357,7 @@ class StepIdentity:
     def record(self) -> dict[str, JSON]:
         """The identity as a manifest records it: every field but `code`, which its modules' places say, and
         what no record holds."""
-        apart = ("code", "held", "annotated", "refusals")
+        apart = ("code", "held", "annotated", "imported", "refusals")
         return {field.name: json_value(getattr(self, field.name), field.name)
                 for field in dataclasses.fields(self) if field.name not in apart}
 
@@ -342,6 +369,7 @@ class StepIdentity:
             modules=(*self.modules, *factory.modules),
             code=(*self.code, *(len(self.modules) + place for place in factory.code)),
             held=(*self.held, *factory.held), annotated=(*self.annotated, *factory.annotated),
+            imported=(*self.imported, *factory.imported),
             refusals=(*self.refusals, *factory.refusals))
 
     def keyable(self, *, function: bool, external: bool) -> bool:
@@ -437,6 +465,7 @@ class _Described:
         self.dependencies: dict[int, Mapping[str, object]] = {}
         self.exact = self.keyable = True
         self.annotated: list[Annotated] = []
+        self.imported: list[Imported] = []
         self.refusals: list[str] = []
 
     def code(self, holder: Callable | type, rows: Rows) -> str | None:
@@ -453,17 +482,33 @@ class _Described:
     def _stated(self, value, at: str, rows: Rows, receiver: Receiver | None = None) -> str | None:
         """`value`, a user's code or a value that holds some, as the one statement of it states it
         (`dew._stated.stated`, which a traced program's identity reads too), without what that code reads of
-        annotations, as every position records it, which is kept beside (`annotated`). None where it has no
-        statement, and nothing exact where it, or what it reads of annotations, has none."""
+        annotations, as every position records it, which is kept beside (`annotated`), as the code of the
+        user's modules it imports is (`imported`). None where it has no statement, and nothing exact where it,
+        or what it reads of annotations, has none."""
         left: Left = {}
         try:
             code = stated(value, at, placed=False, left=left, rows=rows, receiver=receiver)
         except Unestablished as refusal:
             self._refused(refusal)
             return None
-        if left:
+        try:
+            importing = [found for found in left.values() if found.imports]
+            modules = imported_code([each for found in importing for each in found.imports],
+                                    frozenset[str]().union(*(found.names for found in importing)), at,
+                                    placed=False)
+        except Unestablished as refusal:
+            self._refused(refusal)
+        else:
+            if modules.code or modules.standing:
+                whole = frozenset[str]().union(*(found.whole for found in importing))
+                self.imported.append(Imported(
+                    fingerprint(json_value(modules.code, "imported code")),
+                    fingerprint(json_value(modules.standing, "standing values")),
+                    {*modules.code, *(name.rpartition(".")[0] for name in modules.standing)} <= whole))
+        reading = [found for found in left.values() if found.reads or found.unknown is not None]
+        if reading:
             try:
-                read = tuple((found.function, *found.answered(at)) for found in left.values())
+                read = tuple((found.function, *found.answered(at)) for found in reading)
                 self.annotated.append(Annotated(
                     _hashed(stated(read, at, placed=False)),
                     config_key("dew.data.annotations.v1", (read, tuple(mapping_orders(read))), at,
@@ -774,6 +819,10 @@ class Manifest:
     def annotated(self) -> list[list[Annotated]]:
         """What that code reads of annotations (`StepIdentity.annotated`), step by step alike."""
         return [list(step.annotated) for step in (*self.ran, *self.steps)]
+
+    def imported(self) -> list[list[JSON]]:
+        """The modules that code imports (`StepIdentity.imported`), step by step alike."""
+        return [[each.stated for each in step.imported] for step in (*self.ran, *self.steps)]
 
     @property
     def canonical(self) -> bytes:
@@ -1139,28 +1188,37 @@ class Plan:
             "version": PLAN_VERSION,
             "lowering": self.lowering,
             "manifest": manifest,
-            **self._code(),
+            **self._saved_code(),
             "order": referenced(self.spelled_order(), _identities(manifest["steps"])),
             **self._facts(self.topology),
         }
 
+    def _saved_code(self) -> dict[str, JSON]:
+        """`_code` as a position records it: the modules its steps import (`imported`) among it where any
+        imports one, so a plan of none is saved as it was before Dew recorded them."""
+        imports = any(map(any, self.manifest.imported()))
+        return {part: held for part, held in self._code().items() if part != "imported" or imports}
+
     def _code(self) -> dict[str, JSON]:
         """What decides its steps' rows that their identities do not state: each one's own code
-        (`Manifest.code`), the code it `reached` and what that reads of annotations (`annotated`), step by
-        step; of a mix that keeps its members by key, those two once, by member, so an unchanged mix and one
-        whose members changed are compared alike."""
+        (`Manifest.code`), the code it `reached`, what that reads of annotations (`annotated`) and the modules
+        it imports (`imported`), step by step; of a mix that keeps its members by key, those three once, by
+        member, so an unchanged mix and one whose members changed are compared alike."""
         if not self.member_steps:
             return self._listed_code()
         return {"code": [*self.manifest.code()],
                 "reached": {key: [[*step.held] for step in steps]
                             for key, steps in self.member_steps.items()},
                 "annotated": {key: [[each.stated for each in step.annotated] for step in steps]
-                              for key, steps in self.member_steps.items()}}
+                              for key, steps in self.member_steps.items()},
+                "imported": {key: [[each.stated for each in step.imported] for step in steps]
+                             for key, steps in self.member_steps.items()}}
 
     def _listed_code(self) -> dict[str, JSON]:
         """`_code`, each a list of the manifest's steps' alike."""
         return {"code": [*self.manifest.code()], "reached": [[*held] for held in self.manifest.held()],
-                "annotated": [[each.stated for each in step] for step in self.manifest.annotated()]}
+                "annotated": [[each.stated for each in step] for step in self.manifest.annotated()],
+                "imported": [[*step] for step in self.manifest.imported()]}
 
     def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
         return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
@@ -1186,9 +1244,9 @@ class Plan:
         """A digest of each part of the plan but its order, its environment, its format's version and the
         share this process reads, which only the position it saves keeps: the manifest's parts each apart,
         and a list's entries, such as each source's content and each step's identity, one by one. What its
-        steps' code reads of annotations is among them where any reads some: a plan of none is identified as
-        it was before Dew recorded them, as a saved run's finished phases are
-        (`dew.data.dataset.StepPhases`)."""
+        steps' code reads of annotations is among them where any reads some, and the modules it imports where
+        any imports one: a plan of none is identified as it was before Dew recorded them, as a saved run's
+        finished phases are (`dew.data.dataset.StepPhases`)."""
         topology = {name: value for name, value in self.topology.items() if name != "share"}
         recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
                                      **self._facts(topology)}
@@ -1196,7 +1254,10 @@ class Plan:
                  **{f"manifest {name}": _digests(value)
                     for name, value in self.manifest.semantic().items()}}
         annotated = [[each.agreed[-12:] for each in step] for step in self.manifest.annotated()]
-        return {**parts, "annotated": json_value(annotated, "annotated")} if any(annotated) else parts
+        imported = [[each.code[-12:] + each.standing[-12:] for each in step.imported]
+                    for step in (*self.manifest.ran, *self.manifest.steps)]
+        return {**parts, **{part: json_value(held, part) for part, held in (
+            ("annotated", annotated), ("imported", imported)) if any(held)}}
 
     def check(
         self, saved: Mapping[str, object], *, resume: DataResume = "exact"
@@ -1315,12 +1376,15 @@ class Plan:
     def _changed_code(self, saved: Mapping[str, object], resume: DataResume, *, edited: bool
                       ) -> tuple[str, ...]:
         """Unversioned external steps whose code changed since `saved`: each step's own (`Manifest.code`),
-        what it reaches (`Manifest.held`), or what that reads of annotations (`Manifest.annotated`), which a
-        position saved before Dew recorded it cannot say; of a mix, the members it keeps, whether its members
-        or weights were `edited` or not."""
-        changed: dict[str, dict[str, None]] = {"code": {}, "annotations": {}, "unrecorded": {}}
+        what it reaches (`Manifest.held`), what that reads of annotations (`Manifest.annotated`) or the
+        modules it imports (`Manifest.imported`), which a position saved before Dew recorded either cannot
+        say, but of a module `held` states whole (`Imported.attested`); of a mix, the members it keeps,
+        whether its members or weights were `edited` or not."""
+        changed: dict[str, dict[str, None]] = {
+            "code": {}, "annotations": {}, "unrecorded": {}, "imports": {}, "standing": {}, "unattested": {}}
 
-        def compared(name: str, was: Mapping[str, JSON], now: Mapping[str, JSON]) -> None:
+        def compared(name: str, was: Mapping[str, JSON], now: Mapping[str, JSON],
+                     steps: Sequence[StepIdentity]) -> None:
             if any(part in was and was[part] != now[part] for part in ("code", "reached") if part in now):
                 changed["code"][name] = None
             read = now["annotated"]
@@ -1328,9 +1392,14 @@ class Plan:
                 changed["annotations"][name] = None
             elif "annotated" not in was and isinstance(read, list) and any(read):
                 changed["unrecorded"][name] = None
+            if "imported" in was and was["imported"] != now["imported"]:
+                changed["standing" if _files(was["imported"]) == _files(now["imported"]) else "imports"][
+                    name] = None
+            elif "imported" not in was and not all(each.attested for step in steps for each in step.imported):
+                changed["unattested"][name] = None
 
         parts = {part: json_value(saved[part], f"saved data {part}")
-                 for part in ("code", "reached", "annotated") if part in saved}
+                 for part in ("code", "reached", "annotated", "imported") if part in saved}
         members = {part: record(held, f"saved data {part}") for part, held in parts.items()
                    if isinstance(held, dict)}
         if members or edited:
@@ -1340,7 +1409,8 @@ class Plan:
             for key in sorted(self.member_steps.keys() & members["reached"].keys()):
                 compared(f"member {key}" if key else "mixture",
                          {part: json_value(held.get(key), part) for part, held in members.items()},
-                         {part: json_value(held[key], part) for part, held in now.items()})
+                         {part: json_value(held[key], part) for part, held in now.items()},
+                         self.member_steps[key])
         else:
             listed_now = {part: listed(held, part, read=json_value, what="each step's code")
                           for part, held in self._listed_code().items()}
@@ -1348,14 +1418,22 @@ class Plan:
                       for part, held in parts.items()}
             for at, step in enumerate((*self.manifest.ran, *self.manifest.steps)):
                 compared(step.name, {part: held[at] for part, held in before.items() if at < len(held)},
-                         {part: held[at] for part, held in listed_now.items()})
+                         {part: held[at] for part, held in listed_now.items()}, (step,))
         found = tuple(f"{kind}.{name}" for kind, names in changed.items() for name in names)
         if found and resume != "relaxed":
             told = {"code": "the code of data step {} changed since the position was saved",
                     "annotations": "the annotations the code of data step {} reads changed since the "
                                    "position was saved",
                     "unrecorded": "the position was saved before Dew recorded the annotations the code of "
-                                  "data step {} reads, so whether they changed is not known"}
+                                  "data step {} reads, so whether they changed is not known",
+                    "imports": "a module the code of data step {} imports changed since the position was "
+                               "saved",
+                    "standing": "what a loaded module that the code of data step {} imports holds beyond "
+                                "what its file says is not what it was when the position was saved: a "
+                                "program set it, or the module was loaded in one process and not in the "
+                                "other",
+                    "unattested": "the position was saved before Dew recorded the modules the code of data "
+                                  "step {} imports, so whether they changed is not known"}
             why = "; ".join(told[kind].format(", ".join(names)) for kind, names in changed.items() if names)
             raise PlanChanged(
                 found,

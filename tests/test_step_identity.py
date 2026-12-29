@@ -4,7 +4,7 @@ user's own reaches where it declares no identity, and every value it holds."""
 from __future__ import annotations
 
 import dataclasses
-import importlib
+import importlib.machinery
 import json
 import operator
 import os
@@ -26,10 +26,11 @@ from reader_support import resumed_changes, saved_after_one
 from resumed_support import positioned
 from saved_code import CONFIGURED, MEMBERS, SAVED, Members, mixed, shifting, typed_rows
 
+from dew._stated import Unestablished, stated
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Configured, Pipeline, mix
-from dew.data.plan import PlanChanged
+from dew.data.plan import PlanChanged, StepIdentity
 from dew.data.sources import Memory
 
 READ = Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1)
@@ -695,6 +696,581 @@ def test_an_exact_resume_holds_the_code_a_users_step_reaches(name, read, written
     assert not unheld
 
 
+IMPORTING = {
+    "__init__": "base = $base\n",
+    "deep": "by = $by\n",
+    "helpers": """def scaled(value):
+    from .deep import by
+    return value * by
+
+
+def raised(value):
+    from .deep import by
+    return value + by
+""",
+    "broken": "from a_module_nothing_installs import gone\nkind = $kind\n",
+    "refused": "return $kind\n",
+    "folder/leaf": "by = $by\n",
+    "settled": "from .deep import by\n\n\ndef settled(value):\n    return value * by\n",
+    "owning": """def getattr(row):
+    return row["id"]
+
+
+def vars(row):
+    return {**row, "id": getattr(row) * $by}
+""",
+    "posing": """from builtins import staticmethod as static
+
+
+class Reader:
+    @static
+    def read(subject, name):
+        return getattr(subject, name)
+
+
+def posed(self, name):
+    return getattr(self, name)
+""",
+    "wrapping": "from .owning import vars\n\n\ndef wrapped(row):\n    return vars(row)\n",
+    "stating": "from builtins import getattr as read\n\n\ndef stated(held):\n    return read(held, 'by')\n",
+    "giving": "from operator import attrgetter as getattr\n",
+    "taking": """from .giving import getattr
+
+
+def taken(subject, name):
+    found, _ = getattr(name, "by")(subject)
+    return found
+""",
+    "aliasing": "class Reader:\n    from builtins import getattr as lookup\n",
+    "declaring": """def reading(getattr):
+    def read(subject, name):
+        global getattr
+        return getattr(subject, name)
+    return read
+""",
+    "looking": "from . import deep\n\n\ndef looked(value, name):\n    return value * getattr(deep, name)\n",
+    "tabled/__init__": "_EXPORTS = {}\n",
+    "tabled/own": "by = $by\n",
+    "holding": """from . import tabled
+from .tabled import own
+
+
+def held(value):
+    return (tabled, value * own.by)[1]
+""",
+    "relaying": "by = __import__('folder.leaf', globals(), fromlist=('by',), level=1).by\n",
+    "trying": "try:\n    from .faster import by\nexcept ImportError:\n    by = 2\n",
+    "faster": "by = 2\n",
+    "placing/__init__": "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)\n",
+    "placing/own": "by = $by\n",
+    "plugins": """import importlib
+
+
+def load(name):
+    return importlib.import_module(name)
+""",
+    "steps": """import importlib
+
+
+class Registry:
+    def import_module(self, name):
+        return len(name)
+
+
+registry = Registry()
+
+
+def in_full(row):
+    from $package.deep import by
+    return {**row, "id": row["id"] * by}
+
+
+def absolute(row):
+    from $package.helpers import scaled
+    return {**row, "id": scaled(row["id"])}
+
+
+def dotted(row):
+    import $package.helpers
+    return {**row, "id": $package.helpers.scaled(row["id"])}
+
+
+def relative(row):
+    from .helpers import scaled
+    return {**row, "id": scaled(row["id"])}
+
+
+def beside(row):
+    def within(value):
+        from . import helpers
+        return helpers.scaled(value)
+    return {**row, "id": within(row["id"])}
+
+
+def called(row):
+    held = importlib.import_module("$package.helpers")
+    return {**row, "id": held.scaled(row["id"])}
+
+
+def built_in(row):
+    held = __import__("helpers", globals(), fromlist=("scaled",), level=1)
+    return {**row, "id": held.scaled(row["id"])}
+
+
+def built_in_within(row):
+    held = __import__("folder.leaf", globals(), level=1)
+    return {**row, "id": row["id"] * held.leaf.by}
+
+
+def through_one_built_in(row):
+    from .relaying import by
+    return {**row, "id": row["id"] * by}
+
+
+def by_place(row):
+    from . import deep
+    return {**row, "id": row["id"] * deep.by}
+
+
+def through_one_holding(row):
+    from .holding import held
+    return {**row, "id": held(row["id"])}
+
+
+def through_one_unloaded(row):
+    from .settled import settled
+    return {**row, "id": settled(row["id"])}
+
+
+def through_one_looking(row):
+    from .looking import looked
+    return {**row, "id": looked(row["id"], "".join(("b", "y")))}
+
+
+def through_one_posing(row):
+    from . import deep
+    from .posing import posed
+    return {**row, "id": row["id"] * posed(deep, "".join(("b", "y")))}
+
+
+def through_ones_class(row):
+    from . import deep
+    from .posing import Reader
+    return {**row, "id": row["id"] * Reader.read(deep, "".join(("b", "y")))}
+
+
+def through_one_wrapping(row):
+    from .wrapping import wrapped
+    return wrapped(row)
+
+
+def through_one_stating(row):
+    from . import deep
+    from .stating import stated
+    return {**row, "id": row["id"] * stated(deep)}
+
+
+def through_one_taking(row):
+    from . import deep
+    from .taking import taken
+    return {**row, "id": row["id"] * taken(deep, "".join(("b", "y")))}
+
+
+def through_an_alias(row):
+    from . import deep
+    from .aliasing import Reader
+    return {**row, "id": row["id"] * Reader.lookup(deep, "".join(("b", "y")))}
+
+
+def through_a_declared_global(row):
+    from . import deep
+    from .declaring import reading
+    return {**row, "id": row["id"] * reading(None)(deep, "".join(("b", "y")))}
+
+
+def through_one_of_its_own(row):
+    from .owning import vars
+    return vars(row)
+
+
+def by_of(held):
+    return held.by
+
+
+def handing(row):
+    from . import deep
+    return {**row, "id": row["id"] * by_of(deep)}
+
+
+def opaque(row):
+    try:
+        from .extension import by
+    except ImportError:
+        by = 2
+    return {**row, "id": row["id"] * by}
+
+
+def in_a_folder(row):
+    from .folder.leaf import by
+    return {**row, "id": row["id"] * by}
+
+
+def through_one_trying(row):
+    from .trying import by
+    return {**row, "id": row["id"] * by}
+
+
+def far(row):
+    from .far import by
+    return {**row, "id": row["id"] * by}
+
+
+def falling_back(row):
+    from .helpers import scaled
+    try:
+        from .broken import gone
+    except ImportError:
+        gone = abs
+    return {**row, "id": gone(scaled(row["id"]))}
+
+
+def refused_by_python(row):
+    from .helpers import scaled
+    try:
+        from .refused import gone
+    except SyntaxError:
+        gone = abs
+    return {**row, "id": gone(scaled(row["id"]))}
+
+
+def lookalike(row):
+    return {**row, "id": row["id"] + registry.import_module("$package.helpers")}
+
+
+def computed(row):
+    name = "helpers"
+    return {**row, "id": importlib.import_module("$package." + name).scaled(row["id"])}
+
+
+def computed_level(row):
+    held = __import__("helpers", globals(), fromlist=("scaled",), level=len(row))
+    return {**row, "id": held.scaled(row["id"])}
+
+
+def placed(row):
+    from .placing.own import by
+    return {**row, "id": row["id"] * by}
+
+
+def handed_on(row):
+    (held,) = map(importlib.import_module, ["$package.helpers"])
+    return {**row, "id": held.scaled(row["id"])}
+
+
+def plugged(row):
+    from .plugins import load
+    return {**row, "id": load("$package.helpers").scaled(row["id"])}
+""",
+    "tops": """import $package.helpers
+
+
+def topmost(row):
+    return {**row, "id": $package.helpers.scaled(row["id"])}
+
+
+def factored(row):
+    return {**row, "id": row["id"] * $package.by}
+""",
+    "coercing": """scale = $by
+
+
+def coerce(row, hints):
+    return {name: value * scale for name, value in row.items() if name in hints}
+""",
+    "calling": """def coerce(row, hints):
+    from .typed import Child, called_back
+    return called_back(row, schema=Child) if "of" in row else row
+""",
+    "reading": """import typing
+
+
+class Read:
+    id: $note
+
+
+def of_its_own(row):
+    return {**row, "fields": len(typing.get_type_hints(Read))}
+""",
+    "asking": """import typing
+
+
+def coerce(row, schema):
+    return {**row, "fields": len(typing.get_type_hints(schema))}
+""",
+    "early": """from typing import get_type_hints as hints
+
+from .typed import Schema
+
+fields = len(hints(Schema))
+""",
+    "typed": """import typing
+
+
+class Child:
+    of: int
+
+
+class Schema:
+    id: $note
+
+
+def coerced(row, *, schema=Schema):
+    from .coercing import coerce
+    return coerce(row, typing.get_type_hints(schema))
+
+
+def called_back(row, *, schema=Schema):
+    from .calling import coerce
+    return coerce(row, typing.get_type_hints(schema))
+
+
+def read_there(row):
+    from .asking import coerce
+    return coerce(row, Schema)
+
+
+def read_early(row):
+    from .early import fields
+    return {**row, "fields": fields}
+
+
+def reading_its_own(row):
+    from .reading import of_its_own
+    return of_its_own(row)
+"""}
+"""A package of the user's whose steps import its modules in their bodies, each its own way, but those of one
+(`tops`), whose module does; some (`typed`) that read annotations beside what they import."""
+
+
+@pytest.fixture
+def importing(tmp_path, monkeypatch) -> Callable[..., Callable]:
+    """A step of `IMPORTING` by name, as a process that has imported its module, and those `loaded` first,
+    alone holds it: of a package with a `file` of its own (`__init__.py`), or of one with none, as the
+    package `tabled` within it has, and with the `faster` module one of its modules tries, or without it."""
+    package = f"user_{uuid4().hex}"
+    for folder in ("folder", "placing", "tabled"):
+        (tmp_path / package / folder).mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    def fresh(step: str, *loaded: str, file: bool = True, faster: bool = False, tabled: bool = True,
+              **blanks: int | str) -> Callable:
+        for name in [name for name in sys.modules if name.partition(".")[0] == package]:
+            del sys.modules[name]
+        for name, source in IMPORTING.items():
+            path = tmp_path / package / f"{name}.py"
+            path.unlink(missing_ok=True)
+            if {"__init__": file, "faster": faster, "tabled/__init__": tabled}.get(name, True):
+                path.write_text(Template(source).substitute(
+                    {"package": package, "by": 2, "base": 1, "kind": 1, "note": "int", **blanks}))
+        importlib.invalidate_caches()
+        for name in loaded:
+            importlib.import_module(f"{package}.{name}")
+        module = next(name for name, source in IMPORTING.items() if f"def {step}(row" in source)
+        return getattr(importlib.import_module(f"{package}.{module}"), step)
+    return fresh
+
+
+@pytest.mark.parametrize("file", [True, False], ids=["a package", "a package of no file"])
+@pytest.mark.parametrize("step", ["in_full", "absolute", "dotted", "relative", "beside", "by_place", "called",
+                                  "built_in", "built_in_within", "through_one_built_in", "in_a_folder",
+                                  "through_one_trying", "through_one_of_its_own",
+                                  "through_one_wrapping", "through_one_stating", "falling_back",
+                                  "refused_by_python", "topmost"])
+def test_an_exact_resume_holds_the_modules_a_step_imports_and_runs_none_to_say_so(step, file, importing):
+    """A module of the user's that a step's body imports, by its full name, by its place in its package or by
+    a call that names it, is code the step reaches, as what that module imports is, the package around it, and
+    one whose import fails, in its code or before Python runs any, which the body falls back from: any of
+    them changed, or put there since, an exact resume is refused and a kept program is another's. Stating
+    them runs none, as their import may do anything, so whether something has loaded one that holds what its
+    file says changes nothing, but for one the step names in full, whose whole its own statement holds. A
+    package with no file of its own, whose name holds no code, is held by the modules the step reads through
+    it."""
+    def reader(*loaded: str, **blanks: int):
+        return read_step(importing(step, *loaded, file=file, **blanks))
+
+    state = saved_after_one(reader)
+    assert resumed_changes(reader(), state) == ()
+    if step not in ("in_full", "absolute", "dotted", "topmost"):
+        assert resumed_changes(reader("helpers", "deep", "folder.leaf"), state) == ()
+    assert refused(reader(by=3), state) == (step != "through_one_trying")
+    assert refused(reader(faster=True), state) == (step == "through_one_trying")
+    assert refused(reader(base=5), state) == file
+    assert refused(reader(kind=5), state) == (step in ("falling_back", "refused_by_python"))
+    kept, again, edited = (stated(importing(step, file=file, by=by, faster=by == 3), "a program")
+                           for by in (2, 2, 3))
+    assert kept == again != edited
+    made = importing(step, file=file)
+    before = set(sys.modules)
+    StepIdentity.of(made)
+    assert not {name for name in sys.modules.keys() - before if name.startswith("user_")}
+
+
+def test_an_exact_resume_holds_that_a_module_a_step_tries_is_not_there(tmp_path, monkeypatch):
+    """A module at the top that a step's body tries, falling back where there is none, is held as absent: once
+    its file is there, the step computes something else, and an exact resume is refused."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    tried, user = f"user_{uuid4().hex}", f"user_{uuid4().hex}"
+    (tmp_path / f"{user}.py").write_text(f"""def step(row):
+    try:
+        from {tried} import by
+    except ImportError:
+        by = 2
+    return {{**row, "id": row["id"] * by}}
+""")
+    step = importlib.import_module(user).step
+    state = saved_after_one(lambda: read_step(step))
+    assert resumed_changes(read_step(step), state) == ()
+    (tmp_path / f"{tried}.py").write_text("by = 3\n")
+    importlib.invalidate_caches()
+    assert refused(read_step(step), state)
+
+
+def test_an_exact_resume_sees_a_package_lose_its_file_and_have_it_again(importing):
+    """What a file's code imports is kept as long as the file holds the same bytes, and read again where a
+    package it reads through has a file no more, or has one again, though the module that reads it is as it
+    was: an exact resume is refused, and then taken, as one that kept nothing would be."""
+    state = saved_after_one(lambda: read_step(importing("through_one_holding")))
+    for tabled in (True, False, True):
+        assert refused(read_step(importing("through_one_holding", tabled=tabled)), state) != tabled
+
+
+def test_an_exact_resume_finds_a_module_where_its_loaded_package_says_it_lies(importing, tmp_path):
+    """A package that something has loaded may have put its modules elsewhere as it ran (`__path__`): one a
+    step imports is found there, as the import finds it, and held as any other."""
+    (tmp_path / "elsewhere").mkdir()
+
+    def reader(by: int):
+        (tmp_path / "elsewhere" / "far.py").write_text(f"by = {by}\n")
+        step = importing("far")
+        package = sys.modules[step.__module__.partition(".")[0]]
+        package.__path__ = [*package.__path__, str(tmp_path / "elsewhere")]
+        return read_step(step)
+
+    state = saved_after_one(lambda: reader(2))
+    assert resumed_changes(reader(2), state) == ()
+    assert refused(reader(3), state)
+
+
+@pytest.mark.parametrize(("step", "loaded", "name", "values", "kinds"), [
+    ("by_place", ["deep"], "by", (5, 6), ["standing"]),
+    ("by_place", ["deep"], "by", (np.arange(2), np.arange(1, 3)), ["standing"]),
+    ("relative", ["helpers"], "scaled", (abs, operator.neg), ["standing"]),
+    ("relative", ["helpers"], "scaled", (abs, "raised"), ["standing"]),
+    ("handing", ["deep"], "by", (5, 6), ["standing"]),
+    ("through_one_unloaded", ["deep"], "by", (5, 6), ["standing"]),
+    ("through_one_looking", ["deep", "looking"], "by", (5, 6), ["code", "standing"]),
+    ("through_an_alias", ["deep", "aliasing"], "by", (5, 6), ["standing"]),
+    ("factored", [], "by", (5, 6), ["standing"])],
+    ids=["a value", "an array", "a function", "another function of the module", "a module handed on",
+         "one an unloaded module imports", "one a loaded module looks up", "one a loaded class looks up",
+         "a package of no file"])
+def test_an_exact_resume_holds_what_a_program_sets_on_a_module_a_step_imports(
+        step, loaded, name, values, kinds, importing):
+    """What a program sets on a loaded module that a step imports by its place in its package, itself or
+    through a module nothing has loaded, or on a package of no file, is nothing a file says: the step that
+    reads it is held by it, whatever it is, and an exact resume with another, or with none set, is refused,
+    naming that, not the files, which are as they were. A loaded module that looks one up by a name it
+    computes is held whole too, as the step's code is."""
+    def reader(*values):
+        read = importing(step, *loaded, file=False)
+        package = read.__module__.partition(".")[0]
+        held = vars(sys.modules[".".join([package, *loaded[:1]])])
+        for value in values:
+            held[name] = held[value] if isinstance(value, str) else value
+        return read_step(read)
+
+    kept, other = values
+    state = saved_after_one(lambda: reader(kept))
+    assert resumed_changes(reader(kept), state) == ()
+    assert [named.partition(".")[0] for named in refusal(reader(other), state)] == kinds
+    assert refused(reader(), state)
+    if isinstance(other, str):
+        assert refused(reader(other), saved_after_one(reader))
+
+
+def test_an_exact_resume_reads_annotations_past_a_helper_a_step_imports_by_its_place(importing):
+    """A step whose parameter defaults to the schema it reads, and which imports a helper by its place in its
+    package, is held by the schema's annotations and by the helper, whether or not something has loaded that:
+    its file says it neither calls the step with another schema nor reads annotations itself (row 21116:
+    every relative import was refused). One that reads those of a class of its own is held by them where
+    something has loaded it."""
+    def reader(step: str, *loaded: str, **blanks: int | str):
+        return read_step(importing(step, *loaded, **blanks))
+
+    state = saved_after_one(lambda: reader("coerced"))
+    for loaded in ((), ("coercing",)):
+        assert resumed_changes(reader("coerced", *loaded), state) == ()
+        assert refused(reader("coerced", *loaded, note="float"), state)
+        assert refused(reader("coerced", *loaded, by=3), state)
+    state = saved_after_one(lambda: reader("reading_its_own", "reading"))
+    assert resumed_changes(reader("reading_its_own", "reading"), state) == ()
+    assert refused(reader("reading_its_own", "reading", note="float"), state)
+
+
+@pytest.mark.parametrize(("step", "loaded"), [
+    ("called_back", ()), ("called_back", ("calling",)), ("read_there", ()), ("read_there", ("asking",)),
+    ("read_early", ()), ("through_one_looking", ()), ("through_one_posing", ()),
+    ("through_one_posing", ("deep", "posing")), ("through_ones_class", ()),
+    ("through_ones_class", ("deep", "posing")), ("through_an_alias", ()),
+    ("through_one_taking", ()), ("through_a_declared_global", ()),
+    ("through_a_declared_global", ("deep", "declaring"))])
+def test_an_exact_resume_refuses_a_helper_that_reads_annotations_the_step_does_not_name(
+        step, loaded, importing):
+    """A helper a step imports by its place that calls it back with another schema, or reads the annotations
+    of what it is handed, reads some that no statement of the step names, as one that nothing has loaded and
+    that reads some as it is imported does, and one that looks an attribute up by a name it computes: an exact
+    resume is refused."""
+    state = saved_after_one(lambda: read_step(importing(step, *loaded)))
+    assert refused(read_step(importing(step, *loaded)), state)
+
+
+@pytest.mark.parametrize("step", ["computed", "computed_level", "handed_on", "plugged", "placed", "opaque"])
+def test_an_exact_resume_refuses_a_step_that_imports_by_a_name_it_computes(step, importing, tmp_path):
+    """No statement of a step says which module it imports by a name, or from a place, that it or a module it
+    imports computes, a package that sets where its modules lie among them, nor what a module of no source
+    imports: an exact resume of one is refused. A method of the user's own named as Python's is imports
+    nothing."""
+    package = importing(step).__module__.partition(".")[0]
+    (tmp_path / package / f"extension{importlib.machinery.EXTENSION_SUFFIXES[0]}").write_bytes(b"no library")
+    state = saved_after_one(lambda: read_step(importing(step)))
+    assert refused(read_step(importing(step)), state)
+    state = saved_after_one(lambda: read_step(importing("lookalike")))
+    assert resumed_changes(read_step(importing("lookalike", by=3)), state) == ()
+
+
+def test_a_position_saved_before_a_plan_held_imports_resumes_where_it_says_them(importing):
+    """A position a Dew saved before a plan recorded the modules its steps import says of one only what the
+    step's own code held: the whole of one something had loaded that the step names in full, so it resumes
+    exactly, and nothing of the rest, so an exact resume is refused, naming that, and a relaxed one reads
+    on."""
+    def resumed(step: str, *loaded: str, resume: str = "exact") -> tuple[str, ...]:
+        def reader(resume: str = "exact"):
+            return read_step(importing(step, *loaded, file=False), resume=resume)
+
+        position = json.loads(saved_after_one(reader))
+        del position["dew_global_position"]["plan"]["imported"]
+        earlier = json.dumps(position).encode()
+        return refusal(reader(), earlier) if resume == "exact" else resumed_changes(reader(resume), earlier)
+
+    assert resumed("in_full", "deep") == ()
+    for step in ("in_full", "relative"):
+        named = resumed(step)
+        assert [name.partition(".")[0] for name in named] == ["unattested"]
+        assert resumed(step, resume="relaxed") == named
+
+
 STATED_IN_A_PROCESS = """import gc
 import importlib
 import json
@@ -981,8 +1557,6 @@ def test_a_step_reading_a_class_whose_annotations_a_users_provider_states_holds_
     does (`__annotate_func__`), which a step's identity leaves out as machinery; the user's stays (row
     20957: skipped by its slot, then by the name its closure reads; row 20989: as a dunder no user wrote,
     the user's provider was dropped, and a stale exact cursor accepted)."""
-    from dew.data.plan import StepIdentity
-
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
 
@@ -1226,8 +1800,6 @@ def test_a_programs_code_is_stated_with_the_annotations_it_reads_or_not_at_all(w
     anew; and what its methods take from themselves by such names leaves it one. A function bound by hand to
     a value whose class does not bind it so, a class method's among them, is stated by its own code, read on
     that value."""
-    from dew._stated import Unestablished, stated
-
     (user,) = written((UNNAMED,))({})
     held = stated(user.reading, "a program")
     assert stated(user.reading, "a program") == held

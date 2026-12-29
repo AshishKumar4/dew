@@ -12,7 +12,6 @@ import dis
 import enum
 import functools
 import importlib.metadata
-import importlib.util
 import inspect
 import site
 import sys
@@ -77,27 +76,29 @@ def own_source(name: str | None) -> bool:
     if held is not None and held[0] is module:
         return held[1]
     path = recorded(name)
-    own = path is not None and _own_place(path, name.partition(".")[0])
+    own = path is not None and own_place(path, name.partition(".")[0])
     _OWN[name] = (module, own)
     return own
 
 
-def _own_place(path: Path, package: str) -> bool:
+def own_place(path: Path, package: str) -> bool:
     """Whether the file `path` of the top-level `package` is a user's: no distribution's, no library's."""
     placed = within(path, installed())
     return not (placed and owners(package)) and (placed or not within(path, standard()))
 
 
-def own_import(name: str) -> bool:
-    """Whether importing the module `name` gives a user's own (`own_source`), told of one nothing has loaded
-    by where its top-level package is found, which loads nothing."""
-    package = name.partition(".")[0]
-    if package in sys.modules:
-        return own_source(name if name in sys.modules else package)
-    spec = importlib.util.find_spec(package)
-    places = () if spec is None else (*([spec.origin] if spec.has_location and spec.origin else ()),
-                                      *(spec.submodule_search_locations or ()))
-    return any(_own_place(Path(place).resolve(), package) for place in places)
+def own_namespace(module: types.ModuleType) -> bool:
+    """Whether the loaded `module` is a namespace package of the user's: a folder of theirs with no file of
+    its own (`__init__.py`), so no code but that of the modules in it."""
+    package = module.__name__.partition(".")[0]
+    return vars(module).get("__file__") is None and any(
+        own_place(Path(place).resolve(), package) for place in vars(module).get("__path__", ()))
+
+
+def own_folder(module: types.ModuleType) -> bool:
+    """Whether the loaded `module` is such a package (`own_namespace`), as is each package around it."""
+    around = sys.modules.get(module.__name__.rpartition(".")[0])
+    return own_namespace(module) and (around is None or own_folder(around))
 
 
 _OWN: dict[str, tuple[object, bool]] = {}

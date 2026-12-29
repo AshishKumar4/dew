@@ -23,7 +23,7 @@ import sys
 import types
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Collection, Hashable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -37,7 +37,7 @@ from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _keys, _sources
+from dew import _imported, _keys, _module_source, _sources
 from dew._annotations import (
     NO_STEPS,
     UNTAKEN,
@@ -45,7 +45,7 @@ from dew._annotations import (
     Receiver,
     Rows,
     Unattributed,
-    annotation_reads,
+    code_reads,
     reads_receiver,
     stated_annotation,
 )
@@ -137,8 +137,8 @@ _OWN = contextvars.ContextVar("own_code_stated", default=True)
 _HERE = contextvars.ContextVar("devices_stated_here", default=False)
 _PLACED = contextvars.ContextVar("array_placement_stated", default=True)
 type Left = dict[tuple[int, Receiver | None], AnnotationReads]
-"""What a statement leaves out of what its code reads of annotations (`stated`), by the function that reads
-it, by its identity, and what that is called on."""
+"""What a statement leaves out (`stated`) of what its code reads of annotations and of the user's modules it
+imports, by the function that does, by its identity, and what that is called on."""
 _LEFT: contextvars.ContextVar[Left | None] = contextvars.ContextVar("annotations_left", default=None)
 _ROWS: contextvars.ContextVar[Rows] = contextvars.ContextVar("parameters_of_rows", default=NO_STEPS)
 _Entry = tuple[type | None, frozenset[str]]
@@ -426,12 +426,17 @@ def _named_field(tag: bytes, child, child_at: str, entry: _Entry,
 
 
 class AnnotationReads(NamedTuple):
-    """What a function's code reads of annotations (`dew._annotations.annotation_reads`): each read, or why
-    one is of a value it does not name."""
+    """What a function's code reads of annotations (`dew._annotations.code_reads`): each read, or why one is
+    of a value it does not name; the user's modules it `imports`, those the function's statement holds
+    `whole`, as it does one something has loaded that its code names in full
+    (`dew._sources.function_reads`), and the `names` it may read of one (`dew._module_source.names`)."""
 
     function: str
     reads: tuple[Read, ...]
     unknown: Unattributed | None
+    imports: tuple[_imported.Import, ...] = ()
+    whole: frozenset[str] = frozenset()
+    names: frozenset[str] = frozenset()
 
     def answered(self, at: str) -> list[tuple[str, object]]:
         """Each read's spelling and its answer, asked as the code asks it, so nothing it does not read is
@@ -458,24 +463,74 @@ class _Bound(NamedTuple):
     entry: _Entry
 
 
-def _annotation_fields(function: types.FunctionType, cells: Mapping[str, object], at: str, entry: _Entry,
-                       receiver: Receiver | None) -> list:
+class Imported(NamedTuple):
+    """The user's modules that code imports as it runs: the `code` of each by its full name, and by its own
+    what stands in a loaded one that its file does not prove (`dew._imported.imported_code`), each by a
+    digest."""
+
+    code: Mapping[str, str]
+    standing: Mapping[str, str]
+
+
+_STANDING = contextvars.ContextVar[frozenset[str]]("standing_values_being_stated", default=frozenset())
+
+
+def imported_code(asked: Collection[_imported.Import], read: Collection[str], at: str, *,
+                  placed: bool) -> Imported:
+    """The user's modules that the imports `asked` run, for code that reads the names `read`; refused where
+    one leaves which modules it imports unsaid, or holds a value that has no statement. A value that stands
+    in one is stated (`stated`, as `placed`) with what its own code imports, where one stated around it is
+    told by its name alone."""
+    if not asked:
+        return Imported({}, {})
+    found = _imported.imported_code(asked, read, _code)
+    if found.unsaid:
+        raise Unestablished(f"{at}: a module it imports leaves unsaid which others it does "
+                            f"({', '.join(found.unsaid)})")
+    around = _STANDING.get()
+    with scoped(_STANDING, around | found.standing.keys()):
+        return Imported(found.modules, {
+            name: "stated around it" if name in around else stated(
+                held, f"{at} ({name})", here=_HERE.get(), placed=placed)
+            for name, held in found.standing.items()})
+
+
+def _code_fields(function: types.FunctionType, cells: Mapping[str, object], read: Mapping[str, object],
+                 at: str, entry: _Entry, receiver: Receiver | None) -> list:
     """What `function`'s code, called on `receiver` where it is reached as its method, reads of annotations,
-    each answer under its place and spelling (`AnnotationReads`); in a statement that leaves them out
-    (`stated`'s `left`), none, kept there."""
+    each answer under its place and spelling, and the user's modules it imports (`Imported`), by their names,
+    of which its other fields hold those of `read` alone (`AnnotationReads`), those that may read annotations
+    or call a step whole too (`CodeReads.walked`); in a statement that leaves the first two out (`stated`'s
+    `left`), the last alone, the others kept there."""
     named, steps = f"{function.__module__}.{function.__qualname__}", _ROWS.get()
     try:
-        found = AnnotationReads(named, tuple(annotation_reads(
+        read_by = code_reads(
             function, cells, receiver=receiver, taken=steps.get(function.__code__, UNTAKEN), steps=steps,
-            strict=_sources.own_source(function.__module__))), None)
+            strict=_sources.own_source(function.__module__))
+        found = AnnotationReads(
+            named, tuple(read_by.annotations), None,
+            tuple(dict.fromkeys(each for each in read_by.imports if _imported.stated(each.module))),
+            frozenset(name for name, held in read.items() if isinstance(held, types.ModuleType)
+                      and held.__name__ == name and _sources.own_source(name)),
+            _module_source.names(function.__code__) if read_by.imports else frozenset())
+        walked = {module.__name__: module for module in read_by.walked
+                  if module.__name__ not in read and _sources.own_source(module.__name__)}
     except Unattributed as unknown:
-        found = AnnotationReads(named, (), unknown)
+        found, walked = AnnotationReads(named, (), unknown), {}
+    held = [_named_field(f"g:{name}".encode(), module, f"{at} ({named}'s import {name})", entry, at)
+            for name, module in sorted(walked.items())]
     if (left := _LEFT.get()) is not None:
-        if found.reads or found.unknown is not None:
+        if found.reads or found.imports or found.unknown is not None:
             left[id(function), receiver] = found
-        return []
-    return [_named_field(f"a:{place}:{spelled}".encode(), answer, f"{at} ({named}'s {spelled})", entry, at)
-            for place, (spelled, answer) in enumerate(found.answered(at))]
+        return held
+    modules = imported_code(found.imports, found.names, at, placed=_PLACED.get())
+    return [*held,
+            *(_named_field(f"a:{place}:{spelled}".encode(), answer, f"{at} ({named}'s {spelled})", entry, at)
+              for place, (spelled, answer) in enumerate(found.answered(at))),
+            *(_named_field(f"i:{name}".encode(), digest, f"{at} ({named}'s import {name})", entry, at)
+              for name, digest in sorted(modules.code.items())),
+            *(_named_field(f"s:{name}".encode(), digest, f"{at} ({named}'s import, {name})", entry, at)
+              for name, digest in sorted(modules.standing.items()))]
 
 
 def _called_on(receiver: Receiver, function, entry: _Entry) -> _Entry | _Bound:
@@ -523,11 +578,14 @@ def _reads_synthetic(
             _named_field(f"c:{name}".encode(), node_val, f"{at} ({named}'s closure, {name})", entry, at)
         )
     if not library:
+        own = _sources.own_source(function.__module__)
         for name, glob_val in sorted(read.items()):
+            if own and isinstance(glob_val, types.ModuleType) and _sources.own_folder(glob_val):
+                continue  # No code: the modules read through it are among the imports (`_code_fields`).
             children.append(
                 _named_field(f"g:{name}".encode(), glob_val, f"{at} ({named}'s global {name})", entry, at)
             )
-        children += _annotation_fields(function, cells, at, entry, receiver)
+        children += _code_fields(function, cells, read, at, entry, receiver)
     children.append(((function.__defaults__, function.__kwdefaults__), f"{at} ({named}'s defaults)", entry))
     return _rime.StatedNode(_NK.FUNCTION_READS, b"", children)
 
@@ -898,10 +956,10 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     program closing over a model's weights, which naming it would read whole); with `here`, a device of this
     process's is stated by its place among them, so each process of a run states alike what it does on its
     own devices. With `placed=False`, a data step holds an array's type and values across devices. With
-    `left`, what the code reads of annotations is left out and kept there, by the function that reads it: the
-    statement a Dew before it held them made (`dew.data.plan`), a data step's found by the parameters its
-    `rows` are handed to (`dew._annotations.rows_of`), and those of a method, `value`, by the `receiver` it is
-    bound to."""
+    `left`, what the code reads of annotations and the user's modules it imports are left out and kept there,
+    by the function that does: the statement a Dew before it held them made (`dew.data.plan`), a data step's
+    found by the parameters its `rows` are handed to (`dew._annotations.rows_of`), and those of a method,
+    `value`, by the `receiver` it is bound to."""
     with (scoped(_OWN, own), scoped(_HERE, here), scoped(_PLACED, placed), scoped(_LEFT, left),
           scoped(_ROWS, NO_STEPS if rows is None else rows)):
         digest, _ = stated_with_stats(value, at, known, installed=installed, receiver=receiver)

@@ -35,7 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
 
-from dew import _sources
+from dew import _imported, _imports, _sources
 
 ANNOTATIONS = "__annotations__"
 
@@ -54,14 +54,17 @@ class Read(NamedTuple):
     answers: Callable[[], object]
 
 
+_READERS = {"typing": ("get_type_hints",),
+            "inspect": ("get_annotations", "signature", "getfullargspec"),
+            "annotationlib": ("get_annotations", "call_annotate_function"),
+            "typing_extensions": ("get_type_hints", "get_annotations")}
+"""Python's functions that answer with an object's annotations, those of what a call of it takes among them,
+by their modules."""
+
+
 def _readers() -> tuple[Callable, ...]:
-    """Python's functions that answer with an object's annotations, of each module of them loaded, those of
-    what a call of it takes among them."""
-    named = {"typing": ("get_type_hints",),
-             "inspect": ("get_annotations", "signature", "getfullargspec"),
-             "annotationlib": ("get_annotations", "call_annotate_function"),
-             "typing_extensions": ("get_type_hints", "get_annotations")}
-    return tuple(reader for module, names in named.items() for name in names
+    """`_READERS`, of each module of them loaded."""
+    return tuple(reader for module, names in _READERS.items() for name in names
                  if (reader := getattr(sys.modules.get(module), name, None)) is not None)
 
 
@@ -74,11 +77,27 @@ _WHOLE: tuple[Callable, ...] = (inspect.getmembers, inspect.getmembers_static)
 _LOOKS: tuple[Callable, ...] = (*_BY_NAME, *_WHOLE, vars, globals)
 """Those that look an attribute up, or give every one, of anything they are handed."""
 
+_IMPORTS = (importlib.import_module, __import__)
+"""Python's functions that import a module by its name: the first gives the module, the other its top-level
+package, or the module where names are taken from it (`fromlist`)."""
+
+_IMPORT_TAKES = (("name", "globals", "locals", "fromlist", "level"), ("name", "package"))
+"""What `__import__` and `importlib.import_module` take, in order."""
+
 _FINDS = (
     sys.modules, vars(sys).get("_getframe"), importlib.import_module, importlib.reload, pkgutil.resolve_name,
     __import__, eval, exec, locals, inspect.currentframe, inspect.stack, inspect.trace, gc.get_objects,
     gc.get_referrers)
 """What finds a module, a frame or an object by itself, handed none that holds it."""
+
+_READ_BY = frozenset({*(f"?.{name}" for name in _NAMES), *(
+    f"{module}.{name}" for module, names in _READERS.items() for name in names)})
+"""What code reads annotations by, each by its full name, or an attribute's own (`dew._module_source`)."""
+
+_FOUND_BY = frozenset({"sys.modules", "builtins.globals", "builtins.vars", *(
+    f"{each.__module__}.{each.__name__}" for each in _FINDS
+    if isinstance(each, types.FunctionType | types.BuiltinFunctionType))})
+"""What code finds a step it is not handed by (`_FINDS`), alike."""
 
 _ABOUT = frozenset(("__name__", "__qualname__", "__module__", "__doc__", "__class__", "__dict__"))
 """The names Python keeps for itself by which a step, its class or an instance says what it is."""
@@ -101,11 +120,18 @@ _OVER: tuple[Callable, ...] = (dict, list, tuple, sorted, enumerate, zip, revers
 
 class _Known(NamedTuple):
     """A value the code names, spelled as it names it; `received` where it is, or is found from, what a
-    method is called on."""
+    method is called on, and `imported` where from a module the code imports as it runs."""
 
     value: object
     spelled: str
     received: bool = False
+    imported: bool = False
+
+
+class _Unloaded(NamedTuple):
+    """A package of the user's that the code imports and nothing has loaded, by its full name."""
+
+    name: str
 
 
 class Receiver(NamedTuple):
@@ -145,10 +171,11 @@ class _Mark:
     """A place that holds no value the walk names, and says what it is."""
 
 
-type _Slot = _Known | _Namespace | _Lookup | Receiver | _Mark | None
+type _Slot = _Known | _Unloaded | _Namespace | _Lookup | Receiver | _Mark | None
 """One place of the walk's stack: a value the code names, the class a method is called on among them, a
-namespace or its lookup, the instance a method is called on, a call's empty place (`_NULL`), a data step's row
-or what it holds (`_ROW`), a lookup in one (`_ROW_METHOD`), or a value it computes."""
+package it imports that nothing has loaded, a namespace or its lookup, the instance a method is called on, a
+call's empty place (`_NULL`), a data step's row or what it holds (`_ROW`), a lookup in one (`_ROW_METHOD`), or
+a value it computes."""
 
 _NULL, _ROW, _ROW_METHOD = _Mark(), _Mark(), _Mark()
 
@@ -247,8 +274,8 @@ def _within(value):
     if isinstance(value, staticmethod | classmethod):
         return (value.__func__,)
     if isinstance(value, type | types.ModuleType):
-        name = value.__module__ if isinstance(value, type) else value.__name__
-        return tuple(vars(value).values()) if _sources.own_source(name) else ()
+        own = _sources.own_source(value.__module__) if isinstance(value, type) else _own_module(value)
+        return tuple(vars(value).values()) if own else ()
     if isinstance(value, types.FunctionType):
         named = () if _sources.own_source(value.__module__) else (
             *_sources.closed_over(value).values(), *(value.__defaults__ or ()),
@@ -257,6 +284,10 @@ def _within(value):
     if _sources.own_source(type(value).__module__) or isinstance(value, types.SimpleNamespace):
         return _attributes(value)
     return (vars(value).get("__wrapped__"),) if type(value).__dictoffset__ else ()
+
+
+def _own_module(module: types.ModuleType) -> bool:
+    return _sources.own_source(module.__name__) or _sources.own_namespace(module)
 
 
 def _attributes(value):
@@ -360,6 +391,8 @@ class _Walk:
         self.steps = {step: taken for step, taken in steps.items() if taken.found_by}
         self.stack: list[_Slot] = []
         self.reads: list[Read] = []
+        self.imports: list[_imported.Import] = []
+        self.walked: list[types.ModuleType] = []
         self.readers = _readers()
         self.instructions = list(dis.get_instructions(code))
         # A name the code stores once holds what that one store gave it wherever it is read; an argument
@@ -432,15 +465,33 @@ class _Walk:
     def _used(self, slot: _Slot) -> None:
         """`slot` handed on, past what the walk follows: a reader may be asked of anything, and a namespace
         may give up its every value."""
-        reads = (*self.readers, *(_LOOKS if self.strict else ()))
+        reads = (*self.readers, *((*_LOOKS, *_IMPORTS) if self.strict else ()))
         if isinstance(slot, _Known) and self._among(slot.value, reads):
             raise Unattributed(f"{slot.spelled} handed on rather than called")
         if self._leads_again(slot):
             raise Unattributed(f"{_spelled(slot)}, which leads to the step, handed on")
+        self._refuse_folder(slot)
+        self._whole(slot)
         if isinstance(slot, _Lookup):
             slot = slot.names
         if isinstance(slot, _Namespace):
             self._taken(slot.of, slot.spelled, _held_by)
+
+    def _whole(self, slot: _Slot) -> None:
+        """A loaded module of the user's that the code imports, used but by an attribute it names: any name of
+        it may be read (`*`)."""
+        module = _value(slot)
+        if (isinstance(slot, _Known) and slot.imported and isinstance(module, types.ModuleType)
+                and _sources.own_source(module.__name__)):
+            self.imports.append(_imported.Import(module.__name__, ("*",)))
+
+    def _refuse_folder(self, slot: _Slot) -> None:
+        """A package of no file, of the user's, used but by an attribute the code names: it holds no code, and
+        which of its modules that use reaches nothing says."""
+        module = _value(slot)
+        if self.strict and (_imported.folder(slot.name) if isinstance(slot, _Unloaded) else
+                            isinstance(module, types.ModuleType) and _sources.own_namespace(module)):
+            raise Unattributed(f"{_spelled(slot)}, a package of no file, whose modules it takes by no name")
 
     @staticmethod
     def _among(value, functions: tuple[Callable, ...]) -> bool:
@@ -470,14 +521,11 @@ class _Walk:
         elif name == "PUSH_NULL":
             self.stack.append(_NULL)
         elif name == "IMPORT_NAME":
-            _, level = self._popped(), self._popped()
-            # A relative import names no module by itself.
-            beside = not isinstance(level, _Known) or level.value != 0
-            module = None if beside else sys.modules.get(
-                each.argval if self._from(each) else each.argval.partition(".")[0])
-            if module is None and self.steps and (beside or _sources.own_import(each.argval)):
-                raise Unattributed(f"{each.argval}, a module of the user's this does not read")
-            self.stack.append(None if module is None else _Known(module, each.argval))
+            taken, level = _value(self._popped()), _value(self._popped())
+            assert isinstance(level, int) and (taken is None or isinstance(taken, tuple))
+            full = _imported.named(each.argval, level, _imported.package(self.globals))
+            self.stack.append(None if full is None else self._imports(
+                _imported.Import(full, tuple(taken or ())), full if taken else full.partition(".")[0]))
         elif name == "IMPORT_FROM":
             self.stack.append(self._held(self.stack[-1] if self.stack else None, each.argval))
         elif name == "COPY":
@@ -534,11 +582,59 @@ class _Walk:
             self._popped()
         self.stack += [None] * leaves
 
-    def _from(self, each: dis.Instruction) -> bool:
-        """Whether an import names what it takes from its module (`from a.b import c`), whose module it then
-        leaves, not the package it is in."""
-        after = self.instructions[self.instructions.index(each) + 1]
-        return after.opname == "IMPORT_FROM"
+    def _imports(self, asked: _imported.Import, left: str) -> _Slot:
+        """The module `left` that an import (`asked`) leaves, where something has loaded it: none is imported
+        to be read. One of the user's nothing has loaded is a package whose attributes may be its modules
+        (`_Unloaded`), or none."""
+        self.imports.append(asked)
+        users = _imported.users(asked.module)
+        if users and self.strict:
+            self._followed(asked)
+        if (module := sys.modules.get(left)) is not None:
+            return _Known(module, left, imported=True)
+        return self._unloaded(left) if users else None
+
+    def _followed(self, asked: _imported.Import) -> None:
+        """The modules of the user's that `asked` gives, where what they run may read annotations, or call a
+        step of `steps` with values of its own: each is walked as something loaded it (`walked`), and told
+        apart where nothing has. Their files say where neither may be."""
+        steps = {code.co_filename for code in self.steps}
+        if not _imported.reaches([asked], steps, _READ_BY | _FOUND_BY if steps else _READ_BY):
+            return
+        within = [*filter(_imported.there, (f"{asked.module}.{taken}" for taken in asked.taken))]
+        whole = [asked.module] if not asked.taken or len(within) < len(asked.taken) else []
+        for name in filter(_imported.there, (*within, *whole)):
+            if name not in sys.modules:
+                raise Unattributed(f"{name}, a module of the user's nothing has loaded, which may read "
+                                   "annotations or call the step")
+            self.walked.append(sys.modules[name])
+
+    @staticmethod
+    def _unloaded(name: str) -> _Unloaded | None:
+        return _Unloaded(name) if _imported.folders(name) is not None else None
+
+    def _imports_by(self, function: _Known, given: Mapping[str, _Slot]) -> _Slot:
+        """The module that a call of one of Python's functions that import by a name (`_IMPORTS`) gives, its
+        arguments `given` by their names; refused where the code computes one that says which."""
+        name, whole, taken = _named(given.get("name")), function.value is _IMPORTS[0], ()
+        if whole:
+            level = len(name or "") - len((name or "").lstrip("."))
+            within = _named(given.get("package"))
+        else:
+            level = _value(given["level"]) if "level" in given else 0
+            within = _package(given.get("globals"))
+            if "fromlist" in given:
+                taken = _strings(given["fromlist"])
+        if name is None or taken is None or not isinstance(level, int) or (level and within is None):
+            if self.strict:
+                raise Unattributed(f"{function.spelled}({_spelled(given.get('name'))}), a module it imports "
+                                   "by a name it computes")
+            return None
+        full = _imported.named(name.lstrip(".") if whole else name, level, within or "")
+        if full is None:
+            return None
+        return self._imports(_imported.Import(full, taken),
+                             full if whole else _imports.returned(name, full, taken))
 
     def _global(self, name: str) -> _Slot:
         if name in self.globals:
@@ -564,7 +660,7 @@ class _Walk:
         """Whether `slot` is a step (`steps`), its class, an instance of it, or a module that may hold it."""
         held = _value(slot)
         if isinstance(held, types.ModuleType):
-            return bool(self.steps) and _sources.own_source(held.__name__)
+            return bool(self.steps) and _own_module(held)
         return any(_is_step(held, code, taken) for code, taken in self.steps.items())
 
     def _leads_out(self, slot: _Slot, name: str) -> bool:
@@ -627,12 +723,24 @@ class _Walk:
             kind = _class(slot)
             own = kind is not None and inspect.getattr_static(kind, name) is _CLASS
             return self._kind(slot, spelled) if own else None
+        if isinstance(slot, _Unloaded):
+            self.imports.append(_imported.Import(slot.name, (name,)))
+            return self._unloaded(f"{slot.name}.{name}")
         if not isinstance(slot, _Known) or not isinstance(slot.value, types.ModuleType | type):
             return None
+        if isinstance(slot.value, types.ModuleType):
+            self._of_package(slot.value, name, imported=slot.imported)
         found = inspect.getattr_static(slot.value, name, None)
         if found is None or (isinstance(slot.value, type) and isinstance(found, _Descriptor)):
             return None
-        return self._named_again(_Known(found, spelled, slot.received))
+        return self._named_again(_Known(found, spelled, slot.received, slot.imported))
+
+    def _of_package(self, module: types.ModuleType, name: str, *, imported: bool) -> None:
+        """The attribute `name` of a loaded package of no file, or of a loaded package of the user's that the
+        code `imported`, which may be a module of its folder."""
+        if _sources.own_namespace(module) or (imported and "__path__" in vars(module)
+                                              and _sources.own_source(module.__name__)):
+            self.imports.append(_imported.Import(module.__name__, (name,)))
 
     @staticmethod
     def _kind(slot: _Slot, spelled: str) -> _Known | None:
@@ -653,7 +761,8 @@ class _Walk:
             # Of a class, called with what it looks in and the name (`type.__getattribute__(X, name)`).
             found = _Known(getattr, f"{_spelled(held)}.{name}")
         else:
-            if not self._leads_again(held):
+            if not (self._leads_again(held) or isinstance(held, _Unloaded)
+                    or isinstance(_value(held), types.ModuleType)):
                 self._used(held)
             found = _ROW_METHOD if held is _ROW and name in _OF_ROWS else self._held(held, name)
         # Called at once, it leaves a second place for the object it is a method of, or an empty one.
@@ -682,6 +791,8 @@ class _Walk:
             return
         if self._leads_again(slot):
             raise Unattributed(f"{spelled}, by a name it computes, which may be the step")
+        self._refuse_folder(slot)
+        self._whole(slot)
         if isinstance(slot, Receiver):
             if (held := _own_annotations(slot.kind)) is not None:
                 self.reads.append(Read(f"{spelled}, by any name", lambda: held))
@@ -712,8 +823,11 @@ class _Walk:
             self._taken(names.of, f"{names.spelled}[...]", _held_by)
         elif name in _NAMES:
             self._read(names.of, f"{names.spelled}[{name!r}]", str(name), _held_by)
-        elif self.steps and names.of is not None and name is not None:
-            return self._named_again(_Known(_held_by(names.of.value, name), f"{names.spelled}[{name!r}]"))
+        elif names.of is not None and name is not None:
+            if isinstance(names.of.value, types.ModuleType):
+                self._of_package(names.of.value, name, imported=names.of.imported)
+            if self.steps:
+                return self._named_again(_Known(_held_by(names.of.value, name), f"{names.spelled}[{name!r}]"))
         return None
 
     def _called(self, count: int, keywords: tuple[str, ...]) -> None:
@@ -752,6 +866,10 @@ class _Walk:
             if self.steps and not own:
                 raise Unattributed("globals() of a module nothing loaded")
             found = _Namespace(_Known(module, "its module") if own else None, "globals()")
+        elif self._among(function.value, _IMPORTS):
+            found = self._imports_by(function, {
+                **dict(zip(_IMPORT_TAKES[function.value is _IMPORTS[0]], positional, strict=False)),
+                **dict(zip(keywords, arguments[len(positional):], strict=True))})
         elif function.value is type and len(arguments) == 1:
             found = self._kind(first, f"type({_spelled(first)})")
         elif self._among(function.value, _BY_NAME) and len(positional) > 1:
@@ -806,6 +924,8 @@ class _Walk:
 def _spelled(slot: _Slot) -> str:
     if isinstance(slot, _Known | _Namespace):
         return slot.spelled
+    if isinstance(slot, _Unloaded):
+        return slot.name
     return "a row" if slot is _ROW else "itself" if isinstance(slot, Receiver) else "a value"
 
 
@@ -826,6 +946,20 @@ def _class(slot: _Slot) -> type | None:
 def _named(slot: _Slot) -> str | None:
     """The string a value the code names is, None of any other."""
     return slot.value if isinstance(slot, _Known) and isinstance(slot.value, str) else None
+
+
+def _strings(slot: _Slot) -> tuple[str, ...] | None:
+    """The strings of the sequence, or of the None, that the code names; None of any other value."""
+    held = () if isinstance(slot, _Known) and slot.value is None else _value(slot)
+    return tuple(map(str, held)) if isinstance(held, tuple | list) else None
+
+
+def _package(slot: _Slot) -> str | None:
+    """The package that relative imports start from by the globals `slot` holds, None of any other value."""
+    held = slot.of.value if isinstance(slot, _Namespace) and slot.of is not None else _value(slot)
+    if isinstance(held, types.ModuleType) and isinstance(slot, _Namespace):
+        held = vars(held)
+    return _imported.package(held) if isinstance(held, dict) else None
 
 
 def _or_none(look: Callable, value, name: str):
@@ -927,11 +1061,31 @@ def annotation_reads(function: types.FunctionType, cells: Mapping[str, object], 
     is reached from (`rows_of`); raised `Unattributed` where one is of a value the code does not name. Where
     not `strict`, one that may be only by a name the code computes, of a value nothing names, is none: a
     library's code, which its version states."""
+    return code_reads(function, cells, receiver=receiver, taken=taken, steps=steps, strict=strict).annotations
+
+
+class CodeReads(NamedTuple):
+    """What a function's code reads (`code_reads`): of `annotations` (`annotation_reads`), and the modules it
+    `imports`, by a statement, by a call of one of Python's functions that import by a name (`_IMPORTS`), or
+    by an attribute of a package of no file (`dew._sources.own_namespace`), those of them `walked` as loaded
+    (`_Walk._followed`)."""
+
+    annotations: list[Read]
+    imports: list[_imported.Import]
+    walked: list[types.ModuleType]
+
+
+def code_reads(function: types.FunctionType, cells: Mapping[str, object], *,
+               receiver: Receiver | None = None, taken: Taken = UNTAKEN, steps: Rows = NO_STEPS,
+               strict: bool = True) -> CodeReads:
+    """`annotation_reads`, and what else the same code reads that no global of its function states."""
     for default in (*(function.__defaults__ or ()), *(function.__kwdefaults__ or {}).values()):
         if any(_holds(default, code, step) for code, step in steps.items() if step.found_by):
             raise Unattributed("a parameter whose default may call the step with values of its own")
-    walks = _walks(function, cells, receiver, taken, steps, strict=strict)
-    return [read for walk in walks for read in walk.walk()]
+    walks = [*_walks(function, cells, receiver, taken, steps, strict=strict)]
+    return CodeReads([read for walk in walks for read in walk.walk()],
+                     [each for walk in walks for each in walk.imports],
+                     [each for walk in walks for each in walk.walked])
 
 
 def reads_receiver(function: types.FunctionType, cells: Mapping[str, object], receiver: Receiver) -> bool:
