@@ -17,9 +17,12 @@ from dew.nn.backbones.decoder_block import ReadsMixing
 from dew.nn.flops import counted_flops, parameter_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
 from dew.nn.kv_cache import CacheSpec, cache_of
+from dew.nn.kv_rings import later_cache_of
 from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
+from dew.nn.pass_rules import in_branch
 from dew.nn.precision import scaled
 from dew.nn.protocols import (
+    AttendsPassWindow,
     ProjectionGroup,
     ReadsTrain,
     Routes,
@@ -62,9 +65,9 @@ class ParallelMixers(nn.Module):
     def setup(self):
         self.mixers = tuple(factory(name=name) for name, factory, _, _, _ in self.branches)
 
-    def branch_mixers(self) -> tuple[nn.Module, ...]:
-        """Each branch's mixer, unbound, as its factory builds it (`pass_rules.BranchedMixer`)."""
-        return tuple(factory(name=name, parent=None) for name, factory, _, _, _ in self.branches)
+    def branch_mixers(self) -> Mapping[str, nn.Module]:
+        """Each branch's mixer, unbound, as its factory builds it, by name (`pass_rules.BranchedMixer`)."""
+        return {name: factory(name=name, parent=None) for name, factory, _, _, _ in self.branches}
 
     @property
     def reads(self) -> frozenset[str]:
@@ -108,6 +111,13 @@ class ParallelMixers(nn.Module):
         return self._branches_counted(parameter_flops, lengths)
 
     @nn.nowrap
+    def later_pass_flops(self, lengths) -> float:
+        """Its branches' later passes' work beyond each call's count, each attention reading its own first
+        pass's keys beside its window's (`AttendsPassWindow`)."""
+        return sum(mixer.later_pass_flops(lengths) for _, factory, *_ in self.branches
+                   if isinstance(mixer := factory(parent=None), AttendsPassWindow))
+
+    @nn.nowrap
     def _branches_counted(self, counter, lengths) -> float:
         """`counter`'s count of each branch, summed."""
         return sum(counter(factory(parent=None), lengths) for _, factory, *_ in self.branches)
@@ -117,12 +127,16 @@ class ParallelMixers(nn.Module):
         return declared_groups(*self.mixers)
 
     @nn.nowrap
-    def cache_spec(self, rows: int) -> CacheSpec:
-        """Each branch's decode cache for `rows` rows under the branch's name (`cache_of`), a branch that
-        keeps none left out."""
-        held = {name: cache_of(mixer, rows)
-                for mixer, (name, *_) in zip(self.mixers, self.branches, strict=True)}
+    def cache_spec(self, rows: int, *, of: Callable[[nn.Module, int], CacheSpec] = cache_of) -> CacheSpec:
+        """Each branch's decode cache for `rows` rows under the branch's name (`of`), a branch that keeps
+        none left out."""
+        held = {name: of(mixer, rows) for mixer, (name, *_) in zip(self.mixers, self.branches, strict=True)}
         return {name: spec for name, spec in held.items() if spec}
+
+    @nn.nowrap
+    def later_cache_spec(self, rows: int) -> CacheSpec:
+        """Each branch's decode cache in a loop's later pass (`kv_rings.later_cache_of`)."""
+        return self.cache_spec(rows, of=later_cache_of)
 
     def __call__(self, x, call: MixerCall = PLAIN_CALL, *, train: bool = False,
                  prediction_phase: PredictionPhase = 'ordinary',
@@ -136,7 +150,8 @@ class ParallelMixers(nn.Module):
                 **({'prediction_phase': prediction_phase} if phased and prediction_phase != 'ordinary'
                    else {}),
                 **({'routes': parts[name]} if name in parts else {})}
-            output = scaled(mixer(scaled(x, into), call, **options), out)
+            branch = functools.partial(mixer, scaled(x, into), call, **options)
+            output = scaled(in_branch(call.kv_store, name, branch), out)
             total = output if total is None else total + output
         return total
 
@@ -168,6 +183,16 @@ class ParallelMixer(MixerBase):
     @property
     def reads_depth(self) -> bool:
         return any(branch.mixer.reads_depth for branch in self.branches)
+
+    @property
+    def reads_pass_kv(self) -> bool:
+        return any(branch.mixer.reads_pass_kv for branch in self.branches)
+
+    def pass_kv_names(self, name: str) -> tuple[str, ...]:
+        """Each branch's names under the layer's `name`, its own beneath it by its branch's name (`branched`),
+        so two attention branches publish their first pass's keys apart and each later pass reads its own."""
+        return tuple(held for branch in self.branches
+                     for held in branch.mixer.pass_kv_names(branched(name, branch.name)))
 
     @property
     def keeps_triton_gemm(self) -> bool:
@@ -241,8 +266,24 @@ class ParallelMixer(MixerBase):
                      if (refusal := branch.mixer.generation_refusal()) is not None), None)
 
     def build(self, ctx: MixerContext) -> Callable[..., nn.Module]:
-        factories = tuple((branch.name, branch.mixer.build(ctx), float(branch.input_multiplier),
-                           float(branch.output_multiplier), branch.mixer.reads_phase)
+        factories = tuple((branch.name, branch.mixer.build(_branch_context(ctx, branch)),
+                           float(branch.input_multiplier), float(branch.output_multiplier),
+                           branch.mixer.reads_phase)
                           for branch in self.branches)
         return functools.partial(ParallelMixers, branches=factories)
+
+
+def branched(name: str, branch: str) -> str:
+    """A publication `name` of a parallel layer's as its `branch` holds it (`ParallelMixer.pass_kv_names`)."""
+    return f"{name}/{branch}"
+
+
+def _branch_context(ctx: MixerContext, branch: ParallelBranch) -> MixerContext:
+    """The layer's context `ctx` as `branch` builds over it: a loop's first pass's keys its own (`branched`)
+    where it reads them, none where it reads none."""
+    if ctx.pass_kv is None:
+        return ctx
+    own = branch.mixer.reads_pass_kv
+    return dataclasses.replace(ctx, pass_kv=branched(ctx.pass_kv, branch.name) if own else None,
+                               pass_kv_window=ctx.pass_kv_window if own else None)
 

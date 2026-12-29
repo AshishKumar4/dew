@@ -30,7 +30,7 @@ from dew.nn.sharding import shard_shapes, varying, varying_like
 
 from . import generation, recurrence_algebra as algebra
 from .chunked_launch import Forked
-from .diagonal import channel_spec, channel_walk
+from .diagonal import channel_plan, channel_spec, channel_walk, on_operands_mesh
 from .generation import INHERENT, Choice
 from .recurrence_chunk import _per_product, _varying
 from .selection import Kernel, Op, Requirement, select
@@ -124,9 +124,11 @@ def _rows_dtype(B, C, channels, axes: frozenset[str]) -> np.dtype:
     return at_least_fp32(dtype) if shared else dtype
 
 
-def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int] | None) -> SelectiveCase:
-    # A forked call's walk reads its table's loads, never its documents' starts.
-    tokens = channel_spec(x, dt)
+def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int] | None,
+          spec: P | None = None) -> SelectiveCase:
+    # A forked call's walk reads its table's loads, never its documents' starts. Split as the walk's plan
+    # splits it (`channel_plan` of `_named`), or as the rule table does inside an enclosing map.
+    tokens = channel_spec(x, dt) if spec is None else spec
     local, = shard_shapes((x,), (tokens,))
     axes = varying(x, dt, A, B, C, starts, *operands)
     return SelectiveCase(bool(axes), local.shape, jnp.dtype(x.dtype),
@@ -138,15 +140,15 @@ def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int
 def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, loads=None, stores=None,
                    held: int = 0, dt_bias=None):
     """Mamba's selective scan (`dew.nn.mixers.mamba.selective_scan`'s operands, `state` `[B, D, N]` or None)
-    on the kernel its selector gives each product (`SELECTIVE`, `_per_product`): Rime's walk (`_rime_scan`),
-    over each shard's rows and channels (`channel_walk`: B and C serve every channel); or
-    `portable(x, dt, A, B, C, D, state, starts)`, the portable math. A forked call (`loads`, `stores`, `held`,
-    as `Chunk.loads` takes them, `state` `[B, S', D, N]` its table's given states) walks each document in
-    place, taking its state up at its first token (Rime's forked walk through its tokens' slots,
-    `Forked.tokens`, or the portable math's, `portable`'s `forked`); its final state is the row's last. With
-    `dt_bias` `[D]`, `dt` is the step's pre-activation and the step `algebra.selective_step(dt, dt_bias)`
-    (mamba_ssm's `delta_bias` with `delta_softplus`), which Rime's walk forms as it reads it and the portable
-    math before its scan."""
+    on the kernel its selector gives each product (`SELECTIVE`, `_per_product`): Rime's walk (`_rime_scan`)
+    or `portable(x, dt, A, B, C, D, state, starts)`, the portable math, either over each shard of the walk's
+    rows and channels (`_named`, `channel_walk`: B and C serve every channel). A forked call (`loads`,
+    `stores`, `held`, as `Chunk.loads` takes them, `state` `[B, S', D, N]` its table's given states) walks
+    each document in place, taking its state up at its first token (Rime's forked walk through its tokens'
+    slots, `Forked.tokens`, or the portable math's, `portable`'s `forked`); its final state is the row's
+    last. With `dt_bias` `[D]`, `dt` is the step's pre-activation and the step `algebra.selective_step(dt,
+    dt_bias)` (mamba_ssm's `delta_bias` with `delta_softplus`), which Rime's walk forms as it reads it and the
+    portable math before its scan."""
     forked = None
     if loads is not None:
         loads = jnp.asarray(loads, jnp.int32)
@@ -166,43 +168,83 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
         assert walk is not None, "Rime's walk runs where its planner admitted the call (`RIME_SELECTIVE`)"
         return _rime_scan(x, dt, A, B, C, D, state, bias, starts, table, walk, portable=portable)
 
-    def run(kernel, x, dt, A, B, C, D, *rest):
-        bias, (state, starts, *table) = (rest[0], rest[1:]) if biased else (None, rest)
-        carried = None if forked is None else forked.carrying(*table)
-        if kernel != 'rime':
-            laid = {} if carried is None else {'forked': carried}
-            step = dt if bias is None else algebra.selective_step(dt, bias)
-            return portable(x, step, A, B, C, D, state, starts, **laid)
-        tokens = channel_spec(x, dt)
-        rows, _, channels = tokens
-        shared, memory = P(rows, None, None), state_spec(tokens)
-        if carried is None:
-            # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
-            zero = jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]), jnp.float32)
-            entering = state.astype(jnp.float32) if state is not None else varying_like(zero, x, dt)
-            laid, placed, entered = (() if starts is None else (starts,)), (P(rows, None),), memory
-        else:
-            # A forked call's given states the walk's table, its documents' slots their rows'.
-            laid, placed = carried.walked, carried.specs(rows, None)
-            entering, entered = state.astype(jnp.float32), P(rows, None, channels, None)
-        operands = (x, dt, A.astype(jnp.float32), B, C, D.astype(jnp.float32),
-                    entering, *(() if bias is None else (bias.astype(jnp.float32),)), *laid)
-        specs = (tokens, tokens, P(channels, None), shared, shared, P(channels), entered,
-                 *(() if bias is None else (P(channels),)), *placed[:len(laid)])
-        return channel_walk(walked, operands, specs, (tokens, memory), state if carried is None else None)
+    def portably(x, dt, A, B, C, D, state, *rest):
+        # A shard's rows and channels on the portable math, as Rime's walk takes them.
+        bias, rest = (rest[0], rest[1:]) if biased else (None, rest)
+        table = None if forked is None else forked.carrying(*rest)
+        starts = None if table is not None or not rest else rest[0]
+        step = dt if bias is None else algebra.selective_step(dt, bias)
+        return portable(x, step, A, B, C, D, state, starts, **({} if table is None else {'forked': table}))
 
     table = () if forked is None else forked.walked
-    # Cast before _per_product varies the operands alike. Its transpose
-    # then reduces every share in the walk's row dtype before narrowing.
-    case = _case(x, dt, A, B, C, D, state, dt_bias, *table, biased=biased, starts=starts, slots=slots)
-    B, C = jnp.asarray(B, case.rows_dtype), jnp.asarray(C, case.rows_dtype)
+    named = _named(x, dt, A, B, C, D, dt_bias, state, starts, table, forked=forked is not None)
 
-    def kernel_of(product: str) -> str:
-        return select(SELECTIVE, case).kernel
+    def chosen_walk():
+        plan = channel_plan(x, dt, *named)
+        rows, _, channels = plan
 
-    # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters, the starts an operand.
-    return _per_product(SELECTIVE.bound(kernel_of), run, x, dt, A, B, C, D, *((dt_bias,) if biased else ()),
-                        state, starts, *table, parameters=(2, 5, 6) if biased else (2, 5))
+        def run(kernel, x, dt, A, B, C, D, *rest):
+            bias, (state, starts, *tables) = (rest[0], rest[1:]) if biased else (None, rest)
+            carried = None if forked is None else forked.carrying(*tables)
+            native = kernel == 'rime'
+
+            def wide(value):
+                # Rime's walk reads fp32 parameters and states; the portable math takes them as given.
+                return value.astype(jnp.float32) if native else value
+
+            shared, memory = P(rows, None, None), state_spec(plan)
+            if carried is None:
+                # A zero state enters, where none is given, as the call's operands vary (`varying_like`), a
+                # checked map's rows.
+                entering = wide(state) if state is not None else varying_like(
+                    jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]),
+                              jnp.float32 if native else at_least_fp32(x.dtype)), x, dt)
+                laid, placed, entered = (() if starts is None else (starts,)), (P(rows, None),), memory
+            else:
+                # A forked call's given states the walk's table, its documents' slots their rows'.
+                laid, placed = carried.walked, carried.specs(rows, None)
+                entering, entered = wide(state), P(rows, None, channels, None)
+            operands = (x, dt, wide(A), B, C, wide(D), entering, *(() if bias is None else (wide(bias),)),
+                        *laid)
+            specs = (plan, plan, P(channels, None), shared, shared, P(channels), entered,
+                     *(() if bias is None else (P(channels),)), *placed[:len(laid)])
+            # Either route walks a shard of the plan's rows and channels (row 21144: the rule table's map
+            # alone gathered rows the documents split and walked every row on every device).
+            return channel_walk(walked if native else portably, operands, specs, (plan, memory),
+                                state if carried is None else None, portable=not native)
+
+        # Cast before _per_product varies the operands alike. Its transpose
+        # then reduces every share in the walk's row dtype before narrowing.
+        case = _case(x, dt, A, B, C, D, state, dt_bias, *table, biased=biased, starts=starts, slots=slots,
+                     spec=plan)
+        rated = jnp.asarray(B, case.rows_dtype), jnp.asarray(C, case.rows_dtype)
+
+        def kernel_of(product: str) -> str:
+            return select(SELECTIVE, case).kernel
+
+        # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters, the starts an operand.
+        return _per_product(SELECTIVE.bound(kernel_of), run, x, dt, A, *rated, D,
+                            *((dt_bias,) if biased else ()), state, starts, *table,
+                            parameters=(2, 5, 6) if biased else (2, 5))
+
+    # On the mesh of whichever operand the plan reads an Explicit split of.
+    return on_operands_mesh(chosen_walk, *(operand for operand, _ in named))
+
+
+def _named(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> list:
+    """Each of the selective walk's operands beside its axes' walk dimensions (`channel_plan`): the inputs
+    and steps by row, token and channel, the rates `[D, N]`, skip and step bias by channel, B and C (every
+    channel's) by row and token, the state entering by row and channel (a forked call's table of given states
+    `[B, S', D, N]` by row and channel too), the documents by row and token, and a forked call's walk tables
+    by row: what its plan, its choice and either route read, and whose mesh they run on."""
+    along = ("rows", "time", "channels")
+    carried = ("rows", None, "channels", None) if forked else ("rows", "channels", None)
+    return [(x, along), (dt, along), (A, ("channels", None)), (B, (*along[:2], None)),
+            (C, (*along[:2], None)), (D, ("channels",)),
+            *(() if bias is None else ((bias, ("channels",)),)),
+            *(() if state is None else ((state, carried),)),
+            *(() if starts is None else ((starts, along[:2]),)),
+            *((each, ("rows",) + (None,) * (each.ndim - 1)) for each in table)]
 
 
 def _forks(forked: Forked, length: int) -> jax.Array:

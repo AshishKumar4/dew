@@ -97,9 +97,9 @@ REVIEWED = {
     "dew.interop.parts:_known_class:module":
         "a library's class a checkpoint's parts name (transformers'), its release stating its code",
     **dict.fromkeys((
-        "dew.registry:_importable:sys.modules", "dew.registry:declared_type:sys.modules",
+        "dew.registry:_importable:sys.modules", "dew._members:declared_type:sys.modules",
         "dew.registry:imported:sys.modules", "dew.registry:module_from_file:sys.modules",
-        "dew.registry:parameter_type:sys.modules"),
+        "dew._members:parameter_type:sys.modules"),
         "a module already imported, by its name or a record-named class's: whether it is, or its namespace, "
         "which a class's annotations are evaluated among, as `dew.registry:imported:module`"),
     **dict.fromkeys((
@@ -110,12 +110,15 @@ REVIEWED = {
         "one of Python's builtins by the name the code a statement reads loads it by (`dew._annotations`)",
     **dict.fromkeys((
         "dew._annotations:_called:sys.modules", "dew._annotations:_readers:sys.modules",
-        "dew._annotations:_stepped:sys.modules",
+        "dew._annotations:_followed:sys.modules", "dew._annotations:_imports:sys.modules",
         "dew._cache:unintercepted:sys.modules", "dew._devices:_seen:sys.modules",
         "dew._devices:backend_open:sys.modules", "dew._devices:flags_hold:sys.modules",
         "dew._code:_tied:sys.modules",
         "dew._sources:file_of:sys.modules", "dew._sources:function_reads:sys.modules",
-        "dew._sources:generated_fields:sys.modules", "dew._sources:own_import:sys.modules",
+        "dew._imported:_found:sys.modules", "dew._imported:folders:sys.modules",
+        "dew._imported:imported_code:sys.modules", "dew._imported:proves:sys.modules",
+        "dew._imported:standing:sys.modules",
+        "dew._sources:generated_fields:sys.modules", "dew._sources:own_folder:sys.modules",
         "dew._sources:own_source:sys.modules",
         "dew._sources:recorded:sys.modules", "dew._sources:source_file:sys.modules",
         "dew._stated:_coded:sys.modules", "dew._stated:_converter:sys.modules",

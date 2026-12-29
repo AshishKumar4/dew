@@ -158,7 +158,6 @@ from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Lacking, cut_piece, shorter
 from dew.inference.serving_rows import (
-    DenseRows,
     NextPiece,
     PagedRows,
     Row,
@@ -329,8 +328,7 @@ class Server:
         self._rows: dict[int, Row] = {}
         self._pending: _InFlight | None = None
         """The call in flight, whose draws the next step reads (`_settle`)."""
-        self.rows = rows
-        self.grammar = grammar
+        self.rows, self.grammar = rows, grammar
         self.prefix_hits = 0
         """The number of prompt tokens served from shared prefix pages instead of prefilled."""
         self.preempted = 0
@@ -359,6 +357,8 @@ class Server:
         with self.programs.context():
             self._hold_layout(model, variables)
             model, shapes = self.programs.fitted(model, variables)
+        # Every step traced under the room `fitted` sized, which `Programs.context` binds as it is entered.
+        with self.programs.context():
             self.model = model
             held = {leaf_name(path) for path, _ in
                     jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}
@@ -378,9 +378,6 @@ class Server:
             """
             if self.mixed_refusal is None:
                 self._mix(shapes.decoder.cache, variables)
-            elif isinstance(rows, DenseRows) and rows.chunk is not None and prefill_mesh is None:
-                raise ValueError(f"chunked prefill over a dense cache runs in the mixed admitting step, "
-                                 f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
             self.programs.open(model, shapes, self._handed)

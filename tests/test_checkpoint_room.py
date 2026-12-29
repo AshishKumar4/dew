@@ -155,7 +155,7 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
     checkpoints.save(1, tree)
     checkpoints.wait()
     if after == "pinned":
-        host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+        host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
         checkpoints.save(2, {"x": jax.device_put(tree["x"], host)})
         assert checkpoints.skipped == [2]
         checkpoints.wait()

@@ -36,6 +36,7 @@ from serving_support import (
     submitted,
 )
 
+from dew import _cache
 from dew.inference import TextGeneration, serving_caches, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize, Dispatched, Held, Piece
@@ -540,7 +541,8 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
     two thirds of what their null page leaves of the device's part: three, one where two devices share the
     host, two beside a quarter of it that another leaf takes, and none, which is refused, beside most. A
     server that two processes of one host span takes half of it for each, though neither recorded its share of
-    the host (a pool that JAX's own initialization joined)."""
+    the host (a pool that JAX's own initialization joined); its steps' room is what it may hold less its
+    weights and its state, a megabyte more of weights a megabyte less of room, its pool as many pages."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.distributed.placement import placed_bytes
@@ -574,8 +576,21 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
         rows.held_to(whole)
         programs.fitted(server.model, server.variables)
         taken.append(rows.count * page)
+        # The pool two thirds at most of the room the rest leaves, the last third at least the steps': half
+        # the pool's bytes at least, every step traced within it (`dew._cache.WORKSPACE`).
+        with programs.context():
+            assert _cache.WORKSPACE.value == programs.workspace
+        assert programs.workspace is not None and 2 * programs.workspace >= rows.count * page
     alone, shared = taken
     assert 3 * 2 * shared <= 2 * available < 3 * 2 * alone
+    ballast, rooms = 1 << 20, []
+    for weights in (server.variables,
+                    {**server.variables, "ballast": {"bytes": jnp.zeros((ballast,), jnp.uint8)}}):
+        rows.held_to(whole)
+        programs.fitted(server.model, weights)
+        rooms.append((programs.workspace, rows.count))
+    (light, pages), (heavy, heavy_pages) = rooms
+    assert (light - heavy, heavy_pages) == (ballast, pages)
 
 
 @pytest.mark.usefixtures("unshared")
@@ -1493,6 +1508,43 @@ def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes
     assert 1 + steps_to_draw(server, ticket) == steps_to_draw(whole, *submitted(whole, requests))
     server.run()
     assert_drawn_alone([ticket], lone, requests)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.usefixtures("unshared")
+@pytest.mark.parametrize("apart", [True, False], ids=["on devices of its own", "on the decoding device"])
+def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devices_hold(apart):
+    """A server prefilling on a mesh of its own, on GPUs of a gigabyte (`stand_in_gpus`): every program it
+    compiles as it opens (its decoding step, `resident_formats`), from its first within the steps' room it
+    sized on (`Programs.fitted`, `dew._cache.WORKSPACE`), traces within it, never the unbounded room of
+    before it knew it, and its prefills within their own mesh's (`PrefillMesh.workspace`): what each of that
+    mesh's devices holds less what of the server lies on it (`steps_room`), more than the decoding mesh's
+    on a device of its own, which holds its copy of the weights alone, and the decoding mesh's own on the
+    decoding device, which holds the weights, both copies, and the rows' cache. Each request draws what it
+    draws alone."""
+    rooms: list = []
+
+    def heard(event: str, seconds: float, **named: object) -> None:
+        if event == "/jax/core/compile/backend_compile_duration":
+            rooms.append(_cache.WORKSPACE.value)
+
+    lone, requests = task(GREEDY, capacity=128), [("1" * 40, 4)]
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        with stand_in_gpus(jax.devices()[:2], 1 << 30, share=1.0):
+            server = Server.from_task(lone, slots=2, capacity=128, prefill_mesh=MeshSpec().build(
+                jax.devices()[1:2] if apart else jax.devices()[:1]))
+            opened = list(rooms)
+            assert_drawn_alone(served(server, requests), lone, requests)
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
+    programs = server.programs
+    assert programs.apart is not None and programs.workspace is not None
+    # Every program it compiles from its first within the steps' room on (its opening steps), within it.
+    assert programs.workspace in opened and None not in opened[opened.index(programs.workspace):], opened
+    assert programs.apart.workspace in rooms[len(opened):]
+    assert (programs.apart.workspace > programs.workspace) if apart else (
+        programs.apart.workspace == programs.workspace)
 
 
 @pytest.mark.mesh(devices=2)

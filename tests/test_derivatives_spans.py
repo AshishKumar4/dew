@@ -602,6 +602,22 @@ def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_dig
     assert len(keyed[0]) == len(keyed[1])
 
 
+def test_a_table_bound_again_is_the_binding_held_and_a_pickled_one_restores_as_it():
+    """Each binding of an equal table (`_cache.Bound`), as each layer's block binds its own again, is the one
+    binding held of its digest, which the contexts JAX compares at every equation tell equal by its identity;
+    one pickled to a lowering worker restores as it; an unequal table's is another."""
+    import pickle
+
+    from dew import _cache
+
+    table = {("params", "layers_0", "mlp", "kernel"): ("embed", "mlp")}
+    bound = _cache.Bound(table)
+    assert _cache.Bound(dict(table)) is bound
+    assert pickle.loads(pickle.dumps(bound)) is bound
+    other = _cache.Bound({("params", "layers_1", "mlp", "kernel"): ("embed", "mlp")})
+    assert other is not bound and other != bound
+
+
 def test_one_checkpointed_body_takes_the_dispatch_each_of_its_calls_stands_in():
     """One checkpointed body (`jax.checkpoint`), binding its own axes alone around a declared derivative whose
     rule reads an expert bank's dispatch, takes at each call the dispatch that call stands in: JAX keys the
@@ -803,6 +819,32 @@ def test_a_restart_asks_a_fact_of_a_modules_path_at_its_stores_root_again():
     with _facts.recording() as reads:
         assert sharding.scanned_layers(()) is None
     assert restarts.moved_fact((0,))(json.loads(json.dumps(restarts.facts_told(reads, (0,))))) is None
+
+
+def test_a_kept_program_holds_until_the_memory_moves_a_choice_it_made():
+    """A restart on a device of other memory than the last start's, as a virtual machine's host states while
+    it is used, takes the program its attention was traced into. Where the call's scores no longer fit the
+    device whole, which its trace chose its kernel by, it traces the program again."""
+    import json
+
+    from dew import _facts
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels import generation, restarts
+
+    def holding(memory):
+        return generation.assumed(generation.gpu_target("sm90").replace(memory=memory))
+
+    # Values wider than the queries and keys: a call Rime's launches decline, so its route asks what fits.
+    narrow, wide = (jax.ShapeDtypeStruct((1, 64, 2, 64), dtype) for dtype in (jnp.bfloat16, jnp.float32))
+    with _facts.recording() as reads, holding(2**36):
+        jax.eval_shape(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=True),
+                       narrow, narrow, wide)
+    facts = json.loads(json.dumps(restarts.facts_told(reads, (0,))))
+    moved = []
+    for memory in (2**38, 2**33, 2**10):
+        with holding(memory):
+            moved.append(restarts.moved_fact((0,))(facts))
+    assert moved == [None, None, "dew.nn.kernels.generation.device_holds"]
 
 
 def test_a_scanned_run_within_another_runs_a_module_at_each_layer_of_both():

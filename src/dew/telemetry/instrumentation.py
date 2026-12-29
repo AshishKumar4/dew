@@ -1597,14 +1597,13 @@ GRANULE = 256
 """The bytes a GPU's allocator (XLA's BFC) rounds each allocation up to."""
 
 
-def placed_outputs(executable: jax.stages.Compiled) -> int | None:
-    """The bytes the allocations `executable` places its outputs in take (`CompiledMemory.placed`), each
-    rounded up to the allocator's granule (`GRANULE`), as its buffer assignment states them (JAX's
-    `Compiled.buffer_assignment()`, an `xla.BufferAssignmentProto` of no module's size limit); None where it
-    states none. XLA's output bytes count each output's own size and none of the granules a step of many small
-    outputs (its scalars, its norms' gradients) is placed in."""
-    stated = executable.buffer_assignment()
-    if stated is None:
+def placed_outputs(stated: bytes | None) -> int | None:
+    """The bytes the allocations a program places its outputs in take (`CompiledMemory.placed`), each rounded
+    up to the allocator's granule (`GRANULE`), as its buffer assignment `stated` states them (its memory
+    analysis's, an `xla.BufferAssignmentProto` of no module's size limit); None where it states none. XLA's
+    output bytes count each output's own size and none of the granules a step of many small outputs (its
+    scalars, its norms' gradients) is placed in."""
+    if not stated:
         return None
     assignment: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(stated)
     return sum(-(-allocation.size // GRANULE) * GRANULE for allocation in assignment.buffer_allocations
@@ -1619,13 +1618,13 @@ def compiled_memory(executable: jax.stages.Compiled) -> CompiledMemory | None:
     communicators (`dew.communicators`, its code's bytes) each read one compiled step, and each read walked
     its program again (0.2 to 0.5 s of a CPU U-Net step's, row 3763)."""
     if executable not in _ANALYSED:
-        stats = executable.memory_analysis()
+        stats = hlo.memory_analysis(executable)
         _ANALYSED[executable] = None if stats is None else CompiledMemory(
             int(stats.argument_size_in_bytes), int(stats.output_size_in_bytes),
             int(stats.alias_size_in_bytes), int(stats.temp_size_in_bytes),
             int(stats.generated_code_size_in_bytes),
             int(stats.peak_memory_in_bytes) or None, bool(stats.stopped_at_memory_limit),
-            placed_outputs(executable))
+            placed_outputs(stats.serialized_buffer_assignment_proto))
     return _ANALYSED[executable]
 
 

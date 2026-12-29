@@ -49,7 +49,8 @@ def rule_math(q, k, v, g, beta, h0, *, scale: float | None = None, delta: bool =
     return jnp.moveaxis(out, 0, 1), final
 
 
-def sixteen_bit_chunked(query, key, value, log_decay, beta, state, reads=None, *, chunk: int = CHUNKED):
+def sixteen_bit_chunked(query, key, value, log_decay, beta, state, reads=None, *, chunk: int = CHUNKED,
+                        scale: float | None = None, delta: bool = True, skip=None):
     """The delta rule chunked as the upstream's kernels round it, an implementation of its own: 16-bit
     products into fp32 sums (fla 0.5.2 ops/gated_delta_rule's WY form, chunk_h and chunk_o), the check 1
     reference of a 16-bit call no upstream release computes (a read erase's reads apart from its keys, an
@@ -58,11 +59,14 @@ def sixteen_bit_chunked(query, key, value, log_decay, beta, state, reads=None, *
     diagonal, its decay cumulated within it (`G`, natural log, a head's `[B, T, Hv]` or a key dimension's
     `[B, T, Hv, Dk]`), `T`, the corrected writes, the scaled keys and reads, the entering memory read by a
     product and the scores rounded to the tokens' dtype, its memory carried fp32: `S' = e^{G_C} S + sum_s
-    (k_s e^{G_C - G_s}) x_s^T`, each token reading `q^T S_t Dk^-1/2` after its write. `reads` `[B, T, Hk,
-    Dk]` its correction's reads (its keys where None), the keys, reads and queries each key head's over its
-    value heads; `(output in the values' dtype, final memory fp32)`."""
+    (k_s e^{G_C - G_s}) x_s^T`, each token reading `q^T S_t` after its write, times `scale` (`Dk^-1/2` where
+    None). `reads` `[B, T, Hk, Dk]` its correction's reads (its keys where None), the keys, reads and queries
+    each key head's over its value heads. Without the delta rule (`delta`) its writes are its gated values,
+    `x = beta v`, rounded: a write gate's linear rule (Mamba-2's step written at its gate). `(output in the
+    values' dtype, final memory fp32)`; with a `skip` `D` `[Hv]`, the output `D v` added to it in fp32 and
+    left fp32, as the chunked op adds its skip before the output rounds."""
     reads = key if reads is None else reads
-    narrow, wide = value.dtype, jnp.float32
+    narrow, wide = value.dtype, jnp.promote_types(value.dtype, jnp.float32)
     group = value.shape[2] // key.shape[2]
     query, key, reads = (jnp.repeat(x, group, axis=2) for x in (query, key, reads))
     batch, length, heads, width = key.shape
@@ -80,32 +84,43 @@ def sixteen_bit_chunked(query, key, value, log_decay, beta, state, reads=None, *
     per_key = log_decay.ndim == 4
     decays = log_decay.astype(wide) if per_key else log_decay.astype(wide)[..., None]
     lower = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
+    causal = jnp.tril(jnp.ones((chunk, chunk), bool))
 
     def one(memory, given):
         q, k, v, g, b, r = given
         cumulated = jnp.cumsum(g, axis=1)                                     # [B, C, H, K | 1]
         q, k, r = (x.astype(wide) for x in (q, k, r))
-        rising, falling = jnp.exp(cumulated), jnp.exp(-cumulated)
-        read, written = rounded(r * rising), rounded(k * falling)
-        scores = jnp.einsum('bthk,bshk->bhts', read, written) * jnp.moveaxis(b, 1, 2)[..., None]
-        solved = jnp.linalg.inv(jnp.eye(chunk) + jnp.where(lower, scores, 0.0))
-        inverse = rounded(solved)
-        weighed = rounded(jnp.einsum('bhts,bshk->bthk', inverse, rounded(read * b[..., None])))
-        updates = rounded(jnp.einsum('bhts,bshv->bthv', inverse, rounded(v.astype(wide) * b[..., None])))
-        corrected = rounded(updates - jnp.einsum('bthk,bhkv->bthv', weighed, rounded(memory)))
+        rising = jnp.exp(cumulated)
+        gated = rounded(v.astype(wide) * b[..., None])
+        if delta:
+            read, written = rounded(r * rising), rounded(k * jnp.exp(-cumulated))
+            scores = jnp.einsum('bthk,bshk->bhts', read, written) * jnp.moveaxis(b, 1, 2)[..., None]
+            inverse = rounded(jnp.linalg.inv(jnp.eye(chunk) + jnp.where(lower, scores, 0.0)))
+            weighed = rounded(jnp.einsum('bhts,bshk->bthk', inverse, rounded(read * b[..., None])))
+            updates = rounded(jnp.einsum('bhts,bshv->bthv', inverse, gated))
+            corrected = rounded(updates - jnp.einsum('bthk,bhkv->bthv', weighed, rounded(memory)))
+            attended = rounded(jnp.where(causal, jnp.einsum('bthk,bshk->bhts', rounded(q * rising), written),
+                                         0.0))
+        else:
+            # Each score's decay its tokens' own, `e^{G_t - G_s}` at most one on and below the diagonal, as
+            # a simple GLA's kernel forms it: a chunk's strong decay overflows no exponent.
+            gaps = cumulated[:, :, None] - cumulated[:, None, :]                       # [B, t, s, H, K | 1]
+            weights = jnp.exp(jnp.where(causal[None, :, :, None, None], gaps, -jnp.inf))
+            weights = jnp.broadcast_to(weights, (*weights.shape[:-1], q.shape[-1]))
+            corrected, attended = gated, rounded(jnp.einsum('bthk,bshk,btshk->bhts', q, k, weights))
         last = cumulated[:, -1:]
         decayed = rounded(k * jnp.exp(last - cumulated))
         leaving = (memory * jnp.moveaxis(jnp.exp(last), 1, -1)
                    + jnp.einsum('bthk,bthv->bhkv', decayed, corrected))
-        attended = jnp.einsum('bthk,bshk->bhts', rounded(q * rising), written)
-        causal = jnp.tril(jnp.ones((chunk, chunk), bool))
-        own = jnp.einsum('bhts,bshv->bthv', rounded(jnp.where(causal, attended, 0.0)), corrected)
-        out = (jnp.einsum('bthk,bhkv->bthv', rounded(q * rising), rounded(memory)) + own) * width ** -0.5
-        return leaving, out.astype(narrow)
+        own = jnp.einsum('bhts,bshv->bthv', attended, corrected)
+        out = (jnp.einsum('bthk,bhkv->bthv', rounded(q * rising), rounded(memory)) + own) * factor
+        return leaving, out if skip is not None else out.astype(narrow)
 
+    factor = width ** -0.5 if scale is None else scale
     tokens = (query, key, value, decays, beta.astype(wide), reads)
     final, out = jax.lax.scan(one, state.astype(wide), tuple(chunks(x) for x in tokens))
-    return jnp.moveaxis(out, 0, 1).reshape(batch, count * chunk, heads, -1)[:, :length], final
+    out = jnp.moveaxis(out, 0, 1).reshape(batch, count * chunk, heads, -1)[:, :length]
+    return (out if skip is None else out + skip.astype(wide)[:, None] * value.astype(wide)), final
 
 
 def checkpointed(chunk: int):

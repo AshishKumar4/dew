@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -572,6 +573,11 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+ADMITTED_STATES: set[int] = set()
+"""The places of those (`FACT_STATES`) a run's execution admits rather than its model means: a server's
+steps' room (`WORKSPACE`), carried to another thread as any context is (`carried`), never to a rule JAX
+traces later (`captured`), which reads the room its own execution admits."""
+
 
 @traced_fact
 def context_value(label: str):
@@ -613,9 +619,19 @@ def _context(default_value=None, *, priced: bool = True):
     return context
 
 
-def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
-    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
-    return FactContext(_context(default_value, priced=priced))
+def fact_contexts() -> tuple:
+    """Dew's contexts read only through a fact of their value (`FactContext`, `FACT_STATES`): what the key of
+    a trace held with the facts it read leaves out, a restart's among them (`dew.nn.kernels.restarts`)."""
+    return tuple(context for context in _CONTEXTS if STATE_INDEX[context] in FACT_STATES)
+
+
+def _fact_context(default_value=None, *, priced: bool = True, admitted: bool = False) -> FactContext:
+    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`); `admitted`, one
+    a run's execution admits (`ADMITTED_STATES`)."""
+    held = FactContext(_context(default_value, priced=priced))
+    if admitted:
+        ADMITTED_STATES.add(STATE_INDEX[held.context])
+    return held
 
 
 def _registered(context, *, priced: bool, portable: bool = True) -> None:
@@ -1112,10 +1128,14 @@ def captured() -> Carried:
     `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
     facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals, the tables a run's
     entry binds): a trace held around the capture holds where each answers as it did, and is traced again,
-    capturing its own, where one answers otherwise."""
-    for at in FACT_STATES:
+    capturing its own, where one answers otherwise. A context the run's execution admits (`ADMITTED_STATES`:
+    a server's steps' room) is neither read nor carried here: the rule reads what its own execution admits,
+    a decision of which its reader records (`dew.nn.qsa._passes_held`)."""
+    for at in FACT_STATES - ADMITTED_STATES:
         context_value(STATE_LABELS[at])
-    return carried()
+    whole = carried()
+    admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
+    return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes)
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
@@ -1362,21 +1382,22 @@ as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing 
 shift."""
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False, init=False)
 class Bound:
     """A table a block binds (`dew.nn.sharding.boxed`), its `table`, compared, hashed, stated and keyed by
     the digest of its items' statement alone, taken once a binding: JAX's caches, a trace's key and a rule's
-    carried context holding it state the digest, never the table. Pickled as its digest beside its table,
-    restored with that digest (`restored`); a lowering worker's launches ship it once a binding the worker
-    holds (`dew.nn.kernels.lowering_workers._Binding`)."""
+    carried context holding it state the digest, never the table. One binding a digest while any holds it
+    (`_BINDINGS`, but where two threads bind one table at once), so the contexts JAX compares at every
+    equation of a trace (each layer's block binding its table again) hold the same binding, told equal by its
+    identity. Pickled as its digest beside its table, restored with that digest (`restored`); a lowering
+    worker's launches ship it once a binding the worker holds (`dew.nn.kernels.lowering_workers._Binding`)."""
 
     digest: str
 
-    def __init__(self, table: Mapping) -> None:
+    def __new__(cls, table: Mapping) -> "Bound":
         held = MappingProxyType(dict(table))
         statement = repr(stated(tuple(sorted(held.items(), key=repr)))).encode()
-        object.__setattr__(self, "digest", hashlib.sha256(statement).hexdigest())
-        object.__setattr__(self, "held", held)
+        return cls._held(hashlib.sha256(statement).hexdigest(), held)
 
     @property
     def table(self) -> Mapping:
@@ -1395,10 +1416,23 @@ class Bound:
     @classmethod
     def restored(cls, digest: str, table: dict) -> "Bound":
         """The binding of `table` whose digest its binder took (`digest`), not taken again."""
-        bound = object.__new__(cls)
-        object.__setattr__(bound, "digest", digest)
-        object.__setattr__(bound, "held", MappingProxyType(table))
+        return cls._held(digest, MappingProxyType(table))
+
+    @classmethod
+    def _held(cls, digest: str, table: Mapping) -> "Bound":
+        """The binding of `digest`, made of `table` where none is held (`_BINDINGS`). Two threads binding one
+        table at once may each make one: equal by their digest as any two bindings are, a comparison of the
+        two JAX's contexts then make by `__eq__`, never a wrong one."""
+        if (bound := _BINDINGS.get(digest)) is None:
+            bound = object.__new__(cls)
+            object.__setattr__(bound, "digest", digest)
+            object.__setattr__(bound, "held", table)
+            _BINDINGS[digest] = bound
         return bound
+
+
+_BINDINGS: weakref.WeakValueDictionary[str, Bound] = weakref.WeakValueDictionary()
+"""Each binding held (`Bound`) by its digest, let go with the last holder."""
 
 
 BOXED = _fact_context(Bound({}))
@@ -1417,6 +1451,17 @@ STAGE_SITES = _context(())
 read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): carried with the tables to a
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
+
+WORKSPACE = _fact_context(None, priced=False, admitted=True)
+"""The bytes one device holds for a program's temporaries as its caller admits it: a server's steps' room,
+what its devices hold as stated beside its weights and state (`dew.inference.serving_room.steps_room`,
+agreed among its processes), the same at every start, since a JAX trace cache keys on it (a user context:
+a value that changes with each start's live spare traced a restarted server's steps again); None
+where a call runs on its own, which sizes its scratch by its device's memory beside its own operands
+(`dew.nn.qsa`'s ranking passes). Read through the decisions its readers make of it
+(`dew.nn.qsa._passes_held`), so a program reading none of it holds under every value; an execution's
+admission (`ADMITTED_STATES`), which no rule JAX traces later carries; registered after `STAGE_SITES` so
+existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

@@ -26,6 +26,7 @@ import numpy as np
 import tyro
 from flax import linen as nn
 
+from dew._members import parameter_type, parameters
 from dew._records import record
 from dew.batch import Variables, unboxed
 from dew.checkpoints import Checkpoints
@@ -33,7 +34,7 @@ from dew.config import ObjectiveConfig, Prepared, RunConfig
 from dew.config.media import media_field
 from dew.objectives.base import Objective
 from dew.objectives.world_model import CausalTokenizer, TokenizerObjective, WorldModelObjective
-from dew.registry import Configured, ModelConfig, models, objectives, parameter_type, parameters
+from dew.registry import Configured, ModelConfig, models, objectives
 
 
 @dataclasses.dataclass(frozen=True)

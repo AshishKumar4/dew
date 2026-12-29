@@ -124,11 +124,13 @@ def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(m
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("explicit", [(), ("stage",)], ids=["auto", "explicit"])
-@pytest.mark.parametrize("layout", ["staged", "mixed", "some"])
+@pytest.mark.parametrize("layout", ["staged", "mixed", "turned", "some"])
 def test_a_stored_bank_is_read_onto_the_devices_that_hold_each_layer_asked_of_it(tmp_path, layout, explicit):
     """A run stored as one bank of five layers, read onto its layers apart (`cut_banks`): by one whose two
     stages split four of them and both hold the first; by one whose layers are whole on every device or split
-    over them by turns (row 21053: all were read as the first was placed); and by one that asks for two of
+    over them by turns (row 21053: all were read as the first was placed); by one whose layers lie by turns
+    on two meshes of the same devices in two orders (row 21160: the digest's check marked both in one
+    program, which JAX refuses); and by one that asks for two of
     them, of the first a leaf alone (row 21057: a bank whose first layer nothing asked was left unread). Each
     layer lies where its template places it, as stored, in the plane codec and in Orbax's own format (a leaf
     under the codec's least size) alike. Each device reads the layers it holds and no other's, and nothing
@@ -151,10 +153,12 @@ def test_a_stored_bank_is_read_onto_the_devices_that_hold_each_layer_asked_of_it
     drawn = np.random.default_rng(0)
     bank = {"kernel": drawn.normal(size=(5, 128, 64)).astype(np.float32),
             "scale": drawn.normal(size=(5, 8)).astype(np.float32)}
-    mesh = MeshSpec(stage=2, fsdp=2, explicit=explicit).build(jax.devices()[:4])
+    mesh, turned = (MeshSpec(stage=2, fsdp=2, explicit=explicit).build(devices)
+                    for devices in (jax.devices()[:4], jax.devices()[3::-1]))
     where = {"staged": {layer: NamedSharding(on, P("fsdp")) for layer, on in enumerate(
                  [mesh, *(stage_mesh(mesh, stage) for stage in (0, 0, 1, 1))])},
              "mixed": {layer: NamedSharding(mesh, P("fsdp") if layer % 2 else P()) for layer in range(5)},
+             "turned": {layer: NamedSharding(turned if layer % 2 else mesh, P("fsdp")) for layer in range(5)},
              "some": {2: NamedSharding(mesh, P("fsdp")), 4: NamedSharding(mesh, P())}}[layout]
     template = {f"layers_{layer}": {
         name: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype, sharding=on)
@@ -220,6 +224,52 @@ def test_a_stored_bank_is_read_onto_the_devices_that_hold_each_layer_asked_of_it
                     for leaf, stored_leaf in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
                         assert leaf.sharding.device_set == on.device_set, layer
                         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(stored_leaf))
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("apart", ["two orders", "two Explicit meshes"])
+def test_a_state_no_one_program_reads_whole_saves_and_restores_as_it_lies(tmp_path, apart):
+    """A state whose leaves lie by turns on two meshes of the same devices, in two orders or in one under
+    other Explicit axes, as a run whose frozen rows were read onto another mesh holds it, is checked finite,
+    its average written as differences from its weights, half its leaves lying on the other mesh from the
+    weight each follows, its frozen store digested, and all of it read back where it lay, bit for bit; one
+    holding a value that is not finite is refused (row 21160: each of the three handed both to one program,
+    which JAX refuses)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.state import TrainState
+
+    devices = jax.devices()[:4]
+    placed = ([NamedSharding(MeshSpec(fsdp=4).build(each), P("fsdp")) for each in (devices, devices[::-1])]
+              if apart == "two orders" else
+              [NamedSharding(spec.build(devices), P(*spec.explicit))
+               for spec in (MeshSpec(fsdp=4, explicit=("fsdp",)), MeshSpec(tensor=4, explicit=("tensor",)))])
+    drawn = np.random.default_rng(0)
+
+    def rows() -> dict:
+        return {f"layers_{layer}": {"kernel": jax.device_put(
+            drawn.normal(size=(64, 32)).astype(np.float32), placed[layer % 2])} for layer in range(4)}
+
+    one, params = jnp.asarray(1, jnp.int32), rows()
+    average = {f"layers_{layer}": {"kernel": jax.device_put(
+        params[f"layers_{layer}"]["kernel"] * 1.0009765625, placed[(layer + layer // 2) % 2])}
+        for layer in range(4)}
+    state = TrainState(step=one, microstep=one, updates=one, opt_state=(), scale=None, key=jax.random.key(0),
+                       window_size=one, variables={"params": params, FROZEN: rows()},
+                       ema={"params": average})
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, state)
+        spoiled = np.array(params["layers_1"]["kernel"])
+        spoiled[0, 0] = np.nan
+        broken = {**params, "layers_1": {"kernel": jax.device_put(spoiled, placed[1])}}
+        with pytest.raises(RuntimeError):
+            checkpoints.save(2, dataclasses.replace(state, variables={**state.variables, "params": broken}))
+    restored, _ = Checkpoints(str(tmp_path / "run")).restore(state, 1)
+    for held, saved in ((restored.variables, state.variables), (restored.ema, state.ema)):
+        assert jax.tree.structure(held) == jax.tree.structure(saved)
+        for got, want in zip(jax.tree.leaves(held), jax.tree.leaves(saved), strict=True):
+            assert got.sharding == want.sharding
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 @pytest.mark.mesh(devices=4)

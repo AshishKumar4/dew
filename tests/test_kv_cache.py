@@ -21,12 +21,11 @@ from dew.layout import coordinates
 from dew.nn import attention_masks, kv_cache, kv_formats
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.documents import cross_document_mask
+from dew.nn.documents import cached_documents, cross_document_mask
 from dew.nn.inputs import Admitted
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import decided
 from dew.nn.kv_cache import PAGED, KVCache, KVSpec, KVStore, PagedCase, _gathered_attention, rime_paged
-from dew.nn.mixers.attention import cached_documents
 from dew.nn.paged_entries import GroupedRows, gather_pages
 
 PAGED_DERIVATIVE_SEEDS = 8

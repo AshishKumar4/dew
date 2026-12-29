@@ -371,9 +371,9 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
 
         given = {**prepared.kwargs(), **progressed(self.model, self.progress(step))}
 
-        def query(_site, anchor, at, tau):
+        def query(_site, anchor, at, tau, store):
             def asked(module, *point):
-                return module.refined(*point, train=True, **given)
+                return module.refined(*point, train=True, store=store, **given)
             return estimate(self.model.apply(params, anchor, at, tau, masked, rngs=query_rngs(step.key),
                                              method=asked), at)
 

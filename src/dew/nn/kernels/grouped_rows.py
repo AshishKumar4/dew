@@ -119,9 +119,11 @@ def scattered(outs, scatter):
     # A combined product's rows summed into their tokens as XLA sums them, a meaning no launch differentiates
     # (`kernels.combined.weighted`; that module imports this package).
     from dew.nn.kernels.combined import Combined, weighted
+    from dew.nn.precision import at_least_fp32
 
     if isinstance(scatter, Combined):
-        return weighted(outs, scatter.table, scatter.weights, scatter.initial)
+        out_dtype = at_least_fp32(outs.dtype) if scatter.wide else None
+        return weighted(outs, scatter.table, scatter.weights, scatter.initial, out_dtype=out_dtype)
 
     def written(out):
         if explicit_spec(out) is None:

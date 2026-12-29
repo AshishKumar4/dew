@@ -1518,9 +1518,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         executable, `compile_ahead`), with `frontier` the rungs above it (`FitSearch.above`), its rung
         recorded (`keep_rung`); `placed`, the variables as placed, where `state` holds their shapes alone
         (`_plan`)."""
-        with modules_held():
-            planned, compiled, keep = self._plan(self._resolved(stepping, self.counted(batch)), state, batch,
-                                                 trials, frontier, placed=placed)
+        resolved = self._resolved(stepping, self.counted(batch))
+        planned, compiled, keep = self._plan(resolved, state, batch, trials, frontier, placed=placed)
         keep()
         return planned, compiled
 
@@ -1581,8 +1580,10 @@ class StepCompiler[L, E](Ladder[L, E]):
                     and not pgle_runs() and not settings.tune_kernels)
         keeps = untraced and not self._recording_pretrace
         candidates = splits(stepping.shape.cut, batch, mesh, settings.microbatches, stepping.shape.split)
+        # Each program's reads (its modules, its memory analysis) made once within the plan, whichever entry
+        # asks it (`plan`, `planned_unplaced`, a later phase's): `hlo.modules_held`.
         with (self._kept(stepping, state, batch, candidates) if keeps else
-              contextlib.nullcontext(lambda: None)) as look:
+              contextlib.nullcontext(lambda: None)) as look, modules_held():
             if self._agreed_pretrace_ready(stepping, look) and untraced:
                 ahead_links = self.links(mesh)
                 placed_vars = state.variables if placed is None else placed
@@ -1601,7 +1602,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         resumed, self._resumed_rung = self._resumed_rung if shaped is None else shaped, None
         try:
             recording = contextlib.nullcontext() if name is None else self.recording_pretrace()
-            with (stepping.traced_on(mesh, links) as schedule, held_objects(), recording,
+            with (stepping.traced_on(mesh, links) as schedule, held_objects(), modules_held(), recording,
                   _facts.recording() as reads):
                 planned, flops, plan, validation, keep = self._planned(
                     stepping, state, batch, mesh, schedule, resumed, trials, frontier, unplaced,

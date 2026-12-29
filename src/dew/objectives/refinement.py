@@ -132,10 +132,13 @@ class RefinementLoss:
             raise ValueError("a refinement teacher with a chosen endpoint needs a fixed pass count; "
                              "do not sample its forward's pass count")
 
-    def work(self, model, lengths, *, token_time: bool = False) -> float:
-        """Its queries' work: each `refined` query's, its time a token's own where its documents draw theirs
-        (`token_time`, a numbered pack's)."""
-        return (3 + self.continued(model)) * query_flops(model).refined_flops(lengths, token_time=token_time)
+    def work(self, model, lengths) -> float:
+        """Its queries' work (`refined`): its trained query's, forward and backward, each row or packed
+        document at its own drawn time (`times`), and each forward-only evaluation continuing its teacher
+        (`continued`) at the one later pass's time the call shares (`later_times`)."""
+        counts = query_flops(model)
+        return (3 * counts.refined_flops(lengths, own_time=True)
+                + self.continued(model) * counts.refined_flops(lengths, own_time=False))
 
     def best(self, losses: Sequence[jax.Array] | None, weights: jax.Array, owned: jax.Array,
              masses: jax.Array, *, pass_weights: Sequence[jax.Array] | None = None) -> jax.Array | None:
@@ -179,7 +182,9 @@ class Ends(NamedTuple):
     `anchor` (`[B, S, D]`), the first pass's point `first` (X) and the last estimate's `last` (Y); the query's
     estimate G at the walk's point (`[blocks, B, S, D]`, trainable) where the forward asked it at the
     documents' times (`query_at`), else None; each exit's estimate stacked (`estimates`), and the midpoint
-    `mid` with its step and time, where the walk keeps them."""
+    `mid` with its step and time, where the walk keeps them; the publications its block's later passes read
+    (`store`: the prelude's and its first pass's, a query reading them as they do), where its layers read
+    any."""
 
     anchor: jax.Array
     first: FieldPoint
@@ -190,14 +195,15 @@ class Ends(NamedTuple):
     mid_step: jax.Array | None = None
     total_passes: jax.Array | None = None
     mid_time: jax.Array | None = None
+    store: Mapping | None = None
 
 
 @runtime_checkable
 class CountsRefinedQuery(Protocol):
     """A model that counts one refinement query's forward work over rows of `lengths` (its `refined`), its
-    time a token's own where `token_time` (a packed example's documents each drawing one)."""
+    time a row's or a token's own where `own_time` (a term's drawn times), else one the call shares."""
 
-    def refined_flops(self, lengths, *, token_time: bool = False) -> float: ...
+    def refined_flops(self, lengths, *, own_time: bool = False) -> float: ...
 
 
 @runtime_checkable
@@ -220,9 +226,10 @@ def query_flops(model) -> CountsRefinedQuery:
     return model
 
 
-type Query = Callable[[str, jax.Array, FieldPoint, jax.Array | TimedStep], FieldPoint]
+type Query = Callable[[str, jax.Array, FieldPoint, jax.Array | TimedStep, Mapping | None], FieldPoint]
 """The model's `refined` query at a site, by its path (`walks`): the site's `anchor`, the `point` of its walk
-(`[blocks, B, S, D]`) and the time `tau` the model reads (`times`), to the estimate G at it."""
+(`[blocks, B, S, D]`), the time `tau` the model reads (`times`) and the publications its walk's later passes
+read (`Ends.store`, None where its layers read none), to the estimate G at it."""
 
 
 def walks(sown: Variables) -> dict[str, Ends]:
@@ -247,7 +254,7 @@ def walks(sown: Variables) -> dict[str, Ends]:
                 detached("anchor"), detached("first"), detached("last"),
                 estimate=node["estimate"][0] if "estimate" in node else None,
                 estimates=held("estimates"), mid=held("mid"), mid_step=held("mid_step"),
-                total_passes=held("total_passes"), mid_time=held("mid_time"))
+                total_passes=held("total_passes"), mid_time=held("mid_time"), store=held("store"))
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -482,8 +489,10 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             later = jnp.asarray(later_times(loop, range(1, loop.steps + continued)), jnp.float32)
 
             # Continue both offsets and memory, detaching each teacher update.
-            def onward(index, held, anchor=walk.anchor, site=site, ran=walk.total_passes, later=later):
-                return jax.tree.map(jax.lax.stop_gradient, query(site, anchor, held, later[ran - 1 + index]))
+            def onward(index, held, anchor=walk.anchor, site=site, ran=walk.total_passes, later=later,
+                       store=walk.store):
+                return jax.tree.map(jax.lax.stop_gradient,
+                                    query(site, anchor, held, later[ran - 1 + index], store))
 
             end = jax.lax.fori_loop(0, continued, onward, end)
         reach = bank_point(end)
@@ -506,7 +515,7 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                 if halted is not None:
                     active &= ~halted
                 point, when, target = _shortcut(walk, first, goal, at, active)
-            estimate = bank_point(query(site, walk.anchor, point, when))
+            estimate = bank_point(query(site, walk.anchor, point, when, walk.store))
         else:
             raise ValueError(f"a refinement term needs its field query at {site or 'the model'}")
         last = reach.reshape(flat)

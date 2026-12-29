@@ -456,6 +456,15 @@ class InputSites(Protocol):
 
 
 @runtime_checkable
+class AttendsPassWindow(Protocol):
+    """A token mixer whose later passes read their own window's keys beside their first pass's
+    (`MixerContext.pass_kv`, `Loop.pass_kv_window`): what a later pass's attention computes beyond what each
+    of its calls counts (`dew.nn.backbones.decoder_counts.later_pass_flops`)."""
+
+    def later_pass_flops(self, lengths) -> float: ...
+
+
+@runtime_checkable
 class ReadsReference(Protocol):
     """A token mixer that differences its attention against a looped pass's reference
     (`dew.nn.inputs.MixerCall.reference`, `ResidualReads.differential_attention`): the reference's queries

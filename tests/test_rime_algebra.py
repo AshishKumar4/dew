@@ -315,6 +315,31 @@ def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
     assert priced.value == expected.value, (priced.work, expected.work)
 
 
+@pytest.mark.parametrize("taking", ["gather", "dynamic slice"])
+def test_a_take_from_an_input_is_priced_by_what_it_takes_not_the_whole(taking):
+    """XLA's work around a launch (`pricing.segments_priced`) taking 8 rows of 256 from an input, as a paged
+    pool's pages are gathered through its table, or a dynamic slice of them: priced by the rows it takes and
+    its indices (`pricing._leaf_reads`), alike from an input of 1,024 rows and one of a million, never the
+    input whole, nor unpriced."""
+    from dew.nn.kernels import launches
+
+    target = setting.target("sm90")
+
+    def take(pool, at):
+        if taking == "gather":
+            return jnp.take(pool, at, axis=0, mode="clip") * 2
+        return jax.lax.dynamic_slice_in_dim(pool, at[0], 8) * 2
+
+    def priced(rows: int) -> float:
+        closed = jax.make_jaxpr(take)(ShapedArray((rows, 256), jnp.bfloat16), ShapedArray((8,), jnp.int32))
+        flat = pricing.flattened_live(closed.jaxpr, launches._opened_for_pricing)
+        found = pricing.segments_priced(flat, target, launches._opened_for_pricing, lambda equation: False)
+        assert found is not None
+        return found[0]
+
+    assert priced(1024) == priced(1 << 20) > 0
+
+
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
     """Generated `gelu_exact` tangent stays finite (slopes 1.0 and 0.0, never NaN) at `±FLT_MAX`."""
     fmax = float(np.finfo(np.float32).max)
