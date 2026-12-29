@@ -366,19 +366,17 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     manual region on a compile-only client); and every route takes the kernel its target prefers
     (`Route.kernel == Route.preferred`), none generic for a refusal no one named, but a derivative handed to
     the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967); and every launch
-    it planned runs as one, none XLA's Rime pass declined after partitioning but the plain products Rime
-    leaves to XLA (`left_to_xla`, row 20259), and those fused with what reads them are launched so: its
-    experts' and its residual streams' reads, forward and back (`held_fusions`, row 21023). Its experts'
-    exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
-    (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
-    from kernel_compile import held_fusions, left_to_xla
+    it planned runs as one, none XLA's Rime pass declined after partitioning (row 20259), and those fused
+    with what reads them are launched so: its experts' and its residual streams' reads, forward and back
+    (`held_fusions`, row 21023). Its experts' exchange and scatter cliffs are the H100 step's, which lowers
+    its dispatch alike (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
+    from kernel_compile import held_fusions
 
     from dew.telemetry.instrumentation import declined_launches
 
     trainer, ahead, taken = sm103_step()
     assert ahead.starts and trainer.executable is not None
-    left = left_to_xla("sm103")
-    assert not [each for each in declined_launches(trainer.executable) if each not in left]
+    assert not declined_launches(trainer.executable)
     held_fusions("the frontier step", "train", trainer.executable, "sm103")
     # A reverse pass's derivative products Rime's GEMMs hand to the ordinary ones are the selector's by design
     # (a handoff); its grouped products whose hooks Rime's element programs do not say (a side read over whole
