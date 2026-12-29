@@ -1241,12 +1241,38 @@ def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_kee
     assert [keeps(share, room, lambda _: said) for share, room in processes] == [[(up, 48)], [(up, 96)]]
 
 
+def test_a_launchs_results_lead_with_the_rows_their_tags_state():
+    """A Rime launch states its results' dimensions by a tag on each, its own operation stating none, and the
+    batch's rows lead them so. Read off the launch alone, a step's first norm lost its rows and no value past
+    it was proven: a cold search forecast 0 bytes from every trace, and nothing was kept in spare room (row
+    21101)."""
+    from jax import ad_checkpoint
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.norms import RMSNorm
+    from dew.training.keeping import named_saves
+
+    norm = RMSNorm(dtype=jnp.bfloat16, implementation="rime")
+    tokens = jax.ShapeDtypeStruct((8, 4, 256), jnp.bfloat16)
+    params = jax.eval_shape(norm.init, jax.random.key(0), tokens)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(lambda params, x: ad_checkpoint.checkpoint_name(
+            norm.apply(params, rows_of(x)), "normed").astype(jnp.float32).sum())(params, tokens)
+    launched = {each.params["name"] for each in programs.equations(traced.jaxpr)
+                if each.primitive.name == "composite"}
+    assert "rime.row_norm_fwd" in launched, launched
+    saves = named_saves(traced.jaxpr, 0.5)
+    assert saves["normed"][0] == 8 * 4 * 256 * 2 // 2, saves
+
+
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
     """The rows' provenance through the operations a layer makes its named values by (`keeping._rows_out`): a
     projection's tokens merged outermost with their sequence and split back, an embedding read by the rows'
-    tokens, a broadcast scale's product, a stack, an argsort of each row's keys and a high-level operation's
-    search of each row's, each priced at the rows'; a reshape moving the rows' axis, a product over a state's
-    value as long as the rows and a sort along the rows themselves, not (rows 15751, 15853, 15861)."""
+    tokens, a broadcast scale's product, a stack, a placement, an argsort of each row's keys and a high-level
+    operation's search of each row's, each priced at the rows'; a reshape moving the rows' axis, a product
+    over a state's value as long as the rows and a sort along the rows themselves, not (rows 15751, 15853,
+    15861, 21101)."""
     from jax import ad_checkpoint
 
     from dew.nn import programs
@@ -1289,6 +1315,30 @@ def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
 
     moved = jax.make_jaxpr(moving)(jnp.ones((8, 4, 2), jnp.float32)).jaxpr
     assert named_saves(moved, 0.5) == {}
+
+    # A placement hands the rows on as they are: a sharding constraint, which a step on an explicit mesh puts
+    # on its values (row 21101: a two-device hybrid's every named value passed one, and none was proven).
+    one = jax.sharding.NamedSharding(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)),
+                                     jax.sharding.PartitionSpec())
+    placed = jax.make_jaxpr(lambda x: ad_checkpoint.checkpoint_name(
+        jax.lax.with_sharding_constraint(rows_of(x), one) * 2.0, "placed").sum())(
+        jnp.ones((8, 4), jnp.float32)).jaxpr
+    assert "sharding_constraint" in {each.primitive.name for each in programs.equations(placed)}, placed
+    assert named_saves(placed, 0.5) == {"placed": (8 * 4 * 4 // 2, 8 * 4)}
+    # One placement of several values hands each on as its own: the rows' value as the rows', and a bias
+    # broadcast along them as a fill, whose sum with the rows' is charged whole at half the rows
+    # (`_leans_on_fill`).
+
+    def mixed(x):
+        rows, bias = jax.device_put((rows_of(x), jnp.broadcast_to(jnp.arange(4.0), (8, 4))), jax.devices()[0])
+        return (ad_checkpoint.checkpoint_name(rows * 2.0, "rows").sum()
+                + ad_checkpoint.checkpoint_name(rows + bias, "biased").sum())
+
+    together = jax.make_jaxpr(mixed)(jnp.ones((8, 4), jnp.float32)).jaxpr
+    puts = [each for each in programs.equations(together) if each.primitive.name == "device_put"]
+    assert [len(each.invars) for each in puts] == [2], puts
+    halved = named_saves(together, 0.5, ratio=0.5)
+    assert halved == {"rows": (8 * 4 * 4 // 4, 8 * 4), "biased": (8 * 4 * 4 // 2, 8 * 4)}, halved
 
     # An embedding read by the rows' tokens leads with the rows, as its indices do.
     embedded = jax.make_jaxpr(lambda ids, table: ad_checkpoint.checkpoint_name(table[rows_of(ids)],

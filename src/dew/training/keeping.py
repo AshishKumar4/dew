@@ -56,11 +56,23 @@ class Value:
     """One value of one invocation of a traced body (`named_saves`), however many variables name it."""
 
 
+TAGGED = "xla_metadata_value"
+"""The identity that tags a value with metadata (`jax.experimental.xla_metadata.set_xla_metadata`)."""
+
 POSITIONAL = frozenset({"cumlogsumexp", "cummax", "cummin", "cumprod", "cumsum", "pbroadcast", "pmax",
                         "pmin", "ppermute", "psum", "pvary", "rev"})
 """The operations beside the entrywise ones (`dew.nn.programs.entrywise`) whose result is an operand's shape,
 along an axis or across devices (a cumulative one, a reversal, a collective): the batch's rows lead it as
 they lead an operand of its shape (`_rows_out`)."""
+
+
+def _launch_statements(body: jcore.Jaxpr) -> dict[jcore.Var, str]:
+    """What the results of `body`'s launches state of their dimensions (`outputs.OUTPUT_DIMS`), each by the
+    result: a Rime launch's tags on its results (`dew._rime.composites.common`), its own operation holding
+    none (row 21101)."""
+    return {equation.invars[0]: stated for equation in body.eqns
+            if equation.primitive.name == TAGGED and isinstance(equation.invars[0], jcore.Var)
+            and (stated := dict(equation.params["xla_metadata_kvs"]).get(OUTPUT_DIMS))}
 
 
 def _positional(equation) -> bool:
@@ -140,7 +152,8 @@ def _fills(equation, filled: Sequence[bool]) -> bool:
                                for var, fill in zip(equation.invars, filled, strict=True))
 
 
-def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Sequence[bool] = ()) -> int | None:
+def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Sequence[bool] = (),
+              tagged: str | None = None) -> int | None:
     """How many elements of its leading axis each of the batch's rows holds in `equation`'s result at `index`,
     where the rows are proven to lead it (its leading axis's outermost factor, so its bytes scale with them),
     else None; `carried` states the same of each operand, None where the rows do not lead it. Proven by the
@@ -157,7 +170,7 @@ def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Seque
     all lead, a conditional's result where a branch's leads with them (each branch's result one shape) and a
     loop's carry where it enters and every trip returns it so (`named_saves`), and a kernel's result whose
     leading dimension it states as its operand's leading axis (`outputs.OUTPUT_DIMS`, the launch's own
-    statement)."""
+    statement, or the one its result is `tagged` with, `_launch_statements`)."""
     out, params, name = _shaped(equation.outvars[index].aval), equation.params, equation.primitive.name
     if not out:
         return None
@@ -230,7 +243,7 @@ def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Seque
         return kept(0, keeps=keeps)
     # A kernel's launch states its results' dimensions (one entry a result of its call); no other result is
     # read by it, nor any operation of the launch's own beside its call.
-    stated = (equation.ctx.xla_metadata or {}).get(OUTPUT_DIMS)
+    stated = (equation.ctx.xla_metadata or {}).get(OUTPUT_DIMS) or tagged
     dims = json.loads(stated) if stated else []
     leading = dims[index][0] if len(dims) == len(equation.outvars) and dims[index] else None
     return regrouped(leading[0][0], out[0]) if leading and leading[0][1] == 0 else None
@@ -308,6 +321,7 @@ class _Provenance:
              pricing: bool = True) -> None:
         """Read `body`, its values by their tokens (`values`, one invocation's), run `times` times, inside a
         `shard_map`'s body where `local`, its names priced where `pricing`."""
+        tagged = _launch_statements(body)
         for equation in body.eqns:
             name = equation.primitive.name
             called = (None if name in ("scan", "shard_map") or equation.primitive in KEPT_CALLS_EXCLUDE
@@ -319,13 +333,18 @@ class _Provenance:
                 self.named(equation, values, times, local=local, pricing=pricing)
             elif equation.primitive is offered_p:
                 self.named(equation, values, times, local=local, pricing=pricing, offered=True)
+            elif name in programs.MOVES or name == TAGGED:
+                # A placement or a tag hands each operand on as it is, each result its operand's value: its
+                # rows, fill and taint alike (row 21101: a step on an explicit mesh constrains every value).
+                for var, out in zip(equation.invars, equation.outvars, strict=True):
+                    values[out] = _token(values, var)
             elif name in ("scan", "shard_map") or called is not None:
                 leaning = self.entered(equation, called, values, times, local=local, pricing=pricing)
             elif name == "cond":
                 self.branched(equation, values, times, local=local)
             elif name == "while":
                 self.looped(equation, values, times, local=local)
-            self.made(equation, values, leaning)
+            self.made(equation, values, leaning, tagged)
 
     def named(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value], times: int, *, local: bool,
               pricing: bool, offered: bool = False) -> None:
@@ -483,10 +502,11 @@ class _Provenance:
                                                    or values.get(var) in self.rowed) for var in operands)
 
     def made(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value],
-             leaning: frozenset[int] = frozenset()) -> None:
+             leaning: frozenset[int], tagged: Mapping[jcore.Var, str]) -> None:
         """Each result of `equation` not yet read (`branched`, `looped`, a call's), led by the rows as the
-        operation proves (`_rows_out`), only beside a fill where its operation leans on one or its body
-        returned it so (`leaning`, a scan's carries), a fill where it is one (`_fills`)."""
+        operation, or what its result is `tagged` with, proves (`_rows_out`), only beside a fill where its
+        operation leans on one or its body returned it so (`leaning`, a scan's carries), a fill where it is
+        one (`_fills`)."""
         operands = [self.rowed.get(values[var]) if isinstance(var, jcore.Var) and var in values else None
                     for var in equation.invars]
         fills = [isinstance(var, jcore.Var) and values.get(var) in self.filled for var in equation.invars]
@@ -501,7 +521,7 @@ class _Provenance:
             if reaches:
                 self.reached.add(made)
             if any(each is not None for each in operands) and (
-                    led := _rows_out(equation, operands, index, fills)) is not None:
+                    led := _rows_out(equation, operands, index, fills, tagged.get(out))) is not None:
                 self.rowed[made] = led
                 if leans or index in leaning or _leans_on_fill(equation, fills, index):
                     self.tainted.add(made)
