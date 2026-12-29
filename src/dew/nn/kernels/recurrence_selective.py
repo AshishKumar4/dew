@@ -239,13 +239,12 @@ def _named(x, dt, A, B, C, D, bias, state, starts, table, *, forked: bool) -> li
     by row: what its plan, its choice and either route read, and whose mesh they run on."""
     along = ("rows", "time", "channels")
     carried = ("rows", None, "channels", None) if forked else ("rows", "channels", None)
-    named = [(x, along), (dt, along), (A, ("channels", None)), (B, (*along[:2], None)),
-             (C, (*along[:2], None)), (D, ("channels",)),
-             *(() if bias is None else ((bias, ("channels",)),)),
-             *(() if state is None else ((state, carried),)),
-             *(() if starts is None else ((starts, along[:2]),)),
-             *((each, ("rows",) + (None,) * (each.ndim - 1)) for each in table)]
-    return named
+    return [(x, along), (dt, along), (A, ("channels", None)), (B, (*along[:2], None)),
+            (C, (*along[:2], None)), (D, ("channels",)),
+            *(() if bias is None else ((bias, ("channels",)),)),
+            *(() if state is None else ((state, carried),)),
+            *(() if starts is None else ((starts, along[:2]),)),
+            *((each, ("rows",) + (None,) * (each.ndim - 1)) for each in table)]
 
 
 def _forks(forked: Forked, length: int) -> jax.Array:
