@@ -234,7 +234,7 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
 
 def test_a_quantized_attention_step_is_taken_again_with_no_trace():
     """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule) stepped through
-    `dew.jit`: the rule the model's own provider answers within it (`dew.nn.precision.qwix_rule`) is its own,
+    `dew.jit`: the rule the model's own provider answers within it (`dew.nn.qwix_rules.qwix_rule`) is its own,
     never the step's, where Qwix answers none, so the step's program is taken again at the next identical
     call with no trace (`executable_only`)."""
     pytest.importorskip("qwix")

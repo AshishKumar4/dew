@@ -132,7 +132,7 @@ def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_conte
 def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
-    reads the rule through its fact, None for the plain one (`dew.nn.precision.qwix_rule`), so it holds a
+    reads the rule through its fact, None for the plain one (`dew.nn.qwix_rules.qwix_rule`), so it holds a
     program for each answer, the selected sibling's never the plain one's, each taken again."""
     pytest.importorskip("qwix")
     from flax import linen as nn
@@ -176,7 +176,7 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     """One marked span applying a model afresh (`Child().apply`: a root of its own, whose path reads () as
     the quantized model's root does) that reads the quantized attention's rule, called at the root of a
     model Qwix quantizes directly by a rule matching roots alone, then from a named module of it: the read
-    is held at the fresh model's root (`dew.nn.precision._from_begin`, told by the tree's root, never by a
+    is held at the fresh model's root (`dew.nn.qwix_rules._from_begin`, told by the tree's root, never by a
     path's prefix), so the span is traced once and taken again in the named module, both computing as the
     quantized child, and the whole is taken again with no trace."""
     qwix = pytest.importorskip("qwix")

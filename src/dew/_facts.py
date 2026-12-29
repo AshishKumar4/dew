@@ -151,7 +151,7 @@ UNREUSED = "dew._facts.unreused"
 
 def unreused() -> None:
     """Hold what each open recording makes for no later call: its trace read what no fact states (a
-    provider stating none of what decides its ops, `dew.nn.precision.qwix_entry`). Such a recording never
+    provider stating none of what decides its ops, `dew.nn.qwix_rules.qwix_entry`). Such a recording never
     holds (`still`, `reusable`): a program made within it is kept neither for a later call nor for another
     process, made again at each."""
     with _LOCK:
@@ -215,7 +215,7 @@ def _placed(held: Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]],
         question, named = key[1]
         asked, named = located(tuple(question), opened), dict(named)
         placed[_key(key[0], asked, named)] = (
-            lambda asked=asked, named=named: stated(reader(*asked, **named))), answered[1]
+            lambda asked=asked, named=named, reader=reader: stated(reader(*asked, **named))), answered[1]
     return placed
 
 
@@ -338,7 +338,7 @@ def noted(value: Scope) -> Scope:
 def scoped_fact[**Question, Answer](scope: Scope, *, located: Located | None = None
                                     ) -> Callable[[Callable[Question, Answer]], Callable[Question, Answer]]:
     """Declare a reader a fact (`traced_fact`) whose answers hold within the context `scope` names (a
-    library's call that sets them: Qwix's rule within its interception, `dew.nn.precision.qwix_rule`): a read
+    library's call that sets them: Qwix's rule within its interception, `dew.nn.qwix_rules.qwix_rule`): a read
     records into the recordings opened within the scope it is read in alone (`_reaching`), as a replay does,
     so a value made around the call holds on what it reads itself, never on the call's own answers. With
     `located`, each recording holds its question as placed for it (a module's path from where the recording

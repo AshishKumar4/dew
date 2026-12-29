@@ -333,7 +333,7 @@ def _keyed[**Arguments, Result](method: Callable[Arguments, Result],
                                  trace: QuantizedTrace) -> Callable[Arguments, Result]:
     """`method` run under `trace` in `QUANTIZED_TRACE`: a trace around the quantized model's call (a `dew.jit`
     step) keys on it and on what it reads itself, never on the rules its provider answers within the call
-    (`dew.nn.precision.qwix_rule`, a fact of Qwix's interception alone)."""
+    (`dew.nn.qwix_rules.qwix_rule`, a fact of Qwix's interception alone)."""
     @functools.wraps(method)
     def keyed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
         with QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):

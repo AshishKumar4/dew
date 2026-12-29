@@ -238,7 +238,7 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
 def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
     """A Dense layer Qwix quantizes directly (`qwix.quantize_model` with a provider that runs unjitted,
     which sets none of Dew's quantization contexts), stepped through `dew.jit`: the rule its provider answers
-    within the call (`dew.nn.precision.qwix_rule`, read where the layer hands Qwix its product) is the
+    within the call (`dew.nn.qwix_rules.qwix_rule`, read where the layer hands Qwix its product) is the
     call's own, never the step's, where Qwix answers none, so the step's program is taken again at the next
     identical call with no trace (`executable_only`)."""
     qwix = pytest.importorskip("qwix")
@@ -259,7 +259,7 @@ def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
 
 def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
     """Two Dense layers Qwix quantizes directly under providers of different rules for one op (int8, fp8), in
-    one `dew.jit` step: each reads its own provider's rule (`dew.nn.precision.qwix_rule`, its scope each
+    one `dew.jit` step: each reads its own provider's rule (`dew.nn.qwix_rules.qwix_rule`, its scope each
     provider entered its own, `_scope`), so the step computes as JAX's jit computes the two layers apart (a
     compile of Qwix's fake quantization rounds as no eager run does), and is taken again at its next call
     with no trace. (A provider swapped within the step's closure between its calls is no call of its own,
@@ -304,7 +304,7 @@ def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_i
 def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_module():
     """One `dew.jit` contraction (`float32_einsum`) called plain, then within a module Qwix quantizes
     directly (`qwix.quantize_model`, its provider's jits left jitted, so the step's program is held) at the
-    same shapes: its plain program held Qwix's rule absent (`dew.nn.precision.qwix_rule`, read where none
+    same shapes: its plain program held Qwix's rule absent (`dew.nn.qwix_rules.qwix_rule`, read where none
     intercepts), which Qwix's interception answers otherwise, so the step is traced again there and computes
     as a step first called within the module, never as its plain program."""
     qwix = pytest.importorskip("qwix")
@@ -336,7 +336,7 @@ def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_mod
 def test_one_contraction_step_in_two_sibling_modules_of_one_provider_reads_each_ones_rule():
     """One `dew.jit` contraction (`float32_einsum`) called within two sibling modules of one model Qwix
     quantizes directly, its provider's rules matching them apart (`left` int8, `right` fp8), at the same
-    shapes: its program at `left` held `left`'s rule (`dew.nn.precision.qwix_rule`, its scope the calling
+    shapes: its program at `left` held `left`'s rule (`dew.nn.qwix_rules.qwix_rule`, its scope the calling
     module's path), which `right` answers otherwise, so the step is traced again there and each sibling
     computes as one whose step is its own."""
     qwix = pytest.importorskip("qwix")
@@ -423,7 +423,7 @@ def test_one_step_applying_a_child_a_fixed_provider_leaves_reads_each_ambient_pr
     """One `dew.jit` step applying a child model a provider of its own quantizes (`qwix.quantize_model`)
     whose rule matches none of it, so Qwix falls through to the ambient provider's, called within a named
     module of a model two ambient providers quantize apart (int8, fp8) at the same path and shapes: the
-    step's program holds the provider stack it began under (`dew.nn.precision.qwix_entry`), so it is traced
+    step's program holds the provider stack it began under (`dew.nn.qwix_rules.qwix_entry`), so it is traced
     again under the second and computes under each as a step of its own."""
     qwix = pytest.importorskip("qwix")
     import dew
@@ -565,9 +565,9 @@ def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_provi
     """A restarted step (`answering`) of an installed package's code applying a child model, its rule
     matched at the child's root alone, called within a named module of a model Qwix quantizes directly, in
     new processes over one compilation cache (the child's rule asked again at the child's root, where its
-    recording began elsewhere, `dew.nn.precision._from_begin`): under int8 it is traced and kept, and under
+    recording began elsewhere, `dew.nn.qwix_rules._from_begin`): under int8 it is traced and kept, and under
     int8 again traced not at all; under fp8, the same path and shapes, its program holds the provider stack
-    it began under (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it is traced
+    it began under (`dew.nn.qwix_rules.qwix_entry`, stated, never a provider's identity), so it is traced
     again and computes
     as a process keeping nothing. Under a provider stating none of its dispatch (a subclass of Qt's opting
     into no key) it reaches its keeping and is kept for no process: traced again in the next, computing
@@ -1282,7 +1282,7 @@ def assert_step_moves_by_the_hosts_gradient():
 
 def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within_it():
     """A declared derivative called within an int8 provider's module holds its call's rules for its reverse
-    (`dew.nn.precision.held_rules`): taken past that provider, the reverse reads int8, and a model a provider
+    (`dew.nn.qwix_rules.held_rules`): taken past that provider, the reverse reads int8, and a model a provider
     excluding it quantizes, entered within the reverse, reads none, its provider's own answer, though the
     answers where the reverse began and within the entry alike are none; taken within another provider's
     module, a module of that provider's entry the reverse calls, which its rules match apart (fp8), reads
@@ -1290,14 +1290,14 @@ def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
-    from dew.nn import derivative_kinds, derivatives, precision
+    from dew.nn import derivative_kinds, derivatives, qwix_rules
 
     seen = []
 
     class Reading(nn.Module):
         @nn.compact
         def __call__(self, x):
-            rule = precision.qwix_rule()
+            rule = qwix_rules.qwix_rule()
             seen.append((self.name, None if rule is None else rule.weight_qtype))
             return x
 
@@ -1307,7 +1307,7 @@ def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within
 
     def backward(saved, cotangent):
         del saved
-        rule = precision.qwix_rule()
+        rule = qwix_rules.qwix_rule()
         seen.append(("reverse", None if rule is None else rule.weight_qtype))
         if within:
             Reading(name="leaf")(cotangent)

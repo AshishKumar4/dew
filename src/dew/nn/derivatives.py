@@ -963,7 +963,7 @@ class _Calling:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        from dew.nn.precision import held_rules
+        from dew.nn.qwix_rules import held_rules
 
         # Qwix's rules at the call, its reverse's past Qwix's interception (`_cache.QWIX_RULES`).
         with _cache.QWIX_RULES(held_rules()):
@@ -991,7 +991,7 @@ class _InContext:
     function: Callable
 
     def __call__(self, context: _Context, *args):
-        from dew.nn.precision import interception_token
+        from dew.nn.qwix_rules import interception_token
 
         # The providers the rule begins within: its call's held rules answer while no other enters.
         with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):

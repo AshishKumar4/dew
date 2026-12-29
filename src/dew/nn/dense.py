@@ -245,10 +245,10 @@ def intercepted() -> bool:
 
 def _ruled() -> bool:
     """Whether a Qwix rule matches the op at this module under a direct `qwix.quantize_model` call, read
-    through the rule's fact where Qwix intercepts the products (`dew.nn.precision.qwix_rule`)."""
+    through the rule's fact where Qwix intercepts the products (`dew.nn.qwix_rules.qwix_rule`)."""
     if not QWIX:
         return False
-    from dew.nn.precision import qwix_rule
+    from dew.nn.qwix_rules import qwix_rule
 
     return qwix_rule() is not None
 
