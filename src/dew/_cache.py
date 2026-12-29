@@ -1457,11 +1457,11 @@ rule JAX traces past the block (`captured`: a declared derivative's reverse), so
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
 QWIX_RULES = _context(None, priced=False)
-"""Qwix's rules a declared derivative's call answered, by op (`dew.nn.qwix_rules.held_rules`): carried with
-the call to a rule JAX traces past it (`captured`: its reverse, once Qwix's interception ended with the
-call), so the reverse reads the rules its call did, through their facts (`qwix_rule`), never a launch's
-price or name, which a refusal or a tuning names it by; registered after `STAGE_SITES` so existing labels
-never shift."""
+"""Qwix's rules as a declared derivative's call held them (`dew.nn.qwix_rules.held_rules`: its providers'
+handlers captured, answering at any module): carried with the call to a rule JAX traces past it
+(`captured`: its reverse, once Qwix's interception ended with the call), so the reverse reads the rules its
+call was under, at the modules it runs, through their facts (`qwix_rule`), never a launch's price or name,
+which a refusal or a tuning names it by; registered after `STAGE_SITES` so existing labels never shift."""
 
 QWIX_AROUND = _context(None, priced=False, portable=False)
 """The providers of Qwix's a declared derivative's rule began within (`dew.nn.qwix_rules.interception_token`):

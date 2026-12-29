@@ -26,13 +26,16 @@ def interception_token():
 
 @dataclasses.dataclass(frozen=True)
 class HeldRules:
-    """Qwix's rule of each op a quantized site reads, as a declared call held them (`held_rules`), none
-    among them as authoritative as the rest: equal, and hashed, by their statement (`dew._facts.stated`: a
-    rule's lists and mappings stated canonically), so a trace's key holds them; the rules themselves beside
-    it."""
+    """Qwix's rules as a declared call held them (`held_rules`): its providers' `get_rule_at` handlers
+    captured (`qwix.pallas.captured_rules`), which answer at any module whenever they are asked, and the
+    module the call stood in (`path`), where a read that no module makes is placed. Equal, and hashed, by
+    their statement (`dew._facts.stated`): each op's rule a quantized site reads (`_RULED`) at the call and
+    the providers' dispatch keys (`_stack`), which decide every answer, so a trace's key holds them."""
 
     statement: Hashable
-    rules: tuple = dataclasses.field(compare=False)
+    captured: object | None = dataclasses.field(compare=False)
+    path: tuple | None = dataclasses.field(compare=False)
+    stack: Hashable = dataclasses.field(compare=False)
 
 
 def _rules_held(token) -> HeldRules | None:
@@ -46,39 +49,55 @@ def _rules_held(token) -> HeldRules | None:
 
 def _path(token) -> tuple | None:
     """The calling module's path as Qwix's providers match their rules against it
-    (`qwix.pallas.current_module_path`) where they intercept (`token`) and no declared call's rules answer
-    (`_rules_held`); else None."""
-    if token is None or _rules_held(token) is not None:
+    (`qwix.pallas.current_module_path`) where they intercept (`token`) or a declared call's rules answer
+    (`_rules_held`), there the call's own module's where no module is calling (a reverse traced at
+    transposition); else None."""
+    held = _rules_held(token)
+    if (token if held is None else held.captured) is None:
         return None
     from qwix import pallas as qwix_pallas
 
+    if held is not None and qwix_pallas.current_module_root() is None:
+        return held.path
     return qwix_pallas.current_module_path()
 
 
 def _answered(op: str, token, path: tuple | None):
-    """Qwix's rule for `op` within `token`'s providers at the module `path` names: a declared call's held
-    one where it answers (`_rules_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`), None
-    where none intercepts."""
-    held = _rules_held(token)
-    if held is not None:
-        return next(rule for name, rule in held.rules if name == op)
+    """Qwix's rule for `op` within `token`'s providers at the module `path` names, read only: as a declared
+    call's providers answered where its rules answer (`_rules_held`, `CapturedRules.rule_at`), else as the
+    providers answer now (`qwix.pallas.get_rule_at`); None where none intercepts."""
     if path is None:
         return None
+    held = _rules_held(token)
+    if held is not None:
+        return held.captured.rule_at(op, path)
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_rule_at(op, path)
 
 
 def held_rules() -> HeldRules:
-    """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`): what a
+    """Qwix's rules as they answer here (`qwix_rule`), captured to answer at any module (`HeldRules`): what a
     declared derivative's call holds for the parts of its rule JAX traces past it, past Qwix's interception
     or within another provider's module, and a call Qwix's dispatch is suspended around holds within it
-    (`dew._cache.QWIX_RULES`, `dew._cache.unintercepted`), where every read answers them. Each is read
-    through the rule's fact in the caller's scope (`_rule_here`): a recording around the call holds on the
-    rules it holds, placed from where it began (`_from_begin`), as the reads they answer never reach it."""
-    place = None if (path := _path(interception_token())) is None else ("here", path)
+    (`dew._cache.QWIX_RULES`, `dew._cache.unintercepted`), where every read answers them at the module it is
+    made in. Each op's rule here and the providers' statement are read through their facts in the caller's
+    scope (`_rule_here`, `_providers`): a recording around the call holds on what the rules it holds answer,
+    placed from where it began (`_from_begin`), as the reads they answer never reach it."""
+    token = interception_token()
+    held = _rules_held(token)
+    place = None if (path := _path(token)) is None else ("here", path)
     rules = tuple((op, _rule_here(op, place)) for op in _RULED)
-    return HeldRules(_facts.stated(rules), rules)
+    if held is not None:
+        captured = held.captured
+    elif token is not None:
+        from qwix import pallas as qwix_pallas
+
+        captured = qwix_pallas.captured_rules()
+    else:
+        captured = None
+    stack = _providers()
+    return HeldRules(_facts.stated((rules, stack)), captured, path, stack)
 
 
 def _scope() -> tuple:
@@ -126,7 +145,8 @@ def _root():
     """The root of the calling module's tree where Qwix intercepts (`qwix.pallas.current_module_root`), None
     elsewhere: an identity each recording notes as it opens, which tells a path read in its own tree from
     one read in a model applied afresh within it (`_from_begin`), both paths counting from ()."""
-    if interception_token() is None:
+    token = interception_token()
+    if token is None and _rules_held(token) is None:
         return None
     from qwix import pallas as qwix_pallas
 
@@ -175,12 +195,33 @@ def _entry() -> tuple:
     statement = None if held is None else held.statement
     if token is None:
         return (), None, statement
+    return _stack(token), _path(token), statement
+
+
+def _stack(token) -> Hashable:
+    """The dispatch keys of `token`'s providers (their kinds, rules and own options) in the order their
+    dispatch falls through them (`qwix.pallas.active_rules`), stated; `_UNSTATED` where one of them states
+    none of what decides its ops (`dispatch_key`: routines injected, arrays held), () where none
+    intercepts."""
+    if token is None:
+        return ()
     from qwix import pallas as qwix_pallas
 
     stack = qwix_pallas.active_rules()
-    # A provider stating none of what decides its ops (`dispatch_key`: routines injected, arrays held).
-    stated = _UNSTATED if any(key is None for key in stack) else _facts.stated(stack)
-    return stated, _path(token), statement
+    return _UNSTATED if any(key is None for key in stack) else _facts.stated(stack)
+
+
+@_facts.scoped_fact(_scope)
+def _providers() -> Hashable:
+    """The providers whose rules a declared call holds (`held_rules`), stated (`_stack`), as the rules a call
+    holds state them where they answer (`_rules_held`): what decides every answer they give, at each module.
+    Under a provider stating none of it, what the trace makes is held for no later call."""
+    token = interception_token()
+    held = _rules_held(token)
+    stack = _stack(token) if held is None else held.stack
+    if stack == _UNSTATED:
+        _facts.unreused()
+    return stack
 
 
 @_facts.entry_fact
