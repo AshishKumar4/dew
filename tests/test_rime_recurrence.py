@@ -853,32 +853,34 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["fresh", "given"])
-@pytest.mark.parametrize("split", ["tokens", "values", "documents"])
+@pytest.mark.parametrize("split", ["tokens", "values", "documents", "time"])
 def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(split, given):
     """RWKV4 on its portable route (`wkv4="xla"`) over operands an Explicit axis splits by rows (its keys and
-    values, its values alone beside whole keys, or its packed documents alone), from no carry or from fla's
-    whole one: what a token's step reads is placed alike, so the walk and its pullback trace (row 21104: a
-    fresh carry entered whole and left split, which JAX's scan refused), a fresh carry comes back split by the
-    rows and a given one placed as it was given, as the native walk's do (`diagonal.channel_walk`), and each
-    operand's gradient placed as the operand."""
+    values, its values alone beside whole keys, its packed documents alone, or its values beside keys it
+    splits by time), from no carry or from fla's whole one: what a token's step reads is placed alike, its
+    time whole, so the walk and its pullback trace (row 21104: a fresh carry entered whole and left split,
+    which JAX's scan refused), a fresh carry comes back split by the rows and a given one placed as it was
+    given, as the native walk's do (`diagonal.channel_walk`), and each operand's gradient placed as the
+    operand."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
     from dew.mesh import spec_partitions
     from dew.nn.kernels import generation
     from dew.nn.kernels.rwkv4 import wkv4
 
-    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("rows",), axis_types=(AxisType.Explicit,))
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("parts",), axis_types=(AxisType.Explicit,))
 
-    def placed(*shape, rows=False, dtype=jnp.float32):
-        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P("rows") if rows else P()))
+    def placed(*shape, spec=None, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec or P()))
 
     def entries(info) -> tuple:
         return spec_partitions(info.sharding.spec, len(info.shape))
 
     rows, length, width = 4, 16, 128
-    starts = placed(rows, length, rows=split == "documents", dtype=jnp.bool_)
-    operands = (placed(width), placed(width), placed(rows, length, width, rows=split == "tokens"),
-                placed(rows, length, width, rows=split != "documents"),
+    keys = {"tokens": P("parts"), "time": P(None, "parts")}.get(split)
+    starts = placed(rows, length, spec=P("parts") if split == "documents" else None, dtype=jnp.bool_)
+    operands = (placed(width), placed(width), placed(rows, length, width, spec=keys),
+                placed(rows, length, width, spec=None if split == "documents" else P("parts")),
                 *((placed(rows, 3, width),) if given else ()))
 
     def pulled(starts, *operands):
@@ -887,7 +889,7 @@ def test_the_portable_wkv4_walk_carries_rows_an_explicit_axis_splits(split, give
 
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="xla"):
         final, gradients = jax.jit(pulled).trace(starts, *operands).out_info
-    assert entries(final) == (None if given else "rows", None, None), final.sharding
+    assert entries(final) == (None if given else "parts", None, None), final.sharding
     for gradient, operand in zip(gradients, operands, strict=True):
         assert entries(gradient) == entries(operand), (gradient.sharding, operand.sharding)
 

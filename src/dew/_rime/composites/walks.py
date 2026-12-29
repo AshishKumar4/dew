@@ -15,7 +15,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew.mesh import explicit_placement, mesh_axes, spec_partitions
+from dew.mesh import MeshAxes, explicit_placement, mesh_axes, spec_partitions
 from dew.nn.precision import softplus
 from dew.nn.sharding import varying_like
 
@@ -289,8 +289,10 @@ def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.
     first (`_walked_alike`), so the carry enters the walk placed as each step leaves it."""
     batch, length, _ = key.shape
     fresh = jnp.zeros((batch, length), bool) if starts is None else starts != 0
+    along = ("rows", "time", "channels")
     key, value, fresh, decay, bonus, state = _walked_alike(
-        (key, 0, 2), (value, 0, 2), (fresh, 0, None), _channels(decay), _channels(bonus), (state, 0, 2))
+        (key, along), (value, along), (fresh, along[:2]), _channels(decay), _channels(bonus),
+        (state, ("rows", None, "channels")))
     tokens = tuple(jnp.swapaxes(part, 0, 1) for part in (key, value, fresh))
     state = varying_like(state, *tokens, decay, bonus)
     rate = jnp.broadcast_to(decay, state[:, 0].shape).astype(state.dtype)
@@ -328,39 +330,40 @@ def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.
     return out.swapaxes(0, 1).astype(jnp.result_type(key, value)), laid(final, 1), checkpoints
 
 
-def _channels(x: jax.Array) -> tuple[jax.Array, int | None, int]:
-    """A channel's parameter `[C]`, or a row's `[B, C]`, beside its row and channel axes (`_walked_alike`)."""
-    return (x, None, 0) if x.ndim == 1 else (x, 0, 1)
+def _channels(x: jax.Array) -> tuple[jax.Array, tuple[str, ...]]:
+    """A channel's parameter `[C]`, or a row's `[B, C]`, beside the walk's dimensions of its axes
+    (`_walked_alike`)."""
+    return x, ("channels",) if x.ndim == 1 else ("rows", "channels")
 
 
-def _walked_alike(*operands: tuple[jax.Array, int | None, int | None]) -> list[jax.Array]:
-    """Each operand, an array beside the axis of its rows and of its channels (None where it has none),
-    placed at one placement of rows and channels where an Explicit axis places any of them, as JAX places an
-    elementwise result from its operands (`dew.nn.sharding.placed_alike`'s rule): each split as every operand
-    splitting it splits it, whole where they split it apart, a mesh axis on the rows alone where both would
-    take it; its other axes as they were. A token's step then reads values placed alike and leaves its carry
-    so (row 21104: keys whole beside values or documents split by rows left a carry that entered whole
-    split), and each reshard's transpose places its cotangent as its operand was."""
-    placed = [explicit_placement(jax.typeof(x)) for x, _, _ in operands]
+def _walked_alike(*operands: tuple[jax.Array, tuple[str | None, ...]]) -> list[jax.Array]:
+    """Each operand, an array beside the walk's dimension each of its axes is (its rows, its time, its
+    channels; None for one the walk reads whole, a carry's fields), placed at one placement of the walk where
+    an Explicit axis places any of them: the rows and the channels each split as every operand splitting it
+    splits it, whole where they split it apart, a mesh axis on the rows alone where both would take it
+    (`dew.nn.sharding.placed_alike`'s rule); the time and every other axis whole, which a walk token by token
+    goes along. A token's step then reads values placed alike and leaves its carry so (row 21104: keys whole
+    beside values or documents split by rows left a carry that entered whole split), every spec is built
+    from the walk's alone, so no mesh axis places two axes of one operand, and each reshard's transpose
+    places its cotangent as its operand was."""
+    placed = [explicit_placement(jax.typeof(x)) for x, _ in operands]
     mesh = next((each.mesh for each in placed if each is not None), None)
     if mesh is None:
-        return [x for x, _, _ in operands]
+        return [x for x, _ in operands]
     stood = [spec_partitions(each.spec, x.ndim) if each is not None else (None,) * x.ndim
-             for (x, _, _), each in zip(operands, placed, strict=True)]
-    common: list = []
-    for part in (1, 2):
-        splits = {axes for operand, entries in zip(operands, stood, strict=True)
-                  if operand[part] is not None and (axes := mesh_axes(entries[operand[part]]))}
+             for (x, _), each in zip(operands, placed, strict=True)]
+    walk: dict[str, MeshAxes] = {}
+    for dimension in ("rows", "channels"):
+        splits = {axes for (_, dimensions), entries in zip(operands, stood, strict=True)
+                  for named, entry in zip(dimensions, entries, strict=True)
+                  if named == dimension and (axes := mesh_axes(entry))}
         axes = next(iter(splits)) if len(splits) == 1 else ()
-        taken = {axis for earlier in common for axis in mesh_axes(earlier)}
-        common.append(None if not axes or taken & set(axes) else axes[0] if len(axes) == 1 else axes)
+        taken = {axis for entry in walk.values() for axis in mesh_axes(entry)}
+        walk[dimension] = None if not axes or taken & set(axes) else axes[0] if len(axes) == 1 else axes
     walked = []
-    for (x, *axes), entries, each in zip(operands, stood, placed, strict=True):
-        held = list(entries)
-        for axis, entry in zip(axes, common, strict=True):
-            if axis is not None:
-                held[axis] = entry
-        same = each is not None and each.mesh == mesh and tuple(held) == entries
+    for (x, dimensions), entries, each in zip(operands, stood, placed, strict=True):
+        held = tuple(walk.get(named) for named in dimensions)
+        same = each is not None and each.mesh == mesh and held == entries
         walked.append(x if same else jax.sharding.reshard(
             x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*held))))
     return walked
