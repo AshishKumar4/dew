@@ -174,28 +174,48 @@ def visibility_axes(name: str, held):
     return jax.tree.map(axes, held)
 
 
-def whole_sequence_operands(query, key, value, mask, bias, **ids) -> tuple:
+def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **ids) -> tuple:
     """A call of whole sequences' operands (`dew.nn.sharding.sequence_shards` 1), `query`, `key`, `value`,
-    `mask`, `bias` and its visibility `ids` in their order, as an Explicit mesh may have typed them: the
-    sequence axis off each (`mesh.sequence_whole`); and where queries' and keys' positions share an axis
-    besides, which their logits would hold twice, that axis off theirs and their values', each device still
-    taking its own queries' rows over the axes they alone split, a dense mask or bias placed as the logits
-    then are, and every id, read at queries and keys alike, with its positions whole, its rows and heads
-    kept (`visibility_axes`)."""
+    `mask`, `bias`, its queries' and keys' `prologues` (two `hooks.Hook`s or None, whose sides a route
+    taking none applies beside them) and its visibility `ids` in their order, as an Explicit mesh may have
+    typed them: the sequence axis off each (`mesh.sequence_whole`); and where queries' and keys' positions
+    share an axis besides, which their logits would hold twice, that axis off theirs, their values' and
+    their prologues' sides' (`_sides_unshared`), each device still taking its own queries' rows over the
+    axes they alone split, a dense mask or bias placed as the logits then are, and every id, read at queries
+    and keys alike, with its positions whole, its rows and heads kept (`visibility_axes`)."""
     # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
     names = tuple(ids)
-    query, key, value, mask, bias, held = sequence_whole((query, key, value, mask, bias, tuple(ids.values())))
+    query, key, value, mask, bias, prologues, held = sequence_whole(
+        (query, key, value, mask, bias, prologues, tuple(ids.values())))
     if shared := _token_axes(query) & _token_axes(key):
         def positions_unshared(entries: tuple) -> tuple:
             return entries[0], _without(entries[1], lambda axis: axis not in shared), *entries[2:]
 
         query, key, value = (_repartitioned(each, positions_unshared) for each in (query, key, value))
+        prologues = tuple(_sides_unshared(hook, shared) for hook in prologues)
         queries, keys = _token_axes(query), _token_axes(key)
         mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
         held = tuple(
             each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
             for name, each in zip(names, held, strict=True))
-    return query, key, value, mask, bias, *held
+    return query, key, value, mask, bias, prologues, *held
+
+
+def _sides_unshared(hook, shared: set[str]):
+    """A prologue `hook` (`hooks.Hook`, or None) with its sides' positions (their `queries` and `keys`
+    dimensions, `Side.axes`) on none of the `shared` mesh axes, as its operand's are; every other placement
+    as it was."""
+    if hook is None:
+        return None
+
+    def unshared(side):
+        def positions(entries: tuple) -> tuple:
+            return tuple(_without(entry, lambda axis: axis not in shared) if axis in ("queries", "keys")
+                         else entry for entry, axis in zip(entries, side.axes, strict=True))
+
+        return dataclasses.replace(side, value=_repartitioned(side.value, positions))
+
+    return dataclasses.replace(hook, sides=tuple(unshared(side) for side in hook.sides))
 
 
 def _repartitioned(x, edit):

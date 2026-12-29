@@ -464,6 +464,38 @@ def test_a_later_pass_runs_on_an_explicit_sequence_mesh_as_on_one_device(blocks)
                     "sequence mesh", seeds=FEWEST_SEEDS)
 
 
+def test_a_later_passs_bidirectional_blocks_on_a_sequence_axis_of_one_h100_compile_forward_and_back():
+    """A later pass of a window of two over packed rows under bidirectional blocks, its tokens, coordinates
+    and blocks split over an Explicit sequence axis of one compile-only H100 as a step lays them, compiled
+    forward and back: its call reads whole sequences, its queries' and keys' prologues' sides among them
+    (`attention_parallel.whole_sequence_operands`), which the masked route applies beside them, where their
+    sides left on the axis split the queries and keys again, whose logits XLA refused as split twice."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    layer = CausalSelfAttention(ctx=_layer(2).ctx, bidirectional_blocks=True)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    mesh = Mesh(np.asarray(compile_only_gpus("sm90", 1)), ("sequence",), axis_types=(AxisType.Explicit,))
+
+    def pulled(variables, first, later, segments, places, groups, cotangent):
+        call = MixerCall(metadata=AttentionMetadata(
+            coordinates=coordinates(segments=segments, positions=places), block_groups=groups))
+        return with_gradients(_passes_under(layer, call))(variables, first, later, cotangent)
+
+    def typed(shape, dtype, spec):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+    tokens, rows = PartitionSpec(None, "sequence", None), PartitionSpec(None, "sequence")
+    arguments = (jax.tree.map(lambda leaf: typed(leaf.shape, jnp.bfloat16, PartitionSpec()), variables),
+                 *(typed((ROWS, LENGTH, FEATURES), jnp.bfloat16, tokens) for _ in range(2)),
+                 *(typed((ROWS, LENGTH), jnp.int32, rows) for _ in range(3)),
+                 typed((ROWS, LENGTH, FEATURES), jnp.bfloat16, tokens))
+    with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="xla", rms_norm="xla"):
+        jax.jit(pulled).trace(*arguments).lower().compile()
+
+
 def _passes_under(layer: CausalSelfAttention, call: MixerCall):
     """`layer`'s first pass and then its later one under `call`, each call over one store of its own: the
     later pass's output."""

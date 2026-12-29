@@ -1421,12 +1421,13 @@ def _scaled_dot_product_attention_body(
     mask = compact_mask(mask)
     shards = sequence_shards()
     if shards == 1:
-        # Whole sequences, which an Explicit mesh may have typed split over its sequence axis.
-        (query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups, key_valid,
-         key_runs, places, query_slots) = whole_sequence_operands(
-            query, key, value, mask, bias, segment_ids=segment_ids, key_segment_ids=key_segment_ids,
-            block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
-            places=places, query_slots=query_slots)
+        # Whole sequences, which an Explicit mesh may have typed split over its sequence axis: its prologues'
+        # sides too, which a route taking none applies beside its queries and keys.
+        (query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids, key_segment_ids,
+         block_groups, image_groups, key_valid, key_runs, places, query_slots) = whole_sequence_operands(
+            query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids=segment_ids,
+            key_segment_ids=key_segment_ids, block_groups=block_groups, image_groups=image_groups,
+            key_valid=key_valid, key_runs=key_runs, places=places, query_slots=query_slots)
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
