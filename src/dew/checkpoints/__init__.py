@@ -134,7 +134,10 @@ from dew.checkpoints._published import (
     swept,
 )
 from dew.checkpoints._replicas import (
+    _AS_IS,
+    _TABLE,
     Grid,
+    _Wire,
     _covered,
     _from_replicas,
     _from_table_record,
@@ -2066,7 +2069,7 @@ class Checkpoints:
             counts = ("fill",) if "fill" in window else ("statistics", "mass", "tokens", "attempts")
             held = _with(None, path, {name: window[name] for name in counts if window.get(name) is not None})
             return any(bool(np.any(np.asarray(leaf) != 0)) for leaf in jax.tree.leaves(restored(held)))
-        return self._resumed(step, "accumulation window", read)[0]
+        return self._resumed(step, "accumulation window", read, _AS_IS)[0]
 
     def _resume_facts(self, step: int, field: str, *, local: bool) -> _StepFacts:
         """What the metadata of a `step` a resume reads `field` of says."""
@@ -2074,12 +2077,12 @@ class Checkpoints:
         _refuse_cut_resume(step, facts, field)
         return facts
 
-    def _resumed[T: JSON](self, step: int, field: str,
-                          read: Callable[[_StepFacts, Callable[[dict], dict]], T]) -> tuple[T, str]:
+    def _resumed[T](self, step: int, field: str, read: Callable[[_StepFacts, Callable[[dict], dict]], T],
+                    wire: _Wire[T]) -> tuple[T, str]:
         """What `read` makes of a resumable `step`'s own `field`, given the step's facts and what reads the
         leaves a tree of their metadata names as host arrays: by the pool together, its checks among them
-        (`_read_step`), or, where a process lost its local copy, by the first holder of one for them all; and
-        where this process reads the step."""
+        (`_read_step`), or, where a process lost its local copy, by the first holder of one for them all,
+        what it read alone crossing the `wire`; and where this process reads the step."""
         def taken(admitted: Admitted, step: int, local: bool) -> tuple[T, str]:
             facts = self._resume_facts(step, field, local=local)
 
@@ -2087,26 +2090,26 @@ class Checkpoints:
                 return read(facts, lambda held: self._restored(
                     step, *_host.host_fields(held, local=local), admitted, local=local))
             recovery = self._recovering(step) if local else None
-            found = own(admitted) if recovery is None else self._from_holder(
-                recovery.holders, lambda: own(lambda _: None))
+            found = own(admitted) if recovery is None else wire.taken(self._from_holder(
+                recovery.holders, lambda: wire.sent(own(lambda _: None))))
             return found, self._local_source(step) if local else self.directory
         return self._read_step(field, step, RESUME, taken)
 
     def window_size(self, step: int) -> int:
         """Read the saved split before compiling a resume."""
         return self._resumed(step, "window size", lambda facts, restored: int(np.asarray(
-            restored({"window_size": _item_metadata(facts)["window_size"]})["window_size"])))[0]
+            restored({"window_size": _item_metadata(facts)["window_size"]})["window_size"])), _AS_IS)[0]
 
     def position(self, step: int, share: DataPartition) -> bytes | None:
         """Read one share's cursor from the saved table. A surviving replica holds every row."""
-        def read(facts: _StepFacts, restored: Callable[[dict], dict]) -> JSON:
+        def read(facts: _StepFacts, restored: Callable[[dict], dict]) -> dict[str, np.ndarray] | None:
             metadata = _item_metadata(facts)
             if "position" not in metadata or (facts.custom_metadata or {}).get("tree"):
                 return None
             table = restored({"position": dict(metadata["position"])})["position"]
-            return _table_record(jax.tree.map(np.asarray, dict(table)))
-        table, where = self._resumed(step, "data position", read)
-        return None if table is None else read_position(_from_table_record(table), where, share)
+            return jax.tree.map(np.asarray, dict(table))
+        table, where = self._resumed(step, "data position", read, _TABLE)
+        return None if table is None else read_position(table, where, share)
 
     def rollout_state(self, step: int, template: Mapping[str, object]) -> dict | None:
         """Restore the rollout alone at the template's placement when the step saved one."""

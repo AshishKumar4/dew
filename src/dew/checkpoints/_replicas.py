@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -221,3 +221,21 @@ def _from_table_record(recorded: JSON) -> dict[str, np.ndarray]:
 
     table = record(decode(bytes.fromhex(text(recorded, "table"))), "table")
     return {name: np.asarray(value) for name, value in table.items()}
+
+
+class _Wire[T](NamedTuple):
+    """How a value a resume reads crosses from the holder that read it to the processes that could not
+    (`dew.checkpoints.Checkpoints._from_holder`): `sent` as the JSON the pool's agreement carries, `taken`
+    back."""
+
+    sent: Callable[[T], JSON]
+    taken: Callable[[JSON], T]
+
+
+_AS_IS = _Wire[JSON](lambda value: value, lambda value: value)
+"""A value that is its own JSON."""
+
+_TABLE = _Wire[dict[str, np.ndarray] | None](
+    lambda table: None if table is None else _table_record(table),
+    lambda sent: None if sent is None else _from_table_record(sent))
+"""A position table, its arrays encoded only where they cross (`_table_record`)."""

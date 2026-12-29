@@ -22,6 +22,7 @@ place, which would not be the GPU's program.
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import logging
@@ -45,6 +46,7 @@ from dew.telemetry.instrumentation import Launched, launching, sizes
 
 if TYPE_CHECKING:
     from dew._coordination import Produced
+    from dew.training.candidate import ProgramRole
     from dew.training.planning import Planned
 
 _log = logging.getLogger(__name__)
@@ -167,33 +169,47 @@ def launched_report(routes, *launched: Sequence[Launched]) -> KernelReport:
 def realized(report: KernelReport, *compiled: jax.stages.Compiled) -> KernelReport:
     """`report`'s routes beside what `compiled`, the programs its step lowered, launch once compiled
     (`launched_report`), each read by its FLOP count's own read of its module (`instrumentation.launching`),
-    waited for: a lowering's Rime candidate run by another kernel shows as what ran it."""
-    return launched_report(report.routes, *(launching(each).result() for each in compiled))
+    waited for: a lowering's Rime candidate run by another kernel shows as what ran it. `report` as it is,
+    its lowering's candidates, where a program's launches are unread (Rime's plan)."""
+    read = [launching(each).result() for each in compiled]
+    known = [each for each in read if each is not None]
+    return report if len(known) < len(read) else launched_report(report.routes, *known)
 
 
 class LaunchedStep(NamedTuple):
-    """A compiled step's routes and its launches as its FLOP count's read gives them (`launched_step`)."""
+    """A compiled step's routes and what each program it dispatches launches, by its role in the plan
+    (`Planned.inventory`: the step, its prepare, its sampled step, its commit), as each program's FLOP count's
+    read gives them (`launched_step`)."""
 
     routes: tuple[Route, ...]
-    launches: Produced[tuple[Launched, ...]]
+    launches: tuple[tuple[ProgramRole, Produced[tuple[Launched, ...] | None]], ...]
 
-    def report(self) -> KernelReport:
-        """Its `KernelReport` (`launched_report`), its launches waited for."""
-        return launched_report(self.routes, self.launches.result())
+    def report(self) -> KernelReport | None:
+        """Its `KernelReport` over every role's launches (`launched_report`), each waited for; None where a
+        role's are unread (Rime's plan, `instrumentation.launching`), which no report states as none."""
+        read = [launches.result() for _, launches in self.launches]
+        known = [each for each in read if each is not None]
+        return None if len(known) < len(read) else launched_report(self.routes, *known)
 
 
 def launched_step(planned: Planned | None, executable: jax.stages.Compiled) -> LaunchedStep:
-    """What `executable`, a run's step, launches (`instrumentation.launching`: its FLOP count's read, begun
-    here where its plan's count is not, never on this thread), beside its plan's routes (none for a host
-    step's, which plans none), logged once read."""
+    """What a run's step launches, each program it dispatches by its role (`Planned.inventory`; a host step's
+    `executable` alone, which plans none) read by its FLOP count's read (`instrumentation.launching`, begun
+    here where its plan's count is not, never on this thread), beside its plan's routes, each role's logged
+    once read."""
     routes = () if planned is None else planned.candidate.kernels.routes
-    launched = LaunchedStep(routes, launching(executable))
-    launched.launches.add_done_callback(lambda read: _logged(launched) if read.exception() is None else None)
+    programs = (("step", executable),) if planned is None else planned.inventory()
+    launched = LaunchedStep(routes, tuple((role, launching(each)) for role, each in programs))
+    for role, launches in launched.launches:
+        launches.add_done_callback(functools.partial(_logged, routes, role))
     return launched
 
 
-def _logged(launched: LaunchedStep) -> None:
-    _log.info("the step's %s", launched.report().summary())
+def _logged(routes: tuple[Route, ...], role: ProgramRole, read: Produced[tuple[Launched, ...] | None]
+            ) -> None:
+    """A role's launches logged once read, where read; Rime's plan's unread."""
+    if read.exception() is None and (launches := read.result()) is not None:
+        _log.info("the step's %s %s", role, launched_report(routes, launches).summary())
 
 
 def routed[Made, *Arguments](lower: Callable[[*Arguments], Made], *arguments: *Arguments

@@ -137,6 +137,52 @@ def test_a_compiled_gemm_reports_the_kernel_that_ran_its_rime_candidate(explicit
     assert ran_rime == explicit, launches
 
 
+class _RimePlan:
+    """A program Rime's plugin compiled, as its count reads it: placed on Rime's device, its cost stated,
+    no HLO module of it (`dew.telemetry.hlo.rime_compiled`)."""
+
+    input_shardings = (SimpleNamespace(device_set=[SimpleNamespace(platform="rime_cuda")]),)
+    output_shardings = ()
+
+    def cost_analysis(self):
+        return {"hardware_flops": 64.0, "bounded_flops": 0.0, "unsized_launches": 0.0}
+
+
+def test_a_rime_plans_launches_are_unread_and_no_step_report_states_them_as_none():
+    """Rime's plan states its FLOPs (`rime_flops`) but no module to read its launches from: its launches are
+    unread (None), not none launched (row 21189: read as an empty tuple, a run's report said it launched
+    nothing in place of its lowering's candidates), so a step of it reports none (`LaunchedStep.report`) and
+    a lowering's report of it stays its candidates (`realized`)."""
+    from dew.training._lowering import LaunchedStep, realized
+
+    plan = _RimePlan()
+    assert instrumentation.launching(plan).result() is None
+    assert instrumentation.counting(plan).result() == instrumentation.StepFlops(64.0, 64.0, 0.0, 64.0)
+    assert LaunchedStep((), (("step", instrumentation.launching(plan)),)).report() is None
+    candidates = kernel_report(())
+    assert realized(candidates, plan) is candidates and not candidates.launched
+
+
+def test_a_steps_launches_are_read_for_every_program_its_plan_dispatches():
+    """A step's launches are read for each program its plan holds by its role (`Planned.inventory`: the step,
+    its prepare, its sampled step, its commit), all reported as the step's (row 21195: the step's program
+    alone was read, its companions' launches left out); a host step's, which plans none, its one program."""
+    from dew.training._lowering import launched_step
+
+    programs = {role: jax.jit(lambda x, scale=scale: x * scale).lower(jnp.ones(4)).compile()
+                for scale, role in enumerate(("step", "prepare", "commit"), start=2)}
+    planned = SimpleNamespace(candidate=SimpleNamespace(kernels=SimpleNamespace(routes=())),
+                              inventory=lambda: tuple(programs.items()))
+    launched = launched_step(planned, programs["step"])
+    assert [role for role, _ in launched.launches] == ["step", "prepare", "commit"]
+    assert [read.result() for _, read in launched.launches] == [
+        instrumentation.launching(program).result() for program in programs.values()]
+    report = launched.report()
+    assert report is not None and report.launched
+    host = launched_step(None, programs["step"])
+    assert [role for role, _ in host.launches] == ["step"]
+
+
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""

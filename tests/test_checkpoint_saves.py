@@ -392,3 +392,22 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
     assert int(resumed.step) == after.latest == 5 and "window_from" not in after.control(5)
     if held == "the update's start":
         jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
+
+
+def test_a_resume_read_by_its_own_process_crosses_no_wire(tmp_path):
+    """A resume each process reads of its own step, no copy lost, hands its fields on as read: its data
+    position's table neither encoded nor decoded (`Checkpoints._resumed`'s wire, row 21193: every resume
+    encoded and decoded its table as for a holder's transfer), only a holder's read for a process that lost
+    its local copy crossing it; and the position read is the one saved."""
+    from dew.checkpoints._replicas import _Wire
+    from dew.training import Trainer
+
+    def crossed(_):
+        pytest.fail("a read of its own process crossed the wire")
+
+    checkpoints = Checkpoints(str(tmp_path / "run"))
+    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints).fit(
+        dataset(), steps=2, checkpoint_every=2)
+    resumed = Checkpoints(str(tmp_path / "run"))
+    assert resumed._resumed(2, "window size", lambda facts, restored: 3, _Wire(crossed, crossed))[0] == 3
+    assert resumed.position(2, DataPartition()) == checkpoints.position(2, DataPartition()) is not None

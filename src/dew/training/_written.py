@@ -248,9 +248,10 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
     if error is None:
         try:
             # What each step it compiled launched, read beside its FLOP count, which its build waited for.
+            # A step whose launches are unread (Rime's plan) records none: its plan's candidates stand.
             for signature, launched in run.launched.items():
-                trainer._report(StepLaunched(run.signatures[signature], launched.report().record()),
-                                run.current)
+                if (report := launched.report()) is not None:
+                    trainer._report(StepLaunched(run.signatures[signature], report.record()), run.current)
         except BaseException as failure:
             error = failure
     try:
