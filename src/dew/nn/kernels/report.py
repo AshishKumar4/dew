@@ -536,10 +536,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     from dew.nn.programs import meshless, within_map
 
     mesh, manual, concrete, checked = placement
+
     # A program of its own (`meshless`) on its call's mesh (`_certifying_placement`, JAX's concrete one where
     # the call's was), operands whole on each device: the launch as its call runs it on a device's own values
     # in its call's map, each of its type there (`typed_map`), as in `replay.replayed`.
-    with meshless(mesh if concrete else None):
+    def lowered() -> jax.stages.Lowered:
         run, shapes = op.lowering(arguments, config)
         # Whole on its call's concrete mesh; where its call's trace held none, on no axis of its device: the
         # kernels its workers lower keyed on that device as its call's, and no reshape a kernel's body
@@ -567,6 +568,8 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
             # On no concrete mesh, lowered for the device its placement names.
             with contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0]):
                 return traced.lower()
+
+    return meshless(lowered, mesh if concrete else None)
 
 
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> lowerings.Result:

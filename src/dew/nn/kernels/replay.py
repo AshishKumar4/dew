@@ -158,9 +158,12 @@ def replayed(closed, placed: Certifying, name: str) -> jax.stages.Lowered:
         return program(*values)
 
     certified.__name__ = certified.__qualname__ = name
+
     # Trace under the caller's settings. During lowering Triton may query the architecture with
     # no active mesh, so bind the launch target even on hosts whose default backend is CPU.
-    with meshless(mesh if placed.concrete else None):
+    def lowered() -> jax.stages.Lowered:
         traced = owned_program(certified).trace(*specs)
         with jax.default_device(mesh.devices.flat[0]):
             return traced.lower()
+
+    return meshless(lowered, mesh if placed.concrete else None)

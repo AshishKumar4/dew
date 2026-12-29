@@ -515,11 +515,15 @@ def _facted_calls(*placements: tuning.Placement) -> list[tuning.Observed]:
     # space holds, tokamax's `autotuning_configs`), restricted at 76 multiprocessors.
     _Facted.REFUSED = _Facted.UNSPACED = None
     spaces, heuristics = [], set()
+
+    def probed() -> tuple:
+        probe = tokamax.BoundArguments(op, keyed.arguments)
+        return probe.autotuning_configs, probe.heuristics_config
+
     for placed in _rtx_4080_placements():
-        with tuning_run._placed_in(placed):
-            probe = tokamax.BoundArguments(op, keyed.arguments)
-            spaces.append(probe.autotuning_configs)
-            heuristics.add(probe.heuristics_config)
+        space, heuristic = tuning_run._placed_in(placed, probed)
+        spaces.append(space)
+        heuristics.add(heuristic)
     _Facted.REFUSED, _Facted.UNSPACED = sorted(spaces[0] - heuristics, key=repr)[:2]
     return [tuning.Observed(op, keyed, None, arguments, None, placed) for placed in placements]
 

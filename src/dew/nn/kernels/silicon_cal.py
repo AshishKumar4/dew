@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -341,46 +342,42 @@ def _export_candidate(
     parent device allocations."""
     checks = tuple(jax.export.DisabledSafetyCheck.custom_call(name) for name in _ORACLE_CUSTOM_CALLS)
     placed_specs = tuple(specs)
-    with contextlib.ExitStack() as stack:
-        if "cuda" in export_platforms:
-            resolved = (
-                target
-                if target is not None
-                else (
-                    placed.assumption.target
-                    if placed is not None
-                    and placed.assumption is not None
-                    and placed.assumption.target is not None
-                    else generation.gpu_target(kind)
-                )
+    # On the assumed GPU's mesh alone (`programs.meshless`), where its target names one.
+    placing: tuple[Callable[[], contextlib.AbstractContextManager[object]], ...] = ()
+    if "cuda" in export_platforms:
+        resolved = (
+            target
+            if target is not None
+            else (
+                placed.assumption.target
+                if placed is not None
+                and placed.assumption is not None
+                and placed.assumption.target is not None
+                else generation.gpu_target(kind)
             )
-            if generation.capability(resolved.generation) is not None and resolved.shared_limit is not None:
-                mesh = generation.gpu_mesh(jax.sharding.AbstractMesh((1,), ("launch",)), resolved)
-                sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-                placed_specs = tuple(
-                    jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=sharding) for s in specs
-                )
-                stack.enter_context(programs.meshless())
-                if (
-                    placed is not None
-                    and placed.assumption is not None
-                    and placed.assumption.target == resolved
-                ):
-                    stack.enter_context(generation.reassumed(placed.assumption))
-                else:
-                    portable = (
-                        placed.assumption.portable
-                        if placed is not None and placed.assumption is not None
-                        else False
-                    )
-                    stack.enter_context(generation.assumed(resolved, portable=portable))
-                stack.enter_context(jax.sharding.use_abstract_mesh(mesh))
-        exported = jax.export.export(
+        )
+        if generation.capability(resolved.generation) is not None and resolved.shared_limit is not None:
+            mesh = generation.gpu_mesh(jax.sharding.AbstractMesh((1,), ("launch",)), resolved)
+            sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+            placed_specs = tuple(
+                jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=sharding) for s in specs
+            )
+            assumption = placed.assumption if placed is not None else None
+            if assumption is not None and assumption.target == resolved:
+                assuming = functools.partial(generation.reassumed, assumption)
+            else:
+                portable = assumption.portable if assumption is not None else False
+                assuming = functools.partial(generation.assumed, resolved, portable=portable)
+            placing = (assuming, functools.partial(jax.sharding.use_abstract_mesh, mesh))
+
+    def exported() -> jax.export.Exported:
+        return jax.export.export(
             options.owned_program(timed)._jitted(),
             platforms=export_platforms,
             disabled_checks=checks,
         )(*placed_specs)
-    return bytes(exported.serialize())
+
+    return bytes((programs.meshless(exported, within=placing) if placing else exported()).serialize())
 
 
 class _AvalLike(Protocol):

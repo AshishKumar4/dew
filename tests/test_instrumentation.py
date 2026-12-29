@@ -902,7 +902,7 @@ def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_cont
     from dew._coordination import interrupts_held, interrupts_let, interrupts_let_within
     from dew.nn.kernels import selection
     from dew.nn.kernels.generation import INHERENT, Choice
-    from dew.nn.programs import meshless
+    from dew.nn.programs import _unmeshed
 
     for module, state in ((mesh_lib, "device_context"), (jax_core, "axis_env_state")):
         monkeypatch.setattr(module, state, _Swaps(getattr(module, state)))
@@ -931,7 +931,7 @@ def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_cont
     reading = selection.KernelRefused.refusals.fget
     assert reading is not None
     sweep = (reading, interrupts_let_within, interrupts_let, inspect.unwrap(interrupts_held),
-             inspect.unwrap(meshless), inspect.unwrap(Carried.__call__))
+             inspect.unwrap(_unmeshed), inspect.unwrap(Carried.__call__))
     landing = 0
     with jax.set_mesh(mesh("read")):
         stood = standing()
@@ -947,6 +947,59 @@ def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_cont
                 break
             landing += 1
     assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_mesh_standing(monkeypatch):
+    """A call run on a mesh of its own with a GPU assumed in it (`programs.meshless` and its `within`:
+    `generation.unplaced`'s target, a tuner's placement), then a host's compile-time evaluation
+    (`programs.on_host`), interrupted at each point they swap the meshes, the axes and the target and put them
+    back: the caller's meshes, axes, target and handler stand as they did, and the calls uninterrupted run
+    on their own (row 21075: one landing between the swaps left a certification's thread on its launch's
+    mesh)."""
+    from jax._src import core as jax_core, mesh as mesh_lib
+
+    from dew._coordination import interrupts_held, interrupts_let_within
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+
+    for module, state in ((mesh_lib, "device_context"), (jax_core, "axis_env_state")):
+        monkeypatch.setattr(module, state, _Swaps(getattr(module, state)))
+
+    def mesh(axis: str) -> jax.sharding.Mesh:
+        return jax.sharding.Mesh(np.asarray(jax.local_devices()[:1]), (axis,))
+
+    def standing() -> tuple:
+        return (jax.sharding.get_abstract_mesh().axis_names, mesh_lib.get_concrete_mesh().axis_names,
+                jax_core.get_axis_env(), generation.assumption())
+
+    own, ran = mesh("own"), []
+
+    def run() -> None:
+        assumption = generation.assumption()
+        ran.append((*standing()[:2], assumption and assumption.generation))
+
+    def calls() -> None:
+        programs.meshless(run, own, within=(functools.partial(generation.assumed, "sm90"),))
+        with programs.on_host():
+            run()
+
+    sweep = (calls, programs.meshless, interrupts_let_within, inspect.unwrap(interrupts_held),
+             inspect.unwrap(programs._unmeshed), inspect.unwrap(programs.on_host),
+             inspect.unwrap(generation.assumed))
+    landing = 0
+    with jax.set_mesh(mesh("caller")):
+        stood = standing()
+        while True:
+            with an_interrupt_at(landing, *sweep) as events:
+                with contextlib.suppress(KeyboardInterrupt):
+                    calls()
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert standing() == stood, landing
+            if events[0] <= landing:
+                break
+            landing += 1
+    assert landing > 1
+    assert ran[-2:] == [(("own",), ("own",), "sm90"), ((), (), None)]
 
 
 def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_work():
