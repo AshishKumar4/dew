@@ -1825,6 +1825,53 @@ def _no_fusion_dots(lowered) -> list[str]:
     return reached_operations(lowered, read_dot)
 
 
+def _assert_reused_route_jvp_and_vjp(b300, h100, specs, named_route, xla_route):
+    from dew.nn.kernels import assembled, gemm, generation
+    from dew.nn.kernels.hooks import Hook
+
+    with generation.assumed("sm90"), jax.default_device(h100):
+        xla_jvp = jax.jit(
+            lambda x, dx, w, dw: jax.jvp(
+                lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, selected=xla_route),
+                (x, w), (dx, dw),
+            )
+        ).lower(specs[0], specs[0], specs[1], specs[1])
+    assert _no_fusion_dots(xla_jvp) == ["1", "1", "1"], _no_fusion_dots(xla_jvp)
+    assert [b for b in assembled.binaries(xla_jvp.compile()) if b.kind == "rime"] == []
+
+    ct_spec = jax.ShapeDtypeStruct((384, 768), jnp.bfloat16)
+
+    def silu_with_vjp(x, w, ct, *, precision):
+        out, pull = jax.vjp(
+            lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, precision=precision,
+                                   epilogue=Hook(jax.nn.silu), selected=named_route),
+            x, w,
+        )
+        return out, pull(ct)
+
+    with generation.assumed("sm103"), jax.default_device(b300), generation.chosen(grouped_matmul="xla"):
+        silu_vjp = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.DEFAULT)
+        ).lower(*specs, ct_spec)
+        silu_vjp_wide = jax.jit(
+            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.HIGHEST)
+        ).lower(*specs, ct_spec)
+        rime_jvp = jax.jit(
+            lambda x, dx, w, dw: jax.jvp(
+                lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, selected=named_route),
+                (x, w), (dx, dw),
+            )
+        ).lower(specs[0], specs[0], specs[1], specs[1])
+    assert all(flag != "1" for flag in _no_fusion_dots(silu_vjp)), _no_fusion_dots(silu_vjp)
+    assert all(flag != "1" for flag in _no_fusion_dots(rime_jvp)), _no_fusion_dots(rime_jvp)
+    silu_bins = [b for b in assembled.binaries(silu_vjp.compile()) if b.kind == "rime"]
+    assert len([b for b in silu_bins if b.kernel.startswith("rime_gemm_")]) >= 2, silu_bins
+    wide_bins = [b for b in assembled.binaries(silu_vjp_wide.compile()) if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gemm_") for b in wide_bins), wide_bins
+    jvp_bins = [b for b in assembled.binaries(rime_jvp.compile()) if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gemm_") for b in jvp_bins), jvp_bins
+
+
 def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
     """Reusing a resolved `Route(kernel='rime', forced='rime')` via `gemm(selected=route)` outside
     `generation.chosen(grouped_matmul='rime')` preserves `explicit=true` through whole and row-sharded B300
@@ -1914,31 +1961,7 @@ def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
                 )
             ).lower(*specs)
 
-    # Reusing a forced B300 Rime route on a SiLU-epilogue GEMM differentiated under ambient
-    # `grouped_matmul="xla"` must keep Rime for both primal and default-precision pullback
-    # accumulator recompute, while keeping derivative handoffs for promoted wide recompute.
-    ct_spec = jax.ShapeDtypeStruct((384, 768), jnp.bfloat16)
-
-    def silu_with_vjp(x, w, ct, *, precision):
-        out, pull = jax.vjp(
-            lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16, precision=precision,
-                                   epilogue=Hook(jax.nn.silu), selected=named_route),
-            x, w,
-        )
-        return out, pull(ct)
-
-    with generation.assumed("sm103"), jax.default_device(b300), generation.chosen(grouped_matmul="xla"):
-        silu_vjp = jax.jit(
-            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.DEFAULT)
-        ).lower(*specs, ct_spec)
-        silu_vjp_wide = jax.jit(
-            lambda x, w, ct: silu_with_vjp(x, w, ct, precision=jax.lax.Precision.HIGHEST)
-        ).lower(*specs, ct_spec)
-    assert all(flag != "1" for flag in _no_fusion_dots(silu_vjp)), _no_fusion_dots(silu_vjp)
-    silu_bins = [b for b in assembled.binaries(silu_vjp.compile()) if b.kind == "rime"]
-    assert len([b for b in silu_bins if b.kernel.startswith("rime_gemm_")]) >= 2, silu_bins
-    wide_bins = [b for b in assembled.binaries(silu_vjp_wide.compile()) if b.kind == "rime"]
-    assert any(b.kernel.startswith("rime_gemm_") for b in wide_bins), wide_bins
+    _assert_reused_route_jvp_and_vjp(b300, h100, specs, named_route, xla_route)
 
 
 def test_explicit_sequence_mesh_launches_projections_and_row_kernels():
