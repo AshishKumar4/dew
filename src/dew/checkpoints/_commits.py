@@ -153,7 +153,11 @@ def _agreed_already(*, key: str, timeout_ms: int) -> None:
 
 
 OPTIONS = ocp.AsyncOptions(barrier_sync_fn=_agreed_already)
-"""The options of a checkpointer whose saves `Commits.over` joins."""
+"""The options of a checkpointer whose saves `Commits.over` joins, with `FILES`."""
+
+FILES = ocp.options.FileOptions(skip_sync_file_validations=True)
+"""A save's destination checked and cleared by the write that makes its directory, whose failure the others
+are told (`_Failure`), not by process 0 ahead of a barrier its peers would wait at."""
 
 
 class Commits:

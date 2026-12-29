@@ -407,14 +407,14 @@ def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
 def test_a_save_one_process_alone_finds_no_room_for_ends_on_every_process_at_once(tmp_path):
     """Two processes on one directory that runs out for one of them alone, inside Orbax's save: as rank 1
     writes the frozen base the first save stores, as it writes step 3's arrays, as it submits step 4's, as
-    process 0 commits step 5 and as it makes step 6's directory. Each time both skip the save alike once every
-    write of it has ended and train on, neither held at a barrier the other never reaches, and the next save
-    lands, the base stored anew."""
+    process 0 commits step 5, as it makes step 6's directory and as it clears where step 7's goes. Each time
+    both skip the save alike once every write of it has ended and train on, neither held at a barrier the
+    other never reaches, and the next save lands, the base stored anew."""
     reports = run_pool("one_process_full", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=240)
     for report in reports:
-        assert (report["skipped"], report["committed"]) == ([1, 3, 4, 5, 6], [2, 7]), reports
-        assert (report["steps"], report["left"]) == (7, 0), reports
-    assert [report["reported"] for report in reports] == [[1, 3, 4, 5, 6], []]
+        assert (report["skipped"], report["committed"]) == ([1, 3, 4, 5, 6, 7], [2, 8]), reports
+        assert (report["steps"], report["left"]) == (8, 0), reports
+    assert [report["reported"] for report in reports] == [[1, 3, 4, 5, 6, 7], []]
 
 
 @pytest.mark.distributed

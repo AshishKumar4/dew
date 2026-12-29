@@ -1095,7 +1095,8 @@ class Checkpoints:
         check_shared(self.directory)
         options = ocp.CheckpointManagerOptions(
             preservation_policy=_RankedSteps(self), best_fn=_recorded_rank, best_mode='min',
-            create=True, enable_async_checkpointing=True, async_options=_commits.OPTIONS)
+            create=True, enable_async_checkpointing=True, async_options=_commits.OPTIONS,
+            file_options=_commits.FILES)
         # A step's items (`ROLES`), or the one item of a step an earlier Dew wrote or a mapping's.
         self._manager = ocp.CheckpointManager(
             self.directory, options=options,
@@ -1567,8 +1568,9 @@ class Checkpoints:
 
     def _store(self, path: epath.Path, value: Variables, held_apart: bool) -> None:
         """One collection held apart written into the frozen store at `path` (`_frozen`)."""
-        with (region("checkpoint.frozen"), self._commits.over(ocp.AsyncCheckpointer(
-                _handler(self.codec), async_options=_commits.OPTIONS)) as checkpointer):
+        writer = ocp.AsyncCheckpointer(_handler(self.codec), async_options=_commits.OPTIONS,
+                                       file_options=_commits.FILES)
+        with region("checkpoint.frozen"), self._commits.over(writer) as checkpointer:
             checkpointer.save(path, args=ocp.args.PyTreeSave(value, save_args=save_args(value, held_apart)))
 
     def _with_frozen(self, restored: dict, custom: Mapping, held: Mapping[str, Mapping] | None,

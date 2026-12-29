@@ -70,9 +70,9 @@ def one_process_full(args) -> dict:
     """Two processes' run beside a frozen base whose shared directory runs out for one of them alone, in
     Orbax's own save: rank 1's writes of the base at step 1 and of step 3's arrays, each refused ahead of a
     write that ends a second later, its submission of step 4, and rank 0's commit of step 5, every process's
-    writes behind it, and its making of step 6's directory, which every write waits for. Reports the steps
-    each process skipped, those the directory holds, the step the run ended at, the skips reported and
-    whether any write was still running as its save was settled."""
+    writes behind it, its making of step 6's directory, which every write waits for, and its clearing of what
+    lies where step 7 goes. Reports the steps each process skipped, those the directory holds, the step the
+    run ended at, the skips reported and whether any write was still running as its save was settled."""
     import jax
     import orbax.checkpoint as ocp
     from orbax.checkpoint._src.path import atomicity
@@ -84,6 +84,7 @@ def one_process_full(args) -> dict:
     rank, saving, handler = jax.process_index(), [0], ocp.PyTreeCheckpointHandler
     write, commit, writing, left = handler.async_save, handler.finalize, set(), []
     making, make = atomicity.AtomicRenameTemporaryPath, atomicity.AtomicRenameTemporaryPath.create
+    cleared = ocp.AsyncCheckpointer._prepare_destination_async
 
     class Saving(Checkpoints):
         def save(self, step, *args, **options):
@@ -125,12 +126,19 @@ def one_process_full(args) -> dict:
             raise nospace(6)
         return await make(self)
 
+    async def clear(self, *args, **options):
+        if rank == 0 and saving[0] == 7:
+            raise nospace(7)
+        await cleared(self, *args, **options)
+
     handler.async_save, handler.finalize, making.create = async_save, finalize, create
+    ocp.AsyncCheckpointer._prepare_destination_async = clear
     try:
         checkpoints = Saving(str(args.out.parent / "run"), keep=10)
-        steps, reported = fitted(checkpoints, Based(), steps=7)
+        steps, reported = fitted(checkpoints, Based(), steps=8)
     finally:
         handler.async_save, handler.finalize, making.create = write, commit, make
+        ocp.AsyncCheckpointer._prepare_destination_async = cleared
     return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
             "reported": reported, "left": len(left)}
 
