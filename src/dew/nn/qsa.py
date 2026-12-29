@@ -46,6 +46,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import _facts
 from dew.nn.dense import Dense
 
 from .attention_masks import KeyBits
@@ -575,38 +576,35 @@ def _pass_scratch(query: jax.Array, blocks: jax.Array | PagedEntries, width: int
     return queries * (width * tables * score + (kept + width) * candidate + kept * entry)
 
 
-def _widest_pass(query: jax.Array, blocks: jax.Array | PagedEntries, kept: int, observing: bool,
-                 fits: Callable[[int], bool], total: int) -> int:
-    """The most windows, at most `total`, a ranking pass may score on a shard whose scratch beside its
-    operands (`_pass_scratch`, which grows with each window) `fits` the room the shard is admitted
-    (`_fitting`): 0 where its winners alone do not. Found by halves, each a question of whether a size fits,
-    never the room's bytes, which a device states another figure of at each start
-    (`generation.device_holds`)."""
-    def width_fits(width: int) -> bool:
-        return fits(_pass_scratch(query, blocks, width, kept, observing))
-
-    if not width_fits(0):
-        return 0
-    low, high = 0, total
-    while low < high:
-        middle = (low + high + 1) // 2
-        low, high = (middle, high) if width_fits(middle) else (low, middle - 1)
-    return low
-
-
-def _fitting(*operands) -> Callable[[int], bool]:
-    """Whether so many bytes of a shard's ranking pass fit the room it may hold on its device: its caller's
-    admitted workspace (`dew._cache.WORKSPACE`, a server's steps' room), else, on its own, its device's
-    memory beside its own `operands`, as the device answers whether it holds a size
-    (`generation.device_holds`: the assumed GPU's facts' where one is assumed, every size where no device
-    states its memory)."""
+def _widest_pass(query: jax.Array, blocks: jax.Array | PagedEntries, kept: int, observing: bool, own: int,
+                 total: int) -> int:
+    """The most windows, at most `total`, a ranking pass may score on a shard within the room it is admitted:
+    its scratch (`_pass_scratch`, priced as the program that runs it forms its scores: `least` beside its
+    winners alone, `stride` more each window) within its caller's admitted workspace (`dew._cache.WORKSPACE`,
+    a server's steps' room), else, on its own, beside its operands' `own` bytes on its device
+    (`_passes_held`, asked as on the GPU a ranking is planned for, `_planned`); 0 where its winners alone pass
+    it."""
     from dew import _cache
+
+    least = _pass_scratch(query, blocks, 0, kept, observing)
+    stride = _pass_scratch(query, blocks, 1, kept, observing) - least
+    if (held := _cache.WORKSPACE.value) is not None:
+        return max(0, min(total, (held - least) // stride))
+    with _planned():
+        return _passes_held(own + least, stride, total)
+
+
+@_facts.traced_fact
+def _passes_held(base: int, stride: int, total: int) -> int:
+    """The most windows, at most `total`, a ranking pass may score where its device holds `base` bytes beside
+    them and `stride` more each (`generation.device_memory`: the assumed GPU's where one is assumed); 0 where
+    it holds not even `base`, `total` where no device states its memory. A fact of that count, the device's
+    bytes read once and held by no trace: a host whose hypervisor adds and takes memory states another
+    figure at each start, which moves no count the table's width bounds."""
     from dew.nn.kernels import generation
 
-    if (held := _cache.WORKSPACE.value) is not None:
-        return lambda size: size <= held
-    own = sum(leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(operands))
-    return lambda size: generation.device_holds(own + size)
+    memory = generation.device_memory()
+    return total if memory is None else max(0, min(total, (memory - base) // stride))
 
 
 @contextlib.contextmanager
@@ -758,8 +756,8 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
     `observing`, `(win_f, win_c, kept_min, rejected_max, max_score, zero_gap, max_agreement)` (`[B, Q]`)."""
     ratio, kept = spec.indexer_compress_ratio, spec.blocks
     operands = (q_l, blocks_l, firsts_l, start_l, place_l)
-    with _planned():
-        widest = _widest_pass(q_l, blocks_l, kept, observing, _fitting(*operands), total)
+    own = sum(leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(operands))
+    widest = _widest_pass(q_l, blocks_l, kept, observing, own, total)
     # A step's few queries take no branch and no loop whose end a GPU reads back on the host (row 19031): one
     # pass where its scratch fits the room it is admitted, else as many passes as the table takes.
     steady = _held_whole(q_l, blocks_l, observing)
