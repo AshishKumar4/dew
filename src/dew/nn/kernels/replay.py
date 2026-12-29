@@ -3,6 +3,7 @@ replayed on and its replay lowered alone, as its program traced it, and compiled
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -11,6 +12,7 @@ import numpy as np
 from jax._src import config as jax_config
 from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
+from dew._coordination import interrupts_let_within
 from dew.nn.kernels import refusals
 
 if TYPE_CHECKING:
@@ -161,9 +163,14 @@ def replayed(closed, placed: Certifying, name: str) -> jax.stages.Lowered:
 
     # Trace under the caller's settings. During lowering Triton may query the architecture with
     # no active mesh, so bind the launch target even on hosts whose default backend is CPU.
-    def lowered() -> jax.stages.Lowered:
-        traced = owned_program(certified).trace(*specs)
-        with jax.default_device(mesh.devices.flat[0]):
-            return traced.lower()
+    return meshless(lambda: lowered_on(owned_program(certified).trace(*specs), mesh.devices.flat[0]),
+                    mesh if placed.concrete else None)
 
-    return meshless(lowered, mesh if placed.concrete else None)
+
+def lowered_on(traced: jax.stages.Traced, device: jax.Device | None) -> jax.stages.Lowered:
+    """`traced` lowered with `device` JAX's default where given (a certification's program, lowered for the
+    device its placement names), set and put back with interrupts held
+    (`dew._coordination.interrupts_let_within`): a block entered as a call, past which an interrupt lands
+    before its exit is armed, would leave this thread's default device a compile-only GPU's."""
+    return interrupts_let_within(contextlib.nullcontext() if device is None else jax.default_device(device),
+                                 traced.lower)

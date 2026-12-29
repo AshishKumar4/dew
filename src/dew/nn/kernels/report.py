@@ -531,8 +531,9 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     """Lower the launch alone at the caller's placement."""
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
+    from dew._coordination import interrupts_let_within
     from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.replay import typed_map
+    from dew.nn.kernels.replay import lowered_on, typed_map
     from dew.nn.programs import meshless, within_map
 
     mesh, manual, concrete, checked = placement
@@ -562,12 +563,10 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
             identity = _identity(op, arguments, generation.gpu_target())
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config)
         # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
-        # its lowering (`lowerings`), which one of them may read.
-        with unblocked():
-            traced = owned_program(certified).trace(*specs)
-            # On no concrete mesh, lowered for the device its placement names.
-            with contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0]):
-                return traced.lower()
+        # its lowering (`lowerings`), which one of them may read. On no concrete mesh, lowered for the device
+        # its placement names. Both set and put back with interrupts held, as the meshes are.
+        return interrupts_let_within(unblocked(), lambda: lowered_on(
+            owned_program(certified).trace(*specs), None if concrete else mesh.devices.flat[0]))
 
     return meshless(lowered, mesh if concrete else None)
 

@@ -950,17 +950,19 @@ def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_cont
 
 
 def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_mesh_standing(monkeypatch):
-    """A call run on a mesh of its own with a GPU assumed in it (`programs.meshless` and its `within`:
-    `generation.unplaced`'s target, a tuner's placement), then a host's compile-time evaluation
-    (`programs.on_host`), interrupted at each point they swap the meshes, the axes and the target and put them
-    back: the caller's meshes, axes, target and handler stand as they did, and the calls uninterrupted run
-    on their own (row 21075: one landing between the swaps left a certification's thread on its launch's
-    mesh)."""
+    """A call run on a mesh of its own with a GPU assumed in it (`programs.meshless` and its `within`), a
+    pricing trace there (`launches.priced_trace`: `generation.unplaced`'s target and the pricing flag), a
+    host's compile-time evaluation (`programs.on_host`), and a certification's lowering on another device
+    (`replay.lowered_on`), interrupted at each point they swap the meshes, the axes, the target, the flag and
+    the default device and put them back: the caller's stand as they did, its handler too, and the calls
+    uninterrupted run on their own (row 21075: one landing between the swaps left a certification's thread
+    on its launch's mesh)."""
     from jax._src import core as jax_core, mesh as mesh_lib
 
+    from dew import _records
     from dew._coordination import interrupts_held, interrupts_let_within
     from dew.nn import programs
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, kernel_names, launches, replay
 
     for module, state in ((mesh_lib, "device_context"), (jax_core, "axis_env_state")):
         monkeypatch.setattr(module, state, _Swaps(getattr(module, state)))
@@ -970,24 +972,35 @@ def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_m
 
     def standing() -> tuple:
         return (jax.sharding.get_abstract_mesh().axis_names, mesh_lib.get_concrete_mesh().axis_names,
-                jax_core.get_axis_env(), generation.assumption())
+                jax_core.get_axis_env(), generation.assumption(), kernel_names._PRICING.get(),
+                jax.config.jax_default_device)
 
     own, ran = mesh("own"), []
+    caller, lowering = jax.local_devices()[0], jax.local_devices()[-1]
+    assert caller != lowering
+    operand = jax.ShapeDtypeStruct((2,), jnp.float32)
+    traced = jax.jit(lambda value: value + 1).trace(operand)
 
     def run() -> None:
         assumption = generation.assumption()
         ran.append((*standing()[:2], assumption and assumption.generation))
 
+    def priced() -> None:
+        launches.priced_trace(lambda value: value + 1, operand)
+        run()
+
     def calls() -> None:
-        programs.meshless(run, own, within=(functools.partial(generation.assumed, "sm90"),))
+        programs.meshless(priced, own, within=(functools.partial(generation.assumed, "sm90"),))
         with programs.on_host():
             run()
+        replay.lowered_on(traced, lowering)
 
-    sweep = (calls, programs.meshless, interrupts_let_within, inspect.unwrap(interrupts_held),
-             inspect.unwrap(programs._unmeshed), inspect.unwrap(programs.on_host),
-             inspect.unwrap(generation.assumed))
+    sweep = (calls, priced, programs.meshless, generation.unplaced, launches.priced_trace, replay.lowered_on,
+             interrupts_let_within, inspect.unwrap(interrupts_held), inspect.unwrap(programs._unmeshed),
+             inspect.unwrap(programs.on_host), inspect.unwrap(generation.assumed),
+             inspect.unwrap(_records.scoped))
     landing = 0
-    with jax.set_mesh(mesh("caller")):
+    with jax.set_mesh(mesh("caller")), jax.default_device(caller):
         stood = standing()
         while True:
             with an_interrupt_at(landing, *sweep) as events:

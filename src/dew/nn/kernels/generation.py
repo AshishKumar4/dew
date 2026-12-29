@@ -120,17 +120,18 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
                    portable=found is not None and found.portable, rime=found is not None and found.rime)
 
 
-def unplaced[T](work: Callable[[], T]) -> T:
+def unplaced[T](work: Callable[[], T],
+                within: Sequence[Callable[[], contextlib.AbstractContextManager[object]]] = ()) -> T:
     """`work()` with no mesh in context (`programs.meshless`), on the GPU the call is placed on
-    (`as_target`), a compile-only one a mesh alone names among them: a launch traced there as a device runs it
-    is planned and priced on the facts its call's dispatch reads (`dew._rime.rows_dispatch.target_facts`),
-    not on this process's default device's. The target is taken up within `meshless`'s swaps, set and put
-    back with them, interrupts held, so none leaves the call's trace without its mesh or with this GPU assumed
-    past it."""
+    (`as_target`), a compile-only one a mesh alone names among them, in the blocks `within` makes: a launch
+    traced there as a device runs it is planned and priced on the facts its call's dispatch reads
+    (`dew._rime.rows_dispatch.target_facts`), not on this process's default device's. The target and the
+    blocks are taken up within `meshless`'s swaps, set and put back with them, interrupts held, so none
+    leaves the call's trace without its mesh, or with this GPU assumed past it."""
     from dew.nn import programs
 
     target = gpu_target()
-    return programs.meshless(work, within=(lambda: as_target(target),))
+    return programs.meshless(work, within=(lambda: as_target(target), *within))
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
