@@ -29312,12 +29312,6 @@ null,
 1506152448,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-rated scan-pallas-bfloat16-one-combination153]": [
-0.517,
-null,
-1327529984,
-"task"
-],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-rated scan-rime-bfloat16-one-combination163]": [
 0.876,
 null,
@@ -29344,12 +29338,6 @@ null,
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-kimi delta attention-rime-bfloat16-one-combination161]": [
 1.277,
-null,
-1356877824,
-"task"
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-rated scan-pallas-bfloat16-packed-combination151]": [
-0.53,
 null,
 1356877824,
 "task"
