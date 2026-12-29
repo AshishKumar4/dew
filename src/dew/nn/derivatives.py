@@ -1261,10 +1261,15 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
     fresh: dict[str, _HeldSpan] = {}
 
     def made() -> _HeldSpan | None:
-        closed, record = recorded(trace)
+        staged = _STAGING.set((*_STAGING.get(), key))
+        try:
+            closed, record = recorded(trace)
+        finally:
+            _STAGING.reset(staged)
         fresh["traced"] = _HeldSpan(closed, returned["structure"], returned["zeros"], record)
-        # A program that may not be held is kept as none (`_holdable`), so no later call takes it.
-        if _holdable(closed):
+        # A program that may not be held is kept as none (`_holdable`), so no later call takes it, and one
+        # whose call's rule is read in a module only where it is taken (`unshared`).
+        if _holdable(closed) and key not in _UNSHARED:
             # The pullbacks its outputs hold, which every call taking it holds alike (`_HELD_PULLBACKS`).
             _HELD_PULLBACKS.update(_pullbacks(returned["structure"]))
             return fresh["traced"]
@@ -1280,6 +1285,31 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         taken = fresh["traced"]
     taken.record.replay()
     return taken.closed, taken.structure, taken.zeros
+
+
+_STAGING: contextvars.ContextVar[tuple[Hashable, ...]] = _cache.untraced(
+    contextvars.ContextVar("dew_spans_staging", default=()))
+"""The keys of the marked spans whose programs this thread is tracing (`_traced_span`), innermost last."""
+
+_UNSHARED: set[Hashable] = set()
+"""The keys of marked spans no call shares (`unshared`): each traced at its own call, held as none."""
+
+
+def staging() -> tuple[Hashable, ...]:
+    """The keys of the marked spans whose programs this thread is tracing, which a value made now is part of
+    (a declared call's held rules, `dew.nn.qwix_rules.held_rules`)."""
+    return _STAGING.get()
+
+
+def unshared(keys: Sequence[Hashable]) -> None:
+    """No later call takes the programs of the marked spans `keys` names: a declared call within them read
+    its rule in a module only where it is taken (a pullback applied within its caller's module entering one
+    of its own, `dew.nn.qwix_rules._here`), which the program, held from its first call and its derivative
+    traced once with it (JAX's caches of its linearization and transpose), would answer alike everywhere.
+    Each is traced at every call from now on, held as none (`_traced_span`)."""
+    for key in keys:
+        _UNSHARED.add(key)
+        _cache.dropped(_SPANS.held, key)
 
 
 def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hashable | None:

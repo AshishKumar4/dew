@@ -231,9 +231,8 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     whole is taken again with no trace. And so where the span is a declared derivative around the fresh
     model, differentiated, whose call stands where the rule answers none: its forward and backward, traced
     past the call (`marked` stages its body, its derivative asked later), read the rule at the leaf they
-    apply through the providers the call captured (`HeldRules`), never the call's own answer; the declared
-    call within the span holds where it stood (`dew.nn.qwix_rules._origin`), so the span is traced at each
-    module it is taken in."""
+    apply through the providers the call captured (`HeldRules`), never the call's own answer, the span
+    shared by both modules as its call's answers are."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -277,8 +276,7 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     x = jnp.ones((4,), jnp.float32)
     _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
-    # A declared call within the span holds where it stood (`_origin`): taken again at each module.
-    assert traces() == {"child": 2 if differentiated else 1}
+    assert traces() == {"child": 1}
     _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
     assert traces() == {}
 
@@ -323,13 +321,13 @@ def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
-def test_a_pullback_applied_in_its_callers_module_places_a_helpers_suspended_read_beneath_its_call():
+def test_a_pullback_applied_in_its_callers_module_reads_a_helpers_suspended_rule_at_the_helper():
     """The child's pullback applied within the parent's call (the parent's module standing for the
-    child's), its backward entering a helper there that reads the rule with Qwix's dispatch suspended
-    around it (`dew._cache.unintercepted`, as a quantized attention's launch runs): the helper is placed
-    beneath the child once, `child/helper`, which the rule selects, where the suspension binds its rules
-    with the helper's own module (`dew.nn.qwix_rules.entered`); never the parent's `helper` nor
-    `child/helper/helper`, which it does not."""
+    child's), its backward entering a helper there, a module of the parent's, that reads the rule with
+    Qwix's dispatch suspended around it (`dew._cache.unintercepted`, as a quantized attention's launch
+    runs): the helper reads its own module's rule, `helper`, which the rule selects, where the suspension
+    binds its rules with the helper's module (`dew.nn.qwix_rules.entered`); never `child/helper` nor
+    `helper/helper`, which it does not."""
     pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -345,7 +343,7 @@ def test_a_pullback_applied_in_its_callers_module_places_a_helpers_suspended_rea
     declared = derivatives.declared_derivative(
         Protected(), _scaled, lambda x: (_scaled(x), None),
         lambda saved, cotangent: (Helper(name="helper")(cotangent),))
-    model, _ = _pulled_in_parent(declared, "child|child/helper")
+    model, _ = _pulled_in_parent(declared, "child|helper")
     for each in model.apply({}, jnp.ones((4,), jnp.float32)):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
@@ -353,9 +351,9 @@ def test_a_pullback_applied_in_its_callers_module_places_a_helpers_suspended_rea
 def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_called_it():
     """One marked span over a declared derivative whose backward enters a helper of the module its pullback
     is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
-    `right/helper`: neither sibling's call answers a rule, but the span's staged derivative holds the module
-    it was called in (`dew.nn.qwix_rules._origin`), so `right` takes a program of its own, whose pullback
-    reads the rule at `right/helper`, never the left's `left/helper`."""
+    `right/helper`: neither sibling's call answers a rule, but the left's pullback reads the rule at its
+    own helper, `left/helper`, which no program holding the call may share (`dew.nn.derivatives.unshared`),
+    so `right` takes a program of its own, whose pullback reads it at `right/helper`."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 

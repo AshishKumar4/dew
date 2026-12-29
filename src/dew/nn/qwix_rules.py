@@ -46,11 +46,13 @@ class _Located:
     """Where a declared call's held rules answer from: its providers' `get_rule_at` handlers captured
     (`qwix.pallas.captured_rules`), which answer at any module whenever they are asked, and the module the
     call stood in (`root`, an identity of its tree holding none of it, `_Tree`; `path`), where a read its
-    rule makes in no module of its own is placed (`_here`)."""
+    rule makes in no module of its own is placed (`_here`); and the marked spans staged around the call
+    (`staged`, `dew.nn.derivatives.staging`), whose programs hold it."""
 
     captured: _Captured
     root: _Tree
     path: tuple[str, ...]
+    staged: tuple
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,8 +60,8 @@ class HeldRules:
     """Qwix's rules as a declared call held them (`held_rules`): where they answer from (`located`, None
     where no provider intercepted the call) and its providers' dispatch keys stated (`stack`, `_stack`).
     Equal, and hashed, by their statement (`dew._facts.stated`): each op's rule a quantized site reads
-    (`_RULED`) at the call, those dispatch keys, which decide every answer, and the module the call stood in
-    (`_origin`), so a trace's key holds them."""
+    (`_RULED`) at the call and those dispatch keys, which decide every answer, so a trace's key holds
+    them."""
 
     statement: Hashable
     located: _Located | None = dataclasses.field(compare=False)
@@ -76,7 +78,7 @@ def _rules_held(token) -> HeldRules | None:
 _ENTERED: contextvars.ContextVar[tuple | None] = _cache.untraced(
     contextvars.ContextVar("dew_qwix_rule_entered", default=None))
 """The module the rules held now were bound in (`entered`): its root and path, live while they are; no part
-of a trace's key (`dew._cache.untraced`), which the facts read beside it place (`_here`, `_origin`)."""
+of a trace's key (`dew._cache.untraced`), which the facts read beside it place (`_here`)."""
 
 
 @contextlib.contextmanager
@@ -84,9 +86,11 @@ def entered() -> Iterator[None]:
     """Within the block, the rules held as it begins (`dew._cache.QWIX_RULES`) answer for the module it is
     entered in, whoever's, as for the module they were held at (`_here`): a declared call's rule traced past
     the call (a caller's module taking the pullback, none at transposition), a suspended dispatch's call
-    (its own module). Bound with every binding of held rules, so a module entered within is placed beneath
-    theirs once."""
-    bound = _ENTERED.set(None if "qwix.pallas" not in sys.modules else _frame())
+    (its own module). Bound with every binding of held rules, so each answers for the module its own binding
+    was entered in, a module entered within it its own; read only where they hold a located capture, Qwix's
+    providers having intercepted their call."""
+    held = _cache.QWIX_RULES.value
+    bound = _ENTERED.set(None if held is None or held.located is None else _frame())
     try:
         yield
     finally:
@@ -97,9 +101,10 @@ def _here(token) -> tuple | None:
     """The calling module's root and path as Qwix's providers match their rules against it
     (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
     (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
-    in the module its rules were bound in (`entered`), or in none, is the call's own module's (`HeldRules`),
-    a module the rule enters beneath it beneath the call's, and one of a model it applies afresh its own;
-    None where none answers."""
+    in the module its rules were bound in (`entered`), or in none, is the call's own module's (`HeldRules`);
+    one in any other module is that module's own: a module the rule enters there (whose rule, read where
+    the rule is taken, no program holding the call shares: `dew.nn.derivatives.unshared`), a model it
+    applies afresh. None where none answers."""
     held = _rules_held(token)
     if held is None:
         return None if token is None else _frame()
@@ -109,9 +114,13 @@ def _here(token) -> tuple | None:
     frame = _frame()
     if frame is None:
         return located.root, located.path
-    (root, path), entered = frame, _ENTERED.get()
-    if entered is not None and root is entered[0] and path[:len(entered[1])] == entered[1]:
-        return located.root, (*located.path, *path[len(entered[1]):])
+    entered = _ENTERED.get()
+    if entered is not None and frame[0] is entered[0]:
+        if frame[1] == entered[1]:
+            return located.root, located.path
+        from dew.nn.derivatives import unshared
+
+        unshared(located.staged)
     return frame
 
 
@@ -157,9 +166,11 @@ def held_rules() -> HeldRules:
     place = None if here is None else ("here", here[1])
     rules = tuple((op, _rule_here(op, place)) for op in _RULED)
     stack = _providers()
-    statement = _facts.stated((rules, stack, _origin(place)))
+    statement = _facts.stated((rules, stack))
     if here is None:
         return HeldRules(statement, None, stack)
+    from dew.nn.derivatives import staging
+
     root, path = here
     outer = None if held is None else held.located
     if outer is None:
@@ -169,7 +180,8 @@ def held_rules() -> HeldRules:
     else:
         captured = outer.captured
     # A tree's own identity, never the tree: the call's held one where it stood in that.
-    return HeldRules(statement, _Located(captured, root if isinstance(root, _Tree) else _Tree(), path), stack)
+    tree = root if isinstance(root, _Tree) else _Tree()
+    return HeldRules(statement, _Located(captured, tree, path, staging()), stack)
 
 
 def _scope() -> tuple:
@@ -221,13 +233,12 @@ def _root():
 
 
 def _from_begin(question: tuple, opened) -> tuple:
-    """A located question (`_rule_here`'s, `_origin`'s: its place last) as a recording that opened as
-    `opened` holds it (`dew._facts.Located`): a
+    """`_rule_here`'s question as a recording that opened as `opened` holds it (`dew._facts.Located`): a
     path read in the tree the recording began in (`_root`) beneath the module it began at (`_entry`'s
     path) as `("within", suffix)`, asked again beneath wherever its value is taken (a held span's
     sibling); any other, read in a model applied afresh (its own root) or outside where it began, `("at",
     path)`, asked there wherever it is taken. A question placed `at` stays so."""
-    *asked, place = question
+    op, place = question
     path = _placed_path(interception_token(), place)
     if place is None or path is None or place[0] == "at":
         return question
@@ -235,8 +246,8 @@ def _from_begin(question: tuple, opened) -> tuple:
     start = None if begun is None else begun[1]
     if (start is None or _root() is not opened.get(_root)
             or tuple(path[:len(start)]) != tuple(start)):
-        return *asked, ("at", tuple(path))
-    return *asked, ("within", tuple(path[len(start):]))
+        return op, ("at", tuple(path))
+    return op, ("within", tuple(path[len(start):]))
 
 
 @_facts.scoped_fact(_scope, located=_from_begin)
@@ -246,16 +257,6 @@ def _rule_here(op: str, place: tuple | None):
     (`_from_begin`)."""
     token = interception_token()
     return _answered(op, token, _placed_path(token, place))
-
-
-@_facts.scoped_fact(_scope, located=_from_begin)
-def _origin(place: tuple | None) -> tuple | None:
-    """The module `place` names (`_placed_path`), where a declared call's rules are held (`held_rules`): the
-    module a part of its rule traced past it places its own reads beneath (`_here`), as a cached program
-    holding that part (a held span's staged derivative) holds it; a recording around the call holds on it
-    as it is placed from where it began (`_from_begin`), so taken beneath a sibling it is held again
-    there, in a model applied afresh at that model's own."""
-    return _placed_path(interception_token(), place)
 
 
 _UNSTATED = "unstated"
