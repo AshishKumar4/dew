@@ -147,6 +147,7 @@ from dew.training.display import TRAINER_SHOWN, TrainingDisplay
 from dew.training.distributed import (
     HELD_APART,
     Produced,
+    banks_traced,
     check_batch,
     check_stream,
     in_trainer_scope,
@@ -899,10 +900,9 @@ class Trainer(Generic[Loss, Effects]):
         self._ahead_handed = None
 
     def _started(self, resume: Resume = "auto", known: Resumed | None = None) -> Start:
-        """What placing the state reads before it places anything: the objective's held tree and the key,
-        resolved once (the shapes and the values one input through one overridable method, the objective
-        asked once for what it holds); the state's shapes; the checkpoint a run resumes from as `resume` says
-        (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
+        """What placing the state reads before it places anything: the objective's held tree and the key, the
+        shapes and the values one input through one overridable method; the state's shapes; the checkpoint a
+        run resumes from (`Checkpoints.resumed`), every process's alike; and its checked placement."""
         from dew.training.execution import held_initializer
 
         initializer, _ = held_initializer(self.objective, self.objective.initializer, lambda: self._staging)
@@ -918,8 +918,8 @@ class Trainer(Generic[Loss, Effects]):
             # The kept trace's owner: the class, or the instance where it overrides `initial_state`, which may
             # read its own fields (row 8956: two instances of one subclass shared the first's).
             owner = Held(self) if type(self).initial_state is not Trainer.initial_state else type(self)
-            draw = traced_draw(self._staged_start, initializer, key, HELD_APART, stated and (stated, owner),
-                               owner=self._draws)
+            draw = traced_draw(self._staged_start, banks_traced(initializer, self.state_mesh), key,
+                               HELD_APART, stated and (stated, owner), owner=self._draws)
         abstract, checkpoints = draw.abstract, self.checkpoints
         # Each process lists the checkpoints itself, one listing may lag another's: all resume or none.
         # A fit has already chosen its step and admitted the cursor; a placement admits its step here.
