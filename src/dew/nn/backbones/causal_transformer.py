@@ -1545,10 +1545,10 @@ class CausalTransformer(LinearProducts):
           `dew.nn.attention.scaled_dot_product_attention`'s `key_runs`).
           A loop whose later passes read their own keys of a window over a
           cache (`Loop.pass_kv_window`) holds them in a ring of each row's last
-          places: its cached call stating a mask, runs or key validity over the
-          cache's slots runs checked (`jax.experimental.checkify.checkify`, as
-          Dew's generation and serving run it), refused where a query's window
-          reaches a place its ring no longer holds.
+          places, which a mask, runs or key validity over the cache's slots may
+          hide from a query beyond them: its cached call stating any of them is
+          refused by name, a tree within the call stated as its forks
+          (`dew.layout.Forks`) read exactly.
         - `routed_experts` `[B, S, layers, top_k]` (or one such a routed site, keyed by
           it, `LayerInputs.experts`, where a layer routes at several) replays a rollout engine's
           routing (vLLM's `routed_experts`, SGLang's

@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
-from jax.experimental import checkify
 
 from dew._rime import composites
 from dew.layout import counted_back, counted_whole, prefix_sum
@@ -440,9 +439,15 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
     width = module.ctx.pass_kv_window or 0
     runs, documents, groups = masking.runs, masking.documents, masking.groups
     if isinstance(shared, OwnWindow):
-        stated = metadata is not None and any(given is not None for given in (
-            metadata.pairwise_mask, metadata.key_runs, metadata.key_valid))
-        return cached(masking, shared, width, mask_kernel, module.ctx.attn_logit_softcap, stated=stated)
+        if metadata is not None and any(given is not None for given in (
+                metadata.pairwise_mask, metadata.key_runs, metadata.key_valid)):
+            raise ValueError(
+                f"{module.name}: a loop's later pass reads its own keys of its window over a cache from a "
+                f"ring of each row's last {width + 1} places, which a caller's mask, runs or key validity "
+                "over the cache's slots may hide from a query beyond them (attention_pairwise_mask, "
+                "attention_key_runs, attention_key_valid): state a tree within the call as its forks "
+                "(`dew.layout.Forks`), or run it uncached")
+        return cached(masking, shared, width, mask_kernel, module.ctx.attn_logit_softcap)
     real = real_tokens(metadata, segment_ids)
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None
@@ -463,7 +468,7 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
 
 
 def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl],
-           softcap: float | None, *, stated: bool = False) -> _Masking:
+           softcap: float | None) -> _Masking:
     """`masking` of a later pass's cached call over its first pass's store (`opened`), its queries reading one
     softmax over that store's keys of their causal prefix as their first pass's queries see them and their
     own keys of their window (`own`): of the store's slots a query sees, the last `width + 1` up to its own
@@ -471,11 +476,9 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     each at its place. A key of its own is the first pass's at the same place, of the same token, so it lies
     where that one does to every query (its document, groups), its window aside. `own` holds the call's keys
     and its ring's, its row's last `width + 1` places before the call: every key of a window whose query sees
-    each of those (a step, a chunk, a padding hole, a document's start, a tree's forks, none of which states
-    a visibility over the cache's slots). A caller's visibility over those slots (`stated`: a pairwise mask,
-    runs or key validity) may hide some of them, its window then reaching places the ring no longer holds:
-    its call is a checked one (`checkify.check`, the contract `CausalTransformer.__call__` states, as Dew's
-    generation and serving run), refused where a window reaches such a place, on par wherever it does not. A
+    each of those (a step, a chunk, a padding hole, a document's start, a tree's forks within the call); a
+    caller's visibility over the cache's slots, which may hide some of them, its window then reaching places
+    the ring no longer holds, is refused by name before it (`sourced`). A
     step's query keeps its first pass's store's cursor and reads its own keys as the softmax's state before
     that store's first key (`carried`): its decode reads the store where it lies, the two sources apart
     (`_attended`'s plain step); any other call reads both laid one after the other."""
@@ -490,8 +493,6 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     # count never passes a place they lack: counted over them alone, a step reads its window's keys and the
     # call's, never the store's length.
     mine = in_window(visible, width, own.places[:, :own.places.shape[1] - queries])
-    if stated:
-        checkify.check(jnp.all(_held(seen, mine, own.places, width)), WINDOW_EVICTED.format(width + 1))
     places = jnp.broadcast_to(masking.key_places, (rows, keys))
     key = jnp.concatenate([masking.key, own.keys], axis=-3)
     laid = _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
@@ -501,22 +502,6 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     if queries > 1 or masking.mask is not masking.cursor:
         return laid
     return laid._replace(carried=carried(masking.query, own, mine, softcap))
-
-
-def _held(seen: jax.Array, mine: jax.Array, places: jax.Array, width: int) -> jax.Array:
-    """Whether each query's window of its own keys is wholly held `[B, H or 1, Q]`: it sees `width + 1` of
-    its held keys (`mine`), or no slot of the store older than they are (`seen`, the store's `[B, H or 1, Q,
-    K]`), its window then reaching no place the ring has dropped."""
-    lowest = jnp.min(jnp.where(places >= 0, places, seen.shape[-1]), axis=-1)
-    older = jnp.any(seen & (jnp.arange(seen.shape[-1]) < lowest[:, None])[:, None, None, :], axis=-1)
-    return (jnp.sum(mine, axis=-1) >= width + 1) | ~older
-
-
-WINDOW_EVICTED = ("a later pass's cached call reads its own keys of its window from a ring of its row's "
-                  "last {} places, and a caller's visibility over its cache shows a query older keys of its "
-                  "window, which the ring no longer holds: state no visibility over earlier calls' slots, or "
-                  "run the call uncached")
-"""`cached`'s refusal of a window reaching places its ring no longer holds, the ring's size its argument."""
 
 
 def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | None) -> composites.Carried:

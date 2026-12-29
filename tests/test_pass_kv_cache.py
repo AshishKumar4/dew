@@ -39,14 +39,12 @@ def _looped(window: int, **fields):
     return tiny(dtype="float32", loop=Loop(3, step_norm=False, pass_kv_window=window), **fields)
 
 
-def _calls(model, calls, *, sliced=None, checked=False, **whole):
+def _calls(model, calls, *, sliced=None, **whole):
     """`model`'s cached calls over a row's tokens, each `(lo, hi)` its tokens `lo` to `hi` after the call
     before (`decode_steps`), their logits joined along the sequence: `sliced` the call's inputs over the
     whole row (`attention_mask`, `block_groups`), each call its own of them, and `whole` those every call
-    takes as they are (a cache's key validity over its slots, a row's count of passes); each step a checked
-    call where `checked` (`_thrown`)."""
-    made, step = decode_steps(model, compiled=lambda fn, **_: fn)
-    made, step = jax.jit(made, static_argnums=1), _thrown(step) if checked else jax.jit(step)
+    takes as they are (a cache's key validity over its slots, a row's count of passes)."""
+    made, step = decode_steps(model)
 
     def run(variables, ids):
         cache, outputs = made(variables, ids.shape[0]), []
@@ -188,89 +186,70 @@ def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole(ca
                     truth_fn=uncached(looped.clone(dtype=jnp.float64)))
 
 
-HIDDEN = {"one call": ([(0, 6)], ((5, 4),)),
-          "a later call hiding its own tokens": ([(0, 4), (4, 7)], ((6, 5),)),
-          "a later call hiding an earlier call's key its ring holds": ([(0, 4), (4, 5)], ((4, 3),))}
-"""A caller's mask over a cached row (`attention_pairwise_mask`), causal but for the keys it hides: its calls
-`(lo, hi)`, and each hidden pair `(query, key)` by place. A window of one (two keys) holds its ring's last two
-places before each call, so every key a window counts is held."""
+TREE = (-1, -1, 0)
+"""A tree of three draft nodes after its root (`dew.sampling.trees.TreeShape`'s parents): two children of the
+root and a child of the first, which its sibling lies between."""
 
 
-def _thrown(fn):
-    """`fn` compiled as a checked call (`checkify.checkify`, its user checks), its error thrown on the host:
-    how Dew's generation and serving run a call stating its visibility over a cache's slots."""
-    from jax.experimental import checkify
+def test_a_later_passs_cached_tree_reads_each_nodes_window_over_its_own_ancestors():
+    """A cached later pass verifying a tree in one call after a prompt (`dew.sampling.trees.TreeBlock`: each
+    node a document continuing its parent's, the root the row's cache): a node's own keys of its window of one
+    are its own and its parent's, counted over what it sees (`pass_keys.in_window`), never the sibling the
+    call lays between them: each node's logits on par with its own row's uncached forward over the prompt and
+    its ancestors (check 1)."""
+    from dew.sampling.trees import TreeBlock, TreeShape
 
-    checked = jax.jit(checkify.checkify(fn, errors=checkify.user_checks))
+    looped, prompt = _looped(1), 4
+    shape = TreeShape(TREE)
+    made, step = decode_steps(looped)
 
-    def run(*args, **kwargs):
-        error, out = checked(*args, **kwargs)
-        error.throw()
-        return out
+    def cached(variables, ids):
+        cache = made(variables, ids.shape[0])
+        _, cache = step(variables, cache, ids[:, :prompt])
+        at = jnp.full((ids.shape[0],), prompt, jnp.int32)
+        laid = TreeBlock(shape, at, at).coordinates(jnp.ones((ids.shape[0], 1 + shape.nodes), bool))
+        return step(variables, cache, ids[:, prompt:], coordinates=laid)[0]
 
-    return run
-
-
-def _hiding(hidden) -> jax.Array:
-    """The causal mask `[ROWS, max_seq_len, max_seq_len]` over a row's places, its `hidden` pairs hidden."""
-    places = TINY_DECODER["max_seq_len"]
-    mask = np.tril(np.ones((places, places), bool))
-    for query, key in hidden:
-        mask[query, key] = False
-    return jnp.asarray(np.broadcast_to(mask, (ROWS, places, places)))
-
-
-@pytest.mark.parametrize("case", list(HIDDEN))
-def test_a_later_passs_cached_window_counts_the_keys_a_callers_mask_shows(case):
-    """A cached later pass under a caller's mask that hides a key from a query (`HIDDEN`), its calls checked
-    (`_thrown`, the contract a mask over a cache's slots takes): its own keys of its window are the last two
-    the query sees, its window reaching past the hidden one as its uncached call's does
-    (`pass_keys.in_window`), never the last two places: each call's logits on par with its uncached
-    forward's under the same mask (check 1), no call refused."""
-    calls, hidden = HIDDEN[case]
-    looped, mask = _looped(1), _hiding(hidden)
-    cached = _calls(looped, calls, sliced={"attention_pairwise_mask": mask}, checked=True)
-
-    def uncached(model):
+    def own_rows(model):
         forward = jax.jit(model.apply)
-        return lambda variables, ids: called_outputs(lambda length: forward(
-            variables, ids[:, :length], attention_pairwise_mask=mask[:, :length, :length]), calls)
 
-    length = calls[-1][1]
-    assert_as_exact(cached, dew_path(uncached(looped)), model_draw(looped, (ROWS, length), VOCAB),
-                    f"a later pass's cached window under a caller's mask, {case}", seeds=FEWEST_SEEDS,
-                    truth_fn=uncached(looped.clone(dtype=jnp.float64)))
+        def run(variables, ids):
+            # The root, then each node at its row's end after its ancestors, the root first among them.
+            rows = [forward(variables, ids[:, :prompt + 1])[:, -1:]]
+            for node in range(shape.nodes):
+                fed = [prompt + 1 + each for each in shape.ancestry(node)]
+                rows.append(forward(variables, jnp.concatenate(
+                    [ids[:, :prompt + 1], ids[:, fed]], axis=1))[:, -1:])
+            return jnp.concatenate(rows, axis=1)
+
+        return run
+
+    draw = model_draw(looped, (ROWS, prompt + 1 + shape.nodes), VOCAB)
+    assert_as_exact(cached, dew_path(own_rows(looped)), draw, "a later pass's cached tree",
+                    seeds=FEWEST_SEEDS, truth_fn=own_rows(looped.clone(dtype=jnp.float64)))
 
 
-def test_a_later_passs_cached_window_reaching_past_its_ring_is_refused():
-    """A cached later pass whose second call's caller mask hides from its query the last two keys of the
-    call before (`attention_pairwise_mask` over the cache's slots): the query's window of two reaches a place
-    the ring of two no longer holds, its checked call refused naming it (`pass_keys.WINDOW_EVICTED`);
-    hiding one of them, the window held, nothing is refused. Unchecked (plain `jax.jit`), a call stating a
-    mask over the cache's slots does not compile, held or not, where the same call stating none does: no
-    window it cannot hold is read as one it holds."""
-    from jax.experimental import checkify
+STATED = {"a mask": "attention_pairwise_mask", "runs": "attention_key_runs",
+          "key validity": "attention_key_valid"}
+"""A caller's visibility over a cached call's slots, by the field stating it."""
 
-    from dew.nn.mixers.pass_keys import WINDOW_EVICTED
 
+@pytest.mark.parametrize("stated", list(STATED))
+def test_a_later_passs_cached_call_stating_visibility_over_its_cache_is_refused(stated):
+    """A cached later pass whose call states a visibility over its cache's slots (`STATED`), which may hide
+    from a query the keys of its window its ring of its row's last places no longer holds: refused by name
+    as it is traced (`pass_keys.sourced`), held or not; the same call stating none compiles."""
     looped = _looped(1)
-    made, step = decode_steps(looped, compiled=lambda fn, **_: fn)
-    variables, ids = model_draw(looped, (ROWS, 5), VOCAB)(0)
-    checked = jax.jit(checkify.checkify(step, errors=checkify.user_checks))
-    cache = jax.jit(made, static_argnums=1)(variables, ROWS)
-
-    def refused(hidden) -> str | None:
-        mask = _hiding(hidden)
-        _, (_, held) = checked(variables, cache, ids[:, :4], attention_pairwise_mask=mask[:, :4])
-        error, _ = checked(variables, held, ids[:, 4:], attention_pairwise_mask=mask[:, 4:5])
-        return error.get()
-
-    assert refused(((4, 3),)) is None
-    assert WINDOW_EVICTED.format(2) in (refused(((4, 3), (4, 2))) or ""), refused(((4, 3), (4, 2)))
-    jax.jit(step)(variables, cache, ids[:, :4])
-    for hidden in (((4, 3),), ((4, 3), (4, 2))):
-        with pytest.raises(ValueError):
-            jax.jit(step)(variables, cache, ids[:, :4], attention_pairwise_mask=_hiding(hidden)[:, :4])
+    made, step = decode_steps(looped)
+    variables, ids = model_draw(looped, (ROWS, 4), VOCAB)(0)
+    cache = made(variables, ROWS)
+    places = TINY_DECODER["max_seq_len"]
+    given = {"attention_pairwise_mask": jnp.ones((ROWS, 4, places), bool),
+             "attention_key_runs": jnp.broadcast_to(jnp.asarray([[0, places]]), (ROWS, 4, 1, 2)),
+             "attention_key_valid": jnp.ones((ROWS, places), bool)}[STATED[stated]]
+    step(variables, cache, ids)
+    with pytest.raises(ValueError):
+        step(variables, cache, ids, **{STATED[stated]: given})
 
 
 SHARED = {"a sharer and its provider in the block": {"num_layers": 2, "kv_shared_layers": (1,)},
@@ -490,8 +469,7 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning(order):
                     f"Rime's decode from a carried state, {order}", seeds=FEWEST_SEEDS)
 
 
-ROUTED = {"a caller's key validity": ({}, {"attention_key_valid": np.arange(64) != 1}, set()),
-          "a softmax outside fp32": ({"force_fp32_for_softmax": False}, {}, set())}
+ROUTED = {"a softmax outside fp32": ({"force_fp32_for_softmax": False}, {}, set())}
 """A later pass's one-token step traced for an H100 that no paged decode takes: the model's fields, the
 step's inputs, and the kernels its paged decode takes (`test_each_later_passs_step_reads_its_first_passs_
 pool_where_it_lies_at_a_models_width` holds a step Rime's decode takes)."""
@@ -499,9 +477,9 @@ pool_where_it_lies_at_a_models_width` holds a step Rime's decode takes)."""
 
 @pytest.mark.parametrize("case", list(ROUTED))
 def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies(case):
-    """A looped decoder's one-token step traced for an H100 whose keys a caller's validity hides, or whose
-    softmax runs outside fp32, which no paged decode takes (`kv_cache.RIME_PAGED`'s requirements): each
-    later pass reads both sources through the layer's attention."""
+    """A looped decoder's one-token step traced for an H100 whose softmax runs outside fp32, which no paged
+    decode takes (`kv_cache.RIME_PAGED`'s requirements): each later pass reads both sources through the
+    layer's attention."""
     fields, given, kernels = ROUTED[case]
     looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
                   mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
