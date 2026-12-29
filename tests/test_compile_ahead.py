@@ -1133,6 +1133,20 @@ def _check_pretrace_resource_refusal_and_restore(
         alias_bytes=0, temp_bytes=0, code_bytes=0, links={"tensor": artifact_link},
         target=tp_target, plan=tp_base.plan,
         built=BuildTarget.of(tp_devices), pretrace_key=tp_key, copies=())
+
+    def recorded(trainer) -> list:
+        """The link figures the run's checkpoint records, which a resume traces with."""
+        return [*trainer._compiler.checkpoint_rung().get("links", {}).values()]
+
+    # Taken, the artifact's link is the run's: its resume compiles the program the run stepped (row 20804).
+    taking = fine_tune(tp_cpu_mesh, dtype="float32", ahead=tp_ahead, links={"tensor": live_link})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, devices: tp_base.executable)
+        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+        taking.fit(batch, steps=1, log_every=1)
+    assert taking.executable is tp_base.executable
+    assert recorded(taking) == [artifact_link.bytes_per_second]
+
     comm_trainer = fine_tune(tp_cpu_mesh, dtype="float32", ahead=tp_ahead, links={"tensor": live_link})
     load_attempts, taken_attempts = 0, 0
 
@@ -1154,6 +1168,7 @@ def _check_pretrace_resource_refusal_and_restore(
     assert load_attempts == 1 and taken_attempts == 0, (load_attempts, taken_attempts)
     assert comm_trainer._compiler.ahead is None and comm_trainer._compiled is not None
     assert comm_trainer._compiled.links["tensor"].bytes_per_second == live_link.bytes_per_second
+    assert recorded(comm_trainer) == [live_link.bytes_per_second]
 
     from types import SimpleNamespace
 
