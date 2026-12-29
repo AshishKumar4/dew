@@ -28,6 +28,7 @@ from contract_support import (
 )
 from generation_support import interprets
 from map_judge import marked_seeds, sharded
+from reference_error import assert_as_exact
 from ssd_support import stepwise_scan
 
 from dew.algebra import SATURATION, scan
@@ -441,8 +442,10 @@ sized 256 on the mesh."""
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_wkv4_scan_holds_its_orders(taken):
-    """RWKV4's normalized walk from fla's carry, held to fla's own recurrence (`walk_matrix.fla_rwkv4`) in
-    the inputs' precision and in float64, each final carry read as fla's (`walk_matrix.as_fla`)."""
+    """RWKV4's normalized walk from fla's carry, its every order finite where fla's own recurrence's
+    (`walk_matrix.fla_rwkv4`) in the inputs' precision and in float64 are, each final carry read as fla's
+    (`walk_matrix.as_fla`); its values are held to that recurrence by check 1
+    (`test_the_wkv4_walk_is_on_par_with_flas_own_recurrence`)."""
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
@@ -459,6 +462,27 @@ def test_the_wkv4_scan_holds_its_orders(taken):
                           plain_fn=truth,
                           taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["whole", "packed"])
+@pytest.mark.parametrize("kernel", ["rime", "xla"])
+def test_the_wkv4_walk_is_on_par_with_flas_own_recurrence(kernel, packed):
+    """RWKV4's walk on Rime's composites (their meaning off a GPU) and on the portable route, from fla's
+    carry over one sequence or packed documents, held by check 1 to fla's own recurrence a token at a time
+    (`walk_matrix.fla_rwkv4`, its running maximum decayed by adding the decay, apart from Dew's walk), its
+    float64 run the truth: the outputs, the final carry read as fla's (`walk_matrix.as_fla`) and every
+    operand's gradient (row 21103: the walk's contract measures a function against itself, its arms only
+    its finiteness's, so a walk that dropped its bonus held it)."""
+    from walk_matrix import as_fla, differentiated, fla_rwkv4, wkv4_draw
+
+    def walked(*operands):
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=False),
+              generation.chosen(wkv4=kernel)):
+            return as_fla(rwkv4.wkv4)(*operands)
+
+    assert_as_exact(jax.jit(differentiated(walked)), jax.jit(differentiated(fla_rwkv4)),
+                    functools.partial(wkv4_draw, length=64, dtype=np.float32, packed=packed),
+                    f"the wkv4 walk on {kernel}, packed={packed}", seeds=8)
 
 
 def _joined_carry(scan_fn):
