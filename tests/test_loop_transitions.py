@@ -816,6 +816,50 @@ def test_grouped_expert_lora_reloads_a_source_writing_each_expert_apart(tmp_path
         LoRA.load(source.model, source.variables, plain, layouts=source.layouts)
 
 
+def test_an_adapter_set_of_grouped_expert_lora_holds_a_factor_a_group_and_runs_each_rows_adapter():
+    """A set of grouped expert LoRA adapters of one group and of two over a bank of four experts
+    (`AdapterSet.of`) holds each bank's factors a group of their finest shared grouping, two, never one an
+    expert (row 20730's review: a 256-expert bank of two groups held each factor 128 times), and each row
+    computes what its own adapter computes alone, the base's row the base's (check 1)."""
+    from dew.lora import FACTORS, AdapterSet
+
+    source = PretrainedDecoder.load(HF / "qwen3-moe-tiny", dtype=jnp.float32, param_dtype=jnp.float32)
+    modules = ("gate_proj", "up_proj", "down_proj")
+    adapters = {f"{groups}": source.adapt(LoRA(rank=2, modules=modules, alpha=4.0, expert_groups=groups),
+                                          key=jax.random.key(400 + groups)) for groups in (1, 2)}
+    drawn = {name: dataclasses.replace(adapter, variables=_drawn_factors(adapter.variables,
+                                                                         jax.random.key(410 + int(name))))
+             for name, adapter in adapters.items()}
+    held = AdapterSet.of(drawn)
+    banks = {leaf.shape[-4] for path, leaf in flatten_dict(dict(held.variables["params"])).items()
+             if path[-1] in FACTORS and leaf.ndim >= 4 and leaf.shape[-3] == len(drawn) + 1}
+    assert banks == {2}, banks
+    rows = jnp.asarray([0, 1, -1])
+
+    def draw(seed):
+        ids = jax.random.randint(jax.random.key(seed), (3, 6), 0, source.model.vocab_size)
+        return held.variables, *(adapter.variables for adapter in drawn.values()), source.variables, ids
+
+    def served(model):
+        def run(set_variables, *own):
+            *alone, base, ids = own
+            return model.apply(set_variables, ids, adapters=rows)
+        return jax.jit(run)
+
+    def apart(models):
+        def run(set_variables, *own):
+            *alone, base, ids = own
+            outputs = [model.apply(variables, ids[row:row + 1]) for row, (model, variables) in
+                       enumerate(zip(models[:-1], alone, strict=True))]
+            return jnp.concatenate([*outputs, models[-1].apply(base, ids[-1:])], axis=0)
+        return jax.jit(run)
+
+    models = [adapter.model for adapter in drawn.values()] + [source.model]
+    assert_as_exact(served(held.model), dew_path(apart(models)), draw,
+                    "an adapter set of grouped expert LoRA, a row each adapter's", seeds=SEEDS,
+                    truth_fn=apart([float64_twin(model) for model in models]))
+
+
 def test_plain_lora_names_no_routed_expert_of_a_fused_bank():
     """Per-expert LoRA over Llama 4 names no routed expert of its fused banks: neither factors nor a trained
     leaf (`modules_to_save`), its shared expert's modules alone; naming the fused banks alone refuses, as
