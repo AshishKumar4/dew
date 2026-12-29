@@ -48,6 +48,7 @@ from dew.nn.kernels.options import (
     held_context,
     held_until_release,
     known_program_key,
+    laid_lowering,
     owned_program,
     program_key,
 )
@@ -551,7 +552,8 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
         prep_micro_aval, prep_admitted_aval = candidate.prepare_signature
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated
-        prepare = companion(prep_prog, given, candidate.prepared.updates)
+        prepare = functools.partial(prepared_lowering, prep_prog, given, candidate.prepared.updates,
+                                    platforms)
     if stepping.settings.inspection is not None:
         watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
                                placement, replicated, split, sampled=True, once=candidate.once,
@@ -678,7 +680,10 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     prep_micro_sharding = prep_admitted_sharding = None
     if prepares_apart:
         prep_prog = prepare_program(stepping, placement, replicated, split)
-        prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given, prepared.updates)
+        # Over a mesh its lowering says where the parts it makes lie, which the step takes them by.
+        prep_micros_aval, prep_admitted_aval = (
+            jax.eval_shape(prep_prog, given, prepared.updates) if replicated.mesh.size == 1 else
+            laid_lowering(prep_prog.trace(given, prepared.updates), platforms)[1])
         prep_micro_aval = None if prep_micros_aval is None else prep_micros_aval[0]
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated
@@ -936,6 +941,12 @@ def prepare_program(stepping: Stepping, placement, replicated, split: int):
         lambda batch, updates: prepare_split_batch(stepping.device, objective, batch, updates, split),
         in_shardings=(placement, replicated),
     )
+
+
+def prepared_lowering(program, given: Batch, updates, platforms: tuple[str, ...] | None):
+    """`program` (`prepare_program`) lowered over the batch `given`, stating where the parts it makes lie as
+    the step beside it takes them (`laid_lowering`)."""
+    return laid_lowering(program.trace(given, updates), platforms)[0]
 
 
 def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, copies: dict,

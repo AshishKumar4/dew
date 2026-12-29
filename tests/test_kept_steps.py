@@ -149,12 +149,12 @@ def test_a_run_whose_groups_each_pool_a_window_takes_its_step_when_resumed(ran, 
     assert checkpointed(tmp_path / "run") == checkpointed(tmp_path / "alone")
 
 
-def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_those_jaxs_cache_served(ran, tmp_path):
+def test_a_run_over_two_phases_takes_each_phases_step_and_one_its_cache_served(ran, tmp_path):
     """A run over two phases of batches of one shape, started afresh: each phase finds the step its own trace
     left, where the two went by one name and the first phase traced again. Where JAX's cache holds the run's
-    executables and its kept steps are gone, the run loads its steps from that cache and keeps them as if it
-    had built them, and a run resumed in the second phase takes that phase's and steps it (rows 19776,
-    20835)."""
+    executables and its kept steps are gone, the second phase's step, loaded from that cache on the thread
+    that plans it as the first phase runs, is kept as one the run built is: the run resumed in that phase
+    takes it, tracing none, and runs it (row 19776: a step kept so failed its first call)."""
     phased = functools.partial(ran, accumulation=1, phased=True)
     phased("built", 4)
     built = checkpointed(tmp_path / "built")

@@ -16,6 +16,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   interpreter (`BitForm`, `BitStep`, `BitOp`, `encode_form` and the forms' PTX) is gone, with the scrambled
   NVFP4 word (`nvfp4_decoded`, `nvfp4_codes`) that `formats.NvFp4` stopped storing. A checkpoint an earlier
   Dew saved in that word still restores.
+- Two functions and a record lose an input nothing read: `dew.objectives.rl.dreamer.lambda_return` its `value`,
+  `dew.rl.quadrotor.hovering` its `quadrotor`, and `dew.interop.wrappers.WrapperLayout` its `tied_default`. A
+  call that passes one is refused. Drop it, and the result is the same.
 
 - `dew.algebra.rules` is gone. Rime owns every rule set (its rules, their compilation and their proofs), and
   a derivation of Dew's names only the carried split's set, which now lives in `dew.algebra.carry` (`CARRIED`;

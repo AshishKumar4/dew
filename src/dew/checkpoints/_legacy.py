@@ -11,6 +11,7 @@ collection): the one migration a resume, a frozen collection's read and a saved 
 from __future__ import annotations
 
 import collections
+import functools
 import types
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
@@ -116,24 +117,31 @@ def _under(tree: Mapping, held: Mapping, *, inside: bool) -> dict:
 def cut_banks(template: Mapping, stored: Mapping) -> tuple[Mapping, Callable[[Mapping], Mapping] | None]:
     """`layered_banks`' inverse: `template`, one level of a stored collection's read, with the leaves of its
     layers that `stored` holds in a bank under the run's name (a one-stage run's frozen model, or one its
-    CPU owned) read as that bank (`bank_of`), and what makes the layers of the read (`rows_of`); the
-    template and None where it holds none so. So a run continues over a layout that keeps those layers
-    apart, a pipeline's stages among them (row 20966)."""
+    CPU owned) read as that bank (`bank_of`), each by the layers that ask it, all of a run's or some, whose
+    leaves need not be the same ones; and what makes the layers of the read (`rows_of`). The template and None
+    where it holds none so. So a run continues over a layout that keeps those layers apart, a pipeline's
+    stages among them (row 20966), and a template may ask for one layer of a run (row 21057)."""
     reads, taken = dict(template), {}
     for name, bank in stored.items():
         layers = group_layers(name) if isinstance(bank, Mapping) else None
         if layers is None or len(layers) == 1 or name in template:
             continue
-        names = [f"layers_{index}" for index in layers]
-        rows = [_under(reads[each], bank, inside=True) if isinstance(reads.get(each), Mapping) else {}
-                for each in names]
-        if not rows[0] or len({jax.tree.structure(row) for row in rows}) > 1:
+        rows = {at: row for at, index in enumerate(layers)
+                if isinstance(layer := reads.get(f"layers_{index}"), Mapping)
+                and (row := _under(layer, bank, inside=True))}
+        if not rows:
             continue
-        taken[name] = names, rows
         held = {_names(path): tuple(leaf.shape) for path, leaf in jax.tree_util.tree_leaves_with_path(bank)}
+        asked: dict[Path, dict[int, jax.ShapeDtypeStruct]] = {}
+        for at, row in rows.items():
+            for path, leaf in jax.tree_util.tree_leaves_with_path(row):
+                asked.setdefault(_names(path), {})[at] = leaf
+        taken[name] = {at: f"layers_{layers[at]}" for at in rows}, rows, asked
+        banks = {path: bank_of(held.get(path), len(layers), wanted) for path, wanted in asked.items()}
+        # Every leaf some layer asks, in that layer's containers.
         reads[name] = jax.tree_util.tree_map_with_path(
-            lambda path, *each, held=held: bank_of(held.get(_names(path)), *each), *rows)
-        for each in names:
+            lambda path, _, banks=banks: banks[_names(path)], functools.reduce(merge, rows.values()))
+        for each in taken[name][0].values():
             reads[each] = _under(reads[each], bank, inside=False)
             if not reads[each]:
                 del reads[each]
@@ -142,12 +150,12 @@ def cut_banks(template: Mapping, stored: Mapping) -> tuple[Mapping, Callable[[Ma
 
     def layered(read: Mapping) -> dict:
         tree = {name: value for name, value in read.items() if name not in taken}
-        for name, (names, rows) in taken.items():
-            cut = jax.tree.map(rows_of, read[name], *rows)
-            for index, each in enumerate(names):
-                row = jax.tree.map(lambda held, index=index: held[index], cut,
-                                   is_leaf=lambda node: isinstance(node, tuple))
-                tree[each] = merge(tree.get(each, {}), row)
+        for name, (names, rows, asked) in taken.items():
+            cut = {_names(path): rows_of(leaf, asked[_names(path)])
+                   for path, leaf in jax.tree_util.tree_leaves_with_path(read[name])}
+            for at, each in names.items():
+                tree[each] = merge(tree.get(each, {}), jax.tree_util.tree_map_with_path(
+                    lambda path, _, at=at, cut=cut: cut[_names(path)][at], rows[at]))
         return tree
     return reads, layered
 

@@ -270,12 +270,16 @@ def _on_stages[L, E](objective: Objective[L, E], variables: Variables, stages: i
     stage (`StoredRow`), its own or another tree's, as a pipeline over `stages` stages reads it: each run its
     stages repeat (`Objective.stage_sites`) stacked by stage, a leaf every row of which is its row of one bank
     in its order the bank itself (`whole_bank`), each stage's rows on that stage's devices, so no second copy
-    of them is made nor any gathered onto another stage's; and a row no run stacks read where it lies."""
+    of them is made nor any gathered onto another stage's; one whose rows lie on other stages than read them
+    stacked where they are read, those rows alone sent there (`laid_by_stage`); and a row no run stacks read
+    where it lies."""
     from dew.nn.backbones.layer_names import materialized, stacked_rows, staged_runs
+    from dew.nn.stage_rows import laid_by_stage
 
     def stack(rows: Sequence, shape: tuple[int, ...]):
         held = whole_bank(rows, shape)
-        return stacked_rows(materialized(list(rows)), shape) if held is None else held
+        laid = laid_by_stage(rows, shape) if held is None else held
+        return stacked_rows(materialized(list(rows)), shape) if laid is None else laid
 
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
     return materialized(staged_runs(objective.stage_sites(shapes, stages), variables, stack=stack))

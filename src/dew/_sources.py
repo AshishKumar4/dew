@@ -8,6 +8,7 @@ from __future__ import annotations
 import abc
 import csv
 import dataclasses
+import dis
 import enum
 import functools
 import importlib.metadata
@@ -242,19 +243,19 @@ made of the class body's annotations, or any callable a user set in its place (`
 setter, a `functools.partial` among them)."""
 
 
-def _compiled_annotations(held, member) -> bool:
-    """Whether `member`, in `held`'s annotation slot (`_ANNOTATION_SLOTS`), is the scope Python 3.14's
-    compiler made of the class body's annotations, machinery as Python 3.12's `__annotations__` was
-    (`members`), which a generated field's description states (`generated_fields`). It is known by where it
-    came from: the class's creation (`type.__new__`) fills the cell the scope reads the class's names through
-    (`__classdict__`) with the class's own namespace and writes the scope into it (`__annotate_func__`),
-    which a class a generator made again from it (`slots=True`) holds as it is. Any other provider, whatever
-    it is and whatever names its closure reads, is the user's code, which a step reading the class's
-    annotations reaches (row 20957: skipped by name, a user's provider was dropped)."""
-    if not isinstance(held, type) or not isinstance(member, types.FunctionType):
-        return False
-    namespace = closed_over(member).get("__classdict__")
-    return type(namespace) is dict and namespace.get("__annotate_func__") is member
+def _compiled_annotations(member) -> bool:
+    """Whether `member`, in a class's annotation slot (`_ANNOTATION_SLOTS`), is the scope Python 3.14's
+    compiler made of a class body's annotations, machinery as Python 3.12's `__annotations__` was (`members`),
+    which a generated field's description states (`generated_fields`). It is known by its own code: the
+    compiler refuses a format the scope does not answer by a constant of its own, where a user's
+    `raise NotImplementedError` reads a global. Any other provider, whatever it is, is named or its closure
+    reads, is the user's code, which a step reading the class's annotations reaches (row 20957: skipped by
+    name, a user's provider was dropped). What its closure holds says nothing: that is the namespace of the
+    class it was compiled in, which for a class a generator made again (`slots=True`) is garbage, emptied as
+    it is collected, so one step was stated apart before a collection and after it."""
+    return isinstance(member, types.FunctionType) and any(
+        each.opname == "LOAD_COMMON_CONSTANT" and each.argrepr == NotImplementedError.__name__
+        for each in dis.get_instructions(member))
 
 
 def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]:
@@ -262,7 +263,8 @@ def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]
     descriptor wraps (`wrapped`), anything else as itself. Of Python's own entries (`__dict__`, `__doc__`,
     `__annotations__`) only the methods the user wrote (`__call__`), which a call runs; the rest are its
     machinery's, the methods a dataclass makes among them, which the class's description states, its
-    annotations' (`_compiled_annotations`, the dict Python 3.14 caches them in), the
+    annotations' (`_compiled_annotations`, the dict that holds them, which a statement of code that reads
+    them asks for: `dew._annotations`), the
     state `abc.ABCMeta` writes into every class it makes (`_ABC_STATE`), a Grain transform's among them, the
     descriptor Python makes for each of a class's own slots (mangled or not), and a generated field's
     default where the class attribute still holds it, which `generated_fields` states with its factory:
@@ -276,8 +278,9 @@ def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]
         member = wrapped(member)
         if name in _ANNOTATION_SLOTS:
             # The provider of its annotations, the user's whatever kind of callable, but the compiler's own
-            # scope (row 20989: a user's `functools.partial` was left out as Python's).
-            if not _compiled_annotations(held, member):
+            # scope (row 20989: a user's `functools.partial` was left out as Python's); None is the mark
+            # Python 3.14 writes, as a class's annotations are first read, that it has none (row 20995).
+            if member is not None and not _compiled_annotations(member):
                 found.append((name, member))
             continue
         if ((name.startswith("__") and name.endswith("__") and not hand_written(member, own))

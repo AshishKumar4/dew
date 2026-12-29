@@ -21,6 +21,7 @@ import optax
 import process_support
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.sharding import NamedSharding
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
@@ -753,6 +754,34 @@ class _NoopDeviceStep(DeviceStep):
         return {**batch, "text": batch["text"]}
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them():
+    """A step split in two over two FSDP devices whose data steps run on the device, its parts made once by a
+    companion program (`prepare`). Lowered for a GPU, the companion states where each part lies and the step
+    takes its part there (row 21056: neither said, so each compiler laid them for itself); compiled here, the
+    two run one after the other."""
+    from dew.training._candidates import lowered_for
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+    trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                      key=jax.random.key(0), split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    trainer.phase_passes.read(((_NoopDeviceStep(),),))
+    batch, state = {"text": np.ones((4, 8), np.int32)}, trainer.place()[0]
+    programs = dict(lowered_for(trainer._stepping(), trainer.objective, state, batch, "sm100",
+                                narrow=True)[0])
+    step, prepare = (programs[name]._lowering.compile_args for name in ("step", "prepare"))
+    parts, _ = programs["prepare"].out_tree.unflatten(prepare["out_shardings"])
+    # A program's lowering drops the arguments it reads none of.
+    taken = dict(zip(sorted(step["kept_var_idx"]), step["in_shardings"], strict=True))
+    arguments, _ = programs["step"].in_tree.unflatten(range(programs["step"].in_tree.num_leaves))
+    reads = {name: taken[at] for name, at in arguments[3].items() if at in taken}
+    assert "text" in reads and all(isinstance(placed, NamedSharding) for placed in reads.values()), reads
+    for part in parts:
+        assert reads == {name: part[name] for name in reads}, (reads, part)
+    stepped, *_ = trainer.compile(state, batch)(state, batch)
+    assert int(stepped.step) == 1
+
+
 def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     """Rows 18939, 18941, 18949, 18951: verify (1) `split=2` + `DeviceStep` packages, validates, lowers
     (`lowered_for`), and pre-trace-restores `prepare` via `AheadOfTime.load_pretraced` and dispatches
@@ -1133,6 +1162,20 @@ def _check_pretrace_resource_refusal_and_restore(
         alias_bytes=0, temp_bytes=0, code_bytes=0, links={"tensor": artifact_link},
         target=tp_target, plan=tp_base.plan,
         built=BuildTarget.of(tp_devices), pretrace_key=tp_key, copies=())
+
+    def recorded(trainer) -> list:
+        """The link figures the run's checkpoint records, which a resume traces with."""
+        return [*trainer._compiler.checkpoint_rung().get("links", {}).values()]
+
+    # Taken, the artifact's link is the run's: its resume compiles the program the run stepped (row 20804).
+    taking = fine_tune(tp_cpu_mesh, dtype="float32", ahead=tp_ahead, links={"tensor": live_link})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, devices: tp_base.executable)
+        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+        taking.fit(batch, steps=1, log_every=1)
+    assert taking.executable is tp_base.executable
+    assert recorded(taking) == [artifact_link.bytes_per_second]
+
     comm_trainer = fine_tune(tp_cpu_mesh, dtype="float32", ahead=tp_ahead, links={"tensor": live_link})
     load_attempts, taken_attempts = 0, 0
 
@@ -1154,6 +1197,7 @@ def _check_pretrace_resource_refusal_and_restore(
     assert load_attempts == 1 and taken_attempts == 0, (load_attempts, taken_attempts)
     assert comm_trainer._compiler.ahead is None and comm_trainer._compiled is not None
     assert comm_trainer._compiled.links["tensor"].bytes_per_second == live_link.bytes_per_second
+    assert recorded(comm_trainer) == [live_link.bytes_per_second]
 
     from types import SimpleNamespace
 
