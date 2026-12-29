@@ -134,13 +134,14 @@ from dew.checkpoints._published import (
     swept,
 )
 from dew.checkpoints._replicas import (
-    _AS_IS,
+    _COUNT,
+    _FLAG,
     _TABLE,
     Grid,
-    _Wire,
     _covered,
     _from_replicas,
     _merged,
+    _Wire,
     _written,
     _zeros,
 )
@@ -2068,7 +2069,7 @@ class Checkpoints:
             counts = ("fill",) if "fill" in window else ("statistics", "mass", "tokens", "attempts")
             held = _with(None, path, {name: window[name] for name in counts if window.get(name) is not None})
             return any(bool(np.any(np.asarray(leaf) != 0)) for leaf in jax.tree.leaves(restored(held)))
-        return self._resumed(step, "accumulation window", read, _AS_IS)[0]
+        return self._resumed(step, "accumulation window", read, _FLAG)[0]
 
     def _resume_facts(self, step: int, field: str, *, local: bool) -> _StepFacts:
         """What the metadata of a `step` a resume reads `field` of says."""
@@ -2097,7 +2098,7 @@ class Checkpoints:
     def window_size(self, step: int) -> int:
         """Read the saved split before compiling a resume."""
         return self._resumed(step, "window size", lambda facts, restored: int(np.asarray(
-            restored({"window_size": _item_metadata(facts)["window_size"]})["window_size"])), _AS_IS)[0]
+            restored({"window_size": _item_metadata(facts)["window_size"]})["window_size"])), _COUNT)[0]
 
     def position(self, step: int, share: DataPartition) -> bytes | None:
         """Read one share's cursor from the saved table. A surviving replica holds every row."""

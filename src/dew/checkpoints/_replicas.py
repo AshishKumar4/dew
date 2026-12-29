@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._records import JSON, record, text
+from dew._records import JSON, boolean, integer, record, text
 from dew.checkpoints._state_trees import _UNSIGNED
 from dew.mesh import spec_axes
 from dew.nn.kernels.options import owned_program
@@ -236,8 +236,11 @@ class _Wire[T](NamedTuple):
         return self.taken(carry(lambda: self.sent(read())))
 
 
-_AS_IS = _Wire[JSON](lambda value: value, lambda value: value)
-"""A value that is its own JSON."""
+_COUNT = _Wire[int](lambda count: count, lambda sent: integer(sent, "a holder's count"))
+"""A count, its own JSON."""
+
+_FLAG = _Wire[bool](lambda flag: flag, lambda sent: boolean(sent, "a holder's flag"))
+"""A flag, its own JSON."""
 
 _TABLE = _Wire[dict[str, np.ndarray] | None](
     lambda table: None if table is None else _table_record(table),

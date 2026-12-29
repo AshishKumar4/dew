@@ -45,6 +45,8 @@ from dew.nn.kernels.lowered import KernelCall, compiled_launches, kernel_launche
 from dew.telemetry.instrumentation import Launched, launching, sizes
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from dew._coordination import Produced
     from dew.training.candidate import ProgramRole
     from dew.training.planning import Planned
@@ -199,15 +201,15 @@ def launched_step(planned: Planned | None, executable: jax.stages.Compiled) -> L
     here where its plan's count is not, never on this thread), beside its plan's routes, each role's logged
     once read."""
     routes = () if planned is None else planned.candidate.kernels.routes
-    programs = (("step", executable),) if planned is None else planned.inventory()
+    programs: tuple[tuple[ProgramRole, jax.stages.Compiled], ...] = (
+        (("step", executable),) if planned is None else planned.inventory())
     launched = LaunchedStep(routes, tuple((role, launching(each)) for role, each in programs))
     for role, launches in launched.launches:
         launches.add_done_callback(functools.partial(_logged, routes, role))
     return launched
 
 
-def _logged(routes: tuple[Route, ...], role: ProgramRole, read: Produced[tuple[Launched, ...] | None]
-            ) -> None:
+def _logged(routes: tuple[Route, ...], role: ProgramRole, read: Future[tuple[Launched, ...] | None]) -> None:
     """A role's launches logged once read, where a module states them."""
     if read.exception() is None and (launches := read.result()) is not None:
         _log.info("the step's %s %s", role, launched_report(routes, launches).summary())
