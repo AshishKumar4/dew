@@ -634,12 +634,17 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
 
 
-def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figure(tmp_path, monkeypatch):
-    """The hybrid above over two GPUs' FSDP mesh, its run stating no FSDP link: as its search prices its fit
-    against the coarser split's remat (`FitSearch.repriced`), it asks the FSDP link's figure for the placement
-    its gathers span (`FitSearch.update_priced` reading `StepCompiler.link_rate`: a resumed run's, by
-    `link_topology`), and not before (row 21108: only a stated rate priced them, every default run's search
-    keeping its incumbent)."""
+def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_slow_fsdp_link(tmp_path, monkeypatch):
+    """The hybrid above over two GPUs' FSDP mesh, its run stating no FSDP link, its gathers priced at the
+    figure a resumed run read for the placement they span (`link_topology`), read as its mesh is placed,
+    before its search compiles a step (`StepCompiler.calibrated`, row 21131). Its start, missing at two
+    microbatches recomputing nothing, prices the remat at two against the finer split's roofline
+    (`FitSearch.outpaced`): over a fast link the remat's gathers at most are under it, and the plan takes the
+    remat at two, the finer split never compiled; over a slow one they are past it, the finer split compiles
+    and fits, and its fit, whose gathers at four microbatches outweigh the remat's at two, is repriced to
+    the remat (`FitSearch.repriced`; row 21135). Each plan is kept under the figure that priced it:
+    the fast run searches its own, never the slow run's record, and the slow run again starts at its own
+    (row 21137: records were kept under the run's stated FSDP rate alone, none here)."""
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import chosen
@@ -648,13 +653,18 @@ def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figu
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
                          for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
-        trainer = hybrid(max(whole4, kept2), devices=2)
-        compiler, mesh = trainer._compiler, trainer.device_mesh
-        compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
-        assert (mesh, FSDP_AXIS) not in compiler._bandwidths
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        planned(trainer, HYBRID_TEXT)
-    assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
+        plans = []
+        for figure in (1.0e7, 1.0e13, 1.0e7):
+            trainer = hybrid(max(whole4, kept2), devices=2)
+            trainer._compiler._resumed_links = {link_topology(trainer.device_mesh, FSDP_AXIS): figure}
+            plan = planned(trainer, HYBRID_TEXT)
+            plans.append((plan["split"], plan["remat"] is not None,
+                          [(probe["split"], probe["fits"]) for probe in plan["probes"]]))
+    (slow, recomputes, asked), (fast, fast_recomputes, fast_asked), (again, _, again_asked) = plans
+    assert (slow, recomputes, fast, fast_recomputes, again) == (2, True, 2, True, 2), plans
+    assert (4, True) in asked and (4, True) not in fast_asked and (1, False) in fast_asked, plans
+    assert (1, False) not in again_asked, plans
 
 
 @contextlib.contextmanager
