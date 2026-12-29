@@ -131,7 +131,6 @@ from .precision import (
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
-    automatic_axes,
     constrained,
     declared,
     explicit_placement,
@@ -601,7 +600,7 @@ class Router(nn.Module):
         counted = counting and (rows is None or _all_rows(rows))
         local_logits = logits if rows is None else projections.device_rows(logits, rows)
         launched = composites.launch(routed, local_logits, *side, form=form, counted=counted)
-        case = RouterCase(whole=rows is not None or not automatic_axes(),
+        case = RouterCase(whole=rows is not None or launched_whole(logits, *side),
                           own=self._chooses_by_scores(tokens, media, routes, blocks),
                           dtype=jnp.dtype(logits.dtype), launch=launched)
         if select(ROUTER, case).kernel == 'rime':
