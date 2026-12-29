@@ -98,6 +98,8 @@ from dew.training.distributed import (
 )
 from dew.training.guided import Trials, guided_compile
 from dew.training.memory import (
+    LiveSet,
+    MemoryMiss,
     admitted_or_missed,
     ceiling_headroom,
     climb_to,
@@ -135,6 +137,7 @@ from dew.training.planning import (
 )
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
+from dew.training.refused import carried, keep_refusal, past_refusal
 from dew.training.rungs import (
     fingerprint,
     kept_counted,
@@ -953,6 +956,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         # A pre-placement search retains its plan or refusal until the first placed compile.
         self._unplaced: Unplaced | None = None
         self._refused: tuple[Hashable, PlanRefused] | None = None
+        # The misses of another layout's search (`anew`), which this compiler's first reads.
+        self._known: Mapping[tuple[str, int], tuple[Probe, MemoryMiss, LiveSet]] = {}
         # Transfer each provisional release to the compile that selects the winning executable.
         self._settle: Callable[[Planned | None], None] | None = None
         self._settles: list[Callable[[Planned | None], None]] = []
@@ -1301,10 +1306,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         """Settle this background search when the next compile chooses a step."""
         self._settles.append(release)
 
-    def anew(self) -> StepCompiler[L, E]:
-        """Reuse the trace settings under another layout without carrying over its plan."""
-        return StepCompiler(self.objective, self.stated_links, self.ahead, self.phase_passes, self.remat,
-                            remat_stated=self.remat_stated, run=self.run, keeps=self._keeps)
+    def anew(self, freed: int | None = None) -> StepCompiler[L, E]:
+        """Reuse the trace settings under another layout without carrying over its plan. One that differs by
+        holding up to `freed` fewer bytes on each device reads, in its first search, what this one's refusal
+        measured to miss by more (`carried`)."""
+        other = StepCompiler(self.objective, self.stated_links, self.ahead, self.phase_passes, self.remat,
+                             remat_stated=self.remat_stated, run=self.run, keeps=self._keeps)
+        if freed is not None and self._refused is not None:
+            other._known = carried(self._refused[1], freed)
+        return other
 
     @property
     def unplaced(self) -> Planned | None:
@@ -1875,14 +1885,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         self._plans[(layout, passes)] = Plan(rung, split, self._plan_policy(policy))
 
     def _search_start(self, state: TrainState, batch: Batch, candidates: Sequence[int], mesh: Mesh,
-                      settings: StepSettings, *, examples: int | None = None
+                      settings: StepSettings, *, examples: int | None = None, unplaced: bool = False
                       ) -> tuple[Path | None, dict[str, JSON], JSON, Path | str | None, tuple]:
         """Where the step's search starts: the plan compiled ahead, else this process's own search of the
         step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
         measured split reused only under the policy that measured it (`search_policy`); with where that record
         is kept and its key, which the search's rung is kept under (`keep_rung`), the start's source and the
         policy, the run's stated FSDP link among it, which prices a lighter remat's microbatches
-        (`FitSearch.lighter`)."""
+        (`FitSearch.lighter`). A record of a search that found no plan is that refusal, raised where this one
+        is made before its state is placed too (`unplaced`) and it holds here still (`past_refusal`)."""
         policy = search_policy()
         plan_policy = self._plan_policy(policy)
         ahead = None if self.ahead is None else self.ahead.plan
@@ -1894,6 +1905,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                                                    gather_rate=self.gather_rate,
                                                    consult=ahead is None and not own,
                                                    examples=examples)
+        recorded = past_refusal(recorded, mesh, record_path, unplaced=unplaced)
         source: Path | str | None = record_path
         if ahead is not None:
             recorded, source = ahead, "the ahead step"
@@ -1926,7 +1938,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                                  plan=self._plan_traces)
 
         record_path, key, recorded, source, policy = self._search_start(
-            state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
+            state, batch, candidates, mesh, settings, examples=stepping.shape.examples,
+            unplaced=unplaced is not None and resumed is None)
         # The effort its devices compile its options at (`memory.pipelines`), which its records state as run.
         self.pipelined = self.pipelined and pipelines(mesh.devices.size)
         before = self.current()
@@ -1970,16 +1983,19 @@ class StepCompiler[L, E](Ladder[L, E]):
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh))
+            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh), known=self._known)
+        self._known = {}
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
             self._settle = functools.partial(search.released_unplanned, settled=True)
         try:
             planned, probes = search.admitted(candidates, index, cold=cold)
-        except PlanRefused as refused:
+        except PlanRefused as refusal:
             # Begun where a record or a checkpoint named, which a search of other shardings may not read.
-            refused.recorded_start = recorded is not None or resumed is not None
+            refusal.recorded_start = recorded is not None or resumed is not None
+            if unplaced is not None:
+                keep_refusal(record_path, key, refusal)
             if not search.provisional:
                 # A placed search that took no plan keeps none of what it compiled; a provisional one's
                 # is released by its owner (`_provisional`).

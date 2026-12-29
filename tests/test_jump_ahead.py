@@ -17,7 +17,9 @@ from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
+from dew.telemetry.compiles import Compiles
 from dew.training import MeshSpec, Trainer
+from dew.training.planning import PlanRefused
 
 pytestmark = pytest.mark.greedy_extraction
 """A fit search's jumps, its kernels' derivations extracted greedily as a run's are."""
@@ -123,8 +125,6 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
     short by more than the copies could free, all they hold and as much again, asks no release at all (row
     20727). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no jump nor
     climb asks again (row 14129)."""
-    from dew.telemetry.compiles import Compiles
-    from dew.training.planning import PlanRefused
 
     def stated(limit: int, dtype: str) -> Trainer:
         model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
@@ -244,7 +244,6 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
     compile at XLA's effort O1, its split the search's, its devices holding half the temporaries of its least
     place (recomputing everything, a row a microbatch): the closest place is asked once at the split it was
     priced at, and once at each other options setting (row 19658: its walk compiled its further splits)."""
-    from dew.training.planning import PlanRefused
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "one"))
     with pytest.raises(PlanRefused) as refused:
@@ -339,6 +338,47 @@ def reducing(trainer: Trainer, batch: dict):
         assert held is not None
         ops = hlo_instructions(held.planned.executable)
         return held, sum(bool({"all-reduce", "reduce-scatter"} & {op.op, *op.fused}) for op in ops.values())
+
+
+def test_a_layout_tried_after_a_refused_one_compiles_none_of_what_it_frees_too_little_for(tmp_path,
+                                                                                          monkeypatch):
+    """A start whose devices hold no plan of its step tries it under another layout, which holds less on each
+    device (`dew.training.streaming`): that layout's search reads what the first measured to miss by more than
+    it can free, compiling none of it, and one that frees enough reads none of it (row 20727: a 4B run's
+    second search compiled again a start that missed by 390 GiB, 17 GiB moved)."""
+    from dew.training.ahead import _targeted, step_batch
+    from dew.training.planning import Rung
+    from dew.training.refused import carried
+
+    def small(limit: int, remat: str) -> Trainer:
+        model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
+                                  mlp_features=128, max_seq_len=SEQ)
+        return Trainer(Untiled(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                       mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat=remat)
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    trainer = small(need_ahead(small(ROOMY, "full"), HEAVY_TEXT) * 3 // 4, "auto")
+    compiler, begun = trainer._compiler, Rung.of(trainer.objective, xla_defaults=False, narrow=True)
+    with _targeted(trainer, HEAVY_TEXT, what="step", platforms=(frozenset({"gpu"}),)) as target:
+        start = target.start
+
+        def searched(compiler, directory: str) -> tuple[int, PlanRefused]:
+            monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / directory))
+            begun.put(trainer.objective)
+            rows = step_batch(trainer, HEAVY_TEXT)
+            with Compiles("step") as compiles:
+                compiler.planned_unplaced(trainer._stepping(), start.abstract, rows,
+                                          start.unplaced(trainer.device_mesh), start.placed_variables)
+            refused = compiler.refused_unplaced
+            assert refused is not None
+            return compiles.count, refused
+
+        built, first = searched(compiler, "first")
+        again, second = searched(compiler.anew(1), "second")
+    assert built and not again, (built, again)
+    assert [(probe.split, probe.rung) for probe in second.probes] == [
+        (probe.split, probe.rung) for probe in first.probes]
+    assert carried(first, ROOMY) == {}
 
 
 def read(plan: dict) -> list[tuple[bool, bool]]:
@@ -622,7 +662,6 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     copies, recomputing every expert's products, where the context rung fit with 28 GiB to spare). Two
     devices' effort O1 is the looped decoder's witnesses' (row 19657)."""
     from dew.nn.kernels.generation import chosen
-    from dew.training.planning import PlanRefused
 
     def cut(limit: int, remat: str | None = None) -> Trainer:
         return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)))

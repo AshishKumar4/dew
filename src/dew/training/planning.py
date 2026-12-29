@@ -64,6 +64,7 @@ from dew.training.ladder import (
     predicted_short,
     priced,
     released,
+    unplanned,
     walked,
 )
 from dew.training.live_buffers import STATED_ROWS
@@ -340,27 +341,6 @@ class Probe:
         return f"{self.split} x {self.rows} rows at remat {self.rung['remat']!r}{tile}{defaults}"
 
 
-def unplanned(probes: Sequence[Probe]) -> str:
-    """Why no candidate fits: every candidate the plan compiled, and the closest, the most headroom, with its
-    numbers; where none read any, the last, as its compiler refused it (`Probe.refusal`, its own words: XLA's
-    or a PJRT plugin's, a compile's limit or an allocation's)."""
-    gib = 1024 ** 3
-    known = [probe for probe in probes if probe.headroom is not None]
-    closest = max(known, key=lambda probe: probe.headroom or 0) if known else probes[-1]
-    if closest.headroom is None or closest.temp is None or closest.argument is None:
-        said = f"the last, {closest.named()}, its compile refused ({closest.refusal})"
-    else:
-        placed = "" if closest.beside is None else (
-            f" and {closest.beside / gib:.2f} GiB more beside them (outputs no donated argument holds, and "
-            "what the loop keeps outside the step)")
-        said = (f"the closest, {closest.named()}, needs {closest.temp / gib:.2f} GiB of temporaries"
-                f"{placed}, with {closest.argument / gib:.2f} GiB of arguments in use, "
-                f"{-closest.headroom / gib:.2f} GiB more than its tightest device has")
-    return (f"the training step fits no plan of its batch: {said}. Tried "
-            f"{'; '.join(probe.named() for probe in probes)}. Shard the state over more devices "
-            "(fsdp), train fewer parameters or shorter rows, or use a device with more memory")
-
-
 class PlanRefused(RuntimeError):
     """No candidate fits. `probes` holds every program the search compiled, including refusals, so an offline
     gate reads failed admission evidence as objects rather than parsing the message, and `allocators` what
@@ -384,6 +364,8 @@ class PlanRefused(RuntimeError):
         self.candidates, self.variants = tuple(candidates), variants
         # Whether the search began at a rung a record or a resumed checkpoint named (`StepCompiler._planned`).
         self.recorded_start = False
+        # Each miss whose buffers its search read, by rung and split (`dew.training.refused.carried`).
+        self.schedules: Mapping[tuple[str, int], tuple[MemoryMiss, LiveSet]] = {}
         gib = 1024 ** 3
         read = [memory for memory in self.allocators if 'bytes_limit' in memory and 'bytes_in_use' in memory]
         said = ""
@@ -821,6 +803,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     link_rate: Callable[[str], float | None] = unpriced
     """The bytes a second of a mesh axis's link, stated or its placement's figure, read when a fit's weight
     gather over its devices is priced (`StepCompiler.link_rate`, `update_priced`); none by default."""
+    known: Mapping[tuple[str, int], tuple[Probe, MemoryMiss, LiveSet]] = dataclasses.field(
+        default_factory=dict)
+    """The candidates another layout's search measured to miss by more than this one frees
+    (`dew.training.refused.carried`): traced for their prices, compiled by none."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
     none of again (`below`)."""
@@ -898,9 +884,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.kernels.update(spills=spills, refused=refused, rewrites=rewrites)
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
-            raise PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
-                              self.outcomes, self.jump, self.alone
-                              ) from (self.refusals[-1] if self.refusals else None)
+            refusal = PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
+                                  self.outcomes, self.jump, self.alone)
+            refusal.schedules = {key: (self.misses[key], live) for key, live in self.live.items()}
+            raise refusal from (self.refusals[-1] if self.refusals else None)
         return self.found(split), tuple(self.probes)
 
     def above(self, candidates: Sequence[int], split: int) -> tuple[Probe, ...]:
@@ -1213,6 +1200,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
+            if (missed := self.known.get((key[1], split))) is not None:
+                probe, self.misses[key[1], split], self.live[key[1], split] = missed
+                self.probes.append(probe)
+                self.chosen = self.compiled_options(self.lowered[key])
+                return self.let_go(split, key, self.lowered[key])
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None
@@ -1261,6 +1253,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.fits_at[key[1]] = (
                 split, (candidate, executable, self.chosen), self.sampled, self.commit, self.prepare)
             return True
+        return self.let_go(split, key, candidate)
+
+    def let_go(self, split: int, key: tuple[int, str], candidate: Candidate) -> bool:
+        """`candidate`'s miss at `key`: its programs let go, its trace kept for the next forecasts; False."""
         from dew.training._candidates import forget_unplanned
 
         forget_unplanned([candidate.lowered])  # A miss's MLIR holds each kernel's module: GBs.
@@ -1376,8 +1372,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                  keeping.named_saves(candidate.traced, candidate.share))
         room = min((limit - candidate.arguments.get(device, 0)
                     for device, limit in zip(devices, limits, strict=True) if limit is not None), default=0)
+        saved = sum(size for size, _ in named.values())
+        _log.info("the start's trace names %s its backward keeps, %s of room beside its arguments",
+                  gib(saved), gib(room))
         # Leave a roomy start alone. Every rank enters the same ladder or none does.
-        if not all(self.gather(bool(named) and 0 < room < sum(size for size, _ in named.values()))):
+        if not all(self.gather(bool(named) and 0 < room < saved)):
             return None
         rungs = [start, *self.recomputing(start, start.narrow, start.ns_group)]
         offers = []

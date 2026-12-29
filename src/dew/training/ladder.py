@@ -1,7 +1,7 @@
 """The fit ladder's places (`Rung`), the search and compiler that stand the objective at one (`Ladder`), and
 what a place frees of a start's measured schedule (`kept_at`, `priced`, `predicted_short`): the places
-`dew.training.planning.FitSearch` asks, read off their names and measured buffers, and the splits it asks of
-one (`walked`)."""
+`dew.training.planning.FitSearch` asks, read off their names and measured buffers, the splits it asks of one
+(`walked`), and what it says where none fits (`unplanned`)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from dew.training.memory import Held, LiveProfile, LiveSet, rung_record
 
 if TYPE_CHECKING:
     from dew.objectives.base import Objective
+    from dew.training.planning import Probe
 
 
 @dataclasses.dataclass(frozen=True)
@@ -325,3 +326,24 @@ def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
             return candidates[index]
         missed, index = index, after(index)
     return None
+
+
+def unplanned(probes: Sequence[Probe]) -> str:
+    """Why no candidate fits: every candidate the plan compiled, and the closest, the most headroom, with its
+    numbers; where none read any, the last, as its compiler refused it (`Probe.refusal`, its own words: XLA's
+    or a PJRT plugin's, a compile's limit or an allocation's)."""
+    gib = 1024 ** 3
+    known = [probe for probe in probes if probe.headroom is not None]
+    closest = max(known, key=lambda probe: probe.headroom or 0) if known else probes[-1]
+    if closest.headroom is None or closest.temp is None or closest.argument is None:
+        said = f"the last, {closest.named()}, its compile refused ({closest.refusal})"
+    else:
+        placed = "" if closest.beside is None else (
+            f" and {closest.beside / gib:.2f} GiB more beside them (outputs no donated argument holds, and "
+            "what the loop keeps outside the step)")
+        said = (f"the closest, {closest.named()}, needs {closest.temp / gib:.2f} GiB of temporaries"
+                f"{placed}, with {closest.argument / gib:.2f} GiB of arguments in use, "
+                f"{-closest.headroom / gib:.2f} GiB more than its tightest device has")
+    return (f"the training step fits no plan of its batch: {said}. Tried "
+            f"{'; '.join(probe.named() for probe in probes)}. Shard the state over more devices "
+            "(fsdp), train fewer parameters or shorter rows, or use a device with more memory")
