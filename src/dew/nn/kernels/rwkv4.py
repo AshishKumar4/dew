@@ -17,7 +17,6 @@ scan rounds them in another order, and a near tie goes to another key whole than
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
@@ -59,8 +58,8 @@ def _carried(state, work):
         return jnp.concatenate([state.astype(work), jnp.zeros_like(state[:, :1], work)], axis=1)
     if state.dtype == work:
         return state
-    return composites.wkv4_carry(*(state[:, part].astype(work) for part in range(3)),
-                                 composites.wkv4_ages(state))
+    numerator, denominator, origin = (state[:, part].astype(work) for part in range(3))
+    return composites.wkv4_carry(numerator, denominator, origin, composites.wkv4_ages(state))
 
 
 WKV4 = channel_op(Choice.WKV4)

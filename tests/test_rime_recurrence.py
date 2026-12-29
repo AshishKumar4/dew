@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
-from reference_error import assert_computes_the_oracle
+from reference_error import assert_computes_the_oracle, assert_rows_near, reduction_bound
 
 from dew._rime import composites
 from dew._rime.composites.chunked import CHUNK
@@ -710,9 +710,10 @@ def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     (0.125 + 5 * 2^-26) the frame stays that key's against a key of -1.875, as one rounding of
     `fma(age, decay, key)` gives it and two would not. The other half at a decay of -5u/8 (u = 2^-24) over
     keys 1, 1 - u and 1 - 2u: each key ties the frame it meets and takes it, where a tree of spans weighing 1
-    against the last two's winner, paired, keeps 1. Both end as the whole walk does: the frame's key and age
-    bit for bit, its outputs and every gradient, the last frame's cotangent reaching the key that won it. On
-    Rime's walk (its composites' meaning off a GPU) and on the portable route."""
+    against the last two's winner, paired, keeps 1. Both end as the whole walk does: the frame's key and age,
+    its numerator, denominator and outputs bit for bit, every gradient as its terms summed in another order
+    give it, the last frame's cotangent reaching the key that won it. On Rime's walk (its composites'
+    meaning off a GPU) and on the portable route."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.rwkv4 import wkv4
 
@@ -754,10 +755,15 @@ def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     for carry in (final, carried):
         np.testing.assert_array_equal(carry[0, 2], keys[0, won, np.arange(channels)])
         np.testing.assert_array_equal(composites.wkv4_ages(carry)[0], 5 - won)
-    np.testing.assert_allclose(carried[:, :2], final[:, :2], rtol=1e-6)
-    np.testing.assert_allclose(taken_up, out, rtol=1e-6, atol=1e-7)
-    for got, want in zip(read(split)(*operands), read(whole)(*operands), strict=True):
-        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(carried[:, :2], final[:, :2])
+    np.testing.assert_array_equal(taken_up, out)
+    # Taken up from its carry, a gradient sums the whole walk's terms in another order: the frame's and its
+    # key's cotangents join at the split, and the decay's and bonus's totals add up per call. Two float32
+    # reductions of at most a term per token and carry part (`reduction_bound`), a row held to its magnitude.
+    apart = float(reduction_bound(1.0, keys.shape[1] * 4))
+    names = ("decay", "bonus", "key", "value")
+    for name, got, want in zip(names, read(split)(*operands), read(whole)(*operands), strict=True):
+        assert_rows_near(got, want, f"{kernel} {name}", scaled=apart)
     frames = np.broadcast_to(np.arange(6)[:, None] == won, keys.shape).astype(np.float32)
     for walk in (whole, split):
         np.testing.assert_array_equal(frame_key(walk)(operands[2]), frames)
