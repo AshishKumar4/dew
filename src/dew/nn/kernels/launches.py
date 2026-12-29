@@ -14,6 +14,7 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
 from dew._records import scoped
+from dew.nn import programs
 from dew.nn.kernels import generation, kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
