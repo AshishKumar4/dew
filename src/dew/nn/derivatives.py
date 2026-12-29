@@ -33,7 +33,6 @@ import functools
 import inspect
 import logging
 import math
-import threading
 import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -41,12 +40,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import ad_util, config as jax_config, util as jax_util
+from jax._src import ad_util, util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.api_util import resolve_kwargs
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
-from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray, Tracer, eval_context
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
@@ -76,83 +74,6 @@ _log = logging.getLogger(__name__)
 
 programs.register_call(marked_call_p)
 
-
-@dataclasses.dataclass(eq=False)
-class _Framed:
-    """What a marked call's body's transform of one specialization reads (`_framed`, `_specialized`): `shared`
-    where its first read no rule in a module of its own, one transform then serving every call; else
-    `frames`, its transforms by the module each is taken in, the body itself (None) the first one's, an
-    equal body each other's, none of them the body's own key; None while its first is traced, which `lock`
-    holds every other call of it to."""
-
-    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
-    shared: bool = False
-    frames: dict | None = None
-
-
-def _specialized(value) -> Hashable:
-    """What JAX's transform of a call reads of `value`, its arguments and parameters beside the body: each
-    leaf's kind (an array, a known zero, an undefined primal, an accumulator) and type, a flag or a static
-    as it is; with JAX's trace context (`_framed`), at least as fine as JAX keys its caches of the transform
-    by, but for an accumulator's reference, which `_framed` never shares, so no two specializations JAX
-    traces apart share one note (`_Framed`)."""
-    if isinstance(value, dict):
-        return tuple((name, _specialized(each)) for name, each in sorted(value.items()))
-    if isinstance(value, list | tuple):
-        return tuple(_specialized(each) for each in value)
-    aval = getattr(value, "aval", None)
-    return value if aval is None else (type(value).__name__, aval)
-
-
-def _framed(rule: Callable) -> Callable:
-    """`rule`, JAX's JVP, linearization or transpose of a marked call (`marked_call_p`'s, a call primitive's),
-    taking the call's body as JAX caches its transform: by the body (`call_jaxpr`), one trace for every
-    call of a held span. Where that trace read a rule in a module it runs in (`qwix_rules.watched`: a
-    pullback applied within a module entering one of its own), its transform answers where it is taken, so
-    it is made for each module it is taken in (`qwix_rules.frame_key`), over a body alike that JAX caches
-    apart; elsewhere one serves every call, as for any call primitive."""
-    from dew.nn import qwix_rules
-
-    framed: weakref.WeakKeyDictionary[object, dict[Hashable, _Framed]] = weakref.WeakKeyDictionary()
-    lock = threading.Lock()
-
-    def transformed(*args, call_jaxpr, **params):
-        # Each specialization of the body JAX transforms apart (its tangents' known zeros, its cotangents'
-        # and accumulators' structure and types) read on its own: one may read a rule another never reaches.
-        specialization = _specialized((args, params)), jax_config.trace_context()
-        with lock:
-            states = framed.get(call_jaxpr) or framed.setdefault(call_jaxpr, {})
-            # One accumulating into references JAX keys by their aliasing, which no note states: framed.
-            state = states.get(specialization) or states.setdefault(specialization, _Framed(
-                frames={} if any(getattr(arg, "ref", None) is not None for arg in args) else None))
-        if state.shared:
-            return rule(*args, call_jaxpr=call_jaxpr, **params)
-        with state.lock:
-            if state.frames is None and not state.shared:
-                # Its first transform, every other waiting on what it reads: the body itself its module's.
-                key = qwix_rules.frame_key()
-                with qwix_rules.watched() as read:
-                    made = rule(*args, call_jaxpr=call_jaxpr, **params)
-                if read:
-                    state.frames = {key: None}
-                else:
-                    state.shared = True
-                return made
-            frames = state.frames
-        if frames is None:
-            return rule(*args, call_jaxpr=call_jaxpr, **params)
-        key = qwix_rules.frame_key()
-        with state.lock:
-            if key not in frames:
-                frames[key] = call_jaxpr.replace()
-            body = frames[key]
-        return rule(*args, call_jaxpr=call_jaxpr if body is None else body, **params)
-
-    return transformed
-
-
-for _rules in (ad.primitive_jvps, ad.primitive_linearizations, ad.fancy_transposes):
-    _rules[marked_call_p] = _framed(_rules[marked_call_p])
 
 __all__ = [
     "Realization",

@@ -321,13 +321,12 @@ def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
 
-def test_a_pullback_applied_in_its_callers_module_reads_a_helpers_suspended_rule_at_the_helper():
-    """The child's pullback applied within the parent's call (the parent's module standing for the
-    child's), its backward entering a helper there, a module of the parent's, that reads the rule with
-    Qwix's dispatch suspended around it (`dew._cache.unintercepted`, as a quantized attention's launch
-    runs): the helper reads its own module's rule, `helper`, which the rule selects, where the suspension
-    binds its rules with the helper's module (`dew.nn.qwix_rules.entered`); never `child/helper` nor
-    `helper/helper`, which it does not."""
+def test_a_pullback_applied_in_its_callers_module_reads_its_calls_rule_in_a_helpers_suspended_read():
+    """The child's pullback applied within the parent's call, its backward entering a helper there, a module
+    of the parent's, that reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`,
+    as a quantized attention's launch runs): within the tree its rule was entered in, every module reads its
+    call's rule (`dew.nn.qwix_rules._here`), the child's, which the rule selects, through the suspension's
+    binding too (`dew.nn.qwix_rules.entered`); never the helper's own, `helper`, which it does not."""
     pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -343,7 +342,7 @@ def test_a_pullback_applied_in_its_callers_module_reads_a_helpers_suspended_rule
     declared = derivatives.declared_derivative(
         Protected(), _scaled, lambda x: (_scaled(x), None),
         lambda saved, cotangent: (Helper(name="helper")(cotangent),))
-    model, _ = _pulled_in_parent(declared, "child|helper")
+    model, _ = _pulled_in_parent(declared, "child")
     for each in model.apply({}, jnp.ones((4,), jnp.float32)):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
 
@@ -387,12 +386,12 @@ def _helped_span(afresh: bool = False):
         Protected(), _scaled, lambda x: (_scaled(x), None), backward))
 
 
-def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_called_it():
+def test_a_held_span_staging_a_declared_derivative_reads_each_siblings_call_in_its_helper():
     """One marked span over a declared derivative whose backward enters a helper of the module its pullback
     is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
-    `right/helper`: neither sibling's call answers a rule, so both take one program, but its pullback, which
-    reads the rule at a helper of the module it is applied in, is transposed for each module it is applied in
-    (`dew.nn.derivatives._framed`): the left's reads `left/helper`, the right's `right/helper`."""
+    `right`: each sibling's call answers apart, so each takes its program, whose pullback reads its call's
+    rule in the helper (`dew.nn.qwix_rules._here`): the left none, the right int8, never the helper's own
+    (`right/helper`, which the rule does not select)."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -409,21 +408,21 @@ def test_a_held_span_staging_a_declared_derivative_holds_it_where_each_sibling_c
         def __call__(self, x):
             return Sibling(name="left")(x), Sibling(name="right")(x)
 
-    rule = qwix.QtRule(module_path="right/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    rule = qwix.QtRule(module_path="right", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     (left, left_slope), (right, right_slope) = model.apply({}, jnp.ones((4,), jnp.float32))
-    for each, scale in ((left, 2.0), (left_slope, 2.0), (right, 2.0), (right_slope, 3.0)):
+    for each, scale in ((left, 2.0), (left_slope, 2.0), (right, 3.0), (right_slope, 3.0)):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
 @pytest.mark.parametrize("afresh", [False, True], ids=["a helper of the module", "a model applied afresh"])
-def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_each_ones_helper(afresh):
+def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_alike_wherever_applied(afresh):
     """A parent takes both siblings' pullbacks of one held marked span over a declared derivative first, then
-    applies each through a module of its own, `first` and `second`, whose helper the backward enters, under
-    a rule matching only `second/helper`: the span's one program and JAX's one linearization of it serve
-    both, but its transpose read a rule in a module it entered, so it is made for each module it is applied
-    in (`dew.nn.derivatives._framed`): the first applies none, the second int8. And so where the backward
-    applies a model afresh, whose leaf a rule matching `leaf` selects: each applies int8."""
+    applies each through a module of its own, `first` and `second`, whose helper the backward enters: the
+    span's one program and JAX's one transform of it serve both, as its backward reads alike wherever it is
+    applied, its call's rule in every module of the tree it is applied in (`dew.nn.qwix_rules._here`), the
+    siblings', which a rule matching `left|right` selects, never the helpers' (`first/helper`). And so where
+    the backward applies a model afresh, whose leaf a rule matching `leaf` selects: it reads its own tree."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -446,22 +445,21 @@ def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_ea
             ones = jnp.ones_like(left)
             return left, right, Apply(name="first")(pulled[0], ones), Apply(name="second")(pulled[1], ones)
 
-    rule = qwix.QtRule(module_path="leaf" if afresh else "second/helper", weight_qtype=jnp.int8,
+    rule = qwix.QtRule(module_path="leaf" if afresh else "left|right", weight_qtype=jnp.int8,
                        act_qtype=jnp.int8)
     model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
     outputs = model.apply({}, jnp.ones((4,), jnp.float32))
-    for each, scale in zip(outputs, (2.0, 2.0, 3.0 if afresh else 2.0, 3.0), strict=True):
+    for each, scale in zip(outputs, (2.0, 2.0, 3.0, 3.0) if afresh else (3.0,) * 4, strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 
-def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_each_applying_modules_helper():
+def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_its_calls_rule():
     """One held marked span of two outputs, its plain one's derivative reading no rule and its other a
     declared derivative's, whose backward enters a helper of the module its pullback is applied in: a
     module differentiates it through its plain output alone first (`plain`), then through its other twice,
-    in two modules (`second`, `third`) under a rule matching only `third/helper`. The transpose through the
-    other output is a specialization of its own (`dew.nn.derivatives._specialized`), which reads the
-    helper's rule, so it is made for each module it is applied in: the second applies none, the third
-    int8."""
+    in two modules (`second`, `third`), under a rule matching the root, where the span is called, alone:
+    each transform JAX makes once of its body reads alike wherever it is applied, the helped one its call's
+    rule (`dew.nn.qwix_rules._here`), int8 in both, never the helpers' own, which the rule does not select."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -482,9 +480,9 @@ def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_each_a
             return (Apply(name="plain")(plain, ones), Apply(name="second")(other, ones),
                     Apply(name="third")(other, ones))
 
-    rule = qwix.QtRule(module_path="third/helper", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    rule = qwix.QtRule(module_path="", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
-    for each, scale in zip(model.apply({}, jnp.ones((4,), jnp.float32)), (2.0, 2.0, 3.0), strict=True):
+    for each, scale in zip(model.apply({}, jnp.ones((4,), jnp.float32)), (2.0, 3.0, 3.0), strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
 
 

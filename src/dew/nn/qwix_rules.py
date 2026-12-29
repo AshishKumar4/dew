@@ -76,22 +76,24 @@ def _rules_held(token) -> HeldRules | None:
     return held if held is not None and token == _cache.QWIX_AROUND.value else None
 
 
-_ENTERED: contextvars.ContextVar[tuple | None] = _cache.untraced(
+_ENTERED: contextvars.ContextVar[object] = _cache.untraced(
     contextvars.ContextVar("dew_qwix_rule_entered", default=None))
-"""The module the rules held now were bound in (`entered`): its root and path, live while they are; no part
-of a trace's key (`dew._cache.untraced`), which the facts read beside it place (`_here`)."""
+"""The root of the module tree the rules held now were bound in (`entered`), live while they are, None
+outside every module; no part of a trace's key (`dew._cache.untraced`), which the facts read beside it place
+(`_here`)."""
 
 
 @contextlib.contextmanager
 def entered() -> Iterator[None]:
-    """Within the block, the rules held as it begins (`dew._cache.QWIX_RULES`) answer for the module it is
-    entered in, whoever's, as for the module they were held at (`_here`): a declared call's rule traced past
-    the call (a caller's module taking the pullback, none at transposition), a suspended dispatch's call
-    (its own module). Bound with every binding of held rules, so each answers for the module its own binding
-    was entered in, a module entered within it its own; read only where they hold a located capture, Qwix's
-    providers having intercepted their call."""
+    """Within the block, the rules held as it begins (`dew._cache.QWIX_RULES`) answer, in every module of the
+    tree it is entered in, whoever's, as for the module they were held at (`_here`): a declared call's rule
+    traced past the call (a caller's module taking the pullback, a module it enters there, none at
+    transposition), a suspended dispatch's call (its own module); a model applied afresh within it reads
+    its own tree. Bound with every binding of held rules; read only where they hold a located capture,
+    Qwix's providers having intercepted their call."""
     held = _cache.QWIX_RULES.value
-    bound = _ENTERED.set(None if held is None or held.located is None else _frame())
+    frame = None if held is None or held.located is None else _frame()
+    bound = _ENTERED.set(None if frame is None else frame[0])
     try:
         yield
     finally:
@@ -102,27 +104,21 @@ def _here(token) -> tuple | None:
     """The calling module's root and path as Qwix's providers match their rules against it
     (`qwix.pallas.current_module_root`, `current_module_path`) where they answer: where they intercept
     (`token`), or a declared call's captured providers where its rules answer (`_rules_held`). There a read
-    in the module its rules were bound in (`entered`), or in none, is the call's own module's (`HeldRules`);
-    one in any other module is that module's own, a module it enters there or a model it applies afresh,
-    which its transform's trace notes (`watched`), as every read Qwix's providers answer live. None where
-    none answers."""
+    in no module, or in any module of the tree its rules were bound in (`entered`: the caller's taking a
+    pullback, a module it enters there), is the call's own module's (`HeldRules`), wherever the rule is
+    taken: what a part of the rule JAX traces once for every call of a span holding it reads alike (its
+    transforms cached by the span's body); a model the rule applies afresh reads its own. None where none
+    answers."""
     held = _rules_held(token)
     if held is None:
-        if token is None:
-            return None
-        frame = _frame()
-        _taken_here(frame)
-        return frame
+        return None if token is None else _frame()
     located = held.located
     if located is None:
         return None
     frame = _frame()
-    if frame is None:
-        return located.root, located.path
     entered = _ENTERED.get()
-    if entered is not None and frame[0] is entered[0] and frame[1] == entered[1]:
+    if frame is None or frame[0] is entered:
         return located.root, located.path
-    _taken_here(frame)
     return frame
 
 
@@ -133,41 +129,6 @@ def _frame() -> tuple | None:
 
     root = qwix_pallas.current_module_root()
     return None if root is None else (root, qwix_pallas.current_module_path())
-
-
-_WATCHED: contextvars.ContextVar[tuple[list, ...]] = _cache.untraced(
-    contextvars.ContextVar("dew_qwix_rules_watched", default=()))
-"""The notes of the transforms this thread is tracing (`watched`), innermost last."""
-
-
-@contextlib.contextmanager
-def watched() -> Iterator[list]:
-    """Within the block, a note (truthy once taken) of whether a rule was read in a module it runs in, as
-    that module's own (`_here`): a read Qwix's providers answer live there, or one a held binding answers
-    in any module but the one it was bound in. A transform traced within (a marked call's JVP,
-    linearization or transpose, `dew.nn.derivatives._framed`) that took one answers where it is taken."""
-    note: list = []
-    watching = _WATCHED.set((*_WATCHED.get(), note))
-    try:
-        yield note
-    finally:
-        _WATCHED.reset(watching)
-
-
-def _taken_here(frame: tuple | None) -> None:
-    """Note, for every transform being traced (`watched`), that a rule was read at `frame`'s module."""
-    if frame is not None:
-        for note in _WATCHED.get():
-            note.append(frame[1])
-
-
-def frame_key() -> Hashable:
-    """Where a transform traced now is taken, as a rule read in a module of its own answers by it
-    (`watched`): the current module's path and the providers' statement (`_stack`); None outside every
-    module, and where no code imported Qwix."""
-    if sys.modules.get("qwix") is None or (frame := _frame()) is None:
-        return None
-    return frame[1], _stack(interception_token())
 
 
 def _path(token) -> tuple | None:
