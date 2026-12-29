@@ -1470,7 +1470,7 @@ def on_each_device() -> Iterator[None]:
         yield
 
 
-type _Made = Callable[[], contextlib.AbstractContextManager[object]]
+type _Made = Callable[[], contextlib.AbstractContextManager[None]]
 
 
 def meshless[T](work: Callable[[], T], mesh: jax.sharding.Mesh | None = None, *,

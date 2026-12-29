@@ -16,6 +16,8 @@ from dew._coordination import interrupts_let_within
 from dew.nn.kernels import refusals
 
 if TYPE_CHECKING:
+    from jaxlib._jax import Device
+
     from dew.nn.kernels.lowering_workers import Certifying
 
 
@@ -167,7 +169,7 @@ def replayed(closed, placed: Certifying, name: str) -> jax.stages.Lowered:
                     mesh if placed.concrete else None)
 
 
-def lowered_on(traced: jax.stages.Traced, device: jax.Device | None) -> jax.stages.Lowered:
+def lowered_on(traced: jax.stages.Traced, device: Device | None) -> jax.stages.Lowered:
     """`traced` lowered with `device` JAX's default where given (a certification's program, lowered for the
     device its placement names), set and put back with interrupts held
     (`dew._coordination.interrupts_let_within`): a block entered as a call, past which an interrupt lands

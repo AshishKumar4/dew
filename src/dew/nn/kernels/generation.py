@@ -121,7 +121,7 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
 
 
 def unplaced[T](work: Callable[[], T],
-                within: Sequence[Callable[[], contextlib.AbstractContextManager[object]]] = ()) -> T:
+                within: Sequence[Callable[[], contextlib.AbstractContextManager[None]]] = ()) -> T:
     """`work()` with no mesh in context (`programs.meshless`), on the GPU the call is placed on
     (`as_target`), a compile-only one a mesh alone names among them, in the blocks `within` makes: a launch
     traced there as a device runs it is planned and priced on the facts its call's dispatch reads

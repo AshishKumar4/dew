@@ -343,7 +343,7 @@ def _export_candidate(
     checks = tuple(jax.export.DisabledSafetyCheck.custom_call(name) for name in _ORACLE_CUSTOM_CALLS)
     placed_specs = tuple(specs)
     # On the assumed GPU's mesh alone (`programs.meshless`), where its target names one.
-    placing: tuple[Callable[[], contextlib.AbstractContextManager[object]], ...] = ()
+    placing: tuple[Callable[[], contextlib.AbstractContextManager[None]], ...] = ()
     if "cuda" in export_platforms:
         resolved = (
             target
