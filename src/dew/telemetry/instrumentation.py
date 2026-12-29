@@ -1742,6 +1742,7 @@ class Overlap(NamedTuple):
     asynchronous: bool
     kernels: int
     work: float | None
+    buffers: tuple[int, ...] = ()
 
     @property
     def overlapped(self) -> bool:
@@ -1784,7 +1785,8 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
                     and not ops[other].endswith(("-start", "-done"))]
             completed = described[wrapped.get(name, order[end])]
             found.append(Overlap(kind, computation, name, described[name].traced | completed.traced,
-                                 sum(completed.buffers), op.endswith("-start"), len(work), _summed(work)))
+                                 sum(completed.buffers), op.endswith("-start"), len(work),
+                                 _summed(work), completed.buffers))
     return tuple(found)
 
 
