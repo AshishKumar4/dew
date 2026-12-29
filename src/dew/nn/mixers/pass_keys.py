@@ -14,7 +14,7 @@ import jax.numpy as jnp
 
 from dew.layout import counted_back, prefix_sum
 from dew.nn.attention import AttentionImpl
-from dew.nn.attention_masks import KeyBits, visibility_mask
+from dew.nn.attention_masks import KeyBits, visibility_mask, whole_beside
 from dew.nn.documents import CrossDocuments, document_begins, document_ids, document_mask
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
 from dew.nn.mixer_base import PassKV
@@ -209,21 +209,27 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None
             or isinstance(runs, KeyBits) or isinstance(documents, CrossDocuments)):
-        # What the call shows each query of its own keys, as its attention reads it (`_attended`).
         held = (None if (masking.valid is None and runs is None) or masking.window is None
                 else masking.key_places if masking.query_places is None
                 else (masking.query_places, masking.key_places))
+        # Every operand of its pairwise visibility whole beside the queries' sequence, settled once
+        # (`whole_beside`): an Explicit axis splitting it would place each visibility and the counts'
+        # differences on it twice, a query's side and a key's.
+        (mask, documents, valid, runs, held, blocks, images, slots, real, first_ids,
+         first_valid) = whole_beside(masking.query, (
+             masking.mask, documents, masking.valid, runs, held, groups.block_groups, groups.image_groups,
+             masking.query_slots, real, shared.documents, shared.valid))
+        # What the call shows each query of its own keys, as its attention reads it (`_attended`).
         seen = visibility_mask(masking.query.shape[1], masking.key.shape[-3], masking.causal, masking.window,
-                               masking.mask, documents, block_groups=groups.block_groups,
-                               image_groups=groups.image_groups, key_valid=masking.valid, key_runs=runs,
-                               places=held, query_slots=masking.query_slots)
+                               mask, documents, block_groups=blocks, image_groups=images, key_valid=valid,
+                               key_runs=runs, places=held, query_slots=slots)
         # Its first pass's keys by their own documents too, never the call's alone (`sources`' ids).
-        prior = seen if documents is None or shared.documents is None else seen & document_mask(
-            CrossDocuments(document_ids(documents)[0], shared.documents))[:, None]
+        prior = seen if documents is None or first_ids is None else seen & document_mask(
+            CrossDocuments(document_ids(documents)[0], first_ids))[:, None]
         laid = joined(shared, masking.key, masking.value, masking.key_places)
         return masking._replace(
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, prior, width, real, shared.valid), documents=None, max_segments=None,
+            mask=windowed(seen, prior, width, real, first_valid), documents=None, max_segments=None,
             valid=None, runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
