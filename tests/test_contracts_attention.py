@@ -159,13 +159,13 @@ def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keep
     tensor axis of two, its queries' positions split over all three and its keys' over the sequence and
     tensor axes, its values placed as the keys or on no mesh (a jit's closure's), with a dense bias `[Q, K]`
     its queries' positions split over the data axis, or `[K]` replicated (broadcast to the logits, its
-    keys' positions alone): the tensor axis, which their logits would hold twice,
-    comes off both, and the data axis, which the queries alone split, stays on them and on the bias, each
-    device taking its own queries' rows, a value placed nowhere as it is; it computes what the call off any
-    mesh does, bit for bit, its output split over the data axis as its queries are, the bias never
-    gathered."""
-    from dew.telemetry import hlo
+    keys' positions alone): the tensor axis, which their logits would hold twice, comes off both, and the
+    data axis, which the queries alone split, stays on them and on the bias, each device taking its own
+    queries' rows, a value placed nowhere as it is; it computes what the call off any mesh does, bit for bit,
+    its output split over the data axis as its queries are, the bias never gathered."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
 
     rng = np.random.default_rng(21065)
     query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.bfloat16) for _ in range(3))

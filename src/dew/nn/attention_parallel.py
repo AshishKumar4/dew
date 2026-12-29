@@ -192,8 +192,9 @@ def whole_sequence_operands(query, key, value, mask, bias, **ids) -> tuple:
         query, key, value = (_repartitioned(each, positions_unshared) for each in (query, key, value))
         queries, keys = _token_axes(query), _token_axes(key)
         mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
-        held = tuple(each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
-                     for name, each in zip(names, held, strict=True))
+        held = tuple(
+            each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
+            for name, each in zip(names, held, strict=True))
     return query, key, value, mask, bias, *held
 
 
