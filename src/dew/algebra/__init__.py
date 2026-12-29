@@ -1,7 +1,7 @@
 """Dew's algebra (docs/design/algebra.md): a jaxpr held as an e-graph of terms (`dew._rime.terms`), Rime's
 rules applied in named sets, and each value's cheapest form under a device's prices (`dew._rime.cost`);
 each rewrite joins the one kernel report (`dew.telemetry.derivations.rewrites`). Its saturation stops at
-`SATURATION`'s limits (§6.6).
+Rime's own limits (§6.6).
 
 Its derivation of a recurrence's chunk forms and adjoint from its token update (`scan`), each shared piece
 in `forms`, each extracted form's value `walks.evaluator`'s.
@@ -19,7 +19,7 @@ from dew._exports import lookup as _lookup
 
 if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.algebra import engine, forms, scan, walks
-    from dew.algebra.engine import SATURATION, AlgebraReport, Saturation
+    from dew.algebra.engine import AlgebraReport
     from dew.algebra.forms import Derived, Refused
     from dew.algebra.scan import Scan
 
@@ -28,9 +28,7 @@ _EXPORTS = {
     "forms": "dew.algebra.forms",
     "scan": "dew.algebra.scan",
     "walks": "dew.algebra.walks",
-    "SATURATION": "dew.algebra.engine",
     "AlgebraReport": "dew.algebra.engine",
-    "Saturation": "dew.algebra.engine",
     "Derived": "dew.algebra.forms",
     "Refused": "dew.algebra.forms",
     "Scan": "dew.algebra.scan",
@@ -39,11 +37,9 @@ _EXPORTS = {
 __getattr__, __dir__ = _lookup(__name__, _EXPORTS)
 
 __all__ = [
-    "SATURATION",
     "AlgebraReport",
     "Derived",
     "Refused",
-    "Saturation",
     "Scan",
     "engine",
     "forms",

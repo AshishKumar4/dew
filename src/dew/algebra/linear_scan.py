@@ -119,14 +119,14 @@ def _chain(traced: Program) -> int:
     return max(levels.values(), default=0)
 
 
-def parts(update: Program, readout: Program, saturation: engine.Saturation) -> Parts:
+def parts(update: Program, readout: Program) -> Parts:
     """The token's update and readout (each a traced program whose first input is the state) as an affine
-    map of the state (`Parts`, the module's account), their e-graph saturated within `saturation`'s limits
-    for its size as registered (its rows before a rule runs, the two programs' terms) and their longer
-    chain, the saturation reported with the kernels' rewrites (`engine.reported`); refused where either
-    reaches no affine form (the refusal says so where a limit stopped the saturation first), or reads the
-    state through an equation whose algebra no constructor states."""
-    made, read, atoms, stopped = _extracted(update, readout, saturation, pair=False)
+    map of the state (`Parts`, the module's account), their e-graph saturated within Rime's limits for its
+    size as registered (its rows before a rule runs, the two programs' terms) and their longer chain, the
+    saturation reported with the kernels' rewrites (`engine.reported`); refused where either reaches no
+    affine form (the refusal says so where a limit stopped the saturation first), or reads the state through
+    an equation whose algebra no constructor states."""
+    made, read, atoms, stopped = _extracted(update, readout, pair=False)
     erase = across = before = args = None
     if made is not None:
         if (erased := terms.args_of(made, Affine.erased_before)) is not None:
@@ -158,9 +158,8 @@ def parts(update: Program, readout: Program, saturation: engine.Saturation) -> P
                  reader_scale=reader_scale, across=across, before=before is not None, erase=erase)
 
 
-def _extracted(
-    update: Program, readout: Program, saturation: engine.Saturation, *, pair: bool
-) -> tuple[Affine | None, Affine | None, list, str]:
+def _extracted(update: Program, readout: Program, *,
+               pair: bool) -> tuple[Affine | None, Affine | None, list, str]:
     """Translate both programs against one set of operands and extract their affine forms natively in Rust."""
     atoms: list = []
     made = _translated(update, atoms, pair=pair, outputs=2 if pair else 1)
@@ -177,8 +176,6 @@ def _extracted(
         root_bindings,
         max(_chain(update), _chain(readout)),
         ["update", "readout"],
-        growth=saturation.growth,
-        iter_depth=saturation.depth,
     )
     report = engine.report_from_rust(raw["report"], began)
     derivations.record_rewrite(report)
@@ -224,13 +221,13 @@ class Coupled:
     reader_scale: float | np.floating = 1.0
 
 
-def coupled_parts(update: Program, readout: Program, saturation: engine.Saturation) -> Coupled:
+def coupled_parts(update: Program, readout: Program) -> Coupled:
     """A pair's token update and readout (each a traced program whose two first inputs are the states, the
     update's two outputs their values after the token) as the coupled map (`Coupled`), their e-graph
     saturated as `parts`' is under `_coupled_rules`; refused, named, where the update reaches no coupled form
     (any other pair's), or the readout is not the first state contracted with a vector over its keys plus a
     part free of the states."""
-    made, read, atoms, stopped = _extracted(update, readout, saturation, pair=True)
+    made, read, atoms, stopped = _extracted(update, readout, pair=True)
     args = None if made is None else terms.args_of(made, Affine.coupled)
     if args is None:
         raise Refused("a pair's update is not its second state decayed by a scalar plus a rank-one input "
@@ -582,7 +579,7 @@ def _leaf_shapes(extents: Extents) -> dict[Chunk, tuple[int, int]]:
 
 
 def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precision: jax.lax.PrecisionLike,
-           saturation: engine.Saturation, checked: bool = False) -> Form:
+           checked: bool = False) -> Form:
     """The chunk's cheapest form (the module's account) under `schedule`, its products at `precision`:
     saturated, priced natively in Rust (`rime_algebra::engine::derive_scan_chunk`), and extracted with
     shared nodes counted once and critical-path span summed along its chains."""
@@ -633,8 +630,6 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         root_bindings,
         _depth(root),
         dot_tpu_preset=dot_tpu_preset,
-        growth=saturation.growth,
-        iter_depth=saturation.depth,
         checked=checked,
         **extract.oracle_inputs(),
     )

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew import _cache, algebra
+from dew import _cache
 from dew.parity import GateFailure
 from tools.algebra.error import choose
 
@@ -60,11 +60,9 @@ def test_the_accurate_policy_takes_the_log_sum_exp_fold_whose_error_its_written_
     """The accurate softmax uses `exp(s - m) / t` without a logarithm,
     under default numerics the cheapest admitted candidate."""
     admits = gate(softmax_with_lse, logits)
-    accurate = choose(softmax_with_lse, OPERANDS * 3, accurate=True, saturation=algebra.SATURATION,
-                      admits=admits)
+    accurate = choose(softmax_with_lse, OPERANDS * 3, accurate=True, admits=admits)
     assert not admits(softmax_with_lse, accurate.chosen.function)
-    default = choose(softmax_with_lse, OPERANDS * 3, accurate=False, saturation=algebra.SATURATION,
-                     admits=admits)
+    default = choose(softmax_with_lse, OPERANDS * 3, accurate=False, admits=admits)
     admitted = [candidate for candidate in default.candidates
                 if candidate.name == "as written" or admits(candidate.function, softmax_with_lse)]
     assert default.chosen.seconds == min(candidate.seconds for candidate in admitted)
@@ -89,7 +87,7 @@ def test_a_contractions_normalization_moves_to_its_cheaper_side_where_its_error_
     operands = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
                      for shape in ((keys, keys), (keys,), (keys, width)))
     admits = gate(normalized, causal)
-    choice = choose(normalized, operands, accurate=False, saturation=algebra.SATURATION, admits=admits)
+    choice = choose(normalized, operands, accurate=False, admits=admits)
     (written,) = [candidate for candidate in choice.candidates if candidate.name == "as written"]
     assert choice.chosen.seconds < written.seconds
     assert admits(choice.chosen.function, normalized)
@@ -103,7 +101,7 @@ def test_a_small_values_digits_are_kept_by_its_stable_form(function, target):
     here or for a TPU."""
     admits = gate(function, small)
     with _cache.ALGEBRA(dataclasses.replace(_cache.ALGEBRA.value, target=target)):
-        choice = choose(function, OPERANDS, accurate=True, saturation=algebra.SATURATION, admits=admits)
+        choice = choose(function, OPERANDS, accurate=True, admits=admits)
     assert not admits(function, choice.chosen.function)
 
 
@@ -113,7 +111,7 @@ def test_a_form_an_equation_outside_the_language_reads_is_the_one_its_candidate_
         return jnp.log(1.0 + x)[:, ::2]
 
     admits = gate(sliced, small)
-    choice = choose(sliced, OPERANDS, accurate=True, saturation=algebra.SATURATION, admits=admits)
+    choice = choose(sliced, OPERANDS, accurate=True, admits=admits)
     assert not admits(sliced, choice.chosen.function)
 
 

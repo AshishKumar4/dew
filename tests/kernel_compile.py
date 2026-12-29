@@ -140,19 +140,21 @@ on none of them launching none there (`fused_launches.py` writes it)."""
 def fused_products(program: jax.stages.Compiled) -> Counter[str]:
     """A compiled program's launches of Rime's GEMMs that compute more than their product, as each plan says
     (Rime's `describe_custom_call_attributes`), by the whole name JAX traced each under, its module's path in
-    it, below the function compiled (`jit(...)`, which a program's wrapper names). One left plain is missing
-    here, whether its product is then XLA's or a launch of its own (row 21023); one that lost a part of what
-    it computed beside its product, and not all, is not."""
+    it, below the function compiled (`jit(...)`, which a program's wrapper names), without the scope of the
+    composite each was planned as (`instrumentation.traced_site`). One left plain is missing here, whether its
+    product is then XLA's or a launch of its own (row 21023); one that lost a part of what it computed beside
+    its product, and not all, is not."""
     import rime
 
     from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import traced_site
 
     found = Counter()
     for op in (op for module in hlo.compiled_modules(program) for op in hlo.instructions(module)):
         if op.custom_call_target == "__rime$kernel":
             config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
             if rime.describe_custom_call_attributes(config["attributes"])["fused"]:
-                found[op.proto.metadata.op_name.partition("/")[2]] += 1
+                found[traced_site(op.proto.metadata.op_name).partition("/")[2]] += 1
     return found
 
 

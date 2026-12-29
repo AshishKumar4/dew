@@ -7,14 +7,14 @@ import pytest
 from reference_error import assert_as_exact
 from test_algebra_scan import GATED, KEY, VALUE, gated_delta, gated_draw, gated_readout
 
-from dew.algebra import SATURATION, scan
+from dew.algebra import scan
 
 
 def _forms(stride):
     def at(interval):
         declaration = scan.Scan(gated_delta, gated_readout, {**GATED, "first": ("time",)}, walked="time",
                                 state=((KEY, VALUE), jnp.float32), reset="first", readout_stride=interval)
-        return scan.derive_scan(declaration, saturation=SATURATION)
+        return scan.derive_scan(declaration)
 
     return at(1), at(stride)
 

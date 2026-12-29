@@ -1,6 +1,7 @@
 """The engine's e-graph bridge (docs/design/algebra.md §6.6): a region's terms and facts emitted once
-(`dew._rime.pricing`), its saturation, `rime-facts` pricing, in-process HiGHS MILP/B&B extraction, and
-`CheckedDag` validation executed natively in Rust (`_rime`, `rime-algebra`)."""
+(`dew._rime.pricing`), its saturation within Rime's own limits (`rime-algebra`'s `DEFAULT_SATURATION`),
+`rime-facts` pricing, in-process HiGHS MILP/B&B extraction, and `CheckedDag` validation executed natively in
+Rust (`_rime`, `rime-algebra`)."""
 
 from __future__ import annotations
 
@@ -14,25 +15,6 @@ from dew._rime.algebra import ArenaValue
 
 if TYPE_CHECKING:
     from rime._rime import SaturationReportDict
-
-
-@dataclasses.dataclass(frozen=True)
-class Saturation:
-    """The limits a region's saturation stops at, from its size (Rime's saturation reads them): nodes at
-    `growth` per equation, iterations at `depth` per level of its longest chain of the language's equations,
-    each at least one."""
-
-    growth: int
-    depth: int
-
-    def __post_init__(self):
-        if self.growth < 1 or self.depth < 1:
-            raise ValueError(f"a saturation's limits are each at least one, not growth {self.growth} and "
-                             f"depth {self.depth}: none would stop a region before its first iteration")
-
-
-SATURATION = Saturation(growth=64, depth=4)
-"""The engine's limits (§6.6)."""
 
 
 @dataclasses.dataclass(frozen=True)

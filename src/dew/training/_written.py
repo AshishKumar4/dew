@@ -21,7 +21,7 @@ from dew.checkpoints._published import generation
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
-from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded
+from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded, StepLaunched
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
@@ -240,6 +240,14 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
 
         try:
             agreed("goodput reporting", report_goodput)
+        except BaseException as failure:
+            error = failure
+    if error is None:
+        try:
+            # What each step it compiled launched, read beside its FLOP count, which its build waited for.
+            for signature, launched in run.launched.items():
+                trainer._report(StepLaunched(run.signatures[signature], launched.report().record()),
+                                run.current)
         except BaseException as failure:
             error = failure
     try:
