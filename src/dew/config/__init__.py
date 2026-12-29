@@ -56,6 +56,7 @@ from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
+from dew._members import declared_type, member_fields, parameters
 from dew._records import JSON, scoped
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.config.release import Release
@@ -90,13 +91,10 @@ from dew.registry import (
     Bound,
     Configured,
     ModelConfig,
-    declared_type,
     from_record,
-    member_fields,
     metrics,
     models,
     objectives,
-    parameters,
     record_argument,
     to_record,
 )
@@ -712,7 +710,7 @@ def _unset_default(owner: "RunConfig | DataclassInstance | type[DataclassInstanc
     it (`trainer.layout.min_shard` of an unset `TrainerConfig.layout`): its one dataclass's defaults; None
     for a field of no such type (row 9635), or of one with no default to take, a field it needs stated (a
     decision run's `CrossContext.layers`)."""
-    annotation = registry.declared_type(owner if isinstance(owner, type) else type(owner), group)
+    annotation = declared_type(owner if isinstance(owner, type) else type(owner), group)
     kinds = [kind for kind in typing.get_args(annotation)
              if isinstance(kind, type) and dataclasses.is_dataclass(kind)]
     if len(kinds) != 1 or type(None) not in typing.get_args(annotation):
@@ -783,7 +781,7 @@ def _placed(config: "RunConfig | DataclassInstance", path: str, record: Mapping[
             owner, value = held, getattr(held, group)
         stated = node.get(group) if isinstance(node, Mapping) else None
         if value is None and isinstance(stated, Mapping):
-            declared = registry.declared_type(kind, group)
+            declared = declared_type(kind, group)
             kinds = [member for member in (declared, *typing.get_args(declared))
                      if isinstance(member, type) and dataclasses.is_dataclass(member)]
             if len(kinds) != 1:

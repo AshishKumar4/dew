@@ -11,6 +11,8 @@ addressing.
 """
 
 import dataclasses
+import datetime
+import enum
 import functools
 import json
 from collections.abc import Mapping
@@ -39,6 +41,7 @@ from recorded_runs import assert_arms_as_recorded
 from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path, widened
 from safetensors.numpy import load_file
 
+from dew._records import JSON
 from dew.batch import VALIDITY_FIELD
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
@@ -182,6 +185,59 @@ def test_two_models_compare_a_mapping_their_field_declares_data_as_data_and_make
         assert computing_differences(_Labelled, ours, {**ours, name: {"class": "negative"}}).keys() == {name}
     assert computing_differences(_Labelled, ours, {**ours, "widths": {"width": 8}}).keys() == {"widths"}
     assert _MADE == []
+
+
+@dataclasses.dataclass(frozen=True)
+class _Listed:
+    """A record holding a mapping or a bare list, a union of data alone."""
+
+    held: Mapping[str, JSON] | list
+
+
+class _Mode(enum.Enum):
+    FAST = "fast"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Moded:
+    """A record holding a mapping or an enum's member, which it records as its value."""
+
+    held: Mapping[str, JSON] | _Mode
+
+
+@dataclasses.dataclass(frozen=True)
+class _Timed:
+    """A record holding a mapping or a duration, which it records as its text."""
+
+    held: Mapping[str, JSON] | datetime.timedelta
+
+
+def test_a_mapping_a_union_of_data_declares_reads_back_as_written_whatever_member_it_spells():
+    """A choice's criteria, a union of data alone (`Mapping[str, JSON] | Sequence[str]`), holds a mapping
+    that spells a shared module's reference or a function's record, which reads back as the data it is and
+    compares as data (row 21128: it was read as a reference to a module none shared, and raised), and a
+    model's fields' schema makes no default (`dew._members.member_schema`, which the flags read the defaults
+    of, made, `member_fields`; row 21129)."""
+    from flax import linen as nn
+
+    from dew._computing import computing_differences
+    from dew.decision.questions import Choice
+    from dew.registry import from_record, record_read, to_record
+
+    for criteria in ({"shared": 1}, {"share": 1, "class": "dew.nn:Dense"}, {"function": "os:getcwd"}):
+        choice = Choice("Pick access", criteria)
+        record = to_record(choice, Choice)
+        assert from_record(Choice, record) == choice, record
+        assert computing_differences(Choice, {"criteria": criteria}, {"criteria": dict(criteria)}) == {}
+        for held in (_Listed(criteria), _Moded(criteria), _Timed(criteria)):
+            assert from_record(type(held), to_record(held, type(held))) == held
+    # A union admitting a member reads its spelling as the member, as before.
+    assert record_read(nn.Module | Mapping[str, int], {"shared": 1}).how == "shared"
+    from dew._members import member_fields, member_schema
+
+    _MADE.clear()
+    assert list(member_schema(_Labelled)) == ["labels", "names", "tags", "widths", "width"] and _MADE == []
+    assert [name for name, *_ in member_fields(_Labelled)] == list(member_schema(_Labelled)) and _MADE
 
 
 def _logits(model):

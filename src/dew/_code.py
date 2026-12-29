@@ -96,9 +96,9 @@ REVIEWED = {
     "dew.interop.parts:_known_class:module":
         "a library's class a checkpoint's parts name (transformers'), its release stating its code",
     **dict.fromkeys((
-        "dew.registry:_importable:sys.modules", "dew.registry:declared_type:sys.modules",
+        "dew.registry:_importable:sys.modules", "dew._members:declared_type:sys.modules",
         "dew.registry:imported:sys.modules", "dew.registry:module_from_file:sys.modules",
-        "dew.registry:parameter_type:sys.modules"),
+        "dew._members:parameter_type:sys.modules"),
         "a module already imported, by its name or a record-named class's: whether it is, or its namespace, "
         "which a class's annotations are evaluated among, as `dew.registry:imported:module`"),
     **dict.fromkeys((

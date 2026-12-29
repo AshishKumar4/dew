@@ -22,6 +22,7 @@ import jax
 import numpy as np
 import tyro
 
+from dew._members import declared_type, parameters
 from dew.batch import Variables
 from dew.checkpoints import Checkpoints
 from dew.config import ObjectiveConfig, Prepared, RunConfig, SourceOptions, TrainerConfig
@@ -48,10 +49,8 @@ from dew.registry import (
     Bound,
     Configured,
     ModelConfig,
-    declared_type,
     envs,
     models,
-    parameters,
     read_arguments,
     record_argument,
     rollouts,
