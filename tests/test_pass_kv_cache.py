@@ -259,7 +259,7 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
 
-    rows, capacity, head_dim = 2, 128, 128
+    rows, capacity, head_dim = 2, 96, 128
     looped = tiny(dtype="bfloat16", emb_features=1024, num_heads=8, num_kv_heads=2, head_dim=head_dim,
                   mlp_features=1024, max_seq_len=capacity, kv_cache=KVCache(page_size=16),
                   loop=Loop(3, step_norm=False, pass_kv_window=2))
@@ -272,23 +272,28 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
 
     lowered = lowered_for(step, (variables, cache, ids), "sm90",
                           Expected((("data", 2),), (P(), P(), P("data")), frozenset()))
-    pools = {tuple(leaf.shape) for leaf in jax.tree.leaves(cache)
-             if leaf.ndim == 4 and leaf.shape[-1] == head_dim}
+    # A pool's pages, each of its heads' slots, whichever of its axes its rows split.
+    pages = {tuple(leaf.shape[-3:]) for leaf in jax.tree.leaves(cache)
+             if leaf.shape[-1] == head_dim and 16 in leaf.shape[-3:-1]}
+    decodes = tuple(f"rime.attention_decode_{launch}" for launch in ("direct", "split_kv", "merge"))
 
     def decode(operation):
-        # A decode's keys operand, and whether it starts from a carried state (`initial`, a later pass's).
-        if rime_launch(operation) not in ("rime.attention_decode_direct", "rime.attention_decode_split_kv"):
+        # A decode launch: whether it starts from a carried state (`initial`, a later pass's, which a split
+        # decode's merge folds in), and the keys it reads, a merge none.
+        launch = rime_launch(operation)
+        if launch not in decodes:
             return None
         stated = ir.DictAttr(operation.attributes["composite_attributes"])
-        return "initial" in stated, typed(operation.operands)[1][0]
+        return "initial" in stated, None if launch == decodes[2] else typed(operation.operands)[1][0]
 
     launched = reached_operations(lowered, decode)
     assert any(initial for initial, _ in launched), launched
-    assert {keys for _, keys in launched} <= pools, (pools, launched)
+    read = [keys for _, keys in launched if keys is not None]
+    assert read and all(len(keys) == 4 and keys[-3:] in pages for keys in read), (pages, launched)
     made = [shape for shapes in reached_operations(lowered, lambda operation: typed(operation.results))
             for shape, _ in shapes]
-    gathered = [shape for shape in made if len(shape) == 4 and shape[0] == rows and capacity in shape[1:3]
-                and shape[-1] == head_dim]
+    gathered = [shape for shape in made
+                if len(shape) == 4 and capacity in shape[1:3] and shape[-1] == head_dim]
     assert not gathered, gathered
 
     split = CALLS["in chunks"]
