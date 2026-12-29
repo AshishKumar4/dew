@@ -20,6 +20,7 @@ def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
     """Each read whose position a test resumes, and the steps it reads before it is saved."""
     import saved_balances
     import saved_code
+    from saved_jax_steps import drawn_rows
     from saved_positions_support import SAVED
     from test_decision_packing import packed_read, phased_read
     from test_step_phases import READ, compile, reused_unnamed_phases
@@ -29,6 +30,7 @@ def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
     return {**SAVED, **saved_balances.SAVED,
             "decision_packed": (packed_read, 1), "decision_phases": (phased_read, 3),
             **{f"{name}-{version}": (load, 1) for name, load in saved_code.SAVED.items()},
+            f"drawn_rows-{version}": (drawn_rows, 1),
             "reused_unnamed_phases": (
                 lambda: compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ), 3)}
 

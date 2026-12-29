@@ -37,7 +37,7 @@ from jax.typing import DTypeLike
 from .. import _cache
 from .._records import ADDED, scoped
 from ..batch import FROZEN
-from ..mesh import whole_along
+from ..mesh import LOOP_ROWS, whole_along
 from .activations import logistic, silu
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
@@ -646,19 +646,19 @@ class PassTransition(nn.Module):
         self.bottleneck = hidden
         self.proj = self.param(
             'proj',
-            declared(nn.initializers.normal((2 * width) ** -0.5), ('groups', 'embed', None)),
+            declared(nn.initializers.normal((2 * width) ** -0.5), (LOOP_ROWS, 'embed', None)),
             (self.rows, 2 * width, 5 * hidden),
             jnp.float32,
         )
         self.scale_out = self.param(
             'scale_out',
-            declared(nn.initializers.zeros, ('groups', None, 'embed')),
+            declared(nn.initializers.zeros, (LOOP_ROWS, None, 'embed')),
             (self.rows, hidden, width),
             jnp.float32,
         )
         self.shift_out = self.param(
             'shift_out',
-            declared(nn.initializers.zeros, ('groups', None, 'embed')),
+            declared(nn.initializers.zeros, (LOOP_ROWS, None, 'embed')),
             (self.rows, hidden, width),
             jnp.float32,
         )
@@ -749,16 +749,25 @@ class WriteTables(NamedTuple):
 
 @struct.dataclass
 class WriteSlot:
-    """One attention layer's write-control input (`kv_store[WRITE_CONTROL_KEY]`): `prior=None` on pass 1
-    records the raw pre-output context unchanged; `prior` `[B, S, H, d_h]` on later passes applies
-    zero-init retrofit DeltaLoop directional erasure, rank-16 SiLU channel gating, and scale-anchored RMS
-    stabilization. Its `eps` is static, as `control_attention_write`'s program takes it, wherever the slot is
-    traced (a remat rung's operands, which hold the store it rides in)."""
+    """One attention layer's write-control input (`kv_store[WRITE_CONTROL_KEY]`), a prior and tables a write
+    site of it (`WriteSite`, its sites' `names`, `(None,)` for a layer of one): `prior=None` on pass 1
+    records each site's raw pre-output context unchanged; a site's prior `[B, S, H, d_h]` on later passes
+    applies zero-init retrofit DeltaLoop directional erasure, rank-16 SiLU channel gating, and
+    scale-anchored RMS stabilization. Each site's attention leaves its carried context in `written`, its
+    place's, which the layer's write is. Its `names` and `eps` are static, as `control_attention_write`'s
+    program takes them, wherever the slot is traced (a remat rung's operands, which hold the store it rides
+    in)."""
 
-    prior: jax.Array | None
-    tables: WriteTables | None
+    prior: tuple[jax.Array, ...] | None
+    tables: tuple[WriteTables, ...] | None
     weights: RowWeights | None
+    names: tuple[str | None, ...] = struct.field(pytree_node=False, default=(None,))
+    written: tuple[jax.Array | None, ...] = ()
     eps: float = struct.field(pytree_node=False, default=1e-6)
+
+    def site(self, name: str | None) -> int:
+        """The place of the site its attention `name`s (a branch's module name; any for a layer of one)."""
+        return 0 if self.names == (None,) else self.names.index(name)
 
 
 def flatten_periodic_writes(stacked: tuple[jax.Array, ...], repeats: int) -> tuple[jax.Array, ...]:
@@ -776,11 +785,13 @@ class WriteSpec:
     1), and `tables` is a tuple of `k` `WriteTables` matching `prior`'s leading axes (or None on pass 1)."""
 
     positions: tuple[int, ...] = struct.field(pytree_node=False)
-    prior: tuple[jax.Array, ...] | None = None
-    tables: tuple[WriteTables, ...] | None = None
+    prior: tuple[tuple[jax.Array, ...], ...] | None = None
+    tables: tuple[tuple[WriteTables, ...], ...] | None = None
     weights: Any = None
     eps: float = struct.field(pytree_node=False, default=1e-6)
     scanned_span: bool = struct.field(pytree_node=False, default=False)
+    names: tuple[tuple[str | None, ...], ...] = struct.field(pytree_node=False, default=())
+    """Each controlled layer's write sites (`WriteSlot.names`), in `prior`'s and `tables`' order."""
 
     def slot(self, relative_index: int) -> WriteSlot | None:
         pos = self.positions[relative_index]
@@ -788,7 +799,7 @@ class WriteSpec:
             return None
         prior = None if self.prior is None else self.prior[pos]
         tables = None if self.tables is None else self.tables[pos]
-        return WriteSlot(prior, tables, self.weights, self.eps)
+        return WriteSlot(prior, tables, self.weights, self.names[pos], eps=self.eps)
 
     def at(self, prior: tuple[jax.Array, ...] | None, tables: tuple[WriteTables, ...] | None) -> WriteSpec:
         """The spec over the same layers, its controlled layers' priors and tables `prior` and `tables`
@@ -804,7 +815,7 @@ class WriteSpec:
         positions = tuple(controlled.index(at) if at in controlled else -1 for at in range(period))
         return WriteSpec(positions, None if self.prior is None else tuple(self.prior[slot] for slot in slots),
                          None if self.tables is None else tuple(self.tables[slot] for slot in slots),
-                         self.weights, self.eps)
+                         self.weights, self.eps, names=tuple(self.names[slot] for slot in slots))
 
     def run(self, start: int, period: int, repeats: int) -> WriteSpec | None:
         """The spec of a scanned run from `start` of `repeats` periods of `period` layers, relative to its
@@ -813,7 +824,7 @@ class WriteSpec:
         period's."""
         windows = [self.window(start + repeat * period, period) for repeat in range(repeats)]
         first = windows[0]
-        if len({None if each is None else each.positions for each in windows}) > 1:
+        if len({None if each is None else (each.positions, each.names) for each in windows}) > 1:
             raise ValueError(f"a scanned run's periods control different layers: {self.positions}")
         if first is None:
             return None
@@ -822,7 +833,8 @@ class WriteSpec:
 
 
 class WriteCarry(NamedTuple):
-    """Output of a stack call that collected attention pre-projection writes beside its stream."""
+    """Output of a stack call that collected attention pre-projection writes beside its stream: a write a
+    site, in its layers' and their sites' order (`WriteSlot.written`)."""
 
     stream: jax.Array
     writes: tuple[jax.Array, ...]
@@ -846,8 +858,8 @@ class WriteController(nn.Module):
         feat = 3 * heads
         gate_r = write_gate_rank(heads, width)
         self.gate_rank = gate_r
-        axes = ('groups', None, None)
-        vec_axes = ('groups', None)
+        axes = (LOOP_ROWS, None, None)
+        vec_axes = (LOOP_ROWS, None)
         self.w_beta = self.param('w_beta', declared(nn.initializers.zeros, axes),
                                  (self.rows, feat, heads), jnp.float32)
         self.b_beta = self.param('b_beta', declared(nn.initializers.zeros, vec_axes),
@@ -880,18 +892,26 @@ class WriteController(nn.Module):
 
     def __call__(self, context: jax.Array, prior: jax.Array | None,
                  weights: RowWeights) -> tuple[jax.Array, jax.Array]:
-        slot = WriteSlot(prior, self.read_parameters(), weights, self.norm_eps)
-        return control_attention_write(context, slot)
+        slot = WriteSlot(None if prior is None else (prior,), (self.read_parameters(),), weights,
+                         eps=self.norm_eps)
+        out, _ = control_attention_write(context, slot, None)
+        # The site's write is its controlled context (`control_attention_write`).
+        return out, out
 
 
-def control_attention_write(context: jax.Array, slot: WriteSlot) -> tuple[jax.Array, jax.Array]:
-    """Apply `slot`'s DeltaLoop pre-output write control to `context` `[B, S, H, d_h]`, returning
-    `(controlled_context, carried_prior)`."""
+def control_attention_write(context: jax.Array, slot: WriteSlot, name: str | None
+                            ) -> tuple[jax.Array, WriteSlot]:
+    """Apply `slot`'s DeltaLoop pre-output write control to `context` `[B, S, H, d_h]` at the site its
+    attention `name`s (`WriteSlot.site`), returning the controlled context and the slot with it carried as
+    that site's write (`WriteSlot.written`)."""
+    at = slot.site(name)
     if slot.prior is None:
-        return context, context
-    assert slot.tables is not None and slot.weights is not None
-    out = _write_controlled(context, slot.prior, slot.tables, slot.weights, slot.eps)
-    return out, out
+        out = context
+    else:
+        assert slot.tables is not None and slot.weights is not None
+        out = _write_controlled(context, slot.prior[at], slot.tables[at], slot.weights, slot.eps)
+    held = slot.written or (None,) * len(slot.names)
+    return out, dataclasses.replace(slot, written=(*held[:at], out, *held[at + 1:]))
 
 
 @functools.partial(jax.checkpoint, static_argnums=(4,))
@@ -978,39 +998,52 @@ class BranchedMixer(Protocol):
     def branch_mixers(self) -> tuple[nn.Module, ...]: ...
 
 
-def write_control_shape(mixer: nn.Module) -> tuple[int, int] | None:
-    """The heads and width write control reads at a layer's `mixer`: its own (`WriteControlled`), or its one
-    branch's that holds a site (`BranchedMixer`), which the layer's slot reaches through the store every
-    branch reads; None where it holds none. A layer of two such branches, whose one slot would control
-    both alike, is refused."""
+class WriteSite(NamedTuple):
+    """An attention a loop's write control steers (`WriteController`): its `layer`, its module's `name` where
+    its layer's mixer holds more than one such site (a parallel layer's branches), None where it holds one,
+    and its heads and their width before its output projection."""
+
+    layer: int
+    name: str | None
+    heads: int
+    width: int
+
+    @property
+    def controller(self) -> str:
+        """Its controller's module name: its layer's alone for a layer of one site (`WRITE_SITES`)."""
+        return f'{WRITE_SITES}{self.layer}' + ('' if self.name is None else f'_{self.name}')
+
+
+def _write_leaves(mixer: nn.Module) -> list[tuple[str | None, tuple[int, int]]]:
+    """The attentions write control reads at a layer's `mixer`, each its module's name and its heads and
+    width: its own (`WriteControlled`), or each branch's that holds one (`BranchedMixer`)."""
     if isinstance(mixer, WriteControlled):
-        return mixer.write_control_shape
-    if not isinstance(mixer, BranchedMixer):
-        return None
-    shapes = [shape for branch in mixer.branch_mixers() if (shape := write_control_shape(branch)) is not None]
-    if len(shapes) > 1:
-        raise ValueError(f"{type(mixer).__name__} holds {len(shapes)} branches write control reads, and a "
-                         "layer's write control is one slot")
-    return shapes[0] if shapes else None
+        return [(mixer.name, mixer.write_control_shape)]
+    if isinstance(mixer, BranchedMixer):
+        return [leaf for branch in mixer.branch_mixers() for leaf in _write_leaves(branch)]
+    return []
 
 
 @runtime_checkable
 class LayerMixers(Protocol):
-    """A loop's owner whose layers each run a mixer it names (`CausalTransformer.mixer_of`): the sites whose
-    writes write control steers (`write_controlled_layers`)."""
+    """A loop's owner whose layers each run a mixer it names (`CausalTransformer.mixers_in`, its layer plan
+    resolved once): the sites whose writes write control steers (`write_sites`)."""
 
-    def mixer_of(self, index: int) -> nn.Module: ...
+    def mixers_in(self, span: tuple[int, int]) -> tuple[nn.Module, ...]: ...
 
 
-def write_controlled_layers(model: nn.Module, span: tuple[int, int]) -> tuple[tuple[int, int, int], ...]:
-    """`(layer, heads, width)` of each layer in `span` whose mixer, or a branch of it, write control reads
-    (`write_control_shape`); refused for an owner whose layers name no mixer (a DiT's blocks, a U-Net
-    stage's), which holds no write site."""
+def write_sites(model: nn.Module, span: tuple[int, int]) -> tuple[WriteSite, ...]:
+    """Each attention in `span`'s layers whose write control reads (`_write_leaves`), a site each, in layer
+    order: what a loop's setup builds a controller of and its counts count alike; refused for an owner whose
+    layers name no mixer (a DiT's blocks, a U-Net stage's), which holds no write site."""
     if not isinstance(model, LayerMixers):
         raise ValueError(f"ResidualReads(write_control=True) steers the writes of a decoder's attention "
                          f"layers, and {type(model).__name__}'s layers name no mixer that writes")
-    return tuple((layer, *shape) for layer in range(*span)
-                 if (shape := write_control_shape(model.mixer_of(layer))) is not None)
+    sites = []
+    for layer, mixer in zip(range(*span), model.mixers_in(span), strict=True):
+        leaves = _write_leaves(mixer)
+        sites += [WriteSite(layer, None if len(leaves) == 1 else name, *shape) for name, shape in leaves]
+    return tuple(sites)
 
 
 class CrossPassMemory(nn.Module):
@@ -1800,13 +1833,15 @@ def read_modules(model, reads: ResidualReads, num_layers: int, features: int, no
         model.loop_transition = PassTransition(rows, features, reads.transition_rank, norm_eps,
                                                name=TRANSITION)
     if reads.write_control:
-        controlled = write_controlled_layers(model, span)
-        if not controlled:
+        sites = write_sites(model, span)
+        if not sites:
             raise ValueError("ResidualReads(write_control=True) requires at least one attention layer with "
                              "write_control_shape inside the repeated block")
+        model.loop_write_sites = sites
         model.loop_write_controls = {
-            layer: WriteController(rows, heads, head_dim, norm_eps, name=f'{WRITE_SITES}{layer}')
-            for layer, heads, head_dim in controlled
+            (site.layer, site.name): WriteController(rows, site.heads, site.width, norm_eps,
+                                                     name=site.controller)
+            for site in sites
         }
 
 

@@ -25,6 +25,7 @@ from jax.extend import random as extended
 from reader_support import resumed_changes, saved_after_one
 from resumed_support import positioned
 from saved_code import CONFIGURED, MEMBERS, SAVED, Members, mixed, shifting, typed_rows
+from saved_jax_steps import Sign, drawing, drawn_rows
 
 from dew import _sources
 from dew._stated import Unestablished, stated
@@ -1929,7 +1930,7 @@ def test_a_programs_code_is_stated_with_the_annotations_it_reads_or_not_at_all(w
 
 
 def saved_by_main(name: str) -> bytes:
-    """The position `name` a main saved on this Python (`saved_code.SAVED`)."""
+    """The position `name` a main saved on this Python (`saved_code.SAVED`, `saved_jax_steps`)."""
     version = ".".join(map(str, sys.version_info[:2]))
     return (Path(__file__).parent / f"fixtures/positions/v20/{name}-{version}.position").read_bytes()
 
@@ -2053,6 +2054,19 @@ def test_a_mix_whose_steps_code_was_installed_since_it_was_saved_resumes_relaxed
     assert ran(checkout, "abc", "exact") == "1 1"
     assert ran(installed, "ab", "exact") == "refused code.member 0:name:a code.member 0:name:b"
     assert ran(installed, "ab", "relaxed") == "11 11"
+
+
+def test_a_step_that_calls_a_jitted_function_resumes_exactly_from_a_position_an_earlier_dew_saved():
+    """A step holding a random key, an array of JAX's and an enum, and calling a jitted function over them,
+    resumes exactly from a position a main saved: its code states what that main stated. Another key or
+    another member of the enum is another step, refused."""
+    state = saved_by_main("drawn_rows")
+
+    def resumed(step: Callable | None = None) -> tuple[str, ...]:
+        return refusal(drawn_rows(step).train(DataPartition()), state)
+
+    assert resumed() == ()
+    assert resumed(drawing(seed=4)) and resumed(drawing(sign=Sign.DOWN))
 
 
 def test_an_earlier_mixs_member_whose_steps_nothing_places_resumes_relaxed_alone():
