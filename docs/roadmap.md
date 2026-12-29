@@ -22,7 +22,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 5284, 5285]
-- Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
+- Inference through the templates. [3424, 2031, 3602, 4044, 4045, 21130, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 20983, 21017, 21087]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
