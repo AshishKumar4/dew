@@ -63,9 +63,9 @@ class ParallelMixers(nn.Module):
     def setup(self):
         self.mixers = tuple(factory(name=name) for name, factory, _, _, _ in self.branches)
 
-    def branch_mixers(self) -> tuple[nn.Module, ...]:
-        """Each branch's mixer, unbound, as its factory builds it (`pass_rules.BranchedMixer`)."""
-        return tuple(factory(name=name, parent=None) for name, factory, _, _, _ in self.branches)
+    def branch_mixers(self) -> Mapping[str, nn.Module]:
+        """Each branch's mixer, unbound, as its factory builds it, by name (`pass_rules.BranchedMixer`)."""
+        return {name: factory(name=name, parent=None) for name, factory, _, _, _ in self.branches}
 
     @property
     def reads(self) -> frozenset[str]:

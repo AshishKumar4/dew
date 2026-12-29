@@ -2063,14 +2063,13 @@ class _BankRows:
     rank: int
     rows: dict[int, tuple[np.ndarray, np.ndarray]] = dataclasses.field(default_factory=dict)
 
-    def hold(self, module: str, factors: _Factors, a: np.ndarray, b: np.ndarray) -> None:
-        """Hold `module`'s matrices `a` and `b` at its expert's row (`factors`, its own binding), the file's
-        own whatever the base's placement: a group's experts (`expert_groups`) each write its one pair's
-        copy, a later one refused where it parts from the row's first."""
-        row = factors.a.expert_index
-        pair = tuple(dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
-                     for laid, matrix, shape in zip((factors.a, factors.b), (a, b), factors.shapes(self.rank),
-                                                    strict=True))
+    def hold(self, module: str, row: int, factors: _Factors, a: np.ndarray, b: np.ndarray) -> None:
+        """Hold `module`'s matrices `a` and `b` at its expert's `row` (`factors`, its own binding), the
+        file's own whatever the base's placement: a group's experts (`expert_groups`) each write its one
+        pair's copy, a later one refused where it parts from the row's first."""
+        shape_a, shape_b = factors.shapes(self.rank)
+        pair = (dataclasses.replace(factors.a, expert_index=None).restore(a, shape_a[1:]),
+                dataclasses.replace(factors.b, expert_index=None).restore(b, shape_b[1:]))
         held = self.rows.get(row)
         if held is None:
             self.rows[row] = pair
@@ -2164,9 +2163,9 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              f"and its bank's other experts of {target.rank} and {target.alpha}: one factor "
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
-        if factors.a.expert_index is not None:
+        if (row := factors.a.expert_index) is not None:
             # One expert's slice of its bank's factors, which the bank assembles once its experts are read.
-            banked.setdefault(factors.module, _BankRows(factors, rank)).hold(entry.module, factors, a, b)
+            banked.setdefault(factors.module, _BankRows(factors, rank)).hold(entry.module, row, factors, a, b)
         elif abstract:
             factors.declare(leaves, rank)
         else:

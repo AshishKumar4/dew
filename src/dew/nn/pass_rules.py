@@ -784,8 +784,7 @@ def in_branch[Out](store: dict | None, branch: str, run: Callable[[], Out]) -> O
     """`run()`, a parallel layer's `branch` called over the layer's `store`: the write slot it carries
     (`WRITE_CONTROL_KEY`) placed in the branch for the call (`WriteSlot.branch`), so an attention there
     writes the site its path names, and back at the layer's place after it."""
-    slot = None if store is None else store.get(WRITE_CONTROL_KEY)
-    if slot is None:
+    if store is None or (slot := store.get(WRITE_CONTROL_KEY)) is None:
         return run()
     store[WRITE_CONTROL_KEY] = dataclasses.replace(slot, branch=(*slot.branch, branch))
     out = run()
@@ -1015,9 +1014,9 @@ class WriteControlled(Protocol):
 @runtime_checkable
 class BranchedMixer(Protocol):
     """A mixer of several branches over one call (`mixers.parallel.ParallelMixers`), each reading the
-    layer's store (`MixerCall.kv_store`) as the layer does: its branches' mixers, unbound."""
+    layer's store (`MixerCall.kv_store`) as the layer does: its branches' mixers, unbound, by name."""
 
-    def branch_mixers(self) -> tuple[nn.Module, ...]: ...
+    def branch_mixers(self) -> Mapping[str, nn.Module]: ...
 
 
 class WriteSite(NamedTuple):
@@ -1044,7 +1043,7 @@ def _write_leaves(mixer: nn.Module) -> list[tuple[tuple[str, ...], tuple[int, in
     if isinstance(mixer, WriteControlled):
         return [((), mixer.write_control_shape)]
     if isinstance(mixer, BranchedMixer):
-        return [((branch.name, *path), shape) for branch in mixer.branch_mixers()
+        return [((name, *path), shape) for name, branch in mixer.branch_mixers().items()
                 for path, shape in _write_leaves(branch)]
     return []
 
