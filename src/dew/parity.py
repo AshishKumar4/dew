@@ -2168,29 +2168,35 @@ class Conditioning:
         return dict(zip(paths, summaries, strict=True)), dict(zip(paths, leaves, strict=True))
 
 
-def judged_weighed(undecided: Inconclusive, label: str, weighed_label: str,
-                   judged: Callable[[], None]) -> None:
+def conditioned(label: str) -> str:
+    """The label a site's weighed check judges under, its site's `label` (`assert_as_exact`'s
+    `conditioning`): its findings' leaves' prefix, which `still_undecided` reads them by."""
+    return f"{label}, conditioned"
+
+
+def judged_weighed(undecided: Inconclusive, label: str, judged: Callable[[], None]) -> None:
     """A weighed site's verdict once its unweighted check under `label` left it `undecided`: its weighed check
-    under `weighed_label` (`judged`) decides the leaves the unweighted check could not, each leaf's classes
-    among its findings (`CLASSES`), and a leaf the unweighted check decided stays decided, so a leaf its
-    terms size there is never left undecided by the weighed check, which sizes no row by terms (testing.md).
-    A decided failure of the weighed check fails the site on any leaf. `undecided` naming the site itself
-    (no leaf of it decided), every leaf is the weighed check's."""
+    (`judged`, under `conditioned(label)`) decides the leaves the unweighted check could not, each leaf's
+    classes among its findings (`CLASSES`), and a leaf the unweighted check decided stays decided, so a leaf
+    its terms size there is never left undecided by the weighed check, which sizes no row by terms
+    (testing.md). A decided failure of the weighed check fails the site on any leaf. `undecided` naming the
+    site itself (no leaf of it decided), every leaf is the weighed check's."""
     try:
         judged()
     except Inconclusive as found:
-        if kept := still_undecided(undecided.findings, label, found.findings, weighed_label):
+        if kept := still_undecided(undecided.findings, label, found.findings):
             raise Inconclusive(kept) from found
 
 
-def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding],
-                    weighed_label: str) -> list[Finding]:
-    """Of a weighed check's undecided findings (`weighed`, under `weighed_label`), those on leaves the
-    unweighted check under `label` left undecided too (`undecided`), or every one where it left the site
-    itself so (`judged_weighed`)."""
-    left = {finding.leaf.removeprefix(label) for finding in undecided}
+def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding]) -> list[Finding]:
+    """Of a weighed check's undecided findings (`weighed`), those on leaves the unweighted check under `label`
+    left undecided too (`undecided`), every one where it left the site itself so (`judged_weighed`), and
+    every one not under the weighed check's label (`conditioned`), which names no leaf this reads: a
+    finding it cannot place stays undecided."""
+    left, weighed_label = {finding.leaf.removeprefix(label) for finding in undecided}, conditioned(label)
     return [finding for finding in weighed
-            if "" in left or _judged_as(finding.leaf.removeprefix(weighed_label), left)]
+            if "" in left or not finding.leaf.startswith(weighed_label)
+            or _judged_as(finding.leaf.removeprefix(weighed_label), left)]
 
 
 def _judged_as(name: str, leaves: set[str]) -> bool:
