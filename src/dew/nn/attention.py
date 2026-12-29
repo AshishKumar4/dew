@@ -204,8 +204,9 @@ class SeparableBias(NamedTuple):
         return self.rows[..., :, None] + self.columns[..., None, :]
 
     def placed(self, queries: Placing, keys: Placing) -> "SeparableBias":
-        """Its query terms' positions placed by `queries` and its key terms' by `keys` (`PlacedBias`)."""
-        return SeparableBias(queries(self.rows, -1), keys(self.columns, -1))
+        """Its query terms' positions placed by `queries` and its key terms' by `keys` (`PlacedBias`), of its
+        own kind."""
+        return self._replace(rows=queries(self.rows, -1), columns=keys(self.columns, -1))
 
 
 @jax.tree_util.register_dataclass
@@ -235,10 +236,10 @@ class BandBias:
         return composites.band_dense(self.values, self.origins, jnp.arange(keys, dtype=jnp.int32))
 
     def placed(self, queries: Placing, keys: Placing) -> "BandBias":
-        """Its values' and origins' queries placed by `queries` (`PlacedBias`); its band's columns are no
-        key's positions, which its origins state."""
+        """Its values' and origins' queries placed by `queries` (`PlacedBias`), of its own kind; its band's
+        columns are no key's positions, which its origins state."""
         del keys
-        return BandBias(queries(self.values, -2), queries(self.origins, -1))
+        return dataclasses.replace(self, values=queries(self.values, -2), origins=queries(self.origins, -1))
 
 
 @runtime_checkable

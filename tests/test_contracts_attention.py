@@ -179,6 +179,30 @@ def test_a_whole_sequence_calls_separable_bias_reads_its_terms_as_its_queries_an
     np.testing.assert_array_equal(np.asarray(found), np.asarray(alone), strict=True)
 
 
+def test_a_band_bias_of_a_kind_of_its_own_writes_itself_out_past_its_placement():
+    """A causal call on XLA's route of a band bias of a kind of its own, which writes itself out its own way
+    (a `BandBias` whose `dense` doubles its band): its placement keeps its kind (`BandBias.placed`), so the
+    call adds its own writing out, as the call given that writing out as a dense bias does, bit for bit."""
+    rng = np.random.default_rng(21065)
+    query, key, value = (jnp.asarray(rng.normal(size=(1, 8, 2, 16)), jnp.float32) for _ in range(3))
+    values = jnp.asarray(rng.normal(size=(1, 2, 8, 3)), jnp.float32)
+    origins = jnp.arange(8, dtype=jnp.int32)[None] - 2
+
+    @jax.tree_util.register_dataclass
+    @dataclasses.dataclass(frozen=True)
+    class Doubled(attention.BandBias):
+        def dense(self, keys: int) -> jax.Array:
+            return 2 * super().dense(keys)
+
+    def attended(bias):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, implementation="xla",
+                                                      bias=bias)
+
+    found = jax.jit(lambda values, origins: attended(Doubled(values, origins)))(values, origins)
+    written = jax.jit(lambda values, origins: attended(Doubled(values, origins).dense(8)))(values, origins)
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(written), strict=True)
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_cached_calls_slots_over_rows_an_explicit_mesh_splits_are_each_rows_own():
     """The slots a cached call's tokens are stored at (`inputs.fork_slots`), its rows' validity split over an
