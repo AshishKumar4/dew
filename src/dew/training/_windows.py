@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew._cache import holding
 from dew.batch import TOKENS, Batch
@@ -14,7 +16,7 @@ from dew.distributed.host import released
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import GATHERED_COPY
-from dew.state import Accumulation, TrainState, kept_window, paired, started_fields
+from dew.state import Accumulation, TrainState, kept_window, occupied, paired, started_fields
 from dew.training.narrow import dict_keys
 from dew.training.transaction import (
     batch_statistics_shapes,
@@ -27,6 +29,7 @@ from dew.training.transaction import (
 if TYPE_CHECKING:
     from dew.distributed.placement import Placement
     from dew.objectives.base import Objective
+    from dew.training._candidates import Stepping
 
 
 _WINDOWS: collections.OrderedDict = collections.OrderedDict()
@@ -118,3 +121,49 @@ def allocated_window(pending: Accumulation, placement: Placement[Accumulation | 
     program = holding(_WINDOWS, key,
                       lambda: owned_program(built, out_shardings=placement, donate_argnums=0), held=32)
     return program(donated)
+
+
+def laid_out(state: TrainState, window: int) -> tuple[TrainState, Accumulation | None]:
+    """`state` laid out for a step of `window` microbatches an update, and the window it let go: as it is
+    where its window holds that many, else, at an update's end, its empty window let go (a commit cleared
+    it but for its gradient sum, which the next window's first microbatch replaces unread) for the step to
+    lay out its own over it (`allocated_window`: each leaf of its shape and dtype donated to the new
+    window's, `taken`, the rest released), its count of accepted microbatches read in the new window's
+    (`microstep`, whose windows and steps the transaction counts by it: the same updates and steps). A state
+    inside an update is refused another window: its open window is laid out for the one it pools
+    (`occupancy`)."""
+    size = int(state.window_size)
+    if size == window:
+        return state, None
+    if occupied(state.window):
+        raise ValueError(f"the state pools an open window of {size} microbatches, and the step it is handed "
+                         f"to reads {window} an update: a step of another split begins at an update's end")
+    # Counted on the host and placed as the counts were: an operation on the device arrays would compile a
+    # program of its own in a run handed its step compiled ahead (row 5781).
+    microstep = int(state.microstep) // size * window
+    return dataclasses.replace(
+        state, accumulation=None,
+        microstep=jax.device_put(np.asarray(microstep, state.microstep.dtype), state.microstep.sharding),
+        window_size=jax.device_put(np.int32(window), state.window_size.sharding)), state.window
+
+
+def resumed_stepping[L, E](stepping: Stepping[L, E], window_size: int, *, held: bool, pools: bool,
+                           replicas: bool, afresh: bool = False) -> Stepping[L, E]:
+    """`stepping` as a state of `window_size` microbatches an update steps it: a state inside an update
+    (`pools`: a window part filled, an attempt rejected, an input held; `dew.state.update_open`), or DiLoCo's
+    `replicas` once they have stepped, each counting their microbatches in their split's windows, which no
+    other split reads, bind its split, a stated other refused; a state whose closed window was laid out at a
+    split (`held`, or more than one microbatch) states it as laid (`RunShape.laid`), which binds no plan
+    (`StepCompiler._resolved`), unless the run states a split or the step is planned `afresh` (a phase of
+    other passes at an update's end, `StepCompiler.afresh`), the step it is handed laying its own window out
+    over it (`laid_out`). A run's compile and a resume's step compiled ahead both read it."""
+    accumulation = stepping.settings.accumulation
+    split, unaligned = divmod(window_size, accumulation)
+    if unaligned or ((pools or replicas) and stepping.shape.split not in (None, split)):
+        raise ValueError(f"the state pools windows of {window_size} microbatches, and this run updates "
+                         f"every {accumulation} steps of {stepping.shape.split} microbatches")
+    if pools or replicas:
+        return dataclasses.replace(stepping, shape=dataclasses.replace(stepping.shape, split=split))
+    if not afresh and (held or split > 1) and stepping.shape.split is None:
+        return dataclasses.replace(stepping, shape=dataclasses.replace(stepping.shape, laid=split))
+    return stepping

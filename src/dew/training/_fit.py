@@ -81,6 +81,7 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
+from dew.training.contest import Contest
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
@@ -592,6 +593,9 @@ class FitRun:
     (row 5852), asked through the wrappers it reads under (`dew.data.dataset.Forwarding.in_process`), which
     its log says once where it starves the step (`dew.training._written.written`)."""
     current: int = 0
+    steps: int | None = None
+    """The steps the run states (`FitPlan.steps`), None where its tokens or its data end it: what a contest of
+    its plans is held within (`dew.training.contest.window`)."""
     loss: jax.Array | None = None
     evaluation: Evaluation | None = None
     last_checkpoint: float = 0.0
@@ -968,13 +972,25 @@ class FitRun:
         self.restarting(self.resumed.differs)
         return self.resumed.position
 
+    @property
+    def checkpointed(self) -> bool:
+        """Whether it resumed a checkpoint's step (`resumed`; a fresh run's states none)."""
+        return self.resumed is not None and self.resumed.step is not None
+
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
         """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
-        code of every retained executable in `planned.inventory()` (step, prepare, sampled, commit; 19023)."""
-        executables = ((executable,) if planned is None
-                       else tuple(exe for _, exe in planned.inventory()))
-        self.compiled.hold(signature, step, max(from_every_process(code_bytes(*executables))))
+        code of every retained executable in `planned.inventory()` (step, prepare, sampled, commit; 19023); a
+        contest's (`dew.training.contest.Contest`) charged both its plans' code, its entry its own, which
+        settling holds the one taken at."""
+        if isinstance(step[0], Contest):
+            step[0].held(self, signature)
+            charge = sum(each.code for each in step[0].contestants)
+        else:
+            executables = ((executable,) if planned is None
+                           else tuple(exe for _, exe in planned.inventory()))
+            charge = max(from_every_process(code_bytes(*executables)))
+        self.compiled.hold(signature, step, charge)
         self.programs.add(program)
         if executable is not None:
             self.launched[signature] = launched_step(planned, executable)
@@ -1967,7 +1983,7 @@ def source_opened(run: FitRun, dataset: Loader, partition: DataPartition, positi
     process opens alone ahead of the pool's collectives (row 19780)."""
     primed, run.primed = run.primed, None
     mine = primed is not None and primed[0] == partition and primed[4] == position
-    if run.resumed is not None and run.resumed.step is not None and jax.process_count() > 1:
+    if run.checkpointed and jax.process_count() > 1:
         mine = all(from_every_process(mine))
 
     def chosen() -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:

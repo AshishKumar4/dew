@@ -137,10 +137,12 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
+from dew.training._windows import resumed_stepping
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
+from dew.training.contest import contested, contests_ended
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -1103,17 +1105,17 @@ class Trainer(Generic[Loss, Effects]):
         at its batch's phase's pass count (`PhasePasses.scoped`), drained, agreed (`StepCompiler.drained`)."""
         return self._compiler.drained(self._compiled_step, state, batch, trials, self.passes_words(state))
 
-    def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None,
-                       words: tuple[int, ...]) -> CompiledStep:
+    def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None, words: tuple[int, ...],
+                       run: FitRun | None = None) -> CompiledStep:
         """`compile`'s step, its pass counts drawn under `words` (`passes_words`, a fit's own), each state it
-        returns bound to them (`DrawBindings`)."""
+        returns bound to them (`DrawBindings`), its plan the trainer's, a fit's contested (`contested`)."""
         self._update_known()
         self._handed_ahead()
         _compiler.admit_batch(self.objective, batch, state.updates,
                               has_device_steps=bool(self.phase_passes.steps(batch)), under=_cache.carried())
         with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
-            compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
-        assert compiled.step is not None
+            compiled = self._compiler.compile(self._stepping(), state, batch, trials)
+            compiled = contested(self, compiled, run, batch)
         return self._compiler.drawing(compiled, words, functools.partial(self._pass_draws.bind, words=words))
 
     @ruled
@@ -1141,7 +1143,7 @@ class Trainer(Generic[Loss, Effects]):
         `step_flops`, `links`), the microbatches it decided the run's from here on, and the state its plan
         holds between steps its validation where it planned one."""
         self._compiled = compiled
-        self._shape = dataclasses.replace(self._shape, split=compiled.split)
+        self._shape = dataclasses.replace(self._shape, split=compiled.split, laid=None)
         if compiled.validation is not None:
             self.validation = compiled.validation
         return compiled
@@ -1296,7 +1298,7 @@ class Trainer(Generic[Loss, Effects]):
                         admitted = resuming(self, step, training)
             if plan is None:
                 plan = self._fit_plan(dataset, startup=startup, **asked)
-            run = FitRun(startup.began, startup, compilation_cache=cache)
+            run = FitRun(startup.began, startup, compilation_cache=cache, steps=plan.steps)
             run.resumed = admitted
             # A refit starts at its original split. The restored window binds its own at compile time.
             self._planned_afresh()
@@ -1573,7 +1575,7 @@ class Trainer(Generic[Loss, Effects]):
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
                                  kept_paths=leaf_paths(checked(abstract)), skips_nonfinite=skip,
-                                 window=(self._shape.split or 1) * self.accumulation)
+                                 window=(self._shape.windowed or 1) * self.accumulation)
         live = self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
         live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
         return live
@@ -1603,7 +1605,7 @@ class Trainer(Generic[Loss, Effects]):
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
-                    ("Display", self._display.close))
+                    ("Display", self._display.close), ("Contests", functools.partial(contests_ended, run)))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],
                       primary=error)
@@ -1640,9 +1642,9 @@ class Trainer(Generic[Loss, Effects]):
             if self.host_master:
                 admit_companion(self.state_mesh)
             # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
-            self._shape = _compiler.resumed_stepping(
+            self._shape = resumed_stepping(
                 self._stepping(), int(initial.window_size), held=initial.window is not None,
-                pools=bool(occupied(initial.window)),
+                pools=bool(update_open(initial, "a handed state's split")),
                 replicas=initial.inner is not None and int(initial.step) > 0).shape
             # A supplied state's trees are held as dicts too (`initial_state`), its optimizer's and
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
@@ -2462,7 +2464,7 @@ class Trainer(Generic[Loss, Effects]):
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
             with region("compile"), run.held(), _compiler.host_admitted():
-                step = self._compiled_step(state, batch, trials, run.passes_words)
+                step = self._compiled_step(state, batch, trials, run.passes_words, run)
             planned = None if self._compiled is None else self._compiled.planned
             counted = None if self._compiled is None else self._compiled.counted
             run.hold_step(signature, (step, counted), self.executable, planned,

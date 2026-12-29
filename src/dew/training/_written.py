@@ -24,6 +24,7 @@ from dew.telemetry.profile import region
 from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded, StepLaunched
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
+from dew.training.contest import settle_for_save
 from dew.training.display import goodput
 from dew.training.interval import Closed, Interval, Reading, Taken, logged_scalars, windowed
 from dew.training.phase_passes import numerics_record
@@ -128,6 +129,8 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
     envelope a persistent and a local save submit (row 4126)."""
     control = {**run.stop_control, **interval.token_control}
     share = DataPartition.of(trainer.device_mesh)
+    # The plan the save states is the one the run goes on with, the state laid out for it.
+    state = settle_for_save(run, state)
     # The rung beside the layout's host fields, which a resume lays out alike (`resumed_layout`).
     laid = _Laid(rung={**trainer._compiler.checkpoint_rung(), "host": list(trainer.layout.host)},
                  training={**trainer.phase_passes.training_record(trainer.objective,
