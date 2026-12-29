@@ -264,7 +264,7 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     """A kernel gradient's `epilogue` over its whole gradient `sums` (`[groups, depth, width]`) as a launch
     runs it a tile at a time: each group's matrix one tile, its group axis mapped apart (`jax.vmap`), never
     merged with its depth, which a mesh may split (`P(None, 'tensor', None)`), and each of its side operands
-    (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`gradient_tile`: a tile, a row's
+    (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`tile_dims`: a tile, a row's
     value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735).
     Each side placed on the dimensions it spans as the sums are on an Explicit mesh, so the hook reads them
     alike: a column's scale split on another axis than the sums' columns (row 18017)."""
@@ -287,16 +287,9 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     return jax.vmap(epilogue)(sums, *laid)
 
 
-def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
-    """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
-    gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
-    or a column's a column (row 17735)."""
-    return gradient_side(axes).tile_shape(tile)
-
-
 def tile_dims(axes: tuple) -> tuple[int, ...]:
     """The dimensions of its tile a kernel gradient's epilogue side on `axes` spans as every launch and XLA's
-    program hand it (`gradient_tile`): both, a row's value its rows', or a column's its columns'."""
+    program hand it: both, a row's value its rows', or a column's its columns' (row 17735)."""
     rowed, columned = _held(axes)
     return (0, 1) if rowed and columned else (0,) if rowed else (1,)
 

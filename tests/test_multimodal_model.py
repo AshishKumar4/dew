@@ -13,6 +13,7 @@ addressing.
 import dataclasses
 import functools
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import jax
@@ -39,6 +40,7 @@ from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact
 from safetensors.numpy import load_file
 
 from dew.batch import VALIDITY_FIELD
+from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.nn.inputs import ModelInputs
@@ -92,6 +94,94 @@ def test_trainer_update_exports_and_reloads_the_complete_model(source, tmp_path)
     assert reloaded.processor is not None
     assert loaded.processor is not None
     assert reloaded.processor.decode(inputs.tokens) == loaded.processor.decode(inputs.tokens)
+
+
+@attending("reference")
+def test_a_multimodal_run_whose_search_climbed_its_decoder_resumes_and_at_no_other_computation(
+        source, tmp_path, monkeypatch):
+    """A multimodal run whose devices hold its step only with its decoder's layers recomputed, which its fit
+    search climbs to, resumes from its own checkpoint: the resume read the decoder's remat, a field of its
+    wrapper's `language_model`, as another computation and refused every such run (row 21096). A decoder
+    computing otherwise, its norms' epsilon another, is still refused. The run's config and an average of
+    runs compare the two alike, by their records and by their fields."""
+    from affine_run import Replaying
+    from test_plan import LIMIT, free
+
+    from dew._computing import computing_differences
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    loaded, inputs = source
+    rows = 2 * jax.device_count()
+    batch = {"text": inputs.take_rows(jnp.arange(rows) % 2)}
+    data = Loader(lambda partition: Replaying(lambda position: batch), None, None, rows)
+
+    def run(name: str, model, steps: int, room: int = LIMIT, **resuming):
+        free(monkeypatch, room)
+        objective = LMObjective(loaded.with_model(model, key=0), inputs.tokens.shape[1] - 1,
+                                ema_decay=None, pad_id=0)
+        trainer = Trainer(objective, optax.sgd(LEARNING_RATE), key=jax.random.key(3), mesh=MeshSpec(),
+                          split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)),
+                          checkpoints=Checkpoints(str(tmp_path / name)))
+        return trainer.fit(data, steps=steps, checkpoint_every=1, **resuming), trainer.plan
+
+    recomputing = loaded.model.with_remat(REMAT_POLICIES["full"])
+    another = loaded.model.clone(language_model=loaded.model.language_model.clone(norm_eps=1e-3))
+    whole, least = (LIMIT - run(name, model, 1)[1]["probes"][0]["headroom"]
+                    for name, model in (("whole", loaded.model), ("least", recomputing)))
+    assert least < whole
+    _, plan = run("climbed", loaded.model, 1, (least + whole) // 2)
+    assert not plan["probes"][0]["fits"] and plan["remat"] is not None, plan
+    with pytest.raises(ValueError):
+        run("climbed", another, 2, resume="require")
+    assert int(run("climbed", loaded.model, 2, resume="require")[0].step) == 2
+    saved = ModelConfig.from_model(recomputing)
+    for model, differing in ((loaded.model, set()), (another, {"language_model"})):
+        held = ModelConfig.from_model(model)
+        for ours, theirs in ((saved.arguments, held.arguments), (saved.field_records, held.field_records)):
+            assert computing_differences(held.member, ours, theirs).keys() == differing
+
+
+_MADE: list[str] = []
+"""Each default of `_Labelled` made (`_made_labels`)."""
+
+
+def _made_labels() -> dict[str, str]:
+    """`_Labelled.labels`' default, its making counted."""
+    _MADE.append("labels")
+    return {}
+
+
+class _Named[V](dict[str, V]):
+    """A mapping class generic in its entries alone, its keys its base's."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Labelled:
+    """A model's settings holding mappings its fields declare as data, by a generic, a bare class, a union
+    with one or a class of its own generic in its entries alone, one whose default `_MADE` counts, and a field
+    marked with an array (a dataclass field's metadata holds any value)."""
+
+    labels: Mapping[str, str] = dataclasses.field(default_factory=_made_labels)
+    names: dict = dataclasses.field(default_factory=dict)
+    tags: dict | str = ""
+    widths: _Named[int] = dataclasses.field(default_factory=_Named)
+    width: int = dataclasses.field(default=2, metadata={"coordinates": np.array([0, 1])})
+
+
+def test_two_models_compare_a_mapping_their_field_declares_data_as_data_and_make_no_default():
+    """Two models' fields compare as their fields declare them (`registry.record_read`): a mapping a field
+    declares as data, naming a class as a label may (`{"class": "positive"}`), is that data, compared whole
+    and never imported as a class (row 21109), and no field's default is made to compare them (row 21111)."""
+    from dew._computing import computing_differences
+
+    _MADE.clear()
+    ours = {"labels": {"class": "positive"}, "names": {"class": "positive"}, "tags": {"class": "positive"},
+            "widths": {"width": 4}, "width": 2}
+    assert computing_differences(_Labelled, ours, dict(ours)) == {}
+    for name in ("labels", "names", "tags"):
+        assert computing_differences(_Labelled, ours, {**ours, name: {"class": "negative"}}).keys() == {name}
+    assert computing_differences(_Labelled, ours, {**ours, "widths": {"width": 8}}).keys() == {"widths"}
+    assert _MADE == []
 
 
 def _logits(model):

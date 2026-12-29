@@ -89,8 +89,7 @@ def _chain_cells() -> list[Cell]:
 
 
 def _encode_cells() -> tuple[Cell, ...]:
-    """The quantize epilogue's FP8 encodes: `bits.encode_form`'s PTX inline (`inline_forms.registers`),
-    which the interpreter runs as the form's evaluation instead (algebra.md §7.3, row 14105)."""
+    """The quantize epilogue's codes, a native launch's bytes against its quantizer's (row 14105)."""
     return (
         Cell("an NVFP4 launch writes its quantizer's bytes, div.rn.f32 holding them",
              gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes,

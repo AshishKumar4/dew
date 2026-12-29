@@ -21,6 +21,7 @@ import optax
 import process_support
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.sharding import NamedSharding
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
@@ -747,10 +748,55 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
 
 
 class _NoopDeviceStep(DeviceStep):
-    """Module-scope `DeviceStep` so `Stepping.step_key` stays keyable for pre-trace AOT admission."""
+    """Module-scope `DeviceStep` so `Stepping.step_key` stays keyable for pre-trace AOT admission, telling
+    JAX's monitoring of each trace (`STEP_TRACED`)."""
 
     def __call__(self, batch):
+        jax.monitoring.record_event(STEP_TRACED)
         return {**batch, "text": batch["text"]}
+
+
+STEP_TRACED = "/dew/tests/device_step_traced"
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them():
+    """A step split in two over two FSDP devices whose data steps run on the device, its parts made once by a
+    companion program (`prepare`). Lowered for a GPU, the companion states where each part lies and the step
+    takes its part there (row 21056: neither said, so each compiler laid them for itself), by the one lowering
+    that then compiles (row 21092: it was traced and lowered again); compiled here, the two run one after the
+    other."""
+    from dew.training._candidates import lowered_for
+
+    events: list[str] = []
+
+    def heard(event: str, **_) -> None:
+        events.append(event)
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+    trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                      key=jax.random.key(0), split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    trainer.phase_passes.read(((_NoopDeviceStep(),),))
+    batch, state = {"text": np.ones((4, 8), np.int32)}, trainer.place()[0]
+    jax.monitoring.register_event_listener(heard)
+    try:
+        programs = dict(lowered_for(trainer._stepping(), trainer.objective, state, batch, "sm100",
+                                    narrow=True)[0])
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
+    # Once to read a part's shapes, once for the companion's one lowering.
+    assert events.count(STEP_TRACED) == 2
+    step, prepare = (programs[name]._lowering.compile_args for name in ("step", "prepare"))
+    parts, _ = programs["prepare"].out_tree.unflatten(prepare["out_shardings"])
+    # A program's lowering drops the arguments it reads none of.
+    taken = dict(zip(sorted(step["kept_var_idx"]), step["in_shardings"], strict=True))
+    arguments, _ = programs["step"].in_tree.unflatten(range(programs["step"].in_tree.num_leaves))
+    reads = {name: taken[at] for name, at in arguments[3].items() if at in taken}
+    assert "text" in reads and all(isinstance(placed, NamedSharding) for placed in reads.values()), reads
+    for part in parts:
+        assert reads == {name: part[name] for name in reads}, (reads, part)
+    stepped, *_ = trainer.compile(state, batch)(state, batch)
+    assert int(stepped.step) == 1
 
 
 def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
@@ -957,18 +1003,18 @@ def _check_prepare_code_pretrace_and_streaming(
     streamed host-master `split` preparation."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.kernels import generation
-    from dew.telemetry.instrumentation import StepFlops
+    from dew.telemetry.instrumentation import StepFlops, roofline
     from dew.training import (
         Layout,
         Trainer,
         TrainerAdvanced,
         compiler as compiler_mod,
         memory as memory_mod,
-        planning as planning_mod,
         streaming as streaming_mod,
     )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
+    from dew.training.repricing import update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -994,12 +1040,15 @@ def _check_prepare_code_pretrace_and_streaming(
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     prep_lowered = planned.prepare.lowered
     assert planned.candidate.program is not None and prep_lowered is not None
+    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`).
+    cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered, commit=None)
+    step, prep = (roofline(lowered, h100, planned.candidate.share)
+                  for lowered in (planned.candidate.program, prep_lowered))
+    assert step is not None and prep is not None and prep > 0
+    assert update_seconds(cand_with_prep, 2, h100) == 2 * step + prep
+    unprepared = dataclasses.replace(cand_with_prep, prepare=None)
+    assert update_seconds(unprepared, 2, h100) == 2 * step
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(planning_mod, "roofline",
-                   lambda lowered, _t, _s: 0.25 if lowered is prep_lowered else 1.0)
-        cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered)
-        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == 3.25
-        assert planning_mod.update_seconds(dataclasses.replace(cand_with_prep, prepare=None), 2, h100) == 3.0
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
                    else StepFlops(100.0, 100.0))
@@ -1133,6 +1182,20 @@ def _check_pretrace_resource_refusal_and_restore(
         alias_bytes=0, temp_bytes=0, code_bytes=0, links={"tensor": artifact_link},
         target=tp_target, plan=tp_base.plan,
         built=BuildTarget.of(tp_devices), pretrace_key=tp_key, copies=())
+
+    def recorded(trainer) -> list:
+        """The link figures the run's checkpoint records, which a resume traces with."""
+        return [*trainer._compiler.checkpoint_rung().get("links", {}).values()]
+
+    # Taken, the artifact's link is the run's: its resume compiles the program the run stepped (row 20804).
+    taking = fine_tune(tp_cpu_mesh, dtype="float32", ahead=tp_ahead, links={"tensor": live_link})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, devices: tp_base.executable)
+        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+        taking.fit(batch, steps=1, log_every=1)
+    assert taking.executable is tp_base.executable
+    assert recorded(taking) == [artifact_link.bytes_per_second]
+
     comm_trainer = fine_tune(tp_cpu_mesh, dtype="float32", ahead=tp_ahead, links={"tensor": live_link})
     load_attempts, taken_attempts = 0, 0
 
@@ -1154,6 +1217,7 @@ def _check_pretrace_resource_refusal_and_restore(
     assert load_attempts == 1 and taken_attempts == 0, (load_attempts, taken_attempts)
     assert comm_trainer._compiler.ahead is None and comm_trainer._compiled is not None
     assert comm_trainer._compiled.links["tensor"].bytes_per_second == live_link.bytes_per_second
+    assert recorded(comm_trainer) == [live_link.bytes_per_second]
 
     from types import SimpleNamespace
 
@@ -2216,7 +2280,8 @@ def _cpu_fit(path, count, *, build):
 @pytest.mark.mesh(devices=2)
 def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists_first(monkeypatch, tmp_path):
     """Verify target selection and run a file with the persistent cache disabled in another process."""
-    from dew._cache import uncached
+    from cold_compiles import uncached
+
     from dew.training.ahead import AheadPrograms, BuildTarget, Executable
 
     host = jax.devices("cpu")

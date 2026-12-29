@@ -79,14 +79,15 @@ SUMMED = quantized.Form(targets.Multiprocessor().warp_threads, transposed=True, 
 @dataclasses.dataclass(frozen=True, eq=False)
 class StoredLaunch:
     """A projection's launch storing its consumer as `EPILOGUE`'s requirements of it read it, each fact asked
-    as a requirement reaches it: the output's `columns` and the rows' `dtype`; whether the norm reads the
-    supplied total (`consumed`); the refusal the products' selection gives the launch (`launch`, None where
-    Rime's GEMM takes it); and whether the plain projection is Rime's launch too (`plain_on_rime`), which
-    weighs the two alike."""
+    as a requirement reaches it: the output's `columns` and the rows' `dtype`; the refusals the norm's
+    selection gives the supplied total (`consumer`, None where its launch reads it) and the products' gives
+    the launch (`launch`, None where Rime's GEMM takes it), another op's named kernel refused among them,
+    returned and never raised; and whether the plain projection is Rime's launch too (`plain_on_rime`),
+    which weighs the two alike."""
 
     columns: int
     dtype: jnp.dtype
-    consumed: Callable[[], bool]
+    consumer: Callable[[], Refusal | None]
     launch: Callable[[], Refusal | None]
     plain_on_rime: Callable[[], bool]
 
@@ -111,10 +112,9 @@ class StoredConsumer:
 
 def _of_launch(requirement: Requirement[StoredLaunch]) -> Requirement[StoredConsumer]:
     """`requirement` of a consumer's planned launch (`StoredConsumer.planned`), which one planning none
-    meets, as a product named portable does."""
+    meets."""
     return analysed(requirement.code,
-                    lambda case: (None if case.planned is None or grouped_matmul.names_portable()
-                                  else requirement.analysis(case.planned)),
+                    lambda case: None if case.planned is None else requirement.analysis(case.planned),
                     requirement.row, requirement.kind)
 
 
@@ -125,9 +125,9 @@ LAUNCH_SUPPORTS: tuple[Requirement[StoredLaunch], ...] = (
     Requirement('dtype', lambda launch: launch.dtype.itemsize <= 2,
                 lambda launch: f"{launch.dtype} rows are wider than the summed epilogue's 16-bit products",
                 INHERENT),
-    Requirement('consumer', lambda launch: launch.consumed(),
-                "the norm after the projection reads no supplied sum of squares", INHERENT),
-    analysed('launch', lambda launch: launch.launch(), INHERENT),
+    analysed('consumer', lambda launch: launch.consumer(), INHERENT),
+    # A product named portable plans no launch (`stage`); what the output and the norm refuse, they do still.
+    analysed('launch', lambda launch: None if grouped_matmul.names_portable() else launch.launch(), INHERENT),
     Requirement('comparable', lambda launch: launch.plain_on_rime(),
                 "the plain projection runs another launch, so storing the consumer is not weighed alike",
                 INHERENT, kind='measured'),

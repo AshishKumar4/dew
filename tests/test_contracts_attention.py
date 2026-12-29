@@ -585,8 +585,7 @@ def _gated_attention(implementation, cos, sin, **options):
     from dew.nn.rope import rotation_prologue
 
     def call(query, key, value, gate, query_weight, key_weight):
-        _, tokens, _, width = query.shape
-        rotate = functools.partial(rotation_prologue, cos, sin, width, tokens,
+        rotate = functools.partial(rotation_prologue, cos, sin, query.shape[1],
                                    norm=RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False))
         return attention.scaled_dot_product_attention(
             query, key, value, implementation=implementation, causal=True,
@@ -1014,10 +1013,10 @@ def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_i
 
     def routed(implementation):
         def call(query, key, value, weight):
-            rotated = rotation_prologue(*angles, width, tokens, norm=norm, weight=weight)
+            rotated = rotation_prologue(*angles, tokens, norm=norm, weight=weight)
             q, k = {"key": (None, rotated), "another": (Hook(_doubled), None)}.get(sites, (rotated, None))
             if mixed:
-                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, width, tokens,
+                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, tokens,
                                       span="trailing" if sites == "spans" else "leading")
             return attention.scaled_dot_product_attention(query, key, value, implementation=implementation,
                                                            causal=True, query_prologue=q, key_prologue=k)
@@ -1059,7 +1058,7 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
     weight = {"weightless": None, "offset": (scale - 1).astype(jnp.bfloat16),
               "master": scale}.get(case, scale.astype(jnp.bfloat16))
     scaling = {"scale": 0.5, "after": 1.5} if changed else {}
-    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight, **scaling)
+    hook = rotation_prologue(cos, sin, tokens, norm=norm, weight=weight, **scaling)
     launched = rime_prologues(hook, hook if changed else NO_HOOK, query, key)
     taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
     sides = [side.value for side in hook.sides]

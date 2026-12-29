@@ -1313,6 +1313,18 @@ class KeepsOnHost(Protocol):
     def keeps_on_host(self) -> bool: ...
 
 
+@runtime_checkable
+class DerivesServedTables(Protocol):
+    """A model whose serving reads tables of its weights alone (a block drafter's readout folded by its head,
+    `dew.nn.block_draft.MARKOV_FOLDED`), which a server derives once a snapshot of the weights it serves, at
+    its start and within a reload's agreement, and hands every call beside them (`dew.inference.serving`)."""
+
+    def served_tables(self) -> Callable[[VariableDict], VariableDict] | None:
+        """The function of its weights that derives the tables, read of the model's structure alone, so a
+        server makes none where it returns None; None where the model reads none."""
+        ...
+
+
 @dataclasses.dataclass(frozen=True)
 class ProjectionGroup:
     """Projections under `path` in `params` that read one input: `members`,

@@ -100,13 +100,12 @@ def _program_units(text: str, *, split_rows: bool, split_cols: bool) -> tuple[in
 
 
 def _declared_local(hook) -> bool:
-    """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
-    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`, and `BlockCodec`)."""
+    """Whether `hook`'s maker declares each row and column of its result its own (`ColumnLocal.rows_local`:
+    Dew's gated products, `activations.gated_hook`)."""
     from .hooks import ColumnLocal
-    from .quantized import BlockCodec
 
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return isinstance(source, (ColumnLocal, BlockCodec)) and source.rows_local
+    return isinstance(source, ColumnLocal) and source.rows_local
 
 
 def local_hook(
@@ -122,7 +121,7 @@ def local_hook(
     split_cols: bool = False,
 ) -> tuple[Callable, int, int] | None:
     """Prove shard locality on the hook's whole logical `shape`, returning `(shard_hook, row_unit, col_unit)`
-    or None if the hook cannot run independently per shard. Declared local hooks (`ColumnLocal`/`BlockCodec`)
+    or None if the hook cannot run independently per shard. Declared local hooks (`ColumnLocal`)
     and `QuantizedRows` with local activations keep their declared unit; any other hook translates once on
     the logical domain through `dew._rime.hooks.program` so whole-domain constants are baked in."""
     from dew._rime import hooks as rime_hooks

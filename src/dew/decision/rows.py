@@ -15,7 +15,7 @@ import numpy as np
 from dew._records import ADDED, integer, record
 from dew.batch import DOCUMENTS_FIELD, Batch
 from dew.data.forked_rows import window_forks
-from dew.data.pipeline import DOCUMENT_ID, Pack, Rejected, composed, cut_counts
+from dew.data.pipeline import DOCUMENT_ID, LAID_DOCUMENTS, Pack, Rejected, composed, cut_counts
 from dew.data.text import Tokenizer
 from dew.decision.data import Example, GroupedExamples, grouped_by
 from dew.decision.head import Head
@@ -981,7 +981,7 @@ class PackedRows(pygrain.MapTransform):
         moved = _row_starts(along, owners)
         options = np.asarray(element["options"])
         laid = {name: element[name] for name in ("tokens", *_along_fields(element))} | {
-            "segments": segments,
+            LAID_DOCUMENTS: segments,
             "positions": element.get("positions", positions),
             "question_rows": owners.astype(np.int32),
             "spans": element["spans"] + moved[:, None],

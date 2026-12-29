@@ -1,14 +1,13 @@
-"""The generator (docs/design/algebra.md §6.11): each declared stable form (`StableForm`) traced at each of
-its cases, saturated with every rule set dev time runs (`error.term_sets`), its candidates measured
-against its float64 truth on its cases' draws (check 1, `dew.parity.judge`) and the cheapest its policy
-admits chosen (`tools.algebra.error.choose`, §1.5) under each policy, priced for each target; the choices
-written as ordinary Python into Dew's derived tables, a module a declaring module (`dew.nn.derived.<module>`,
-`printed.source`). The generated module uses only `dew.nn.derived._generated` for case dispatch, not the
-registry, rules or extractor. Its header names the declarations, rule sets, receipts and Rime algebra version.
-`python -m tools.algebra.generate [--check]`; `--check` regenerates in memory, or reads the texts a process
-kept for the same inputs (the generator's code and the code it can import, the libraries' releases, the
-backend: `_kept`), and fails where a written module differs, which tests/test_algebra_generate.py runs on
-every train.
+"""The generator (docs/design/algebra.md §6.11): each declared derivative (`TangentForm`) traced at each of
+its cases, saturated with every rule set dev time runs (`error.term_sets`), its candidates measured against
+its float64 truth on its cases' draws (check 1, `dew.parity.judge`) and the cheapest its policy admits chosen
+(`tools.algebra.error.select`, §1.5) under each policy, priced for each target; the choices written as
+ordinary Python into Dew's derived table (`dew.nn.derived.tangent_cases`, `printed.formed`). The generated
+module uses only `dew.nn.derived._generated` for case dispatch, not the registry, rules or extractor. Its
+header names the declarations, rule sets and receipts. `python -m tools.algebra.generate [--check]`;
+`--check` regenerates in memory, or reads the text a process kept for the same inputs (the generator's code
+and the code it can import, the libraries' releases, the backend: `_kept`), and fails where the written
+module differs, which tests/test_algebra_generate.py runs on every train.
 
 A declaration's choice is the platform's that measures it: the draws are seeded and fixed, so generation is
 deterministic on one platform, and the module records the platform it was measured on."""
@@ -23,28 +22,24 @@ import difflib
 import functools
 import importlib
 import importlib.metadata
-import importlib.util
 import itertools
 import logging
 import sys
-from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from types import ModuleType
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache, parity
 from dew.nn import programs
 from dew.nn.derived import _generated
-from dew.nn.derived._generated import case_of
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
 from dew.nn.precision import EXACT_FLOAT32, configured_precision
-from tools.algebra import _component_sharing, error, printed, unit_norm
+from tools.algebra import error, printed, unit_norm
 
 _log = logging.getLogger(__name__)
 
@@ -52,14 +47,8 @@ POLICIES = ("default", "accurate")
 """The precision policies a declaration is generated for (§1.5): under default numerics a candidate is
 admitted against the form as written, under the accurate numerics against every other candidate."""
 
-TESTS = "tests/test_algebra_generate.py"
-"""The suite every generated module is held by: its forms on par with their declarations (check 1) and the
-written module what generation writes (`--check`)."""
-
-DECLARING = ("tools.algebra.acceptance", "tools.algebra.format_cases", "tools.algebra.tangent_cases",
-             "tools.algebra.guidance_cases")
-"""Modules that declare generated functions, imported before generation reads `DECLARATIONS`, in the order
-generation walks them (`_generated_now`): their shared helpers are numbered in it."""
+DECLARING = "tools.algebra.tangent_cases"
+"""The module that declares the derived tangents, imported before generation reads `DECLARATIONS`."""
 
 
 type Draw = Callable[[int, tuple[jax.ShapeDtypeStruct, ...]], tuple]
@@ -87,24 +76,6 @@ class Cases:
         family (each judged whatever its label, none in place of another)."""
         return (("drawn", self.draw), *self.families.items())
 
-
-@dataclasses.dataclass(frozen=True)
-class StableForm:
-    """A numeric function of Dew's own: its math as written (the form as written and, at float64, the
-    truth) and the cases it is generated at."""
-
-    function: Callable
-    cases: Cases
-
-
-@dataclasses.dataclass(frozen=True)
-class ComponentForm:
-    """A flat template or surrogate component. The surrounding wrapper, static arguments and initializer
-    stay with their owner. A separate fixture is required for each bound static form."""
-
-    function: Callable
-    truth: Callable
-    cases: Cases
 
 LAYOUTS = ("elementwise", "rows")
 """The layouts a derived tangent's form is generated in (`TangentForm.layout`), as a call maps it over its
@@ -157,252 +128,30 @@ class TangentForm:
                                  f"so its form reads each from its operands: {operands}")
 
 
-def normal_operands(seed: int, operands: tuple[jax.ShapeDtypeStruct, ...]) -> tuple[np.ndarray, ...]:
-    """A case's draw of standard normal operands, each at its shape and dtype: a component's ordinary
-    family."""
-    rng = np.random.default_rng(seed)
-    return tuple(np.asarray(rng.standard_normal(a.shape), dtype=a.dtype) for a in operands)
+DECLARATIONS: dict[str, TangentForm] = {}
+"""The derived tangents by their declaring module and name (`declare`), in the order they are declared: each
+is generated over those before it (`_bootstrap`), a logistic's after the exponential its forward reads."""
 
 
-def float32_cases(*shapes: tuple[tuple[int, ...], ...]) -> Cases:
-    """A component's float32 cases, operands at each of `shapes`' cells drawn normal (`normal_operands`) over
-    eight seeds under default numerics."""
-    return Cases(tuple(tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in cell) for cell in shapes),
-                 normal_operands, seeds=8, policies=("default",))
-
-
-_Tree = tuple[jax.tree_util.PyTreeDef]
-
-
-@dataclasses.dataclass(frozen=True)
-class SurrogateCase:
-    """One static argument tuple's flat value and tangent bodies, the latter keyed by inactive slots."""
-
-    name: str
-    forward: ComponentForm
-    tangents: Mapping[tuple[int, ...], ComponentForm]
-    output_tree: _Tree
-    input_tree: _Tree | None = None
-
-    def restore(self, flat):
-        leaves = flat if isinstance(flat, tuple) else (flat,)
-        return jax.tree.unflatten(self.output_tree[0], leaves)
-
-    def tangent_name(self, inactive: tuple[int, ...]) -> str:
-        suffix = "_zero_" + "_".join(map(str, inactive)) if inactive else ""
-        return self.name + "_tangent" + suffix
-
-
-@dataclasses.dataclass(frozen=True)
-class SurrogateBodies:
-    """A written surrogate and its opt-in checked body cases. Production keeps using the written rule."""
-
-    forward: Callable
-    tangent: Callable
-    nondiff_argnums: tuple[int, ...]
-    symbolic_zeros: bool
-    cases: tuple[tuple[tuple, SurrogateCase], ...]
-    """Each case beside its static arguments, as pairs: a mapping would join `0.0` and `-0.0`, or `True` and
-    `1`, before `_exact_key` reads them."""
-    _keyed: dict[Hashable, SurrogateCase] = dataclasses.field(init=False, repr=False, compare=False)
-    """Each case by its static arguments' exact key (`_exact_key`)."""
-
-    def __post_init__(self):
-        # Checked whole before any registration (`declared`): one exact static key a case, hashable, and a
-        # name of its own for each body, so no case is registered half or over another.
-        keyed: dict[Hashable, SurrogateCase] = {}
-        for fixed, case in self.cases:
-            key = _exact_key(fixed)
-            if key is None:
-                raise ValueError(f"surrogate case {case.name}: static arguments {fixed!r} are unhashable")
-            if key in keyed:
-                raise ValueError(f"surrogate cases {keyed[key].name} and {case.name}: one key, {fixed!r}")
-            keyed[key] = case
-        names = [name for name, _ in self._bodies()]
-        if len(set(names)) != len(names):
-            raise ValueError(f"surrogate cases share a body's name: {sorted(names)}")
-        object.__setattr__(self, "_keyed", keyed)
-
-    def _bodies(self) -> list[tuple[str, ComponentForm]]:
-        """Each case's forward and tangent bodies by their names: what is checked, registered and held to a
-        generated module alike."""
-        return [(name, form) for _, case in self.cases
-                for name, form in ((case.name, case.forward),
-                                   *((case.tangent_name(inactive), tangent)
-                                     for inactive, tangent in case.tangents.items()))]
-
-    def declared(self, module: str, *,
-                 registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None
-                 ) -> SurrogateBodies:
-        """Register each case's forward and tangent bodies, each under its own name (`declare`, in
-        `registry`, `DECLARATIONS` where none is given): every name checked free (or already this body's)
-        before any is registered, so a collision leaves the registry as it was."""
-        bodies = self._bodies()
-        for name, form in bodies:
-            _free(f"{module}.{name}", form, registry)
-        for name, form in bodies:
-            declare(module, name, form, registry=registry)
-        return self
-
-    def _case(self, fixed: tuple) -> SurrogateCase | None:
-        # Static arguments of no exact key (an unhashable one) match no declared case: the written body runs.
-        key = _exact_key(fixed)
-        return None if key is None else self._keyed.get(key)
-
-    def _held_by(self, emitted: ModuleType) -> None:
-        """Refuse a generated module whose tables are not this declaration's: each body's table holds
-        exactly its declared policies, targets and cases, so a call's one lookup finds a declared case's form
-        and nothing else (a stale module: generate it again)."""
-        for name, form in self._bodies():
-            declared = {(policy, target, case_of(operands)) for operands in form.cases.operands
-                        for policy in form.cases.policies for target in form.cases.targets}
-            if set(_generated.table(emitted, name).cases) != declared:
-                raise ValueError(f"the generated table of {name} is not its declaration's: run `python -m "
-                                 "tools.algebra.generate`")
-
-    def assembled(self, emitted: ModuleType, *, policy: str = "default", target: str = "sm90"):
-        """Opt into the generated module `emitted`'s cases, using the original surrogate rule's argument and
-        value dependency: `emitted` held to the declaration once (`_held_by`), a call whose case its table
-        holds (`_generated.found`, one lookup) runs that form, any other the written rule."""
-        from jax.custom_derivatives import SymbolicZero
-
-        from dew.nn.derivatives import contracted, surrogate
-
-        self._held_by(emitted)
-        fixed_at = sorted(self.nondiff_argnums)
-
-        @functools.wraps(self.forward)
-        def forward(*values):
-            fixed = tuple(values[index] for index in fixed_at)
-            case = self._case(fixed)
-            dynamic = tuple(value for index, value in enumerate(values) if index not in fixed_at)
-            if (case is not None and (flat := _case_leaves(case, dynamic)) is not None
-                    and (form := _generated.found(_generated.table(emitted, case.name), flat, policy,
-                                                  target)) is not None):
-                return case.restore(form(*flat))
-            return self.forward(*values)
-
-        def tangent(*values):
-            *fixed, primals, directions, value = values
-            case = self._case(tuple(fixed))
-            leaves = jax.tree.leaves(directions, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
-            inactive = tuple(i for i, leaf in enumerate(leaves) if isinstance(leaf, SymbolicZero))
-            if case is None or jax.tree.structure(value) != case.output_tree[0]:
-                return self.tangent(*values)
-            component = case.tangents.get(inactive)
-            if component is not None and (flat := _case_leaves(case, primals)) is not None:
-                active = tuple(leaf for leaf in leaves if not isinstance(leaf, SymbolicZero))
-                operands = (*flat, *active, *jax.tree.leaves(value))
-                name = case.tangent_name(inactive)
-                if (form := _generated.found(_generated.table(emitted, name), operands, policy,
-                                             target)) is not None:
-                    return case.restore(form(*operands))
-            return self.tangent(*values)
-
-        return contracted("test_generated_rounded_bodies_keep_the_written_surrogate_law")(
-            surrogate(forward, tangent, nondiff_argnums=self.nondiff_argnums,
-                      symbolic_zeros=self.symbolic_zeros))
-
-
-_BITS = (float, complex, np.float16, np.float32, np.float64, np.complex64, np.complex128,
-         np.dtype(jnp.bfloat16).type)
-"""The number types `_exact_key` reads by their bytes: these exactly (by identity, never by a type's hash), a
-subclass keeping its own equality."""
-_PADDED = (np.longdouble, np.clongdouble)
-"""The number types whose bytes hold padding no value sets (x87's 80 bits in 16): read by each part's value
-bytes alone (`_value_bytes`)."""
-
-
-_LONG_BITS = (1 + np.finfo(np.longdouble).nexp + np.finfo(np.longdouble).nmant
-              + (np.finfo(np.longdouble).nmant == 63))
-"""The bits a long double's value sets: its sign, exponent and significand, x87's explicit integer bit among
-them (80 of x86's 128; every bit of a double or IEEE quad)."""
-
-
-def _value_bytes(part) -> bytes:
-    """A long double's bytes its value sets (`_LONG_BITS`, from the low end, as x86 lays them out), every
-    payload and sign among them, without the padding beyond, which no value sets."""
-    return np.asarray(part).tobytes()[:_LONG_BITS // 8]
-
-
-def _exact_key(value) -> Hashable | None:
-    """`value` as a surrogate's static arguments key it, two values one key only where they are one: a float
-    of `_BITS` by its type and bytes (`-0.0` no `0.0`, each NaN its own sign and payload), one of `_PADDED` by
-    its parts' value bytes, a plain tuple by its parts, any other hashable value by its type and itself
-    (its own equality: a callable by identity, a subclass by its own), each type by its identity
-    (`_cache.Same`). None where it is unhashable, which no declared case is."""
-    kind = type(value)
-    held = _cache.Same(kind)  # The type by identity: a metaclass's hash or equality is no part of the key.
-    if any(kind is number for number in _BITS):
-        return held, np.asarray(value).tobytes()
-    if any(kind is number for number in _PADDED):
-        parts = (value.real, value.imag) if kind is np.clongdouble else (value,)
-        return held, tuple(_value_bytes(part) for part in parts)
-    if kind is tuple:
-        parts = tuple(_exact_key(part) for part in value)
-        return None if None in parts else (held, parts)
-    try:
-        hash(value)
-    except TypeError:
-        _log.debug("a surrogate's unhashable static argument %s keys no case: its written body runs", kind)
-        return None
-    return held, value
-
-
-def _case_leaves(case: SurrogateCase, dynamic: tuple) -> tuple | None:
-    if case.input_tree is None:
-        return dynamic  # The array admission below rejects a nested value in a flat declaration.
-    leaves, tree = jax.tree.flatten(dynamic)
-    return tuple(leaves) if tree == case.input_tree[0] else None
-
-
-@dataclasses.dataclass(frozen=True)
-class Generated:
-    """A generated module: the declarations it holds, its path, the suite that holds it (`TESTS`) and the rule
-    sets it was saturated with."""
-
-    declarations: tuple[str, ...]
-    module: str
-    tests: str
-    rules: tuple[str, ...]
-
-
-DECLARATIONS: dict[str, StableForm | ComponentForm | TangentForm] = {}
-"""Generated functions by their declaring module and name (`declare`)."""
-
-
-def declare[Form: (StableForm, ComponentForm, TangentForm)](
-        module: str, name: str, form: Form, *,
-        registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None) -> Form:
-    """`form` registered under its declaring `module` and `name` in `registry` (`DECLARATIONS`, which
-    generation reads, where none is given), generated into Dew's derived tables (`dew.nn.derived.<module>`,
-    `_path`) as a function of that name; a name already declared another form refused, never overwritten."""
+def declare(module: str, name: str, form: TangentForm) -> TangentForm:
+    """`form` registered under its declaring `module` and `name`, generated into Dew's derived table as that
+    name's forms; a name already declared refused, never overwritten."""
     qualified = f"{module}.{name}"
-    _free(qualified, form, registry)
-    (DECLARATIONS if registry is None else registry)[qualified] = form
+    if DECLARATIONS.get(qualified, form) is not form:
+        raise ValueError(f"{qualified} is declared twice: each form needs a name of its own")
+    DECLARATIONS[qualified] = form
     return form
 
 
-def _free(qualified: str, form,
-          registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None) -> None:
-    """Refuse `qualified` where another form is declared under it in `registry` (`declare`)."""
-    held = (DECLARATIONS if registry is None else registry).get(qualified)
-    if held is not None and held is not form:
-        raise ValueError(f"{qualified} is declared twice: each form, and each surrogate case's static "
-                         "arguments and tangent activity, needs a name of its own")
-
-
-def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases,
-           label: str, *, truth: Callable | None = None) -> Callable[[Callable, Callable], bool]:
-    """The gate a candidate is admitted by (`error.choose`'s `admits`): whether it is as exact as a
-    reference from `function`'s float64 truth over each of the cases' draws of `operands` (`Cases.judged`:
-    the declaration's own and each adversarial family, judged apart; check 1, `dew.parity.judge`: a site
-    over or left unresolved admits none), each compiled through Dew's compile point
-    (`options.owned_program`). `truth` is the float64 truth where it is no `function` at
-    float64 (a derived tangent's, whose program is traced at its working dtypes)."""
+def admits(operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, label: str, *,
+           truth: Callable) -> Callable[[Callable, Callable], bool]:
+    """The gate a candidate is admitted by (`error.select`'s `admits`): whether it is as exact as a
+    reference from the float64 `truth` over each of the cases' draws of `operands` (`Cases.judged`: the
+    declaration's own and each adversarial family, judged apart; check 1, `dew.parity.judge`: a site over or
+    left unresolved admits none), each compiled through Dew's compile point (`options.owned_program`)."""
     from dew.nn.kernels import options
 
-    truth = options.owned_program(function if truth is None else truth)
+    truth = options.owned_program(truth)
     program = functools.cache(options.owned_program)
 
     def sample(drawn: Draw, seed: int):
@@ -425,21 +174,19 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     return admitted
 
 
-def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, *,
-             truth: Callable, primals: int | None = None,
+def in_range(operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, *, truth: Callable, primals: int,
              plain: Callable | None = None) -> Callable[..., bool]:
-    """Whether a candidate is finite wherever `truth` (float64) is, over every draw of every family of
-    `cases` at its seeds: a value not finite where the truth's is, a default kernel's P0
-    (docs/design/testing.md), refuses a candidate, the form as written with it (`error.choose`'s
-    `in_range`). A derived tangent's (`primals`, the count of its primals, its operands
-    `(*primals, *directions, *values)`) is held at its second order too, as JAX differentiates its rule:
-    along a second direction of its primals, its values moving as the candidate itself states
-    (`_second_order`), against its truth's own derivative. With `plain` (the plain formula, as the
-    every-order contract's `plain_fn`), a position where its own value is not finite is held by none. Asked
-    with `kept`, a value zero or subnormal where its truth is a normal number refuses a candidate on every
-    family, as the least normals' family refuses one an FTZ target flushes (`_flushed_away`): the accurate
-    numerics' float64 case, whose ratio of roundings check 1 does not judge (`_TangentCase.chosen`), never
-    takes a form rounding its whole tangent away (the logistic's `s (1 - s)` past 37)."""
+    """Whether a candidate over `(*primals, *directions, *values)` (`primals`, the count of its primals) is
+    finite wherever `truth` (float64) is, over every draw of every family of `cases` at its seeds: a value
+    not finite where the truth's is, a default kernel's P0 (docs/design/testing.md), refuses a candidate, the
+    form as written with it (`error.select`'s `in_range`). It is held at its second order too, as JAX
+    differentiates its rule: along a second direction of its primals, its values moving as the candidate
+    itself states (`_second_order`), against its truth's own derivative. With `plain` (the plain formula, as
+    the every-order contract's `plain_fn`), a position where its own value is not finite is held by none.
+    Asked with `kept`, a value zero or subnormal where its truth is a normal number refuses a candidate on
+    every family, as the least normals' family refuses one an FTZ target flushes (`_flushed_away`): the
+    accurate numerics' float64 case, whose ratio of roundings check 1 does not judge (`_TangentCase.chosen`),
+    never takes a form rounding its whole tangent away (the logistic's `s (1 - s)` past 37)."""
     from dew.nn.derived import tangents
     from dew.nn.kernels import options
 
@@ -464,15 +211,14 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                 true = true_of(*map(_widened, values))
             if label != LEAST_NORMAL:
                 base = None if plain_of is None else plain_of(*values)
-                if primals is not None:
-                    # The second direction at the first's magnitudes, its entries moved along each row.
-                    along = tuple(np.roll(np.asarray(value), 1, axis=-1)
-                                  for value in values[primals:2 * primals])
-                    if plain is not None:
-                        base = (base, _second_order(plain, values, along, primals))
-                    with jax.enable_x64(new_val=True):
-                        true = (true, _second_order(truth, tuple(map(_widened, values)),
-                                                    tuple(map(_widened, along)), primals, reads=False))
+                # The second direction at the first's magnitudes, its entries moved along each row.
+                along = tuple(np.roll(np.asarray(value), 1, axis=-1)
+                              for value in values[primals:2 * primals])
+                if plain is not None:
+                    base = (base, _second_order(plain, values, along, primals))
+                with jax.enable_x64(new_val=True):
+                    true = (true, _second_order(truth, tuple(map(_widened, values)),
+                                                tuple(map(_widened, along)), primals, reads=False))
         found = (values, along, base, true)
         if read:
             standing = True
@@ -487,8 +233,8 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
         # such call took much of the regeneration on a CI worker), and compiled as written
         # (`_as_written`): each operation rounds where op-by-op execution rounds it, so a product that
         # overflows before its sum is refused here as there, never contracted into a finite multiply-add.
-        second = (None if primals is None else options.owned_program(
-            _as_written(functools.partial(_second_order, candidate, primals=primals))))
+        second = options.owned_program(
+            _as_written(functools.partial(_second_order, candidate, primals=primals)))
         flushing = None
         for label, drawn in cases.judged():
             for seed in range(cases.seeds):
@@ -503,20 +249,18 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     if _flushed_away(mine, true):
                         return False
                     continue
-                first = mine = ours(*values)
-                if second is not None:
-                    mine = (mine, second(values, along))
-                if _escapes(mine, true, base) or (kept and _flushed_away(
-                        first, true if second is None else true[0])):
+                first = ours(*values)
+                if _escapes((first, second(values, along)), true, base) or (
+                        kept and _flushed_away(first, true[0])):
                     return False
         return True
     return held
 
 
 TANGENT_VARIANTS = 16
-"""A derived tangent's forms proposed a root (`error.choose`'s `variants`): its range filter reads more than
-a stable form's, one grouping of a product in range among others of one price (exact GELU's coefficient
-before its direction, row 15213)."""
+"""A derived tangent's forms proposed a root (`error.proposed`'s `variants`): its range filter reads one
+grouping of a product in range among others of one price (exact GELU's coefficient before its direction, row
+15213)."""
 
 LEAST_NORMAL = "directions near the least normal"
 """An elementwise derived tangent's range family (`in_range`) of normal directions one to a few times its
@@ -613,25 +357,20 @@ def _widened(value) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class _Chosen:
-    """One checked source body and its declared dispatch key and return convention."""
+    """One checked source body and its declared dispatch key."""
 
     name: str
     policy: str
     target: str
     case: int
     operands: tuple[jax.ShapeDtypeStruct, ...]
-    body: str | printed.Body = dataclasses.field(hash=False, compare=False)
-    single: bool = dataclasses.field(hash=False, compare=False)
-    """Whether the declaration returns one array (its form's one output), else a tuple of them."""
-    written: jcore.Jaxpr | None = dataclasses.field(default=None, hash=False, compare=False)
-    shaped: bool = dataclasses.field(default=True, hash=False, compare=False)
-    """Whether its table keys it by shapes and dtypes, else by dtypes alone (`_generated.Forms.shaped`)."""
-    ranked: bool = dataclasses.field(default=True, hash=False, compare=False)
-    """Whether a dtypes key holds its operands' ranks, else the form runs at every rank
+    body: printed.Body
+    ranked: bool = True
+    """Whether its key holds its operands' ranks, else the form runs at every rank
     (`_generated.Forms.ranked`)."""
 
 
-def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
+def _chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
     """A derived tangent's forms (`TangentForm`): at each case, its derivative (`tangents.derivative`) chosen
     by error and price from the float64 truth of the meaning's own derivative, every candidate finite wherever
     that truth is (`in_range`), and printed over its operands' own extents; one form a dtype signature, a
@@ -657,19 +396,15 @@ def _rank_free(qualified: str, found: Sequence[_Chosen]) -> list[_Chosen]:
     for chosen in found:
         group = chosen.policy, chosen.target, _generated.dtypes_of(chosen.operands, ranked=False)
         first = kept.setdefault(group, dataclasses.replace(chosen, ranked=False))
-        if _rendered_body(first.body) != _rendered_body(chosen.body):
+        if first.body.render("form") != chosen.body.render("form"):
             raise ValueError(f"{qualified}: its rows forms at {chosen.policy}, {chosen.target} differ by "
                              f"rank (cases {first.case} and {chosen.case}); one form runs every rank")
     return list(kept.values())
 
 
-def _rendered_body(body: str | printed.Body) -> str:
-    return body.render("form") if isinstance(body, printed.Body) else body
-
-
 def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatures: set,
                   made: dict) -> list[_Chosen]:
-    """One case of `_tangent_chosen`, its forms by policy and target (`_TangentCase`)."""
+    """One case of `_chosen`, its forms by policy and target (`_TangentCase`)."""
     held = _TangentCase.of(qualified, form, primals, made)
     if held.signature in signatures:
         raise ValueError(f"{qualified}: a second case of the dtype signature {held.signature}")
@@ -679,14 +414,10 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
         for policy in form.cases.policies:
             candidate, closed = held.chosen(policy, target, f"{qualified} ({policy}, {target}, {case})")
             made[held.key(policy)] = tangents_sliced(candidate.function, held.count)
-            # A body of bindings (`printed.formed`), a compensated one's sums kept as pairs, whose spans the
-            # module's other forms share factor into helpers (`_component_sharing`).
-            rows = form.layout == "rows"
-            text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True,
-                                     borrow_placement=True, rows=rows)
-            printed.held(printed.loaded(text.render("form"), "form"), closed)
-            found.append(_Chosen(held.name, policy, target, case, held.operands, text,
-                                 len(closed.jaxpr.outvars) == 1, shaped=False))
+            body, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True,
+                                     borrow_placement=True, rows=form.layout == "rows")
+            printed.held(printed.loaded(body.render("form"), "form"), closed)
+            found.append(_Chosen(held.name, policy, target, case, held.operands, body))
     return found
 
 
@@ -757,8 +488,8 @@ class _TangentCase:
             truth, cases,
             # Finite wherever the truth is; where no candidate is, excused where the meaning's own derivative
             # is not finite either (`TangentForm.excused`).
-            in_range(function, operands, edged, truth=truth, primals=len(primals)),
-            in_range(function, operands, edged, truth=truth, primals=len(primals), plain=function),
+            in_range(operands, edged, truth=truth, primals=len(primals)),
+            in_range(operands, edged, truth=truth, primals=len(primals), plain=function),
             (*operands, *tangent_types),
             dataclasses.replace(cases, operands=((*operands, *tangent_types),),
                                 draw=tangents.cotangents_drawn(cases.draw, len(tangent_types)),
@@ -769,10 +500,6 @@ class _TangentCase:
     @property
     def signature(self) -> tuple:
         return _generated.dtypes_of(self.operands)
-
-    @property
-    def single(self) -> bool:
-        return not isinstance(jax.eval_shape(self.function, *self.operands), tuple)
 
     def key(self, policy: str) -> tuple:
         from dew.nn.derived import tangents
@@ -807,7 +534,7 @@ class _TangentCase:
     def standing(self, policy: str, function: Callable):
         """`function` (of the tangents alone) standing in for the site at this case while a form is chosen,
         beside the forms chosen before it (`_provisional`)."""
-        return _provisional(self.name, self.single, {**self.made, self.key(policy): function})
+        return _provisional(self.name, {**self.made, self.key(policy): function})
 
     def transposable(self, candidate: Callable, policy: str, label: str) -> bool:
         """Whether JAX transposes `candidate` (`jax.linear_transpose`), its own form standing in for its site:
@@ -830,7 +557,7 @@ class _TangentCase:
         from dew import algebra
         from dew.nn.derived import tangents
 
-        checked = admits(self.both(self.whole), self.pulled, self.pulled_cases, label,
+        checked = admits(self.pulled, self.pulled_cases, label,
                          truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
         wide = any(jnp.dtype(operand.dtype) == jnp.float64 for operand in self.operands)
 
@@ -891,98 +618,14 @@ class _TangentCase:
         return [(self.count + index, 2 * len(self.primals) + index) for index in range(len(self.values))]
 
 
-def _chosen(qualified: str, form: StableForm | ComponentForm | TangentForm) -> list[_Chosen]:
-    """Stable forms are selected by error and price; components preserve the traced arithmetic."""
-    from dew import algebra
-
-    if isinstance(form, TangentForm):
-        return _tangent_chosen(qualified, form)
-    name = qualified.rsplit(".", 1)[1]
-    if isinstance(form, ComponentForm):
-        _check_cases(form.cases)
-    found = []
-    for target in form.cases.targets:
-        for case, operands in enumerate(form.cases.operands):
-            for policy in form.cases.policies:
-                label = f"{qualified} ({policy}, {target}, {case})"
-                written = None
-                if isinstance(form, ComponentForm):
-                    single, text, written = _component(form, operands, policy, target, label)
-                else:
-                    gate = admits(form.function, operands, form.cases, label)
-                    with _generating(policy, target):
-                        choice = error.choose(form.function, operands, accurate=policy == "accurate",
-                                              saturation=algebra.SATURATION, admits=gate)
-                        candidate = choice.chosen
-                        single = _single_result(jax.eval_shape(form.function, *operands))
-                        closed = jax.make_jaxpr(candidate.form or candidate.function)(*operands)
-                    text, _ = printed.source(closed, "form", compensated=candidate.compensated)
-                if found and found[0].single != single:
-                    raise ValueError(f"{label}: a declaration must keep its array or tuple result convention")
-                found.append(_Chosen(name, policy, target, case, operands, text, single, written))
-    return found
-
-
-def _check_cases(cases: Cases) -> None:
-    if any(arg.sharding is not None or arg.weak_type for operands in cases.operands for arg in operands):
-        raise printed.Unprintable("a flat component case must be unplaced and strongly typed")
-    for variants in (tuple(map(case_of, cases.operands)), cases.policies, cases.targets):
-        if len(set(variants)) != len(variants):
-            raise ValueError("a component has duplicate dispatch keys")
-
-
 @contextlib.contextmanager
 def _generating(policy: str, target: str) -> Iterator[None]:
-    """The context a declaration's case is traced and chosen in (`_chosen`), a stable form's and a
-    component's alike: priced for `target` (`_cache.ALGEBRA`'s), and the run's numerics `policy` names
-    (`generation.run_precision`: the accurate forms for "accurate", the fast ones for "default"), which a
-    declaration reading `generation.numerics()` traces by."""
+    """The context a declaration's case is traced and chosen in: priced for `target` (`_cache.ALGEBRA`'s),
+    under the run's numerics `policy` names (`generation.run_precision`: the accurate forms for "accurate",
+    the fast ones for "default"), which a declaration reading `generation.numerics()` traces by."""
     with (_cache.ALGEBRA(dataclasses.replace(_cache.ALGEBRA.value, target=target)),
           generation.run_precision(Numerics(forms="accurate" if policy == "accurate" else "fast"))):
         yield
-
-
-def _component(form: ComponentForm, operands, policy: str, target: str, label: str
-               ) -> tuple[bool, printed.Body, jcore.Jaxpr]:
-    with _generating(policy, target):
-        closed, shaped = jax.make_jaxpr(form.function, return_shape=True)(*operands)
-    if closed.effects:
-        raise printed.Unprintable(f"{label}: a component has effects")
-    for atom in (*closed.jaxpr.invars, *closed.jaxpr.outvars):
-        if not isinstance(aval := atom.aval, ShapedArray) or not aval.sharding.mesh.empty:
-            raise printed.Unprintable(f"{label}: a flat component cannot preserve placement")
-    flattened, _ = printed.formed(closed, borrow_shapes=True)
-    return _single_result(shaped), flattened, closed
-
-
-def _admit_components(module: str, chosen: Sequence[_Chosen], text: str) -> None:
-    if not any(found.written is not None for found in chosen):
-        return
-    emitted = printed.loaded_module(text, module)
-    for found in chosen:
-        if found.written is None:
-            continue
-        qualified = f"{module}.{found.name}"
-        form = DECLARATIONS[qualified]
-        assert isinstance(form, ComponentForm)
-        label = f"{qualified} ({found.policy}, {found.target}, {found.case})"
-        entry = emitted[found.name]
-        assert callable(entry)
-        candidate = functools.partial(entry, policy=found.policy, target=found.target)
-        reference = jcore.jaxpr_as_fun(found.written)
-        single = found.single
-
-        def written(*values, reference=reference, single=single):
-            output = reference(*values)
-            return output[0] if single else tuple(output)
-
-        def flat(*values, candidate=candidate, single=single):
-            value = candidate(*values)
-            return (value,) if single else value
-
-        printed.held(flat, found.written)
-        if not admits(form.truth, found.operands, form.cases, label)(candidate, written):
-            raise ValueError(f"{label}: the emitted entrypoint did not pass Check 1")
 
 
 @contextlib.contextmanager
@@ -995,9 +638,9 @@ def _bootstrapping() -> Iterator[None]:
         yield
 
 
-def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]):
+def _provisional(name: str, entries: Mapping[tuple, Callable]):
     """`entries` (each a form by its policy, target and dtype signature) as the derived tangent `name`'s forms
-    while a form of it is chosen (`_tangent_chosen`): a context (`tangents.overridden`)."""
+    while a form of it is chosen (`_chosen`): a context (`tangents.overridden`)."""
     from dew.nn.derived import tangents
 
     def flat(function: Callable) -> Callable:
@@ -1007,126 +650,35 @@ def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]):
         return flattened
 
     cases = {key: flat(function) for key, function in entries.items()}
-    return tangents.overridden({name: _generated.Forms(single=single, cases=cases, shaped=False)})
+    return tangents.overridden({name: _generated.Forms(cases)})
 
 
-def _bootstrap(module: str, chosen: Sequence[_Chosen], declared: Sequence[str]) -> None:
+def _bootstrap(chosen: Sequence[_Chosen]) -> None:
     """The derived tangents chosen so far, loaded from their generated module's text, standing in for the
     written module's within generation's scope (`_bootstrapping`), so a later declaration whose candidates
     differentiate an earlier one's site (a logistic's through Dew's accurate exponential) runs its generated
-    form, as a run of the written module does: each tangent is generated over those before it, in its
-    declaring module's order."""
+    form, as a run of the written module does."""
     from dew.nn.derived import tangents
 
-    emitted, factored = _emitted({module: chosen})
-    made = {one.name for one in chosen}
-    names = [qualified for qualified in declared if qualified.rsplit(".", 1)[1] in made]
-    _, text = _written(module, chosen, names, emitted[module], factored)
-    loaded = printed.loaded_module(text, f"{module}_derived")
+    loaded = printed.loaded_module(_written(chosen), f"{DECLARING}_derived")
     tables: dict[str, _generated.Forms] = {}
-    for name in made:
+    for name in {one.name for one in chosen}:
         if not isinstance(table := loaded[_generated.table_name(name)], _generated.Forms):
-            raise TypeError(f"{module}'s generated {name} holds no table of forms")
+            raise TypeError(f"the generated {name} holds no table of forms")
         tables[name] = table
     tangents.stand_in(tables)
 
 
-def _bodies(chosen: Sequence[_Chosen], numbered: collections.Counter[str], reserved: Collection[str]):
-    """A declaring module's distinct bodies, each by its private function's name, and each case's: a
-    declaration's `name` numbered by `numbered`, which counts each name's bodies across every module
-    generated together, so a name two modules declare (a `step` in two of them) names each one's apart
-    where the sharing pass reads them in one namespace (`_component_sharing.shared`), and no number naming a
-    declaration (`reserved`: a module's `step` and `_step_1`), whose function its module writes."""
-    active: dict[_Chosen, str] = {}
-    by_body: dict[tuple[str, str | printed.Body], str] = {}
-    bodies: dict[str, str | printed.Body] = {}
-    for found in chosen:
-        key = found.name, found.body
-        if key not in by_body:
-            while (function := f"_{found.name}_{numbered[found.name]}") in reserved:
-                numbered[found.name] += 1
-            numbered[found.name] += 1
-            by_body[key] = function
-            bodies[function] = found.body
-        active[found] = by_body[key]
-    return bodies, active
-
-
-SHARED = "dew.nn.derived.shared"
-"""The generated module of the component helpers every generated module shares (`_component_sharing`): one
-helper wherever a span recurs, in one declaring module or across several, so a module splits along its own
-seams without writing a helper twice."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Emitted:
-    """A declaring module's generated bodies (`_bodies`) once shared: each body it keeps, and each case a
-    shared helper's call alone answers, bound in its table (`_component_sharing.bound_call`)."""
-
-    bodies: dict[str, str | printed.Body]
-    named: dict[_Chosen, str]
-    bound: dict[_Chosen, printed.Call]
-
-
-def _emitted(by_module: Mapping[str, Sequence[_Chosen]]
-             ) -> tuple[dict[str, _Emitted], dict[str, printed.Body]]:
-    """Each module's bodies with the spans its components share with any other's factored into helpers
-    (`_component_sharing.shared`, over every sharing module at once), and those helpers. A module holding a
-    stable form's compensated text (a body of no bindings to share) keeps its bodies as they are."""
-    declared = sorted({found.name for chosen in by_module.values() for found in chosen})
+def _bodies(chosen: Sequence[_Chosen]) -> tuple[dict[str, printed.Body], dict[tuple[str, printed.Body], str]]:
+    """The distinct bodies of `chosen`, each by its private function's name (its declaration's, numbered), and
+    that name by its declaration and body."""
+    named: dict[tuple[str, printed.Body], str] = {}
     numbered: collections.Counter[str] = collections.Counter()
-    per = {module: _bodies(chosen, numbered, declared) for module, chosen in by_module.items()}
-    branches: dict[printed.Body, str] = {}
-    per = {module: ({name: _hoisted(body, branches) for name, body in bodies.items()}, named)
-           for module, (bodies, named) in per.items()}
-    sharing = [module for module, (bodies, _) in per.items()
-               if not any(isinstance(body, str) for body in bodies.values())]
-    # The branches shared too: two alike but for an extent (a form's at each width) one helper's calls.
-    hoisted = {name: body for body, name in branches.items()}
-    components = {**hoisted, **{name: body for module in sharing for name, body in per[module][0].items()
-                                if isinstance(body, printed.Body)}}
-    shared = _component_sharing.shared(components, reserved=declared) if components else {}
-    factored = {**{name: shared[name] for name in hoisted},
-                **{name: body for name, body in shared.items() if name not in components}}
-    made = {}
-    for module, (bodies, named) in per.items():
-        if module not in sharing:
-            made[module] = _Emitted(bodies, named, {})
-            continue
-        bound = {}
-        for found, name in named.items():
-            # A shape-general form's call binds no extent of its case (`_Chosen.shaped`).
-            call = None if not found.shaped else _component_sharing.bound_call(
-                shared[name], factored, tuple(arg.shape for arg in found.operands))
-            if call is not None:
-                bound[found] = call
-        needed = {name for found, name in named.items() if found not in bound}
-        made[module] = _Emitted({name: shared[name] for name in bodies if name in needed}, named, bound)
-    return made, factored
-
-
-def _hoisted(body: str | printed.Body, branches: dict[printed.Body, str]) -> str | printed.Body:
-    """`body` with each branch a switch of it chooses (`printed.Switch`) a shared helper's call, `branches`
-    naming each distinct branch once (`shared_branch_<n>`, its own switches hoisted first): the same range
-    rescue chosen in several forms (the SSD chunk's forward and pullback at each policy) printed once."""
-    return body if not isinstance(body, printed.Body) else _hoisted_body(body, branches)
-
-
-def _hoisted_body(body: printed.Body, branches: dict[printed.Body, str]) -> printed.Body:
-    """`_hoisted` of a printed body."""
-    def named(branch: printed.Body | None, label: str) -> tuple[str, None]:
-        if branch is None:
-            return label, None
-        return branches.setdefault(_hoisted_body(branch, branches), f"shared_branch_{len(branches)}"), None
-
-    def lifted(statement):
-        if not (isinstance(statement, printed.Binding) and isinstance(statement.value, printed.Switch)):
-            return statement
-        switch = statement.value
-        chosen = tuple(named(branch, label) for label, branch in switch.branches)
-        return dataclasses.replace(statement, value=dataclasses.replace(switch, branches=chosen))
-
-    return dataclasses.replace(body, statements=tuple(map(lifted, body.statements)))
+    for found in chosen:
+        if (found.name, found.body) not in named:
+            named[found.name, found.body] = f"_{found.name}_{numbered[found.name]}"
+            numbered[found.name] += 1
+    return {function: body for (_, body), function in named.items()}, named
 
 
 _MEASURED = (
@@ -1157,143 +709,45 @@ _RECEIPTS: Mapping[str, str] = {
         "sums, one fusion reading the streams once"
     ),
 }
-"""Each rule set's receipt (`error.term_sets`), as a generated module's header states it."""
+"""Each rule set's receipt (`error.term_sets`), as the generated module's header states it."""
 
 
-def _header(first: str, names: Sequence[str]) -> list[str]:
+def _header(chosen: Sequence[_Chosen]) -> list[str]:
     sets = error.term_sets()
-    lines = [f'"""Generated by `python -m tools.algebra.generate` {first}; do not edit.', ""]
-    if names:
-        lines.append(f"Declarations: {', '.join(names)}.")
-    lines += [f"Rule sets: {', '.join(sets)}.",
-              f"Measured on {jax.default_backend()}.",
-              "", "Receipts:"]
-    lines += [f"- {name}: {_RECEIPTS[name]}" for name in sets]
+    names = dict.fromkeys(f"{DECLARING}.{found.name}" for found in chosen)
+    lines = [f'"""Generated by `python -m tools.algebra.generate` from {DECLARING}; do not edit.', "",
+             f"Declarations: {', '.join(names)}.",
+             f"Rule sets: {', '.join(sets)}.",
+             f"Measured on {jax.default_backend()}.",
+             "", "Receipts:", *(f"- {name}: {_RECEIPTS[name]}" for name in sets)]
     return [*_flowed(lines), '"""', ""]
 
 
-def _rendered(sources: Mapping[str, str | printed.Body]) -> list[str]:
+def _written(chosen: Sequence[_Chosen]) -> str:
+    """The generated module's text: its header, each chosen form printed (`printed.formed`), and each
+    declaration's table (`_generated.Forms`), which picks its form by policy, target and its operands'
+    dtypes."""
+    bodies, named = _bodies(chosen)
     body: list[str] = []
-    for name, source in sources.items():
-        text = source.render(name) if isinstance(source, printed.Body) else source.replace(
-            "def form(", f"def {name}(", 1)
-        body += ["", "", *text.splitlines()]
-    return body
-
-
-def _helpers_written(factored: Mapping[str, printed.Body]) -> str:
-    """The shared helpers' module: its header and each helper printed."""
-    body = _rendered(factored)
-    return "\n".join([*_header("for every generated module's shared spans", ()),
-                      *printed.imports("\n".join(body)), *body]) + "\n"
-
-
-def _helper_reads(sources: Iterable[str | printed.Body | printed.Call],
-                  factored: Mapping[str, printed.Body]) -> list[str]:
-    """The shared helpers `sources` (bodies and bound table calls) call, read off their typed calls, in the
-    helpers' module's order. A body of printed text (a compensated form's) shares nothing."""
-    found: set[str] = set()
-
-    def visit(value) -> None:
-        if isinstance(value, printed.Switch):
-            found.update(label for label, branch in value.branches if branch is None and label in factored)
-            for part in (value.index, *value.operands):
-                visit(part)
-        elif isinstance(value, printed.Call):
-            if isinstance(value.callee, str) and value.callee in factored:
-                found.add(value.callee)
-            for part in (*value.operands, *(operand for _, operand in value.keywords)):
-                visit(part)
-        elif isinstance(value, printed.StaticTuple):
-            for part in value.values:
-                visit(part)
-
-    for source in sources:
-        if isinstance(source, printed.Body):
-            for statement in source.statements:
-                if isinstance(statement, printed.Binding):
-                    visit(statement.value)
-            for output in source.outputs:
-                visit(output)
-        elif isinstance(source, printed.Call):
-            visit(source)
-    return [name for name in factored if name in found]
-
-
-def _written(module: str, chosen: Sequence[_Chosen], names: Sequence[str], emitted: _Emitted,
-             factored: Mapping[str, printed.Body]) -> tuple[str, str]:
-    """The generated module's text: its header, each chosen form printed (`printed.source`), the shared
-    helpers it calls imported (`_shared`), and each declaration's function, which picks its form by policy,
-    target and its operands' shapes and dtypes; and the same module with those helpers written in place of
-    their import, which admission loads before the helpers' module is written (`_admit_components`)."""
-    body = _rendered(emitted.bodies)
-    declared = sorted({found.name for found in chosen})
-    for name in declared:
+    for function, form in bodies.items():
+        body += ["", "", *form.render(function).splitlines()]
+    for name in sorted({found.name for found in chosen}):
         own = [found for found in chosen if found.name == name]
-        single = own[0].single
-        policy, target = own[0].policy, own[0].target
-        table = _generated.table_name(name)
-        shaped, ranked = own[0].shaped, own[0].ranked
-        keyed = case_of if shaped else functools.partial(_generated.dtypes_of, ranked=ranked)
-        body += ["", "", f"{table} = _generated.Forms(single={single}, cases={{"]
+        body += ["", "", f"{_generated.table_name(name)} = _generated.Forms(cases={{"]
         for found in own:
-            operands = _runs(repr(operand) for operand in keyed(found.operands))
+            operands = _runs(repr(operand) for operand in _generated.dtypes_of(
+                found.operands, ranked=found.ranked))
             body += printed.wrapped(f"    ({found.policy!r}, {found.target!r}, (", operands,
                                     ",)):" if len(operands) == 1 else ")):")
-            binding = emitted.bound.get(found)
-            if binding is None:
-                body.append(f"        {emitted.named[found]},")
-            elif not binding.keywords:
-                body.append(f"        {binding.callee},")
-            else:
-                args = [str(binding.callee), *(f"{key}={printed.expression(value)}"
-                                               for key, value in binding.keywords)]
-                body += printed.wrapped("        functools.partial(", args, "),")
-        keys = ("" if shaped else ", shaped=False") + ("" if ranked else ", ranked=False")
-        body += ["}" + keys + ")", "", "",
-                 f"def {name}(*operands, policy: str = {policy!r}, target: str = {target!r}):",
-                 f'    """{name}\'s generated form for `policy` and `target` at its operands\' case."""',
-                 f"    return _generated.call({table}, operands, policy, target)"]
-    header = _header(f"from {module}", names)
-    reads = _helper_reads([*emitted.bodies.values(), *emitted.bound.values()], factored)
-    imports = printed.imports("\n".join(body))
-    if reads:
-        one = f"from {SHARED} import {', '.join(reads)}"
-        lines = [one] if len(one) <= printed.WIDTH else [
-            f"from {SHARED} import (", *(f"    {name}," for name in reads), ")"]
-        # Last in Dew's section, in module order: after `dew.nn.derived`'s dispatch.
-        imports += lines
-    text = "\n".join([*header, *imports, *body]) + "\n"
-    inlined = _rendered({name: factored[name] for name in _closure(reads, factored)})
-    admitted = "\n".join([*header, *printed.imports("\n".join([*inlined, *body])), *inlined, *body]) + "\n"
-    return text, admitted
-
-
-def _closure(names: Sequence[str], factored: Mapping[str, printed.Body]) -> list[str]:
-    """`names` and every helper they call in turn, in the helpers' module order."""
-    held, pending = set(), list(names)
-    while pending:
-        if (name := pending.pop()) in held:
-            continue
-        held.add(name)
-        pending += _helper_reads([factored[name]], factored)
-    return [name for name in factored if name in held]
+            body.append(f"        {named[found.name, found.body]},")
+        body.append("})" if own[0].ranked else "}, ranked=False)")
+    return "\n".join([*_header(chosen), *printed.imports("\n".join(body)), *body]) + "\n"
 
 
 def _runs(keys: Iterable[str]) -> list[str]:
     """A case key's operand entries, each run of one repeated entry starred once (`*(key,) * count`)."""
     return [key if count == 1 else f"*({key},) * {count}"
             for key, count in ((key, len(list(run))) for key, run in itertools.groupby(keys))]
-
-
-def _single_result(shaped) -> bool:
-    """Whether a function's result `shaped` (`jax.eval_shape`'s) is one array, else a tuple of them; another
-    structure is refused, a generated form returning its outputs as a tuple."""
-    if isinstance(shaped, jax.ShapeDtypeStruct):
-        return True
-    if isinstance(shaped, tuple) and all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in shaped):
-        return False
-    raise ValueError(f"a declaration returns an array or a tuple of arrays, not {jax.tree.structure(shaped)}")
 
 
 def _flowed(lines: list[str]) -> list[str]:
@@ -1308,47 +762,41 @@ def _flowed(lines: list[str]) -> list[str]:
     return flowed
 
 
-def _path(module: str) -> Path:
-    """The generated module's path: the module of Dew's derived tables named as the declaring module
-    (`dew.nn.derived.<module>`)."""
-    return _derived() / f"{module.rsplit('.', 1)[1]}.py"
-
-
-def _derived() -> Path:
-    """The directory of Dew's derived tables (`dew.nn.derived`)."""
+def _path() -> Path:
+    """The generated module's path (`dew.nn.derived.tangent_cases`)."""
     from dew.nn import derived
 
-    return Path(derived.__file__).parent
+    return Path(derived.__file__).parent / f"{DECLARING.rsplit('.', 1)[1]}.py"
 
 
 GENERATION_MATMUL = EXACT_FLOAT32
 """The precision of a product that states none while generation selects, prints and admits forms
-(`configured_precision`): the precision the written modules state, whatever the generating
-process's default. A product that states its own precision keeps it."""
+(`configured_precision`): the precision the written module states, whatever the generating process's
+default. A product that states its own precision keeps it."""
 
 
-def generate(*, check: bool = False) -> tuple[Generated, ...]:
-    """Every declaring module's declarations generated into its module, all together (their components share
-    one helper module, `_shared`), or, with `check`, compared with what generation writes: the texts kept
-    for the inputs it reads (`_kept`) where some process regenerated them, else regenerated in memory and
-    kept. Raises where a written module is not what generation writes."""
-    for module in DECLARING:
-        importlib.import_module(module)
+def generate(*, check: bool = False) -> Path:
+    """Every declaration generated into the one generated module, its path returned, or, with `check`, that
+    module compared with what generation writes: the text kept for the inputs it reads (`_kept`) where some
+    process regenerated it, else regenerated in memory and kept. Raises where the written module is not what
+    generation writes."""
+    importlib.import_module(DECLARING)
+    path = _path()
     kept = _kept() if check else None
-    if kept is not None and (record := _read_kept(kept)) is not None:
-        writes = [(_SOURCE / path, text, tuple(declared)) for path, text, declared in record["writes"]]
-        return _compared(writes, record["rules"])
-    return _generated_now(check, kept)
-
-
-_SOURCE = Path(__file__).resolve().parents[2]
-"""The checkout's root, holding the generator and Dew's package, the written modules' paths kept relative to
-it (`_kept`): a record kept on one checkout serves another."""
+    if (text := None if kept is None else _read_kept(kept)) is None:
+        text = _generated_now()
+        if kept is not None:
+            _cache.keep(kept, {"text": text}, "the text generation writes", once=True)
+    if check:
+        _compared(path, text)
+    else:
+        path.write_text(text)
+    return path
 
 
 def _inputs() -> list | None:
-    """What generation reads, the key of the texts it writes (`_kept`): the code of the generator and its
-    declaring modules (every module beside this one, `_tools`), every module of Dew's they can import and
+    """What generation reads, the key of the text it writes (`_kept`): the code of the generator and its
+    declaring module (every module beside this one, `_tools`), every module of Dew's they can import and
     what they take of Rime (`_code.code_digest`), the libraries that compute (their releases), Python's and
     the backend measured on. None where no closure of that code bounds it (`_code.Unscoped`)."""
     import hashlib
@@ -1359,7 +807,7 @@ def _inputs() -> list | None:
     try:
         digest = _code.scoped_digest(*sorted({name for path in tools for name in _dews(path)}))
     except _code.Unscoped as unscoped:
-        _log.info("generation's inputs hold no closure, its texts kept for none: %s", str(unscoped))
+        _log.info("generation's inputs hold no closure, its text kept for none: %s", str(unscoped))
         return None
     own = hashlib.blake2b(b"".join(path.name.encode() + path.read_bytes() for path in tools)).hexdigest()
     releases = [(name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy")]
@@ -1367,7 +815,7 @@ def _inputs() -> list | None:
 
 
 def _tools() -> list[Path]:
-    """The generator's modules and its declaring modules, every module beside this one, in name order."""
+    """The generator's modules and its declaring module, every module beside this one, in name order."""
     return sorted(Path(__file__).resolve().parent.glob("*.py"))
 
 
@@ -1385,7 +833,7 @@ def _dews(path: Path) -> set[str]:
 
 
 def _kept() -> Path | None:
-    """Where the texts generation writes for its inputs are kept (`_inputs`): beside the extractions' verdicts
+    """Where the text generation writes for its inputs is kept (`_inputs`): beside the extractions' verdicts
     (`extract.directory`, a directory processes on many machines may share), its record named by those
     inputs; None where no closure bounds them."""
     import hashlib
@@ -1400,89 +848,48 @@ def _kept() -> Path | None:
     return Path(extract.directory()) / "generated" / f"{name}.json"
 
 
-def _read_kept(path: Path) -> dict | None:
-    """The record kept at `path` (`_kept`), None where none is or it cannot be read (`_cache.read_kept`)."""
+def _read_kept(path: Path) -> str | None:
+    """The text kept at `path` (`_kept`), None where none is or it cannot be read (`_cache.read_kept`)."""
     found = _cache.read_kept(path)
-    return found if isinstance(found, dict) else None
+    text = found.get("text") if isinstance(found, dict) else None
+    return text if isinstance(text, str) else None
 
 
-def _compared(writes: Sequence[tuple[Path, str, tuple[str, ...]]], sets: Sequence[str]
-              ) -> tuple[Generated, ...]:
-    """Each written module compared with what generation writes (`writes`: its path, text and declarations):
-    raises naming each that differs, its first lines of difference."""
-    stale = []
-    for path, text, _ in writes:
-        written = path.read_text() if path.exists() else ""
-        if written != text:
-            stale.append("\n".join([str(path), *itertools.islice(difflib.unified_diff(
-                written.splitlines(), text.splitlines(), "written", "generated", lineterm=""), 40)]))
-    if stale:
-        raise ValueError("generated modules differ from what generation writes; run `python -m "
-                         "tools.algebra.generate`:\n" + "\n".join(stale))
-    return tuple(Generated(declared, str(path), TESTS, tuple(sets))
-                 for path, _, declared in writes)
+def _compared(path: Path, text: str) -> None:
+    """The written module at `path` compared with the `text` generation writes: raises where it differs, with
+    its first lines of difference."""
+    written = path.read_text() if path.exists() else ""
+    if written != text:
+        difference = itertools.islice(difflib.unified_diff(
+            written.splitlines(), text.splitlines(), "written", "generated", lineterm=""), 40)
+        raise ValueError("the generated module differs from what generation writes; run `python -m "
+                         "tools.algebra.generate`:\n" + "\n".join([str(path), *difference]))
 
 
-def _generated_now(check: bool, kept: Path | None) -> tuple[Generated, ...]:
-    """`generate`'s generation proper: every declaration generated now, its texts written, or, with `check`,
-    compared (`_compared`) and kept at `kept` for every later check of the same inputs."""
-    if not DECLARATIONS:
-        raise ValueError(f"no declarations: none of {DECLARING} declared a stable form here (a registry "
-                         f"other than the declaring modules' own reads none)")
-    # The declaring modules' own declarations alone, in `DECLARING`'s order, each's by name: one another
-    # module's import made writes nothing, and where a module lies orders none.
-    by_module: dict[str, list[str]] = {module: [] for module in DECLARING}
-    for qualified in sorted(DECLARATIONS):
-        if (module := qualified.rsplit(".", 1)[0]) in by_module:
-            by_module[module].append(qualified)
-    by_module = {module: declared for module, declared in by_module.items() if declared}
-    # A module's derived tangents in the order it declares them: each is generated over those before it
-    # (`_bootstrap`), a logistic's after the exponential its forward reads.
-    for module, declared in by_module.items():
-        if any(isinstance(DECLARATIONS[qualified], TangentForm) for qualified in declared):
-            by_module[module] = [qualified for qualified in DECLARATIONS if qualified in declared]
-    sets = error.term_sets()
+def _generated_now() -> str:
+    """`generate`'s generation proper: every declaration generated now, each over those before it
+    (`_bootstrap`), as the generated module's text."""
+    chosen: list[_Chosen] = []
     with configured_precision(GENERATION_MATMUL), _bootstrapping():
-        found: dict[str, list[_Chosen]] = {}
-        for module, declared in by_module.items():
-            found[module] = []
-            for qualified in declared:
-                found[module] += _chosen(qualified, DECLARATIONS[qualified])
-                if isinstance(DECLARATIONS[qualified], TangentForm):
-                    _bootstrap(module, found[module], declared)
-        emitted, factored = _emitted(found)
-        texts = {module: _written(module, found[module], by_module[module], emitted[module], factored)
-                 for module in by_module}
-        for module, (_, admitted) in texts.items():
-            _admit_components(module, found[module], admitted)
-    writes = [(_path(module), text, tuple(by_module[module])) for module, (text, _) in texts.items()]
-    writes.append((_derived() / f"{SHARED.rsplit('.', 1)[1]}.py", _helpers_written(factored), ()))
-    if check:
-        if kept is not None:
-            record = {"writes": [[str(path.resolve().relative_to(_SOURCE)), text, list(declared)]
-                                 for path, text, declared in writes], "rules": list(sets)}
-            _cache.keep(kept, record, "the texts generation writes", once=True)
-        return _compared(writes, sets)
-    for path, text, _ in writes:
-        path.write_text(text)
-    return tuple(Generated(declared, str(path), TESTS, sets)
-                 for path, _, declared in writes)
+        for qualified, form in DECLARATIONS.items():
+            chosen += _chosen(qualified, form)
+            _bootstrap(chosen)
+    return _written(chosen)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """The generator's command: generate every declaration, or `--check`."""
+    """The generator's command: generate the derived table, or `--check` it."""
     parser = argparse.ArgumentParser(prog="python -m tools.algebra.generate", description=__doc__)
     parser.add_argument("--check", action="store_true",
-                        help="regenerate in memory (or read the texts kept for the same inputs) and compare")
+                        help="regenerate in memory (or read the text kept for the same inputs) and compare")
     arguments = parser.parse_args(argv)
-    for found in generate(check=arguments.check):
-        sys.stderr.write(f"{'checked' if arguments.check else 'wrote'} {found.module}\n")
+    sys.stderr.write(f"{'checked' if arguments.check else 'wrote'} {generate(check=arguments.check)}\n")
     return 0
 
 
 if __name__ == "__main__":
-    # Run as a script this file is `__main__`, a module of its own beside the one the declaring modules
-    # register with: the command is that module's.
+    # Run as a script this file is `__main__`, a module of its own beside the one the declaring module
+    # registers with: the command is that module's.
     from tools.algebra import generate as declared
 
     sys.exit(declared.main())

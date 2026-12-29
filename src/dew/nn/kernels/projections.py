@@ -62,8 +62,8 @@ from dew.nn.sharding import (
     rows_on_mesh,
     shard_shapes,
     spec_partitions,
+    split_axes,
     spread_apart,
-    stacked_axes,
     stored_path,
     sums_taken,
     vmapped_axes,
@@ -1442,8 +1442,8 @@ _mx_projection = bind(
     Realization(_mx_value, kind=Surrogate()))
 
 
-def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret, rounded=None,
-                          kept=False, held: _Holds | None = None, *, dense: bool = False) -> _ChainValue:
+def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, rounded=None, kept=False,
+                          held: _Holds | None = None, *, dense: bool = False) -> _ChainValue:
     """`_scaled_chain_value` of a gated expert MLP's groups (`recipe_chain`'s `group_sizes`), whose
     up epilogue would store the hidden activation's scales transposed from each group's first row, which a
     dense call's stores take alone: the gate's and up's products one product of their matrices side by side
@@ -1502,8 +1502,8 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
 
     dense = not grouped
     if grouped or kept:
-        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
-                                     rounded, kept, held, dense=dense)
+        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, rounded, kept,
+                                     held, dense=dense)
     nv = recipe == "nvfp4"
     code = jnp.float4_e2m1fn if nv else jnp.float8_e4m3fn
     raw = x.codes if isinstance(x, MxFp8) else x
@@ -1871,8 +1871,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
         if columns is None and (taken := recipe(rhs)) is not None:
             return added(taken)
-        if plain and path is not None and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype,
-                                                                     precision)) is not None:
+        if (plain and (path is not None or not jax.sharding.get_abstract_mesh().auto_axes)
+                and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype, precision)) is not None):
             def local(lhs, rhs, tensor_scale, side):
                 if side is not None:
                     hook = _column_hook(side, out_dtype, rounded_once=False)
@@ -1905,7 +1905,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             if launches(rows_shape, jax.ShapeDtypeStruct(rhs.shape, rhs.dtype), out_dtype, precision,
                         whole=launched_whole(lhs, rhs)):
                 return added(_launched(lhs, rhs, out_dtype=out_dtype, precision=precision))
-        elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
+        elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0]
+              and launched_whole(lhs, rhs)
               and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
             return added(out)
         # The kernel's gradient placed where the layout places the kernel (`shard_placement`), the bias's as
@@ -1989,10 +1990,10 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         # gathered the weight. Its quoted norm reads these same rows.
         source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
 
-        def consumed() -> bool:
+        def consumer() -> selection.Refusal | None:
             # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
             with generation.probing():
-                return norm_swiglu.consumes_supplied_total(
+                return norm_swiglu.supplied_total_refused(
                     norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
                     fp32_statistics=True, dynamic_epsilon=norm.dynamic_epsilon)
 
@@ -2001,7 +2002,7 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         # Every reason the stage does not apply is its selector's (`fused_gemm.EPILOGUE`): one a call names
         # fused raises there, never falling back to the ordinary projection.
         planned = fused_gemm.StoredLaunch(
-            weight.shape[-1], dtype, consumed,
+            weight.shape[-1], dtype, consumer,
             functools.partial(gemm_route.stored_launch, inputs, weight, original, after, outputs, **call),
             functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call))
         return selection.decided(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(planned=planned))
@@ -2059,7 +2060,7 @@ def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.A
         lhs.shape, rhs.shape, dimension_numbers)
     rows_type = jax.ShapeDtypeStruct((groups * count, depth), lhs.dtype)
     probed = jax.ShapeDtypeStruct((depth, width) if groups == 1 else (groups, depth, width), rhs.dtype)
-    if not launches(rows_type, probed, out_dtype, precision, whole=not automatic_axes()):
+    if not launches(rows_type, probed, out_dtype, precision, whole=launched_whole(lhs, rhs)):
         return None
     rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
     sizes = None if groups == 1 else jnp.full((groups,), count, jnp.int32)
@@ -2086,15 +2087,15 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
                 Realization(portable, launch=True, placed=placed))
 
 
+def _covered_axes(mesh, split: jax.sharding.PartitionSpec) -> set[str]:
+    return {name for name in spec_axes(split)
+            if name in mesh.axis_names and (mesh.shape[name] > 1 or name in mesh.explicit_axes)}
+
+
 def rows_split(lhs: jax.Array | jax.ShapeDtypeStruct) -> jax.sharding.PartitionSpec | None:
-    """A projection or router can run locally when every active mesh axis splits complete rows: its first two
-    row dimensions split as they lie on Explicit and Auto axes alike (`sharding.rows_on_mesh`: an Explicit
-    placement's axes and the logical batch and sequence layout's Auto axes, a mesh of both too), every
-    later row dimension as its Explicit placement splits it (a router's `[B, H, W, D]` rows on `W`); an
-    enclosing vmap's axis held by the map (`_row_axes`). A split feature axis or a partial sum needs its own
-    arithmetic."""
-    mesh = jax.sharding.get_abstract_mesh()
-    if not automatic_axes() or lhs.ndim < 2:
+    """Row split when every active mesh axis splits complete rows; None on split features or partial sums."""
+    mesh, active = jax.sharding.get_abstract_mesh(), split_axes(lhs)
+    if not active or lhs.ndim < 2:
         return None
     rows = tuple(rows_on_mesh(lhs))
     if (placed := explicit_placement(jax.typeof(lhs))) is not None:
@@ -2103,7 +2104,7 @@ def rows_split(lhs: jax.Array | jax.ShapeDtypeStruct) -> jax.sharding.PartitionS
             return None
         rows += spec_partitions(spec, lhs.ndim)[len(rows):lhs.ndim - 1]
     split = jax.sharding.PartitionSpec(*rows)
-    return split if _row_axes() == set(stacked_axes(mesh, spec_axes(split))) else None
+    return split if (set(active) - vmapped_axes()) == _covered_axes(mesh, split) else None
 
 
 def _row_axes() -> set[str]:
@@ -2179,21 +2180,19 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     matrix whole and reduced, and each vector whole and replicated (`sharding.gathered_over`). Carry
     that type into the map so its transpose leaves the device's partial gradient of a matrix unreduced
     until the loop's one reduce-scatter, and sums a vector's over the axes as an Auto axis would."""
-    layout = placed_layout()
-    if layout is None or (split := rows_split(lhs)) is None:
+    layout, mesh = placed_layout(), jax.sharding.get_abstract_mesh()
+    if (mesh.auto_axes and layout is None) or (split := rows_split(lhs)) is None:
         return None
-    mesh, rows = jax.sharding.get_abstract_mesh(), device_rows(lhs, split)
-    gathered = {}
+    rows, covered, gathered = device_rows(lhs, split), _covered_axes(mesh, split), {}
     for index, (path, matrix) in enumerate(zip(paths, matrices, strict=True), start=1):
-        # Each Explicit axis as the weight's type states it, partitioned (gathered in the map) or whole,
-        # reduced where a gathered loop holds it (row 17369); a partial sum still to take is no weight's.
         typed = explicit_placement(jax.typeof(matrix)) if mesh.explicit_axes else None
         spec = jax.sharding.PartitionSpec() if typed is None else typed.spec
-        if spec.unreduced or (typed is not None and matrix.ndim not in (1, 2)):
+        if spec.unreduced or (typed is not None and (matrix.ndim not in (1, 2)
+                                                     or not (spec_axes(spec) <= covered))):
             return None
         if mesh.auto_axes:
-            # Each Auto axis as the layout places it, read at the stored path (a scanned layer's run would
-            # reshard its whole bank every iteration).
+            if layout is None or path is None:
+                return None
             spec = _placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
                                   matrix.ndim)
         gathered[index] = spec
@@ -2427,8 +2426,7 @@ def launched(rows: jax.Array, matrix: jax.Array | jax.ShapeDtypeStruct, out_dtyp
     routes reported again at every call: a model's projections ask the same question at every layer's
     trace (row 3213: a warm start spent 10.9 of its 75.6 seconds selecting)."""
     rows_type, matrix_type = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, matrix))
-    whole = not automatic_axes()
-    return launches(rows_type, matrix_type, out_dtype, precision, whole=whole)
+    return launches(rows_type, matrix_type, out_dtype, precision, whole=launched_whole(rows, matrix))
 
 
 def launches(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype, precision: PrecisionLike, *,

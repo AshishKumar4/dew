@@ -616,8 +616,7 @@ def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dro
     seed = jax.ShapeDtypeStruct((2,), jnp.uint32) if dropout else None
 
     def step(query, key, value, seed):
-        query, key, kept, keyed = _prologues_kept(query, key, prologues, 'rime', causal=causal, fill=fill,
-                                                  in_key=in_key)
+        query, key, kept, keyed = _prologues_kept(query, key, prologues, 'rime', fill=fill, in_key=in_key)
 
         def attended(query, key, value):
             return rime_attention(query, key, value, causal, sliding_window, bias=launched_bias, fill=fill,
@@ -1834,8 +1833,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     if mask is not None and (resolved == "tpu" or generation.backend() == "tpu"):
         mask, key_valid, key_runs, gate = tpu_visibility(
             mask, key_valid, key_runs, filled=mask_fill is not None)
-    query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
-                                                    fill=mask_fill, in_key=in_key)
+    query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, fill=mask_fill,
+                                                    in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
     if resolved != 'tpu':
         lengths = None if lengths is None else jnp.asarray(lengths, jnp.int32)
@@ -1973,7 +1972,7 @@ def _grouped_hook(hook: Hook | None, rows: tuple[int, ...], kv_heads: int) -> Ho
 
 
 def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | None,
-                    resolved: str | None = None, *, causal: bool = False, fill: float | None = None,
+                    resolved: str | None = None, *, fill: float | None = None,
                     keep: bool | None = None, in_key: bool = False):
     """`query`, `key`, `prologues` and `in_key` as the call runs them: normalize `(query, key)` prologues
     to `(Hook, Hook) | None` and keep them for Rime's kernels where `keep` holds (or, when `keep` is

@@ -51,6 +51,7 @@ from dew.nn import programs
 from dew.nn.aligned import _may_split
 from dew.nn.attention_masks import whole_beside
 from dew.nn.backbones.layer_names import StoredRow
+from dew.nn.backbones.loop_gathering import handed_copies
 from dew.nn.backbones.loop_stopping import _placed_groups, _slots_as
 from dew.nn.fake_quant import _held_codes, fp8_codes
 from dew.nn.inputs import ModelInputs
@@ -69,6 +70,7 @@ from dew.nn.sharding import (
     drop_leading,
     leading_row,
     looked_up,
+    placing,
     prefix_whole,
     with_partitions,
 )
@@ -247,18 +249,29 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_weights_placement_read_in_a_trace_holds_under_every_table_that_boxes_it_alike():
+@pytest.mark.parametrize("handed", [False, True], ids=["read", "handed"])
+def test_a_weights_placement_read_in_a_trace_holds_under_every_table_that_boxes_it_alike(handed):
     """What a trace reads of one weight's placement (`Layout.leaf_spec`) is that weight's own box, not the
     run's whole table: the trace is taken again under a model of other layers, and made afresh where the
-    weight is boxed otherwise."""
+    weight is boxed otherwise. So is a trace that hands a gathered loop its copy of the weight, which it
+    holds unboxed (`handed_copies`, row 21059)."""
     mesh = Mesh(np.asarray(jax.devices()[:2]), (FSDP_AXIS,))
     layer, other = (("params", name, "kernel") for name in ("layer", "other"))
     path, kernel = tuple(map(jax.tree_util.DictKey, layer)), jax.ShapeDtypeStruct((32, 64), jnp.float32)
     layout = Layout(min_shard=1)
+
+    def read():
+        if not handed:
+            return layout.leaf_spec(mesh, path, kernel)
+        with jax.set_mesh(mesh), placing(layout):
+            return jax.eval_shape(lambda held: handed_copies(
+                held, (FSDP_AXIS,), jax.sharding.get_abstract_mesh(), lambda *_: True, scope=("params",)),
+                {"layer": {"kernel": kernel}})
+
     with boxed({layer: ("embed", "mlp")}), _facts.recording() as reads:
-        spec = layout.leaf_spec(mesh, path, kernel)
+        first = read()
     with boxed({layer: ("embed", "mlp"), other: ("mlp", "embed")}):
-        assert _facts.still(reads) and layout.leaf_spec(mesh, path, kernel) == spec
+        assert _facts.still(reads) and read() == first
     with boxed({layer: ("mlp", "embed")}):
         assert not _facts.still(reads)
 

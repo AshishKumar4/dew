@@ -40,6 +40,7 @@ import numpy as np
 from flax import linen as nn
 
 from dew import _lineage, _records
+from dew._computing import computing_differences, computing_fields
 from dew._files import write_atomically
 from dew._model_types import WRAPPERS, config_wrapper, wrapper
 from dew.batch import Variables
@@ -89,7 +90,7 @@ from dew.interop.weights import checkpoint_dtype, insert, nested
 from dew.interop.wrappers import TextCorrection, WrapperLayout
 from dew.nn import audio as audio_nn, vision as vision_nn
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.registry import computing_differences, computing_fields, from_record, towers, wrapper_layers
+from dew.registry import from_record, towers, wrapper_layers
 
 if TYPE_CHECKING:
     from dew.nn.multimodal import MultimodalTransformer
@@ -618,7 +619,7 @@ def _qwen35_family(family: str) -> "WrapperFamily":
     Dew writes the type (`_QWEN35_ARCHITECTURES`)."""
     architecture = _QWEN35_ARCHITECTURES.get(family)
     return WrapperFamily(_qwen35_wrapper, None if architecture is None else WrapperLayout(
-        architecture, _QWEN35_KEYS, tied_default=False,
+        architecture, _QWEN35_KEYS,
         # The merger's output width, which Qwen 3.5's vision_config states (`merger_projector`).
         vision_keys=ConfigLayout(ConfigField("out_hidden_size", "out_hidden_size",
                                              value=_projected("out_width"))),
@@ -1670,7 +1671,7 @@ def refuse_rebuilt(model: nn.Module, rebuilt: nn.Module, model_type: str) -> Non
     """Refuse a decoder whose written config reads back as `rebuilt`, another computation than `model`:
     another class (`refuse_another_class`), or fields that differ, which it names."""
     refuse_another_class(model, type(rebuilt), model_type)
-    # Each field that says what the model computes (`registry.computing_fields`), read as `_RESOLVED` does.
+    # Each field that says what the model computes (`_computing.computing_fields`), read as `_RESOLVED` does.
     names = computing_fields(type(model))
     ours, theirs = ({name: _RESOLVED.get(name, operator.attrgetter(name))(held) for name in names}
                     for held in (model, rebuilt))

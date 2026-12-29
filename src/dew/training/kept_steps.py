@@ -114,10 +114,11 @@ def keep(name: str, step: Callable[[], AheadOfTime | None], mesh: Mesh, reads: F
     """Keep what `step` packages by `name`, which a start that asks by `asked` finds it by too, with the facts
     the traces of its search `reads` of the process, which that start asks again (`found`), but those it is
     admitted by (`_ADMITTED`). On a thread of its own, which the process waits for as it ends: a run
-    serializes its executables beside its steps. JAX's cache is written by the first process of a pool alone,
-    and read by all, so the others keep none (None). One whose trees or facts no file holds is not kept. A
-    write that fails where JAX raises its cache's errors is the outcome of what is returned, for the run to
-    raise on every process as it ends (`StepCompiler.steps_kept`)."""
+    serializes its executables beside its steps, whether or not they have run (an XLA:CPU executable's
+    kernels and a sort it ran among them, from JAX 0.12.2.post54). JAX's cache is written by the first
+    process of a pool alone, and read by all, so the others keep none (None). One whose trees or facts no
+    file holds is not kept. A write that fails where JAX raises its cache's errors is the outcome of what is
+    returned, for the run to raise on every process as it ends (`StepCompiler.steps_kept`)."""
     if jax.process_index() != 0:
         return None
 

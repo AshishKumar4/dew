@@ -599,8 +599,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     if devices is not None and not offline(devices) and at_run_time(lowered):
         raise CompiledOnDevice(lowered)
     compiled_with = targeted(lowered, options)
-    # Its options as JAX's persistent cache keys its compile by them (tests/cache_keys.py reads them),
-    # written only where the log is read.
+    # Its options as JAX's persistent cache keys its compile by them, written only where the log is read.
     _log.debug("a compile's options: %s", Said(lowered, compiled_with))
 
     def compile() -> jax.stages.Compiled:

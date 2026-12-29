@@ -1587,20 +1587,32 @@ def test_a_distillation_matching_a_host_banked_teacher_over_explicit_stages_read
     ahead, kept = started(objective, mesh, banks)
     assert {id(bank) for bank in banks} == {id(leaf) for leaf in kept}
     assert {leaf.sharding for leaf in ahead} == {bank.sharding for bank in banks}
-    # Banks another run left on other devices, split by `fsdp` there too, which three do not divide: the
-    # stages keep their split of them, in host memory, so none is sent another's rows.
-    donor = MeshSpec(stage=2, fsdp=2).build(jax.devices()[:4])
-    left = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.device_put(leaf, NamedSharding(
-        donor, P("stage", *[None] * (leaf.ndim - 2), "fsdp") if path[1].key == "stages" else P(),
-        memory_kind="pinned_host" if path[1].key == "stages" else None)), split)
-    over = MeshSpec(stage=2, fsdp=3).build(jax.devices()[2:])
-    ahead, kept = started(DistillationObjective(student, LMObjective(
-        model, 8, ema_decay=None, variables=left), alpha=0.25, shared_frozen="matching"), over,
-        jax.tree.leaves(left["params"]["stages"]))
-    for leaves in (ahead, kept):
-        assert {(leaf.sharding.mesh, *spec_axes(leaf.sharding.spec), leaf.sharding.memory_kind)
-                for leaf in leaves} == {(over, "stage", "pinned_host")}
-    assert all(shard.data.shape[0] == 1 for leaf in kept for shard in leaf.addressable_shards)
+    # Banks another run left on other devices, split by `fsdp` there too, which three do not divide, or on the
+    # same ones under other axes (row 21055: taken for the start's own mesh's), or split by `fsdp` and
+    # `sequence` together, of which this mesh has one: the stages keep their split of them, and a feature the
+    # axes this mesh has that divide it, in host memory, so none is sent another's rows.
+    for joined, spec, devices, splitting in (
+            (("fsdp",), MeshSpec(stage=2, fsdp=3), jax.devices()[2:], ("stage",)),
+            (("fsdp",), MeshSpec(stage=2, tensor=2, explicit=("stage",)), jax.devices()[:4], ("stage",)),
+            (("fsdp", "sequence"), MeshSpec(stage=2, fsdp=4), jax.devices(), ("stage", "fsdp"))):
+        donor = MeshSpec(stage=2, fsdp=2, sequence=len(joined), explicit=("stage",)).build(
+            jax.devices()[:4 * len(joined)])
+
+        def laid(path, leaf, donor=donor, joined=joined):
+            staged = path[1].key == "stages"
+            return jax.device_put(leaf, NamedSharding(
+                donor, P("stage", *[None] * (leaf.ndim - 2), joined) if staged else P(),
+                memory_kind="pinned_host" if staged else None))
+
+        left, over = jax.tree_util.tree_map_with_path(laid, split), spec.build(devices)
+        ahead, kept = started(DistillationObjective(student, LMObjective(
+            model, 8, ema_decay=None, variables=left), alpha=0.25, shared_frozen="matching"), over,
+            jax.tree.leaves(left["params"]["stages"]))
+        for leaves in (ahead, kept):
+            assert {(leaf.sharding.mesh, leaf.sharding.memory_kind, frozenset(
+                axis for axis in spec_axes(leaf.sharding.spec) if over.shape[axis] > 1))
+                    for leaf in leaves} == {(over, "pinned_host", frozenset(splitting))}
+        assert all(shard.data.shape[0] == 1 for leaf in kept for shard in leaf.addressable_shards)
 
 
 def _fetches(jaxpr):
@@ -1647,7 +1659,7 @@ def _masked_by(equations, at: int) -> bool:
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("explicit", "cases"), [
     ((), ("its own", "each", "all but one", "beside a trained leaf")),
-    (("stage",), ("its own", "each", "a bfloat16 student averaged")),
+    (("stage",), ("its own", "each", "each, a deeper teacher's first", "a bfloat16 student averaged")),
 ], ids=["auto", "explicit"])
 def test_a_distillation_over_a_pipelines_stages_trains_as_on_one_device_whatever_its_teacher_shares(
         tmp_path, explicit, cases):
@@ -1659,8 +1671,9 @@ def test_a_distillation_over_a_pipelines_stages_trains_as_on_one_device_whatever
     found none). A student training one leaf of one layer holds its layers as they are stored, and its
     teacher that leaf alone. A run saved and resumed holds what it ended with, and its next step is the one
     device's, whose state and whose checkpoint, its teacher banked by its scan in each, the stages go on
-    from. A student whose layers train in float32 from bfloat16 weights, averaged as they do, draws both
-    from its held layers."""
+    from. A teacher of more layers reads the student's on other stages than hold them, each sent there alone
+    (row 21052). A student whose layers train in float32 from bfloat16 weights, averaged as they do, draws
+    both from its held layers."""
     def layered(path) -> bool:
         return path[0].startswith("layers_")
 
@@ -1674,13 +1687,20 @@ def test_a_distillation_over_a_pipelines_stages_trains_as_on_one_device_whatever
     teacher = {"params": {name: (held if layered((name,)) else other)["params"][name]
                           for name in held["params"]}}
     settings = {"its own": (frozen, ()), "each": (frozen, "matching"), "all but one": (frozen, tuple(rest)),
+                "each, a deeper teacher's first": (dict(frozen), "matching"),
                 "beside a trained leaf": (partly, "matching"),
                 "a bfloat16 student averaged": (averaged, ())}
+    deeper = decoder(num_layers=6, num_heads=2, num_kv_heads=2, head_dim=8)
+    drawn = nn.unbox(deeper.init(jax.random.key(4), jnp.ones((1, 8), jnp.int32)))["params"]
+    longer = {"params": {**drawn, **{name: layer for name, layer in held["params"].items()
+                                     if layered((name,))}}}
 
     def trained(student, shared, mesh, checkpoints=None, steps=1, state=None):
+        taught = ((deeper, longer) if student is settings["each, a deeper teacher's first"][0] else
+                  (model, teacher))
         objective = DistillationObjective(
             LMObjective(model, 8, ema_decay=0.5 if student is averaged else None, variables=student),
-            LMObjective(model, 8, ema_decay=None, variables=teacher), alpha=0.25, shared_frozen=shared)
+            LMObjective(taught[0], 8, ema_decay=None, variables=taught[1]), alpha=0.25, shared_frozen=shared)
         return trainer_of(objective, checkpoints, mesh=mesh).fit(
             fixed(token_batch(4, 32)), steps=steps, log_every=100, state=state)
 
@@ -1706,7 +1726,9 @@ def test_a_distillation_over_a_pipelines_stages_trains_as_on_one_device_whatever
             continue
         own = ended[TEACHER]["params"]
         assert {path for path in flatten_dict(dict(own)) if layered(path)} == (
-            {one} if case in ("all but one", "beside a trained leaf") else set()), case
+            {one} if case in ("all but one", "beside a trained leaf") else
+            {path for path in flatten_dict(dict(drawn)) if path[0] in ("layers_4", "layers_5")}
+            if case == "each, a deeper teacher's first" else set()), case
         assert ("stages" in own) == (case == "its own") and (case != "its own" or staged(own)), case
         assert student is partly or staged(ended[FROZEN]), case
         if store is not None:

@@ -1470,12 +1470,6 @@ def _rounded_value(x, rounded):
     return rounded.astype(x.dtype)
 
 
-def rounded_tangent(primals, tangents, value):
-    """The straight-through quantizer's tangent, the written input's (`StraightThrough(0)`), as the engine's
-    generated surrogate bodies read it (`tools.algebra.format_cases`)."""
-    return tangents[0]
-
-
 straight_through = bind(Statement("test_a_straight_through_rounding_holds_every_order",
                                   law=StraightThrough(0)), Realization(_rounded_value))
 """`rounded` forward, bit for bit in `x`'s dtype (`_rounded_value`), and `x`'s tangent at every order

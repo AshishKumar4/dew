@@ -36,12 +36,11 @@ from ..sharding import (
     REPLICAS,
     RESIDUAL,
     _all_gathered,
+    also_boxed,
     auto_part,
     automatic_axes,
-    boxed,
     boxed_axes,
     constrained,
-    current_boxes,
     device_copies,
     explicit_over,
     gathered_over,
@@ -343,9 +342,7 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
     nested = params
     for key in reversed(scope):
         nested = {key: nested}
-    declared = (boxed({**current_boxes(), **boxed_axes(nested)})
-                if layout is not None else contextlib.nullcontext())
-    with declared:
+    with also_boxed({} if layout is None else boxed_axes(nested)):
         for path, leaf in _named_leaves(unboxed(params)):
             if keep(path, leaf.ndim):
                 keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))

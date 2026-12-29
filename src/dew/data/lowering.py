@@ -158,7 +158,6 @@ from dew.data.pipeline import (
     Stage,
     TokenSplit,
     Windows,
-    WorkBalance,
     Workers,
     accounts,
     allocation,
@@ -1189,6 +1188,7 @@ class _Build:
 
     def rules(self, pipeline: Pipeline) -> dict[str, str]:
         """Rules deciding row order for `pipeline` (`Plan.rules`, docs/design/data.md)."""
+        from dew.data.balance import balance_rules
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1202,15 +1202,13 @@ class _Build:
                      and (stage.numbered or _consumes(chain) or (chain is pipeline and self.stamped))
                      for chain in chains(pipeline) for stage in _written(chain.source, chain.stages))
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
-        balanced = self.training and any(isinstance(stage, BatchStage) and stage.balance is not None
-                                         for chain in chains(pipeline) for stage in chain.stages)
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
-                **({"balance": WorkBalance.DEALING} if balanced else {})}
+                **(balance_rules(pipeline) if self.training else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:

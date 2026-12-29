@@ -38,16 +38,16 @@ from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
-from dew.nn.kernels.row_maps import whole_rows, whole_rows_plan
+from dew.nn.kernels.row_maps import mesh_anchor, whole_rows, whole_rows_plan
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
-    automatic_axes,
     explicit_spec,
     manual_map,
     replica_operand,
     spec_partitions,
+    split_axes,
     typed_mesh,
     varying_like,
     whole_first,
@@ -501,7 +501,7 @@ def shard_rows(sources, axes) -> int:
 
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):
-        if not automatic_axes():
+        if not split_axes(leaf):
             return token_rows(leaf, 1)
         _, lead, _ = whole_rows_plan(leaf, axes, 1)
         mesh = jax.sharding.get_abstract_mesh()
@@ -526,11 +526,13 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     (`sharding.whole_first`, row 17929)."""
     sources, at = operands[:2]
     leaf = _leaves(sources[0])[0]
-    with typed_mesh(leaf):
-        if not automatic_axes():
+    carried = operands[1:2 + rowed]
+    with typed_mesh(mesh_anchor(leaf, *carried)):
+        if not split_axes(leaf, *carried):
             return read(*whole_tables(operands))
         given = explicit_spec(leaf)
-        placed, lead, _ = whole_rows(leaf, axes, 1)
+        peers = tuple((op, 0) for op in carried if op is not None)
+        placed, lead, _ = whole_rows(leaf, axes, 1, *carried, peers=peers)
         first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
         place = jax.sharding.PartitionSpec
         weighed = place() if at.ndim == 1 else place(*(
@@ -882,7 +884,7 @@ def _weighed(weights_row, tiles) -> jax.Array:
     return total
 
 
-def _rime_operands(read: _Read, sources, weights, queries, starts, bias, known, valid) -> tuple:
+def _rime_operands(sources, weights, queries, starts, bias, known, valid) -> tuple:
     """The read's operands as `rime.mixed_sources` takes them: its explicit sources side by side `[R, e * D]`
     (none where its partial source is its one), the knots' weights, query and bias tables in fp32 (the bias
     `[r, n * D]`), the starts `[n]`, the known scores and valid sources, then a partial source's state and
@@ -898,7 +900,7 @@ def _rime_operands(read: _Read, sources, weights, queries, starts, bias, known, 
             *(() if partial is None else (partial.state, partial.anchor)))
 
 
-def _rime_attrs(read: _Read, sources, bias, known, valid) -> dict:
+def _rime_attrs(read: _Read, sources, known, valid) -> dict:
     """The read's `rime.mixed_sources` attributes (`_rime_operands`' layout)."""
     return {"kind": read.kind, "sources": read.n, "table_rows": read.r, "scaled": read.scaled,
             "last_partial": isinstance(sources[-1], Partial), "emit_stream": read.stream,
@@ -909,8 +911,8 @@ def _rime_attrs(read: _Read, sources, bias, known, valid) -> dict:
 def _launch(read: _Read, sources, weights, queries, starts, bias, known, valid) -> tuple:
     """The read on Rime's launch: its outputs, the departure (or the shifted state) and where `read.stream`
     the stream its starts weigh, each `[R, D]`."""
-    operands = _rime_operands(read, sources, weights, queries, starts, bias, known, valid)
-    return composites.mixed_sources(*operands, **_rime_attrs(read, sources, bias, known, valid))
+    operands = _rime_operands(sources, weights, queries, starts, bias, known, valid)
+    return composites.mixed_sources(*operands, **_rime_attrs(read, sources, known, valid))
 
 
 def _groups(rows: int) -> int:
@@ -928,9 +930,9 @@ def _rime_reverse(read: _Read, operands: _Operands, cotangent, *, weighed: bool)
     rows = _leaves(sources[0])[0].shape[0]
     cotangents = tuple(_zeroed(each, (rows, read.width)) for each in cotangent)
     found = iter(composites.mixed_sources(
-        *_rime_operands(read, *operands), *(each.astype(read.dtype) for each in cotangents),
+        *_rime_operands(*operands), *(each.astype(read.dtype) for each in cotangents),
         backward=True, want_dweights=weighed, groups=_groups(rows),
-        **_rime_attrs(read, sources, bias, known, valid)))
+        **_rime_attrs(read, sources, known, valid)))
     partial = sources[-1] if isinstance(sources[-1], Partial) else None
     explicit = sources[:-1] if partial is not None else sources
     d_explicit = jnp.split(next(found), len(explicit), axis=1) if explicit else []

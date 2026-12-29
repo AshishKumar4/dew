@@ -103,11 +103,12 @@ from dew.nn.autoencoders import AutoEncoder
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.diffusion_gemma import DiffusionGemma
+from dew.nn.expert_parameters import expert_kernel
 from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
 from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
-from dew.nn.sharding import boxed, current_boxes
+from dew.nn.sharding import also_boxed
 from dew.objectives.base import SavedTask
 from dew.registry import ModelConfig, from_record, projectors, record_fields, resolve_dtype, towers
 from dew.sampling.text import Sampling
@@ -625,14 +626,11 @@ class Pretrained(decoders.ReleaseRecord):
 
     @property
     def layouts(self) -> Mapping[str, WeightLayout]:
-        """Map each source module name to the layout of its weight.
-
-        The names are `model.<module>` for a decoder and `unet.<module>` for a
-        pipeline component. A published adapter file uses these names, so `dew.lora`
-        attaches a low-rank delta through them.
-        """
-        return {layout.name.removesuffix(".weight").replace("/", "."): layout
-                for layout in self.weight_layouts if layout.name.endswith(".weight")}
+        """Map each source module name to the layout of its weight: `model.<module>` for a decoder and
+        `unet.<module>` for a pipeline component, the names a published adapter file uses, so `dew.lora`
+        attaches a low-rank delta through them, an expert bank's fused one named apart from `.weight` too."""
+        return {held.name.removesuffix(".weight").replace("/", "."): held for held in self.weight_layouts
+                if held.name.endswith(".weight") or (held.paths and all(map(expert_kernel, held.paths)))}
 
     @property
     def _adaptable(self) -> Mapping[str, WeightLayout]:
@@ -1425,7 +1423,7 @@ def _placement(mesh: MeshSpec | Mesh | None, layout: Layout | None, *, on_host: 
     def placed(variables: Variables, model: RefinesLayout | None = None,
                axes: Mapping[tuple[str, ...], tuple[str | None, ...]] | None = None) -> Variables:
         # A loaded tree is plain: the axes it is placed by are its model's draw's (`axes`).
-        with boxed({**current_boxes(), **(axes or {})}):
+        with also_boxed(axes or {}):
             return place(variables, mesh, _refined(layout, model))
 
     return True, placed
@@ -1682,7 +1680,7 @@ def _pipeline_source(source: sources.SourceReference, root: Path, options: _Opti
         # A pipeline placed on a mesh is placed by its denoiser's draw and its encoders' own tables, one
         # loaded without its text encoder as one loaded with it (`pipeline_axes`).
         axes = pipeline_axes(loaded) if options.streaming and weights else {}
-        with boxed({**current_boxes(), **axes}):
+        with also_boxed(axes):
             return replace(loaded, variables=options.placed(loaded.variables), revision=commit)
 
     if dduf_file is not None:
