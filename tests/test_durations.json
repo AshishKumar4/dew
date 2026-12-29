@@ -11447,13 +11447,13 @@ null,
 1014931456,
 "task"
 ],
-"tests/test_contracts_recurrence.py::test_the_ssd_port_holds_its_orders[first orders]": [
+"tests/test_contracts_recurrence.py::test_the_rime_ssd_scan_holds_its_orders[first orders]": [
 11.554,
 21.143,
 848773120,
 "task"
 ],
-"tests/test_contracts_recurrence.py::test_the_ssd_port_holds_its_orders[jvp of grad]": [
+"tests/test_contracts_recurrence.py::test_the_rime_ssd_scan_holds_its_orders[jvp of grad]": [
 8.009,
 13.633,
 848773120,
@@ -18292,12 +18292,6 @@ null,
 1119784960,
 "task"
 ],
-"tests/test_fla_gdn.py::test_each_of_a_ports_launches_steps_past_each_config_a_compile_refused_then_keeps_its_last[mamba2]": [
-0.285,
-null,
-1119784960,
-"task"
-],
 "tests/test_fla_gdn.py::test_inside_a_shard_map_that_checks_varying_axes_the_rule_runs": [
 3.366,
 7.746,
@@ -23366,7 +23360,7 @@ null,
 333570048,
 "task"
 ],
-"tests/test_gpu_recurrence.py::test_the_recurrences_run_on_this_gpu[SSD port]": [
+"tests/test_gpu_recurrence.py::test_the_recurrences_run_on_this_gpu[Rime SSD scan]": [
 0.0,
 null,
 333570048,
@@ -34068,41 +34062,6 @@ null,
 1.71,
 1.648,
 1690136576,
-"task"
-],
-"tests/test_mamba_ssd.py::test_a_mamba2_layer_on_the_port_matches_it_on_xla[bfloat16]": [
-14.791,
-22.183,
-1414033408,
-"task"
-],
-"tests/test_mamba_ssd.py::test_a_mamba2_layer_on_the_port_matches_it_on_xla[float32]": [
-25.256,
-30.028,
-1414033408,
-"task"
-],
-"tests/test_mamba_ssd.py::test_the_port_is_as_exact_as_mamba_ssm[whole-chunks]": [
-119.886,
-null,
-465760256
-],
-"tests/test_mamba_ssd.py::test_the_port_keeps_the_kernel_contract_on_a_mesh[data-split0]": [
-12.638,
-24.527,
-1414033408,
-"task"
-],
-"tests/test_mamba_ssd.py::test_the_port_keeps_the_kernel_contract_on_a_mesh[tensor-split1]": [
-9.837,
-9.575,
-1414033408,
-"task"
-],
-"tests/test_mamba_ssd.py::test_the_port_takes_widths_padded_to_powers_of_two": [
-3.602,
-10.077,
-1414033408,
 "task"
 ],
 "tests/test_map_judge.py::test_a_judge_pools_every_map_tasks_units_in_order_once": [
@@ -45156,7 +45115,7 @@ null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rated scan, port]": [
+"tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rated scan read wide, rime]": [
 1.587,
 3.685,
 1428045824,
@@ -45180,13 +45139,13 @@ null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel[16-False]": [
+"tests/test_recurrence_cells.py::test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel[16-False-measured0]": [
 3.509,
 null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel[32-True]": [
+"tests/test_recurrence_cells.py::test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel[32-True-measured1]": [
 3.608,
 null,
 1428045824,
@@ -45228,31 +45187,25 @@ null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_gdn_on_an_h100_takes_the_measured_port_unless_pinned": [
-3.766,
-null,
-1428045824,
-"task"
-],
-"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layer_port_from_host_operands[kimi-linear-kda-gated_delta_rule-fla]": [
+"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layers_kernel_from_host_operands[kimi-linear-kda-hand-gated_delta_rule-fla]": [
 0.507,
 null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layer_port_from_host_operands[nemotron-h-30b-ssd-ssd-pallas]": [
+"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layers_kernel_from_host_operands[nemotron-h-30b-ssd-dew-ssd-rime]": [
 0.37,
 null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layer_port_from_host_operands[nemotron-h-4b-ssd-ssd-pallas]": [
+"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layers_kernel_from_host_operands[nemotron-h-4b-ssd-dew-ssd-rime]": [
 0.421,
 null,
 1428045824,
 "task"
 ],
-"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layer_port_from_host_operands[qwen3-next-gdn-gated_delta_rule-fla]": [
+"tests/test_recurrence_cells.py::test_the_benchmark_runs_the_layers_kernel_from_host_operands[qwen3-next-gdn-hand-gated_delta_rule-fla]": [
 0.441,
 null,
 1428045824,
@@ -48783,7 +48736,7 @@ null,
 2962661376,
 "task"
 ],
-"tests/test_rime_facts.py::test_triton_charges_only_the_slices_each_mamba_chunk_reads": [
+"tests/test_rime_facts.py::test_triton_charges_only_the_slices_each_chunk_reads": [
 0.045,
 null,
 2962661376,

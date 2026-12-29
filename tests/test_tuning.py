@@ -24,8 +24,8 @@ from process_support import READ_ONLY, fresh, keeping_picks
 
 from dew.nn.kernels import (
     assembled,
+    fla_gdn,
     generation,
-    mamba_ssd,
     pick_store,
     refusals,
     tuning,
@@ -35,42 +35,33 @@ from dew.nn.kernels import (
 from dew.telemetry.benchmark import CuptiHeld
 
 CHUNK = 64
-"""The scan's chunk (`mamba_ssd.ssd_scan`'s, a power of two of at least 16)."""
+"""The rule's chunk (`fla_gdn`'s launches', 64 tokens)."""
 
 
-def scan(x, dt, a, b, c, d, h0):
-    """Mamba-2's chunked SSD scan on its ported Pallas launches (`mamba_ssd.ssd_scan`), interpreted where no
-    CUDA GPU is targeted, as the recurrence's dispatch calls it: its output and final state."""
-    return mamba_ssd.ssd_scan(x, dt, a, b, c, d, h0, None, CHUNK, not generation.cuda_at_least(8, 0),
-                              generation.numerics().accurate)
+def scan(q, k, v, g, beta, h0):
+    """fla's chunked gated delta rule on its ported Pallas launches (`fla_gdn.chunk_gated_delta_rule`),
+    interpreted where no CUDA GPU is targeted: its output and final state."""
+    return fla_gdn.chunk_gated_delta_rule(q, k, v, g, beta, h0, None, q.shape[-1] ** -0.5, CHUNK,
+                                          interpret=not generation.cuda_at_least(8, 0))
 
 
-def loss(x, dt, a, b, c, d, h0):
-    y, final = scan(x, dt, a, b, c, d, h0)
+def loss(q, k, v, g, beta, h0):
+    y, final = scan(q, k, v, g, beta, h0)
     return jnp.sum(y) + jnp.sum(final)
 
 
 def step():
-    """A step's gradient of the scan: its forward's launches and its reverse's."""
-    return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6)))
+    """A step's gradient of the rule: its forward's launches and its reverse's."""
+    return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5)))
 
 
-def _shapes(rows: int, heads: int = 2, width: int = 16, state: int = 16):
-    """A row of `rows` tokens: bf16 activations `x` `[1, rows, heads, width]` and `B`, `C` `[1, rows, 1,
-    state]` (whose chunk state and product launches each time a measured pick beside their derived config,
-    `mamba_ssd.MEASURED`), fp32 steps `[1, rows, heads]`, `A`, `D` `[heads]` and the initial state."""
+def _shapes(rows: int, heads: int = 2, width: int = 64):
+    """A row of `rows` tokens: bf16 queries and keys `[1, rows, 1, width]`, values `[1, rows, heads, width]`
+    and write gates `[1, rows, heads]`, fp32 log decays `[1, rows, heads]` and the initial memory."""
     bf16, fp32 = jnp.bfloat16, jnp.float32
     return tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
-        ((1, rows, heads, width), bf16), ((1, rows, heads), fp32), ((heads,), fp32),
-        ((1, rows, 1, state), bf16), ((1, rows, 1, state), bf16), ((heads,), fp32),
-        ((1, heads, width, state), fp32)))
-
-
-def operands(rows: int):
-    """Values at `_shapes(rows)`: a worker runs the step on them."""
-    keys = jax.random.split(jax.random.key(0), 7)
-    return tuple(jax.random.normal(key, spec.shape, jnp.float32).astype(spec.dtype)
-                 for key, spec in zip(keys, _shapes(rows), strict=True))
+        ((1, rows, 1, width), bf16), ((1, rows, 1, width), bf16), ((1, rows, heads, width), bf16),
+        ((1, rows, heads), fp32), ((1, rows, heads), bf16), ((1, heads, width, width), fp32)))
 
 
 def traced(rows: int) -> list[tuning.Observed]:
@@ -87,10 +78,11 @@ def taken(rows: int) -> dict[str, list]:
     return {type(each.op).__name__: list(dataclasses.astuple(each.config)) for each in traced(rows)}
 
 
-def picked(launch: tuning.Observed) -> Hashable:
-    """A config of `launch`'s space that is not the one it takes, the first in one order on every run."""
-    return next(config for config in sorted(launch.keyed.autotuning_configs, key=repr)
-                if config != launch.config)
+def relief(launch: tuning.Observed) -> tuple[Hashable, ...]:
+    """The config `launch` takes, then each its relief steps it to (`Relieved.relief`), each one it takes as
+    a pin; the config alone where its op states no relief."""
+    op = launch.op
+    return op.relief(launch.arguments, launch.config) if isinstance(op, tuning.Relieved) else (launch.config,)
 
 
 def stored_here(text: str) -> str:
@@ -130,12 +122,14 @@ class _Other:
 
 
 def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
-    """A Mamba-2 scan step's launches are recorded as it traces (`tuning.seen`), each keyed at its operands'
-    shapes. Each takes its heuristic; refused there, the next config its relief steps to, and refused at each,
-    its last, kept; a pinned config of its type (another type raises, naming why); and in a fresh process
-    reading picks (`tuning.reading`) its device's stored pick, beside another checkout's kernel, every launch
-    then settled. Nothing measures on a CPU or beside other work; under deterministic ops a process reads
-    none and launches its heuristics."""
+    """A gated delta rule step's launches are recorded as it traces (`tuning.seen`), each keyed at its
+    operands' shapes. Each takes its heuristic; refused there, the next config its relief steps to, and
+    refused at each, its last, kept; a pinned config of its type (another type raises, naming why); and in a
+    fresh process reading picks (`tuning.reading`) its device's stored pick, beside another checkout's
+    kernel, every launch then settled. Nothing measures on a CPU or beside other work; under deterministic
+    ops a process reads none, launches its heuristics and settles nothing. (Each launch's space is its
+    heuristic alone, so its stored pick is that config: a stored pick other than a launch's heuristic is
+    read in tests/test_tuning_store.py, `_choice`.)"""
     found, again = traced(64), traced(64)
     assert found and [each.keyed.autotuning_cache_key for each in found] == [
         each.keyed.autotuning_cache_key for each in again]
@@ -153,30 +147,26 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
             assert len(walk) == 1 or not op.keeps(ba, first), op
     heuristics = taken(64)
     # A pinned config of the launch's type wins, its others' launches their own; one of another type raises.
-    spaced = next(launch for launch in found if len(launch.keyed.autotuning_configs) > 1)
-    kind, pin = type(spaced.op), picked(spaced)
+    spaced = next(launch for launch in found if len(relief(launch)) > 1)
+    kind, pin = type(spaced.op), relief(spaced)[1]
     with tuning.pinned({kind: pin}):
         pinned = taken(64)
     assert pinned == {**heuristics, kind.__name__: list(dataclasses.astuple(pin))}, pinned
     with tuning.pinned({kind: _Other(1)}), pytest.raises(tuning.Unpinnable) as refused:
         taken(64)
     assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
-    # The picks a GPU measured, stored for this device, as a fresh process finds them: each spaced launch's
-    # other config, each other launch its heuristic.
+    # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch's config.
     timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
-    chosen = {type(launch.op): picked(launch) if len(launch.keyed.autotuning_configs) > 1 else launch.config
-              for launch in found}
     picks = pick_store.dumps_picks(jax.devices()[0].device_kind, tuple(
-        (launch.keyed, tuning.Timings({chosen[type(launch.op)]: timing})) for launch in found))
+        (launch.keyed, tuning.Timings({launch.config: timing})) for launch in found))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
     stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
-    assert stored == {kind.__name__: list(dataclasses.astuple(config)) for kind, config in chosen.items()}
-    assert stored != heuristics and tuned is True
+    assert stored == heuristics and tuned is True
     assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
-    repeatable, _, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
-    assert repeatable == heuristics
+    repeatable, settled, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
+    assert repeatable == heuristics and settled is False
 
 
 def with_foreign(text: str) -> str:
@@ -198,7 +188,7 @@ def test_a_step_settles_each_distinct_launch_once():
 
     def observed(function):
         with generation.assumed("sm80"), tuning.seen() as calls:
-            jax.make_jaxpr(jax.grad(function, argnums=(0, 1, 2, 3, 4, 5, 6)))(*_shapes(64))
+            jax.make_jaxpr(jax.grad(function, argnums=(0, 1, 2, 3, 4, 5)))(*_shapes(64))
         return calls
 
     def signatures(calls):
@@ -207,8 +197,7 @@ def test_a_step_settles_each_distinct_launch_once():
     with refusals.scope(), generation.assumed("sm80"):
         one = observed(loss)
         # A launch a refusal steps to another config (`Relieved.relief`), and each launch of its kind.
-        kind = next(type(call.op) for call in one if isinstance(call.op, tuning.Relieved)
-                    and len(call.op.relief(call.arguments, call.config)) > 1)
+        kind = next(type(call.op) for call in one if len(relief(call)) > 1)
 
         def states(calls):
             return [call for call in calls if type(call.op) is kind]
@@ -506,6 +495,22 @@ class _Facted(tuning.KernelOp):
         return not refused and super().pinnable(ba, config)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Fixed(tuning.KernelOp):
+    """A launch of one config, read from no device: a store describes it on a host whose backend is a stand-in
+    (`_TPU_LOADED_PROBE`), where a port's launch, whose tiles read the GPU's block, asks the backend for its
+    devices. It launches no kernel."""
+
+    config_cls: ClassVar[type] = _Blocks
+
+    def _fwd(self, x, *, config, return_residuals=False):
+        del config, return_residuals
+        return x, None
+
+    def _get_heuristics_config(self, ba):
+        return _Blocks(8, 4)
+
+
 def _facted_calls(*placements: tuning.Placement) -> list[tuning.Observed]:
     """One call of `_Facted` at each of `placements`: its keyed arguments its key's, its own the call's."""
     op = _Facted()
@@ -687,7 +692,7 @@ from jax._src import xla_bridge
 from jaxlib import xla_client
 from dew import _builds, _cache
 from dew.nn.kernels import pick_store, tuning, tuning_run
-from test_tuning import CHUNK, traced
+from test_tuning import _Fixed
 
 mode, tpu_so, other_so, alt_so, picks_path, build_arg = sys.argv[1:7]
 os.environ.pop("TPU_LIBRARY_PATH", None)
@@ -702,7 +707,8 @@ else:
 # Compile-only CPU hosts load the TPU plugin without attaching a live client in _backends; the stamp
 # must match an attached TPU host reporting platform_version for the same loaded binary.
 compile_only_ident = _builds.tpu_compiler_identity()
-launch = traced(CHUNK)[0]
+op = _Fixed()
+keyed = op.keyed(op.bind(jax.ShapeDtypeStruct((16, 64), jax.numpy.float32)))
 xla_bridge._backends["tpu"] = types.SimpleNamespace(platform_version="PJRT C API\\nlibtpu version 0.1.same")
 assert _builds.tpu_compiler_identity() == compile_only_ident
 jax.default_backend = lambda: "tpu"
@@ -710,22 +716,22 @@ _cache.keeps_picks = lambda: True
 _cache.kernel_picks_path = lambda _kind: picks_path
 
 ident = _builds.tpu_compiler_identity()
-code = tuning_run._calibration_code(launch.op)
+code = tuning_run._calibration_code(op)
 assert ident is not None and code is not None
 if mode == "write":
-    # One native timing for a scan launch. Its config stays readable when a different compiler
+    # One native timing for the launch. Its config stays readable when a different compiler
     # makes the timing unusable for calibration.
     price = tuning_run._Priced(tuning_run._Side(1.0e-4))
     run = [[types.SimpleNamespace(name="scan", milliseconds=0.12)]]
-    cfg = launch.config
+    cfg = keyed.heuristics_config
     bm = tuning_run._benchmarks({cfg: (run, 1.0, 2.0, {"scan"})}, {cfg: price}, calibration_code=code)
-    Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(launch.keyed, tuning.Timings(bm))]))
+    Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(keyed, tuning.Timings(bm))]))
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
     # Retargeting TPU_LIBRARY_PATH and replacing the path atomically on disk never alters live identity.
     os.environ["TPU_LIBRARY_PATH"] = alt_so
     os.replace(alt_so, tpu_so)
     assert _builds.tpu_compiler_identity() == ident
-    assert tuning_run._calibration_code(launch.op) == code
+    assert tuning_run._calibration_code(op) == code
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
 print(json.dumps({
     "ident": ident,

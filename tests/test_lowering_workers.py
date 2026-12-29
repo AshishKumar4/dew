@@ -12,7 +12,25 @@ import pytest
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import generation, launch_names, lowering_workers, mamba_ssd
+from dew.nn.kernels import chunked_launch, fla_gdn, generation, launch_names, lowering_workers
+
+SOLVE = {"chunk": 64, "sub": 16, "interpret": False}
+"""fla's kkt solve's options (`fla_gdn.KktSolve`): a Triton launch over 64-token chunks."""
+
+
+def _solve_shapes(tokens: int, sharding) -> tuple[jax.ShapeDtypeStruct, ...]:
+    """fla's kkt solve's operands over a row of `tokens` on `sharding`: bf16 keys `[1, tokens, 1, 64]`, the
+    fp32 cumulated decay and the bf16 write gate `[1, tokens, 2]`."""
+    return (jax.ShapeDtypeStruct((1, tokens, 1, 64), jnp.bfloat16, sharding=sharding),
+            jax.ShapeDtypeStruct((1, tokens, 2), jnp.float32, sharding=sharding),
+            jax.ShapeDtypeStruct((1, tokens, 2), jnp.bfloat16, sharding=sharding))
+
+
+def _solved(op, k, g, beta, *, bound: bool = False):
+    """`op` (a `fla_gdn.KktSolve`) over keys `k`, decay `g` and write gate `beta`, the rows' own chunks
+    (`chunked_launch.sequences`), as `SOLVE` launches it: called, or bound (`KernelOp.bind`) where `bound`."""
+    spans = chunked_launch.sequences(*k.shape[:2], chunk=SOLVE["chunk"])
+    return (op.bind if bound else op)(k, g, None, beta, *spans, **SOLVE)
 
 
 def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them():
@@ -192,7 +210,7 @@ def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_im
 @COMPILES_ON_CPU
 def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
     """A worker intercepts the launch and keys the real Triton lowering for reuse by the parent."""
-    from dew.nn.kernels import fla_gdn, kept_lowerings
+    from dew.nn.kernels import kept_lowerings
 
     asked = []
 
@@ -223,22 +241,20 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
     from dew.nn.kernels import compiling, options as kernel_options, refusals, report
     from dew.nn.kernels.lowered import kernel_calls
 
-    op = mamba_ssd.ChunkCumsum()
+    op = fla_gdn.KktSolve()
 
-    def requested(dt, a):
-        options = {"chunk": 64, "exact_sums": False, "interpret": False}
+    def requested(k, g, beta):
         if not standalone:
-            return op(dt, a, None, **options)
-        bound = op.bind(dt, a, None, **options)
+            return _solved(op, k, g, beta)
+        bound = _solved(op, k, g, beta, bound=True)
         config = bound.heuristics_config
-        values = op.replace(config=config)(dt, a, None, **options)
+        values = _solved(op.replace(config=config), k, g, beta)
         report.certified(op, bound, config)
         return values
 
     mesh = kc._device("sm90")
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    shapes = ((1, 192 if standalone else 320, 8), (8,))
-    args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in shapes)
+    args = _solve_shapes(192 if standalone else 320, whole)
     with kc.compiling_for("sm90", mesh), jax.default_matmul_precision("default"):
         before = {id(launch) for launch in report.certifications()}
         names = set()
@@ -251,7 +267,7 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
                      for binary in launch.kernels}
         assert len(names) == 2 and names == certified, (names, certified)
 
-        bound = op.bind(*args, None, chunk=64, exact_sums=False, interpret=False)
+        bound = _solved(op, *args, bound=True)
         opaque = contextvars.ContextVar("custom_state")
         with refusals.scope():
             first = op.remaining(bound)
@@ -294,9 +310,8 @@ def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context()
 
     mesh = kc._device("sm90")
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in ((1, 256, 8), (8,)))
-    op = mamba_ssd.ChunkCumsum()
-    settings = {"chunk": 64, "exact_sums": False, "interpret": False}
+    args = _solve_shapes(256, whole)
+    op = fla_gdn.KktSolve()
     opaque = contextvars.ContextVar("client")
     contexts = iter((object(), object()))
     refusal = _shared_refusal()
@@ -306,12 +321,12 @@ def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context()
             raise refusal
         return compile_it(lowered)
 
-    def step(dt, a):
+    def step(k, g, beta):
         with _records.scoped(opaque, next(contexts)):
-            return op(dt, a, None, **settings)
+            return _solved(op, k, g, beta)
 
     with kc.compiling_for("sm90", mesh), refusals.scope(), kc.certifying_aside_afresh(mesh.devices.flat[0]):
-        first = op.remaining(op.bind(*args, None, **settings))
+        first = op.remaining(_solved(op, *args, bound=True))
         with report.compiling_alone(constrained):
             lowered = options.owned_program(step).lower(*args)
         launched = refusals._launches(lowered)
@@ -380,8 +395,8 @@ and its dispatch."""
 
 
 @dataclasses.dataclass(frozen=True)
-class _TablesRead(mamba_ssd.ChunkCumsum):
-    """A chunked cumsum whose lowering, wherever it runs, notes the tables it lowers under (`_ENTERED`)."""
+class _TablesRead(fla_gdn.KktSolve):
+    """fla's kkt solve whose lowering, wherever it runs, notes the tables it lowers under (`_ENTERED`)."""
 
     def lowering(self, arguments, config):
         from dew.nn import sharding
@@ -414,8 +429,7 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
     mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     op = _TablesRead()
-    operands = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole)
-                     for shape in ((1, 192, 8), (8,)))
+    operands = _solve_shapes(192, whole)
     bank = _BANK
     many = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
     ambient, sizes = contextvars.copy_context(), {}
@@ -433,7 +447,7 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
     def taken(table) -> tuple:
         with (sharding.boxed({bank: ("embed", "mlp"), **table}, {bank: "exchange"}),
               generation.assumed("sm90")):
-            bound = op.bind(*operands, None, chunk=64, exact_sums=False, interpret=False)
+            bound = _solved(op, *operands, bound=True)
             # The kernels' context where the launch's lowering reads it (`report.lowered_launch`).
             parent = meshless(lambda: options.kernel_context().key, mesh)
             return parent, lowering_workers._Taken(
