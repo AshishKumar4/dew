@@ -206,15 +206,17 @@ _routed = bind(Statement("test_an_expert_routes_gather_holds_every_order", meani
 
 
 def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                     initial: jax.Array | None = None) -> jax.Array:
+                     initial: jax.Array | None = None, *, wide: bool = False) -> jax.Array:
     """Each token's routes' rows weighed and summed (`[tokens, width]`): `projected` the routes' rows in the
     experts' order (`[tokens * top_k, width]`), `weights` each token's routes' (`[tokens, top_k]`), `order`
     the sorted slots and `inverse` its inverse; after `initial` (`[tokens, width]`, a mixture's shared
-    experts' output) where given, the sum's first term; at least fp32, rounded once to the rows' dtype. Its
-    rows are read at their slots where it sums them, no `[tokens, top_k, width]` copy of them in slot order
-    made, and its reverse reads the token's cotangent at each sorted row (`order`), no scatter of them
-    either, the initial's cotangent the token's own."""
-    return _combined(projected, weights, order, inverse, *(() if initial is None else (initial,)))
+    experts' output) where given, the sum's first term; at least fp32, rounded once to the rows' dtype (or
+    kept wide when `wide` defers the final round until another linear term joins). Its rows are read at their
+    slots where it sums them, no `[tokens, top_k, width]` copy of them in slot order made, and its reverse
+    reads the token's cotangent at each sorted row (`order`), no scatter of them either, the initial's
+    cotangent the token's own."""
+    combine = _combined_wide if wide else _combined
+    return combine(projected, weights, order, inverse, *(() if initial is None else (initial,)))
 
 
 def _sums_after(scatter, refused: bool) -> bool:
@@ -227,26 +229,29 @@ def _sums_after(scatter, refused: bool) -> bool:
 def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
     """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`),
     after its `initial`: a down projection's that takes no `combined.Combined` in its own call."""
-    return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel(), combine.initial)
+    return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel(),
+                            combine.initial, wide=combine.wide)
 
 
 def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                      *initial: jax.Array) -> jax.Array:
+                      *initial: jax.Array, wide: bool = False) -> jax.Array:
     """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide after the
     `initial` term where given."""
     del order
-    return weighted(projected, inverse.reshape(weights.shape), weights, *initial)
+    out_dtype = at_least_fp32(projected.dtype) if wide else None
+    return weighted(projected, inverse.reshape(weights.shape), weights, *initial, out_dtype=out_dtype)
 
 
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                    *initial: jax.Array) -> jax.Array:
+                    *initial: jax.Array, wide: bool = False) -> jax.Array:
     """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
     (`routed.ROUTED`), from the `initial` term where given."""
     table = inverse.reshape(weights.shape)
     init = next(iter(initial), None)
-    if routed_kernel(projected, table, weights, initial=init) == 'rime':
-        return gather_sum(projected, table, weights, initial=init)
-    return _combined_meaning(projected, weights, order, inverse, *initial)
+    out_dtype = at_least_fp32(projected.dtype) if wide else None
+    if routed_kernel(projected, table, weights, initial=init, output=out_dtype) == 'rime':
+        return gather_sum(projected, table, weights, initial=init, dtype=out_dtype)
+    return _combined_meaning(projected, weights, order, inverse, *initial, wide=wide)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
@@ -278,6 +283,11 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
 
 _combined = bind(Statement("test_an_expert_routes_combine_holds_every_order", meaning=_combined_meaning),
                  Realization(_combined_value, pulled=_combined_pulled))
+_combined_wide = bind(
+    Statement("test_an_expert_routes_combine_holds_every_order",
+              meaning=functools.partial(_combined_meaning, wide=True)),
+    Realization(functools.partial(_combined_value, wide=True), pulled=_combined_pulled),
+)
 
 
 def _slot_sums(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
