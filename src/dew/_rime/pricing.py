@@ -235,9 +235,10 @@ def _leaf_reads(leaves: Sequence[jcore.Var], readers: Sequence[jcore.JaxprEqn]) 
         for at, atom in enumerate(equation.invars):
             if not isinstance(atom, jcore.Var) or (held := taken.get(atom)) is None:
                 continue
-            taking = equation.primitive in _TAKING and at == 0
-            took = math.prod(_typed(equation.outvars[0])[0]) * (_typed(atom)[2] or 0)
-            taken[atom] = held + took if taking else None
+            if equation.primitive in _TAKING and at == 0:
+                taken[atom] = held + math.prod(_typed(equation.outvars[0])[0]) * (_typed(atom)[2] or 0)
+            else:
+                taken[atom] = None
 
     def whole(var: jcore.Var) -> float:
         shape, _, itemsize = _typed(var)
