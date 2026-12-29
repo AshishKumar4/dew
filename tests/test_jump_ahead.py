@@ -19,7 +19,7 @@ from test_compile_ahead import gpus, need_ahead
 from dew._records import record
 from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import REMAT_POLICIES
+from dew.nn.backbones.decoder_block import DECODER_REMAT, REMAT_POLICIES, RematPolicy
 from dew.objectives.lm import LMObjective
 from dew.telemetry.compiles import BACKEND, EVENTS, Compiles
 from dew.training import MeshSpec, Trainer
@@ -577,7 +577,7 @@ HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 102
 """Sixteen rows of 512 tokens over a vocabulary of 1024."""
 
 
-def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, layers: int = 2,
+def hybrid(limit: int, remat: str | RematPolicy | None = None, split: int | str = "auto", *, layers: int = 2,
            routed: tuple[int, ...] = (1,), devices: int = 1) -> Trainer:
     """A bf16 decoder of gated delta net layers, each fourth layer (the last of two) an attention layer, whose
     feed-forwards at `routed` route 32 experts, two a token, on a compile-only B300: its experts' weights,
@@ -595,7 +595,8 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, l
                          dtype="bfloat16", layer_types=types,
                          kinds={"attention": {}, "linear_attention": {"mixer": delta}},
                          mixture={"experts": 32, "top_k": 2, "layers": routed},
-                         **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
+                         **({} if remat is None
+                            else {"remat": REMAT_POLICIES[remat] if isinstance(remat, str) else remat}))
     return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                    mesh=MeshSpec(fsdp=devices).build(gpus("sm103", devices, limit=limit)), split=split)
 
@@ -644,19 +645,23 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_slow_fsdp_
     and fits, and its fit, whose gathers at four microbatches outweigh the remat's at two, is repriced to
     the remat (`FitSearch.repriced`; row 21135). Each plan is kept under the figure that priced it:
     the fast run searches its own, never the slow run's record, and the slow run again starts at its own
-    (row 21137: records were kept under the run's stated FSDP rate alone, none here)."""
+    (row 21137: records were kept under the run's stated FSDP rate alone, none here). Its devices hold its
+    step at two microbatches at each remat from 'minimal_with_scan_and_conv' up the ladder, whichever the
+    pricing reads of its miss as fitting: a routed expert's derivative held at a heavier rung more than at a
+    lighter one (`DECODER_REMAT`), whose rooms a room fit to one alone left the rest short of."""
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import chosen
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    recomputing = DECODER_REMAT[DECODER_REMAT.index(REMAT_POLICIES["minimal_with_scan_and_conv"]):]
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
-        whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
-                         for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
+        whole4, *kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
+                          for remat, split in ((None, 4), *((policy, 2) for policy in recomputing)))
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         plans = []
         for figure in (1.0e7, 1.0e13, 1.0e7):
-            trainer = hybrid(max(whole4, kept2), devices=2)
+            trainer = hybrid(max(whole4, *kept2), devices=2)
             trainer._compiler._resumed_links = {link_topology(trainer.device_mesh, FSDP_AXIS): figure}
             plan = planned(trainer, HYBRID_TEXT)
             plans.append((plan["split"], plan["remat"] is not None,
