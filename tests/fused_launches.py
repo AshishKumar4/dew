@@ -8,7 +8,7 @@ step does (`test_frontier_composition.sm103_step`):
 
 A program its prepare leaves to its GPU (a convolution's, whose algorithm only its GPU picks) is compiled here
 offline, and what its GPU compiles is held to that as it runs (`model_flows.loaded`). A release of Rime or JAX
-that fuses more, or a flow's change, writes the table anew; one that fuses less is what
+that fuses more into a launch, or a flow's change, writes the table anew; one that fuses less is what
 `kernel_compile.held_fusions` is for. Run it where cuDNN is installed, which some generations' attention loads
 as it compiles, each process seeing none of the host's GPUs, for which cuDNN would take its kernels."""
 
@@ -90,8 +90,9 @@ def table(cells: Iterable[tuple[str, dict]]) -> dict:
             for kind, launches in kinds.items():
                 stated = found.setdefault(flow, {}).setdefault(kind, {"on": [], "fused": {}})
                 stated["on"].append(gpu)
-                for site, count in launches.items():
-                    stated["fused"].setdefault(site, {})[gpu] = count
+                for site, fused in launches.items():
+                    for arrays, count in fused.items():
+                        stated["fused"].setdefault(site, {}).setdefault(arrays, {})[gpu] = count
     return found
 
 

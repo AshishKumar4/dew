@@ -166,6 +166,47 @@ def _site(salt: int = 5461):
     return dew, reference, draw
 
 
+def stated(tmp_path, monkeypatch, launches):
+    """A flow stated `launches` (`kernel_compile.fused_products`) of its training step on an sm103."""
+    import fused_launches
+    import kernel_compile
+
+    table = fused_launches.table([("sm103", {"a flow": {"train": launches}})])
+    (tmp_path / "fused.json").write_text(json.dumps(table))
+    monkeypatch.setattr(kernel_compile, "FUSED", tmp_path / "fused.json")
+
+
+def test_a_launch_that_loses_one_of_the_parts_it_computes_fails_its_flow(tmp_path, monkeypatch):
+    """A B300's routed experts' down projection takes its gate and sums each token's experts in one launch.
+    With that sum kept out of it alone, as many fused launches are traced at that very site, still taking
+    their gate, which a count of them took for the same (row 21170)."""
+    import kernel_compile
+
+    from dew.nn import moe
+    from dew.nn.kernels.combined import Combined
+
+    shape = jax.ShapeDtypeStruct
+    layer = moe.ExpertMLP(8, 512, 256, dtype=jnp.bfloat16)
+    operands = shape((512, 256), jnp.bfloat16), shape((512, 2), jnp.float32), shape((512, 2), jnp.int32)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), *operands)
+
+    def compiled():
+        return kernel_compile.lowered_for(lambda variables, *given: layer.apply(variables, *given),
+                                          (variables, *operands), "sm103").compile()
+
+    whole = compiled()
+    with monkeypatch.context() as apart:
+        apart.setattr(moe, "_sums_after", lambda scatter, refused: isinstance(scatter, Combined))
+        lost = compiled()
+    fused, left = map(kernel_compile.fused_products, (whole, lost))
+    assert fused and {site: launches.total() for site, launches in fused.items()} == {
+        site: launches.total() for site, launches in left.items()}
+    stated(tmp_path, monkeypatch, fused)
+    kernel_compile.held_fusions("a flow", "train", whole, "sm103")
+    with pytest.raises(AssertionError, match="fewer fused products"):
+        kernel_compile.held_fusions("a flow", "train", lost, "sm103")
+
+
 def test_a_product_whose_fusion_is_lost_fails_its_flow(tmp_path, monkeypatch):
     """Two blocks' MLPs' gradient compiled for a B300, some products of each launched fused, and with either's
     products XLA's own. A flow stated the launches of one takes the program that fuses both's and refuses the
@@ -208,11 +249,8 @@ def test_a_product_whose_fusion_is_lost_fails_its_flow(tmp_path, monkeypatch):
     fuses_first, fuses_second = compiled("body"), compiled("mlp")
     first, second = map(kernel_compile.fused_products, (fuses_first, fuses_second))
     assert first and all("/mlp/mlp" in site for site in first)
-    assert {site.replace("/mlp/mlp", "/body/mlp"): count for site, count in first.items()} == second
-    (tmp_path / "fused.json").write_text(json.dumps(
-        {"a flow": {"train": {"on": ["sm103"],
-                              "fused": {site: {"sm103": count} for site, count in first.items()}}}}))
-    monkeypatch.setattr(kernel_compile, "FUSED", tmp_path / "fused.json")
+    assert {site.replace("/mlp/mlp", "/body/mlp"): launches for site, launches in first.items()} == second
+    stated(tmp_path, monkeypatch, first)
     for program in (compiled(None), fuses_first):
         kernel_compile.held_fusions("a flow", "train", program, "sm103")
     for program, target in ((fuses_second, "sm103"), (fuses_first, "sm89")):  # the last a GPU not stated
