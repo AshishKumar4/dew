@@ -41,8 +41,8 @@ from jax._src.pallas.pallas_call import pallas_call_p
 from jax.core import ShapedArray
 from jax.extend.backend import backends
 
-from dew._coordination import interrupts_held, interrupts_let_within
 from dew._devices import _lowering_target
+from dew._interrupts import interrupts_held, interrupts_let_within
 from dew.nn.derivative_kinds import Ordered, RowWeights, marked_call_p
 
 
@@ -1455,7 +1455,7 @@ def within_map[T](work: Callable[[], T], mesh, manual: Collection[str], *, check
     variance checked as the map checks it (`check_vma`). The one convention by which a program a map holds
     is traced again in it: a launch's identity a lowering reads before wrapping the launch in its map
     (`report.lowered_launch`). A call, as `meshless` is: the axes, the mesh and the check set and put back
-    with interrupts held (`dew._coordination.interrupts_let_within`), so none leaves this thread inside a
+    with interrupts held (`dew._interrupts.interrupts_let_within`), so none leaves this thread inside a
     map it never entered."""
     return interrupts_let_within(_within_map(mesh, manual, check_vma), work)
 
@@ -1497,7 +1497,7 @@ def meshless[T](work: Callable[[], T], mesh: jax.sharding.Mesh | None = None, *,
     `generation.unplaced`'s; a placement's abstract mesh and assumed target, `tuning_run`'s).
 
     A call, not a block: the meshes and axes are swapped and `within` entered with interrupts held, and all
-    of it put back with them held (`dew._coordination.interrupts_let_within`), so none leaves this thread
+    of it put back with them held (`dew._interrupts.interrupts_let_within`), so none leaves this thread
     with a mesh half swapped, or one that is never put back; one landing in `work` lands as it would around
     the call."""
     return interrupts_let_within(_unmeshed(mesh, within), work)
@@ -1528,7 +1528,7 @@ def meshes_again() -> Callable[[], contextlib.AbstractContextManager[None]]:
     abstract one, and the axes bound (a shard_map's body's), as a block that stands them again later, alone
     (`meshless`'s swaps), whatever stands around it: thread states apart from the settings
     `dew._cache.carried` holds. A block to enter with interrupts held, as `meshless` enters its own
-    (`dew._coordination.interrupts_let_within`, `kernels.selection`'s)."""
+    (`dew._interrupts.interrupts_let_within`, `kernels.selection`'s)."""
     concrete, abstract = mesh_lib.get_concrete_mesh(), jax.sharding.get_abstract_mesh()
     axes = jax_core.get_axis_env()
 
@@ -1547,7 +1547,7 @@ def on_host() -> Iterator[None]:
     """Compile-time evaluation on this host, no mesh in context (`meshless`'s swaps): a step traced under its
     devices' mesh (`jax.set_mesh`, a compile-only TPU topology's, a multi-process one's) would place an eager
     primitive's operands on devices that run nothing here. A block of a few host values, held from interrupts
-    from before its swaps to after they are put back (`dew._coordination.interrupts_held`), so one landing
+    from before its swaps to after they are put back (`dew._interrupts.interrupts_held`), so one landing
     as the block is entered, before its exit is armed, waits for its end rather than leave this thread with
     no mesh."""
     with (interrupts_held(), _unmeshed(None), jax.ensure_compile_time_eval(),

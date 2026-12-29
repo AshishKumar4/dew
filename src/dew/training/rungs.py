@@ -31,8 +31,9 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
-from dew._coordination import Produced, agreed_values, begun_behind, interrupts_held
+from dew._coordination import Produced, agreed_values, begun_behind
 from dew._devices import FRACTIONS, device_memory, fraction_name
+from dew._interrupts import interrupts_held
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
 from dew.communicators import held as sized_pool, loaded_program
@@ -291,11 +292,13 @@ def keep_rung(path: Path, key: Mapping[str, JSON], rung: JSON) -> None:
     _cache.keep(path, {'key': dict(key), 'rung': rung}, "a step's rung")
 
 
-def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapping[str, JSON],
-                 named: str | None, flops: Produced[StepFlops | None]) -> Produced[None]:
+def kept_counted(path: Path, key: Mapping[str, JSON], rung: Mapping[str, JSON], named: str | None,
+                 flops: Produced[StepFlops | None]) -> Produced[None]:
     """`keep_rung` of `rung` with the FLOPs its executable counts (`plan_flops`), by the executable's
-    fingerprint (`named`), where it differs from the `recorded` one, once their count is done: what a
-    run's first steps do not wait for. A read of `path` in this process (`recorded_rung`) waits for it;
+    fingerprint (`named`), where the record at `path` as it stands once their count is done, and every write
+    of it registered before this one, holds another: what a run's first steps do not wait for. A record
+    already holding it (a later compile's, its FLOPs read off it) is left as it is, never replaced by its
+    own contents. A read of `path` in this process (`recorded_rung`) waits for it;
     its failure, the count's among it, is the future's. The write the count runs once done holds no
     executable: a count is held by its executable's weak key (`instrumentation.counting`), and one its
     callback held would never go. Written behind whoever ends the count, or hands on one already done
@@ -309,8 +312,9 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
         try:
             flops = counted.result()
             chosen = {**rung, 'flops': None if flops is None else [named, *dataclasses.astuple(flops)]}
-            # After another write of `path`, the record `recorded` read is that write's, not this plan's.
-            if before is not None or recorded != chosen:
+            # Read as it stands, every write registered before this one done: the record its plan read may
+            # be another's since, and the one it reads now this plan's already.
+            if _cache.read_kept(path) != {'key': dict(key), 'rung': chosen}:
                 keep_rung(path, key, chosen)
         except BaseException as failed:
             finished(failed)

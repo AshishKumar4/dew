@@ -1292,18 +1292,29 @@ def refusal(error: BaseException) -> dict:
 
 @contextlib.contextmanager
 def an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None,
-                     handler: Callable[[int, FrameType | None], None] = signal.default_int_handler
-                     ) -> Iterator[list[int]]:
+                     handler: Callable[[int, FrameType | None], None] = signal.default_int_handler,
+                     from_held: bool = False, once: bool = False) -> Iterator[list[int]]:
     """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
     where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
     one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
     (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
     block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
-    returns or raises. The program's handler is `handler` within the block, Python's own by default."""
-    codes = {function.__code__ for function in functions}
-    calls = [0]
+    returns or raises. The program's handler is `handler` within the block, Python's own by default. With
+    `from_held`, the events count from the first in an interrupt hold (`dew._interrupts.interrupts_held`): one
+    landing sooner is as one landing before the call. `once`, each place in the code counts the first time the
+    block reaches it: a block that makes its calls over and over is swept over what they are, not how many."""
+    from dew._interrupts import _Interrupts
 
-    def counted() -> None:
+    codes = {function.__code__ for function in functions}
+    calls, counting = [0], not from_held
+    met: set[tuple[str, CodeType, int]] = set()
+
+    def counted(event: str, code: CodeType, offset: int) -> None:
+        nonlocal counting
+        counting = counting or isinstance(signal.getsignal(signal.SIGINT), _Interrupts)
+        if not counting or (once and (event, code, offset) in met):
+            return
+        met.add((event, code, offset))
         calls[0] += 1
         if calls[0] == landing + 1:
             signal.raise_signal(signal.SIGINT)
@@ -1313,13 +1324,13 @@ def an_interrupt_at(landing: int, *functions: Callable[..., object], left: threa
             left.set()
         caller = frame.f_back if event == "call" else frame
         if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
-            counted()
+            counted(event, caller.f_code, caller.f_lasti)
 
-    def jumped(_code: CodeType, offset: int, destination: int) -> None:
+    def jumped(code: CodeType, offset: int, destination: int) -> None:
         # A backward jump, where Python runs a signal's handler (`JUMP_BACKWARD`'s periodic check): raised
         # here, the interrupt is the jump's own, whatever handler its offset has.
         if destination < offset:
-            counted()
+            counted("jump", code, offset)
 
     monitoring = sys.monitoring
     tool = next(each for each in range(6) if monitoring.get_tool(each) is None)

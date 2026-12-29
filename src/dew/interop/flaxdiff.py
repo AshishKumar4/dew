@@ -34,6 +34,7 @@ import numpy as np
 from jax.typing import DTypeLike
 
 from dew import _records
+from dew._coordination import Admitted, admitting, every_process
 from dew.interop.config_records import NativeFields
 from dew.interop.layouts import ConfigLayout, config_fields
 from dew.nn.backbones.ssm_dit import HybridSSMAttentionDiT
@@ -105,12 +106,18 @@ def read_checkpoint(directory: str | os.PathLike, *, ema: bool = True, best: boo
     state = "best_state" if best else "state"
     weights = "ema_params" if ema else "params"
     pytree = ocp.PyTreeCheckpointHandler()
-    with ocp.Checkpointer(pytree) as checkpointer:
-        metadata = pytree.metadata(path)
-        selected = {state: {weights: metadata.tree[state][weights]}}
-        restore_args = jax.tree.map(lambda _: ocp.RestoreArgs(restore_type=np.ndarray), selected)
-        tree = checkpointer.restore(path, args=ocp.args.PyTreeRestore(
-            item=selected, restore_args=restore_args, partial_restore=True))
+
+    def read(admitted: Admitted) -> dict:
+        # Orbax ends the restore at a barrier of every process, so none enters it past another's failure.
+        with ocp.Checkpointer(pytree) as checkpointer:
+            metadata = pytree.metadata(path)
+            selected = {state: {weights: metadata.tree[state][weights]}}
+            restore_args = jax.tree.map(lambda _: ocp.RestoreArgs(restore_type=np.ndarray), selected)
+            admitted("the restore")
+            return checkpointer.restore(path, args=ocp.args.PyTreeRestore(
+                item=selected, restore_args=restore_args, partial_restore=True))
+
+    tree = admitting("FlaxDiff checkpoint read", None, read, among=every_process())
     return dict(tree[state][weights]["params"])
 
 

@@ -38,6 +38,7 @@ from serving_support import (
     hybrid_task,
     kernels_of,
     narrowing,
+    padded,
     paged_rows,
     parallel_hybrid_model,
     placed,
@@ -911,6 +912,76 @@ def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
     for refused in (lambda: ended.reload(params, begun), lambda: NativeRolloutServer(ended)):
         with pytest.raises(ValueError):
             refused()
+
+
+def test_an_interrupt_at_each_point_of_a_rollout_servers_load_leaves_its_weights_and_version_one():
+    """An interrupt landing on the main thread at each place in a native rollout server's load, a snapshot's
+    reading and placing beside the one served (`Server.prepared`) and its taking its place (`_reloaded`) among
+    them, leaves the server on one snapshot whole, the last or the new: the next draw is that version's own,
+    under the version the server reports (row 21033's review: one landing past the weights' swap left them
+    under the old cache, or the old version's name)."""
+    from process_support import an_interrupt_at
+
+    from dew.inference.engine import Engine
+    from dew.inference.rollouts import NativeRolloutServer
+
+    lone = TextGeneration(decoder(), initialized(decoder()), sampling=GREEDY)
+    snapshots = (lone.variables, jax.tree.map(jnp.negative, lone.variables))
+    prompt, budget = SHORT[0]
+    drawn = [tuple(drew(lone.bind(weights)(padded(prompt), budget, key=0), budget)[0])
+             for weights in snapshots]
+    assert drawn[0] != drawn[1]
+    server = NativeRolloutServer(Server.from_task(lone, slots=1, capacity=lone.model.max_seq_len))
+    try:
+        landing, landed, versions = 0, True, []
+        while landed:
+            asked = server.version + 1
+            with an_interrupt_at(landing, NativeRolloutServer.load, Engine.reload, Server.reload,
+                                 Server.prepared, Server._reloaded, once=True) as events, contextlib.suppress(
+                                     KeyboardInterrupt):
+                server.load(snapshots[asked % 2], asked)
+            landed = events[0] > landing
+            draw = server.submit(prompt, budget, key=0).result(timeout=120)
+            assert draw.version == server.version and draw.tokens == drawn[draw.version % 2], landing
+            versions.append(draw.version == asked)
+            landing += 1
+    finally:
+        server.close()
+    assert len(set(versions)) == 2 and versions[-1], versions
+
+
+def test_an_interrupt_at_each_point_of_a_requests_withdrawal_leaves_it_withdrawn_or_running():
+    """An interrupt landing on the main thread at each place in the withdrawal of a running request
+    (`Server.cancel`) and in the step that retires it (`_retired`) leaves the request running, to end with its
+    draws, or withdrawn, to end cancelled at a step after; one whose withdrawal returned ends so, its slot
+    free, never with its cancellation lost to a step an interrupt cut short (row 21033's review)."""
+    from concurrent.futures import CancelledError
+
+    from process_support import an_interrupt_at
+
+    lone = TextGeneration(decoder(), initialized(decoder()), sampling=GREEDY)
+    server = Server.from_task(lone, slots=1, capacity=lone.model.max_seq_len)
+    prompt, budget = SHORT[0]
+    landing, landed, ends = 0, True, set()
+    while landed:
+        ticket = server.submit(prompt, budget, key=0)
+        while not server.occupancy:
+            server.step()
+        withdrawn = False
+        with an_interrupt_at(landing, Server.cancel.__wrapped__, Server._stepped, Server._retired,
+                             once=True) as events, contextlib.suppress(KeyboardInterrupt):
+            server.cancel(ticket)
+            withdrawn = True
+            server.step()
+        landed = events[0] > landing
+        while server.busy:
+            server.step()
+        assert ticket.done() and not server.occupancy, landing
+        cancelled = isinstance(ticket.exception(), CancelledError)
+        assert cancelled or not withdrawn, landing
+        ends.add(cancelled)
+        landing += 1
+    assert landing > 2 and True in ends, ends
 
 
 def test_a_released_server_keeps_no_weight_and_reuses_its_programs_over_the_next():

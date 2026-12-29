@@ -12,11 +12,9 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import itertools
 import logging
 import statistics
 import time
-from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 
@@ -34,7 +32,7 @@ from dew._pool import host_resources, share_among, sharing_key
 from dew._records import JSON
 from dew.batch import Variables
 from dew.distributed.placement import placed_bytes
-from dew.inference.engine import compiled_behind
+from dew.inference.engine import compiled_behind, stream_behind
 from dew.inference.pages import laid
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_kernel import (
@@ -122,11 +120,6 @@ from dew.telemetry.room import stated
 _log = logging.getLogger(__name__)
 
 
-_POOLED_SERVERS: defaultdict[tuple[int, ...], Iterator[int]] = defaultdict(itertools.count)
-"""The servers made over several processes, each made on every one, so its number is the same on each: what
-names its stream of agreements (`agreeing_apart`)."""
-
-
 class Programs:
     """One server's programs: those that step its rows over its cache (`over`) and those that move its
     pages, tables and states (`movers`)."""
@@ -195,7 +188,7 @@ class Programs:
         agreed: rows move down for one that is there (`Server._compacted`)."""
         self.padding = Padding()
         """Which smaller steps have paid for their compile (`call_ahead`)."""
-        self._stream = f"serving-call-ahead/{next(_POOLED_SERVERS[self.processes])}" if self.pooled else None
+        self._stream = stream_behind("serving-call-ahead", self.processes)
         """The stream its compiles behind the steps agree in, over several processes (`call_ahead`)."""
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
         """Each kind of call the steps have made, its admission as shapes."""

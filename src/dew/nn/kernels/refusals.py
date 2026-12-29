@@ -25,7 +25,7 @@ import jax
 import numpy as np
 
 from dew import _cache, _facts, _records
-from dew._coordination import interrupts_held
+from dew._interrupts import interrupts_held
 from dew.nn.kernels import generation, lowerings
 from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations

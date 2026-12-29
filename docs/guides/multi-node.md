@@ -81,6 +81,8 @@ When one process exits with an error, the launcher stops the others and exits wi
 
 A rank killed by a signal is reported as `was killed by SIGKILL`, and the launch exits with 128 plus the signal number, as a shell reports it. Ctrl-C, a scheduler's SIGTERM and a closed terminal all stop the whole pool the same way, by sending each rank SIGTERM. A JAX process in a pool takes SIGTERM as a preemption notice, so `Trainer.fit` writes a checkpoint at the step every rank agrees on and exits with 143 ([Checkpoints](checkpoints.md#preemption)). Any other program keeps running until the launcher kills it.
 
+A program you start yourself on each node, without the launcher, can get Ctrl-C (SIGINT) on one rank alone. `Trainer.fit` then stops every rank at the same step, a step or two later, without a checkpoint of that step. The interrupted rank raises `KeyboardInterrupt`, or whatever your own handler raises, and the others raise `PeerCancelled`, which names it. If the run ends first, it completes as usual and `fit` raises the same way on its way out. A handler that raises nothing stops no rank.
+
 When the launcher itself received the signal, it gives the ranks 300 seconds to checkpoint and exit before it sends SIGKILL, and a second signal kills them at once. When a rank failed, the others are waiting in a collective for it, so they get 10 seconds. Rank 0 is killed last, because its process holds the pool's coordination service, and a rank that outlived it would abort with an XLA `Check failure` that looks like a crash of its own.
 
 ## Plain machines

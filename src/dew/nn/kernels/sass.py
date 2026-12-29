@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 
 from dew import _devices
+from dew._interrupts import interrupts_held
 
 _LISTINGS: collections.OrderedDict[tuple[Path, bytes], str] = collections.OrderedDict()
 _LISTINGS_LOCK = threading.Lock()
@@ -28,7 +29,7 @@ def sass_listing(elf: bytes) -> str | None:
     if tool is None:
         return None
     key = (tool, hashlib.blake2b(elf, digest_size=16).digest())
-    with _LISTINGS_LOCK:
+    with interrupts_held(), _LISTINGS_LOCK:
         if key in _LISTINGS:
             _LISTINGS.move_to_end(key)
             return _LISTINGS[key]
@@ -37,7 +38,7 @@ def sass_listing(elf: bytes) -> str | None:
         cubin.flush()
         listing = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name], capture_output=True,
                                  text=True, check=True).stdout
-    with _LISTINGS_LOCK:
+    with interrupts_held(), _LISTINGS_LOCK:
         _LISTINGS[key] = listing
         _LISTINGS.move_to_end(key)
         while len(_LISTINGS) > _MAX_LISTINGS:

@@ -46,8 +46,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import jax
 
 from dew import _cache
-from dew._coordination import interrupts_held
 from dew._devices import RIME_PLATFORMS
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 if TYPE_CHECKING:
@@ -170,7 +170,7 @@ def schema(files: Sequence[bytes]) -> Schema:
     `PyUpb_Descriptor_GetDef`). Made under a lock, so callers asking at once share one schema, not one each
     with every other's classes let go."""
     key = tuple(files)
-    # Taken with interrupts held (`dew._coordination.interrupts_held`): from Python 3.14 one landing as the
+    # Taken with interrupts held (`dew._interrupts.interrupts_held`): from Python 3.14 one landing as the
     # lock is taken, before its block's exit is armed, would leave it taken, and every later count and
     # compile reading a module waiting for ever (row 20832).
     with interrupts_held(), _SCHEMAS_HELD:

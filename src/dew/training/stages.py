@@ -54,11 +54,12 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
+import rime as _rime
 from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
+from dew._cache import Same
 from dew._coordination import agreed
-from dew._keys import parameter_key, parameters_key
 from dew.batch import FROZEN, Variables, at_path, everything, select
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused, kept_axes
@@ -928,11 +929,17 @@ def _rows_of(number, output, lead: int | None, uniform: set[int]) -> tuple | Non
     return number
 
 
+def _keyed(value) -> Hashable:
+    """An equation's parameters, or a literal's value, as `_Numbering` keys them: one key wherever they
+    compute alike in this process (`rime.canonical_parameter_key`), a part it cannot digest by itself."""
+    digest, held = _rime.canonical_parameter_key(value, domain="dew.stages.v1")
+    return digest, tuple(map(Same, held))
+
+
 class _Numbering:
     """Numbers for expressions, one an expression however often it is formed: an input, a constant, or an
     equation's result over numbered operands (`_expressions`), keyed by the primitive and its parameters
-    as programs are keyed (`dew._keys.parameters_key`); a stack's value numbered row by
-    row, a tuple of its rows' numbers."""
+    (`_keyed`); a stack's value numbered row by row, a tuple of its rows' numbers."""
 
     def __init__(self):
         self.numbers: dict[Hashable, int] = {}
@@ -975,7 +982,7 @@ class _Numbering:
     def read(self, numbers: dict, value) -> int | tuple[int, ...] | None:
         """`value`'s number among a program's `numbers` (`program`): a literal's of its own."""
         if isinstance(value, jcore.Literal):
-            number = self.number(("literal", str(value.aval), parameter_key(value.val)))
+            number = self.number(("literal", str(value.aval), _keyed(value.val)))
             held = np.asarray(value.val)
             if held.dtype.kind == "f" and bool(np.all(held >= 0)):
                 # A literal with no negative entry, a sum's starting zero among them (`summed`).
@@ -993,8 +1000,7 @@ class _Numbering:
         if primitive is jax.lax.add_p and all(tuple(shape) == () for shape in shapes) and all(
                 operand in self.nonnegative for operand in operands):
             return [self.summed(operands)]
-        held = {key: setting for key, setting in params.items() if not (spread and key in _SHAPED)}
-        _, keyed = parameters_key(equation.primitive, held)
+        keyed = _keyed({key: setting for key, setting in params.items() if not (spread and key in _SHAPED)})
         # An entrywise result over operands of one shape, or scalars, reads no shape; one that broadcasts
         # an operand's axes of one entry reads which.
         mapped = programs.entrywise(primitive)
