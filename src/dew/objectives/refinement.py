@@ -135,10 +135,11 @@ class RefinementLoss:
     def work(self, model, lengths) -> float:
         """Its queries' work (`refined`): its trained query's, forward and backward, each row or packed
         document at its own drawn time (`times`), and each forward-only evaluation continuing its teacher
-        (`continued`) at the one later pass's time the call shares (`later_times`)."""
-        counts = query_flops(model)
-        return (3 * counts.refined_flops(lengths, own_time=True)
-                + self.continued(model) * counts.refined_flops(lengths, own_time=False))
+        (`continued`) at the one later pass's time the call shares (`later_times`), none where it continues
+        none."""
+        counts, continued = query_flops(model), self.continued(model)
+        trained = 3 * counts.refined_flops(lengths, own_time=True)
+        return trained + continued * counts.refined_flops(lengths, own_time=False) if continued else trained
 
     def best(self, losses: Sequence[jax.Array] | None, weights: jax.Array, owned: jax.Array,
              masses: jax.Array, *, pass_weights: Sequence[jax.Array] | None = None) -> jax.Array | None:

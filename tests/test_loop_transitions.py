@@ -416,12 +416,23 @@ def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time(
                     "a streamed loop's refined estimate", seeds=SEEDS, truth_fn=queried(float64_twin(looped)))
 
 
+BESIDE = {"delta": (("attention",), "", None),
+          "attention2": (("attention",), "_attention", "_attention2"),
+          "nested": (("first", "attention"), "_5-first_9-attention", "_6-second_9-attention"),
+          "nested of unique names": (("first", "attention"), "_attention", "_attn2"),
+          "an underscored sibling": (("left_q",), "_left_q", "_q")}
+"""Each branch layer's form beside its attention (`_attentions`): the attention's branch path, and its
+controller's and the other attention's own names past their layer's (`pass_rules.controllers`): a layer's
+own where it holds one site; each attention's own name where no two of a layer's share one, as releases
+hold them; else each one's whole path, each branch's name after its length."""
+
+
 def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
     """An 8-layer attention decoder looped over layers 2 to 6 by `RULE`, every other layer's attention a
-    parallel layer's branch where `wrapped` (Falcon-H1's form), beside a delta net, or a second attention
-    (`beside`), whose output it scales by zero, its attention's by one; or (`"nested"`) the first of two
-    branches, `first` and `second`, each such a parallel layer of an attention beside a delta net, the
-    second's output scaled by zero."""
+    parallel layer's branch where `wrapped` (Falcon-H1's form, `BESIDE`), whose output it scales by one, the
+    rest's by zero: beside a delta net or a second attention; the first of two branches `first` and
+    `second`, each a parallel layer of an attention beside a delta net, their attentions of one name or each
+    its own; or a branch `left_q` beside a branch `left` of an attention `q` and a delta net."""
 
     def parallel(name: str, mixer, aside: str, other) -> ParallelMixer:
         return ParallelMixer(branches=(ParallelBranch(name, mixer, 1.0, 1.0),
@@ -434,6 +445,11 @@ def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
     if beside == "nested":
         inner = parallel("attention", AttentionMixer(), "delta", delta())
         branch = parallel("first", inner, "second", inner)
+    elif beside == "nested of unique names":
+        branch = parallel("first", parallel("attention", AttentionMixer(), "delta", delta()),
+                          "second", parallel("attn2", AttentionMixer(), "delta", delta()))
+    elif beside == "an underscored sibling":
+        branch = parallel("left_q", AttentionMixer(), "left", parallel("q", AttentionMixer(), "d", delta()))
     else:
         other = delta() if beside == "delta" else AttentionMixer()
         branch = parallel("attention", AttentionMixer(), beside, other)
@@ -446,30 +462,33 @@ def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
         dtype=jnp.float32)
 
 
-@pytest.mark.parametrize("beside", ["delta", "attention2", "nested"])
+@pytest.mark.parametrize("beside", list(BESIDE))
 def test_write_control_reaches_a_parallel_layers_attention_branch(beside):
     """Write control reaches an attention that is a parallel layer's branch as it reaches one that is a
     layer's own mixer (`pass_rules.write_sites`): a loop of both, its write control and transitions drawn
     nonzero, computes what the loop of direct attentions computes with the same attention leaves, its
-    logits and their gradients. Beside a second attention, each branch is a site of its own
-    (`loop_write_{layer}_{branch}`), its prior its own writes: the first branch's controller and writes are
-    what the direct attention's are, whatever the second's. Two attentions of one name, each a branch of
-    a branch of its own, are two sites, each named by its whole branch path
-    (`loop_write_{layer}_{branch}_{attention}`), each writing and reading its own."""
+    logits and their gradients. Beside a second attention, each branch is a site of its own, its prior its
+    own writes: the first branch's controller and writes are what the direct attention's are, whatever the
+    second's. Each controller holds the name `BESIDE` states: an attention's own where a layer's are
+    distinct, nested or not (the names releases hold), its whole path where two share one, a sibling's of
+    underscores never another's (`pass_rules.controllers`)."""
     plain, wrapped = _attentions(wrapped=False), _attentions(wrapped=True, beside=beside)
     init = jax.jit(lambda key, ids: nn.unbox(wrapped.init(key, ids, train=False)))
-    site = ("first", "attention") if beside == "nested" else ("attention",)
-    controller = "" if beside == "delta" else "_" + "_".join(site)
-    aside = "second_attention" if beside == "nested" else beside
+    site, controller, aside = BESIDE[beside]
 
     def unwrapped(params):
         # The branch layers' attention leaves, and their branch's controller, as a direct attention holds
-        # them; the second attention's own aside.
+        # them; the other attention's own aside.
+        def own(name: str) -> str | None:
+            # A branch layer's controller's name past its layer's, None for any other leaf.
+            layer = name.removeprefix("loop_write_").partition("_")[0]
+            return name.removeprefix(f"loop_write_{layer}") if name.startswith("loop_write_") else None
+
         held = {name: ({**tree, "self_attn": functools.reduce(operator.getitem, site, tree["self_attn"])}
                        if name.startswith("layers_") and int(name.split("_")[1]) % 2 else tree)
-                for name, tree in params.items()
-                if not (name.startswith("loop_write_") and name.endswith(f"_{aside}"))}
-        return {(name.removesuffix(controller) if name.startswith("loop_write_") else name): tree
+                for name, tree in params.items() if aside is None or own(name) != aside}
+        assert all(own(name) in (None, "", controller) for name in held), sorted(held)
+        return {(name.removesuffix(controller) if own(name) == controller else name): tree
                 for name, tree in held.items()}
 
     def draw(seed):
