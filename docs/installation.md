@@ -135,6 +135,8 @@ With post55, a norm or a grouped product you choose to run on XLA keeps that cho
 
 With post56, the warning about composites declined after partitioning names only the ones Rime could not launch. A plain bfloat16 product, which Rime leaves to XLA by design on some GPUs, no longer appears in it.
 
+With post57, two programs that differ only in the names they were traced under no longer share an entry of the compilation cache, so a profile or an HLO dump shows the names of the program you ran. Each program compiles once more the first time it runs under this build.
+
 Each commit on the release branch (`release/<version>`) says what it fixes and why Dew needs it. A fix leaves the build once a JAX release has it.
 
 ## Optional extras
