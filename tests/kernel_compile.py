@@ -113,14 +113,14 @@ def lowered_for(fn, args, generation: str, expected: Expected | None = None, *, 
 
 
 FUSED = Path(__file__).with_name("fused_launches.json")
-"""The launches of Rime's GEMMs that compute more than their product (`fused_products`) in each model flow's
+"""The launches of Rime's GEMMs that do more than their product (`fused_products`) in each model flow's
 Dew programs (`model_flows.FLOWS`) and the frontier step, by the flow and its program's kind: the GPU
 generations it was compiled for (`on`), and by where each was traced and what it reads and writes (`fused`)
 how many on each, one named on none of them launching none there (`fused_launches.py` writes it)."""
 
 
 def _arrays(shape) -> list[str]:
-    """The element type of each array of an instruction's `shape` (an `xla.ShapeProto`), a tuple's in order."""
+    """The element type of each array of an instruction's `shape` (`xla.ShapeProto`), a tuple's in order."""
     from dew.telemetry import hlo
 
     if shape.tuple_shapes:
@@ -129,14 +129,17 @@ def _arrays(shape) -> list[str]:
 
 
 def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
-    """A compiled program's launches of Rime's GEMMs that compute more than their product, as each plan says
-    (Rime's `describe_custom_call_attributes`), by the whole name JAX traced each under, its module's path in
-    it, below the function compiled (`jit(...)`, which a program's wrapper names), and by the arrays each
-    reads and writes, by their types (`bf16 bf16 s32 -> bf16`). What a launch computes beside its product it
-    reads: a gate's other rows, a combine's weights and places, a bias, an accumulator. So one that lost a
-    part and kept another is another launch here, as one left plain is missing (rows 21023, 21170), whether
-    its product is then XLA's or a launch of its own. A part that reads nothing (an activation), lost beside
-    one that does, is the one no launch's arrays tell."""
+    """A compiled program's launches of Rime's GEMMs that do more than their product, by the whole name JAX
+    traced each under, its module's path in it, below the function compiled (`jit(...)`, which a program's
+    wrapper names), and by the arrays each reads, in no order, and writes, by their types
+    (`bf16 bf16 s32 s32 -> f32`). One does more where its plan says it computes more (Rime's
+    `describe_custom_call_attributes`), or where it reads more than a product's two operands and a grouped
+    one's sizes: its rows through a combine's table, which no plan says (row 21170: a mixture's combine
+    dropped from its down projection's derivative left every launch a plan calls fused). What a launch does
+    beside its product it reads, a gate's other rows, a combine's weights and places, a bias, an accumulator,
+    so one that lost a part and kept another is another launch here, and one left plain is none (row 21023),
+    whether its product is then XLA's or a launch of its own. A part that reads nothing (an activation), lost
+    beside one that does, is the one no launch's arrays tell (row 21180)."""
     import rime
 
     from dew.telemetry import hlo
@@ -149,26 +152,44 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
             if op.custom_call_target != "__rime$kernel":
                 continue
             config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
-            if rime.describe_custom_call_attributes(config["attributes"])["fused"]:
-                read = [each for operand in op.operands for each in arrays[op.computation, operand]]
+            fused = rime.describe_custom_call_attributes(config["attributes"])["fused"]
+            read = sorted(each for operand in op.operands for each in arrays[op.computation, operand])
+            if fused or fused is not None and len(read) > 3:
                 launches = found.setdefault(op.proto.metadata.op_name.partition("/")[2], Counter())
                 launches[f"{' '.join(read)} -> {' '.join(written)}"] += 1
     return found
 
 
+def _short(stated: Mapping[str, int], launched: Mapping[str, int]) -> bool:
+    """Whether a site's `launched` (`fused_products`) lack one of its `stated`: each of those is met by a
+    launch of its own that writes the same and reads all it reads, or more, as one that does more has lost
+    nothing."""
+    left = Counter(launched)
+    for arrays, count in sorted(stated.items(), key=lambda each: -len(each[0])):
+        read, _, written = arrays.partition(" -> ")
+        for has in sorted(left, key=len):
+            also, _, writes = has.partition(" -> ")
+            if writes == written and Counter(read.split()) <= Counter(also.split()):
+                met = min(count, left[has])
+                left[has] -= met
+                count -= met
+        if count:
+            return True
+    return False
+
+
 def held_fusions(flow: str, kind: str, program: jax.stages.Compiled, target: str) -> None:
     """Raise unless the `flow`'s Dew program `kind`, compiled for the GPU generation `target` as it runs
-    there, launches fused all that is stated of it (`FUSED`), and that is stated: one left plain runs at the
-    product's speed, which Rime may leave to XLA by design, so no other check reads it."""
+    there, launches fused all that is stated of it (`FUSED`, `_short`), and that is stated: one left plain
+    runs at the product's speed, which Rime may leave to XLA by design, so no other check reads it."""
     stated, launched = json.loads(FUSED.read_text())[flow][kind], fused_products(program)
     if target not in stated["on"]:
         raise AssertionError(f"{flow}: {FUSED.name} says nothing of its {kind} on {target}, only on "
                              f"{', '.join(stated['on'])}: write it anew (tests/fused_launches.py)")
-    lost = {site: {"stated": want, "launched": dict(launched.get(site, {}))}
-            for site, launches in stated["fused"].items()
-            if (want := {arrays: on[target] for arrays, on in launches.items() if target in on})
-            and any(launched.get(site, {}).get(arrays, 0) < count for arrays, count in want.items())}
-    if lost:
+    wanted = {site: {arrays: on[target] for arrays, on in launches.items() if target in on}
+              for site, launches in stated["fused"].items()}
+    if lost := {site: {"stated": want, "launched": dict(launched.get(site, {}))}
+                for site, want in wanted.items() if _short(want, launched.get(site, {}))}:
         raise AssertionError(f"{flow}: its {kind} launches fewer fused products on {target} than "
                              f"{FUSED.name} states: {lost}")
 

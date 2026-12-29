@@ -176,10 +176,11 @@ def stated(tmp_path, monkeypatch, launches):
     monkeypatch.setattr(kernel_compile, "FUSED", tmp_path / "fused.json")
 
 
-def test_a_launch_that_loses_one_of_the_parts_it_computes_fails_its_flow(tmp_path, monkeypatch):
-    """A B300's routed experts' down projection takes its gate and sums each token's experts in one launch.
-    With that sum kept out of it alone, as many fused launches are traced at that very site, still taking
-    their gate, which a count of them took for the same (row 21170)."""
+def test_a_launch_that_loses_one_of_the_parts_it_does_fails_its_flow(tmp_path, monkeypatch):
+    """A B300's routed experts trained: their down projection's derivative reads the tokens' cotangent through
+    its combine's table. With the combine kept out of that product's call, and nothing else changed, the
+    launches Rime's plans call fused are all still there, and the flow fails for the one that reads less
+    (row 21170). A launch that reads more than is stated of it has lost nothing."""
     import kernel_compile
 
     from dew.nn import moe
@@ -191,20 +192,29 @@ def test_a_launch_that_loses_one_of_the_parts_it_computes_fails_its_flow(tmp_pat
     variables = jax.eval_shape(layer.init, jax.random.key(0), *operands)
 
     def compiled():
-        return kernel_compile.lowered_for(lambda variables, *given: layer.apply(variables, *given),
-                                          (variables, *operands), "sm103").compile()
+        def loss(variables, *given):
+            y = layer.apply(variables, *given)
+            assert isinstance(y, jax.Array)
+            return jnp.sum(y.astype(jnp.float32) ** 2)
+
+        jax.clear_caches()  # A trace kept from the last compile would hold the call as it was then.
+        return kernel_compile.lowered_for(jax.grad(loss, argnums=(0, 1, 2)), (variables, *operands),
+                                          "sm103").compile()
 
     whole = compiled()
     with monkeypatch.context() as apart:
         apart.setattr(moe, "_sums_after", lambda scatter, refused: isinstance(scatter, Combined))
         lost = compiled()
     fused, left = map(kernel_compile.fused_products, (whole, lost))
-    assert fused and {site: launches.total() for site, launches in fused.items()} == {
-        site: launches.total() for site, launches in left.items()}
+    assert left and all(fused[site] >= launches for site, launches in left.items())
     stated(tmp_path, monkeypatch, fused)
     kernel_compile.held_fusions("a flow", "train", whole, "sm103")
     with pytest.raises(AssertionError, match="fewer fused products"):
         kernel_compile.held_fusions("a flow", "train", lost, "sm103")
+    read_less = {site: {arrays.partition(" ")[2]: count for arrays, count in launches.items()}
+                 for site, launches in fused.items()}
+    stated(tmp_path, monkeypatch, read_less)
+    kernel_compile.held_fusions("a flow", "train", whole, "sm103")
 
 
 def test_a_product_whose_fusion_is_lost_fails_its_flow(tmp_path, monkeypatch):
