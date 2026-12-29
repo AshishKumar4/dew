@@ -5,8 +5,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
-from collections.abc import Mapping, Sequence
-from types import MappingProxyType
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -14,7 +13,7 @@ import numpy as np
 
 from dew._coordination import read_by_holders
 from dew._hashing import fmix32
-from dew.checkpoints._bank_rows import BankRows
+from dew.checkpoints._bank_rows import ReadRows
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.kernels.options import program
 
@@ -28,14 +27,12 @@ def _word_type(width: int) -> type:
     return {1: np.uint8, 2: np.uint16}.get(width, np.uint32)
 
 
-def _mixed(module, words, index, counted=None):
+def _mixed(module, words, index):
     """The two marks of 32-bit `words` at their flat positions `index`, in `module` (NumPy on the
     host, jax.numpy on the devices): each word mixed with its index times a seed (`fmix32`) and the
-    words summed, wrapping, but those `counted`, where given, as 0."""
-    def mark(seed: int):
-        mixed = fmix32(words ^ (index * module.uint32(seed)))
-        return module.sum(mixed if counted is None else mixed * counted, dtype=module.uint32)
-    return module.stack([mark(seed) for seed in _SEEDS])
+    words summed, wrapping, so a leaf's marks are its parts' summed."""
+    return module.stack([module.sum(fmix32(words ^ (index * module.uint32(seed))), dtype=module.uint32)
+                         for seed in _SEEDS])
 
 
 @functools.partial(program, static_argnums=(1, 2))
@@ -43,7 +40,7 @@ def _marks(leaves: list[jax.Array], own: tuple[tuple[int, ...], ...],
            rows: tuple[tuple[int, ...] | None, ...]) -> jax.Array:
     """Two 32-bit marks of each leaf's stored bits at their positions, `[leaves, 2]`, of its `own` shape's
     leading elements alone: a host table's own rows, which a placement holds padded (`HeldRows.own_shape`);
-    or, where `rows` names the stored row each of a leaf's is (`BankRows`), of each stored row once.
+    or, where `rows` names the stored row each of a leaf's is (`BankRows`), of those rows at their places.
 
     Each 32-bit word of a leaf's storage, in memory order (an 8-byte element
     is two, a narrower one is widened), is mixed with its flat index
@@ -68,11 +65,8 @@ def _leaf_marks(leaf: jax.Array, rows: tuple[int, ...] | None = None) -> jax.Arr
     stride = 1
     for axis in reversed(range(bits.ndim)):
         if axis == 0 and rows is not None:
-            # Each row at the stored row's own place, one held again counted where it is held first.
-            first = [row not in rows[:at] for at, row in enumerate(rows)]
-            places, counted = (np.asarray(each, np.uint32).reshape(-1, *[1] * (bits.ndim - 1))
-                               for each in (rows, first))
-            return _mixed(jnp, bits, index + places * jnp.uint32(stride), counted)
+            places = np.asarray(rows, np.uint32).reshape(-1, *[1] * (bits.ndim - 1))
+            return _mixed(jnp, bits, index + places * jnp.uint32(stride))
         index = index + jax.lax.broadcasted_iota(jnp.uint32, bits.shape, axis) * jnp.uint32(stride)
         stride = stride * bits.shape[axis] % 2 ** 32
     return _mixed(jnp, bits, index)
@@ -116,8 +110,8 @@ def digest_paths(tree) -> DigestPaths:
             for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
 
 
-def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False, paths: DigestPaths | None = None,
-            banks: Mapping[tuple[str, ...], BankRows] = MappingProxyType({})) -> str:
+def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False, paths: DigestPaths | None = None
+            ) -> str:
     """The SHA-256 of `tree`'s paths, shapes, dtypes and each leaf's marks (`_marks`), taken of the bytes as
     stored, whatever dtypes JAX allows now, each host table `rows` names at its own rows (`HeldRows`): one
     digest of a table however many devices held it padded. The device leaves are marked in one call a set of
@@ -125,9 +119,8 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False, paths: Dig
     array is marked on the host, so a float64 leaf restored with x64 off has the digest it was saved with. A
     device leaf in host memory is marked on the devices one leaf at a time, so no more than one is copied off
     the host at once. Every process of the job digests a tree together, but one a process holds `alone`, on
-    its own devices, which it asks no other of. A leaf of `banks`, by its path's names, read by the rows each
-    stage holds (`BankRows`), some by several stages, is digested as the bank it was read of, each row once at
-    its own place."""
+    its own devices, which it asks no other of. A bank read by where its rows are placed (`ReadRows`) is
+    digested as the bank it was read of, each of its arrays' rows at their own places in it."""
     flat = jax.tree_util.tree_leaves_with_path(tree)
     if paths is None:
         spelling = [jax.tree_util.keystr(path) for path, _ in flat]
@@ -138,31 +131,42 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False, paths: Dig
             raise ValueError("the frozen collection differs from its recorded digest paths")
         flat = [by_name[key] for key in keys]
         spelling = [name for _, name in paths]
-    held_of = [banks.get(rows.names(path)) for path, _ in flat]
-    own = [bank.shape if bank is not None
-           else rows.own_shape(rows.names(path), np.shape(leaf)) if rows.entries else np.shape(leaf)
-           for (path, leaf), bank in zip(flat, held_of, strict=True)]
-    # The plan: each set of devices' device-memory leaves marked in one call, each host-memory leaf alone.
+    own = [rows.own_shape(rows.names(path), np.shape(leaf))
+           if rows.entries and not isinstance(leaf, ReadRows) else np.shape(leaf) for path, leaf in flat]
+    # Each array to mark: its leaf's index, and the stored row each of its rows is, where it holds some alone.
+    pieces: list[tuple[int, jax.Array, tuple[int, ...] | None]] = []
+    for index, (_, leaf) in enumerate(flat):
+        if isinstance(leaf, ReadRows) and leaf.bank.shared:
+            pieces.append((index, leaf.arrays[0], None))
+        elif isinstance(leaf, ReadRows):
+            pieces += [(index, array, group.rows)
+                       for group, array in zip(leaf.bank.groups, leaf.arrays, strict=True)]
+        elif isinstance(leaf, jax.Array):
+            pieces.append((index, leaf, None))
+    # The plan: each set of devices' device-memory arrays marked in one call, each host-memory array alone.
     plan: list[tuple[frozenset, list[int], bool]] = []
     on_device: dict[frozenset, list[int]] = {}
-    for index, (_, leaf) in enumerate(flat):
-        if isinstance(leaf, jax.Array) and leaf.sharding.memory_kind in (None, "device"):
-            on_device.setdefault(frozenset(leaf.sharding.device_set), []).append(index)
-        elif isinstance(leaf, jax.Array):
-            plan.append((frozenset(leaf.sharding.device_set), [index], True))
-    plan = [(devices, indices, False) for devices, indices in on_device.items()] + plan
+    for place, (_, array, _) in enumerate(pieces):
+        if array.sharding.memory_kind in (None, "device"):
+            on_device.setdefault(frozenset(array.sharding.device_set), []).append(place)
+        else:
+            plan.append((frozenset(array.sharding.device_set), [place], True))
+    plan = [(devices, places, False) for devices, places in on_device.items()] + plan
     # Each part's marks where its leaves are held, every process taking those it holds none of from one that
     # holds them, in one round where some part spans fewer than every process (a stage of one process's
     # devices, `dew.training.stages`): every process digests the tree alike.
-    held = [_held_marks([flat[index][1] for index in indices], tuple(own[index] for index in indices),
-                        tuple(None if (bank := held_of[index]) is None else bank.rows for index in indices),
-                        pinned).tolist()
-            if flat[indices[0]][1].sharding.addressable_devices else None for _, indices, pinned in plan]
+    held = [_held_marks([pieces[place][1] for place in places],
+                        tuple(own[pieces[place][0]] for place in places),
+                        tuple(pieces[place][2] for place in places), pinned).tolist()
+            if pieces[places[0]][1].sharding.addressable_devices else None for _, places, pinned in plan]
     # A tree one process holds alone lies on its own devices, each part read here.
     reads = ([read for read in held if read is not None] if alone
              else read_by_holders(held, [devices for devices, _, _ in plan]))
-    marks = {index: np.asarray(mark, np.uint32) for (_, indices, _), read in zip(plan, reads, strict=True)
-             for index, mark in zip(indices, read, strict=True)}
+    marks: dict[int, np.ndarray] = {}
+    for (_, places, _), read in zip(plan, reads, strict=True):
+        for place, mark in zip(places, read, strict=True):
+            index = pieces[place][0]
+            marks[index] = marks.get(index, np.zeros(2, np.uint32)) + np.asarray(mark, np.uint32)
     digest = hashlib.sha256()
     for index, (_, leaf) in enumerate(flat):
         if index not in marks:

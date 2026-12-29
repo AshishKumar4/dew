@@ -16,17 +16,17 @@
 # (the JAX fork's audit of 2026-11-26, its C01/C02).
 """A GPU compile's buffers read from its buffer assignment (`dew.training.live_buffers`): XLA:GPU's heap
 simulation, which XLA:CPU keeps none of, its scanned stacks, and a compile-only twin's probe of the device's
-own compile. Each compiles its program anew (`dew._cache.uncached`): an XLA:GPU executable JAX's persistent
+own compile. Each compiles its program anew (`uncached`): an XLA:GPU executable JAX's persistent
 cache loads states no buffer assignment, so a test served one by the GPU tier's shared cache read none
 (rows 14089-14091)."""
 import jax
 import jax.experimental.topologies as topologies
 import jax.numpy as jnp
 import pytest
+from cold_compiles import uncached
 from jax.sharding import PartitionSpec
 from live_buffers_support import counted, scanned_hidden, temporaries
 
-from dew._cache import uncached
 from dew.telemetry.instrumentation import compiled_memory
 from dew.training.live_buffers import assignment_of
 from dew.training.memory import LIMIT_EXIT

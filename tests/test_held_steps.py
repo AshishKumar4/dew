@@ -128,9 +128,9 @@ def test_a_placed_steps_compile_limit_gives_back_the_state_it_reuses():
     lowered over, the state held nothing, and XLA stopped the step at its buffer assignment past a limit it
     fit within (review of row 12465). Its figures are read off the same step compiled ahead for a GPU of its
     generation, no binary of the step itself made before."""
+    from cold_compiles import uncached
     from token_support import token_rows
 
-    from dew._cache import uncached
     from dew.distributed.batches import shard_batch
     from dew.nn.kernels.generation import compile_only_gpus, device_generation
     from dew.objectives.lm import LMObjective

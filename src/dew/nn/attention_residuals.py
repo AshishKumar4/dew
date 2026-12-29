@@ -76,7 +76,7 @@ from .sharding import (
 )
 
 if TYPE_CHECKING:
-    from .pass_rules import RowWeights
+    from .pass_rules import RowWeights, WriteSlot, WriteSpec
 
 
 @dataclasses.dataclass(frozen=True)
@@ -522,9 +522,13 @@ class ReadBank:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
+    writes: WriteSpec | None = None
+    """The run's write control (`pass_rules.WriteSpec`): its attention layers' before their output projection;
+    None where it controls none."""
 
     @classmethod
-    def over(cls, sources, opened, weights, first, sites, keys=None, mid_sites=(), *, differential=False):
+    def over(cls, sources, opened, weights, first, sites, keys=None, mid_sites=(), *, differential=False,
+             writes: WriteSpec | None = None):
         """Stack the sub-block after its first read, which has no partial offset yet; `keys`, the loop's of
         the sources its layers read, where they read them (`DepthAttention.identity_keys`); `mid_sites`, its
         layers' feed-forwards' reads where they read apart (`ResidualReads.sublayers`), as many sources as
@@ -535,7 +539,7 @@ class ReadBank:
 
         rows = LayerRows(stacked(sites), stacked(mid_sites) if mid_sites else None)
         return cls(sources, opened, jnp.asarray(weights, jnp.float32), rows, first,
-                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential)
+                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential, writes)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
@@ -563,6 +567,7 @@ class PassRead:
     parameters: Any = None
     differential: bool = struct.field(pytree_node=False, default=False)
     site: DepthAttention | None = None
+    write_slot: WriteSlot | None = None
 
     @property
     def apart(self) -> bool:
@@ -596,6 +601,7 @@ class SpanState:
     finished: jax.Array | None
     written: Any
     index: jax.Array
+    writes: tuple[jax.Array, ...] | None = None
 
     def closed(self, out: jax.Array) -> SpanState:
         """The state past the sub-block that ends at `out`."""
@@ -604,7 +610,7 @@ class SpanState:
             self.written, out.astype(self.written.dtype) - self.opened.astype(self.written.dtype), index, 0)
         finished = None if self.finished is None else jax.lax.dynamic_update_index_in_dim(
             self.finished, (out - self.opened).astype(self.finished.dtype), index, 0)
-        return SpanState(out, finished, written, index + 1)
+        return SpanState(out, finished, written, index + 1, self.writes)
 
     def carried(self, out: jax.Array) -> SpanCarry:
         """The stream past the sub-block that ends at `out` beside the state past it (`closed`)."""
@@ -660,19 +666,25 @@ class SpanReads:
     (`ResidualReads.differential_attention`, `PassRead`)."""
     capture_bundle: bool = struct.field(pytree_node=False, default=False)
     replay_record: tuple[jax.Array, SpannedBundle] | None = None
+    writes: WriteSpec | None = None
+    """The sub-blocks' write control (`pass_rules.WriteSpec`), each controlled layer's prior and tables
+    stacked over the sub-blocks; None where it controls none."""
 
     def rows(self, first: int, count: int):
         assert self.parameters is not None, "a first pass's sub-blocks read nothing"
         start = first - self.first
         return jax.tree.map(lambda table: table[start:start + count], self.parameters)
 
-    def at(self, state: SpanState, parameters) -> PeriodReads | None:
-        """The reads of the sub-block `state` opens, its layers' rows `parameters`; None in a first pass."""
+    def at(self, state: SpanState, parameters,
+           writes: WriteSpec | None = None) -> PeriodReads | WriteSpec | None:
+        """The reads of the sub-block `state` opens, its layers' rows `parameters`, beside its write control
+        `writes`; a first pass, reading nothing, its write control alone."""
         if self.parameters is None:
-            return None
+            return writes
         assert state.finished is not None
-        return span_reading(self, self.fixed, self.weights, state.opened, state.finished, state.index,
+        read = span_reading(self, self.fixed, self.weights, state.opened, state.finished, state.index,
                             parameters)
+        return dataclasses.replace(read, writes=writes)
 
 
 def split_period_rows(rows: LayerRows, index: jax.Array, *, groups: tuple[tuple[int, int], ...],
@@ -777,6 +789,7 @@ class PeriodReads:
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
     split_groups: tuple[tuple[int, int], ...] = struct.field(pytree_node=False, default=())
+    writes: WriteSpec | None = None
 
     def rows(self, first: int, count: int):
         if self.split_groups:
@@ -1042,7 +1055,7 @@ def scalar_time_prefers_xla(values, at) -> bool:
     grouped products are named XLA's (`generation.chosen(grouped_matmul=...)`), and where none is named, on
     a target whose receipt measured XLA ahead (`grouped_cells.adapted_shift_prefers_xla`); a named launch
     (`'mosaic'`) takes the shift. The one decision the read (`anchored_departure`) and its pass's
-    fixed-source precompute (`looping._batched_fixed_scores`) both read (row 19292)."""
+    fixed-source precompute (`spanned.span_reads`) both read (row 19292)."""
     from .kernels import generation, grouped_cells, selection
 
     if jnp.ndim(at) != 1:

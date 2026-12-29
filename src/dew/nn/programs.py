@@ -41,6 +41,7 @@ from jax._src.pallas.pallas_call import pallas_call_p
 from jax.core import ShapedArray
 from jax.extend.backend import backends
 
+from dew._coordination import interrupts_held, interrupts_let_within
 from dew._devices import _lowering_target
 from dew.nn.derivative_kinds import Ordered, RowWeights, marked_call_p
 
@@ -1469,20 +1470,40 @@ def on_each_device() -> Iterator[None]:
         yield
 
 
+type _Made = Callable[[], contextlib.AbstractContextManager[None]]
+
+
+def meshless[T](work: Callable[[], T], mesh: jax.sharding.Mesh | None = None, *,
+                within: Sequence[_Made] = ()) -> T:
+    """`work()` with no mesh in context, abstract or concrete, but `mesh` where given, nor its axes bound or
+    checked, under a trace too: a program begun within another's trace (a shard_map's body, whose mesh JAX
+    refuses to resize, `jax.sharding.use_abstract_mesh`, and whose manual axes a checked shard_map binds and
+    asks its values to state their variance over, `check_vma`) takes none of its mesh, `mesh` as a program
+    set on it takes it (`jax.set_mesh`: its jits record it as theirs). `jax.set_mesh` does the mesh's swaps
+    but refuses to run under a trace. Each of `within` makes a block that `work` runs in too, made and entered
+    in its order once the meshes are swapped (a GPU target named against the facts of no mesh,
+    `generation.unplaced`'s; a placement's abstract mesh and assumed target, `tuning_run`'s).
+
+    A call, not a block: the meshes and axes are swapped and `within` entered with interrupts held, and all
+    of it put back with them held (`dew._coordination.interrupts_let_within`), so none leaves this thread
+    with a mesh half swapped, or one that is never put back; one landing in `work` lands as it would around
+    the call."""
+    return interrupts_let_within(_unmeshed(mesh, within), work)
+
+
 @contextlib.contextmanager
-def meshless(mesh: jax.sharding.Mesh | None = None) -> Iterator[None]:
-    """No mesh in context, abstract or concrete, but `mesh` where given, nor its axes bound or checked, under
-    a trace too: a program begun within another's trace (a shard_map's body, whose mesh JAX refuses to
-    resize, `jax.sharding.use_abstract_mesh`, and whose manual axes a checked shard_map binds and asks its
-    values to state their variance over, `check_vma`) takes none of its mesh, `mesh` as a program set on it
-    takes it (`jax.set_mesh`: its jits record it as theirs). `jax.set_mesh` does the mesh's swaps but refuses
-    to run under a trace."""
+def _unmeshed(mesh: jax.sharding.Mesh | None, within: Sequence[_Made] = ()) -> Iterator[None]:
+    """`meshless`'s swaps and blocks, a block entered with interrupts held (`meshless`, `meshes_again`,
+    `on_host`): a generator's block is entered by a call, past which an interrupt lands before the block's
+    exit is armed."""
     abstract = mesh_lib.abstract_mesh_context_manager.swap_local(
         mesh_lib.empty_abstract_mesh if mesh is None else mesh.abstract_mesh)
     concrete = mesh_lib.device_context.swap_local(mesh_lib.empty_concrete_mesh if mesh is None else mesh)
     axes = jax_core.axis_env_state.swap_local(jax_core.top_axis_env)
     try:
-        with jax_config._check_vma(new_val=False):
+        with jax_config._check_vma(new_val=False), contextlib.ExitStack() as entered:
+            for block in within:
+                entered.enter_context(block())
             yield
     finally:
         jax_core.axis_env_state.set_local(axes)
@@ -1493,15 +1514,16 @@ def meshless(mesh: jax.sharding.Mesh | None = None) -> Iterator[None]:
 def meshes_again() -> Callable[[], contextlib.AbstractContextManager[None]]:
     """The meshes in context here, JAX's concrete one (whose devices a target's facts are read from) and its
     abstract one, and the axes bound (a shard_map's body's), as a block that stands them again later, alone
-    (`meshless`), whatever stands around it: thread states apart from the settings `dew._cache.carried`
-    holds."""
+    (`meshless`'s swaps), whatever stands around it: thread states apart from the settings
+    `dew._cache.carried` holds. A block to enter with interrupts held, as `meshless` enters its own
+    (`dew._coordination.interrupts_let_within`, `kernels.selection`'s)."""
     concrete, abstract = mesh_lib.get_concrete_mesh(), jax.sharding.get_abstract_mesh()
     axes = jax_core.get_axis_env()
 
     @contextlib.contextmanager
     def again() -> Iterator[None]:
-        with meshless(None if concrete.empty else concrete), jax.sharding.use_abstract_mesh(abstract):
-            # `meshless` puts back the axes that stood around it.
+        with _unmeshed(None if concrete.empty else concrete), jax.sharding.use_abstract_mesh(abstract):
+            # `_unmeshed` puts back the axes that stood around it.
             jax_core.axis_env_state.set_local(axes)
             yield
 
@@ -1510,10 +1532,14 @@ def meshes_again() -> Callable[[], contextlib.AbstractContextManager[None]]:
 
 @contextlib.contextmanager
 def on_host() -> Iterator[None]:
-    """Compile-time evaluation on this host, no mesh in context (`meshless`): a step traced under its
+    """Compile-time evaluation on this host, no mesh in context (`meshless`'s swaps): a step traced under its
     devices' mesh (`jax.set_mesh`, a compile-only TPU topology's, a multi-process one's) would place an eager
-    primitive's operands on devices that run nothing here."""
-    with meshless(), jax.ensure_compile_time_eval(), jax.default_device(_host_device()):
+    primitive's operands on devices that run nothing here. A block of a few host values, held from interrupts
+    from before its swaps to after they are put back (`dew._coordination.interrupts_held`), so one landing
+    as the block is entered, before its exit is armed, waits for its end rather than leave this thread with
+    no mesh."""
+    with (interrupts_held(), _unmeshed(None), jax.ensure_compile_time_eval(),
+          jax.default_device(_host_device())):
         yield
 
 

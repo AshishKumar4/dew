@@ -393,8 +393,12 @@ class Interval:
         self.steps += 1
         self.samples += rows_of(batch)
         self.computed = None if self.computed is None or computed is None else self.computed + computed
-        self.flops = (None if self.flops is None or flops is None
-                      else self.flops + collections.Counter((flops,)))
+        # The loop's own counter, counted in place: a log takes it whole and starts another (`take`), and a
+        # pooled update's tally holds a copy of it through its step (row 20837).
+        if flops is None:
+            self.flops = None
+        elif self.flops is not None:
+            self.flops[flops] += 1
         if self.book is None:
             self.book = self.fresh = fresh_book(loss)
         aux = {} if aux is None else aux
@@ -408,8 +412,9 @@ class Interval:
             self.inspected = sampled if self.inspected is None else latest(sampled, self.inspected)
         self.book = bookkeep(*booked(self.book, self.fresh, loss, finite, committed, aux))
         if self.window > 1 and committed is not None:
-            self.tallies.append(Tally(self.since_log, self.samples, self.computed, self.flops, self.waited,
-                                      self.compiling))
+            self.tallies.append(Tally(self.since_log, self.samples, self.computed,
+                                      None if self.flops is None else collections.Counter(self.flops),
+                                      self.waited, self.compiling))
             if isinstance(loss, Settled):
                 self.watched_step(step, loss)
             self.seen()

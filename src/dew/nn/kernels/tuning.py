@@ -1006,8 +1006,7 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     traced = function.source if isinstance(function, Prepared) else function
     # A fresh function, which JAX's tracing cache keys by its identity: it keys a callable by equality, so an
     # equal hook of another call would take this one's program.
-    with programs.meshless():
-        closed = jax.make_jaxpr(lambda *values: traced(*values))(*arguments)
+    closed = programs.meshless(lambda: jax.make_jaxpr(lambda *values: traced(*values))(*arguments))
     return tuning_evidence.fingerprint(closed)
 
 
