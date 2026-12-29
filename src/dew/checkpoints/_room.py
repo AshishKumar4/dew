@@ -33,9 +33,17 @@ import numpy as np
 import orbax.checkpoint as ocp
 from etils import epath
 
-from dew._coordination import broadcast_from_process_zero, from_every_process
+from dew._coordination import (
+    PeerFailure,
+    broadcast_from_process_zero,
+    by_rank,
+    from_every_process,
+    participants,
+)
+from dew._interrupts import HEARD
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._step_files import FROZEN_STORE
+from dew.checkpoints.submesh import unique_shards
 from dew.telemetry.records import CheckpointSkipped
 
 if TYPE_CHECKING:
@@ -64,6 +72,13 @@ class Room:
 def need(tree) -> int:
     """The bytes of the arrays a save of `tree` writes."""
     return sum(leaf.nbytes for leaf in jax.tree.leaves(tree) if isinstance(leaf, (jax.Array, np.ndarray)))
+
+
+def need_here(tree) -> int:
+    """The bytes a local save of `tree` writes on this process's disk: of each array, every index this
+    process's devices hold, once."""
+    return sum(sum(data.nbytes for _, data in unique_shards(leaf, replica_id=None))
+               for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.Array))
 
 
 STORAGE = (ValueError, RuntimeError, OSError)
@@ -96,15 +111,26 @@ def short(error: BaseException | None, room: Callable[[], tuple[int, int, int] |
 def agreed_short(checkpoints: Checkpoints, error: BaseException | None, size: int) -> BaseException | None:
     """The failure of a save of `size` bytes where any process's failed for room (`short`), every process
     told alike: this process's own, or where it saved, a peer's said; None where every process saved. An
-    error of any other kind, this process's or a peer's, is raised."""
-    verdict = "room" if short(error, lambda: checkpoints.room.held(checkpoints.directory), size) else (
-        "other" if error is not None else None)
-    verdicts = from_every_process(verdict)
-    if "other" in verdicts:
-        if error is not None and verdict == "other":
+    error of any other kind, this process's or a peer's, is raised. A peer's failure this process's commit
+    ended on (`_commits`) is the peer's to say."""
+    if error is None or isinstance(error, PeerFailure):
+        verdict = None
+    elif short(error, lambda: checkpoints.room.held(checkpoints.directory), size):
+        verdict = "room"
+    else:
+        verdict = "other"
+    verdicts = by_rank(from_every_process(verdict))
+    other = next((rank for rank, said in verdicts.items() if said == "other"), None)
+    if other is not None:
+        if error is None or verdict == "room":
+            raise PeerFailure(f"process {other}'s checkpoint save failed for no want of room; this process "
+                              "stops with it", phase="checkpoint save", rank=other) from error
+        # Heard by every process, as an agreement's own failure is, so each unwinds alike.
+        vars(error)[HEARD] = participants()
+        raise error
+    if "room" not in verdicts.values():
+        if error is not None:
             raise error
-        raise RuntimeError("a peer's checkpoint save failed for no want of room; this process stops with it")
-    if "room" not in verdicts:
         return None
     return error or RuntimeError(f"a peer's checkpoint save found {checkpoints.directory} full")
 
@@ -112,14 +138,15 @@ def agreed_short(checkpoints: Checkpoints, error: BaseException | None, size: in
 def cleared(directory: str) -> None:
     """The partial writes in `directory` of saves that failed, or whose process was killed, removed while no
     save is in flight, by the process that writes the directory: each step's, and each frozen collection's a
-    save stores beside them (`FROZEN_STORE`), one under its own name with no commit marker among them, as a
-    store that renames nothing (a bucket) holds it."""
+    save stores beside them (`FROZEN_STORE`), whatever Orbax's commit protocol there left it as, a temporary
+    name, or on a store that renames nothing (a bucket) its own name with no commit marker."""
     root = epath.Path(directory)
     store = root / FROZEN_STORE
-    frozen = [entry for entry in store.iterdir()
-              if not ocp.utils.is_checkpoint_finalized(entry)] if store.exists() else []
-    for entry in [*root.glob("*.orbax-checkpoint-tmp*"), *frozen]:
-        entry.rmtree() if entry.is_dir() else entry.unlink()
+    # A step is named by its number, a temporary one by its number and Orbax's suffix; no other entry is.
+    steps = [entry for entry in root.iterdir() if entry.name.partition(".")[0].isdigit()]
+    for entry in [*steps, *(store.iterdir() if store.exists() else ())]:
+        if not ocp.utils.is_checkpoint_finalized(entry):
+            entry.rmtree()
 
 
 def landed(checkpoints: Checkpoints, say: Callable[[str], None] = _log.warning) -> None:
@@ -225,6 +252,9 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     if lacking is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
+        # A peer that failed as it submitted its part ends this process's write too, before it is cleared.
+        with contextlib.suppress(PeerFailure):
+            checkpoints._open().wait_until_finished()
         if jax.process_index() == 0:
             cleared(checkpoints.directory)
     elif landed:

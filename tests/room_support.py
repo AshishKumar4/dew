@@ -8,8 +8,18 @@ import errno
 from collections.abc import Callable
 from pathlib import Path
 
+import orbax.checkpoint as ocp
+from etils import epath
+
 from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, Room
+
+
+def uncommitted(path: Path) -> Path:
+    """Where Orbax writes `path`, a step or a frozen collection, until it commits: a temporary name beside it,
+    or on a store that renames nothing its own."""
+    with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as checkpointer:
+        return Path(checkpointer.get_temporary_path(epath.Path(path)).get())
 
 
 def steps_in(directory: str) -> int:
@@ -137,7 +147,7 @@ class Quoted(Checkpoints):
     still writes, `Checkpoints._writing`) where it would refuse a write, at the save's storage boundary
     (`Checkpoints._storage`): the step's arrays as they are handed to Orbax (`at="payload"`, `_submit`), past
     the frozen collections it stores anew, or the first frozen collection it stores anew (`at="frozen"`,
-    `_store`), part of it written under the temporary name Orbax gives it. Each refusal raises
+    `_store`), part of it written where Orbax writes it until it commits (`uncommitted`). Each refusal raises
     `failure(step)` and keeps its step in `refused`, in order."""
 
     def __init__(self, directory: str, refuses: Callable[[int, int], bool],
@@ -153,7 +163,7 @@ class Quoted(Checkpoints):
 
     def _store(self, path, value, held_apart):
         if self.at == "frozen" and self.refuses(self._saving, self._writing):
-            partial = path.parent / f"{path.name}.orbax-checkpoint-tmp"
+            partial = uncommitted(path)
             partial.mkdir(parents=True, exist_ok=True)
             (partial / "d").write_bytes(b"cut short")
             self.refused.append(self._saving)

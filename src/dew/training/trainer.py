@@ -137,7 +137,13 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
-from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs
+from dew.training._written import (
+    read_taken,
+    reported_outcome,
+    saved_checkpoint,
+    saved_programs,
+    saves_landed,
+)
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
@@ -1602,7 +1608,8 @@ class Trainer(Generic[Loss, Effects]):
                     ("Training log", unread), ("Log writer", run.writer.close), ("Training iterator", close),
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
-                    ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
+                    ("Checkpoint wait", None if checkpoints is None else functools.partial(
+                        saves_landed, self, checkpoints, run.current)),
                     ("Display", self._display.close))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],
@@ -2160,7 +2167,7 @@ class Trainer(Generic[Loss, Effects]):
             # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
             # due one above where it was one.
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
-            checkpoints.wait()
+            saves_landed(self, checkpoints, current)
             if interval.resumable != current or checkpoints.lost(current):
                 # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
                 # waits for one, the run training on unscored here.
@@ -2184,7 +2191,7 @@ class Trainer(Generic[Loss, Effects]):
         persistent one where `due`, whole where `full`, and a local cadence's, kept local (`_saves`)."""
         if self.checkpoints is not None and (due or run.local_due):
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
-            self.checkpoints.wait()
+            saves_landed(self, self.checkpoints, run.current)
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
@@ -2343,7 +2350,7 @@ class Trainer(Generic[Loss, Effects]):
         if plan.observe:
             plan.observe.last(current, state)
         if checkpoints is not None:
-            checkpoints.wait()
+            saves_landed(self, checkpoints, current)
         return state
 
     def _evaluator(self) -> Evaluator:

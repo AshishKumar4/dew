@@ -102,10 +102,21 @@ def saved_checkpoint[L, E](
             trainer._report(event, step,
                             functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
             run.last_local_saved = step
-        for skipped in checkpoints.unsaid():
-            trainer._report(skipped, step)
+        skips_reported(trainer, checkpoints, step)
     trainer._display.status("")
     return time.perf_counter() - began
+
+
+def skips_reported[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int) -> None:
+    """Each save skipped for room that no report has told yet (`Checkpoints.unsaid`), reported at `step`."""
+    for skipped in checkpoints.unsaid():
+        trainer._report(skipped, step)
+
+
+def saves_landed[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int) -> None:
+    """Every save in flight landed (`Checkpoints.wait`), one short of room, known as it lands, reported."""
+    checkpoints.wait()
+    skips_reported(trainer, checkpoints, step)
 
 
 def saved_programs(state: TrainState) -> None:
