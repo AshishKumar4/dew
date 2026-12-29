@@ -75,6 +75,7 @@ from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
+from .parameters import stored_param
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general
 from .precision_values import asks_default_precision
 from .scatter import gather_positions, token_placed
@@ -2264,9 +2265,9 @@ class DepthwiseConv1d(nn.Module):
     def __call__(self) -> tuple[jax.Array, jax.Array | None]:
         if self.kernel < 1:
             raise ValueError(f"a causal conv takes at least one tap, got {self.kernel}")
-        weight = self.param('weight', normal_kernel(self.init_std, nn.initializers.lecun_normal())[
+        weight = stored_param(self, 'weight', normal_kernel(self.init_std, nn.initializers.lecun_normal())[
             'kernel_init'], (self.features, 1, self.kernel))
-        bias = (self.param('bias', nn.initializers.zeros, (self.features,), jnp.float32)
+        bias = (stored_param(self, 'bias', nn.initializers.zeros, (self.features,), jnp.float32)
                 if self.use_bias else None)
         return weight, bias
 

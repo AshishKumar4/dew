@@ -120,6 +120,7 @@ from .kernels.combined import Combined
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
+from .parameters import stored_param
 from .pass_rules import RowWeights, weighed_rows
 from .precision import (
     at_least_fp32,
@@ -551,15 +552,15 @@ class Router(nn.Module):
         # The kernel is the router's own parameter, not a nested Dense, so
         # the leaf is `gate/kernel` where a Hugging Face sparse layer keeps
         # `gate.weight`.
-        self.kernel = self.param(
-            'kernel', declared(normal_kernel(self.init_std, nn.initializers.lecun_normal())['kernel_init'],
-                               self.kernel_axes), (self.in_features, self.num_experts), jnp.float32)
+        drawn = normal_kernel(self.init_std, nn.initializers.lecun_normal())['kernel_init']
+        self.kernel = stored_param(self, 'kernel', declared(drawn, self.kernel_axes),
+                                   (self.in_features, self.num_experts), jnp.float32)
         if self.pass_rows:
             # A row a later pass of a loop (`Loop.router_deltas`), drawn at zero: a pretrained router routes
             # every pass as it routed the first.
             axes = None if self.kernel_axes is None else ('groups', *self.kernel_axes)
-            self.pass_delta = self.param('pass_delta', declared(nn.initializers.zeros, axes),
-                                         (self.pass_rows, self.in_features, self.num_experts), jnp.float32)
+            self.pass_delta = stored_param(self, 'pass_delta', declared(nn.initializers.zeros, axes),
+                                           (self.pass_rows, self.in_features, self.num_experts), jnp.float32)
         if self.expert_bias:
             self.bias = self.variable(
                 EXPERT_BIAS_COLLECTION, EXPERT_BIAS, declared(jnp.zeros, ('exp',)),
@@ -1224,8 +1225,8 @@ class ExpertLinear(nn.Module):
         # With the expert dimension as a batch axis, fan_in is per expert and
         # every expert initialises like the matching Dense of a dense MLP. A served checkpoint's packed
         # bank stands in for it where its collection holds one (`dew.nn.dense.packed_matrix`).
-        self.kernel = packed_matrix(self, 'kernel', lambda: self.param(
-            'kernel',
+        self.kernel = packed_matrix(self, 'kernel', lambda: stored_param(
+            self, 'kernel',
             declared(normal_kernel(self.init_std, nn.initializers.variance_scaling(
                 1.0, 'fan_in', 'truncated_normal', in_axis=-2, out_axis=-1,
                 batch_axis=(0,)))['kernel_init'], self.kernel_axes, self.dispatch),
