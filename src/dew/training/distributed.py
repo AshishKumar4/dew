@@ -22,7 +22,7 @@ import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P, Sharding
 
-from dew import _facts
+from dew import _facts, communicators
 from dew._cache import holding, keep, kept_beside, read_kept
 from dew._coordination import from_every_process
 from dew._devices import device_memory
@@ -238,11 +238,10 @@ def _pooled(executable: jax.stages.Compiled, mesh: Mesh) -> bool:
     processes's inside one agreement, as a step's are (`communicators.admit_pool_program`,
     `memory.fits_everywhere`), a refusal on any process the pool's; a program a compile admitted already
     (`communicators.admit`) where the pool is unsized or one process's."""
-    from dew.communicators import admit_pool_program
     from dew.training.memory import fits_everywhere
 
     def admit() -> int:
-        admit_pool_program(executable, mesh)
+        communicators.admit_pool_program(executable, mesh)
         return 0
 
     return fits_everywhere(admit, [])[0]
@@ -301,7 +300,13 @@ def link_bandwidth(mesh: Mesh, axis: str) -> float | None:
     probe = link_probe(mesh, axis, size, memory, grows)
     if probe is None:
         return None
-    seconds = samples(probe.executable, probe.source, warmup=2, repeats=5)
+
+    def gathered(source: jax.Array) -> jax.Array:
+        """One gather, its first run, whose load and communicators the pool's room is charged, through the
+        boundary every program Dew runs crosses (`communicators.called`), as a step's first run is."""
+        return communicators.called(probe.executable, lambda: probe.executable(source))
+
+    seconds = samples(gathered, probe.source, warmup=2, repeats=5)
     received = min(from_every_process((ways - 1) / ways * probe.gathered / statistics.median(seconds)))
     if record is not None and jax.process_index() == 0:
         keep(record, {"topology": topology, "bytes_per_second": received, "requested": size,
