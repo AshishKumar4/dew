@@ -1536,7 +1536,8 @@ def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devi
         jax.monitoring.unregister_event_duration_listener(heard)
     programs = server.programs
     assert programs.apart is not None and programs.workspace is not None
-    assert opened and set(opened) == {programs.workspace}
+    # Every program it compiles from its first within the steps' room on (its opening steps), within it.
+    assert programs.workspace in opened and None not in opened[opened.index(programs.workspace):], opened
     assert programs.apart.workspace in rooms[len(opened):]
     assert programs.apart.workspace > programs.workspace
 

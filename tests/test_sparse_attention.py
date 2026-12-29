@@ -1098,6 +1098,8 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
     fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
     tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory
     does, bit for bit."""
+    from jax.core import ShapedArray
+
     from dew.nn import programs, qsa
     from dew.nn.kernels import generation
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots
@@ -1122,9 +1124,9 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
     with generation.assumed(narrow, interpreted=True):
         program = jax.make_jaxpr(ranked)(query, blocks, start, place)
         passes = ranked(query, blocks, start, place)
-    # Each pass's scores launch, as wide as the pass.
-    scored = {eqn.outvars[0].aval.shape[-1] for eqn in programs.equations(program.jaxpr)
-              if programs.is_rime_composite(eqn) and eqn.params["name"] == "rime.indexer_scores"}
+    # Each pass's heads' agreements `[B, Q, H, width]`, as wide as the pass (a query's own `[B, Q, H, D]`).
+    scored = {aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(aval := var.aval, ShapedArray) and aval.shape[:3] == (2, 9, heads)}
     assert scored and max(scored) <= widest, scored
     with generation.assumed(generation.gpu_target("sm90"), interpreted=True):
         whole = ranked(query, blocks, start, place)
