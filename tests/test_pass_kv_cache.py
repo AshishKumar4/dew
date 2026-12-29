@@ -336,6 +336,8 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
 
+    from jax.core import ShapedArray
+
     from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
     from dew.nn.programs import equations
 
@@ -367,7 +369,7 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
         lowered_for(wide_step, (drawn, held, ids), "sm90",
                     Expected((("data", 2),), (P(), P(), P("data")), frozenset()), kept=traced)
         made = [(equation.primitive.name, var.aval.shape) for equation in equations(traced[0].jaxpr.jaxpr)
-                for var in equation.outvars if hasattr(var.aval, "shape")]
+                for var in equation.outvars if isinstance(var.aval, ShapedArray)]
         assert not [shape for name, shape in made if name.startswith("cum") and slots in shape], window
         assert not [shape for _, shape in made if shape[-2:] == (window + 1, window + 1)], window
     # A pool's pages, each of its heads' slots, whichever of its axes its rows split.

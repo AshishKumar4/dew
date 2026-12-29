@@ -2190,20 +2190,13 @@ def judged_weighed(undecided: Inconclusive, label: str, judged: Callable[[], Non
 
 def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding]) -> list[Finding]:
     """Of a weighed check's undecided findings (`weighed`), those on leaves the unweighted check under `label`
-    left undecided too (`undecided`), every one where it left the site itself so (`judged_weighed`), and
-    every one not under the weighed check's label (`conditioned`), which names no leaf this reads: a
-    finding it cannot place stays undecided."""
+    left undecided too (`undecided`), each whole or a class of one (`Weighed.classed`: its path, then its
+    class; no leaf of a tree is another's prefix), every one where either check left the site itself so, and
+    every one not under the weighed check's label (`conditioned`): a finding it cannot place stays undecided."""
     left, weighed_label = {finding.leaf.removeprefix(label) for finding in undecided}, conditioned(label)
-    return [finding for finding in weighed
-            if "" in left or not finding.leaf.startswith(weighed_label)
-            or _judged_as(finding.leaf.removeprefix(weighed_label), left)]
-
-
-def _judged_as(name: str, leaves: set[str]) -> bool:
-    """Whether the weighed leaf `name` is one of `leaves`, leaves of the unweighted tree, or a class of one
-    (`Weighed.classed`: the leaf's path, its class and the count of its values a row after it); a leaf of
-    a tree is no other leaf's prefix, so a class names its one leaf."""
-    return name in leaves or any(name.startswith(f"{leaf}['{kind}']") for leaf in leaves for kind in CLASSES)
+    named = [(finding, finding.leaf.removeprefix(weighed_label)) for finding in weighed]
+    return [finding for finding, name in named if "" in left or not name or name == finding.leaf
+            or name in left or any(name.startswith(f"{leaf}['{kind}']") for leaf in left for kind in CLASSES)]
 
 
 def classed_paths(tree) -> list[str]:
