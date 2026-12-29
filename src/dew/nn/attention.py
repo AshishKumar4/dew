@@ -30,6 +30,7 @@ from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.mesh import (
     explicit_placement,
+    kept_axes,
     mesh_axes,
     sequence_whole,
     spec_partitions,
@@ -1434,10 +1435,11 @@ def _scaled_dot_product_attention_body(
          key_runs, places, query_slots) = sequence_whole((
              query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups,
              key_valid, key_runs, places, query_slots))
-        if _token_axes(query) & _token_axes(key):
-            # Queries' and keys' positions split over one axis besides, which their logits would hold twice:
-            # each sequence whole, as every query reads every key; every id's rows and heads kept.
-            query, key, value = (whole_along(each, 1) for each in (query, key, value))
+        if shared := _token_axes(query) & _token_axes(key):
+            # Queries' and keys' positions split over an axis besides, which their logits would hold twice:
+            # that axis off both, each device still taking its own queries' rows over the axes they alone
+            # split; every id, read at queries and keys alike, its positions whole, its rows and heads kept.
+            query, key, value = (_tokens_without(each, shared) for each in (query, key, value))
             mask, bias = (whole_along(whole_along(each, -1), -2) if isinstance(each, jax.Array) else each
                           for each in (mask, bias))
             (segment_ids, key_segment_ids, block_groups, image_groups, key_valid, key_runs, places,
@@ -1504,6 +1506,17 @@ def _token_axes(x: jax.Array) -> set[str]:
     """The mesh axes an Explicit placement splits `x`'s positions `[B, S, ...]` over, none off one."""
     placed = explicit_placement(jax.typeof(x))
     return set() if placed is None else set(mesh_axes(spec_partitions(placed.spec, x.ndim)[1]))
+
+
+def _tokens_without(x: jax.Array, axes: set[str]) -> jax.Array:
+    """`x` `[B, S, ...]` with its positions on none of the mesh `axes` (`mesh.kept_axes`), every other
+    placement as it was."""
+    placed = explicit_placement(jax.typeof(x))
+    entries = list(spec_partitions(placed.spec, x.ndim))
+    position = jax.sharding.PartitionSpec(entries[1])
+    entries[1] = kept_axes(position, lambda axis: axis not in axes).partitions[0]
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, with_partitions(
+        placed.spec, tuple(entries))))
 
 
 def _positions_whole(name: str, held):
