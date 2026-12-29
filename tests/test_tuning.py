@@ -128,8 +128,9 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     fresh process reading picks (`tuning.reading`) its device's stored pick, beside another checkout's
     kernel, every launch then settled. Nothing measures on a CPU or beside other work; under deterministic
     ops a process reads none, launches its heuristics and settles nothing. (Each launch's space is its
-    heuristic alone, so its stored pick is that config: a fresh process taking a stored pick other than a
-    launch's heuristic is `test_a_fresh_process_takes_a_two_config_launchs_stored_pick_over_its_heuristic`.)"""
+    heuristic alone, so its stored pick is that config: a fresh process taking a stored pick other than
+    a launch's heuristic is `test_a_fresh_process_takes_a_two_config_launchs_stored_pick_over_its_heuristic`.)
+    """
     found, again = traced(64), traced(64)
     assert found and [each.keyed.autotuning_cache_key for each in found] == [
         each.keyed.autotuning_cache_key for each in again]
