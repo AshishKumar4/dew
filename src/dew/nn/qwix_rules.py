@@ -11,6 +11,7 @@ import contextvars
 import dataclasses
 import sys
 from collections.abc import Hashable, Iterator
+from typing import Protocol
 
 from dew import _cache, _facts
 
@@ -27,27 +28,41 @@ def interception_token():
 
 
 class _Tree:
-    """The module tree a declared call stood in, as its held rules carry it (`HeldRules.root`): an identity
+    """The module tree a declared call stood in, as its held rules carry it (`_Located.root`): an identity
     alone, holding nothing of the tree (a Linen scope, an nnx model, their parameters), which a cached
     program's rule context would keep alive."""
 
     __slots__ = ()
 
 
+class _Captured(Protocol):
+    """The providers' rules as Qwix captured them (`qwix.pallas.CapturedRules`)."""
+
+    def rule_at(self, op_name: str, module_path: tuple[str, ...]) -> object: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class _Located:
+    """Where a declared call's held rules answer from: its providers' `get_rule_at` handlers captured
+    (`qwix.pallas.captured_rules`), which answer at any module whenever they are asked, and the module the
+    call stood in (`root`, an identity of its tree holding none of it, `_Tree`; `path`), where a read its
+    rule makes in no module of its own is placed (`_here`)."""
+
+    captured: _Captured
+    root: _Tree
+    path: tuple[str, ...]
+
+
 @dataclasses.dataclass(frozen=True)
 class HeldRules:
-    """Qwix's rules as a declared call held them (`held_rules`): its providers' `get_rule_at` handlers
-    captured (`qwix.pallas.captured_rules`, None where none intercepted), which answer at any module
-    whenever they are asked, and the module the call stood in (`root`, an identity of its tree holding none
-    of it, `_Tree`; `path`), where a read its rule makes in no module of its own is placed (`_here`). Equal,
-    and hashed, by their statement (`dew._facts.stated`): each op's rule a quantized site reads (`_RULED`) at
-    the call and the providers' dispatch keys (`_stack`), which decide every answer, so a trace's key holds
-    them."""
+    """Qwix's rules as a declared call held them (`held_rules`): where they answer from (`located`, None
+    where no provider intercepted the call) and its providers' dispatch keys stated (`stack`, `_stack`).
+    Equal, and hashed, by their statement (`dew._facts.stated`): each op's rule a quantized site reads
+    (`_RULED`) at the call, those dispatch keys, which decide every answer, and the module the call stood in
+    (`_origin`), so a trace's key holds them."""
 
     statement: Hashable
-    captured: object | None = dataclasses.field(compare=False)
-    root: _Tree | None = dataclasses.field(compare=False)
-    path: tuple | None = dataclasses.field(compare=False)
+    located: _Located | None = dataclasses.field(compare=False)
     stack: Hashable = dataclasses.field(compare=False)
 
 
@@ -86,16 +101,17 @@ def _here(token) -> tuple | None:
     a module the rule enters beneath it beneath the call's, and one of a model it applies afresh its own;
     None where none answers."""
     held = _rules_held(token)
-    if (token if held is None else held.captured) is None:
+    if held is None:
+        return None if token is None else _frame()
+    located = held.located
+    if located is None:
         return None
     frame = _frame()
-    if held is None:
-        return frame
     if frame is None:
-        return held.root, held.path
+        return located.root, located.path
     (root, path), entered = frame, _ENTERED.get()
     if entered is not None and root is entered[0] and path[:len(entered[1])] == entered[1]:
-        return held.root, (*held.path, *path[len(entered[1]):])
+        return located.root, (*located.path, *path[len(entered[1]):])
     return frame
 
 
@@ -121,7 +137,7 @@ def _answered(op: str, token, path: tuple | None):
         return None
     held = _rules_held(token)
     if held is not None:
-        return held.captured.rule_at(op, path)
+        return None if held.located is None else held.located.captured.rule_at(op, path)
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_rule_at(op, path)
@@ -137,22 +153,23 @@ def held_rules() -> HeldRules:
     placed from where it began (`_from_begin`), as the reads they answer never reach it."""
     token = interception_token()
     held = _rules_held(token)
-    root, path = _here(token) or (None, None)
-    place = None if path is None else ("here", path)
+    here = _here(token)
+    place = None if here is None else ("here", here[1])
     rules = tuple((op, _rule_here(op, place)) for op in _RULED)
-    origin = _origin(place)
-    if held is not None:
-        captured = held.captured
-    elif token is not None:
+    stack = _providers()
+    statement = _facts.stated((rules, stack, _origin(place)))
+    if here is None:
+        return HeldRules(statement, None, stack)
+    root, path = here
+    outer = None if held is None else held.located
+    if outer is None:
         from qwix import pallas as qwix_pallas
 
         captured = qwix_pallas.captured_rules()
     else:
-        captured = None
-    stack = _providers()
+        captured = outer.captured
     # A tree's own identity, never the tree: the call's held one where it stood in that.
-    tree = root if root is None or isinstance(root, _Tree) else _Tree()
-    return HeldRules(_facts.stated((rules, stack, origin)), captured, tree, path, stack)
+    return HeldRules(statement, _Located(captured, root if isinstance(root, _Tree) else _Tree(), path), stack)
 
 
 def _scope() -> tuple:
