@@ -22,13 +22,12 @@ from jax.sharding import PartitionSpec as P
 
 from dew._coordination import interrupts_let_within
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
-from dew.mesh import MeshAxes, mesh_axes
+from dew.mesh import MeshAxes, mesh_axes, named_partitions
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import (
     grouped_heads,
     manual_map,
-    named_partitions,
     placed_like,
     shard_shapes,
     typed_mesh,
@@ -116,8 +115,8 @@ def channel_plan(x, gates, *named: tuple[jax.Array, tuple[str | None, ...]]) -> 
     """`channel_spec`'s rows and complete groups of channels, each as the walk's operands `named` (each an
     array beside its axes' walk dimensions: rows, time, channels, None for an axis it reads whole) place it
     where an Explicit axis places any of them (`dew.nn.sharding.named_partitions`, the portable walk's own
-    placement, `dew._rime.composites.walks`), else as the rule table places it over the mesh's Auto axes; a
-    mesh axis on the rows alone where both would take it, the channels whole where their split cuts a group.
+    placement, `dew._rime.composites.walks`), else as the rule table places it (`channel_spec`'s); a mesh
+    axis on the rows alone where both would take it, the channels whole where their split cuts a group.
     The one plan the walk's choice (`channel_case`), its native map (`channel_walk`) and its portable
     recurrence read (row 21118: values or documents split by rows beside whole keys left the native map
     gathering them, each device walking every row)."""
@@ -129,7 +128,7 @@ def channel_plan(x, gates, *named: tuple[jax.Array, tuple[str | None, ...]]) -> 
     used: set[str] = set()
     walk = []
     for split, rule in zip(explicit, (ruled[0], ruled[2]), strict=True):
-        axes = mesh_axes(split) or tuple(axis for axis in mesh_axes(rule) if axis in mesh.auto_axes)
+        axes = mesh_axes(split) or mesh_axes(rule)
         axes = tuple(axis for axis in axes if axis not in used)
         used |= set(axes)
         walk.append(axes)

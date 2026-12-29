@@ -15,9 +15,9 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew.mesh import explicit_placement, spec_partitions
+from dew.mesh import MeshAxes, explicit_placement, named_partitions, spec_partitions
 from dew.nn.precision import softplus
-from dew.nn.sharding import named_partitions, varying_like
+from dew.nn.sharding import varying_like
 
 from .common import _emit
 
@@ -350,7 +350,7 @@ def _walked_alike(*operands: tuple[jax.Array, tuple[str | None, ...]]) -> list[j
     if planned is None:
         return [x for x, _ in operands]
     mesh, (rows, channels) = planned
-    walk = {"rows": rows, "channels": channels}
+    walk: dict[str | None, MeshAxes] = {"rows": rows, "channels": channels}
     walked = []
     for x, dimensions in operands:
         held = tuple(walk.get(named) for named in dimensions)

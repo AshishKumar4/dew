@@ -70,6 +70,7 @@ from dew.mesh import (
     explicit_placement,
     kept_axes,
     logical_spec,
+    merged_partitions,
     mesh_axes,
     row_axes,
     spec_axes,
@@ -1574,43 +1575,6 @@ def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding
         return None
     padded = spec_partitions(sharding.spec, x.ndim + trailing)
     return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*padded))
-
-
-def merged_partitions(entries: Sequence[tuple[tuple[str, ...], ...]],
-                      whole: Collection[int] = ()) -> jax.sharding.PartitionSpec:
-    """Merge per-operand per-dimension Explicit axis tuples under JAX's broadcasting sharding rule:
-    a dimension with one distinct non-empty axis tuple keeps it (unless in `whole` beside replicated
-    operands), while conflicting splits or duplicate axes across dimensions stay replicated (`None`)."""
-    common: list[tuple[str, ...]] = []
-    used: set[str] = set()
-    for dimension, held in enumerate(zip(*entries, strict=True)):
-        splits = {axes for axes in held if axes}
-        alike = len(set(held)) == 1 or (dimension not in whole and len(splits) == 1)
-        axes = next(iter(splits)) if alike and splits else ()
-        common.append(() if used & set(axes) else axes)
-        used |= set(common[-1])
-    return jax.sharding.PartitionSpec(
-        *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common))
-
-
-def named_partitions(operands: Sequence[tuple[jax.Array, Sequence[str | None]]], names: Sequence[str]
-                     ) -> tuple[jax.sharding.AbstractMesh, tuple[MeshAxes, ...]] | None:
-    """Where an Explicit axis places any of `operands`, each an array beside the name of each of its axes'
-    dimension (None for an axis no name holds), the mesh and the axes each of `names` is split over as JAX
-    places an elementwise result from them (`merged_partitions`, in `names`' order: an axis an earlier name
-    holds a later one's no more), an operand of no such dimension leaving it to the others; None elsewhere.
-    A walk's rows and channels from its keys, values, documents, parameters and carry, whatever their ranks
-    (`dew._rime.composites.walks`, `dew.nn.kernels.diagonal.channel_plan`)."""
-    placed = [explicit_placement(jax.typeof(x)) for x, _ in operands]
-    mesh = next((each.mesh for each in placed if each is not None), None)
-    if mesh is None:
-        return None
-    entries = []
-    for (x, dimensions), each in zip(operands, placed, strict=True):
-        stood = spec_partitions(each.spec, x.ndim) if each is not None else (None,) * x.ndim
-        held = dict(zip(dimensions, stood, strict=True))
-        entries.append(tuple(mesh_axes(held.get(name)) for name in names))
-    return mesh, spec_partitions(merged_partitions(entries), len(names))
 
 
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,

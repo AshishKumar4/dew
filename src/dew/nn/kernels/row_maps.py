@@ -9,10 +9,9 @@ import math
 
 import jax
 
-from dew.mesh import explicit_placement, mesh_axes, whole_along_placement
+from dew.mesh import explicit_placement, merged_partitions, mesh_axes, whole_along_placement
 from dew.nn.sharding import (
     explicit_spec,
-    merged_partitions,
     placed_on_mesh,
     spec_partitions,
     split_axes,
