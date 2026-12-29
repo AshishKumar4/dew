@@ -5,19 +5,21 @@ second. It gives up at the first write that fails, the rest still writing into a
 then clears; and only a process that succeeded comes to a barrier, so one process's failure held the others
 there for Orbax's twenty minutes, to end on a timeout that names neither the process nor its full disk.
 
-Here a commit ends once every write of its process has (`_ended`), and a pool's persistent saves meet at
+Here a commit ends once every write of its process has (`_failures`), and a pool's persistent saves meet at
 agreements in place of the barriers, as each is submitted, written and committed (`Commits`): a failure ends
 the save on every process, each on its own or on a `PeerFailure` naming the first that met one."""
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import jax
 import orbax.checkpoint as ocp
 from etils import epath
-from orbax.checkpoint import future
+from orbax.checkpoint._src.futures import future
 
 from dew._cleanup import attempted
 from dew._coordination import (
@@ -30,33 +32,63 @@ from dew._coordination import (
 )
 from dew._interrupts import HEARD
 from dew.checkpoints._published import generation
+from dew.checkpoints._room import says_full
 
 
-def _ended(writes: Sequence[future.Future], until: float | None) -> Exception | None:
-    """Every one of `writes` ended, those one chains among them, which it would leave running past the first
-    to fail, each waited for no later than `until` (`time.monotonic`): the first failure, None where all were
-    written."""
-    first = None
+class _Failure(NamedTuple):
+    """What a part of a save failed on, and whether it told Orbax's signals so (`signalled`), as the making of
+    the save's directory does: every write that waits for it, here and on the peers, then fails for it."""
+
+    error: BaseException
+    signalled: bool = False
+
+
+def _failures(writes: Sequence[future.Future], until: float | None) -> list[_Failure]:
+    """What each of `writes` failed on, those one chains in its place, every one of them ended: one still
+    running at `until` (`time.monotonic`) is cancelled and waited for, so none writes past this."""
+    failures = []
     for write in writes:
-        failed = _ended(write._futures, until) if isinstance(write, future.ChainedFuture) else None
-        if failed is None:
-            try:
-                write.result(None if until is None else max(until - time.monotonic(), 0.0))
-            except Exception as met:
-                failed = met
-        first = first or failed
-    return first
+        if isinstance(write, future.ChainedFuture):
+            if chained := _failures(write._futures, until):
+                failures += chained
+                continue
+        try:
+            write.result(None if until is None else max(until - time.monotonic(), 0.0))
+        except TimeoutError as late:
+            write.cancel()
+            with contextlib.suppress(Exception):
+                write.result()
+            failures.append(_Failure(late))
+        except Exception as failed:
+            waited = write._f if isinstance(write, future.CommitFutureAwaitingContractedSignals) else write
+            failures.append(_Failure(failed, isinstance(waited, future.CommitFuture)
+                                     and bool(waited._t._send_signals)))
+    return failures
+
+
+def _cause(failures: Sequence[_Failure]) -> _Failure | None:
+    """The one of `failures` their save ends on, the others noted on it: one that signalled, which the rest
+    follow from, else one that says anything but a want of room, so no want of room hides it."""
+    if not failures:
+        return None
+    causes = [failure for failure in failures if failure.signalled] or failures
+    cause = next((failure for failure in causes if not says_full(failure.error)), causes[0])
+    for failure in failures:
+        if failure is not cause:
+            cause.error.add_note(f"beside {failure.error!r}")
+    return cause
 
 
 class _Writes:
     """This process's writes of a save as the one future its commit thread waits for: every one of them ended,
-    then `settled` with the first failure, which raises it."""
+    then `settled` with what they failed on, which raises it."""
 
-    def __init__(self, writes: Sequence[future.Future], settled: Callable[[Exception | None], None]):
+    def __init__(self, writes: Sequence[future.Future], settled: Callable[[_Failure | None], None]):
         self._writes, self._settled = writes, settled
 
     def result(self, timeout: float | None = None) -> None:
-        self._settled(_ended(self._writes, None if timeout is None else time.monotonic() + timeout))
+        until = None if timeout is None else time.monotonic() + timeout
+        self._settled(_cause(_failures(self._writes, until)))
 
     def cancel(self) -> None:
         for write in self._writes:
@@ -70,9 +102,9 @@ def writer_of(manager: ocp.CheckpointManager) -> ocp.AsyncCheckpointer:
     return writer
 
 
-def _raised(error: Exception | None) -> None:
-    if error is not None:
-        raise error
+def _raised(failure: _Failure | None) -> None:
+    if failure is not None:
+        raise failure.error
 
 
 def ended_whole(writer: ocp.AsyncCheckpointer) -> None:
@@ -88,19 +120,25 @@ def ended_whole(writer: ocp.AsyncCheckpointer) -> None:
     commits.start_async_commit = start_async_commit
 
 
-def _met(stream: str, phase: str, error: BaseException | None) -> None:
-    """Every process's `phase` of the save in flight, `error` what this one failed on, agreed in `stream`'s
-    rounds: returns where none failed, else raises on each its own error, or a `PeerFailure`. No failure is
-    published while the others are waited for, which would end the pool under a peer's longer write."""
+def _met(stream: str, phase: str, failure: _Failure | None) -> None:
+    """Every process's `phase` of the save in flight, `failure` what this one failed on, agreed in `stream`'s
+    rounds: returns where none failed, else raises on each its own error, or a `PeerFailure` where it met none
+    or a peer's signalled failure brought its own about. No failure is published while the others are waited
+    for, which would end the pool under a peer's longer write."""
     with agreeing_apart(stream):
-        told = by_rank(from_every_process(None if error is None else f"{type(error).__name__}: {error}"))
-    rank, said = next(((rank, said) for rank, said in told.items() if said is not None), (0, None))
-    if error is not None:
+        told = by_rank(from_every_process(None if failure is None else [
+            f"{type(failure.error).__name__}: {failure.error}", failure.signalled]))
+    failed = {rank: said for rank, said in told.items() if said is not None}
+    if not failed:
+        return
+    signalled = [rank for rank, (_, tells) in failed.items() if tells]
+    if failure is not None and (failure.signalled or not signalled):
         # Heard by every process, as an agreement's own failure is, so each unwinds alike.
-        vars(error)[HEARD] = every_process()
-        raise error
-    if said is not None:
-        raise PeerFailure(f"Process phase {phase} failed on rank {rank}: {said}", phase=phase, rank=rank)
+        vars(failure.error)[HEARD] = every_process()
+        raise failure.error
+    rank = min(signalled or failed)
+    raise PeerFailure(f"Process phase {phase} failed on rank {rank}: {failed[rank][0]}", phase=phase,
+                      rank=rank) from (None if failure is None else failure.error)
 
 
 def _agreed_already(*, key: str, timeout_ms: int) -> None:
@@ -123,8 +161,8 @@ class Commits:
         commits, submit = writer._async_manager, writer.save
         begin, begun = commits.start_async_commit, [False]
 
-        def written(stream: str, error: Exception | None) -> None:
-            _met(stream, "checkpoint write", error)
+        def written(stream: str, failure: _Failure | None) -> None:
+            _met(stream, "checkpoint write", failure)
             if jax.process_index() != 0:
                 # Process 0 commits the step next, and says whether it did.
                 _met(stream, "checkpoint commit", None)
@@ -135,15 +173,15 @@ class Commits:
             assert stream is not None, "a commit begins in its save"
 
             def commit() -> None:
-                error = None
+                failure = None
                 try:
                     on_commit_callback()
                 except Exception as failed:
-                    error = failed
-                _met(stream, "checkpoint commit", error)
+                    failure = _Failure(failed)
+                _met(stream, "checkpoint commit", failure)
 
             begun[0] = True
-            begin(directory, [_Writes(commit_futures, lambda error: written(stream, error))], commit)
+            begin(directory, [_Writes(commit_futures, lambda failure: written(stream, failure))], commit)
 
         def save(*args, **options) -> None:
             if self._stream is None:
@@ -156,7 +194,7 @@ class Commits:
             except BaseException as failed:
                 if not begun[0]:
                     # The commit threads its peers began wait for this process's writes.
-                    _met(self._stream, "checkpoint write", failed)
+                    _met(self._stream, "checkpoint write", _Failure(failed))
                 # Its own commit thread ends as they say so, before anything clears what it wrote, and what
                 # it ended on is this failure's.
                 attempted([("the save's writes", commits.wait_until_finished)], primary=failed)

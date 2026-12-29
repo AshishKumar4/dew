@@ -13,8 +13,8 @@ import numpy as np
 from process_support import serve_mode, worker_parser
 
 
-def fitted(checkpoints, objective) -> tuple[int, list[int]]:
-    """Two processes' fit of `objective`, an affine regression, for six steps, saving every step to
+def fitted(checkpoints, objective, steps=6) -> tuple[int, list[int]]:
+    """Two processes' fit of `objective`, an affine regression, for `steps` steps, saving every step to
     `checkpoints`: the step it ended at and the skips this process's tracker received."""
     import jax
     import optax
@@ -33,7 +33,7 @@ def fitted(checkpoints, objective) -> tuple[int, list[int]]:
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
                       tracker=tracker)
-    state = trainer.fit(Loader(lambda partition: rows(), None, None, 8), steps=6, checkpoint_every=1)
+    state = trainer.fit(Loader(lambda partition: rows(), None, None, 8), steps=steps, checkpoint_every=1)
     return int(state.step), [record.step for _, record in tracker.artifacts
                              if isinstance(record, CheckpointSkipped)]
 
@@ -70,10 +70,12 @@ def one_process_full(args) -> dict:
     """Two processes' run beside a frozen base whose shared directory runs out for one of them alone, in
     Orbax's own save: rank 1's writes of the base at step 1 and of step 3's arrays, each refused ahead of a
     write that ends a second later, its submission of step 4, and rank 0's commit of step 5, every process's
-    writes behind it. Reports the steps each process skipped, those the directory holds, the step the run
-    ended at, the skips reported and whether any write was still running as its save was settled."""
+    writes behind it, and its making of step 6's directory, which every write waits for. Reports the steps
+    each process skipped, those the directory holds, the step the run ended at, the skips reported and
+    whether any write was still running as its save was settled."""
     import jax
     import orbax.checkpoint as ocp
+    from orbax.checkpoint._src.path import atomicity
     from room_support import nospace
     from test_checkpoint_room import Based
 
@@ -81,6 +83,7 @@ def one_process_full(args) -> dict:
 
     rank, saving, handler = jax.process_index(), [0], ocp.PyTreeCheckpointHandler
     write, commit, writing, left = handler.async_save, handler.finalize, set(), []
+    making, make = atomicity.AtomicRenameTemporaryPath, atomicity.AtomicRenameTemporaryPath.create
 
     class Saving(Checkpoints):
         def save(self, step, *args, **options):
@@ -117,12 +120,17 @@ def one_process_full(args) -> dict:
             raise nospace(5)
         commit(self, directory)
 
-    handler.async_save, handler.finalize = async_save, finalize
+    async def create(self):
+        if rank == 0 and saving[0] == 6:
+            raise nospace(6)
+        return await make(self)
+
+    handler.async_save, handler.finalize, making.create = async_save, finalize, create
     try:
         checkpoints = Saving(str(args.out.parent / "run"), keep=10)
-        steps, reported = fitted(checkpoints, Based())
+        steps, reported = fitted(checkpoints, Based(), steps=7)
     finally:
-        handler.async_save, handler.finalize = write, commit
+        handler.async_save, handler.finalize, making.create = write, commit, make
     return {"skipped": checkpoints.skipped, "committed": checkpoints.committed(), "steps": steps,
             "reported": reported, "left": len(left)}
 
