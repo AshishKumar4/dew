@@ -435,20 +435,27 @@ class CompiledTruths:
         return self.read[label]
 
 
-_LIBRARY_CALLS: weakref.WeakKeyDictionary[Callable, tuple[str, str]] = weakref.WeakKeyDictionary()
+type LibraryCall = tuple[str, str, str | None]
+"""A library arm's mark (`library_arm`): its call, the platform that makes it, and the kernel it must
+compile to where the call names several (Rime's `__rime$kernel`, every launch's)."""
+
+_LIBRARY_CALLS: weakref.WeakKeyDictionary[Callable, LibraryCall] = weakref.WeakKeyDictionary()
 """Each library arm's call and the platform it makes it on (`library_arm`), by its program."""
 
 
-def library_arm[Fn: Callable](fn: Fn, call: str, platform: str = "gpu") -> Fn:
+def library_arm[Fn: Callable](fn: Fn, call: str, platform: str = "gpu", *,
+                               kernel: str | None = None) -> Fn:
     """`fn`, a library arm's program (`generation_support.cublas_compiled`), marked as one whose executable
     calls the library's `call` where it runs on `platform` (a GPU's cuBLAS; elsewhere its dots are XLA's
-    own), which the gate checks it by where it runs there (`library_checked`): a prepared executable as its
-    run loads it (`CompiledTruths._site`), else the run's own compile (`arm_forms._LibraryChecked`)."""
-    _LIBRARY_CALLS[fn] = (call, platform)
+    own), the compiled `kernel` among its kernels where given (a call every launch of a library makes alike,
+    Rime's `__rime$kernel`: the indexer's binary, never another launch computing the same), which the gate
+    checks it by where it runs there (`library_checked`): a prepared executable as its run loads it
+    (`CompiledTruths._site`), else the run's own compile (`arm_forms._LibraryChecked`)."""
+    _LIBRARY_CALLS[fn] = (call, platform, kernel)
     return fn
 
 
-def library_call(fn) -> tuple[str, str] | None:
+def library_call(fn) -> LibraryCall | None:
     """The library call `fn`'s executable makes and the platform it makes it on, where it is a library arm
     (`library_arm`); None otherwise, a value no weak reference holds (a partial, a builtin) among them, which
     no arm marks. Read where an arm is prepared, whatever the host, and checked where its executable runs on
@@ -461,18 +468,20 @@ class NotTheLibrary(AssertionError):
     (`library_checked`)."""
 
 
-def library_checked(executable: jax.stages.Compiled, mark: tuple[str, str], label: str) -> None:
+def library_checked(executable: jax.stages.Compiled, mark: LibraryCall, label: str) -> None:
     """`executable`, a library arm's (`library_arm`'s `mark`, its call and the platform that makes it) as it
     runs, read by its instructions as XLA's own schema reads them
     (`dew.telemetry.instrumentation.hlo_instructions`) where it runs on that platform (its placements'
     devices', not the process's default: a GPU host's CPU-placed call runs on its CPU): it calls the
     library's call (cuBLASLt's `__cublas$lt$matmul`) and runs no dot of XLA's own, fused or not, so no lane
-    flag or fusion choice gives it another GEMM; refused otherwise, naming what it calls. Checked on the
+    flag or fusion choice gives it another GEMM; where its mark names a kernel, that kernel among the
+    binaries its executable carries (`dew.nn.kernels.assembled.binaries`, its thunks' own); refused
+    otherwise, naming what it calls. Checked on the
     executable that runs, a prepared one as its run loads it (`CompiledTruths._site`) or the run's own
     (`arm_forms._LibraryChecked`), never on a compile of its own beside it (row 14096)."""
     from dew.telemetry.instrumentation import hlo_instructions
 
-    call, platform = mark
+    call, platform, kernel = mark
     if _platform(executable) != platform:
         return
     instructions = hlo_instructions(executable).values()
@@ -481,6 +490,12 @@ def library_checked(executable: jax.stages.Compiled, mark: tuple[str, str], labe
         raise NotTheLibrary(f"{label}: the library arm calls {sorted(targets)}, no {call}")
     if any(each.op == "dot" or "dot" in each.fused for each in instructions):
         raise NotTheLibrary(f"{label}: the library arm runs a dot of XLA's own")
+    if kernel is not None:
+        from dew.nn.kernels import assembled
+
+        kernels = [binary.kernel for binary in assembled.binaries(executable)]
+        if not any(kernel in name for name in kernels):
+            raise NotTheLibrary(f"{label}: the library arm's kernels are {kernels}, none of them {kernel}")
 
 
 def _platform(executable: jax.stages.Compiled) -> str:

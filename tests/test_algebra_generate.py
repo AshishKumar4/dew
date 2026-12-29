@@ -1,6 +1,6 @@
-"""Regenerate each module and compare the emitted forms with their declarations and float64 truths."""
+"""Regenerate the derived tangents and compare the emitted forms with their declarations and float64
+truths."""
 
-import functools
 import importlib
 
 import jax
@@ -10,19 +10,10 @@ import pytest
 from reference_error import assert_as_exact, seeds_for
 
 from dew.nn.derived import tangents
-from tools.algebra import acceptance, format_cases, generate, guidance_cases, tangent_cases
+from tools.algebra import generate, printed
 
-DECLARING = (acceptance, format_cases, tangent_cases, guidance_cases)
-"""The declaring modules (`generate.DECLARING`), imported: `generate.DECLARATIONS` holds each declaration."""
-
+importlib.import_module(generate.DECLARING)
 FORMS = [(name, policy) for name, form in generate.DECLARATIONS.items() for policy in form.cases.policies]
-
-
-def _derived(name: str):
-    """The generated function of a declaration, from Dew's derived tables' module named as its declaring
-    one (`generate._path`)."""
-    module, function = name.rsplit(".", 1)
-    return getattr(importlib.import_module(f"dew.nn.derived.{module.rsplit('.', 1)[1]}"), function)
 
 
 @pytest.fixture
@@ -34,14 +25,11 @@ def on_its_platform():
 
 
 def test_the_written_modules_are_what_generation_writes(on_its_platform):
-    """The generated modules reproduce the reviewed code under `--check`."""
+    """The generated module reproduces the reviewed code under `--check`, which refuses any other text."""
     with jax.default_matmul_precision(None):
-        made = generate.generate(check=True)
-    assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
-    if (kept := generate._kept()) is not None and (record := generate._read_kept(kept)) is not None:
-        with pytest.raises(ValueError):
-            generate._compared([(generate._SOURCE / path, text + "\n", ())
-                                for path, text, _ in record["writes"][:1]], record["rules"])
+        path = generate.generate(check=True)
+    with pytest.raises(ValueError):
+        generate._compared(path, path.read_text() + "\n")
 
 
 def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
@@ -53,46 +41,16 @@ def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
     np.testing.assert_array_equal(np.asarray(found), np.zeros(4, np.float32))
 
 
-def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
-    """A literal's dtype anchor can share a slot only where every copy fills them alike
-    (row 15684)."""
-    from tools.algebra import _component_sharing, printed
-
-    def masked(gate, value):
-        spread = jax.lax.broadcast_in_dim(gate, (4, 3), (0,))
-        return jnp.where(spread > 0, value, 0.0)
-
-    def body(function, *operands):
-        found, _ = printed.formed(jax.make_jaxpr(function)(*operands))
-        return found
-
-    gate, value = jnp.zeros((4,), jnp.float32), jnp.zeros((4, 3), jnp.float32)
-    # Each form's literals take the dtype of its first float operand: the gate, else the selected value.
-    apart = body(masked, gate, value)
-    alike = body(lambda value, gate: masked(gate, value), value, gate)
-    found = _component_sharing.shared({"apart": apart, "alike": alike})
-    # One helper, the one callee each form calls.
-    helpers = {name for name in found if name not in ("apart", "alike")}
-    calls = {}
-    for name in ("apart", "alike"):
-        values = [getattr(statement, "value", None) for statement in found[name].statements]
-        calls[name] = {value.callee for value in values
-                       if isinstance(value, printed.Call) and value.callee in found}
-    assert len(helpers) == 1 and calls == {"apart": helpers, "alike": helpers}, (helpers, calls)
-    # Each form, emitted calling the helper, computes its mask on values of both signs.
-    emitted = printed.loaded_module("\n\n".join(form.render(name) for name, form in found.items()), "shared")
-    gate = jnp.asarray([1.0, -2.0, 0.0, 3.0], jnp.float32)
-    value = jnp.arange(1.0, 13.0, dtype=jnp.float32).reshape(4, 3)
-    for (made,), name in ((emitted["apart"](gate, value), "apart"), (emitted["alike"](value, gate), "alike")):
-        np.testing.assert_array_equal(np.asarray(made), np.asarray(masked(gate, value)), err_msg=name)
-    # A helper traced as a call of its own (`jax.jit`), one of whose outputs its caller never reads, prints
-    # without the work only that output reads (`printed.formed`): no mask of its unread mantissa.
+def test_a_printed_form_drops_the_work_only_an_unread_output_reads():
+    """A call of its own (`jax.jit`), one of whose outputs its caller never reads, prints without the work
+    only that output reads (`printed.formed`): no mask of its unread mantissa."""
     fields = jax.jit(lambda x: (jax.lax.bitcast_convert_type(x, jnp.int32) >> 23,
                                 jax.lax.bitcast_convert_type(x, jnp.int32) & 0x7FFFFF))
     read, _ = printed.formed(jax.make_jaxpr(lambda x: fields(x)[0])(jnp.zeros((4,), jnp.float32)))
-    exponent = printed.loaded_module(read.render("form"), "fields")["form"]
-    np.testing.assert_array_equal(exponent(gate)[0], fields(gate)[0])
-    assert all(eq.primitive is not jax.lax.and_p for eq in jax.make_jaxpr(exponent)(gate).jaxpr.eqns)
+    exponent = printed.loaded(read.render("form"), "form")
+    x = jnp.asarray([1.0, -2.0, 0.0, 3.0], jnp.float32)
+    np.testing.assert_array_equal(exponent(x)[0], fields(x)[0])
+    assert all(eq.primitive is not jax.lax.and_p for eq in jax.make_jaxpr(exponent)(x).jaxpr.eqns)
 
 
 def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_written():
@@ -110,32 +68,16 @@ def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_writte
         return (jnp.zeros(2, jnp.float32), jnp.zeros(2, jnp.float32), jnp.asarray([big, big], jnp.float32),
                 jnp.asarray([big / 2, -big], jnp.float32), jnp.zeros(2, jnp.float32))
 
-    held = generate.in_range(tangent, operands, generate.Cases(operands=(operands,), draw=draw, seeds=1),
+    held = generate.in_range(operands, generate.Cases(operands=(operands,), draw=draw, seeds=1),
                              truth=tangent, primals=2)
     assert not held(tangent)
 
 
 @pytest.mark.parametrize(("name", "policy"), FORMS, ids=[f"{name}-{policy}" for name, policy in FORMS])
 def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
-    """Generated forms hold check 1 on the original and adversarial draws."""
-    form = generate.DECLARATIONS[name]
-    if isinstance(form, generate.TangentForm):
-        _assert_tangent_on_par(name, form, policy)
-        return
-    assert isinstance(form, generate.StableForm | generate.ComponentForm)
-    truth = form.truth if isinstance(form, generate.ComponentForm) else form.function
-    candidate = jax.jit(functools.partial(_derived(name), policy=policy))
-    reference = jax.jit(form.function)
-    for operands in form.cases.operands:
-        for family, drawn in form.cases.judged():
-            assert_as_exact(candidate, reference,
-                            lambda seed, operands=operands, drawn=drawn: drawn(seed, operands),
-                            f"{name} ({policy}), {family}", seeds=form.cases.seeds, truth_fn=truth)
-
-
-def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -> None:
     """The generated tangent and its transpose, bound at twice the row count, hold check 1
     against JAX's derivative of its meaning or the site's former arithmetic, on each of its families."""
+    form = generate.DECLARATIONS[name]
     for case in form.cases.operands:
         wide = any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)
         # A float64 case typed, and held, with 64-bit values on, as its generation chose it.

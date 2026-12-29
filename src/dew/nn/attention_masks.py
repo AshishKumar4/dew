@@ -704,10 +704,11 @@ def worded(bits: jax.Array, words: int) -> jax.Array:
 def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None,
                     block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
                     query_slots=None) -> int:
-    """The batch shared by the visibility coordinates. Only a rank-four run list has a batch axis."""
-    query_ids = segment_ids.query if isinstance(segment_ids, CrossDocuments) else segment_ids
+    """The batch shared by the visibility coordinates, each side of a pair (`CrossDocuments`, query and key
+    places) at its own rank. Only a rank-four run list has a batch axis."""
+    documents = tuple(segment_ids) if isinstance(segment_ids, CrossDocuments) else (segment_ids,)
     places = places if isinstance(places, tuple) else (places,)
-    rowed = (query_ids, block_groups, image_groups, key_valid, query_slots, *places)
+    rowed = (*documents, block_groups, image_groups, key_valid, query_slots, *places)
     batches = [jnp.shape(x)[:1] for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
     batches.extend(jnp.shape(x)[:1] for x in rowed if x is not None and jnp.ndim(x) >= 2)
     if isinstance(key_runs, KeyBits):

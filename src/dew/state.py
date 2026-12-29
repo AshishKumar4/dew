@@ -582,6 +582,8 @@ def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
     float64 load, an adapter's float32 factors under bfloat16 parameters (`dew.lora.FACTOR_DTYPE`, as PEFT
     keeps them). Frozen trees (`FROZEN`, an adapter's base, a teacher) are no parameters a run trains and
     stay as stored."""
+    from dew.nn.backbones.layer_names import over_rows
+
     kept = _loaded_paths(objective)
     if dtype is None and not kept:
         return variables
@@ -593,12 +595,17 @@ def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
         if not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
         if path not in kept or f"{parameter_name(path)}/".startswith(fresh):
-            return leaf if dtype is None else leaf.astype(dtype)
+            return leaf if dtype is None else over_rows(_as_dtype, leaf, jnp.dtype(dtype))
         # Passed through where it is stored as wide: the leaf the objective holds, which placing streams
         # into place (`Trainer.place`), never a copy of it.
         widened = jnp.promote_types(leaf.dtype, least)
-        return leaf if widened == leaf.dtype else leaf.astype(widened)
+        return leaf if widened == leaf.dtype else over_rows(_as_dtype, leaf, widened)
     return {**variables, "params": jax.tree_util.tree_map_with_path(stored, variables["params"])}
+
+
+def _as_dtype(leaf: jax.Array, dtype: jnp.dtype) -> jax.Array:
+    """`leaf` in `dtype`."""
+    return leaf.astype(dtype)
 
 
 def apart[State: TrainState](state: State, at: Sequence[Sequence[str]] = ((FROZEN,),)

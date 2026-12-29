@@ -179,7 +179,7 @@ def test_a_plain_products_tangent_sums_its_terms_before_rounding_wherever_its_va
     from dew._rime import composites
 
     def tangent(x, w, dx, dw):
-        return jax.jvp(lambda x, w: composites.gemm(x, w, output_dtype="bf16"), (x, w), (dx, dw))[1]
+        return jax.jvp(lambda x, w: composites.gemm(x, w, output_dtype=jnp.bfloat16), (x, w), (dx, dw))[1]
 
     def rows(value):
         return jnp.zeros((4, 2), jnp.bfloat16).at[:, 0].set(value)

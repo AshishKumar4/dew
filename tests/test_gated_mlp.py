@@ -184,6 +184,37 @@ def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
     assert isinstance(result, Squared) == expected
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("stated", ["assumed", "mesh"])
+def test_a_refusals_later_reasons_are_the_refused_calls_wherever_they_are_read(stated):
+    """An epilogue named fused over a width no whole summed blocks fill is refused at its first need; the
+    needs after it, the norm's own launch and the product's, are asked as the refusal is read. Read once the
+    call's scopes have closed and another norm kernel stands, on another GPU or none, they answer as they do
+    within the call's, whose GPU is one assumed or its mesh's alone."""
+    from dew.nn.kernels.projections import squared_product
+    from dew.nn.kernels.selection import KernelRefused
+
+    rows, matrix = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((4096, 2048), (2048, 2064)))
+    residual = rows.update(shape=(4096, 2064))
+
+    def project(x, matrix, residual):
+        return squared_product(x, matrix, None, _read_for(residual), precision=None)
+
+    mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
+    target = generation.assumed("sm103") if stated == "assumed" else jax.set_mesh(mesh)
+    with (target, jax.default_matmul_precision("tensorfloat32"),
+          generation.chosen(gemm_epilogue="fused")):
+        with pytest.raises(KernelRefused) as within:
+            jax.eval_shape(project, rows, matrix, residual)
+        reasons = within.value.refusals
+        with pytest.raises(KernelRefused) as after:
+            jax.eval_shape(project, rows, matrix, residual)
+    with (generation.assumed("sm80" if stated == "assumed" else None),
+          generation.chosen(rms_norm="xla")):
+        assert after.value.refusals == reasons
+    assert reasons[0].code == "columns"
+
+
 def _output_norms_skipped(next_fun, args, kwargs, context):
     """A Flax interceptor (`nn.intercept_methods`) returning each output norm's rows as it takes them, so the
     norms create and read no scale."""
@@ -203,13 +234,20 @@ def _output_norms_skipped(next_fun, args, kwargs, context):
     ("sm103", {"gemm_epilogue": "fused"}, "intercepted", {}, ["observed"]),
     ("sm103", {"gemm_epilogue": "fused"}, None, {"dtype": jnp.float32}, ["narrow"]),
     ("sm103", {"gemm_epilogue": "fused"}, "fp8 mlp", {}, ["recipe"]),
+    ("sm103", {"gemm_epilogue": "fused", "grouped_matmul": "xla", "rms_norm": "xla"}, None,
+     {"emb_features": 2064}, ["stage", "columns", "consumer"]),
+    (None, {"gemm_epilogue": "fused", "rms_norm": "rime"}, None,
+     {"emb_features": 2064, "pre_norms": False, "qk_norm": False}, ["columns", "rime_target", "capability"]),
+    (None, {"rms_norm": "rime"}, None, {"pre_norms": False, "qk_norm": False},
+     ["rime_target", "rime_target"]),
     ("sm103", {"gemm_epilogue": "fused"}, None, {"norm_type": "layer"}, ["consumer"]),
-    ("sm103", {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, None, {"norm_type": "layer"}, ["stage"]),
+    ("sm103", {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, None, {"norm_type": "layer"},
+     ["stage", "consumer"]),
     ("sm103", {"gemm_epilogue": "fused"}, None,
      {"norms": {"mlp_output_norm": NormSpec(groups=2)}}, ["consumer"]),
     ("sm103", {"gemm_epilogue": "fused"}, None, {"mlp_multipliers": (1.0, 0.5)}, ["producer"]),
     ("sm103", {"gemm_epilogue": "fused"}, None,
-     {"kinds": {"full_attention": LayerKind(mixer_conv=4)}}, ["producer"]),
+     {"kinds": {"full_attention": LayerKind(mixer_conv=4)}, "norm_type": "layer"}, ["producer", "consumer"]),
     ("sm103", {}, "captured", {}, "apart"),
     ("sm103", {}, "intercepted", {}, "apart"),
     ("sm103", {}, "fp8 mlp", {}, "chained"),
@@ -223,9 +261,12 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
     whose projections no one GEMM stands in for, and a blockwise FP8 recipe of the MLP's, whose chain stores
     no consumer, refuse it. So does a block whose output norm takes no sum of squares, a layer norm or one
     over groups, or reads no projection's own rows, scaled past it or convolved. Every refusal of the call is
-    readable (`KernelRefused.refusals`), the norms never run apart silently. Unnamed, a captured or
-    intercepted block keeps its original rows, its norms apart, an intercepted norm's scale never created nor
-    read; an FP8 MLP keeps its recipe's one chain."""
+    readable (`KernelRefused.refusals`), the norms never run apart silently: a width no whole summed blocks
+    fill and a norm named onto XLA beside a portable product, and on a CPU the refusals of the norm and of
+    the product, each named onto Rime, beside the width's. Unnamed, the epilogue leaves a norm named onto a
+    kernel that refuses it to raise its own refusal; a captured or intercepted block keeps its original rows,
+    its norms apart, an intercepted norm's scale never created nor read; an FP8 MLP keeps its recipe's one
+    chain."""
     from flax import linen as nn
 
     from dew import kernels
@@ -242,7 +283,7 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
                               dtype=jnp.bfloat16, sandwich_norms=True).clone(**fields)
     block, = model.counted_blocks()
-    x = jax.ShapeDtypeStruct((1, tokens, depth), model.dtype)
+    x = jax.ShapeDtypeStruct((1, tokens, model.emb_features), model.dtype)
 
     def around_block():
         if around == "intercepted":
@@ -270,6 +311,7 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
         if isinstance(expected, list):
             with generation.assumed(gpu), pytest.raises(KernelRefused) as refused:
                 jax.eval_shape(train, params, x, x)
+            assert refused.value.choice == next(iter(named))
             assert [refusal.code for refusal in refused.value.refusals] == expected, refused.value.refusals
             return
         if expected == "chained":

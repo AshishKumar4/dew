@@ -999,6 +999,17 @@ def interrupts_let[T](work: Callable[[], T]) -> T:
         hold.forwarding = was
 
 
+def interrupts_let_within[T](context: contextlib.AbstractContextManager[None],
+                             work: Callable[[], T]) -> T:
+    """`work()` within `context`, entered and left with interrupts held, so none leaves this thread in a
+    context half set or half put back; one landing in `work` lands as it would around the call: let in, or
+    kept where an enclosing hold keeps it. A call, not a block, as `interrupts_let` is."""
+    around = _innermost_hold()
+    kept = around is not None and not around.forwarding
+    with interrupts_held(), context:
+        return work() if kept else interrupts_let(work)
+
+
 @interrupts_held()
 def admitting[T](phase: str, placed, work: Callable[[Callable[[], None]], T]) -> T:
     """`work(admitted)`, work each rank begins on its own (reads, checks) and goes on with as a collective, a

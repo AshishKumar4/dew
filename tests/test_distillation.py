@@ -32,6 +32,7 @@ from reference_error import as_given, assert_as_exact, assert_rows_near, equatio
 from dew.batch import FROZEN, LOOP_PASSES, PHASE, TEXT_KEY, Phase, freeze, leaves_by_path
 from dew.data.chat import ROLES_KEY, Role
 from dew.data.dataset import Loader, replayed
+from dew.mesh import spec_axes
 from dew.nn import categorical, programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
@@ -52,6 +53,7 @@ from dew.optim import Muon, OptimConfig
 from dew.telemetry.instrumentation import hlo_instructions
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.ahead import AheadOfTime, compile_ahead
+from dew.training.distributed import held_shapes, placed_held
 from dew.training.evaluation import Evaluation, warmed_ahead
 from dew.training.phase_passes import SampledPasses, numerics_record
 from dew.training.restoring import objective_for
@@ -1477,34 +1479,6 @@ class UnreadLeaf:
         raise AssertionError("a leaf the teacher shares was read")
 
 
-def test_a_distillation_sharing_what_its_student_holds_frozen_alike_shares_each_such_leaf_and_trains_alike():
-    """A teacher sharing what its student holds frozen alike (`shared_frozen="matching"`) shares each leaf the
-    student holds frozen and the teacher holds at its path, of its shape and dtype, the paths an explicit
-    list names: a frozen leaf the teacher holds at another dtype, and the student's trained layer, stay
-    each model's own, and it trains as the explicit sharing does (row 20863)."""
-    model = decoder(num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8, dtype="bfloat16")
-    held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
-    frozen = freeze(held, lambda path: "layers_0" not in path)
-    # One frozen leaf the teacher holds at another dtype, which it reads as its own.
-    odd = sorted(leaves_by_path(frozen[FROZEN]))[0]
-    teacher = unflatten_dict({path: jnp.asarray(leaf, jnp.float16) if path[1:] == odd else leaf
-                              for path, leaf in flatten_dict(held).items()})
-    explicit = tuple(sorted(path for path in leaves_by_path(frozen[FROZEN]) if path != odd))
-
-    def sharing(shared) -> DistillationObjective:
-        return DistillationObjective(*(LMObjective(model, 8, ema_decay=None, variables=variables)
-                                       for variables in (frozen, teacher)), alpha=0.25, shared_frozen=shared)
-
-    matched, listed = sharing("matching"), sharing(explicit)
-    assert matched.shared_frozen == listed.shared_frozen == explicit and odd not in matched.shared_frozen
-    inits = [objective.init(jax.random.key(0)) for objective in (matched, listed)]
-    jax.tree.map(np.testing.assert_array_equal, *inits)
-    batch = token_batch(2, 32)
-    jax.tree.map(np.testing.assert_array_equal, *(
-        ((loss, metrics["ce"]), gradient) for (loss, metrics), gradient in (
-            scored(matched, inits[0], batch), scored(listed, inits[1], batch))))
-
-
 def test_a_distillation_sharing_what_a_scanned_staged_store_holds_frozen_alike_shares_it_on_its_layers():
     """A teacher sharing what its student holds frozen alike (`shared_frozen="matching"`), both held as a
     scanned decode's store stacks its layers by stage (`staged_owned`, `stages/layers_0_1`), shares each
@@ -1550,7 +1524,7 @@ def test_a_distillation_of_held_decoders_draws_its_state_over_a_pipelines_explic
     assert {"params", TEACHER} <= set(state.variables), sorted(state.variables)
 
 
-@pytest.mark.mesh(devices=2)
+@pytest.mark.mesh(devices=8)
 def test_a_distillation_matching_a_host_banked_teacher_over_explicit_stages_reads_only_the_rows_it_keeps():
     """A distillation sharing what its student holds frozen alike (`shared_frozen="matching"`) with a teacher
     whose layers lie in one bank by stage in pinned host memory, split over an Explicit stage axis, draws the
@@ -1586,28 +1560,166 @@ def test_a_distillation_matching_a_host_banked_teacher_over_explicit_stages_read
                                      jax.tree.leaves(held["params"][layer]), strict=True):
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=f"{layer}{path}")
     # The draw a trainer's start traces (`Objective.initializer`, its held rows read in place, `held_read`):
-    # a host move for each row the teacher keeps alone, each under its owner's branch, none in another's.
+    # a host move for each row the teacher keeps alone, each made by its owner, none by another stage.
     with jax.set_mesh(mesh):
         program = jax.make_jaxpr(objective.initializer)(jax.random.key(0)).jaxpr
-        trainer_of(objective, mesh=mesh).validate()
     kept = sum(len(jax.tree.leaves(held["params"][layer])) for layer in ("layers_2", "layers_3"))
     assert sorted(_fetches(program)) == ["owner"] * kept, (kept, sorted(_fetches(program)))
+    # And the start itself, compiled ahead or placed: its operands the teacher's banks as they lie, split by
+    # stage in host memory, the very arrays (row 21009: each copied whole into both stages' memory first).
+    def started(objective, mesh, banks) -> tuple[list, list]:
+        """What a start over `mesh` reads `banks` from, compiled ahead and placed, its placed state's own
+        rows of the teacher checked as held."""
+        trainer = trainer_of(objective, mesh=mesh)
+        start = trainer._started(resume="never")
+        operands = (start.initializer, start.abstract.variables, start.shardings.variables,
+                    trainer.device_mesh, start.placing.shared)
+        ahead, kept = ([leaf for leaf in jax.tree.leaves(placing(*operands)[1])
+                        if leaf.shape in {bank.shape for bank in banks}]
+                       for placing in (held_shapes, placed_held))
+        state = trainer.place()[0]
+        whole = (state if state.form is None else state.form.stored(state)).variables[TEACHER]["params"]
+        for layer in ("layers_2", "layers_3"):
+            jax.tree.map(np.testing.assert_array_equal, whole[layer], held["params"][layer])
+        return ahead, kept
+
+    banks = jax.tree.leaves(hosted["params"]["stages"])
+    ahead, kept = started(objective, mesh, banks)
+    assert {id(bank) for bank in banks} == {id(leaf) for leaf in kept}
+    assert {leaf.sharding for leaf in ahead} == {bank.sharding for bank in banks}
+    # Banks another run left on other devices, split by `fsdp` there too, which three do not divide: the
+    # stages keep their split of them, in host memory, so none is sent another's rows.
+    donor = MeshSpec(stage=2, fsdp=2).build(jax.devices()[:4])
+    left = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.device_put(leaf, NamedSharding(
+        donor, P("stage", *[None] * (leaf.ndim - 2), "fsdp") if path[1].key == "stages" else P(),
+        memory_kind="pinned_host" if path[1].key == "stages" else None)), split)
+    over = MeshSpec(stage=2, fsdp=3).build(jax.devices()[2:])
+    ahead, kept = started(DistillationObjective(student, LMObjective(
+        model, 8, ema_decay=None, variables=left), alpha=0.25, shared_frozen="matching"), over,
+        jax.tree.leaves(left["params"]["stages"]))
+    for leaves in (ahead, kept):
+        assert {(leaf.sharding.mesh, *spec_axes(leaf.sharding.spec), leaf.sharding.memory_kind)
+                for leaf in leaves} == {(over, "stage", "pinned_host")}
+    assert all(shard.data.shape[0] == 1 for leaf in kept for shard in leaf.addressable_shards)
 
 
-def _fetches(jaxpr, branch: str = "unconditional"):
-    """Where each move into device memory `jaxpr` makes (`device_put`) lies: outside any conditional, in a
-    conditional's taken branch (`owner`, its second) or in its other (`nonowner`)."""
-    for eqn in jaxpr.eqns:
+def _fetches(jaxpr):
+    """What each move into device memory `jaxpr` makes (`device_put`) is made by: the row's `owner`, a
+    conditional's taken branch under the very predicate its row is masked by after (`_masked_by`), which the
+    row's value shows is its owner's; another stage's, that branch under any other predicate or the other
+    branch; or every stage, outside a conditional."""
+    for at, eqn in enumerate(jaxpr.eqns):
         if eqn.primitive.name == "device_put":
-            yield branch
-        if eqn.primitive is jax.lax.cond_p:
-            for label, taken in zip(("nonowner", "owner"), eqn.params["branches"], strict=True):
-                yield from _fetches(taken.jaxpr, label)
+            yield "every stage"
+        elif eqn.primitive is jax.lax.cond_p:
+            other, taken = (sum(1 for _ in _fetches(branch.jaxpr)) for branch in eqn.params["branches"])
+            yield from ["another stage"] * other
+            yield from ["owner" if _masked_by(jaxpr.eqns, at) else "another stage"] * taken
+        else:
+            for value in eqn.params.values():
+                for each in value if isinstance(value, tuple) else (value,):
+                    if isinstance(each, jcore.ClosedJaxpr | jcore.Jaxpr):
+                        yield from _fetches(getattr(each, "jaxpr", each))
+
+
+def _masked_by(equations, at: int) -> bool:
+    """Whether what the conditional at `at` of `equations` returns is masked by the predicate it ran under."""
+    def named(atoms) -> set:
+        return {atom for atom in atoms if isinstance(atom, jcore.Var)}
+
+    alike, conditional = ("convert_element_type", "broadcast_in_dim", "reshape"), equations[at]
+    predicate = named(conditional.invars[:1])
+    for eqn in reversed(equations[:at]):
+        if eqn.primitive.name in alike and predicate & set(eqn.outvars):
+            predicate |= named(eqn.invars)
+    for eqn in equations:
+        if eqn.primitive.name in alike and predicate & named(eqn.invars):
+            predicate |= set(eqn.outvars)
+    row = set(conditional.outvars)
+    for eqn in equations[at + 1:]:
+        if row & (takes := named(eqn.invars)):
+            if predicate & takes:
+                return True
+            row |= set(eqn.outvars)
+    return False
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("explicit", "cases"), [
+    ((), ("its own", "each", "all but one", "beside a trained leaf")),
+    (("stage",), ("its own", "each", "a bfloat16 student averaged")),
+], ids=["auto", "explicit"])
+def test_a_distillation_over_a_pipelines_stages_trains_as_on_one_device_whatever_its_teacher_shares(
+        tmp_path, explicit, cases):
+    """A student of frozen layers distilled over two pipeline stages, their axis Auto or Explicit, trains on
+    par with one device's run, its teacher holding layers of its own or sharing the student's, each one or all
+    but one leaf (`shared_frozen`). Each model's layers are held stacked by stage, a stage's on its own
+    devices, and what the teacher shares is held once, the student's (row 20953: the teacher's came banked by
+    run, which no pipeline reads; row 20966: the shared leaves were looked for by a one-stage plan, which
+    found none). A student training one leaf of one layer holds its layers as they are stored, and its
+    teacher that leaf alone. A run saved and resumed holds what it ended with, and its next step is the one
+    device's, whose state and whose checkpoint, its teacher banked by its scan in each, the stages go on
+    from. A student whose layers train in float32 from bfloat16 weights, averaged as they do, draws both
+    from its held layers."""
+    def layered(path) -> bool:
+        return path[0].startswith("layers_")
+
+    model = decoder(num_layers=4, num_heads=2, num_kv_heads=2, head_dim=8)
+    held, other = (nn.unbox(model.init(jax.random.key(seed), jnp.ones((1, 8), jnp.int32))) for seed in (3, 4))
+    frozen = freeze(held, lambda path: not layered(path[1:]))
+    one, *rest = sorted(leaves_by_path(frozen[FROZEN]))
+    partly = freeze(held, lambda path: not layered(path[1:]) or path[1:] == one)
+    averaged = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), held)
+    # The student's layers under tables of the teacher's own, so its targets are not the student's.
+    teacher = {"params": {name: (held if layered((name,)) else other)["params"][name]
+                          for name in held["params"]}}
+    settings = {"its own": (frozen, ()), "each": (frozen, "matching"), "all but one": (frozen, tuple(rest)),
+                "beside a trained leaf": (partly, "matching"),
+                "a bfloat16 student averaged": (averaged, ())}
+
+    def trained(student, shared, mesh, checkpoints=None, steps=1, state=None):
+        objective = DistillationObjective(
+            LMObjective(model, 8, ema_decay=0.5 if student is averaged else None, variables=student),
+            LMObjective(model, 8, ema_decay=None, variables=teacher), alpha=0.25, shared_frozen=shared)
+        return trainer_of(objective, checkpoints, mesh=mesh).fit(
+            fixed(token_batch(4, 32)), steps=steps, log_every=100, state=state)
+
+    def staged(tree) -> bool:
+        """Whether `tree` holds its layers stacked by stage alone, each on the stage axis."""
+        return not any(map(layered, flatten_dict(dict(tree)))) and all(
+            leaf.sharding.spec[0] == "stage" for leaf in jax.tree.leaves(tree["stages"]))
+
+    single = MeshSpec().build(jax.devices()[:1])
+    stages = MeshSpec(stage=2, explicit=explicit).build(jax.devices()[:2])
+    alone = {id(student): trained(student, (), single)
+             for student in {id(each): each for each, _ in (settings[case] for case in cases)}.values()}
+    for case in cases:
+        student, shared = settings[case]
+        store = Checkpoints(str(tmp_path / "run")) if case == "its own" else None
+        state = trained(student, shared, stages, store)
+        ended, whole = state.variables, state if state.form is None else state.form.stored(state)
+        trees_near(whole.variables["params"], alone[id(student)].variables["params"],
+                   f"{case} over two stages", scaled=1e-5)
+        if student is averaged:
+            assert staged(ended["params"]) and staged(state.ema["params"])
+            trees_near(whole.ema, alone[id(student)].ema, "its average over two stages", scaled=1e-5)
             continue
-        for value in eqn.params.values():
-            for each in value if isinstance(value, tuple) else (value,):
-                if isinstance(each, jcore.ClosedJaxpr | jcore.Jaxpr):
-                    yield from _fetches(getattr(each, "jaxpr", each), branch)
+        own = ended[TEACHER]["params"]
+        assert {path for path in flatten_dict(dict(own)) if layered(path)} == (
+            {one} if case in ("all but one", "beside a trained leaf") else set()), case
+        assert ("stages" in own) == (case == "its own") and (case != "its own" or staged(own)), case
+        assert student is partly or staged(ended[FROZEN]), case
+        if store is not None:
+            again, further = (trained(student, shared, stages, Checkpoints(str(tmp_path / "run")), steps)
+                              for steps in (1, 2))
+            jax.tree.map(np.testing.assert_array_equal, again.variables, ended)
+            one_device = str(tmp_path / "one device")
+            handed = trained(student, shared, single, Checkpoints(one_device))
+            for said, state, held_in in (("handed over", handed, None),
+                                         ("resumed", None, Checkpoints(one_device))):
+                went_on = trained(student, shared, stages, held_in, steps=2, state=state)
+                assert staged(went_on.variables[TEACHER]["params"]), said
+                trees_near(went_on.variables["params"], further.variables["params"], said, scaled=1e-5)
 
 
 def test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afresh():
@@ -1626,15 +1738,21 @@ def test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afre
 
 
 def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_trains_alike():
-    """A teacher declared to share its student's frozen leaves (`shared_frozen`) holds none of them, over
-    arrays, shapes and a host's leaves it never reads, names no axes for them, and gives the loss, gradient
-    and student of one holding its own; paired features and a run whose host holds its variables take it."""
+    """A teacher sharing its student's frozen leaves (`shared_frozen`), those it holds alike ("matching") or
+    those a list names, holds none of them, over arrays, shapes and a host's leaves it never reads, names no
+    axes for them, and gives the loss, gradient and student of one holding its own; paired features and a run
+    whose host holds its variables take it. What matches is each leaf the student holds frozen and the teacher
+    holds at its path, of its shape and dtype: a frozen leaf the teacher holds at another dtype, and the
+    student's trained layer, stay each model's own (row 20863)."""
     model = decoder(num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8, dtype="bfloat16")
     held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
     frozen = freeze(held, lambda path: "layers_0" not in path)
-    paths = tuple(sorted(leaves_by_path(frozen[FROZEN])))
+    odd, *alike = sorted(leaves_by_path(frozen[FROZEN]))
+    paths = tuple(alike)
+    taught = unflatten_dict({path: jnp.asarray(leaf, jnp.float16) if path[1:] == odd else leaf
+                             for path, leaf in flatten_dict(held).items()})
 
-    def sharing(shared=paths, student=frozen, teacher=held, **settings) -> DistillationObjective:
+    def sharing(shared="matching", student=frozen, teacher=taught, **settings) -> DistillationObjective:
         return DistillationObjective(*(LMObjective(model, 8, ema_decay=None, variables=variables)
                                        for variables in (student, teacher)), alpha=0.25, shared_frozen=shared,
                                      **settings)
@@ -1643,6 +1761,7 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
         return set(flatten_dict(dict(variables[TEACHER]["params"]), keep_empty_nodes=True))
 
     whole, shared = sharing(()), sharing()
+    assert shared.shared_frozen == paths
     apart, once = (objective.init(jax.random.key(0)) for objective in (whole, shared))
     # No empty node stays where a leaf was: Orbax writes none.
     assert paths and teachers(once) == teachers(apart) - set(paths)
@@ -1656,18 +1775,18 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
         ((loss, metrics["ce"]), gradient) for (loss, metrics), gradient in (
             scored(whole, apart, batch), scored(shared, once, batch))))
 
-    abstract = jax.eval_shape(sharing(paths, *map(shapes_of, (frozen, held))).init, jax.random.key(0))
+    abstract = jax.eval_shape(sharing(paths, *map(shapes_of, (frozen, taught))).init, jax.random.key(0))
     assert jax.tree.structure(abstract) == jax.tree.structure(once)
     unread = unflatten_dict({path: UnreadLeaf(leaf) if path[1:] in paths else leaf
-                             for path, leaf in flatten_dict(held).items()})
+                             for path, leaf in flatten_dict(taught).items()})
     assert teachers(sharing(teacher=unread).held_variables()).isdisjoint(paths)
     paired = sharing(beta=0.5, features=((1, 1),))
     assert paired.parameter_axes and teachers(paired.init(jax.random.key(0))).isdisjoint(paths)
 
     # A leaf the teacher holds at another dtype, and a student that trains its leaves, share none.
     narrowed = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), held)
-    trains = sharing(student=held)
-    for draw in (sharing(teacher=narrowed).held_variables, trains.held_variables,
+    trains = sharing(paths, student=held)
+    for draw in (sharing(paths, teacher=narrowed).held_variables, trains.held_variables,
                  lambda: trains.init(jax.random.key(0))):
         with pytest.raises(ValueError):
             draw()
@@ -1676,7 +1795,7 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     # embedding among them.
     outside = freeze(held, lambda path: path[1].startswith("layers_"))
     with generation.chosen(layer_scan="scanned"):
-        trainer = trainer_of(sharing(tuple(sorted(leaves_by_path(outside[FROZEN]))), student=outside),
+        trainer = trainer_of(sharing(tuple(sorted(leaves_by_path(outside[FROZEN]))), outside, held),
                              mesh=MeshSpec().build(jax.devices()[:1]),
                              layout=Layout(host=("variables",), min_shard=1, tolerance=1.0))
         assert int(trainer.fit(batch, steps=1, log_every=100).step) == 1

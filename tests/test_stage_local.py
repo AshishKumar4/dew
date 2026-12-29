@@ -653,6 +653,14 @@ def test_a_staged_runs_state_saved_outside_its_trainer_holds_its_layers_and_resu
     for mine, theirs in zip(jax.tree.leaves((again.variables, again.opt_state, again.ema)),
                             jax.tree.leaves((whole.variables, whole.opt_state, whole.ema)), strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+    # The rows a restore reads are its own: each given up as its stage's are stacked, whatever the program
+    # makes of its buffer, so no stage holds its layers twice (row 21013).
+    rows = resumed._staging.saved(placed).variables
+    layers = [leaf for name, layer in rows["params"].items() if name.startswith("layers_")
+              for leaf in jax.tree.leaves(layer)]
+    stacked = resumed._staging.restored(rows)
+    assert layers and all(leaf.is_deleted() for leaf in layers)
+    jax.tree.map(np.testing.assert_array_equal, stacked, placed.variables)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -896,7 +904,7 @@ def test_a_one_stage_start_takes_its_held_runs_over_stacked_where_the_state_keep
     bank = host_bank([*rows[:3], SourceLeaf((rows[3],), np.dtype(np.float32))], split, None, (1, 4))
     np.testing.assert_array_equal(np.asarray(bank), np.stack(rows).reshape(1, 4, 3, 4))
 
-    from dew.nn.backbones.layer_names import array_rows, restacking
+    from dew.nn.backbones.layer_names import array_rows, over_rows, restacking
 
     def interleaved(first, second):
         with restacking():
@@ -905,6 +913,22 @@ def test_a_one_stage_start_takes_its_held_runs_over_stacked_where_the_state_keep
     first = jnp.arange(12, dtype=jnp.float32).reshape(1, 2, 6)
     mixed = jax.jit(interleaved)(first, first + 100.0)
     np.testing.assert_array_equal(np.asarray(mixed), np.stack([first[0, 0], first[0, 1] + 100.0])[None])
+
+    # Rows each cast and then copied, and stacked again, are the leaf cast and copied whole, of no row of it.
+    def widened(leaf):
+        with restacking():
+            rows = [over_rows(jnp.copy, over_rows(jax.lax.convert_element_type, row, np.dtype(np.float32)))
+                    for row in array_rows((), leaf, (1, 2))]
+            return stacked_rows(rows, (1, 2))
+
+    narrow = first.astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(jax.jit(widened)(narrow)), np.asarray(first))
+    traced = jax.make_jaxpr(widened)(narrow).jaxpr
+    made, held, steps = {equation.outvars[0]: equation for equation in traced.eqns}, traced.outvars[0], []
+    while held in made:
+        steps.append(made[held].primitive.name)
+        held = made[held].invars[0]
+    assert steps == ["copy", "convert_element_type"] and held is traced.invars[0], steps
 
 
 def residual_looped(core_read: bool, steps: int, **fields):
