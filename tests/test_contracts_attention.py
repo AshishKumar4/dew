@@ -77,6 +77,33 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group)
                           plain_fn=plain_attention, seeds=seeds, taking=taking)
 
 
+@pytest.mark.parametrize("blocks", [False, True], ids=["causal", "bidirectional blocks"])
+def test_an_attention_over_an_explicit_sequence_axis_of_one_device_computes_its_sequences_whole(blocks):
+    """An attention call whose operands and positions an Explicit mesh of one device types split over its
+    sequence axis (`sequence_shards` 1): its kernel reads each sequence whole (`sharding.sequence_whole`), XLA
+    refusing the queries' and keys' logits split twice over the axis, and computes what the call off any
+    mesh does, bit for bit, causal or over bidirectional blocks."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(21065)
+    query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.bfloat16) for _ in range(3))
+    segments = jnp.asarray(np.repeat([[1] * 40 + [2] * 24], 2, axis=0), jnp.int32)
+    groups = jnp.asarray(np.repeat([np.arange(64) // 8], 2, axis=0), jnp.int32) if blocks else None
+
+    def attended(query, key, value, segments, groups):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, segment_ids=segments,
+                                                      block_groups=groups, implementation='xla')
+
+    alone = jax.jit(attended)(query, key, value, segments, groups)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("sequence",), axis_types=(AxisType.Explicit,))
+    along = NamedSharding(mesh, PartitionSpec(None, "sequence"))
+    with jax.set_mesh(mesh):
+        placed = [jax.device_put(each, along) for each in (query, key, value)]
+        ids = [None if each is None else jax.device_put(each, along) for each in (segments, groups)]
+        split = jax.jit(attended)(*placed, *ids)
+    np.testing.assert_array_equal(np.asarray(split, np.float32), np.asarray(alone, np.float32))
+
+
 def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):
     """`kv_cache.rime_paged` holds every derivative order, over 16-key pages in fp32 (CPU) and 64-key pages
     in bf16 (a GPU's cell)."""

@@ -104,7 +104,7 @@ from .precision import (
     sums_in_float64,
 )
 from .precision_values import asks_default_precision, effective_precision
-from .sharding import SCORES, concatenated, sequence_shards, typed_mesh, varying_like
+from .sharding import SCORES, concatenated, sequence_shards, sequence_whole, typed_mesh, varying_like
 from .visibility import window_sides
 
 if TYPE_CHECKING:
@@ -1420,6 +1420,13 @@ def _scaled_dot_product_attention_body(
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     shards = sequence_shards()
+    if shards == 1:
+        # Whole sequences, which an Explicit mesh may have typed split over its sequence axis (one device on
+        # it, or under `whole`): each operand's positions made whole before any kernel reads them.
+        (query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups, key_valid,
+         key_runs, places, query_slots) = sequence_whole((
+             query, key, value, mask, bias, segment_ids, key_segment_ids, block_groups, image_groups,
+             key_valid, key_runs, places, query_slots))
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
