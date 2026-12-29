@@ -8,7 +8,8 @@ its own (rows 20995, 20996, 21003, 20997).
 
 What a read is asked of is found in the function's bytecode, by a walk of its instructions that knows a value
 where the code names one (a global, a closure's cell, a constant, a name assigned once from one, an attribute
-of a module or a class) and nothing of any other. A read of a value it does not know is told apart
+of a module or a class, a field of a frozen instance, what a method is called on among them) and nothing of
+any other. A read of a value it does not know is told apart
 (`Unattributed`), never left out. Code that takes from a value it names an attribute by a name it computes
 (`getattr(X, field)`), or its whole namespace (`vars(X).items()`), may take the annotations: they are stated,
 where the value has any. Taken so from a value nothing names (`getattr(SCHEMAS[row["kind"]], field)`), they
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import builtins
 import collections
+import contextlib
 import dis
 import functools
 import gc
@@ -120,12 +122,14 @@ _OVER: tuple[Callable, ...] = (dict, list, tuple, sorted, enumerate, zip, revers
 
 class _Known(NamedTuple):
     """A value the code names, spelled as it names it; `received` where it is, or is found from, what a
-    method is called on, and `imported` where from a module the code imports as it runs."""
+    method is called on, by its `field` where by one, and `imported` where from a module the code imports as
+    it runs."""
 
     value: object
     spelled: str
     received: bool = False
     imported: bool = False
+    field: str | None = None
 
 
 class _Unloaded(NamedTuple):
@@ -134,11 +138,33 @@ class _Unloaded(NamedTuple):
     name: str
 
 
+class Fields:
+    """What a frozen instance holds by its fields (`dew._sources.frozen_fields`), by their names. One is
+    another's equal where it holds the very same values: a statement runs no equality or hash of a user's."""
+
+    def __init__(self, held: Mapping[str, object]):
+        self.held = held
+
+    def _told(self) -> tuple[tuple[str, int], ...]:
+        return tuple((name, id(value)) for name, value in self.held.items())
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Fields) and self._told() == other._told()
+
+    def __hash__(self) -> int:
+        return hash(self._told())
+
+
+NO_FIELDS = Fields(types.MappingProxyType({}))
+
+
 class Receiver(NamedTuple):
-    """What a method is called on: an instance of the class `kind`, or the class itself."""
+    """What a method is called on: an instance of the class `kind`, or the class itself; and of a frozen
+    instance, those of its `fields` whose annotations what is stated reads (`fields_read`)."""
 
     kind: type
     instance: bool
+    fields: Fields = NO_FIELDS
 
     @classmethod
     def of(cls, called) -> Receiver:
@@ -220,10 +246,13 @@ def rows_of(step: Callable | type, handed: int | None = None, instance=None) -> 
         kept = {name: value for name, value in {**own, **(function.__kwdefaults__ or {})}.items()
                 if name not in held.rows}
 
+        receiver = None if kind is None else Receiver(kind, instance=True, fields=Fields(
+            _sources.frozen_fields(instance)))
+
         def told(defaults: Mapping[str, object]) -> bool:
             try:
                 annotation_reads(function, _sources.closed_over(function),
-                                 receiver=None if kind is None else Receiver(kind, instance=True),
+                                 receiver=receiver,
                                  taken=held._replace(defaults=defaults))
             except Unattributed:
                 return False
@@ -283,7 +312,7 @@ def _within(value):
         return (*named, *vars(value).values())
     if _sources.own_source(type(value).__module__) or isinstance(value, types.SimpleNamespace):
         return _attributes(value)
-    return (vars(value).get("__wrapped__"),) if type(value).__dictoffset__ else ()
+    return (_sources.instance_dict(value).get("__wrapped__"),)
 
 
 def _own_module(module: types.ModuleType) -> bool:
@@ -291,12 +320,14 @@ def _own_module(module: types.ModuleType) -> bool:
 
 
 def _attributes(value):
-    """What an object holds, by its own namespace and by the slots its classes made, each by the name Python
-    keeps it under, a private one's mangled."""
-    slots = [member.__name__ for kind in type(value).__mro__ if "__slots__" in vars(kind)
-             for member in vars(kind).values() if isinstance(member, types.MemberDescriptorType)]
-    own = vars(value) if type(value).__dictoffset__ else {}
-    return (*own.values(), *(getattr(value, name, None) for name in slots))
+    """What an object holds, by its own namespace and by the slots its classes made, read where Python keeps
+    each, so none of the class's code runs."""
+    held = [*_sources.instance_dict(value).values()]
+    for member in (each for kind in type(value).__mro__ if "__slots__" in vars(kind)
+                   for each in vars(kind).values() if isinstance(each, types.MemberDescriptorType)):
+        with contextlib.suppress(AttributeError):  # A slot nothing set.
+            held.append(member.__get__(value))
+    return tuple(held)
 
 
 def _holds(value, code: types.CodeType, taken: Taken) -> bool:
@@ -388,6 +419,7 @@ class _Walk:
                  given: Mapping[str, _Slot], *, strict: bool, steps: Rows):
         self.code, self.globals, self.cells = code, globals_, cells
         self.strict, self.received = strict, False
+        self.fields: set[str] = set()
         self.steps = {step: taken for step, taken in steps.items() if taken.found_by}
         self.stack: list[_Slot] = []
         self.reads: list[Read] = []
@@ -726,14 +758,22 @@ class _Walk:
         if isinstance(slot, _Unloaded):
             self.imports.append(_imported.Import(slot.name, (name,)))
             return self._unloaded(f"{slot.name}.{name}")
-        if not isinstance(slot, _Known) or not isinstance(slot.value, types.ModuleType | type):
+        if isinstance(slot, Receiver):
+            held = slot.fields.held
+            return (self._named_again(_Known(held[name], spelled, received=True, field=name))
+                    if name in held else None)
+        if not isinstance(slot, _Known):
             return None
+        if not isinstance(slot.value, types.ModuleType | type):
+            held = _sources.frozen_fields(slot.value)
+            return (self._named_again(slot._replace(value=held[name], spelled=spelled))
+                    if name in held else None)
         if isinstance(slot.value, types.ModuleType):
             self._of_package(slot.value, name, imported=slot.imported)
         found = inspect.getattr_static(slot.value, name, None)
         if found is None or (isinstance(slot.value, type) and isinstance(found, _Descriptor)):
             return None
-        return self._named_again(_Known(found, spelled, slot.received, slot.imported))
+        return self._named_again(slot._replace(value=found, spelled=spelled))
 
     def _of_package(self, module: types.ModuleType, name: str, *, imported: bool) -> None:
         """The attribute `name` of a loaded package of no file, or of a loaded package of the user's that the
@@ -746,7 +786,7 @@ class _Walk:
     def _kind(slot: _Slot, spelled: str) -> _Known | None:
         """The class of `slot`, a value the code names or the instance a method is called on."""
         kind = _class(slot)
-        return None if kind is None else _Known(kind, spelled, _received(slot))
+        return None if kind is None else _Known(kind, spelled, _received(slot), field=_field(slot))
 
     def _attribute(self, each: dis.Instruction) -> None:
         held, name, found = self._popped(), each.argval, None
@@ -772,21 +812,29 @@ class _Walk:
         """A read of `slot`'s annotations by `name`, answered by the lookup the code makes (`look`), and by
         no other: a static one makes none. What makes them, or keeps them made, is no answer a statement
         holds, as it differs before one is asked and after."""
-        self.received |= _received(slot)
+        self._asks(slot)
         if name != ANNOTATIONS:
             raise Unattributed(f"{spelled}, what makes annotations or keeps them made")
         if isinstance(slot, Receiver):
-            held = _own_annotations(slot.kind)
+            # What an instance answers: what a class of it holds itself (Python 3.14 keeps them so for a class
+            # whose module writes them as strings), None where none does.
+            held = _sources.on_class(slot.kind, ANNOTATIONS)
             self.reads.append(Read(spelled, lambda: held))
         elif isinstance(slot, _Known):
             self.reads.append(Read(spelled, functools.partial(look, slot.value, name)))
         else:
             raise Unattributed(f"{spelled}, of a value it does not name")
 
+    def _asks(self, *slots: _Slot) -> None:
+        """A read of annotations asked of `slots`: whether of what a method is called on, and by which of its
+        fields."""
+        self.received |= any(map(_received, slots))
+        self.fields |= {field for field in map(_field, slots) if field is not None}
+
     def _taken(self, slot: _Slot, spelled: str, look: Callable) -> None:
         """A take by `look` of an attribute the walk does not know the name of, or of every one: a read of the
         value's annotations, or of what makes them, where it has any."""
-        self.received |= _received(slot)
+        self._asks(slot)
         if slot is _ROW:
             return
         if self._leads_again(slot):
@@ -794,7 +842,7 @@ class _Walk:
         self._refuse_folder(slot)
         self._whole(slot)
         if isinstance(slot, Receiver):
-            if (held := _own_annotations(slot.kind)) is not None:
+            if (held := _sources.on_class(slot.kind, ANNOTATIONS)) is not None:
                 self.reads.append(Read(f"{spelled}, by any name", lambda: held))
         elif not isinstance(slot, _Known):
             if self.strict:
@@ -908,7 +956,7 @@ class _Walk:
     def _answered(self, function: _Known, arguments: list[_Slot], keywords: tuple[str, ...]) -> None:
         """A call of one of Python's readers, answered as the code calls it."""
         assert callable(function.value)
-        self.received |= any(map(_received, (function, *arguments)))
+        self._asks(function, *arguments)
         given = [slot for slot in arguments if isinstance(slot, _Known)]
         if len(given) < len(arguments):
             raise Unattributed(f"{function.spelled} of a value it does not name")
@@ -932,6 +980,11 @@ def _spelled(slot: _Slot) -> str:
 def _received(slot: _Slot) -> bool:
     """Whether `slot` is, or is found from, what a method is called on."""
     return isinstance(slot, Receiver) or (isinstance(slot, _Known) and slot.received)
+
+
+def _field(slot: _Slot) -> str | None:
+    """The field of what a method is called on that `slot` is found from (`_Known.field`)."""
+    return slot.field if isinstance(slot, _Known) else None
 
 
 _CLASS = vars(object)["__class__"]
@@ -983,12 +1036,6 @@ def _asked(value, name: str):
         return getattr(value, name)
     except Exception as failed:
         return ("fails", type(failed).__qualname__)
-
-
-def _own_annotations(kind: type):
-    """What an instance of `kind` answers for its annotations: those a class of it holds itself, by the first,
-    None where none does (Python 3.14 keeps them so for a class whose module writes them as strings)."""
-    return next((vars(each)[ANNOTATIONS] for each in kind.__mro__ if ANNOTATIONS in vars(each)), None)
 
 
 def _value(slot: _Slot):
@@ -1099,6 +1146,17 @@ def reads_receiver(function: types.FunctionType, cells: Mapping[str, object], re
         if walk.received:
             return True
     return False
+
+
+def fields_read(function: types.FunctionType, cells: Mapping[str, object], receiver: Receiver) -> set[str]:
+    """The fields of what the method `function` is called on (`Receiver.fields`) that it reads annotations of,
+    or of what stands in one."""
+    read: set[str] = set()
+    for walk in _walks(function, cells, receiver, strict=False):
+        with contextlib.suppress(Unattributed):
+            walk.walk()
+        read |= walk.fields
+    return read
 
 
 def stated_annotation(annotation):

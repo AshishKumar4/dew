@@ -27,7 +27,7 @@ from dew._canonical import Graph, canonical
 from dew._hashing import array_header
 from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
 from dew._records import ADDED, JSON, MOVED_PATHS, earlier_described_fields, json_value, listed, record
-from dew._stated import Left, Unestablished, config_key, imported_code, stated
+from dew._stated import Left, Unestablished, called_on, config_key, imported_code, stated
 from dew.data.compilation import checkout_now, once
 
 _log = logging.getLogger(__name__)
@@ -523,7 +523,7 @@ class _Described:
 
     def hold(self, holder: Callable | type, receiver: Receiver | None = None) -> None:
         """Code reached outside the versioned environment, including a local function's closure, and what a
-        method is called on (`receiver`)."""
+        method is called on, or a class's instance (`receiver`, `dew._stated.called_on`)."""
         if inspect.isfunction(holder):
             if "<lambda>" in holder.__qualname__:
                 self.exact = False
@@ -575,7 +575,8 @@ class _Described:
                 # stage has no declaration. Its deciding fields still bind the rows.
                 described["identity"] = value.identity
             else:
-                self.hold(kind)
+                receiver = called_on(value)
+                self.hold(kind, receiver if receiver.fields.held else None)
             for name in _stated_fields(value):
                 described[name] = part(name, getattr(value, name, None))
             return described
@@ -603,7 +604,7 @@ class _Described:
             return {"dtype": str(value)}
         if inspect.ismethod(value) or inspect.isbuiltin(value) or inspect.ismethodwrapper(value):
             if inspect.ismethod(value):
-                self.hold(value.__func__, Receiver.of(value.__self__))
+                self.hold(value.__func__, called_on(value.__self__, value.__func__))
                 name = callable_name(value)
             elif value.__self__ is None or isinstance(value.__self__, types.ModuleType):
                 return {"function": f"{value.__module__}.{value.__qualname__}"}
@@ -1133,7 +1134,8 @@ def unnamed(saved: Mapping[str, object] | None) -> frozenset[str]:
     """The rules (`SINCE`) `saved`, a saved plan, names none of; none where a position holds no plan."""
     if saved is None:
         return frozenset()
-    return frozenset(SINCE) - record(saved.get("rules", {}), "saved data plan rules").keys()
+    held = record(saved.get("rules", {}), "saved data plan rules")
+    return frozenset(name for name in SINCE if name not in held)
 
 
 def _block_starts(lengths: Sequence[int | None], pinned: Sequence[int | None], end: int) -> list[int | None]:

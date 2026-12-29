@@ -26,6 +26,7 @@ from reader_support import resumed_changes, saved_after_one
 from resumed_support import positioned
 from saved_code import CONFIGURED, MEMBERS, SAVED, Members, mixed, shifting, typed_rows
 
+from dew import _sources
 from dew._stated import Unestablished, stated
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
@@ -424,6 +425,8 @@ CONVERTING = """import dataclasses
 import inspect
 import typing
 
+import attrs
+
 from $m1 import Bare, Kinded, Reached, RowSchema, shaped, wrapping
 
 
@@ -463,6 +466,55 @@ class Taking:
 
 
 taking = Taking()
+
+
+@dataclasses.dataclass(frozen=True)
+class Cast:
+    schema: type
+
+    def __call__(self, row):
+        return converted(row, self.hints())
+
+    def hints(self):
+        return typing.get_type_hints(self.schema)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Slotted:
+    cast: Cast
+
+    def __call__(self, row):
+        schema = self.cast.schema
+        return converted(row, schema.__annotations__)
+
+
+@dataclasses.dataclass(frozen=True)
+class Paired:
+    first: Cast
+    second: Cast
+
+    def __call__(self, row):
+        return self.second({**row, "first": len(self.first.hints())})
+
+
+@attrs.frozen
+class Attributed:
+    schema: type
+
+    def __call__(self, row):
+        return converted(row, typing.get_type_hints(self.schema))
+
+
+cast, slotted, attributed = Cast(RowSchema), Slotted(Cast(RowSchema)), Attributed(RowSchema)
+paired = Paired(Cast(Bare), Cast(RowSchema))
+
+
+def casting(row):
+    return cast(row)
+
+
+def reaching(row):
+    return converted(row, typing.get_type_hints(cast.schema))
 
 
 def held(row):
@@ -525,8 +577,10 @@ def scaled(row):
 """
 """A module of the user's whose steps convert a row by the annotations of another module's class (`SCHEMA`),
 each reading them its own way, by a name it computes among them, of a default its read hands nothing in place
-of (`defaulted`, `drawn`, `taking`), or by a function's (`signed`) or a wrapper's own (`unwrapped`,
-`specified`), or by its class's own class (`Converter`), the hint an alias a
+of (`defaulted`, `drawn`, `taking`), or of a field a frozen instance holds (`cast`, one of two of its class
+in `paired`, a slotted one's own in `slotted`, attrs' in `attributed`; from a function in `casting` and
+`reaching`), or by a function's (`signed`) or a wrapper's own (`unwrapped`, `specified`), or by its class's
+own class (`Converter`), the hint an alias a
 third holds (`KINDS`), `then` what the class's module does to it once made; one (`stored`) that reads
 those the class itself holds; and one (`scaled`) reaching a class whose annotations nothing may ask, by a
 lookup that makes none among others, and calling an object no set holds."""
@@ -604,8 +658,12 @@ EDITED = {
         ({"kind": "float"}, *({"then": then} for then in ASSIGNED)),
         tuple({"then": then} for then in READ_BEFORE), reads=BOTH, names="annotations.", through=through)
        for name, through in (*((name, Pipeline.map) for name in (
-           "hinted", "held", "asked", "inspected", "computed", "defaulted", "taking")),
-           ("drawn", Pipeline.random_map))},
+           "hinted", "held", "asked", "inspected", "computed", "defaulted", "taking", "cast", "slotted",
+           "attributed", "paired", "casting", "reaching")), ("drawn", Pipeline.random_map))},
+    "annotations a bound method's instance holds": Edited(
+        (KINDS, SCHEMA, CONVERTING), lambda *files: Calling(files[-1].cast.__call__),
+        {"kind": "int", "then": ""}, ({"kind": "float"},),
+        tuple({"then": then} for then in READ_BEFORE), names="annotations."),
     "a function's signature": Edited((KINDS, SCHEMA, CONVERTING), lambda *files: files[-1].signed,
                                      {"kind": "int", "then": ""}, ({"kind": "float"},),
                                      tuple({"then": then} for then in ASSIGNED), names="annotations."),
@@ -1653,6 +1711,47 @@ class Delegating:
         return made if self.__other is None else self.__other(made, Child)
 
 
+@dataclasses.dataclass(eq=False)
+class Rebound:
+    schema: type = RowSchema
+
+    def __call__(self, row):
+        return {**row, "fields": len(typing.get_type_hints(self.schema))}
+
+
+@dataclasses.dataclass(frozen=True)
+class Casting:
+    schema: type = RowSchema
+
+    def __call__(self, row):
+        return {**row, "fields": len(typing.get_type_hints(self.schema))}
+
+
+class Answering(Casting):
+    @property
+    def schema(self):
+        raise AssertionError("a statement ran the step's own code")
+
+    @schema.setter
+    def schema(self, value):
+        raise AssertionError("a statement ran the step's own code")
+
+
+@dataclasses.dataclass(frozen=True)
+class Undeciding:
+    schema: type = dataclasses.field(default=RowSchema, compare=False)
+
+    def __call__(self, row):
+        return {**row, "fields": len(typing.get_type_hints(self.schema))}
+
+
+class Opaque(Casting):
+    @property
+    def __dict__(self):
+        raise AssertionError("a statement ran the step's own code")
+
+
+rebound, undeciding, opaque = Rebound(), Undeciding(), Opaque()
 FINDS = {"names": vars}
 renewed, aliased, local, boxed = Renewed(), Aliased(), Local(), Boxed()
 delegating = Delegating(Delegating())
@@ -1761,16 +1860,19 @@ def told(row):
 
 @pytest.mark.parametrize("step", [
     "called", "passed", "looked", "registered", "helped", "defaulted", "again", "lent", "found", "renewed",
-    "aliased", "local", "boxed", "delegating",
+    "aliased", "local", "boxed", "delegating", "rebound", "undeciding",
+    "opaque",
     # Python 3.14's class holds what makes its annotations, which a lookup that makes none may find.
     *(["statically"] if sys.version_info >= (3, 14) else [])])
 def test_a_step_reading_annotations_of_a_value_its_code_does_not_name_resumes_relaxed_alone(step, written):
     """A step that reads the annotations of what it computes, by any name for them or one it computes (from a
     registry, in a helper, or of what a row holds or a default for it), through a reader it hands on, or of a
     default of its own that the code it reaches calls it again without (by its name or another, its class, its
-    module's or its code's own namespace, or another of its kind it holds), names no class a plan could hold
-    them of: an exact resume is refused, whether the class it is called again with changed or not, and a
-    relaxed one, or a step that declares its identity, reads on."""
+    module's or its code's own namespace, or another of its kind it holds), or of a field that may be set
+    again, that decides nothing of what the step is, or whose instance's namespace its class answers for,
+    which is not asked, names no class a plan could hold them of: an exact resume is refused, whether the
+    class it is called again with changed or not, and a relaxed one, or a step that declares its identity,
+    reads on."""
     (user,) = written((UNNAMED,))({})
     state = saved_after_one(lambda: read_step(getattr(user, step), resume="relaxed"))
     with pytest.raises(PlanChanged):
@@ -1797,15 +1899,21 @@ def test_a_programs_code_is_stated_with_the_annotations_it_reads_or_not_at_all(w
     """A program's code, which names a step kept for the next start before anything is traced
     (`rungs.step_digest`), is stated with the annotations it reads, so an edit of them states it apart; one
     whose class it takes from a registry, by a name it computes, has no statement, and its step is traced
-    anew; and what its methods take from themselves by such names leaves it one. A function bound by hand to
-    a value whose class does not bind it so, a class method's among them, is stated by its own code, read on
-    that value."""
+    anew. One that reads them of a frozen instance's field is stated by what the field holds, and one that a
+    property answers for is no such field, and is not asked; and what its methods take from themselves by a
+    name they compute leaves it a statement. A function bound by hand to a value whose class does not bind it
+    so, a class method's among them, is stated by its own code, read on that value."""
     (user,) = written((UNNAMED,))({})
-    held = stated(user.reading, "a program")
-    assert stated(user.reading, "a program") == held
+    reading = (user.reading, user.Casting(), user.Casting(user.Child))
+    held = [stated(each, "a program") for each in reading]
+    assert [stated(each, "a program") for each in reading] == held
     user.RowSchema.__annotations__["id"] = float
-    assert stated(user.reading, "a program") != held
+    after = [stated(each, "a program") for each in reading]
+    assert [one == other for one, other in zip(after, held, strict=True)] == [False, False, True]
     # A function called on a class is stated by it, and called alone names no value it reads.
+    answering = object.__new__(user.Answering)
+    vars(answering)["schema"] = user.RowSchema
+    assert _sources.frozen_fields(answering) == _sources.frozen_fields(user.opaque) == {}
     for step in (user.Choosing(), user.both):
         with pytest.raises(Unestablished):
             stated(step, "a program")

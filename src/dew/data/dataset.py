@@ -1853,7 +1853,7 @@ class PhasedStream(Cursored):
         saved start binds nothing a resume holds the run to, the phases before it everything."""
         return bool(saved.completed) and saved.records == saved.completed[-1][1] and not saved.origin
 
-    def _read_plans(self, saved: _position.Global) -> list[Mapping[str, object] | None]:
+    def _read_plans(self, saved: _position.Global) -> Sequence[Mapping[str, object] | None]:
         """The plans `saved` holds of the phases it read, in turn: none where it holds no plan, and none of
         one it read nothing of (`_unread`)."""
         if saved.plan is None:

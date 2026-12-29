@@ -41,11 +41,14 @@ from dew import _imported, _keys, _module_source, _sources
 from dew._annotations import (
     NO_STEPS,
     UNTAKEN,
+    Fields,
     Read,
     Receiver,
     Rows,
     Unattributed,
+    annotation_reads,
     code_reads,
+    fields_read,
     reads_receiver,
     stated_annotation,
 )
@@ -533,6 +536,35 @@ def _code_fields(function: types.FunctionType, cells: Mapping[str, object], read
               for name, digest in sorted(modules.standing.items()))]
 
 
+def called_on(called, function: types.FunctionType | None = None) -> Receiver:
+    """What a method bound to `called` is called on (`Receiver`), with the fields of a frozen instance of a
+    user's class whose annotations its class's methods read, or `function` alone does: two instances that
+    hold the same of those are read alike, and a class whose methods read none of its fields' is stated as
+    one for every instance."""
+    receiver = Receiver.of(called)
+    held = {} if isinstance(called, type) or not _sources.own_source(receiver.kind.__module__) else (
+        _sources.frozen_fields(called))
+    if not held:
+        return receiver
+    whole = receiver._replace(fields=Fields(held))
+    methods = _methods(receiver.kind) if function is None else [function]
+    read = set[str]().union(*(fields_read(method, _sources.closed_over(method), whole) for method in methods))
+    return receiver._replace(fields=Fields({name: value for name, value in held.items() if name in read}))
+
+
+def _methods(kind: type) -> list[types.FunctionType]:
+    """The functions that the user's classes of `kind`'s MRO hold as its members."""
+    return [member for held in kind.__mro__ if _sources.own_source(held.__module__)
+            for _, member in _sources.members(held) if isinstance(member, types.FunctionType)]
+
+
+def _of_instance(value, entry: _Entry) -> _Entry | _Bound:
+    """The context the class of the instance `value` is read in: with that, where its methods read of the
+    annotations of its fields (`called_on`)."""
+    receiver = called_on(value)
+    return _Bound(receiver, entry) if receiver.fields.held else entry
+
+
 def _called_on(receiver: Receiver, function, entry: _Entry) -> _Entry | _Bound:
     """The context `function` is read in as a method called on `receiver`: with that, where it reads of its
     annotations (`_Bound`)."""
@@ -550,11 +582,13 @@ def _binds(kind: type, held: type, name: str) -> Receiver | None:
             Receiver(kind, instance=not isinstance(raw, classmethod)))
 
 
-def _member_field(name: str, member, kind: type, held: type, at: str, entry: _Entry
-                  ) -> tuple[_rime.StatedNode, str, _Entry]:
+def _member_field(name: str, member, kind: type, held: type, at: str, entry: _Entry,
+                  instance: Receiver | None) -> tuple[_rime.StatedNode, str, _Entry]:
     """The member `name` of `held`, a class of `kind`'s MRO: a method called on what binds it
-    (`_called_on`)."""
+    (`_called_on`), the `instance` the class is stated for where on one."""
     receiver = _binds(kind, held, name)
+    if instance is not None and receiver is not None and receiver.instance:
+        receiver = instance
     child = entry if receiver is None else _called_on(receiver, member, entry)
     return (_rime.StatedNode(_NK.NAMED_FIELD, f"m:{name}".encode(),
                              [(member, f"{at} ({held.__name__}.{name})", child)]), at, entry)
@@ -591,12 +625,12 @@ def _reads_synthetic(
 
 
 def _class_def_synthetic(
-    held: type, at: str, entry: _Entry, kept: frozenset[str] | None, kind: type
+    held: type, at: str, entry: _Entry, kept: frozenset[str] | None, kind: type, instance: Receiver | None
 ) -> _rime.StatedNode:
     children: list = []
     for name, member in _sources.members(held, _walked):
         if kept is None or name in kept:
-            children.append(_member_field(name, member, kind, held, at, entry))
+            children.append(_member_field(name, member, kind, held, at, entry, instance))
     for field in _sources.generated_fields(held):
         fchildren: list = [
             (_rime.StatedLeaf(_NK.MISSING, b"") if field.default is _sources.MISSING else field.default,
@@ -640,8 +674,8 @@ def _record_fields(kind: type) -> list[str] | None:
     """The names of the fields that state an instance of `kind`, a class a generator made
     (`_sources.generated`), as `kind` stands now; None where a check the walk makes before a record's may
     answer for an instance: a subclass of a type stated otherwise, a Flax module (refused where bound), what
-    JAX takes for an array by its `aval`, or a class naming another or answering for attributes it does not
-    hold."""
+    JAX takes for an array by its `aval`, a class naming another or answering for attributes it does not
+    hold, or one whose methods read annotations by what its instance holds (`_of_instance`)."""
     if not _sources.generated(kind):
         return None
 
@@ -657,9 +691,21 @@ def _record_fields(kind: type) -> list[str] | None:
                         *(() if flax_module is None else (flax_module.Module,)))
     answering = ("__wrapped__", "__qualname__", "__getattr__", "__getattribute__")
     if (issubclass(kind, stated_otherwise) or "aval" in names or hasattr(kind, "aval")
-            or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)):
+            or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)
+            or (_sources.own_source(kind.__module__) and not _read_alike(kind))):
         return None
     return names
+
+
+def _read_alike(kind: type) -> bool:
+    """Whether the methods of the user's class `kind` read no annotations of a value that the class leaves
+    unnamed, which what an instance holds may name."""
+    try:
+        for method in _methods(kind):
+            annotation_reads(method, _sources.closed_over(method), receiver=Receiver(kind, instance=True))
+    except Unattributed:
+        return False
+    return True
 
 
 def _ask(cur, cur_at: str, entry: _Entry
@@ -772,8 +818,8 @@ def _program_or_code(cur, cur_at: str, entry: _Entry
 def _walked_code(cur: types.FunctionType | type, cur_at: str, entry: _Entry | _Bound
                  ) -> _rime.StatedNode:
     """A function or a class whose module `_walked` states with what it reads: a function by its code and
-    what it reads, a class by each walked class of its MRO's definition, of a plugin's only the members its
-    entry reaches (`_reached`)."""
+    what it reads, a class by each walked class of its MRO's definition, for the instance its entry binds
+    (`_of_instance`), of a plugin's only the members its entry reaches (`_reached`)."""
     mod_name = _coded(cur.__module__, cur_at)
     receiver = entry.receiver if isinstance(entry, _Bound) else None
     entry = entry.entry if isinstance(entry, _Bound) else entry
@@ -785,7 +831,8 @@ def _walked_code(cur: types.FunctionType | type, cur_at: str, entry: _Entry | _B
     classes = [held for held in cur.__mro__ if _walked(held.__module__)]
     kept_map = None if _sources.own_source(cur.__module__) else _reached(cur, entry)
     defined = [_class_def_synthetic(held, cur_at, entry,
-                                    None if kept_map is None else kept_map.get(held, frozenset()), cur)
+                                    None if kept_map is None else kept_map.get(held, frozenset()), cur,
+                                    receiver)
                for held in classes]
     return _rime.StatedNode(_NK.OWN, f"cls\0{mod_name}\0{cur.__qualname__}".encode(),
                             [(each, cur_at, entry) for each in defined], interned=True)
@@ -825,7 +872,8 @@ def _callable(cur, cur_at: str, entry: _Entry
         children: list = [(cur.__self__, cur_at, (receiver.kind, frozenset({cur.__name__, *body_names})))]
         if (isinstance(function, types.FunctionType) and _walked(function.__module__)
                 and not (_sources.own_source(function.__module__) and _defines(receiver, function))):
-            children.append((function, f"{cur_at}.{cur.__name__}", _called_on(receiver, function, entry)))
+            bound = called_on(cur.__self__, function)
+            children.append((function, f"{cur_at}.{cur.__name__}", _called_on(bound, function, entry)))
         return _rime.StatedNode(_NK.METHOD, cur.__name__.encode(), children, interned=True)
     if isinstance(cur, types.FunctionType):
         payload = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
@@ -844,7 +892,7 @@ def _callable(cur, cur_at: str, entry: _Entry
 def _record(cur, names: list[str], cur_at: str, entry: _Entry) -> _rime.StatedNode:
     """An instance of a class a generator made, by its type and its fields `names`."""
     return _rime.StatedNode(_NK.RECORD, b"", [
-        (type(cur), cur_at, entry),
+        (type(cur), cur_at, _of_instance(cur, entry)),
         *(_named_field(name.encode(), getattr(cur, name, None), f"{cur_at}.{name}", entry, cur_at)
           for name in names),
     ], interned=True)
@@ -939,7 +987,8 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
                       receiver: Receiver | None = None) -> tuple[str, dict[str, int]]:
     """`value`'s versioned digest and the statistics of its canonicalization (`rime.StatedWalk`)."""
     with scoped(_INSTALLED, installed):
-        entry = _EMPTY_ENTRY if receiver is None else _called_on(receiver, value, _EMPTY_ENTRY)
+        entry = (_EMPTY_ENTRY if receiver is None else _Bound(receiver, _EMPTY_ENTRY)
+                 if isinstance(value, type) else _called_on(receiver, value, _EMPTY_ENTRY))
         return _walk(known).digest(value, at, entry)
 
 
@@ -958,8 +1007,8 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     own devices. With `placed=False`, a data step holds an array's type and values across devices. With
     `left`, what the code reads of annotations and the user's modules it imports are left out and kept there,
     by the function that does: the statement a Dew before it held them made (`dew.data.plan`), a data step's
-    found by the parameters its `rows` are handed to (`dew._annotations.rows_of`), and those of a method,
-    `value`, by the `receiver` it is bound to."""
+    found by the parameters its `rows` are handed to (`dew._annotations.rows_of`), and those of a method or a
+    class, `value`, by the `receiver` it is bound to, or that is an instance of it (`called_on`)."""
     with (scoped(_OWN, own), scoped(_HERE, here), scoped(_PLACED, placed), scoped(_LEFT, left),
           scoped(_ROWS, NO_STEPS if rows is None else rows)):
         digest, _ = stated_with_stats(value, at, known, installed=installed, receiver=receiver)

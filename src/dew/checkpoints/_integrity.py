@@ -15,6 +15,7 @@ from dew._coordination import read_by_holders
 from dew._hashing import fmix32
 from dew.checkpoints._bank_rows import ReadRows
 from dew.distributed.held_rows import NO_TABLES, HeldRows
+from dew.distributed.regions import read_by
 from dew.nn.kernels.options import program
 
 _SEEDS = (0x9E3779B9, 0x7F4A7C15)
@@ -114,13 +115,15 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False, paths: Dig
             ) -> str:
     """The SHA-256 of `tree`'s paths, shapes, dtypes and each leaf's marks (`_marks`), taken of the bytes as
     stored, whatever dtypes JAX allows now, each host table `rows` names at its own rows (`HeldRows`): one
-    digest of a table however many devices held it padded. The device leaves are marked in one call a set of
-    devices they sit on (a stage-local run's rows sit on their own stage's, `dew.training.stages`). A host
-    array is marked on the host, so a float64 leaf restored with x64 off has the digest it was saved with. A
-    device leaf in host memory is marked on the devices one leaf at a time, so no more than one is copied off
-    the host at once. Every process of the job digests a tree together, but one a process holds `alone`, on
-    its own devices, which it asks no other of. A bank read by where its rows are placed (`ReadRows`) is
-    digested as the bank it was read of, each of its arrays' rows at their own places in it."""
+    digest of a table however many devices held it padded. The device leaves are marked in one call for each
+    reader their placements need (`read_by`: a stage-local run's rows sit on their own stage's devices,
+    `dew.training.stages`, and no one program reads rows lying on the same devices in two orders, or on two
+    Explicit meshes of them). A host array is marked on the host, so a float64 leaf restored with x64 off has
+    the digest it was saved with. A device leaf in host memory is marked on the devices one leaf at a time,
+    so no more than one is copied off the host at once. Every process of the job digests a tree together, but
+    one a process holds `alone`, on its own devices, which it asks no other of. A bank read by where its rows
+    are placed (`ReadRows`) is digested as the bank it was read of, each of its arrays' rows at their own
+    places in it."""
     flat = jax.tree_util.tree_leaves_with_path(tree)
     if paths is None:
         spelling = [jax.tree_util.keystr(path) for path, _ in flat]
@@ -143,15 +146,17 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False, paths: Dig
                        for group, array in zip(leaf.bank.groups, leaf.arrays, strict=True)]
         elif isinstance(leaf, jax.Array):
             pieces.append((index, leaf, None))
-    # The plan: each set of devices' device-memory arrays marked in one call, each host-memory array alone.
-    plan: list[tuple[frozenset, list[int], bool]] = []
-    on_device: dict[frozenset, list[int]] = {}
+    # The plan: the device-memory arrays one program reads (`read_by`) marked in one call, each host-memory
+    # array alone, beside the devices they lie on.
+    plan: list[tuple[tuple, list[int], bool]] = []
+    on_device: dict[tuple, list[int]] = {}
     for place, (_, array, _) in enumerate(pieces):
+        reader = read_by(array.sharding)
         if array.sharding.memory_kind in (None, "device"):
-            on_device.setdefault(frozenset(array.sharding.device_set), []).append(place)
+            on_device.setdefault(reader, []).append(place)
         else:
-            plan.append((frozenset(array.sharding.device_set), [place], True))
-    plan = [(devices, places, False) for devices, places in on_device.items()] + plan
+            plan.append((reader[0], [place], True))
+    plan = [(devices, places, False) for (devices, _), places in on_device.items()] + plan
     # Each part's marks where its leaves are held, every process taking those it holds none of from one that
     # holds them, in one round where some part spans fewer than every process (a stage of one process's
     # devices, `dew.training.stages`): every process digests the tree alike.

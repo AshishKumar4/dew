@@ -6,6 +6,7 @@ or an installed distribution's, which its version states. One statement, which a
 from __future__ import annotations
 
 import abc
+import contextlib
 import csv
 import dataclasses
 import dis
@@ -370,6 +371,54 @@ def field_names(held: type) -> list[str]:
     recorded = (dataclasses.fields(made) if "__dataclass_fields__" in vars(made)
                 else vars(made).get("__attrs_attrs__", ()))
     return [field.name for field in recorded]
+
+
+def _frozen(kind: type) -> bool:
+    """Whether an instance of `kind` keeps its fields as it was made with them: its generator froze it (a
+    dataclass's or an attrs class's `frozen=True`), and no class of it sets or answers for its attributes by
+    a method of its own."""
+    made = _made(kind)
+    dataclass, attrs = vars(made).get("__dataclass_params__"), vars(made).get("__attrs_props__")
+    if not (dataclass.frozen if dataclass is not None else attrs is not None and attrs.is_frozen):
+        return False
+    return (on_class(kind, "__setattr__") is vars(made).get("__setattr__")
+            and on_class(kind, "__getattribute__") is vars(object)["__getattribute__"])
+
+
+def on_class(kind: type, name: str):
+    """What the first class of `kind`'s method resolution order to hold `name` holds by it, None where none
+    does."""
+    return next((vars(held)[name] for held in kind.__mro__ if name in vars(held)), None)
+
+
+def instance_dict(value) -> Mapping[str, object]:
+    """The namespace Python keeps `value`'s own attributes in, read by the descriptor the interpreter put on
+    its class for it, so none of the class's code runs: empty where it keeps none, or where a class answers
+    for `__dict__` itself (a property of that name)."""
+    namespace = on_class(type(value), "__dict__")
+    builtin = isinstance(namespace, types.GetSetDescriptorType | types.MemberDescriptorType)
+    return namespace.__get__(value) if builtin else {}
+
+
+def frozen_fields(value) -> Mapping[str, object]:
+    """What `value` holds by the fields that decide its equality (`decides`), by their names, where it is an
+    instance its generator froze (`_frozen`): what each reads as for as long as the instance lives. Each is
+    read where Python keeps it, in the instance's own namespace or its class's slot, so none of the class's
+    code runs, and one that another descriptor answers for is left out."""
+    kind = type(value)
+    if isinstance(value, type) or not generated(kind) or not _frozen(kind):
+        return {}
+    own = instance_dict(value)
+    held: dict[str, object] = {}
+    for field in filter(decides, instance_fields(kind)):
+        member = on_class(kind, field.name)
+        if isinstance(member, types.MemberDescriptorType):
+            with contextlib.suppress(AttributeError):  # A slot nothing set.
+                held[field.name] = member.__get__(value, kind)
+        elif field.name in own and not any(name in vars(each) for each in type(member).__mro__
+                                           for name in ("__set__", "__delete__")):
+            held[field.name] = own[field.name]
+    return held
 
 
 def _setattr_hooks(held: type) -> Mapping[str, Callable]:
