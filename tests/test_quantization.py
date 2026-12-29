@@ -270,12 +270,13 @@ def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace(named):
 def test_an_attention_qwix_quantizes_directly_runs_its_rules_launch():
     """A causal attention call on Rime's launch in a model Qwix quantizes directly (`qwix.quantize_model`, an
     int8 rule of activations and weights at every module, its provider unjitted, which sets none of Dew's
-    quantization contexts), its queries and keys zero and its values one at the first token alone: the rule
-    owns its products (`dew.nn.attention_quantized.owner`, read where Qwix intercepts them), so the second
-    token weighs the first by its weight coded at its row's maximum, 0.5 * 127 / 127.5, and reads its value
-    coded alike, 127 / 127.5, never the whole products' 0.5."""
+    quantization contexts): the rule owns its products (`dew.nn.attention_quantized.owner`, read where Qwix
+    intercepts them), so its program runs Rime's quantized launch (`rime.attention` of the codes' scales,
+    its weights coded at each row's maximum, 127.5), never the whole products' launch, which on a GPU no
+    interception of Qwix's reaches."""
     qwix = pytest.importorskip("qwix")
     from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.programs import equations
 
     class Attending(nn.Module):
         @nn.compact
@@ -284,10 +285,13 @@ def test_an_attention_qwix_quantizes_directly_runs_its_rules_launch():
 
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Attending(), qwix.QtProvider([rule], disable_jit=True))
-    query = key = jnp.zeros((1, 4, 2, 16), jnp.float32)
-    value = jnp.zeros((1, 4, 2, 16), jnp.float32).at[:, 0].set(1.0)
-    out = model.apply({}, query, key, value)
-    np.testing.assert_allclose(np.asarray(out[0, 1]), np.full((2, 16), 0.5 * (127 / 127.5) ** 2), rtol=1e-6)
+    operands = [jax.ShapeDtypeStruct((1, 4, 2, 16), jnp.float32)] * 3
+    program = jax.make_jaxpr(lambda *operands: model.apply({}, *operands))(*operands)
+    launches = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
+                for each in equations(program.jaxpr)
+                if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
+    coded = [each.get("rounds") == 127.5 and each.get("query_scales") is True for each in launches]
+    assert coded and all(coded), launches
 
 
 def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
