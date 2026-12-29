@@ -1442,10 +1442,12 @@ read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): 
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
-QWIX_RULES = _context(None)
+QWIX_RULES = _context(None, priced=False)
 """Qwix's rules a declared derivative's call answered, by op (`dew.nn.precision.held_rules`): carried with the
 call to a rule JAX traces past it (`captured`: its reverse, once Qwix's interception ended with the call),
-so the reverse reads the rules its call did; registered after `STAGE_SITES` so existing labels never shift."""
+so the reverse reads the rules its call did, through their facts (`qwix_rule`), never a launch's price or
+name, which a refusal or a tuning names it by; registered after `STAGE_SITES` so existing labels never
+shift."""
 
 QWIX_AROUND = _context(None, priced=False, portable=False)
 """The providers of Qwix's a declared derivative's rule began within (`dew.nn.precision.interception_token`):
