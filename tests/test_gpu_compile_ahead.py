@@ -629,6 +629,34 @@ def test_a_deviceless_compile_stores_nothing_a_device_run_reads(tmp_path):
     assert ran("run") == {"read": 0}
 
 
+ATTENTION = """
+import functools
+
+import jax
+import jax.numpy as jnp
+from kernel_compile import lowered_for
+
+from dew.nn.kernels.compiling import targeted
+
+heads = (jax.ShapeDtypeStruct((1, 16, 1, 64), jnp.bfloat16),) * 3
+attention = functools.partial(jax.nn.dot_product_attention, implementation="cudnn")
+for generation in ("sm80", "sm103"):
+    lowered = lowered_for(attention, heads, generation)
+    assert "__cudnn$fmha" in lowered.compile(targeted(lowered, None)).as_text(), generation
+"""
+"""Compiles cuDNN's fused attention for two generations' GPUs."""
+
+
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_cudnns_attention_compiles_ahead_for_gpus_this_host_holds_none_of(tmp_path):
+    """A compile-only GPU states the cuDNN this CUDA plugin loads, without which XLA refuses each program of
+    cuDNN's attention built for it. In a process that sees no GPU, as a CPU host builds one: where cuDNN sees
+    one it takes its kernels for that, and has none for another generation's."""
+    (tmp_path / "attention.py").write_text(ATTENTION)
+    subprocess.run([sys.executable, str(tmp_path / "attention.py")], check=True,
+                   env={**environment_of(tmp_path), "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"})
+
+
 FRESH_WEIGHT_SEEDS = 8
 """Check 1's declared draws of a fresh state's weights on the GPU, placed against drawn under JAX's default
 lowering (`seeds_for`: the two programs share every bit and differ only in how they round from them)."""
@@ -771,11 +799,13 @@ def doubled(x):
 
 
 # Drawn on the host and put on the GPU, whichever backend is the process's default, so the only program a
-# process needs is `doubled`'s.
+# process needs is `doubled`'s. Called for that GPU, as a mesh of it would have it: Pallas lowers for the
+# device a call is placed on, not the one its arguments lie on.
+gpu = jax.devices("gpu")[0]
 drawn = np.arange(128 * 128, dtype=np.float32).reshape(128, 128)
-x = jax.device_put(drawn, jax.devices("gpu")[0])
+x = jax.device_put(drawn, gpu)
 mode, path = sys.argv[1], sys.argv[2]
-with Compiles(None) as compiles:
+with jax.default_device(gpu), Compiles(None) as compiles:
     if mode == "cache":
         out = owned_program(doubled)(x)
     elif mode == "keep":
@@ -800,8 +830,7 @@ hears a compile whether or not the cache keeps it). The GPU's whichever backend 
 def test_a_gpu_process_keeps_a_program_its_cache_serves_and_another_runs_it_compiling_nothing(tmp_path):
     """On a GPU a block keeping its programs (`ahead.keeping`) reads JAX's persistent cache as any compile
     does: a Pallas program the cache serves is kept and saved whole, its kernel among it, and a third
-    process handed the file runs it exactly, compiling nothing (row 6641; a CPU's served executable loses its
-    kernels, so a CPU block compiles each again)."""
+    process handed the file runs it exactly, compiling nothing (row 6641; a CPU's alike, row 20835)."""
     from process_support import fresh
 
     path = str(tmp_path / "served.dew-aot")
@@ -810,10 +839,11 @@ def test_a_gpu_process_keeps_a_program_its_cache_serves_and_another_runs_it_comp
     run = fresh(SERVED_KEPT, "run", path, cache_dir=tmp_path / "other")
     assert keep["ok"] and keep["hits"] and not keep["misses"], keep
     assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run
-    # Kept by a process whose default backend is its CPU, beside the GPU it compiles for: the file is the
-    # GPU's, its program kept, which a GPU's process runs compiling nothing.
+    # Kept by a process whose default backend is its CPU, beside the GPU it compiles for, which the same cache
+    # serves: the file is the GPU's, its program kept, which a GPU's process runs compiling nothing.
     beside = str(tmp_path / "beside.dew-aot")
-    assert fresh(SERVED_KEPT, "keep", beside, cache_dir=tmp_path / "beside", platforms="cpu,cuda")["ok"]
+    keep = fresh(SERVED_KEPT, "keep", beside, cache_dir=tmp_path / "cache", platforms="cpu,cuda")
+    assert keep["ok"] and keep["hits"] and not keep["misses"], keep
     run = fresh(SERVED_KEPT, "run", beside, cache_dir=tmp_path / "again")
     assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run
 

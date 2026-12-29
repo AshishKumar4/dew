@@ -26,7 +26,7 @@ import itertools
 import math
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
@@ -36,7 +36,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.layout import Format, Layout as DeviceLayout
-from jax.sharding import Mesh, NamedSharding, Sharding, make_single_device_sharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding, make_single_device_sharding
 from jax.typing import DTypeLike
 
 from dew.batch import Variables, merge, without
@@ -384,6 +384,11 @@ class SafetensorsBanks(LayerBanks):
 
     def shapes(self) -> Variables:
         return self._shapes
+
+    def layer_bytes(self, index: int, *, namespace: tuple[str, ...] = ()) -> int:
+        """The bytes layer `index`'s leaves hold, for a caller sizing the layers it keeps on a device."""
+        return sum(math.prod(leaf.shape) * np.dtype(leaf.dtype).itemsize
+                   for leaf in jax.tree.leaves(one_layer(self._shapes, index, namespace=namespace)))
 
     def entry(self, placement: Placement) -> Variables:
         with self._requests:
@@ -824,10 +829,10 @@ def owned_stack(rows: Sequence[jax.Array], sharding: NamedSharding, shape: tuple
     # On a block's devices, outside the caller's mesh, which refuses an array on devices it holds not.
     with jax.set_mesh(None):
         pieces = []
-        for numbers in _blocks(sharding, shape):
-            first, held = int(numbers.flat[0]), [rows[number] for number in numbers.flat]
-            piece = prefix_whole(_owned_placement(first, sharding, shape, sharding.memory_kind), len(shape))
-            pieces.append(restack(piece, donated=donated)(held, leading=numbers.shape))
+        for numbers, owned in _blocks(sharding, shape):
+            held = [rows[number] for number in numbers.flat]
+            pieces.append(restack(prefix_whole(owned, len(shape)), donated=donated)(
+                held, leading=numbers.shape))
             if donated:
                 released(held)
     # A process on none of the bank's devices holds none of its shards, whose dtype it states (row 10780).
@@ -850,52 +855,43 @@ def _stacked_piece(rows: list[jax.Array], *, leading: tuple[int, ...]) -> jax.Ar
 
 def owned_row(row: jax.Array, number: int, target: NamedSharding, shape: tuple[int, ...]) -> jax.Array:
     """`row`, row `number` of a bank of leading `shape` at `target`, laid in its own memory on the devices
-    that hold its part of the bank alone (`_owned_placement`), so a bank stacked by stage moves a row to its
-    own stage's devices only, where each holds the part of it its shard of the bank reads
+    that hold its part of the bank alone (`_blocks`), so a bank stacked by stage moves a row to its own
+    stage's devices only, where each holds the part of it its shard of the bank reads
     (`StackedRows.read`)."""
     from dew.distributed.host import place_leaf
 
-    laid = _owned_placement(number, target, shape, row.sharding.memory_kind)
+    owned = next(owned for numbers, owned in _blocks(target, shape) if number in numbers)
+    laid = NamedSharding(owned.mesh, owned.spec, memory_kind=row.sharding.memory_kind)
     return row if row.sharding.is_equivalent_to(laid, row.ndim) else place_leaf(row, laid)
 
 
-def _owned_placement(number: int, target: NamedSharding, shape: tuple[int, ...],
-                     memory_kind: str | None) -> NamedSharding:
-    """Where row `number` of a bank of leading `shape` at `target` lies, as the bank lays its rows
-    (`drop_leading`), in `memory_kind`: the bank's mesh at the block of each leading axis the row's place
-    falls in."""
+@functools.cache
+def _blocks(target: NamedSharding, shape: tuple[int, ...]) -> tuple[tuple[np.ndarray, NamedSharding], ...]:
+    """The rows of a bank of leading `shape` at `target` that the same devices hold, a block of them at a time
+    in the bank's order: their numbers, in the block's own leading shape, and where each lies as the bank lays
+    its rows (`drop_leading`), on that block's devices alone. Both are read of one map, the part of the
+    leading axes each device holds (`regions`): cut along the first axis alone, a block took rows the second
+    axis splits onto other devices (row 21012), and a second map of the devices could place them apart from
+    it (row 21054)."""
+    from dew.distributed.regions import regions
+    from dew.mesh import spec_partitions
     from dew.nn.sharding import drop_leading
 
-    mesh = target.mesh
+    mesh, numbers = target.mesh, np.arange(math.prod(shape)).reshape(shape)
     assert isinstance(mesh, Mesh), "a bank is placed on a mesh of devices"
-    devices = mesh.devices
-    for place, size, axes in zip(np.unravel_index(number, shape), shape, _leading_axes(target, shape),
-                                 strict=True):
-        sizes = [mesh.shape[axis] for axis in axes]
-        block = int(place) // (size // math.prod(sizes))
-        for axis, at in zip(axes, np.unravel_index(block, sizes), strict=True):
-            devices = np.take(devices, [at], axis=mesh.axis_names.index(axis))
-    owning = Mesh(devices, mesh.axis_names, axis_types=mesh.axis_types)
-    return drop_leading(NamedSharding(owning, target.spec), len(shape), memory_kind=memory_kind)
-
-
-def _blocks(target: NamedSharding, shape: tuple[int, ...]) -> Iterator[np.ndarray]:
-    """The numbers of the rows in each block a bank's leading axes, `shape`, are split into at `target`, in
-    the bank's order and the block's own leading shape: the rows the same devices hold. Cut along the first
-    axis alone, a block took rows the second axis splits onto other devices (row 21012)."""
-    numbers = np.arange(math.prod(shape)).reshape(shape)
-    splits = [math.prod(target.mesh.shape[axis] for axis in axes) for axes in _leading_axes(target, shape)]
-    for block in np.ndindex(*splits):
-        yield numbers[tuple(slice(at * size // split, (at + 1) * size // split)
-                            for at, size, split in zip(block, shape, splits, strict=True))]
-
-
-def _leading_axes(target: NamedSharding, shape: tuple[int, ...]) -> list[tuple[str, ...]]:
-    """The mesh axes that split each of a bank's leading axes, `shape`, at `target`."""
-    from dew.mesh import spec_partitions
-
-    return [() if part is None else part if isinstance(part, tuple) else (part,)
-            for part in spec_partitions(target.spec, len(shape))[:len(shape)]]
+    leading = NamedSharding(mesh, PartitionSpec(*spec_partitions(target.spec, len(shape))[:len(shape)]))
+    parts = regions(leading, shape)
+    blocks = []
+    for part in sorted(set(parts.values())):
+        # The devices of a block are a mesh of their own: some places along each axis, by all the others.
+        held = np.vectorize(lambda device, part=part: parts[device] == part)(mesh.devices)
+        places = [np.flatnonzero(held.any(axis=tuple(np.delete(np.arange(held.ndim), axis))))
+                  for axis in range(held.ndim)]
+        owning = Mesh(mesh.devices[np.ix_(*places)], mesh.axis_names, axis_types=mesh.axis_types)
+        blocks.append((numbers[tuple(slice(*along) for along in part)],
+                       drop_leading(NamedSharding(owning, target.spec, memory_kind=target.memory_kind),
+                                    len(shape))))
+    return tuple(blocks)
 
 
 def _stacked(*rows: jax.Array, shape: tuple[int, ...]) -> jax.Array:

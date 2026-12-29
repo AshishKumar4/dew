@@ -16,6 +16,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   interpreter (`BitForm`, `BitStep`, `BitOp`, `encode_form` and the forms' PTX) is gone, with the scrambled
   NVFP4 word (`nvfp4_decoded`, `nvfp4_codes`) that `formats.NvFp4` stopped storing. A checkpoint an earlier
   Dew saved in that word still restores.
+- Two functions and a record lose an input nothing read: `dew.objectives.rl.dreamer.lambda_return` its `value`,
+  `dew.rl.quadrotor.hovering` its `quadrotor`, and `dew.interop.wrappers.WrapperLayout` its `tied_default`. A
+  call that passes one is refused. Drop it, and the result is the same.
 
 - `dew.nn.kernels.wkv4` (RWKV4's WKV) returns a carry of four parts, `[B, 4, C]`: fla's alpha and beta,
   then its eps as the key it came from and the tokens since, so a sequence split over calls gives the

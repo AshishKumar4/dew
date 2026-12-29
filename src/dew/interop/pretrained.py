@@ -103,6 +103,7 @@ from dew.nn.autoencoders import AutoEncoder
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.diffusion_gemma import DiffusionGemma
+from dew.nn.expert_parameters import expert_kernel
 from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
 from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.numerics import Numerics, numerics_of
@@ -625,14 +626,11 @@ class Pretrained(decoders.ReleaseRecord):
 
     @property
     def layouts(self) -> Mapping[str, WeightLayout]:
-        """Map each source module name to the layout of its weight.
-
-        The names are `model.<module>` for a decoder and `unet.<module>` for a
-        pipeline component. A published adapter file uses these names, so `dew.lora`
-        attaches a low-rank delta through them.
-        """
-        return {layout.name.removesuffix(".weight").replace("/", "."): layout
-                for layout in self.weight_layouts if layout.name.endswith(".weight")}
+        """Map each source module name to the layout of its weight: `model.<module>` for a decoder and
+        `unet.<module>` for a pipeline component, the names a published adapter file uses, so `dew.lora`
+        attaches a low-rank delta through them, an expert bank's fused one named apart from `.weight` too."""
+        return {held.name.removesuffix(".weight").replace("/", "."): held for held in self.weight_layouts
+                if held.name.endswith(".weight") or (held.paths and all(map(expert_kernel, held.paths)))}
 
     @property
     def _adaptable(self) -> Mapping[str, WeightLayout]:
