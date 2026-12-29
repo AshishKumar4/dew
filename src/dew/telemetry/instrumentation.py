@@ -812,9 +812,14 @@ class _RimePlan(NamedTuple):
     """Whether it computes more than its product; None where the plan states neither."""
 
 
+_UNPLANNED = _RimePlan("rime", None, None)
+"""A launch of Rime's kernel whose config states no plan: its family Rime's alone, its arithmetic and its
+fusion unread, the launch explicitly unpriced (`_issue`)."""
+
+
 def _rime_plan(op: _Instruction) -> _RimePlan | None:
-    """The installed kernel plan a launch of Rime's kernel states (`_RimePlan`); None for any other
-    instruction, or a launch whose config states none."""
+    """The installed kernel plan a launch of Rime's kernel states (`_RimePlan`), `_UNPLANNED` where its
+    config states none; None for any other instruction."""
     if op.target != _RIME_KERNEL:
         return None
     import rime
@@ -823,21 +828,19 @@ def _rime_plan(op: _Instruction) -> _RimePlan | None:
         config = json.loads(op.config or "{}")
     except json.JSONDecodeError:
         # A truncated profile has no trustworthy plan. Keep the launch explicitly unpriced.
-        return None
+        return _UNPLANNED
     call = config.get("custom_call_backend_config") if isinstance(config, dict) else None
     attrs = call.get("attributes") if isinstance(call, dict) else None
-    if not isinstance(attrs, str):
-        return None
-    plan = rime.describe_custom_call_attributes(attrs)
-    return None if plan is None else _RimePlan(plan["family"], plan["arithmetic"], plan["fused"])
+    plan = rime.describe_custom_call_attributes(attrs) if isinstance(attrs, str) else None
+    return _UNPLANNED if plan is None else _RimePlan(plan["family"], plan["arithmetic"], plan["fused"])
 
 
 def _issue(op: _Instruction, elements: Mapping[str, str], plan: _RimePlan | None
            ) -> tuple[str | None, str | None]:
     """Identify the product actually issued, a Rime launch's by its `plan` (`_rime_plan`). A quantized weight
     can be decoded before multiplication."""
-    if op.target == _RIME_KERNEL:
-        return ("rime", None) if plan is None else (plan.family, plan.arithmetic)
+    if plan is not None:
+        return plan.family, plan.arithmetic
     if op.op not in ("dot", "convolution") and not (
             op.target and custom_call_kind(op.target) in ("gemm", "convolution", "attention")):
         return None, None
