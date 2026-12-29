@@ -464,7 +464,7 @@ class Server:
         self.programs.judged(size for size in admitted(fitted=False) if size.rows <= judges)
         sizes = admitted(fitted=True)
         coming: Counter[int] = Counter()
-        if self.sizes.two_forwards:
+        if self.sizes.by_width:
             # How many prompts of a burst that fills an admission, the named in turn, have a piece of each
             # width.
             widths = [{piece.width for piece in pieces(row, ends, fitted=True)}
@@ -632,7 +632,7 @@ class Server:
         if sizes[0].laned:
             return sizes
         most, width = sizes[-1].rows, sizes[0].piece.width
-        if self.sizes.two_forwards:
+        if self.sizes.by_width:
             most = min(most, max(1, -(-coming[width] // self.groups)))
         counts, _, _ = self._least_lost([[width] * most], width, drawing=0, counted=sizes[0].counted,
                                         cuts=False)
@@ -1923,8 +1923,8 @@ class Server:
         whose rows it takes, each with its waiting rows' seats in the order the step takes them: as many of
         each group's as the devices have room for the step's workspace beside what lies there
         (`Programs.fitting`) and as lose them and the rows that draw least (`Padding`), each cut to a width
-        where that does (`_least_lost`), the oldest first, the rest a later step's, and where prompts prefill
-        in a forward of their own those of one width before any narrower (`StepSizes.bucketed`); where one a
+        where that does (`_least_lost`), the oldest first, the rest a later step's, and where prompts go
+        `StepSizes.by_width` those of one width before any narrower (`StepSizes.bucketed`); where one a
         group is already too many, the group's alone whose row was seated first. Where that one row's own
         piece passes the room, it is cut to what fits, for this step alone (`Row.cut`), or where there is none
         shorter its request fails (`_cut`), and no size: the rows are to be seated again, as where a piece is
@@ -1945,7 +1945,7 @@ class Server:
             {group: count for held in said for group, count in held["occupied"] if group in waiting})
         self._served.clear()
         alike, queued = {group: len(rows) for group, rows in waiting.items()}, 0
-        if waiting and self.sizes.two_forwards:
+        if waiting and self.sizes.by_width:
             queued = sum(alike.values())
             waiting, alike = self.sizes.bucketed(waiting)
             queued -= sum(alike.values())
@@ -2001,6 +2001,10 @@ class Server:
             if behind is None or size is None or lost is None:
                 return size, known, None if behind is None else Lacking(behind)
             sooner = lost(behind.rows, behind.piece.width) / lost(size.rows, size.piece.width)
+            if behind.alone and not size.alone:
+                # What each loses says nothing of the rows' forward, which feeds none here.
+                sooner *= self.programs.padding.unfed(behind.rows * behind.piece.width, self.sizes.iterations(
+                    None), apart=self.sizes.two_forwards)
             return size, known, Lacking(behind, 1 - sooner)
 
         size, known, lacking = fitted(counts, groups)
@@ -2351,12 +2355,15 @@ class Server:
         drew: dict[int, Row] = {}
         if draws is None:
             return
-        if self.survival is not None and draws.offered is not None and draws.matched is not None:
+        if self.survival is not None:
+            assert draws.offered is not None and draws.matched is not None and draws.bonus is not None, (
+                "a server of blocks reads what became of each")
             # Of the rows still in the seats they ran in: one preempted since draws its blocks again.
             live = [place for place, row, seat in ran
                     if row.seat == seat and self._rows.get(row.slot) is row]
-            self.survival += Survival.of(len(self.survival.offered), draws.offered[:, live],
-                                         draws.matched[:, live], int(draws.drawn[:, live].sum()))
+            self.survival += Survival.of(
+                len(self.survival.offered), draws.offered[:, live], draws.matched[:, live],
+                draws.bonus[:, live], int(draws.drawn[:, live].sum()))
         # Python's own numbers, made of every row's at once: a step of many rows waits on this loop.
         columns = [leaf.tolist() for leaf in (
             draws.drawn, draws.stopped, draws.token, draws.behavior, draws.raw)]

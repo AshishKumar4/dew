@@ -212,8 +212,8 @@ def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_it
     """At zero temperature a server drafting from the tables it folded and packed at its start emits each
     request's greedy walk, and counts, place by place, what became of the candidates its rows were offered
     (`Server.survival`): each block's first is the target's own, kept untested; each later one a block came to
-    was kept or ended it; a block that kept all it was offered drew a bonus after them; and the tokens the
-    rows took are the requests' budgets."""
+    was kept or ended it; a block takes a bonus only past all it was offered, and one its budget ends at its
+    first token takes none; and the tokens the rows took are the requests' budgets."""
     from serving_support import assert_drawn_alone, served
 
     from dew.inference import TextGeneration
@@ -231,12 +231,16 @@ def test_a_server_of_the_draft_draws_the_greedy_walk_and_tells_what_became_of_it
     assert told.blocks == told.offered[0] == told.kept[0] and told.tested[0] == told.rejected[0] == 0
     np.testing.assert_array_equal(told.tested[1:], (told.kept + told.rejected)[1:])
     assert np.all(told.offered >= told.tested) and np.all(np.diff(told.kept) <= 0)
-    assert told.bonus + told.rejected.sum() == told.blocks
+    assert told.bonus + told.rejected.sum() <= told.blocks
     assert told.emitted <= told.kept.sum() + told.blocks
+    served(server, [(requests[0][0], 1)], first=len(requests))
+    ended = server.survival
+    assert (ended.blocks, ended.emitted, ended.bonus) == (told.blocks + 1, told.emitted + 1, told.bonus)
+    assert ended.kept.sum() == told.kept.sum() + 1 and ended.rejected.sum() == told.rejected.sum()
 
     # Three rows' blocks and a row that drew none: one kept whole, one ended at its third place, one offered
-    # nothing past its first.
-    told = Survival.of(4, np.array([4, 4, 1, 0]), np.array([4, 2, 1, 0]), 8)
+    # nothing past its first, which its row drew on from.
+    told = Survival.of(4, np.array([4, 4, 1, 0]), np.array([4, 2, 1, 0]), np.array([1, 0, 1, 0], bool), 8)
     twice = told + told
     for counts, times in ((told, 1), (twice, 2)):
         assert (counts.blocks, counts.bonus, counts.emitted) == (3 * times, 2 * times, 8 * times)

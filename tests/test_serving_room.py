@@ -37,7 +37,7 @@ from serving_support import (
 )
 
 from dew import _cache
-from dew.inference import TextGeneration, serving_caches, serving_sizes
+from dew.inference import TextGeneration, serving_caches, serving_kernel, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize, Dispatched, Held, Piece
 from dew.inference.serving_room import (
@@ -1058,7 +1058,8 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     own. Eight come together to a server prepared for them, short and long in turn: where a forward's fixed
     seconds outweigh its tokens', the four short go in the first step, none padded to a long one's width, and
     draw their first tokens in it, no row beside them fed; the long go in the next. Both steps run at the
-    count of rows prepared, and the stepping thread compiles neither.
+    count of rows prepared, and the stepping thread compiles neither. A server whose caller names an
+    admission of eight takes all eight in its first step, as it says it does.
     Each request draws what it draws alone, as it does admitted one a step."""
     lone = flow_task("biased")
     requests = [(tuple(1 + (at + place) % 9 for place in range(70 if at % 2 else 3 + at % 3)), 5)
@@ -1083,9 +1084,53 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
         (4, 64, True), (4, 128, False)}
     assert_drawn_alone(tickets, lone, requests)
 
+    named = Server.from_task(lone, slots=8, capacity=128, admission=8, cache=DenseKV())
+    tickets = submitted(named, requests)
+    named.step()
+    named.step()
+    assert all(ticket.tokens for ticket in tickets)
+    named.run()
+    assert {(size.rows, size.piece.width) for size in sizes_run(named)} == {(8, 128)}
+    assert_drawn_alone(tickets, lone, requests)
+
     one = Server.from_task(lone, slots=8, capacity=128, admission=1, cache=DenseKV())
     assert_drawn_alone(served(one, requests), lone, requests)
     assert {size.rows for size in sizes_run(one)} == {1}
+
+
+def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept, monkeypatch):
+    """The first prompt of a server that prepared nothing waits for one compile, of a step that prompts beside
+    drawing rows take too, whose rows' forward feeds none where none draws. Once those forwards have come to a
+    compile's seconds, a step that holds none compiles behind it, and the next lone prompt runs in that. Each
+    request draws what it draws alone."""
+    lone, request, fed = flow_task("biased"), ((1, 2, 3), 2), []
+    made = serving_kernel.decode_ops
+
+    def watched(*args, **options):
+        """The step's calls of the model, each forward of the rows' last draws told as it is traced."""
+        ops = made(*args, **options)
+
+        def advance(*given):
+            fed.append(given)
+            return ops.advance(*given)
+
+        return dataclasses.replace(ops, advance=advance)
+
+    monkeypatch.setattr(serving_kernel, "decode_ops", watched)
+    server = clocked(Server.from_task(lone, slots=8, capacity=128, cache=DenseKV()), 100,
+                     {64: 100, 128: 101, 256: 103})
+    tickets, ran, traced = [], [], [len(fed)]
+    for key in range(6):
+        tickets += served(server, [request], first=key)
+        server.programs.drained()
+        # Half of each step's 200 s are the rows' own.
+        server.programs.padding.compile_s = 250.0
+        ran.append({size.alone for size in sizes_run(server)})
+        traced.append(len(fed))
+    assert ran == [{False}] * 4 + [{False, True}] * 2
+    # The first prompt's step holds the rows' forward; the one compiled in its place holds none.
+    assert traced[0] < traced[1] == traced[-1]
+    assert_drawn_alone(tickets, lone, [request] * 6)
 
 
 def test_a_prompt_that_reads_pages_a_wider_one_writes_waits_for_it():

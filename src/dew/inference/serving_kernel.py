@@ -226,8 +226,10 @@ class Draws:
     prices no draft."""
     offered: jax.Array | None = None
     matched: jax.Array | None = None
+    bonus: jax.Array | None = None
     """How many candidates each row's block was offered and how many it matched, its first among both, zero
-    for a row that drew none, `[slots]` (`strategies.Survival`); None where rows sample a token a step."""
+    for a row that drew none, and whether it took a bonus past them, `[slots]` (`strategies.Survival`); None
+    where rows sample a token a step."""
 
 
 class Drawn(NamedTuple):
@@ -245,6 +247,7 @@ class Drawn(NamedTuple):
     acceptance: np.ndarray | None = None
     offered: np.ndarray | None = None
     matched: np.ndarray | None = None
+    bonus: np.ndarray | None = None
 
 
 @struct.dataclass
@@ -1000,7 +1003,8 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                   *((None, None) if block.head is None
                     else block.head.kept(kept & drawn[:, None])),
                   pending=None if block.state.pending is None else drawn & (block.state.pending >= 0),
-                  acceptance=block.state.acceptance, offered=block.offered, matched=block.matched)
+                  acceptance=block.state.acceptance, offered=block.offered, matched=block.matched,
+                  bonus=block.bonus)
     following = Slots(block.state, committed.tokens, committed.valid, committed.step, state.budget,
                       committed.active, state.keys, state.automaton, state.passes)
     if mixed is not None:

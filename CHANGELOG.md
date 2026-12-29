@@ -9,9 +9,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 - A server whose prompts prefill in a forward of their own reads them together by width. A step takes the
   waiting prompts padded to the oldest one's width and weighs each forward's seconds once for every row that
-  waits it out, where it padded unlike prompts to the widest and judged a step by its prompts' own wait. With
-  no row drawing it runs the prompts' forward alone and draws their first tokens from it. `Server.prepare`
-  compiles the counts of prompts between one and a full burst, each a quarter of the next.
+  waits it out, where it padded unlike prompts to the widest and judged a step by its prompts' own wait. A
+  server given an `admission` still fills each step with the prompts that wait, whatever their widths. With no
+  row drawing it runs the prompts' forward alone and draws their first tokens from it: at once where
+  `Server.prepare` compiled that step, else once the rows' idle forwards have cost what its compile does.
+  `Server.prepare` compiles the counts of prompts between one and a full burst, each a quarter of the next.
 - A server makes no call after the one that spends its rows' budgets. It launched one more, which drew
   nothing, before it read that call.
 - `Server.survival` counts what became of a server's speculative blocks at each place: the candidates offered,
