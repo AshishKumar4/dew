@@ -244,10 +244,34 @@ def test_a_loops_branch_named_as_a_first_pass_keeps_its_cache():
                     seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
 
 
+def _carried_merged(query, keys, values, lengths, carried):
+    """One query a row `[rows, heads, head_dim]` over its first `lengths` keys of `keys` and `values` `[rows,
+    capacity, kv_heads, ...]` from a `carried` state (the softmax's before the first key: `[rows, heads, 1]`
+    natural statistics, `[rows, 1, heads, Dv]` values): the keys' own softmax state and the carried one
+    merged as a split's merge joins them (`means.merged_state`), each written out."""
+    from dew.nn import means
+
+    heads, width = query.shape[1:]
+    groups, wide = heads // keys.shape[2], jnp.float32
+    logits = jnp.einsum("rhd,rkhd->rhk", query.astype(wide),
+                        jnp.repeat(keys, groups, axis=2).astype(wide)) * jnp.asarray(width ** -0.5, wide)
+    logits = jnp.where((jnp.arange(keys.shape[1])[None] < lengths[:, None])[:, None], logits, -jnp.inf)
+    anchor = jnp.max(logits, axis=-1)
+    weights = jnp.exp(logits - anchor[..., None])
+    total = jnp.sum(weights, axis=-1)
+    held = jnp.repeat(values, groups, axis=2).astype(wide)
+    own = means.finished(jnp.einsum("rhk,rkhd->rhd", weights, held), total)
+    earlier = means.finished(carried.acc[:, 0].astype(wide), carried.total[..., 0])
+    outputs, totals, anchors = (jnp.stack(each, axis=2) for each in zip(
+        (own, total, anchor), (earlier, carried.total[..., 0], carried.m[..., 0]), strict=True))
+    return means.merged_state(outputs, totals, anchors, means.Units(), axis=2)[0].astype(query.dtype)
+
+
 def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
     """Rime's decode from a carried state (`attention_rime.decode`'s `carried`, the direct launch's meaning
-    on a host) computes what the store's rows from that state mean (`kv_rings.carried_attention`): the
-    softmax over the carried keys and the cache's, merged (check 1)."""
+    on a host, which a paged decode's gathered meaning reads, `kv_cache._gathered_attention`) computes what
+    the store's rows from that state mean: the softmax over the carried keys and the cache's, merged
+    (`_carried_merged`, check 1)."""
     rows, heads, kv_heads, width, capacity = 2, 4, 2, 16, 12
 
     def draw(seed):
@@ -267,8 +291,7 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
                                      carried=composites.Carried(*carried))[:, 0]
 
     def meaning(query, key, value, lengths, carried):
-        return kv_rings.carried_attention(query, key, value, lengths, None, None,
-                                          composites.Carried(*carried))
+        return _carried_merged(query, key, value, lengths, composites.Carried(*carried))
 
     assert_as_exact(jax.jit(rime), dew_path(jax.jit(meaning)), draw, "Rime's decode from a carried state",
                     seeds=FEWEST_SEEDS)
