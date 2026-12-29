@@ -288,6 +288,45 @@ def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_c
     assert traces() == {}
 
 
+def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():
+    """Causal attention on Rime's launch a declared derivative wraps (`derivatives.declared_derivative`), its
+    backward recomputing the attention's own pullback from the queries, keys and values it saved, in a model
+    Dew quantizes (`Quantization(dtype="int8")`), its pullback applied once the model's call returned: the
+    recomputation reads the rule the call held (`dew.nn.qwix_rules.held_rules`), so the values' gradient
+    weighs the first key by the quantized logits' weight. Over width 16, the second query 4 e0 and the
+    first key e0 (the second zero), the second query's logit at the first key is (127 / 127.5)^2, never the
+    whole products' 1: the first value's gradient under unit cotangents is 1 + sigmoid((127 / 127.5)^2)."""
+    pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.derivative_kinds import Protected
+    from dew.quantization import Quantization
+
+    def attended(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="rime")
+
+    declared = derivatives.declared_derivative(
+        Protected(), attended, lambda *operands: (attended(*operands), operands),
+        lambda saved, cotangent: jax.vjp(attended, *saved)[1](cotangent))
+    pulled = []
+
+    class Attending(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            out, pull = jax.vjp(declared, query, key, value)
+            pulled.append(pull)
+            return out
+
+    query = jnp.zeros((1, 2, 1, 16), jnp.float32).at[0, 1, 0, 0].set(4.0)
+    key = jnp.zeros((1, 2, 1, 16), jnp.float32).at[0, 0, 0, 0].set(1.0)
+    value = jnp.ones((1, 2, 1, 16), jnp.float32)
+    out = Quantization(dtype="int8").apply(Attending()).apply({}, query, key, value)
+    _, _, slope = pulled[-1](jnp.ones_like(out))
+    logit = (127 / 127.5) ** 2
+    np.testing.assert_allclose(np.asarray(slope[0, 0, 0]), np.full((16,), 1 + 1 / (1 + np.exp(-logit))),
+                               rtol=1e-6)
+
+
 def _pulled_in_parent(declared: Callable, module_path: str):
     """A parent calling a child that takes `declared`'s pullback, applied by the parent within its own call
     once the child returned, both under a rule matching `module_path` (int8) that Qwix quantizes them by

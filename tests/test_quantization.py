@@ -235,26 +235,59 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
                            "Qwix's own PTQ decoder scanned and unrolled")
 
 
-def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
+@pytest.mark.parametrize("named", [False, True], ids=["the model's own", "a named layer its rule matches"])
+def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace(named):
     """A Dense layer Qwix quantizes directly (`qwix.quantize_model` with a provider that runs unjitted,
-    which sets none of Dew's quantization contexts), stepped through `dew.jit`: the rule its provider answers
+    which sets none of Dew's quantization contexts), the model's own or a named `proj` (no bias) a model
+    calls, under a rule matching `.*proj` alone, stepped through `dew.jit`: the rule its provider answers
     within the call (`dew.nn.qwix_rules.qwix_rule`, read where the layer hands Qwix its product) is the
-    call's own, never the step's, where Qwix answers none, so the step's program is taken again at the next
-    identical call with no trace (`executable_only`)."""
+    call's own, never the step's, where Qwix answers none (at its root, where the named layer's rule matches
+    nothing), so the step computes as JAX's jit computes the quantized model and its program is taken again
+    at the next identical call with no trace (`executable_only`)."""
     qwix = pytest.importorskip("qwix")
     import dew
     from dew.nn.dense import Dense
     from dew.telemetry.compiles import executable_only
 
-    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    model = qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
+    class Calling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Dense(16, use_bias=False, name="proj")(x)
+
+    rule = qwix.QtRule(module_path=".*proj" if named else ".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Calling() if named else Dense(16), qwix.QtProvider([rule], disable_jit=True))
     x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
     variables = model.init(jax.random.key(1), x)
     step = dew.jit(lambda x: model.apply(variables, x))
     first = step(x)
+    jitted = jax.jit(lambda x: model.apply(variables, x))(x)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(jitted), strict=True)
     with executable_only():
         again = step(x)
     np.testing.assert_array_equal(np.asarray(first), np.asarray(again), strict=True)
+
+
+def test_an_attention_qwix_quantizes_directly_runs_its_rules_launch():
+    """A causal attention call on Rime's launch in a model Qwix quantizes directly (`qwix.quantize_model`, an
+    int8 rule of activations and weights at every module, its provider unjitted, which sets none of Dew's
+    quantization contexts), its queries and keys zero and its values one at the first token alone: the rule
+    owns its products (`dew.nn.attention_quantized.owner`, read where Qwix intercepts them), so the second
+    token weighs the first by its weight coded at its row's maximum, 0.5 * 127 / 127.5, and reads its value
+    coded alike, 127 / 127.5, never the whole products' 0.5."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn.attention import scaled_dot_product_attention
+
+    class Attending(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            return scaled_dot_product_attention(query, key, value, causal=True, implementation="rime")
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Attending(), qwix.QtProvider([rule], disable_jit=True))
+    query = key = jnp.zeros((1, 4, 2, 16), jnp.float32)
+    value = jnp.zeros((1, 4, 2, 16), jnp.float32).at[:, 0].set(1.0)
+    out = model.apply({}, query, key, value)
+    np.testing.assert_allclose(np.asarray(out[0, 1]), np.full((2, 16), 0.5 * (127 / 127.5) ** 2), rtol=1e-6)
 
 
 def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
