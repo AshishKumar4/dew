@@ -137,14 +137,15 @@ class KeptParts:
             return cls(kept, most, votes=from_every_process)
         return cls(kept, most)
 
-    def continues(self, shared: SharedPart | None) -> tuple[bool, bool]:
-        """Which passes a step runs, this process's first row over the part `shared` (None for one over
-        none): the continuation of parts, where any process's pass continues one, and the whole pass, where
-        any process's continues none (`votes`). Where they differ each process runs both, padding the one
-        its rows are not in (`padding`), so a held part is read where any process's rows hold none (row
-        19897: one process over no part discarded every process's held one)."""
-        held = [has for (has,) in self.votes([int(shared is not None)])]
-        return any(held), not all(held)
+    def continues(self, shared: SharedPart | None, *, own: bool) -> tuple[bool, bool]:
+        """Which passes a step runs, this process's first row, where it has a row of its `own`, over the part
+        `shared` (None for one over none): the continuation of parts, where any process's pass continues
+        one, and the whole pass, where any process's rows continue none (`votes`). Where they differ each
+        process runs both, padding the one its rows are not in (`padding`), so a held part is read where any
+        process's rows hold none (row 19897: one process over no part discarded every process's held one)."""
+        continued, whole = zip(*self.votes([int(shared is not None), int(own and shared is None)]),
+                               strict=True)
+        return any(continued), any(whole)
 
     def weighed(self, variables: Variables) -> collections.OrderedDict[SharedPart, Variables]:
         """The parts held under `variables`: every one, where they computed them; none, held no longer, where
@@ -170,12 +171,13 @@ class KeptParts:
                over: PlannedPass[Encoded] | None, encoded: PlannedPass[Encoded] | None, decide: Decide, *,
                joins: bool) -> PooledPass:
         """The pass every process of the pool takes where this one's rows are `encoded` whole and `over`
-        continuing `shared` (None for rows over no part, and for a warm-up's padding pass), the parts `held`
-        (`votes`): whether a part is continued (`continues`), the fill (`fill`) and the continuation at the
-        pool's shape (`agreed`), and the whole pass of `decide` at the pool's shape where any process's rows
-        continue none. A live pass runs it and a warm-up compiles it (row 19939: a warm-up took its own fill
-        lengths and widths, which the pool's live passes vote on), so every process makes the same votes."""
-        continued, whole = self.continues(shared)
+        continuing `shared` (None for rows over no part, and each None for a pass it has no row of its own in,
+        which it pads beside its peers'), the parts `held` (`votes`): whether a part is continued
+        (`continues`), the fill (`fill`) and the continuation at the pool's shape (`agreed`), and the whole
+        pass of `decide` at the pool's shape where any process's rows continue none. A live pass runs it and a
+        warm-up compiles it (row 19939: a warm-up took its own fill lengths and widths, which the pool's live
+        passes vote on), so every process makes the same votes."""
+        continued, whole = self.continues(shared, own=encoded is not None)
         return PooledPass(
             self.fill(held, shared) if continued else None,
             self.agreed(over) if continued else None,

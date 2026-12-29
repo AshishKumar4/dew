@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._records import JSON, record, text
 from dew.checkpoints._state_trees import _UNSIGNED
 from dew.mesh import spec_axes
 from dew.nn.kernels.options import owned_program
@@ -203,3 +204,20 @@ def _zeros(leaf):
     # Every shard of a placement by name is one shape.
     shard = sharding.shard_shape(shape)
     return jax.make_array_from_callback(shape, sharding, lambda _: np.zeros(shard, dtype))
+
+
+def _table_record(table: Mapping[str, np.ndarray]) -> JSON:
+    """A position table as the JSON a holder hands every process (`_from_holder`): the bytes the artifact
+    codec encodes a mapping of arrays in (`dew.data.sources.codec`), each array's dtype, shape and bytes
+    its own, as hex (A10: a second array record beside the codec)."""
+    from dew.data.sources.codec import encode
+
+    return encode(dict(table)).hex()
+
+
+def _from_table_record(recorded: JSON) -> dict[str, np.ndarray]:
+    """The position table `_table_record` recorded."""
+    from dew.data.sources.codec import decode
+
+    table = record(decode(bytes.fromhex(text(recorded, "table"))), "table")
+    return {name: np.asarray(value) for name, value in table.items()}

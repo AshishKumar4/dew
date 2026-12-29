@@ -551,11 +551,13 @@ def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_w
 
 
 def _peer(peer: str, own: list[int]) -> list[int]:
-    """A pool peer's vote beside `own` (`KeptParts.votes`): of whether its pass continues a part (one entry),
-    of its fill (a miss, a length, whether its part holds blocks) or of a pass's shape (whether its rows fit
-    each declared shape, then its option and question widths)."""
+    """A pool peer's vote beside `own` (`KeptParts.votes`): of whether its pass continues a part, or runs over
+    none, of its fill (a miss, a length, whether its part holds blocks) or of a pass's shape (whether its rows
+    fit each declared shape, then its option and question widths)."""
+    if len(own) == 2:
+        return [int(peer == "holds no part"), int(peer != "holds no part")]
     if peer == "over no part":
-        return {1: [0], 3: [0, 0, 0]}.get(len(own), [1] * (len(own) - 2) + [0, 0])
+        return [0, 0, 0] if len(own) == 3 else [1] * (len(own) - 2) + [0, 0]
     return [peer == "holds no part", *own[1:]]
 
 

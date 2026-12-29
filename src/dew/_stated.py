@@ -23,7 +23,7 @@ import sys
 import types
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -33,7 +33,7 @@ import numpy as np
 import rime as _rime
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import Tracer
-from jax.experimental.layout import Format, Layout
+from jax.experimental.layout import Format
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
@@ -141,6 +141,9 @@ type Left = dict[tuple[int, Receiver | None], AnnotationReads]
 it, by its identity, and what that is called on."""
 _LEFT: contextvars.ContextVar[Left | None] = contextvars.ContextVar("annotations_left", default=None)
 _ROWS: contextvars.ContextVar[Rows] = contextvars.ContextVar("parameters_of_rows", default=NO_STEPS)
+_DOMAIN = "dew.stated.v1"
+"""The domain Rime's plain keys of a library's values are stated in (`rime.plain_key`), apart from every
+other key of Rime's."""
 _Entry = tuple[type | None, frozenset[str]]
 """The context a value is read in, `(receiver, names)`: a bound method's receiver's class and the names its
 call reaches (`_reached`), by which the walk interns each object apart."""
@@ -389,36 +392,6 @@ def _reached(kind: type, entry: _Entry) -> dict[type, frozenset[str]]:
     return {owner: frozenset(names) for owner, names in kept.items()}
 
 
-def _plain_check(key: Hashable, at: str) -> bytes:
-    """Validates `_keys.parameter_key` output iteratively, refusing `'object'` entries."""
-    parts: list[str] = []
-    stack: list = [key]
-    while stack:
-        entry = stack.pop()
-        if isinstance(entry, tuple):
-            if len(entry) == 3 and entry[0] == "object":
-                raise Unestablished(f"{at}: holds a {entry[1]}, which has no form an identity can state")
-            parts.append(f"T{len(entry)}:")
-            stack.extend(reversed(entry))
-        elif entry is None:
-            parts.append("N")
-        elif type(entry) is bool:
-            parts.append("B1" if entry else "B0")
-        elif isinstance(entry, int):
-            parts.append(f"I{entry}")
-        elif isinstance(entry, float):
-            parts.append(f"F{entry.hex()}")
-        elif isinstance(entry, str):
-            parts.append(f"S{len(entry)}:{entry}")
-        else:
-            kind = type(entry)
-            raise Unestablished(
-                f"{at}: holds a {kind.__module__}.{kind.__qualname__}, which has "
-                "no form an identity can state"
-            )
-    return "\0".join(parts).encode()
-
-
 def _named_field(tag: bytes, child, child_at: str, entry: _Entry,
                  outer_at: str) -> tuple:
     """`child` under its name `tag`, as a node's child `(value, at, entry)`."""
@@ -608,17 +581,14 @@ def _ask(cur, cur_at: str, entry: _Entry
          ) -> _rime.StatedLeaf | _rime.StatedNode | None:
     """What the walk (`rime.StatedWalk`) asks of a value it states no form of by itself: a leaf or a node and
     the values under it, by what the value is, or None for a container of a subclass of Python's own, which
-    the walk states as the container it is; `Unestablished` for a value with no form. In this order: a
-    tree definition, a trace's value, an array of JAX's, a program or code, Python's containers, a
-    callable, a library's value."""
+    the walk states as the container it is; `Unestablished` for a value with no form. JAX's own values (a
+    trace's, an array, a program, a mesh, a sharding, a layout, a device) the walk states itself
+    (`jax_values`, `_walk`). In this order: a tree definition, a NumPy array, a program or code, Python's
+    containers, a callable, a library's value."""
     # Every child of a tree is another tree definition. Only the payloads of its nodes (types,
     # mutable metadata and pullbacks) need the general policy. Rime still visits those on every walk.
     if type(cur) is jax.tree_util.PyTreeDef:
         return _pytreedef_synthetic(cur, cur_at, entry)
-    if isinstance(cur, Tracer):
-        raise Unestablished(f"{cur_at}: a value of a trace in progress")
-    if isinstance(cur, jax.Array):
-        return _jax_array(cur, cur_at, entry)
     if isinstance(cur, np.ndarray):
         # Plain arrays are native nodes. An ndarray subclass can change the meaning
         # of its buffer, including when captured by a transform's closure.
@@ -641,21 +611,6 @@ def _ask(cur, cur_at: str, entry: _Entry
     if (stated := _callable(cur, cur_at, entry)) is not None:
         return stated
     return _library_value(cur, cur_at, entry)
-
-
-def _jax_array(cur: jax.Array, cur_at: str, entry: _Entry) -> _rime.StatedNode:
-    """An array of JAX's by its weak type, its dtype, its bits (`_keys.held_bits`) and its sharding: refused
-    under `own=False` (`stated`) and where this process holds only part of it."""
-    if not _OWN.get():
-        raise Unestablished(f"{cur_at}: an array on a device, which naming it would read whole")
-    if not cur.is_fully_addressable:
-        raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
-    dtype, bits = _keys.held_bits(cur)
-    weak = b"\x01" if jax.typeof(cur).weak_type else b"\x00"
-    parts = [(dtype, f"{cur_at}.dtype", entry), (bits, cur_at, entry)]
-    if _PLACED.get():
-        parts.append((cur.sharding, f"{cur_at}.sharding", entry))
-    return _rime.StatedNode(_NK.JAX_ARRAY, weak, parts)
 
 
 def _program_or_code(cur, cur_at: str, entry: _Entry
@@ -794,42 +749,18 @@ def _record(cur, names: list[str], cur_at: str, entry: _Entry) -> _rime.StatedNo
 
 def _library_value(cur, cur_at: str, entry: _Entry
                    ) -> _rime.StatedLeaf | _rime.StatedNode:
-    """A value of a library's: a mesh or a sharding by its devices' places (`stated`'s `here`), a value
-    `_keys.parameter_key` states, a traceback, a format, a device, a single device's
-    sharding, an object of JAX's by its slots, an attrs converter, or an instance holding nothing of its own;
-    refused otherwise."""
+    """A value of a library's: a traceback, a format, an object of JAX's by its slots (a key's type among
+    them), one Rime's plain key states (`rime.plain_key`: a dtype, a scalar of NumPy's, a record of plain
+    data), an attrs converter, or an instance holding nothing of its own; refused otherwise."""
     if type(cur) is _TUPLE_FIELD:
         # The descriptor's pickle arguments name the tuple index it reads. A
         # different field order changes a named tuple's behavior under indexing.
         return _rime.StatedNode(_NK.OBJECT, b"", [(cur.__reduce__(), cur_at, entry)])
-    if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
-        # Down to its devices, each stated by its place (`stated`).
-        parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
-                 else (cur.axis_names, cur.axis_types, cur.devices.shape, *cur.devices.flat))
-        return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in (type(cur), *parts)])
-    if isinstance(cur, jax.extend.core.Jaxpr):
-        try:
-            body = _keys.stated_program(cur)
-        except _keys.Unstated as error:
-            raise Unestablished(f"{cur_at}: {error}") from error
-        return _rime.StatedLeaf(_NK.NATIVE, _plain_check(body, cur_at))
-    key = _keys.parameter_key(cur)
-    if isinstance(key, tuple) and key[0] != "object":
-        return _rime.StatedLeaf(_NK.NATIVE, _plain_check(key, cur_at))
     if isinstance(cur, xla_client.Traceback):
         return _rime.StatedLeaf(_NK.TRACEBACK, "\n".join(traceback_frames(cur)).encode())
     if isinstance(cur, Format):
         return _rime.StatedNode(_NK.FORMAT, b"", [(cur.layout, f"{cur_at}.layout", entry),
                                                  (cur.sharding, f"{cur_at}.sharding", entry)])
-    if cur is Layout.AUTO:
-        return _rime.StatedLeaf(_NK.LAYOUT_AUTO, b"")
-    if isinstance(cur, jax.Device):
-        here = cur.client.local_devices() if _HERE.get() else []
-        name = f"here {here.index(cur)}" if cur in here else cur.id
-        return _rime.StatedLeaf(_NK.DEVICE, f"{cur.platform}\0{name}\0{cur.device_kind}".encode())
-    if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
-        [device] = cur.device_set
-        return _rime.StatedNode(_NK.DEVICE_SHARDING, str(cur.memory_kind).encode(), [(device, cur_at, entry)])
     t_cur = type(cur)
     if t_cur.__module__.partition(".")[0] in ("jax", "jaxlib"):
         slots = [slot for held in t_cur.__mro__ for slot in getattr(held, "__slots__", ())
@@ -846,6 +777,10 @@ def _library_value(cur, cur_at: str, entry: _Entry
                 *(_named_field(oname.encode(), getattr(cur, oname), f"{cur_at}.{oname}", entry, cur_at)
                   for oname in sorted(names)),
             ], interned=True)
+    key = _rime.plain_key(cur, domain=_DOMAIN, sized=_keys.keys_are_sized(), placed=_PLACED.get(),
+                          stated_functions=_keys.StatedFunctions, unstated=_keys.Unstated)
+    if key is not None:
+        return _rime.StatedLeaf(_NK.NATIVE, key.encode())
     if (conv := _converter(cur)) is not None:
         conv_fn, takes_self, takes_field = conv
         return _rime.StatedNode(_NK.CONVERTER, bytes([int(takes_self), int(takes_field)]),
@@ -858,8 +793,13 @@ def _library_value(cur, cur_at: str, entry: _Entry
 
 def _walk(known: Mapping[int, JSON], *, unordered: bool = False) -> _rime.StatedWalk:
     """Rime's walk of a value under this module's policy (`_ask`, `_record_fields`), `known` stating the
-    objects its keys are the identities of."""
-    return _rime.StatedWalk(_ask, _record_fields, known, Unestablished, unordered=unordered)
+    objects its keys are the identities of, JAX's own values stated by the walk itself (`jax_values`): an
+    array whole where the value may hold one (`stated`'s `own`), its placement where `placed`, a device by
+    its place here where `here`, a primitive's functions as its class states them
+    (`_keys.StatedFunctions`)."""
+    return _rime.StatedWalk(_ask, _record_fields, known, Unestablished, unordered=unordered, jax_values=True,
+                            own=_OWN.get(), sized=_keys.keys_are_sized(), placed=_PLACED.get(),
+                            here=_HERE.get(), stated_functions=_keys.StatedFunctions, unstated=_keys.Unstated)
 
 
 def config_key(

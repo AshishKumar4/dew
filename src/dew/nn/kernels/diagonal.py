@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
-from dew._coordination import interrupts_let_within
+from dew._interrupts import interrupts_let_within
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.mesh import MeshAxes, kept_axes, mesh_axes, named_partitions
 from dew.nn.derivatives import Realization, Statement, bind

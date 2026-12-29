@@ -12,6 +12,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 type Facts = Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]
@@ -154,7 +155,7 @@ def unreused() -> None:
     provider stating none of what decides its ops, `dew.nn.qwix_rules.qwix_entry`). Such a recording never
     holds (`still`, `reusable`): a program made within it is kept neither for a later call nor for another
     process, made again at each."""
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         for each in _RECORDINGS.get():
             each.reads[UNREUSED] = (lambda: True, False)
 
@@ -230,7 +231,7 @@ def copied(reads: Facts) -> Facts:
     O(1) without recopying."""
     if isinstance(reads, MappingProxyType):
         return reads
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         return MappingProxyType(dict(reads))
 
 
@@ -272,7 +273,7 @@ def replay(reads: Facts) -> None:
         by_scope.setdefault(scope, {})[key] = answered
     placed = [(each.reads, _placed(held, each.opened))
               for scope, held in by_scope.items() for each in _reaching(scope)]
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         for recorded, held in placed:
             recorded.update(held)
 
@@ -365,12 +366,12 @@ def _declared[**Question, Answer](reader: Callable[Question, Answer], scope: Sco
         held = stated(answer)
         if located is None:
             key, answered = _key(name, question, named), ((lambda: stated(reader(*question, **named))), held)
-            with _LOCK:
+            with interrupts_held(), _LOCK:
                 for each in recordings:
                     each.reads[key] = answered
             return answer
         placed = [(each.reads, located(question, each.opened)) for each in recordings]
-        with _LOCK:
+        with interrupts_held(), _LOCK:
             for recorded, asked in placed:
                 recorded[_key(name, asked, named)] = (
                     lambda asked=asked: stated(reader(*asked, **named))), held

@@ -140,7 +140,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
@@ -150,6 +150,7 @@ import numpy as np
 
 from dew._cleanup import attempted
 from dew._coordination import agreed, agreed_count, from_every_process
+from dew._waits import futures_waited
 from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables, part
 from dew.data.dataset import DataPartition, Loader, rows_of, tapped
 from dew.distributed.batches import first_reader_batch, shard_batch
@@ -424,8 +425,7 @@ class Synchronous:
 
     def waited(self, pending: Callable[[], Sequence[Future[Session]]]) -> None:
         """Return once `pending` gives none, at once: every collected session is finished."""
-        while live := pending():
-            wait(live, return_when=FIRST_COMPLETED)
+        futures_waited(pending)
 
     def cancel(self, samples: Sequence[_Sample]) -> None:
         """Nothing runs: every collected session is finished."""
@@ -543,9 +543,8 @@ class Asynchronous:
         """Wait for whole sessions. A tool turn can still submit another draw."""
         with self._lock:
             pending = [sample.future for entry in self._registered for group in entry.groups
-                       for sample in group.live if not sample.future.done()]
-        if pending:
-            wait(pending)
+                       for sample in group.live]
+        futures_waited(lambda: [future for future in pending if not future.done()])
 
     def after_rollout(self) -> None:
         """Tell the publisher a call's rollouts are admitted, where it listens (`_AfterRollout`)."""
@@ -623,8 +622,7 @@ class Asynchronous:
         if isinstance(self.weights, NativeRolloutServer):
             self.weights.waited(pending)
             return
-        while live := pending():
-            wait(live, return_when=FIRST_COMPLETED)
+        futures_waited(pending)
 
     def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False, updates: int = 0) -> bool:
         """The packed rows are always rescored under the step's objective at its weights (`scored_rows`): a

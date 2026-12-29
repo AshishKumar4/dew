@@ -40,9 +40,10 @@ from jax.sharding import (
 )
 
 from dew import _cache, _environment, _facts, _records, _stated, communicators
-from dew._coordination import Produced, interrupts_held, interrupts_let
+from dew._coordination import Produced
 from dew._devices import deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
+from dew._interrupts import interrupts_held, interrupts_let_compiling
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
 from dew.nn.kernels import refusals
@@ -1423,7 +1424,7 @@ class OuterProgram:
                 pending, owner = self._reserved(reserved)
                 if owner:
                     try:
-                        executable, digest, settled = interrupts_let(
+                        executable, digest, settled = interrupts_let_compiling(
                             lambda: self._compiled_digested(args, kwargs))
                     except BaseException as error:
                         self._released(reserved, pending, error)
@@ -1497,9 +1498,10 @@ class OuterProgram:
                                 return kept.outputs, pending, None
                         # Traced and lowered here, no restart's cross-process lookup taken for a compile
                         # this batch does not own.
-                        trace, refused, reads = interrupts_let(lambda: self._snapshot_trace(args, kwargs))
+                        trace, refused, reads = interrupts_let_compiling(
+                            lambda: self._snapshot_trace(args, kwargs))
                         restart = self._restart(args, kwargs)
-                        lowered = interrupts_let(lambda: _lowered_for(restart, trace))
+                        lowered = interrupts_let_compiling(lambda: _lowered_for(restart, trace))
                         return _visible_outputs(lowered), pending, (lowered, refused, reads, restart)
                     made = pending
                 else:
@@ -1516,7 +1518,7 @@ class OuterProgram:
                         _facts.replay(held.reads)
                         return _visible_outputs(held.lowered), pending, None
                 with spanned(Span(self.called)) as span:
-                    lowered, refused, reads, restart = interrupts_let(traced)
+                    lowered, refused, reads, restart = interrupts_let_compiling(traced)
                     outputs = _visible_outputs(lowered)
                     ahead = taken(lowered, None)
                 variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter,
