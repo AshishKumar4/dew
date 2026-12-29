@@ -87,7 +87,7 @@ from dew.training.memory import (
     unlimited,
 )
 from dew.training.policy import Remat
-from dew.training.repricing import Priced, Updated, faster, unpipelined, update_seconds, updated
+from dew.training.repricing import Priced, Updated, faster, unpipelined, unpriced, update_seconds, updated
 from dew.training.rollout import rows_split
 from dew.training.stages import gathering_planned
 
@@ -817,10 +817,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the search is the offline frontier's (`dew.training.ahead.compile_ahead`), which reads the
     weights each compile gathers (`Probe.weight_gathers`): a module's text read for each, which a run's own
     search spares its start."""
-    link_rates: Mapping[str, float] = dataclasses.field(default_factory=dict)
-    """The bytes a second of the mesh's FSDP, tensor and sequence links, stated or measured
-    (`StepCompiler.link_rates`), which a weight gather over their devices is priced on
-    (`repricing.updated`)."""
+    link_rate: Callable[[str], float | None] = unpriced
+    """The bytes a second of a mesh axis's link, stated or its placement's figure, read when a fit's weight
+    gather over its devices is priced (`StepCompiler.link_rate`, `repricing.updated`); none by default."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
     none of again (`below`)."""
@@ -1584,7 +1583,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             candidate = dataclasses.replace(candidate, commit=lambda: kept)
         if prepare is not None and (kept_p := prepare.lowered) is not None:
             candidate = dataclasses.replace(candidate, prepare=lambda: kept_p)
-        return updated(candidate, executable, split, target, self.mesh, self.link_rates)
+        return updated(candidate, executable, split, target, self.mesh, self.link_rate)
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), may

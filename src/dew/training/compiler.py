@@ -1104,7 +1104,7 @@ class StepCompiler[L, E](Ladder[L, E]):
     def gather_rate(self) -> float | None:
         """The bytes a second one device receives in an FSDP all-gather where the run states its FSDP link
         (`stated_links`), which a recorded rung is keyed by (`rungs.recorded_rung`); None where it states
-        none, a search pricing its gathers at the link's measured figure (`link_rates`)."""
+        none, a search pricing its gathers at the link's figure (`link_rate`)."""
         link = self.stated_links.get(FSDP_AXIS)
         return None if link is None else link.bytes_per_second
 
@@ -1119,34 +1119,36 @@ class StepCompiler[L, E](Ladder[L, E]):
         devices = list(mesh.devices.flat)
         peaks = [peak for device in devices if (peak := gpu_target(device.device_kind).bf16_peak) is not None]
         peak = max(peaks) if len(peaks) == len(devices) else None
-        return {axis: self._link(mesh, axis, peak, measured=peak is not None)
-                for axis in (TENSOR_AXIS, SEQUENCE_AXIS) if mesh.shape.get(axis, 1) > 1}
+        links = {}
+        for axis in (TENSOR_AXIS, SEQUENCE_AXIS):
+            if mesh.shape.get(axis, 1) == 1:
+                continue
+            stated = self._stated_link(axis)
+            # Measured only where the peak table names the devices: elsewhere the figure decides nothing.
+            rate = None if stated is None and peak is None else self.link_rate(mesh, axis)
+            links[axis] = Link(rate, peak if stated is None else stated.flops_per_second)
+        return links
 
-    def link_rates(self, mesh: Mesh) -> dict[str, float]:
-        """The bytes a second of each link of `mesh` a weight gather may cross (`repricing.updated`): its
-        tensor and sequence axes' (`links`) and its FSDP axis's, stated, a step compiled ahead's, or
-        measured over the devices that hold it (`link_figure`, keyed by the placement it spans); none
-        over a compile-only GPU. The FSDP figure decides only a fit's pricing, so a device the peak table
-        does not name measures it too."""
-        links = self.links(mesh)
-        if mesh.shape.get(FSDP_AXIS, 1) > 1:
-            links[FSDP_AXIS] = self._link(mesh, FSDP_AXIS, None, measured=True)
-        return {axis: rate for axis, link in links.items() if (rate := link.bytes_per_second) is not None}
-
-    def _link(self, mesh: Mesh, axis: str, peak: float | None, *, measured: bool) -> Link:
-        """`mesh`'s `axis`'s link (`links`): stated or a step compiled ahead's as stated, else none over a
-        compile-only GPU, else its figure where `measured`, once a mesh (`link_figure`)."""
-        ahead_links = self._ahead_links
-        stated = ahead_links.get(axis, self.stated_links.get(axis))
+    def link_rate(self, mesh: Mesh, axis: str) -> float | None:
+        """The bytes a second of `mesh`'s `axis`'s link, read when a figure of it is asked: stated, or a step
+        compiled ahead's, as stated; none over a compile-only GPU, which no process holds to measure; else
+        its figure for the placement it spans (`link_figure`: a resumed run's, or measured once a mesh). A
+        trace's choices read it through `links`, where the peak table names the devices; a fit's pricing of
+        a weight gather on the axis (`repricing.updated`) reads it on any device."""
+        stated = self._stated_link(axis)
         if stated is not None:
-            if axis not in ahead_links:
+            if axis not in self._ahead_links:
                 self._bandwidths[mesh, axis] = stated.bytes_per_second
-            return Link(stated.bytes_per_second, stated.flops_per_second)
+            return stated.bytes_per_second
         if deviceless(mesh.devices.flat[0]):
-            return Link(None, peak)
+            return None
         if (mesh, axis) not in self._bandwidths:
-            self._bandwidths[mesh, axis] = link_figure(mesh, axis, self._resumed_links) if measured else None
-        return Link(self._bandwidths[mesh, axis], peak)
+            self._bandwidths[mesh, axis] = link_figure(mesh, axis, self._resumed_links)
+        return self._bandwidths[mesh, axis]
+
+    def _stated_link(self, axis: str) -> Link | None:
+        """`axis`'s link as the run states it (`stated_links`), a step compiled ahead's over it first."""
+        return self._ahead_links.get(axis, self.stated_links.get(axis))
 
     def compile(self, stepping: Stepping, state: TrainState, batch: Batch,
                 trials: Trials | None = None) -> Compiled:
@@ -1965,7 +1967,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, link_rates=self.link_rates(mesh))
+            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh))
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).

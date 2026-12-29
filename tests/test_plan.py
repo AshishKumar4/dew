@@ -298,32 +298,48 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
     gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
     rates = {FSDP_AXIS: 256.0, TENSOR_AXIS: 1024.0}
-    assert priced_gathers(gathered, mesh, rates) == ((3.0, 4.0), (9.0, 9.0))
-    assert priced_gathers(gathered, mesh, {FSDP_AXIS: 256.0}) == ((3.0, math.inf), (9.0, 9.0))
+    assert priced_gathers(gathered, mesh, rates.get) == ((3.0, 4.0), (9.0, 9.0))
+    assert priced_gathers(gathered, mesh, {FSDP_AXIS: 256.0}.get) == ((3.0, math.inf), (9.0, 9.0))
     across = gather((1.0, 1.0), [frozenset(range(8))], hidden=True)
-    assert priced_gathers([*gathered, across], mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
+    assert priced_gathers([*gathered, across], mesh, rates.get) == ((3.0, 4.0), (9.0, math.inf))
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure():
-    """A run over an FSDP mesh that states no FSDP link hands its fit search that link's figure for the
-    placement it spans (`StepCompiler.link_rates`: the one `link_figure` keeps by `link_topology`, a
-    resumed run's as its rung recorded it), so a candidate's FSDP gathers are priced at it, not unbounded;
-    a stated link at its statement (row 21108: only a stated rate priced them, every default run's search
-    keeping its incumbent)."""
-    from test_compile_ahead import fine_tune
+def test_a_run_stating_no_fsdp_link_prices_its_gathers_at_the_placements_figure(monkeypatch):
+    """The fit search a run over an FSDP mesh plans with, the run stating no FSDP link, prices a weight
+    gather over the FSDP devices at that link's figure for the placement it spans (`StepCompiler.link_rate`:
+    the one `link_figure` keeps by `link_topology`, a resumed run's as its rung recorded it), read when the
+    gather is priced and not before (row 21108: only a stated rate priced them, every default run's search
+    keeping its incumbent; a figure measured as the search was made, priced or not)."""
+    from test_compile_ahead import BATCH, fine_tune
 
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
-    from dew.nn.sharding import Link
-    from dew.training import MeshSpec
+    from dew.telemetry.instrumentation import WeightGather
+    from dew.training.ahead import step_batch
+    from dew.training.planning import FitSearch
+    from dew.training.repricing import axis_groups, priced_gathers
 
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
-    measured = fine_tune(mesh)._compiler
-    measured._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.5e10}
-    assert measured.link_rates(mesh) == {FSDP_AXIS: 2.5e10}
-    stated = fine_tune(mesh, links={FSDP_AXIS: Link(1.0e11, None)})._compiler
-    assert stated.link_rates(mesh) == {FSDP_AXIS: 1.0e11}
+    trainer = fine_tune(mesh)
+    compiler = trainer._compiler
+    compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
+    searches = []
+    repriced = FitSearch.repriced
+
+    def kept(search, *args, **kwargs):
+        searches.append(search)
+        return repriced(search, *args, **kwargs)
+
+    monkeypatch.setattr(FitSearch, "repriced", kept)
+    start = trainer._started()
+    trainer._compiled_plan(start.abstract, step_batch(trainer, BATCH), None, placed=start.placed_variables)
+    assert searches and (mesh, FSDP_AXIS) not in compiler._bandwidths
+    groups = tuple(tuple(sorted(group)) for group in axis_groups(mesh, FSDP_AXIS))
+    gathered = [WeightGather("forward", 4096, (1.0, 1.0), hidden=False, groups=groups)]
+    # 2,048 bytes a device takes at 2 GB/s: a microbatch's exposed gathers 1.024 us, at fewest and at most.
+    assert priced_gathers(gathered, mesh, searches[-1].link_rate) == ((1.024e-6, 1.024e-6), (0.0, 0.0))
+    assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():

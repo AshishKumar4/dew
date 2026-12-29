@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -74,41 +74,49 @@ class Updated(NamedTuple):
 
 
 def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
-            rates: Mapping[str, float | None]) -> Updated | None:
+            rate: Callable[[str], float | None]) -> Updated | None:
     """The update of `candidate`'s step at `split` microbatches (`Updated`), its weight gathers its compile's
     (`gathered_weights`), each on the link of the mesh axis its device groups lie within (`axis_groups`) at
-    that link's rate (`rates`, bytes a second by axis: the FSDP link's and the tensor and sequence links',
-    stated or measured), each device taking the shards its group's others hold; a gather over devices of no
-    one axis, or of an axis of no stated or measured rate, priced none at fewest and unbounded at most. None
-    where its roofline is unread."""
+    that link's `rate` (bytes a second, asked only of an axis a gather crosses: the FSDP link's and the
+    tensor and sequence links', stated or their placement's figures), each device taking the shards its
+    group's others hold; a gather over devices of no one axis, or of an axis of no rate, priced none at
+    fewest and unbounded at most. None where its roofline is unread."""
     from dew.training._candidates import step_weights
 
     seconds = update_seconds(candidate, split, target)
     gathered = gathered_weights(executable, step_weights(executable))
     if seconds is None or gathered is None:
         return None
-    return Updated(seconds, *priced_gathers(gathered, mesh, rates))
+    return Updated(seconds, *priced_gathers(gathered, mesh, rate))
 
 
-def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rates: Mapping[str, float | None]
+def unpriced(axis: str) -> float | None:
+    """No link's rate (`FitSearch.link_rate`'s default): every weight gather unpriced."""
+    del axis
+
+
+def priced_gathers(gathered: Sequence[WeightGather], mesh: Mesh, rate: Callable[[str], float | None]
                    ) -> tuple[tuple[float, float], tuple[float, float]]:
     """A microbatch's weight gathers' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`):
     each gather at its fewest and most runs over the link of the axis its device groups lie within, at that
-    link's rate (`rates`), each device taking the shards its group's others hold; one over devices of no one
-    axis, or of an axis of no rate, none at fewest and unbounded at most."""
-    links = [(axis_groups(mesh, axis), rate) for axis, rate in rates.items()
-             if rate and mesh.shape.get(axis, 1) > 1]
+    link's `rate`, asked once an axis a gather crosses, each device taking the shards its group's others
+    hold; one over devices of no one axis, or of an axis of no rate, none at fewest and unbounded at most."""
+    groups = {axis: axis_groups(mesh, axis) for axis, width in mesh.shape.items() if width > 1}
+    rates: dict[str, float | None] = {}
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
     for each in gathered:
         held = hideable if each.hidden else exposed
-        rate = next((rate for groups, rate in links if within(each, groups, mesh.size)), None)
-        if rate is None:
+        axis = next((axis for axis, links in groups.items() if within(each, links, mesh.size)), None)
+        if axis is not None and axis not in rates:
+            rates[axis] = rate(axis)
+        once = None if axis is None else rates[axis]
+        if not once:
             held[1] = math.inf  # A link of no stated or measured rate: none at fewest, unbounded at most.
             continue
         widest = max(map(len, each.groups), default=mesh.size)
         if widest > 1:  # Each device takes the shards its group's others hold.
-            once = each.bytes * (widest - 1) / widest / rate
-            held[0], held[1] = held[0] + once * each.runs[0], held[1] + once * each.runs[1]
+            moved = each.bytes * (widest - 1) / widest / once
+            held[0], held[1] = held[0] + moved * each.runs[0], held[1] + moved * each.runs[1]
     return (exposed[0], exposed[1]), (hideable[0], hideable[1])
 
 
