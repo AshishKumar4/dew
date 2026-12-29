@@ -1667,22 +1667,28 @@ def _down_only_moe_model_adapter():
     return down_ad, jax.ShapeDtypeStruct((batch, seq), jnp.int32)
 
 
-def _down_only_gated_vjp(slots, table, sizes, top_k: int, site, x_, g_, u_, d_, wt_, ini_, a_, b_, ct_):
-    """Float64 forward + VJP of down-only adapted `gated_experts` with `Combined`."""
+def _down_only_gated_fwd(slots, table, sizes, top_k: int, site, x_, g_, u_, d_, wt_, ini_, a_, b_, *,
+                         key=None, partial=()):
+    """Float64 forward of down-only adapted `gated_experts` with `Combined`."""
     from dew.nn.expert_low_rank import LowRank
     from dew.nn.expert_routes import Gathered, slot_tokens
     from dew.nn.kernels.combined import Combined
     from dew.nn.moe import Adapters, gated_experts
 
-    def run(rx, rg, ru, rd, rwt, rini, ra, rb):
-        c_ = Combined(slots, table, rwt, jax.lax.stop_gradient(rwt.ravel()[slots]), rini)
-        r_ = Gathered(rx, slot_tokens(slots, top_k), c_, by_token=table)
-        ad_ = Adapters((None, None, LowRank(site, ra, rb)), sizes, jnp.float64, "xla",
-                       jax.lax.Precision.HIGHEST)
-        return gated_experts(r_, rg, ru, rd, sizes, jnp.float64, "xla",
-                             jax.lax.Precision.HIGHEST, "swiglu", None, c_, adapted=ad_)
+    c_ = Combined(slots, table, wt_, jax.lax.stop_gradient(wt_.ravel()[slots]), ini_)
+    r_ = Gathered(x_, slot_tokens(slots, top_k), c_, by_token=table)
+    ad_ = Adapters((None, None, LowRank(site, a_, b_, key)), sizes, jnp.float64, "xla",
+                   jax.lax.Precision.HIGHEST)
+    return gated_experts(r_, g_, u_, d_, sizes, jnp.float64, "xla",
+                         jax.lax.Precision.HIGHEST, "swiglu", None, c_, adapted=ad_, partial=partial)
 
-    out_, pull_ = jax.vjp(run, x_, g_, u_, d_, wt_, ini_, a_, b_)
+
+def _down_only_gated_vjp(slots, table, sizes, top_k: int, site, x_, g_, u_, d_, wt_, ini_, a_, b_, ct_, *,
+                         key=None, partial=()):
+    """Float64 forward + VJP of down-only adapted `gated_experts` with `Combined`."""
+    out_, pull_ = jax.vjp(
+        lambda *xs: _down_only_gated_fwd(slots, table, sizes, top_k, site, *xs, key=key, partial=partial),
+        x_, g_, u_, d_, wt_, ini_, a_, b_)
     return out_, pull_(ct_)
 
 
@@ -2293,123 +2299,198 @@ def test_down_only_lora_preserves_tensor_parallel_gated_fusion_and_vjp():
                                  f"tp_down_gs{gs}_g{idx_g}", scaled=1e-12)
 
 
+class _WideCallback:
+    """Callback opting into `AcceptsWideCopy` so overflowing EP exchanges pass `WideCopy` leaves."""
+
+    accepts_wide_copy = True
+
+    def __init__(self, body):
+        self._body = body
+
+    def __call__(self, *args):
+        return self._body(*args)
+
+
+def _assert_wide_parity(out_w, grads_w, out_p, grads_p, label: str, *, scaled: float = 5e-2):
+    """Assert finite nonzero output/grads match `out_p`/`grads_p` elementwise (widening only bf16)."""
+    def cast(x):
+        return np.asarray(x, np.float32 if x.dtype == jnp.bfloat16 else x.dtype)
+
+    assert np.all(np.isfinite(cast(out_w)))
+    assert all(np.all(np.isfinite(cast(g))) and np.any(cast(g) != 0) for g in grads_w)
+    assert_rows_near(cast(out_w), cast(out_p), f"{label}_out", scaled=scaled)
+    for idx_g, (gw, gp) in enumerate(zip(grads_w, grads_p, strict=True)):
+        a_w, a_p = cast(gw), cast(gp)
+        assert_rows_near(a_w.reshape(-1, a_w.shape[-1]), a_p.reshape(-1, a_p.shape[-1]),
+                         f"{label}_g{idx_g}", scaled=scaled)
+
+
+def _overflow_eval(ep_mesh, body, *, expect_wide: bool, inputs, in_specs, num_experts: int, ct):
+    """Run forward (recording routes) + weighted-cotangent grad through `_exchange_shard`."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.moe import _exchange_shard
+
+    cb = _WideCallback(body) if expect_wide else body
+    mapped = jax.shard_map(
+        lambda x_, i_, *ps: _exchange_shard(cb, x_, i_, ps, None, num_experts=num_experts, axes=("expert",),
+                                            output_dtype=jnp.bfloat16, capacity=None)[0],
+        mesh=ep_mesh, in_specs=in_specs, out_specs=P("expert"), check_vma=False)
+    grad_args = (0, *range(2, len(inputs)))
+    with jax.set_mesh(ep_mesh):
+        with generation.routes() as fwd_routes:
+            out = jax.jit(mapped)(*inputs)
+        grads = jax.jit(jax.grad(lambda *xs: jnp.sum(mapped(*xs).astype(jnp.float32) * ct),
+                                 argnums=grad_args))(*inputs)
+    return out, grads, fwd_routes
+
+
 @pytest.mark.mesh(devices=4)
 def test_overflow_adapter_set_wide_copy_and_2d_explicit_down_only_lora():
-    """(1) 4D BF16 `AdapterSet` factors survive >1-round overflowing EP (`_read_wide(..., deferred=True)`
-    wrapping BF16 leaves in `WideCopy`) through `LowRank.banks` reshape/slice forward and VJP;
-    (2) 2x2 Explicit `('tensor', 'fsdp')` gated map splitting gate/up width + down depth on `'tensor'`
-    and down output width on `'fsdp'` shards `down` LoRA `B` on `'fsdp'` with exact float64 VJP parity."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    """4D BF16 `AdapterSet` and MXFP8 `_recipe_chain` overflowing EP with `AcceptsWideCopy` (`WideCopy`
+    parity) plus 2x2 Explicit `('tensor', 'fsdp')` down-only LoRA float64 VJP & independent-mask dropout."""
+    from jax.sharding import Mesh, PartitionSpec as P
 
+    from dew.nn.copies import WideCopy
     from dew.nn.expert_low_rank import LowRank, LowRankSite
-    from dew.nn.expert_routes import _inverted, expert_order
-    from dew.nn.moe import _exchange_shard, expert_projection
+    from dew.nn.moe import expert_projection
 
-    # 1. Actual >1-round overflowing EP with 4D BF16 AdapterSet factors (`WideCopy` reshape/slice).
-    ep_mesh = Mesh(np.asarray(jax.devices()[:2]), ("expert",))
-    rng = np.random.default_rng(81)
+    ep_mesh, rng = Mesh(np.asarray(jax.devices()[:2]), ("expert",)), np.random.default_rng(81)
     shards, count, top_k, width, experts, variants = 2, 16, 2, 8, 4, 3
     x_ep = jnp.asarray(rng.standard_normal((shards * count, width)) * 0.25, jnp.bfloat16)
-    # Route every slot to shard 0's experts (0..5 = experts 0,1 x 3 variants) so `most > share` (>1 round).
     idx_ep = jnp.asarray(rng.integers(0, 6, size=(shards * count, top_k)), jnp.int32)
     w_ep = jnp.asarray(rng.standard_normal((experts, width, width)) * 0.25, jnp.bfloat16)
     a_4d = jnp.asarray(rng.standard_normal((2, variants, width, 2)) * 0.25, jnp.bfloat16)
     b_4d = jnp.asarray(rng.standard_normal((2, variants, 2, width)) * 0.25, jnp.bfloat16)
+    ct_ep = jnp.asarray(rng.standard_normal((*idx_ep.shape, width)), jnp.float32)
     site_4d = LowRankSite(0.5, group_size=2, variants=variants)
 
-    def proj_ep(rows, sizes, _ids, params):
-        bank, a_cur, b_cur = params
-        base = expert_projection(rows, bank, sizes.reshape(-1, variants).sum(axis=1), jnp.bfloat16, "xla",
-                                 jax.lax.Precision.DEFAULT)
-        lr = LowRank(site_4d, a_cur, b_cur)
-        out = lr.added(base, rows, lambda r, f, c, sc=None, prior=None: expert_projection(
-            r, f, c, jnp.bfloat16, "xla", jax.lax.Precision.DEFAULT, scatter=sc, recipe=False), sizes)
-        return out, ()
+    ep_args = (x_ep, idx_ep, w_ep, a_4d, b_4d)
+    ep_specs = (P("expert"), P("expert"), P("expert"), P(), P())
 
-    def run_ep(x_, idx_, w_, a_, b_):
-        out = _exchange_shard(proj_ep, x_, idx_, (w_, a_, b_), None, num_experts=experts * variants,
-                              axes=("expert",), output_dtype=jnp.bfloat16, capacity=None)[0]
-        return jnp.sum(out.astype(jnp.float32), keepdims=True)
+    def _body_ep(*, expect_wide: bool):
+        def body(rows, sizes, _ids, params):
+            bank, a_cur, b_cur = params
+            if expect_wide:
+                assert isinstance(a_cur, WideCopy) and isinstance(b_cur, WideCopy)
+            base = expert_projection(rows, bank, sizes.reshape(-1, variants).sum(axis=1), jnp.bfloat16,
+                                     "xla", jax.lax.Precision.DEFAULT)
+            return LowRank(site_4d, a_cur, b_cur).added(
+                base, rows, lambda r, f, c, sc=None, prior=None: expert_projection(
+                    r, f, c, jnp.bfloat16, "xla", jax.lax.Precision.DEFAULT, scatter=sc, recipe=False),
+                sizes), ()
+        return body
 
-    mapped_ep = jax.shard_map(run_ep, mesh=ep_mesh,
-                              in_specs=(P("expert"), P("expert"), P("expert"), P(), P()),
-                              out_specs=P("expert"), check_vma=False)
-    with jax.set_mesh(ep_mesh):
-        val_ep, grads_ep = jax.jit(jax.value_and_grad(
-            lambda x_, i_, w_, a_, b_: jnp.sum(mapped_ep(x_, i_, w_, a_, b_)), argnums=(0, 2, 3, 4)
-        ))(x_ep, idx_ep, w_ep, a_4d, b_4d)
-    assert np.isfinite(float(val_ep)) and all(np.any(np.asarray(g) != 0) for g in grads_ep)
-
+    (out_w, g_w), (out_p, g_p) = (
+        _overflow_eval(ep_mesh, _body_ep(expect_wide=w), expect_wide=w, inputs=ep_args, in_specs=ep_specs,
+                       num_experts=experts * variants, ct=ct_ep)[:2] for w in (True, False))
+    _assert_wide_parity(out_w, g_w, out_p, g_p, "wide_copy_ep")
     _assert_overflow_mxfp8_recipe_chain_wide_copy(ep_mesh, rng)
+    _assert_explicit_2d_down_only_lora(rng)
 
-    # 2. 2x2 Explicit `('tensor', 'fsdp')` splitting hidden on `'tensor'` AND down output width on `'fsdp'`.
+
+def _assert_explicit_2d_down_only_lora(rng):
+    """2x2 Explicit `('tensor', 'fsdp')` gated map float64 VJP and independent dropout across 3 nestings."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.activations import gated_product
+    from dew.nn.dropout import kept
+    from dew.nn.expert_low_rank import LowRankSite
+    from dew.nn.expert_routes import _inverted, expert_order, slot_tokens
+
     mesh_2d = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("tensor", "fsdp"),
                    axis_types=(AxisType.Explicit, AxisType.Explicit))
     with jax.enable_x64(new_val=True):
         t_n, k_n, e_n, d_n, h_n = 4, 2, 4, 8, 8
         ord_2 = expert_order(jnp.asarray([[0, 2], [1, 3], [0, 3], [2, 1]], jnp.int32).ravel(), e_n)
-        tab_2 = _inverted(ord_2.slots).reshape(t_n, k_n)
-        sz_2 = ord_2.runs(e_n)[1]
+        tab_2, sz_2 = _inverted(ord_2.slots).reshape(t_n, k_n), ord_2.runs(e_n)[1]
         x_2, gw_2, uw_2, dw_2, w_2, init_2, ct_2 = _x64_gated_moe_inputs(rng, t_n, k_n, e_n, d_n, h_n)
         a_2 = jnp.asarray(rng.standard_normal((e_n, h_n, 2)) * 0.25, jnp.float64)
         b_2 = jnp.asarray(rng.standard_normal((e_n, 2, d_n)) * 0.25, jnp.float64)
+        vals = (x_2, gw_2, uw_2, dw_2, w_2, init_2, a_2, b_2, ct_2)
+        specs_2d = (P(), P(None, None, "tensor"), P(None, None, "tensor"), P(None, "tensor", "fsdp"),
+                    P(), P(None, "fsdp"), P(None, "tensor", None), P(None, None, "fsdp"), P(None, "fsdp"))
         vjp_2d = functools.partial(
             _down_only_gated_vjp, ord_2.slots, tab_2, sz_2, k_n, LowRankSite(0.75, group_size=1))
-        want_o, want_g = vjp_2d(x_2, gw_2, uw_2, dw_2, w_2, init_2, a_2, b_2, ct_2)
+        want_o, want_g = vjp_2d(*vals)
         with jax.set_mesh(mesh_2d):
-            got_o, got_g = jax.jit(vjp_2d)(
-                jax.device_put(x_2, NamedSharding(mesh_2d, P())),
-                jax.device_put(gw_2, NamedSharding(mesh_2d, P(None, None, "tensor"))),
-                jax.device_put(uw_2, NamedSharding(mesh_2d, P(None, None, "tensor"))),
-                jax.device_put(dw_2, NamedSharding(mesh_2d, P(None, "tensor", "fsdp"))),
-                jax.device_put(w_2, NamedSharding(mesh_2d, P())),
-                jax.device_put(init_2, NamedSharding(mesh_2d, P(None, "fsdp"))),
-                jax.device_put(a_2, NamedSharding(mesh_2d, P(None, "tensor", None))),
-                jax.device_put(b_2, NamedSharding(mesh_2d, P(None, None, "fsdp"))),
-                jax.device_put(ct_2, NamedSharding(mesh_2d, P(None, "fsdp"))),
-            )
+            placed = tuple(jax.device_put(v, NamedSharding(mesh_2d, s))
+                           for v, s in zip(vals, specs_2d, strict=True))
+            got_o, got_g = jax.jit(vjp_2d)(*placed)
         assert got_o.sharding.spec == P(None, "fsdp"), got_o.sharding.spec
-        assert_rows_near(got_o, want_o, "explicit_2d_down_out", scaled=1e-12)
-        for idx_g, (gg, wg) in enumerate(zip(got_g, want_g, strict=True)):
-            assert_rows_near(np.asarray(gg).reshape(-1, gg.shape[-1]),
-                             np.asarray(wg).reshape(-1, wg.shape[-1]),
-                             f"explicit_2d_down_g{idx_g}", scaled=1e-12)
+        _assert_wide_parity(got_o, got_g, want_o, want_g, "explicit_2d_down", scaled=1e-12)
+        drop_key, keep = jax.random.key(99), 0.5
+        mask_0, mask_1 = (kept(jax.random.fold_in(drop_key, s), keep, (t_n * k_n, h_n // 2)) for s in (0, 1))
+        assert not np.array_equal(np.asarray(mask_0), np.asarray(mask_1))
+        full_mask, tok_idx = jnp.concatenate([mask_0, mask_1], axis=-1), slot_tokens(ord_2.slots, k_n)
+
+        def indep_fwd(rx, rg, ru, rd, rwt, rini, ra, rb):
+            rows, hi = rx[tok_idx], jax.lax.Precision.HIGHEST
+            hid = gated_product("swiglu")(jax.lax.ragged_dot(rows, rg, sz_2, precision=hi),
+                                          jax.lax.ragged_dot(rows, ru, sz_2, precision=hi))
+            dropped = jax.lax.select(full_mask, hid / jnp.asarray(keep, hid.dtype), jnp.zeros_like(hid))
+            mid = jax.lax.ragged_dot(dropped, ra, sz_2, precision=hi) * 0.75
+            total = (jax.lax.ragged_dot(hid, rd, sz_2, precision=hi)
+                     + jax.lax.ragged_dot(mid, rb, sz_2, precision=hi))[tab_2]
+            return rini + jnp.sum(total * rwt[:, :, None], axis=1)
+
+        indep_o, indep_pull = jax.vjp(indep_fwd, *vals[:-1])
+        indep_g = indep_pull(ct_2)
+        with pytest.raises(AssertionError):
+            assert_rows_near(np.asarray(indep_o), np.asarray(want_o), "drop_differs", scaled=1e-6)
+        drop_site = LowRankSite(0.75, rate=0.5, group_size=1)
+        fsdp_fwd = jax.shard_map(
+            lambda *xs: _down_only_gated_fwd(ord_2.slots, tab_2, sz_2, k_n, drop_site, *xs, key=drop_key),
+            mesh=mesh_2d, axis_names={"fsdp"},
+            in_specs=(P(), P(), P(), P(None, None, "fsdp"), P(), P(None, "fsdp"), P(), P(None, None, "fsdp")),
+            out_specs=P(None, "fsdp"), check_vma=False)
+        all_manual_fwd = jax.shard_map(
+            lambda *xs: _down_only_gated_fwd(
+                ord_2.slots, tab_2, sz_2, k_n, drop_site, *xs, key=drop_key, partial=("tensor",)),
+            mesh=mesh_2d, axis_names={"tensor", "fsdp"}, in_specs=specs_2d[:-1],
+            out_specs=P(None, "fsdp"), check_vma=True)
+        with jax.set_mesh(mesh_2d):
+            for label, fn in (
+                ("explicit_2d_drop", functools.partial(
+                    _down_only_gated_vjp, ord_2.slots, tab_2, sz_2, k_n, drop_site, key=drop_key)),
+                ("nested_fsdp_drop", lambda *xs: (lambda o, p: (o, p(xs[-1])))(*jax.vjp(fsdp_fwd, *xs[:-1]))),
+                ("all_manual_drop", lambda *xs: (
+                    lambda o, p: (o, p(xs[-1])))(*jax.vjp(all_manual_fwd, *xs[:-1]))),
+            ):
+                _assert_wide_parity(*jax.jit(fn)(*placed), indep_o, indep_g, label, scaled=1e-12)
 
 
 def _assert_overflow_mxfp8_recipe_chain_wide_copy(ep_mesh, rng):
-    """BF16 >1-round overflowing EP (`WideCopy`) through gated `MXFP8` `_recipe_chain` normalizes every
-    matrix leaf to plain arrays at the shared recipe boundary so forward and VJP gradients succeed."""
+    """Overflowing EP (`WideCopy`) MXFP8 `_recipe_chain` takes the 2-GEMM chain with plain-array parity."""
     from jax.sharding import PartitionSpec as P
 
+    from dew.nn.copies import WideCopy
     from dew.nn.kernels import generation
-    from dew.nn.moe import _exchange_shard, gated_experts
+    from dew.nn.moe import gated_experts
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
-    shards, count, top_k, width, experts = 2, 16, 2, 32, 4
-    x_rc = jnp.asarray(rng.standard_normal((shards * count, width)) * 0.25, jnp.bfloat16)
-    idx_rc = jnp.asarray(rng.integers(0, 2, size=(shards * count, top_k)), jnp.int32)
-    g_rc = jnp.asarray(rng.standard_normal((experts, width, width)) * 0.25, jnp.bfloat16)
-    u_rc = jnp.asarray(rng.standard_normal((experts, width, width)) * 0.25, jnp.bfloat16)
-    d_rc = jnp.asarray(rng.standard_normal((experts, width, width)) * 0.25, jnp.bfloat16)
-
-    def proj_rc(rows, sizes, _ids, params):
-        g_w, u_w, d_w = params
-        return (gated_experts(rows, g_w, u_w, d_w, sizes, jnp.bfloat16, "auto",
-                              jax.lax.Precision.DEFAULT, "swiglu", None), ())
-
-    def run_rc(x_, idx_, g_, u_, d_):
-        out = _exchange_shard(proj_rc, x_, idx_, (g_, u_, d_), None, num_experts=experts,
-                              axes=("expert",), output_dtype=jnp.bfloat16, capacity=None)[0]
-        return jnp.sum(out.astype(jnp.float32), keepdims=True)
-
-    mapped_rc = jax.shard_map(run_rc, mesh=ep_mesh,
-                              in_specs=(P("expert"), P("expert"), P("expert"), P("expert"), P("expert")),
-                              out_specs=P("expert"), check_vma=False)
+    x_rc = jnp.asarray(rng.standard_normal((32, 32)) * 0.25, jnp.bfloat16)
+    idx_rc = jnp.asarray(rng.integers(0, 2, size=(32, 2)), jnp.int32)
+    g_rc, u_rc, d_rc = (jnp.asarray(rng.standard_normal((4, 32, 32)) * 0.25, jnp.bfloat16) for _ in range(3))
+    ct_rc = jnp.asarray(rng.standard_normal((*idx_rc.shape, 32)), jnp.float32)
     prec = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="mxfp8"))
-    with (jax.set_mesh(ep_mesh), generation.run_precision(prec), projection_role("experts"),
-          generation.routes() as found):
-        val_rc, grads_rc = jax.jit(jax.value_and_grad(
-            lambda x_, i_, g_, u_, d_: jnp.sum(mapped_rc(x_, i_, g_, u_, d_)), argnums=(0, 2, 3, 4)
-        ))(x_rc, idx_rc, g_rc, u_rc, d_rc)
-    assert generation.Choice.MXFP8 in {r.choice for r in found}, found
-    assert np.isfinite(float(val_rc)) and all(np.any(np.asarray(g) != 0) for g in grads_rc)
+    rc_args, rc_specs = (x_rc, idx_rc, g_rc, u_rc, d_rc), (P("expert"),) * 5
+
+    def _body_rc(*, expect_wide: bool):
+        def body(rows, sizes, _ids, params):
+            g_w, u_w, d_w = params
+            if expect_wide:
+                assert all(isinstance(leaf, WideCopy) for leaf in (g_w, u_w, d_w))
+            return (gated_experts(rows, g_w, u_w, d_w, sizes, jnp.bfloat16, "auto",
+                                  jax.lax.Precision.DEFAULT, "swiglu", None), ())
+        return body
+
+    with generation.run_precision(prec), projection_role("experts"):
+        (out_w, g_w, fwd_routes), (out_p, g_p, _) = (
+            _overflow_eval(ep_mesh, _body_rc(expect_wide=w), expect_wide=w, inputs=rc_args, in_specs=rc_specs,
+                           num_experts=4, ct=ct_rc) for w in (True, False))
+    fwd_choices = {r.choice for r in fwd_routes}
+    assert len([r for r in fwd_routes if r.choice is generation.Choice.MXFP8]) == 2, fwd_routes
+    assert generation.Choice.SWIGLU not in fwd_choices and generation.Choice.GROUPED_MATMUL not in fwd_choices
+    _assert_wide_parity(out_w, g_w, out_p, g_p, "wide_copy_mxfp8")

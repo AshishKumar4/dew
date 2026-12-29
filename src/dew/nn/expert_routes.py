@@ -6,9 +6,12 @@ dispatch reads them); the rows a dispatch hands its projections, read where they
 rows of some of its groups apart from the others' (`Groups`), a group an expert or, over an adapter set, an
 expert and an adapter (`Variants`)."""
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import jax
@@ -17,6 +20,7 @@ from flax.typing import Dtype
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
+from dew._records import scoped
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
@@ -426,6 +430,30 @@ def exchanged() -> tuple[str, ...]:
     """The mesh axes the expert exchange tracing runs over (`expert_axes`), none outside one: what
     `dew.nn.moe`'s map of it binds (`_cache.EXCHANGED`)."""
     return _cache.EXCHANGED.value
+
+
+_ROW_AXES: contextvars.ContextVar[tuple[str, ...]] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_expert_row_axes", default=()))
+"""Manual mesh axes along which the enclosing expert dispatch or share map varies its input rows
+(`row_axes`, `with_row_axes`), carried across unchecked maps so adapter dropout folds only over
+input-varying axes and never over replicated output-column splits."""
+
+
+def row_axes() -> tuple[str, ...]:
+    """Manual mesh axes the enclosing expert dispatch or share map varies its input rows along."""
+    return _ROW_AXES.get()
+
+
+@contextlib.contextmanager
+def with_row_axes(axes: tuple[str, ...]) -> Iterator[None]:
+    """Record `axes` as additional input-varying manual axes inside the enclosing expert map."""
+    cur = _ROW_AXES.get()
+    merged = tuple(dict.fromkeys((*cur, *axes)))
+    if merged == cur:
+        yield
+        return
+    with scoped(_ROW_AXES, merged):
+        yield
 
 
 class RowRun(NamedTuple):

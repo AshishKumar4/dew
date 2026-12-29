@@ -110,6 +110,7 @@ from .expert_routes import (
     expert_sizes,
     gathered,
     slot_tokens,
+    with_row_axes,
 )
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
@@ -132,6 +133,7 @@ from .precision import (
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
+    checked,
     constrained,
     declared,
     explicit_placement,
@@ -140,6 +142,7 @@ from .sharding import (
     pipeline_stages,
     placed_for_map,
     typed_mesh,
+    varying,
     whole_along,
 )
 
@@ -1016,32 +1019,9 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     down_only = adapted is not None and not adapted.adapts(0, 1) and adapted.adapts(2)
     if (scales is None and noted is None and (adapted is None or down_only)
             and (shares := gated_shares(gate, up, down)) is not None):
-        hidden_axes, width_axes = shares[-1].depth, shares[-1].width
-        if down_only:
-            assert adapted is not None and adapted.updates[2] is not None
-            down_u = adapted.updates[2]
-            a_spec = P(*(None,) * (down_u.a.ndim - 2), hidden_axes or None, None)
-            b_spec = P(*(None,) * (down_u.b.ndim - 1), width_axes or None)
-            extra = ((down_u.a, down_u.b, down_u.key, adapted.sizes),
-                     (jax.tree.map(lambda _: a_spec, down_u.a),
-                      jax.tree.map(lambda _: b_spec, down_u.b),
-                      None if down_u.key is None else P(), P()))
-        else:
-            down_u, extra = None, ((), ())
-
-        def own(x, kernels, sizes, landed, bias, *rest):
-            del bias
-            gates, ups, downs = _one_layer(kernels)
-            local_ad = None
-            if down_u is not None and adapted is not None:
-                a_s, b_s, k_s, ad_sizes = rest
-                local_ad = Adapters((None, None, LowRank(down_u.site, a_s, b_s, k_s)), ad_sizes,
-                                    adapted.dtype, adapted.implementation, adapted.precision)
-            return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
-                                 activation, limit, landed, adapted=local_ad, partial=hidden_axes)
-
-        return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
-                         extra=extra)
+        return _gated_on_shares(
+            shares, x, gate, up, down, group_sizes, compute, implementation, precision,
+            activation, limit, scatter, adapted=adapted if down_only else None, partial=partial)
     if paired is not None and bank_shares(gate, EXPERT_AXES['gate_proj']) is not None:
         paired = None
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
@@ -1115,6 +1095,46 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
         return _combined_with(out, landed) if isinstance(landed, Combined) and apart else out
 
     return _computed(adapted_rows(adapted, 2, hidden, fused_down, scatter, partial=partial), compute)
+
+
+def _gated_on_shares(
+        shares, x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel | Layered,
+        up: _ExpertKernel | Layered, down: _ExpertKernel | Layered, group_sizes: jax.Array,
+        compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
+        limit: float | None, scatter: jax.Array | Combined | None, *,
+        adapted: Adapters | None, partial: tuple[str, ...]) -> jax.Array:
+    """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors
+    and propagating only input-varying manual axes (`checked` outer axes plus `hidden_axes`, never
+    output-column `width_axes`) into `with_row_axes`."""
+    hidden_axes, width_axes = shares[-1].depth, shares[-1].width
+    checked_axes = tuple(sorted(varying(x, gate, up))) if checked() else ()
+    if adapted is not None:
+        assert adapted.updates[2] is not None
+        down_u = adapted.updates[2]
+        a_spec = P(*(None,) * (down_u.a.ndim - 2), hidden_axes or None, None)
+        b_spec = P(*(None,) * (down_u.b.ndim - 1), width_axes or None)
+        extra = ((down_u.a, down_u.b, down_u.key, adapted.sizes),
+                 (jax.tree.map(lambda _: a_spec, down_u.a),
+                  jax.tree.map(lambda _: b_spec, down_u.b),
+                  None if down_u.key is None else P(), P()))
+    else:
+        down_u, extra = None, ((), ())
+
+    def own(x, kernels, sizes, landed, bias, *rest):
+        del bias
+        gates, ups, downs = _one_layer(kernels)
+        local_ad = None
+        if down_u is not None and adapted is not None:
+            a_s, b_s, k_s, ad_sizes = rest
+            local_ad = Adapters((None, None, LowRank(down_u.site, a_s, b_s, k_s)), ad_sizes,
+                                adapted.dtype, adapted.implementation, adapted.precision)
+        with with_row_axes((*checked_axes, *hidden_axes)):
+            return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
+                                 activation, limit, landed, adapted=local_ad,
+                                 partial=(*partial, *hidden_axes))
+
+    return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
+                     extra=extra)
 
 
 def adapted_rows(adapted: Adapters | None, index: int, rows, product: Callable[..., jax.Array],
@@ -1714,6 +1734,8 @@ def _dispatched[Parameters](
 
     # The axes splitting the routed rows, a pipeline's stage none of them (its stages run other layers).
     rows_axes = tuple(sorted(split - {STAGE_AXIS}))
+    outer_checked = tuple(sorted(varying(x))) if checked() else ()
+    dispatch_row_axes = (*outer_checked, *sorted(split | (set(axes) if exchanging else set())))
 
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
@@ -1721,7 +1743,7 @@ def _dispatched[Parameters](
         # Each product's current scales its own rows' as this device sees them (`expert_dispatch`): no
         # collective inside `project`, whose branches each device takes by its own rows. An adapter's groups
         # read where they lie at this device's index over the exchange's axes (`expert_routes.Groups.first`).
-        with _cache.EXCHANGED(new_value=axes if exchanging else ()):
+        with _cache.EXCHANGED(new_value=axes if exchanging else ()), with_row_axes(dispatch_row_axes):
             projected, observed = inner(
                 x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
                                                [_read_parameter(*leaf, axes) for leaf in
@@ -1923,7 +1945,8 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     leaves, wide, read = _read_wide(parameters, deferred=most > share, accepts_wide=accepts_wide)
 
     def read_projected(rows, leaves, wide, runs):
-        return projected(rows, read(leaves, wide), runs)
+        with with_row_axes(axes):
+            return projected(rows, read(leaves, wide), runs)
 
     use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
     takes_rows = not (isinstance(project, MxFp8Only) and project.mxfp8_only)
