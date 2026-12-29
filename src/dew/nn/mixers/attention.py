@@ -2230,11 +2230,12 @@ class CausalSelfAttention(nn.Module):
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
         # The work list's launches its store plans (`attends_rows`): the case asks whether its attention is
-        # Rime's.
+        # Rime's, of the call it is, each query reading its row's keys up to its own slot (spans a kernel of
+        # dense rows refuses, FlashAttention-2 where it is a GPU's dense default among them).
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,
                               force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                               softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=chosen_attention(),
-                              planned=False)
+                              query_slots=jax.ShapeDtypeStruct(query.shape[:2], jnp.int32), planned=False)
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
