@@ -6,6 +6,8 @@ shard does equal work (`stripe`).
 
 import dataclasses
 import math
+from collections.abc import Callable
+from typing import Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -182,8 +184,9 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     an axis besides, which their logits would hold twice, that axis off theirs, each device still taking its
     own queries' rows over the axes they alone split; then every operand read beside their positions placed
     as they are: the values' positions on the keys' axes alone, a dense mask or bias as the logits, each
-    prologue's sides' positions as its operand's (`_sides_aligned`), and every id, read at queries and keys
-    alike, with its positions whole, its rows and heads kept (`visibility_axes`)."""
+    prologue's sides' positions as its operand's (`_sides_aligned`), a compact bias's terms by its own
+    statement of their positions (`PlacedBias`), and every id, read at queries and keys alike, with its
+    positions whole, its rows and heads kept (`visibility_axes`)."""
     # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
     names = tuple(ids)
     query, key, value, mask, bias, prologues, held = sequence_whole(
@@ -193,7 +196,7 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
                       for each in (query, key))
     queries, keys = _token_axes(query), _token_axes(key)
     value = _repartitioned(value, _positions_on(keys.__contains__))
-    mask, bias = (_pairwise_aligned(each, queries, keys) for each in (mask, bias))
+    mask, bias = (_logits_aligned(each, queries, keys) for each in (mask, bias))
     prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
     held = tuple(
         each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
@@ -252,17 +255,44 @@ def _token_axes(x) -> set[str]:
     return set() if placed is None else set(mesh_axes(spec_partitions(placed.spec, x.ndim)[1]))
 
 
-def _pairwise_aligned(x, queries: set[str], keys: set[str]):
-    """A dense mask or bias `x`, broadcast to the logits `[..., Q, K]` (a scalar, `[K]`, `[Q, K]` and on),
-    with its queries' positions, where it holds them, on none but the axes `queries` names and its keys' on
-    none but those of `keys`: the logits' own placement."""
-    def aligned(entries: tuple) -> tuple:
-        allowed = (queries, keys)[max(0, 2 - len(entries)):]
-        rest = len(entries) - len(allowed)
-        return (*entries[:rest], *(_without(entry, axes.__contains__)
-                                   for axes, entry in zip(allowed, entries[rest:], strict=True)))
+type Placing = Callable[[jax.Array, int], jax.Array]
+"""`(x, dimension) -> x` with `x`'s `dimension` on none but the mesh axes the queries' or the keys' positions
+lie on (`_placed_along`)."""
 
-    return _repartitioned(x, aligned)
+
+@runtime_checkable
+class PlacedBias(Protocol):
+    """A compact bias (`dew.nn.attention.SeparableBias`, `BandBias`, a `RouteBias`), which states its own
+    terms' positions: itself with its queries' positions placed by `queries` and its keys' by `keys`, every
+    other placement as it was (`whole_sequence_operands`), before any route writes it out or launches it."""
+
+    def placed(self, queries: Placing, keys: Placing) -> Self: ...
+
+
+def _placed_along(axes: set[str]) -> Placing:
+    """`Placing` onto the mesh `axes`: `x` with `dimension` on none but them (`mesh.kept_axes`)."""
+    def placed(x, dimension: int):
+        def edited(entries: tuple) -> tuple:
+            at = dimension % len(entries)
+            return tuple(_without(entry, axes.__contains__) if index == at else entry
+                         for index, entry in enumerate(entries))
+
+        return _repartitioned(x, edited)
+
+    return placed
+
+
+def _logits_aligned(x, queries: set[str], keys: set[str]):
+    """A mask or bias read beside the logits `[..., Q, K]` placed as they lie: a compact bias by its own terms
+    (`PlacedBias`); a dense one, broadcast to the logits (a scalar, `[K]`, `[Q, K]` and on), with its
+    queries' positions, where it holds them, on none but the axes `queries` names and its keys' on none but
+    those of `keys`; any other form as it is."""
+    on_queries, on_keys = _placed_along(queries), _placed_along(keys)
+    if isinstance(x, PlacedBias):
+        return x.placed(on_queries, on_keys)
+    if not isinstance(x, jax.Array) or x.ndim == 0:
+        return x
+    return on_keys(x, -1) if x.ndim == 1 else on_keys(on_queries(x, -2), -1)
 
 
 def _rows_and_heads_kept(leaf, logical: tuple):

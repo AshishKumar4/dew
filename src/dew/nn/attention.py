@@ -13,7 +13,7 @@ import functools
 import importlib
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, get_args, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -61,6 +61,7 @@ from .attention_masks import (
     with_key_starts,
 )
 from .attention_parallel import (
+    Placing,
     check_rows,
     four_dimensional,
     launched,
@@ -202,6 +203,10 @@ class SeparableBias(NamedTuple):
         """The bias written out, `[B or 1, H or 1, Q, K]`."""
         return self.rows[..., :, None] + self.columns[..., None, :]
 
+    def placed(self, queries: Placing, keys: Placing) -> "SeparableBias":
+        """Its query terms' positions placed by `queries` and its key terms' by `keys` (`PlacedBias`)."""
+        return SeparableBias(queries(self.rows, -1), keys(self.columns, -1))
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -229,6 +234,12 @@ class BandBias:
         """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`composites.band_dense`)."""
         return composites.band_dense(self.values, self.origins, jnp.arange(keys, dtype=jnp.int32))
 
+    def placed(self, queries: Placing, keys: Placing) -> "BandBias":
+        """Its values' and origins' queries placed by `queries` (`PlacedBias`); its band's columns are no
+        key's positions, which its origins state."""
+        del keys
+        return BandBias(queries(self.values, -2), queries(self.origins, -1))
+
 
 @runtime_checkable
 class RouteBias(Protocol):
@@ -247,6 +258,8 @@ class RouteBias(Protocol):
     def band(self) -> BandBias: ...
 
     def dense(self, keys: int) -> jax.Array: ...
+
+    def placed(self, queries: Placing, keys: Placing) -> Self: ...
 
 
 def dense_bias(bias, keys: int | None = None):

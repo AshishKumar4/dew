@@ -136,6 +136,12 @@ class RelativeTerms:
         """The band about each query (`relative_band`)."""
         return relative_band(self.states, self.bank, jnp.atleast_2d(self.query_slots))
 
+    def placed(self, queries, keys) -> "RelativeTerms":
+        """Its queries' states and slots placed by `queries` and its keys' slots by `keys`
+        (`attention_parallel.PlacedBias`); its bank holds no position."""
+        return RelativeTerms(queries(self.states, 1), self.bank, queries(self.query_slots, -1),
+                             keys(self.key_slots, -1))
+
     def dense(self, keys: int) -> jax.Array:
         """The bias written out over the call's `keys` (`relative_logits`), `[B, H, Q, K]`."""
         if self.key_slots.shape[-1] != keys:
