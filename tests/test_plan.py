@@ -463,9 +463,9 @@ def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked
     fake = SimpleNamespace(rung_now=lambda: start, remat_set=True, loop_gathered=False, asked=[],
                            rung=lambda: "start", ruled_out=lambda split: False, said=lambda named: None)
 
-    def start_walked(candidates, first):
+    def start_walked(candidates, first, named):
         fake.folded[2] = gathered  # Asked gathered at two, which missed, as did the block where it lies.
-        return None, None
+        return None, None, False
 
     def climbed(candidates, rung, resumed, named):
         seen.append((list(fake.asked), list(named)))
@@ -809,6 +809,43 @@ def test_a_search_that_found_no_plan_is_judged_by_the_next_start_which_compiles_
         (probe.split, probe.rung, probe.headroom) for probe in found.probes]
     trained, refused = started(LIMIT)
     assert trained and refused is None
+
+
+def test_a_kept_refusal_is_raised_again_only_where_no_room_since_could_reach_what_its_search_skipped(
+        monkeypatch):
+    """A kept refusal stands for the next start only as a placed search's would (`refused.measured_whole`,
+    `refused.beyond`): its search asked every rung at every split, and each candidate still misses the
+    devices, at their ceilings now, by more than its rung frees without the narrow copies no compile of it
+    released. Devices of the same limit with more free bytes, where a candidate misses by less than its
+    copies, search afresh, as does a record whose search left a split unasked."""
+    from dew.training.memory import ceiling_headroom
+    from dew.training.refused import past_refusal
+
+    mesh = MeshSpec().build()
+    devices, copies, temporaries, room = local_devices(mesh), 1 << 20, 1 << 30, 1 << 29
+    probe = {"split": 1, "rows": ROWS, "copies": copies, "temp": temporaries, "argument": 0, "beside": 0,
+             "stopped": True, "admitted": [0, 0, temporaries],
+             "rung": {"head_fused": False, "head_tile": None, "narrow": True, "ns_group": None,
+                      "pipelined": True, "remat": None, "xla_defaults": False}}
+
+    def kept(*candidates: int) -> dict:
+        held = {"probes": [probe], "candidates": list(candidates), "variants": False, "alone": {}}
+        return {"refused": held}
+
+    def short(by: int) -> None:
+        # The devices' free bytes at which the candidate misses by `by`, the limit as it was.
+        free(monkeypatch, room)
+        headroom = ceiling_headroom(devices, 0, 0, temporaries)
+        assert headroom is not None
+        free(monkeypatch, room - headroom - by)
+        assert ceiling_headroom(devices, 0, 0, temporaries) == -by
+
+    short(2 * copies)
+    with pytest.raises(PlanRefused):
+        past_refusal(kept(1), mesh, None, unplaced=True)
+    assert past_refusal(kept(1, 2), mesh, None, unplaced=True) is None
+    short(copies // 2)
+    assert past_refusal(kept(1), mesh, None, unplaced=True) is None
 
 
 @pytest.mark.parametrize("peak, logged", [(-1, None), (3 << 30, 3.0)], ids=["no peak", "a peak"])

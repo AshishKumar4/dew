@@ -34,6 +34,7 @@ from dew.distributed.placement import Layout, device_bytes
 from dew.mesh import LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels import assembled, compiling, refusals
+from dew.nn.kernels.generation import device_target
 from dew.nn.kernels.options import compiler_options
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
@@ -791,7 +792,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     parting: Parting | None = None
     """How its search parted its joined Newton-Schulz stacks (`searched`), None before it climbed."""
     jumping: Rung | None = None
-    """The place a jump is asking (`asked_jump`), whose miss's whole schedule is read as the start's is."""
+    """The place whose misses' schedules a jump reads whole: the start's walk's, a jump's (`asked_jump`)."""
     copies: bool = True
     """Whether a narrow rung's step reads narrow copies at all (`dew.training._candidates.copies_narrow`), the
     same on every process: where it reads none, a rung and its copy-free form lower one program, and a
@@ -1411,17 +1412,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     return self.gathered_beside(self.rung_now(), split)
                 self.at(start)
         self.folded, self.unproven = {}, []
-        split, resumed = self.start_walked(candidates, first)
-        if split is None and start.loop_gathered:
-            start, (split, resumed) = self.sharded(start), self.start_walked(candidates, first)
         # The rungs walked already: none is asked again; and each as its record names it (a start missed read
         # gathered no place the climb reads, its name the sharded one's). A walk's gathered fold is none of
         # the climb's (`folded`).
-        self.asked = [start]
+        self.asked, named = [start], [self.rung()]
+        split, resumed, priced = self.start_walked(candidates, first, named)
+        if split is None and start.loop_gathered:
+            start = self.sharded(start)
+            self.asked, named = [start], [self.rung()]
+            split, resumed, priced = self.start_walked(candidates, first, named)
         if split is not None:
-            split = self.repriced(candidates, start, split, [])
+            split = split if priced else self.repriced(candidates, start, split, named)
             return self.gathered_beside(self.rung_now(), split)
-        named = [self.rung()]
         try:
             if self.ruled_out(1):
                 raise _NoneFits
@@ -1539,7 +1541,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         update at fewest (`Priced`, `cheaper`), every process alike, the first that fits taken only where its
         own update at most is below the fit's at fewest (`repricing.faster`). A GPU's step alone, its weight
         gathers read and each on its axis's link (`repricing.updated`); after fits."""
-        from dew.nn.kernels.generation import device_target
 
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
         coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
@@ -1593,20 +1594,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), may
         update faster than the fit `priced` reads at fewest (`Priced`): its roofline alone below, a bound its
         gathers, unread until it compiles, only add to; every process alike."""
-        key, measured = (split, self.rung()), None
-        if key in self.lowered and self.lowered[key].program is None:
-            return True  # A miss whose lowering was let go, crossed: `fits_here` reads its miss again.
-        if key not in self.lowered:  # Its lowering's work its compile's probe's (`initial`).
-            measured = ProbeCosts(), Recorded()
-            with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
-                lowered = self.lowering(split)
-                if lowered.commit is not None:  # Its commit lowered once, priced and compiled alike.
-                    commit = lowered.commit()
-                    lowered = dataclasses.replace(lowered, commit=lambda: commit)
-                if lowered.prepare is not None:  # Its prepare lowered once, priced and compiled alike.
-                    prepared = lowered.prepare()
-                    lowered = dataclasses.replace(lowered, prepare=lambda: prepared)
-                self.lowered[key] = lowered
+        key, measured = (split, self.rung()), self.lowered_here(split)
         cost = update_seconds(self.lowered[key], split, priced.target)
         if not all(self.gather(cost is not None and cost < priced.fewest)):
             return False
@@ -1616,13 +1604,31 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   "its roofline %.3g s", priced.split, priced.fewest, self.rung(), split, cost)
         return True
 
+    def lowered_here(self, split: int) -> tuple[ProbeCosts, Recorded] | None:
+        """The step here lowered at `split` microbatches once (`lowered`), its commit and prepare with it,
+        priced and compiled alike, and what that took and recorded; None where it was lowered before."""
+        key = (split, self.rung())
+        if key in self.lowered:
+            return None
+        measured = ProbeCosts(), Recorded()
+        with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
+            lowered = self.lowering(split)
+            if lowered.commit is not None:
+                commit = lowered.commit()
+                lowered = dataclasses.replace(lowered, commit=lambda: commit)
+            if lowered.prepare is not None:
+                prepared = lowered.prepare()
+                lowered = dataclasses.replace(lowered, prepare=lambda: prepared)
+            self.lowered[key] = lowered
+        return measured
+
     def coarser(self, coarse: int, heavier: Sequence[Rung], split: int, named: list[str],
-                priced: Priced) -> int | None:
+                priced: Priced, *, first: bool = False) -> int | None:
         """`coarse`, the next coarser split than the fit's, at a `heavier` remat, at the fit's head and
         options: from the one its miss there reads as fitting (`by_shortfall`: the lightest whose named drops
-        cover the shortfall), each heavier in turn while it updates faster (`cheaper`); the first that fits
-        taken where its own update is surely faster (`repricing.faster`), None where none is read, priced
-        so, fits or is."""
+        cover the shortfall), each heavier in turn while it updates faster (`cheaper`), that one alone where
+        `first`; the first that fits taken where its own update is surely faster (`repricing.faster`), None
+        where none is read, priced so, fits or is."""
         fit = self.rung_now()
         miss, live = self.misses.get((self.rung(), coarse)), self.live.get((self.rung(), coarse))
         missed = None if miss is None or live is None else (miss.shortfall, live)
@@ -1630,7 +1636,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         _, read, _ = self.by_shortfall(rungs, missed)
         if read is None:
             return None
-        for place in rungs[rungs.index(read):]:
+        for place in rungs[rungs.index(read):][:1 if first else None]:
             self.at(place)
             if not self.cheaper(coarse, priced):
                 break
@@ -1643,6 +1649,25 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 break
         self.at(fit)
         return None
+
+    def outpaced(self, coarse: int, split: int, named: list[str]) -> int | None:
+        """`coarse`, the split the start missed at, where the step fits there at the heavier remat its miss
+        reads as fitting (`coarser`'s first alone) whose update at most is below the roofline of the start's
+        own over `split` microbatches, the walk's next, which bounds that step's update at fewest: priced
+        before the finer compiles, as `repriced` would once it fit (row 20727: 98 s of a two-GPU start's 540),
+        one compile fewer. None off a GPU, or where the walk goes on to it."""
+        device, start = self.mesh.devices.flat[0], self.rung_now()
+        if not is_gpu(device.platform):
+            return None
+        target, measured = device_target(device), self.lowered_here(split)
+        seconds = update_seconds(self.lowered[split, self.rung()], split, target)
+        taken = None
+        if all(self.gather(seconds is not None)) and seconds is not None:
+            heavier = self.recomputing(start, start.narrow, start.ns_group)
+            taken = self.coarser(coarse, heavier, split, named, Priced(target, split, seconds), first=True)
+        if taken is None and measured is not None:
+            self.initial = measured
+        return taken
 
     def lighter(self, finer: Sequence[int], lighter: Sequence[Rung], split: int, named: list[str],
                 priced: Priced) -> int:
@@ -1919,14 +1944,17 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.at(start)
         return split
 
-    def start_walked(self, candidates: Sequence[int], first: int
-                     ) -> tuple[int | None, tuple[int, int] | None]:
-        """Walk finer splits first while any is predicted to fit without remat.
-        Otherwise try the priced jump and keep the next split and measured lower bound for later."""
+    def start_walked(self, candidates: Sequence[int], first: int, named: list[str]
+                     ) -> tuple[int | None, tuple[int, int] | None, bool]:
+        """Walk finer splits first while any is predicted to fit without remat, each only where no heavier
+        remat at the split that missed is faster (`outpaced`, but where the walk asks it folded: whether the
+        last of these says the split found is such a one's). Otherwise try the priced jump and keep the
+        next split and measured lower bound for later."""
         resumed: tuple[int, int] | None = None
+        found: int | None = None
 
         def after(index: int) -> int | None:
-            nonlocal resumed
+            nonlocal resumed, found
             following, predicted = self.forecast(candidates, index)
             if following is not None and not predicted:
                 resumed = following, index
@@ -1934,9 +1962,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if following is not None and following == index + 1:
                 # The next split, no coarser one between for the walk to ask back up at the sharded place.
                 self.fold_gathered(candidates[index], candidates[following])
+            # A split the walk asks folded first is asked so, its fit `repriced`'s to price.
+            if following is not None and candidates[following] not in self.folded and (
+                    found := self.outpaced(candidates[index], candidates[following], named)) is not None:
+                return None
             return following
 
-        return walked(candidates, first, self.fits_folded, after), resumed
+        self.jumping = self.rung_now()  # The jump reads the start's misses whole.
+        split, self.jumping = walked(candidates, first, self.fits_folded, after), None
+        return (split if found is None else found), resumed, found is not None
 
     def fold_gathered(self, missed: int, split: int) -> None:
         """Ask `split`, the next split a walk steps down to past its miss at `missed`, with its looped block

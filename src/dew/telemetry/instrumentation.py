@@ -473,8 +473,8 @@ def _counted(source: _Source) -> tuple[dict[str, _Computation], str | None]:
     """`_read`'s computations for a count alone: of each computation, its matmuls, convolutions and custom
     calls (`_COUNTED_OPS`) and every instruction that calls a computation, each beside its operands' shapes
     and element types, and its root, which is all a count reads of it (`_inclusive`, `_launched`; `counted`),
-    read a computation at a time and the rest of its instructions let go. A count that looks past them (a
-    loop's counter its condition compares, `_counted_trips`) reads the computation whole first
+    read a computation at a time, no other instruction decoded (`hlo.working`). A count that looks past them
+    (a loop's counter its condition compares, `_counted_trips`) reads the computation whole first
     (`_Held`). A step's module is most of its instructions elementwise, which a count held each of, its
     walk a sort of them and their release seconds of a cold start (12 s of a 233,000-instruction step's)."""
     module = _native_held(source)
@@ -489,36 +489,34 @@ def _counted(source: _Source) -> tuple[dict[str, _Computation], str | None]:
         shapes, elements = _Held[tuple[int, ...]](whole), _Held[str](whole)
         computation.instructions, computation.shapes = _Held(whole), shapes
         computation.elements, computation.constants = elements, _Held(whole)
-        read = hlo.computation_held(native)
-        by_id = {proto.id: proto for proto in read.instructions}
+        root = native.root_instruction().name
         counted = []
-        for proto in read.instructions:
+        for proto, operands in hlo.working(native):
             if proto.opcode not in _COUNTED_OPS and not proto.called_computation_ids:
                 continue
-            operands = tuple(by_id[operand] for operand in proto.operand_ids)
-            _held(computation, _instruction(read, proto, tuple(each.name for each in operands), names), {},
-                  described=False)
+            _held(computation, _instruction(native.name, root, proto, tuple(name for name, _ in operands),
+                                            names), {}, described=False)
             # An operand's facts as an eager read holds them, where no kept instruction set them itself.
-            for each in operands:
-                if each.name not in shapes.held:
-                    shapes[each.name] = _first_dims(each.shape)
-                    elements[each.name] = element_type(each.shape)
+            for name, shape in operands:
+                if name not in shapes.held:
+                    shapes[name] = _first_dims(shape)
+                    elements[name] = element_type(shape)
             counted.append(proto.name)
-        computation.root = by_id[read.root_id].name
+        computation.root = root
         computation.counted = tuple(counted)
         computations[native.name] = computation
     return computations, module.entry_computation().name
 
 
-def _instruction(computation: hlo.Computation, proto, operands: tuple[str, ...],
-                 names: Mapping[int, str]) -> hlo.Instruction:
-    """`proto`, an instruction of `computation` (`hlo.computation_held`) over `operands`, as
-    `hlo.instructions` reads it: the computations it calls by their `names`."""
+def _instruction(computation: str, root: str, proto, operands: tuple[str, ...], names: Mapping[int, str]
+                 ) -> hlo.Instruction:
+    """`proto`, an instruction over `operands` of `computation`, whose root is `root`, as `hlo.instructions`
+    reads it: the computations it calls by their `names`."""
     return hlo.Instruction(
-        computation.name, proto.name, proto.opcode,
+        computation, proto.name, proto.opcode,
         proto.custom_call_target if proto.opcode == 'custom-call' else None, operands,
         tuple(names[called] for called in proto.called_computation_ids),
-        root=proto.id == computation.root_id, entry=False, proto=proto)
+        root=proto.name == root, entry=False, proto=proto)
 
 
 def _read_whole(held: weakref.ref[_Computation], native: hlo.NativeComputation, names: Mapping[int, str]
@@ -531,9 +529,10 @@ def _read_whole(held: weakref.ref[_Computation], native: hlo.NativeComputation, 
     computation.whole = True
     read = hlo.computation_held(native)
     by_id = {proto.id: proto for proto in read.instructions}
+    root = by_id[read.root_id].name
     for proto in read.instructions:
         operands = tuple(by_id[operand].name for operand in proto.operand_ids)
-        _held(computation, _instruction(read, proto, operands, names), {}, described=False)
+        _held(computation, _instruction(read.name, root, proto, operands, names), {}, described=False)
 
 
 class _Held[Value](MutableMapping[str, Value]):
@@ -1985,8 +1984,8 @@ def model_flops_utilization(
 def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.0) -> float | None:
     """The seconds one device's call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak
     and its bytes over its memory's rate, as XLA's cost analysis counts them in its whole HLO before it
-    partitions it, and its custom calls, a GPU's kernels among them, by what they state and a Rime launch by
-    what it reads and writes (`_launched`):
+    partitions it, and its custom calls, a GPU's kernels among them, by what they state, a Rime launch by the
+    FLOPs it states and what it reads and writes (`_launched`), one that states none by its decomposition:
     `share` of each, the device's share of its rows. A device reading weights gathered whole
     reads more of them than its share, which their gather, priced apart over a slower link, outweighs. Read
     by this process's CPU client, which needs no device of
@@ -1998,45 +1997,46 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.
     peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
     if not (peak and rate) or client is None:
         return None
-    module, held = program.compiler_ir("hlo"), program.compiler_ir("stablehlo")
-    if module is None or held is None:
+    if (held := program.compiler_ir("stablehlo")) is None:
         return None
+    # XLA's analysis prices a Rime launch's composite by the decomposition its kernel replaces, its fp32
+    # product and each epilogue stage stored apart, so it reads the launches as the calls they are.
+    if (lowered := _rime_launched(held)) is None:
+        if (module := program.compiler_ir("hlo")) is None:
+            return None
+        lowered = module.as_hlo_module()
     # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
-    bindings = importlib.import_module("jaxlib._jax")
-    lowered = module.as_hlo_module()
-    counted = moving = bindings.hlo_module_cost_analysis(client, lowered)
+    counted = importlib.import_module("jaxlib._jax").hlo_module_cost_analysis(client, lowered)
     if not counted:
         return None
     launched, read = _launched(lowered)
-    # XLA's analysis prices a Rime launch's composite by the decomposition its kernel replaces, its fp32
-    # product and each epilogue stage stored apart: its bytes are its launch's (`_rime_launched`), its FLOPs
-    # its decomposition's products, which the launch runs.
-    if (apart := _rime_launched(held)) is not None:
-        moving, (_, read) = bindings.hlo_module_cost_analysis(client, apart), _launched(apart)
     flops = float(counted.get("flops", 0.0)) + launched
-    moved = float(moving.get("bytes accessed", 0.0)) + read
+    moved = float(counted.get("bytes accessed", 0.0)) + read
     return share * max(flops / peak, moved / rate)
 
 
 def _rime_launched(held: "ir.Module") -> hlo.NativeModule | None:
     """The HLO module of a lowered program's StableHLO module `held` with each Rime launch
-    (`lowered.rime_launch`) the custom call `librime_xla` lowers it to (`_RIME_KERNEL`), reading its operands
-    and writing its results, its decomposition never called; None where it makes no Rime launch. Rewritten
-    in a copy, converted by XLA's bindings as JAX converts a GPU lowering (`Lowering.hlo`: its arguments
-    apart)."""
+    (`lowered.rime_launch`) that states its work (`HARDWARE_FLOPS`, not `UNSIZED`) the custom call
+    `librime_xla` lowers it to (`_RIME_KERNEL`), stating that work, reading its operands and writing its
+    results, its decomposition never called; None where it makes none. Rewritten in a copy, converted by
+    XLA's bindings as JAX converts a GPU lowering (`Lowering.hlo`: its arguments apart)."""
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import stablehlo
     from jax.interpreters import mlir
 
     from dew.nn.kernels import lowered
 
+    stated = "mhlo.frontend_attributes"
     with held.context:
         module = ir.Module.parse(mlir.module_to_bytecode(held))
         launches: list[ir.Operation] = []
 
         def found(operation: ir.Operation) -> ir.WalkResult:
             if lowered.rime_launch(operation) is not None:
-                launches.append(operation)
+                attributes = lowered.frontend_attributes(operation)
+                if HARDWARE_FLOPS in attributes and attributes.get(UNSIZED) != "1":
+                    launches.append(operation)
             return ir.WalkResult.ADVANCE
 
         module.operation.walk(found)
@@ -2045,6 +2045,7 @@ def _rime_launched(held: "ir.Module") -> hlo.NativeModule | None:
         for launch in launches:
             call = stablehlo.CustomCallOp([value.type for value in launch.results], list(launch.operands),
                                           _RIME_KERNEL, loc=launch.location, ip=ir.InsertionPoint(launch))
+            call.operation.attributes[stated] = launch.attributes[stated]
             for composite, made in zip(launch.results, call.results, strict=True):
                 composite.replace_all_uses_with(made)
             launch.erase()

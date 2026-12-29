@@ -101,7 +101,6 @@ from dew.training.memory import (
     LiveSet,
     MemoryMiss,
     admitted_or_missed,
-    ceiling_headroom,
     climb_to,
     code_bytes,
     layer_gathers,
@@ -137,7 +136,7 @@ from dew.training.planning import (
 )
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
-from dew.training.refused import carried, keep_refusal, past_refusal
+from dew.training.refused import beyond, carried, keep_refusal, measured_whole, past_refusal
 from dew.training.rungs import (
     fingerprint,
     kept_counted,
@@ -1478,19 +1477,12 @@ class StepCompiler[L, E](Ladder[L, E]):
         refusal = kept[1]
         probes = refusal.probes
 
-        def rungs(split: int | None = None) -> set[str]:
-            return {probe.rung_key for probe in probes
-                    if split is None or probe.split == split}
-
         def report() -> tuple[bool, list[bool], int | None]:
             """This process's answer: whether its search measured every candidate a placed search could
-            reach, whether each candidate misses by more than placing frees here, and what it frees; read
-            within one agreement, so a process whose read fails ends every process's with its error."""
-            whole = (bool(probes) and bool(refusal.candidates) and not refusal.variants
-                     and not refusal.recorded_start
-                     and all(probe.fits or isinstance(probe.headroom, int) for probe in probes)
-                     and all(rungs(split) == rungs() for split in refusal.candidates))
-            room = freed() if whole else None
+            reach (`refused.measured_whole`), whether each candidate misses by more than placing frees
+            here (`refused.beyond`), and what it frees; read within one agreement, so a process whose read
+            fails ends every process's with its error."""
+            room = freed() if measured_whole(refusal) else None
             if room is None:
                 # Searched again on the placed devices: the start's compile keeps its overlap.
                 return False, [False] * len(probes), None
@@ -1499,20 +1491,10 @@ class StepCompiler[L, E](Ladder[L, E]):
             if begun is not None:
                 begun.attempt.ended()
             devices = local_devices(mesh)
+            return True, [beyond(refusal, probe, devices, room) for probe in probes], room
 
-            def beyond(probe: Probe) -> bool:
-                # Its miss read again at each allocator's ceiling, no GPU's free bytes capping a growing
-                # pool, which another process may give back by the time the state is placed
-                # (`ceiling_headroom`), by the terms its executable was admitted by (row 11712's review).
-                if probe.fits or probe.admitted is None:
-                    return False
-                margin = ceiling_headroom(devices, *probe.admitted)
-                return margin is not None and -margin - refusal.releasable(probe) > room
-
-            return True, [beyond(probe) for probe in probes], room
-
-        whole, beyond, room = agreed("a step's refusal before its state is placed", report)
-        every = from_every_process([whole, beyond])
+        whole, misses, room = agreed("a step's refusal before its state is placed", report)
+        every = from_every_process([whole, misses])
         if len({len(each[1]) for each in every}) != 1:
             return
         blocked = [any(column) for column in zip(*(each[1] for each in every), strict=True)]

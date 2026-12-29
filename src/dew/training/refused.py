@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from jax.sharding import Mesh
@@ -65,9 +65,12 @@ def _probe(value: JSON, devices: list) -> Probe:
 def past_refusal(recorded: JSON, mesh: Mesh, source: Path | None, *, unplaced: bool) -> JSON:
     """The rung a search starts from, of what its record holds (`recorded`): itself, or none where that is a
     refusal (`keep_refusal`). The refusal is raised in place of a search made before the state is placed
-    (`unplaced`), as the one that found it was, while every candidate it holds still misses on every process's
-    devices. One that may fit now, on devices with more room, is searched for afresh, as every placed search
-    is, its devices' free bytes its own."""
+    (`unplaced`), as the one that found it was, where it is the placed search's to raise
+    (`StepCompiler.refuse_unplaced`): its search measured every candidate one with more room could reach
+    (`measured_whole`), and each still misses every process's devices, read at their ceilings now,
+    by more than what its rung could free without its copies (`beyond`). A record its search left
+    short of that, or one a candidate of which may fit now, on devices with more room at the same limit, is
+    searched for afresh, as every placed search is, its devices' free bytes its own."""
     kept = record(recorded, "a rung record").get("refused") if isinstance(recorded, Mapping) else None
     if kept is None:
         return recorded
@@ -76,17 +79,45 @@ def past_refusal(recorded: JSON, mesh: Mesh, source: Path | None, *, unplaced: b
     held, devices = record(kept, "a kept refusal"), local_devices(mesh)
     probes = [_probe(each, devices) for each in listed(
         held.get("probes"), "a refusal's candidates", read=json_value, what="a list of candidates")]
-    if not all(from_every_process(all(not probe.fits for probe in probes))):
-        return None
     alone = {int(split): integer(over, "a split's bytes past its devices")
              for split, over in record(held.get("alone"), "a refusal's ruled splits").items()}
     refused = PlanRefused(
         probes, [device_memory(device) for device in devices],
         listed(held.get("candidates"), "a refusal's splits", read=integer, what="a list of splits"),
         boolean(held.get("variants"), "a refusal's variants"), alone=alone)
+    if not all(from_every_process(measured_whole(refused)
+                                  and all(beyond(refused, probe, devices, 0) for probe in probes))):
+        return None
     _log.warning("an earlier start searched this step and found no plan, from %s; each of the %d candidates "
                  "it compiled misses these devices too: compiling none again", source, len(probes))
     raise refused
+
+
+def measured_whole(refused: PlanRefused) -> bool:
+    """Whether `refused`'s search measured every candidate a search of the step on devices with more room
+    could reach: each rung it asked at every split (`PlanRefused.candidates`), none passed over, each lighter
+    form of them measured or measured to free nothing (`PlanRefused.variants`,
+    `FitSearch.unmeasured_lighter`), begun at the base rung (no record or checkpoint naming one,
+    `PlanRefused.recorded_start`), every miss's room read. A copy-free form it did not compile is bound by
+    what its copies hold (`beyond`, `PlanRefused.releasable`)."""
+    def rungs(split: int | None = None) -> set[str]:
+        return {probe.rung_key for probe in refused.probes if split is None or probe.split == split}
+
+    return (bool(refused.probes) and bool(refused.candidates) and not refused.variants
+            and not refused.recorded_start
+            and all(probe.fits or isinstance(probe.headroom, int) for probe in refused.probes)
+            and all(rungs(split) == rungs() for split in refused.candidates))
+
+
+def beyond(refused: PlanRefused, probe: Probe, devices: Sequence, room: int) -> bool:
+    """Whether `probe`, a candidate of `refused`, misses `devices` by more than `room` and what its rung
+    could free without its copies (`PlanRefused.releasable`): its miss read again at each allocator's
+    ceiling, no GPU's free bytes capping a growing pool, which another process may give back by the time the
+    step runs (`ceiling_headroom`), by the terms its executable was admitted by (row 11712's review)."""
+    if probe.fits or probe.admitted is None:
+        return False
+    margin = ceiling_headroom(devices, *probe.admitted)
+    return margin is not None and -margin - refused.releasable(probe) > room
 
 
 def carried(refused: PlanRefused, freed: int) -> dict[tuple[str, int], tuple[Probe, MemoryMiss, LiveSet]]:

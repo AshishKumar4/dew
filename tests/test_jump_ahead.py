@@ -601,20 +601,22 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     """A gated delta net and mixture-of-experts hybrid whose device holds its step whole recomputing nothing
     at four microbatches, not at two, where a remat fits at two: its plan takes the remat at two
     microbatches, whose update its roofline reads as faster, each microbatch reading every expert's weights
-    (`FitSearch.repriced`, row 16509), where the search, which reads memory alone, took four microbatches
-    recomputing nothing. Its kernels XLA's, which the pricing reads as any program, to compile in a group's
-    time."""
+    (row 16509), where the search, which reads memory alone, took four microbatches recomputing nothing. The
+    four are priced and never compiled (`FitSearch.outpaced`, row 20727: a cold start on two GPUs compiled
+    them first, 98 s, then the remat that replaced them). Its kernels XLA's, which the pricing reads as any
+    program, to compile in a group's time."""
     from dew.nn.kernels.generation import chosen
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
-                         for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
+                         for remat, split in ((None, 4), (CONTEXT, 2)))
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
         plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
     # Recomputing nothing, the step misses at two microbatches.
     assert (2, None, False) in asked, (whole4, kept2, asked)
+    assert [split for split, _, fits in asked if fits] == [2], (whole4, kept2, asked)
     # The remat its record names, by name or by its lists, recomputes something.
     remat = plan["remat"]
     lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}

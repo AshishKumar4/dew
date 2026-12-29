@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from flax import linen as nn
 
@@ -21,6 +21,7 @@ from dew.training.memory import Held, LiveProfile, LiveSet, rung_record
 
 if TYPE_CHECKING:
     from dew.objectives.base import Objective
+    from dew.training.candidate import Candidate
     from dew.training.planning import Probe
 
 
