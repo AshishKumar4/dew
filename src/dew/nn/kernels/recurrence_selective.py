@@ -194,10 +194,11 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
 
             shared, memory = P(rows, None, None), state_spec(plan)
             if carried is None:
-                # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
-                zero = jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]),
-                                 jnp.float32 if native else at_least_fp32(x.dtype))
-                entering = wide(state) if state is not None else varying_like(zero, x, dt)
+                # A zero state enters, where none is given, as the call's operands vary (`varying_like`), a
+                # checked map's rows.
+                entering = wide(state) if state is not None else varying_like(
+                    jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]),
+                              jnp.float32 if native else at_least_fp32(x.dtype)), x, dt)
                 laid, placed, entered = (() if starts is None else (starts,)), (P(rows, None),), memory
             else:
                 # A forked call's given states the walk's table, its documents' slots their rows'.
@@ -210,7 +211,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
             # Either route walks a shard of the plan's rows and channels (row 21144: the rule table's map
             # alone gathered rows the documents split and walked every row on every device).
             return channel_walk(walked if native else portably, operands, specs, (plan, memory),
-                                state if carried is None else None)
+                                state if carried is None else None, portable=not native)
 
         # Cast before _per_product varies the operands alike. Its transpose
         # then reduces every share in the walk's row dtype before narrowing.

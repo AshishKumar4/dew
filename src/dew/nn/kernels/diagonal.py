@@ -22,7 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew._coordination import interrupts_let_within
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
-from dew.mesh import MeshAxes, mesh_axes, named_partitions
+from dew.mesh import MeshAxes, mesh_axes, named_partitions, spec_axes
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import (
@@ -150,12 +150,21 @@ def on_operands_mesh[T](work: Callable[[], T], *operands) -> T:
     return interrupts_let_within(typed_mesh(mesh_anchor(*operands)), work)
 
 
-def channel_walk(walk, operands, specs, outputs, state):
+def channel_walk(walk, operands, specs, outputs, state, *, portable: bool = False):
     """Walk independent channels locally. A supplied carry is also the
     caller's result layout, including when it is a replicated scan carry.
     A fresh state has no such placement and stays with its channels.
+    Rime's walk takes every axis of the mesh manual; the `portable` math the
+    axes its specs place it on and every Explicit axis (whose placements its
+    body's types state) alone, the mesh's other Auto axes the partitioner's,
+    which splits the math as it splits the call (a portable walk mapped whole
+    gathered the rows an Auto axis no rule names split).
     """
-    out, final = manual_map(walk, specs[:len(operands)], outputs)(*operands)
+    over = None
+    if portable:
+        over = {*(axis for spec in specs for axis in spec_axes(spec)),
+                *jax.sharding.get_abstract_mesh().explicit_axes}
+    out, final = manual_map(walk, specs[:len(operands)], outputs, over=over)(*operands)
     return out, final if state is None else placed_like(final, state)
 
 
@@ -223,7 +232,8 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
             specs = (plan, plan, memory, P(plan[0], None))
             # Either route walks a shard of the plan's rows and channels, the portable math's chunks cut from
             # its own channels (row 21142: cut from every channel, its heads split unevenly over the devices).
-            return channel_walk(walked if native else portably, operands, specs, (plan, memory), state)
+            return channel_walk(walked if native else portably, operands, specs, (plan, memory), state,
+                                portable=not native)
 
         # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
         chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts, spec=plan))

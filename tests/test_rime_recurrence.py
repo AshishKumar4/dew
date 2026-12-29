@@ -1007,8 +1007,9 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(wkv4="xla"):
         closed = jax.make_jaxpr(wkv4)(*operands)
     scans = [eqn for eqn in equations(closed.jaxpr) if eqn.primitive.name == "scan"]
-    carried = {jax.typeof(var).shape[0] for eqn in scans
-               for var in eqn.invars[eqn.params["num_consts"]:][:eqn.params["num_carry"]]}
+    carried = {aval.shape[0] for eqn in scans
+               for aval in eqn.params["jaxpr"].in_avals[eqn.params["num_consts"]:][:eqn.params["num_carry"]]
+               if isinstance(aval, jax.core.ShapedArray)}
     assert scans and carried == {rows // 2}, carried
 
 
@@ -1038,12 +1039,45 @@ def test_the_portable_diagonal_walk_cuts_its_chunks_from_each_devices_channels()
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("split", ["documents", "inputs"])
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan"])
+def test_a_portable_channel_walk_leaves_an_auto_axis_rows_to_the_partitioner(kind):
+    """A channel walk on the portable route, jitted with its tokens' rows split over an Auto `dp` axis no rule
+    names on two compile-only H100s: the walk maps only the axes its plan or an Explicit axis places it on,
+    none here, so the partitioner splits the walk as it splits the call and no device gathers the rows to walk
+    them all (the review of row 21146: mapped over every axis, it walked every row on every device)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("dp",), axis_types=(AxisType.Auto,))
+    rows, length, width = 4, 64, 256
+    split, whole = NamedSharding(mesh, P("dp")), NamedSharding(mesh, P())
+    tokens = jax.ShapeDtypeStruct((rows, length, width), jnp.float32)
+    if kind == "wkv4":
+        rates = jax.ShapeDtypeStruct((width,), jnp.float32)
+        walk, operands, placements = wkv4, (rates, rates, tokens, tokens), (whole, whole, split, split)
+    else:
+        walk, operands, placements = diagonal_scan, (tokens, tokens), (split, split)
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: "xla"}):
+        compiled = jax.jit(walk, in_shardings=placements, out_shardings=(split, split)).lower(
+            *operands).compile()
+    gathered = [op for op in hlo_instructions(compiled).values() if collective(op.op) == "all-gather"
+                and any(shape[:2] == (rows, length) for shape in op.shapes)]
+    assert not gathered, gathered
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("split", ["documents", "inputs", "B off any mesh"])
 def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(split):
     """Mamba's selective walk over two compile-only H100s whose Explicit `parts` axis splits only its packed
-    documents', or only its inputs', rows: the walk's one plan (`recurrence_selective._plan`) maps each
-    device's rows on Rime's walk, and both routes type their forward's and jvp's results alike (row 21144:
-    the rule table's map alone gathered the split rows and walked every row on every device)."""
+    documents', only its inputs', or, called off any mesh, only B's rows: the walk's one plan, on its
+    operands' own mesh (`recurrence_selective._named`), maps each device's rows on Rime's walk, and both
+    routes type their forward's and jvp's results alike (row 21144: the rule table's map alone gathered the
+    split rows and walked every row on every device)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
     from dew.mesh import spec_partitions
@@ -1058,8 +1092,10 @@ def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(spli
     rows, length, channels, states = 4, 64, 256, 16
     starts = placed(rows, length, split=split == "documents", dtype=jnp.bool_)
     operands = (placed(rows, length, channels, split=split == "inputs"), placed(rows, length, channels),
-                placed(channels, states, dtype=jnp.float32), placed(rows, length, states),
-                placed(rows, length, states), placed(channels, dtype=jnp.float32))
+                placed(channels, states, dtype=jnp.float32),
+                placed(rows, length, states, split=split[0] == "B"), placed(rows, length, states),
+                placed(channels, dtype=jnp.float32))
+    ambient = jax.set_mesh(mesh) if split[0] != "B" else contextlib.nullcontext()
 
     def walk(starts, *operands):
         return recurrence_selective.selective_scan(*operands, None, starts, portable=portable)
@@ -1067,13 +1103,13 @@ def test_the_selective_walk_runs_the_rows_its_operands_split_on_each_device(spli
     tangent = _paired_tangent(walk, len(operands))
 
     def typed(route: str) -> list[tuple]:
-        with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(selective_scan=route):
+        with ambient, generation.assumed("sm90"), generation.chosen(selective_scan=route):
             infos = jax.tree.leaves([jax.jit(walk).trace(starts, *operands).out_info,
                                      jax.jit(tangent).trace(starts, *operands, *operands).out_info])
         return [spec_partitions(info.sharding.spec, len(info.shape)) for info in infos]
 
     assert typed("rime") == typed("xla")
-    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(selective_scan="rime"):
+    with ambient, generation.assumed("sm90"), generation.chosen(selective_scan="rime"):
         lowered = jax.jit(walk).trace(starts, *operands).lower()
     call, = [each for each in kernel_calls(lowered) if each.kind == "rime" and each.name == "selective_scan"]
     assert call.operands[0] == (rows // 2, length, channels), call.operands

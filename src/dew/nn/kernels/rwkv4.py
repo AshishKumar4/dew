@@ -123,8 +123,9 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         plan = channel_plan(key, value, *named)
 
         def run(kernel, time_decay, time_first, key, value, state, starts):
-            return _walked(_walk if kernel == 'rime' else _portable_walk, plan, time_decay, time_first, key,
-                           value, state, starts)
+            native = kernel == 'rime'
+            return _walked(_walk if native else _portable_walk, plan, time_decay, time_first, key, value,
+                           state, starts, portable=not native)
 
         case = channel_case(key, value, *given, starts=starts, wkv4=True, spec=plan)
         chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
@@ -143,7 +144,7 @@ def _named(time_decay, time_first, key, value, state, starts) -> list:
             *(() if starts is None else ((starts, along[:2]),))]
 
 
-def _walked(walker, plan: P, time_decay, time_first, key, value, state, starts):
+def _walked(walker, plan: P, time_decay, time_first, key, value, state, starts, *, portable: bool):
     """`walker` over each shard of `plan`'s rows and channels (`channel_walk`), its decay, bonus and entering
     carry in the working dtype (`_parameters`): the one boundary where the operands are placed and a given
     carry's final placed back as it was given, its body reading local operands alone (row 21146)."""
@@ -151,7 +152,7 @@ def _walked(walker, plan: P, time_decay, time_first, key, value, state, starts):
     channel = P(plan[2])
     operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
     specs = (plan, plan, channel, channel, plan, P(plan[0], None))
-    return channel_walk(walker, operands, specs, (plan, plan), state)
+    return channel_walk(walker, operands, specs, (plan, plan), state, portable=portable)
 
 
 def _portable_walk(key, value, decay, bonus, state, *given):
@@ -170,6 +171,6 @@ def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
 
     def walked():
         return _walked(_portable_walk, channel_plan(key, value, *named), time_decay, time_first, key, value,
-                       state, starts)
+                       state, starts, portable=True)
 
     return on_operands_mesh(walked, *(operand for operand, _ in named))
