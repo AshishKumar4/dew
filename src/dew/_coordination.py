@@ -829,10 +829,18 @@ def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
     return lambda: atexit.unregister(finish)
 
 
+def _in_each_forked_child(handler: Callable[[], None]) -> None:
+    """`handler` run in each child this process forks, where processes fork: Windows' `os` registers nothing
+    at fork, and a process there, which forks none, imports this module as any other does (Dew's kernels and
+    its programs among its importers)."""
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=handler)
+
+
 _WORKING: dict[Callable[[], None], threading.Thread] = {}
 """What waits for each thread whose work the program's end waits for (`begun_behind`), beside the thread, in
 the order begun."""
-os.register_at_fork(after_in_child=_WORKING.clear)  # A child has none of its parent's threads.
+_in_each_forked_child(_WORKING.clear)  # A child has none of its parent's threads.
 
 
 def _wait_for_work() -> None:
@@ -1225,7 +1233,7 @@ def _begin_anew() -> None:
     _BEGINNING = threading.Lock()
 
 
-os.register_at_fork(after_in_child=_begin_anew)
+_in_each_forked_child(_begin_anew)
 
 
 def work_finished() -> None:
