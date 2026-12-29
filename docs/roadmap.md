@@ -22,7 +22,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 5284, 5285]
-- Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
+- Inference through the templates. [3424, 2031, 3602, 4044, 4045, 21130, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 20983, 21017, 21087]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
@@ -32,7 +32,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
-- P2 findings. [17163, 17164, 21106]
+- P2 findings. [17163, 17164, 21106, 21124]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
 
@@ -90,6 +90,5 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Final post18 native wheels and Python correction. [19945]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
-- P1 findings. [21107]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]

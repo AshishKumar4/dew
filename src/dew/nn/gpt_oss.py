@@ -41,7 +41,7 @@ from dew.nn.moe import (
 )
 from dew.nn.numerics import projection_role
 from dew.nn.precision import exact_float32, float32_dot_general, widened
-from dew.nn.residuals import Residual
+from dew.nn.residuals import Residual, gate_up_apart
 from dew.nn.sharding import declared
 
 FUSED_EXPERT_AXES: Mapping[str, LogicalAxes] = {
@@ -79,9 +79,15 @@ class GptOssProjection:
             tokens, gate_up, sizes, self.dtype, self.implementation, self.precision, bias=gate_bias,
             tensor_scale=gate_scale, weight_axes=FUSED_EXPERT_AXES['gate_up_proj']))
         # The dense MLP's residual names, the interleaved gate and up one product as a packed MLP's
-        # (mlp.py), so one remat policy covers every MLP (residuals.RESIDUALS).
-        projected = checkpoint_name(checkpoint_name(projected, Residual.GATE_PROJ), Residual.UP_PROJ)
-        gate, up = swiglu_clamped(projected[..., ::2], projected[..., 1::2], 7.0)
+        # (mlp.py), so one remat policy covers every MLP (residuals.RESIDUALS); its halves each under its
+        # own where the rung places them apart (`gate_up_apart`).
+        if gate_up_apart():
+            gate = checkpoint_name(projected[..., ::2], Residual.GATE_PROJ)
+            up = checkpoint_name(projected[..., 1::2], Residual.UP_PROJ)
+        else:
+            projected = checkpoint_name(checkpoint_name(projected, Residual.GATE_PROJ), Residual.UP_PROJ)
+            gate, up = projected[..., ::2], projected[..., 1::2]
+        gate, up = swiglu_clamped(gate, up, 7.0)
         activated = named_gated_product((up + 1) * quick_gelu(gate))
         output = jnp.asarray(expert_projection(
             activated, down, sizes, self.dtype, self.implementation, self.precision, bias=down_bias,

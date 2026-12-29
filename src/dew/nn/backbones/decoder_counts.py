@@ -15,13 +15,7 @@ from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projectio
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
-from ..pass_rules import (
-    ResidualReads,
-    residual_reads,
-    transition_bottleneck,
-    write_controlled_layers,
-    write_gate_rank,
-)
+from ..pass_rules import ResidualReads, residual_reads, transition_bottleneck, write_gate_rank, write_sites
 from ..protocols import ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
@@ -49,12 +43,13 @@ def trained_flops(decoder: CausalTransformer, lengths) -> float:
 
 
 def read_flops(model, lengths, evaluations: int, features: int | None = None, *, trained=False,
-               streams: int = 1) -> float:
+               streams: int = 1, token_time: bool = False) -> float:
     """`evaluations` later evaluations' residual reads (`pass_rules.ResidualReads`) of a looped `model` (a
     decoder, a DiT, a U-Net's middle stage): each layer's scores of its sources against its query, a
     `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
     (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Each of the block's
-    `streams` residual streams reads alike (`block_streams`). Zero for any other loop."""
+    `streams` residual streams reads alike (`block_streams`); a write controller's tables a token's own
+    time apart (`token_time`, a packed refinement's) at every row. Zero for any other loop."""
     loop, reads = model.loop, residual_reads(model.loop)
     if reads is None or evaluations < 1:
         return 0.0
@@ -80,11 +75,14 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
                   + 2 * projection_flops(lengths, bottleneck, width))
     write_flops = 0.0
     if reads.write_control:
-        for _, heads, head_dim in write_controlled_layers(model, span):
-            gate_r = write_gate_rank(heads, head_dim)
-            total_dim = heads * head_dim
-            write_flops += (projection_flops(lengths, 3 * heads, heads + gate_r)
-                            + 2 * projection_flops(lengths, total_dim, gate_r))
+        # Each site's controller contracts its knots' tables a token apart: a pass's or a scalar time's one
+        # mixture of them, a token's own time every row of them (`weighed_rows`).
+        knots = reads.read_at.rows if token_time else 1
+        for site in write_sites(model, span):
+            gate_r = write_gate_rank(site.heads, site.width)
+            total_dim = site.heads * site.width
+            write_flops += knots * (projection_flops(lengths, 3 * site.heads, site.heads + gate_r)
+                                    + 2 * projection_flops(lengths, total_dim, gate_r))
     return evaluations * (streams * flops + write_flops)
 
 
@@ -129,13 +127,13 @@ def stack_exits(decoder: CausalTransformer) -> int:
     return 1 + int(loop.exit_gate) + loop.exiting_passes * (1 + int(gates_block))
 
 
-def refined_flops(decoder: CausalTransformer, lengths) -> float:
+def refined_flops(decoder: CausalTransformer, lengths, *, token_time: bool = False) -> float:
     """One later evaluation of a residual-read loop's block (`CausalTransformer.refined`): its layers' work
-    and their reads', the prelude and the coda none of it."""
+    and their reads', the prelude and the coda none of it, its time a token's own where `token_time`."""
     assert decoder.loop is not None
     first, end = decoder.loop.span(decoder.num_layers)
     return (sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end])
-            + read_flops(decoder, lengths, 1, streams=block_streams(decoder))
+            + read_flops(decoder, lengths, 1, streams=block_streams(decoder), token_time=token_time)
             + _router_changes(decoder, lengths) + differential_flops(decoder, lengths))
 
 
@@ -173,8 +171,8 @@ def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = F
     if loop is None or reads is None or not reads.differential_attention:
         return 0.0
     count = 0.0
-    for index in range(*loop.span(decoder.num_layers)):
-        if isinstance(mixer := decoder.mixer_of(index), ReadsReference):
+    for mixer in decoder.mixers_in(loop.span(decoder.num_layers)):
+        if isinstance(mixer, ReadsReference):
             count += (mixer.reference_flops(lengths, trained=trained)
                       + projection_flops(lengths, decoder.emb_features, mixer.reference_heads))
     return count

@@ -518,14 +518,15 @@ def _token(values: dict[jcore.Var, Value], var: jcore.Var | jcore.Literal) -> Va
 
 
 def saved(modules: Sequence[nn.Module]) -> frozenset[str] | None:
-    """The names `modules`' remat keeps where each that remats keeps what its lists say alone
-    (`RematPolicy.listed`), None where none does or one keeps by another rule (a recompute list, a spanned
-    run's reverse keeping more)."""
+    """The names `modules`' remat keeps, on the device or offloaded to the host, where each that remats keeps
+    what its lists say alone (`RematPolicy.listed`), None where none does or one keeps by another rule (a
+    recompute list, a spanned run's reverse keeping more). A name a rung offloads is kept already, so a fit's
+    walk offers it no second place (`FitSearch.kept`): a policy saves a name or offloads it, not both."""
     policies = [module.remat for module in modules
                 if isinstance(module, Rematted) and module.remat is not None]
     if not policies or not all(isinstance(each, RematPolicy) and each.listed for each in policies):
         return None
-    return frozenset(name for each in policies for name in each.save)
+    return frozenset(name for each in policies for name in (*each.save, *each.offload))
 
 
 def saving(modules: Sequence[nn.Module], names: Sequence[str]) -> tuple[nn.Module, ...]:

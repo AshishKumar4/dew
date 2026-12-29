@@ -13,6 +13,7 @@ addressing.
 import dataclasses
 import functools
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import jax
@@ -106,8 +107,8 @@ def test_a_multimodal_run_whose_search_climbed_its_decoder_resumes_and_at_no_oth
     from affine_run import Replaying
     from test_plan import LIMIT, free
 
+    from dew._computing import computing_differences
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.registry import computing_differences
 
     loaded, inputs = source
     rows = 2 * jax.device_count()
@@ -138,6 +139,49 @@ def test_a_multimodal_run_whose_search_climbed_its_decoder_resumes_and_at_no_oth
         held = ModelConfig.from_model(model)
         for ours, theirs in ((saved.arguments, held.arguments), (saved.field_records, held.field_records)):
             assert computing_differences(held.member, ours, theirs).keys() == differing
+
+
+_MADE: list[str] = []
+"""Each default of `_Labelled` made (`_made_labels`)."""
+
+
+def _made_labels() -> dict[str, str]:
+    """`_Labelled.labels`' default, its making counted."""
+    _MADE.append("labels")
+    return {}
+
+
+class _Named[V](dict[str, V]):
+    """A mapping class generic in its entries alone, its keys its base's."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Labelled:
+    """A model's settings holding mappings its fields declare as data, by a generic, a bare class, a union
+    with one or a class of its own generic in its entries alone, one whose default `_MADE` counts, and a field
+    marked with an array (a dataclass field's metadata holds any value)."""
+
+    labels: Mapping[str, str] = dataclasses.field(default_factory=_made_labels)
+    names: dict = dataclasses.field(default_factory=dict)
+    tags: dict | str = ""
+    widths: _Named[int] = dataclasses.field(default_factory=_Named)
+    width: int = dataclasses.field(default=2, metadata={"coordinates": np.array([0, 1])})
+
+
+def test_two_models_compare_a_mapping_their_field_declares_data_as_data_and_make_no_default():
+    """Two models' fields compare as their fields declare them (`registry.record_read`): a mapping a field
+    declares as data, naming a class as a label may (`{"class": "positive"}`), is that data, compared whole
+    and never imported as a class (row 21109), and no field's default is made to compare them (row 21111)."""
+    from dew._computing import computing_differences
+
+    _MADE.clear()
+    ours = {"labels": {"class": "positive"}, "names": {"class": "positive"}, "tags": {"class": "positive"},
+            "widths": {"width": 4}, "width": 2}
+    assert computing_differences(_Labelled, ours, dict(ours)) == {}
+    for name in ("labels", "names", "tags"):
+        assert computing_differences(_Labelled, ours, {**ours, name: {"class": "negative"}}).keys() == {name}
+    assert computing_differences(_Labelled, ours, {**ours, "widths": {"width": 8}}).keys() == {"widths"}
+    assert _MADE == []
 
 
 def _logits(model):

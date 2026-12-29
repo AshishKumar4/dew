@@ -25,7 +25,7 @@ block, and that is where a linear-attention mixer goes.
 import dataclasses
 import functools
 import math
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import ClassVar, Literal, Self
 
 import jax
@@ -1111,11 +1111,17 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def mixer_of(self, index: int) -> nn.Module:
         """Layer `index`'s mixer, unbound, as its kind builds it over the layer's context."""
+        return self.mixers_in((index, index + 1))[0]
+
+    def mixers_in(self, span: tuple[int, int]) -> tuple[nn.Module, ...]:
+        """Each of `span`'s layers' mixers, unbound, as their kinds build them over their contexts, the layer
+        plan resolved once (`pass_rules.LayerMixers`)."""
         types = self.per_layer_types
-        spec = self.layer_specs(types, self.layer_kinds(types), self.layer_mixer)[index]
-        context = self.mixer_context(spec.kind, spec.layer_type, spec.kv_shared, spec.dex,
-                                     self._dex_start(index), spec.routed, spec.pass_selection)
-        return (spec.kind.mixer or self.layer_mixer).build(context)(parent=None)
+        specs = self.layer_specs(types, self.layer_kinds(types), self.layer_mixer)
+        return tuple((spec.kind.mixer or self.layer_mixer).build(self.mixer_context(
+            spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed,
+            spec.pass_selection))(parent=None) for index, spec in zip(range(*span), specs[slice(*span)],
+                                                                       strict=True))
 
     def scanned_like(self, index: int, key: Hashable) -> Hashable:
         """What layer `index`, of spec and stored structure `key`, runs and draws as under a scan (its entry
@@ -1368,6 +1374,12 @@ class CausalTransformer(LinearProducts):
     def reach_drafter(self, tokens, dtype):
         """Create the block drafter's parameters, which no forward pass reaches (`decoder_drafts.reach`)."""
         return decoder_drafts.reach(self, tokens, dtype)
+
+    @nn.nowrap
+    def served_tables(self) -> Callable[[Mapping], dict] | None:
+        """What a server derives once a snapshot of its weights for its drafts (`DerivesServedTables`,
+        `decoder_drafts.served_tables`)."""
+        return decoder_drafts.served_tables(self)
 
     def draft_context(self, prediction_inputs: Mapping) -> jax.Array:
         """The block drafter's context `[B, S, targets * D]` from `prediction_inputs`
@@ -1691,10 +1703,10 @@ class CausalTransformer(LinearProducts):
                        attention_metadata=attention_metadata, per_layer_input=ple)
 
     @nn.nowrap
-    def refined_flops(self, lengths) -> float:
-        """One `refined` query's work: the block's layers' and their reads'
-        (`decoder_counts.refined_flops`)."""
-        return decoder_counts.refined_flops(self, lengths)
+    def refined_flops(self, lengths, *, token_time: bool = False) -> float:
+        """One `refined` query's work: the block's layers' and their reads' (`decoder_counts.refined_flops`),
+        its time a token's own where `token_time` (a packed example's `tau`)."""
+        return decoder_counts.refined_flops(self, lengths, token_time=token_time)
 
     def exit_states(self, x):
         """The stack's residual `x` as it leaves for the head and the exit gate: hyper-connections' streams
