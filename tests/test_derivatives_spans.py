@@ -821,7 +821,8 @@ def test_a_kept_program_holds_until_the_memory_moves_a_choice_it_made():
     # Values wider than the queries and keys: a call Rime's launches decline, so its route asks what fits.
     narrow, wide = (jax.ShapeDtypeStruct((1, 64, 2, 64), dtype) for dtype in (jnp.bfloat16, jnp.float32))
     with _facts.recording() as reads, holding(2**36):
-        jax.eval_shape(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=True), narrow, narrow, wide)
+        jax.eval_shape(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=True),
+                       narrow, narrow, wide)
     facts = json.loads(json.dumps(restarts.facts_told(reads, (0,))))
     moved = []
     for memory in (2**38, 2**33, 2**10):
