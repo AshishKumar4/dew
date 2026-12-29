@@ -29,7 +29,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import jax
 import numpy as np
 
-from dew._coordination import Produced, begun_behind, interrupts_held
+from dew._coordination import Produced, begun_behind
+from dew._interrupts import interrupts_held
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,

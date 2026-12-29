@@ -34,7 +34,7 @@ import math
 import socket
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -44,11 +44,13 @@ import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 
-from dew._coordination import agreed, agreed_reads, agreed_same
+from dew._coordination import agreed, agreed_reads, agreed_same, producing, spanned, together, within
+from dew._interrupts import interrupts_held, interrupts_held_but, interrupts_let
 from dew._records import JSON, finite, record as section
+from dew._waits import Notice, condition_told, condition_waited, futures_waited
 from dew.batch import Variables, thaw, token_id
 from dew.collective import reading_home
-from dew.nn.inputs import key_seed, request_key
+from dew.nn.inputs import key_seed, mesh_of, request_key
 from dew.nn.progress import Progress, progressed
 from dew.sampling.decoding import EndOfSequence, StopStrings
 from dew.sampling.text import Generation, Sampling
@@ -455,9 +457,9 @@ class NativeRolloutServer:
         self._build: Callable[[Variables, int], Server] | None = None
         self._sampling = server.sampling
         self._failure: BaseException | None = None
-        self._woken = threading.Event()
-        """Set by a pooled server's submissions and by the futures a round waits on (`waited`)."""
-        self._served(server, version)
+        self._woken = Notice()
+        """Set by a pooled server's submissions and by the futures it waits on (`waited`)."""
+        self._served(self._checked(server, version), version)
         self._loading = threading.Lock()
         self._futures = threading.Lock()
         self._outstanding: dict[Future[Draw], Ticket | None] = {}
@@ -474,15 +476,16 @@ class NativeRolloutServer:
         the run draws its weights. Its version before then is -1, behind every update."""
         server = cls.__new__(cls)
         server._build, server._sampling, server._server, server._engine = build, sampling, None, None
-        server._version, server._failure, server._woken = -1, None, threading.Event()
+        server._version, server._failure, server._woken = -1, None, Notice()
         server._loading, server._futures = threading.Lock(), threading.Lock()
         server._outstanding, server._reported = {}, {}
         server._closed, server._started = False, False
         return server
 
-    def _served(self, server: Server, version: int) -> None:
-        """Serve `server`, its weights at `version`, refused where its draws would end on a criterion no
-        draw's policy names or would draw a model that reads the run's progress at the run's end."""
+    @staticmethod
+    def _checked(server: Server, version: int) -> Server:
+        """`server`, its weights at `version`, refused where its draws would end on a criterion no draw's
+        policy names or would draw a model that reads the run's progress at the run's end."""
         ending, sampling = server.programs.stopping.ending, server.sampling
         eos = [criterion for criterion in ending if isinstance(criterion, EndOfSequence)]
         strings = [criterion for criterion in ending if isinstance(criterion, StopStrings)]
@@ -500,6 +503,10 @@ class NativeRolloutServer:
                              "(`load`), and this server draws at the run's end; build it from the task at "
                              "the version's progress (LMObjective.policy(..., Progress(version)), "
                              "Server.from_task)")
+        return server
+
+    def _served(self, server: Server, version: int) -> None:
+        """Serve `server` (`_checked`), its weights at `version`."""
         self._version = version
         # A server whose mesh spans several processes is stepped by every one of them together, on the
         # run's own thread (`waited`); one of one process by an engine's thread.
@@ -540,104 +547,125 @@ class NativeRolloutServer:
         request = request_key(key)
         ids, budget = _prompt(prompt), _budget(max_new_tokens)
         future: Future[Draw] = Future()
-        with self._futures:
-            if self._server is None:
-                raise RuntimeError("a deferred rollout server draws once its first version is loaded")
-            failure = self._failure if self._engine is None else self._engine.failure
-            if failure is not None:
-                raise RuntimeError("the rollout server stopped") from failure
-            if self._closed:
-                raise RuntimeError("the rollout server is closed")
-            if self._engine is not None and not self._started:
-                self._engine.start()
-                self._started = True
-            self._outstanding[future] = None
-            server = self._server
-        try:
-            with self._loading:
-                ticket = server.submit(np.asarray(ids, np.int32), budget, key=request,
-                                       loop_passes=loop_passes)
-                with self._futures:
-                    self._reported[ticket] = self._version
-                    if future in self._outstanding:
-                        self._outstanding[future] = ticket
-        except BaseException:
-            self._claimed(future)
-            raise
-
-        def resolve(done: Future[Generation[np.ndarray]]) -> None:
+        # Held from the draw's entry among those outstanding until what settles it is in place: an interrupt
+        # past its ticket's queueing left a draw no callback would settle.
+        with interrupts_held():
             with self._futures:
-                version = self._reported.pop(ticket)
-            if not self._claimed(future):  # settled by `close`, or cancelled
-                return
+                if self._server is None:
+                    raise RuntimeError("a deferred rollout server draws once its first version is loaded")
+                failure = self._failure if self._engine is None else self._engine.failure
+                if failure is not None:
+                    raise RuntimeError("the rollout server stopped") from failure
+                if self._closed:
+                    raise RuntimeError("the rollout server is closed")
+                if self._engine is not None and not self._started:
+                    self._engine.start()
+                    self._started = True
+                self._outstanding[future] = None
+                server = self._server
             try:
-                draw = Draw.generated(ids, done.result(), 0, version, loop_passes).checked(self.sampling)
-            except BaseException as failure:
-                # The generation's own failure, or a draw that fails its checks, such as non-finite
-                # likelihoods: the claimed future takes it, since a done-callback's error reaches no one.
-                settled(future, failure)
-                return
-            settled(future, draw)
+                with self._loading:
+                    ticket = server.submit(np.asarray(ids, np.int32), budget, key=request,
+                                           loop_passes=loop_passes)
+                    with self._futures:
+                        self._reported[ticket] = self._version
+                        if future in self._outstanding:
+                            self._outstanding[future] = ticket
+            except BaseException:
+                self._claimed(future)
+                raise
 
-        def withdrawn(done: Future[Draw]) -> None:
-            # Cancelled by its caller (a rollout its scheduler cancelled, `PromptSource.cancel`): this owner
-            # of the future tells its waiters (`concurrent.futures.wait` counts a cancelled future done once
-            # told), and withdraws its request from the server, which no later step settles here.
-            if done.cancelled() and self._claimed(done):
-                done.set_running_or_notify_cancel()
-                server.cancel(ticket)
+            @interrupts_held()
+            def resolve(done: Future[Generation[np.ndarray]]) -> None:
+                with self._futures:
+                    version = self._reported.pop(ticket)
+                if not self._claimed(future):  # settled by `close`, or cancelled
+                    return
+                try:
+                    draw = Draw.generated(ids, done.result(), 0, version, loop_passes).checked(self.sampling)
+                except BaseException as failure:
+                    # The generation's own failure, or a draw that fails its checks, such as non-finite
+                    # likelihoods: the claimed future takes it, since a done-callback's error reaches no one.
+                    settled(future, failure)
+                    return
+                settled(future, draw)
 
-        ticket.add_done_callback(resolve)
-        future.add_done_callback(withdrawn)
+            @interrupts_held()
+            def withdrawn(done: Future[Draw]) -> None:
+                # Cancelled by its caller (a rollout its scheduler cancelled, `PromptSource.cancel`): this
+                # owner of the future tells its waiters (`concurrent.futures.wait` counts a cancelled future
+                # done once told), and withdraws its request from the server, which no later step settles
+                # here.
+                if done.cancelled() and self._claimed(done):
+                    done.set_running_or_notify_cancel()
+                    server.cancel(ticket)
+
+            ticket.add_done_callback(resolve)
+            future.add_done_callback(withdrawn)
         return future
 
     def _claimed(self, future: Future[Draw]) -> bool:
         """Whether this call takes `future` from the outstanding draws. The one
         caller that takes it completes it, and the rest leave it."""
-        with self._futures:
+        with interrupts_held(), self._futures:
             if future not in self._outstanding:
                 return False
             del self._outstanding[future]
             return True
 
     def drawing_version(self, draw: Future[Draw]) -> int | None:
-        with self._futures:
+        with interrupts_held(), self._futures:
             ticket = self._outstanding.get(draw)
             return None if ticket is None or ticket.first is None else self._reported.get(ticket)
 
     def load(self, variables: Variables, version: int) -> None:
-        if self._server is None:
-            assert self._build is not None, "a server is given or deferred"
-            # A copy of its own, as every later load copies its weights (`Server.reload`): the trainer
-            # donates the arrays it hands over to its next update.
-            owned = jax.tree.map(lambda leaf: jnp.array(leaf, copy=True), thaw(variables))
-            with self._futures:
-                if self._closed:
-                    raise RuntimeError("the rollout server is closed")
-                # Another thread's load may have built the server by now, which takes this one's weights next.
-                if self._server is None:
-                    self._served(self._build(owned, version), version)
+        if (build := self._build) is not None and self._server is None:
+            def made() -> Server:
+                # A copy of its own, as every later load copies its weights (`Server.reload`): the trainer
+                # donates the arrays it hands over to its next update.
+                owned = jax.tree.map(lambda leaf: jnp.array(leaf, copy=True), thaw(variables))
+                return self._checked(build(owned, version), version)
+
+            def built() -> bool:
+                with interrupts_held_but() as let, self._futures:
+                    if self._closed:
+                        raise RuntimeError("the rollout server is closed")
+                    # Another thread's load may have built the server by now, which takes these weights next.
+                    if self._server is not None:
+                        return False
+                    # Built on every process before any takes its own: one whose build failed past the last
+                    # vote in it would build again at the next load, beside a peer that reloads. `let` lets an
+                    # interrupt in where one process builds alone, and none in a pool's shared hold.
+                    self._served(agreed("a rollout server's first build", lambda: let(made)), version)
+                    return True
+
+            # The processes its weights lie on build it together, so each holds one or none does.
+            with within(spanned(mesh_of(variables))):
+                if together("a rollout server's first load", built):
                     return
         server, engine = self._server, self._engine
+        assert server is not None
         # A version is the updates the run committed (`Snapshot.updates`), which a model that reads the
         # run's progress draws at (`Server.reload`).
         at = Progress(jnp.asarray(version, jnp.int32))
         progress = at if progressed(server.model, at) else None
 
+        def named() -> None:
+            self._version = version
+            # Between two steps, the last one's draws read and every seated row to prefill again: a request
+            # that has drawn nothing is drawn from these weights whole.
+            with self._futures:
+                self._reported.update({ticket: version for ticket in self._reported if ticket.first is None})
+
         def loading() -> None:
-            with self._loading:
-                server.reload(thaw(variables), progress)
-                self._version = version
-                # Between two steps, the last one's draws read and every seated row to prefill again: a
-                # request that has drawn nothing is drawn from these weights whole.
-                with self._futures:
-                    self._reported.update({ticket: version for ticket in self._reported
-                                           if ticket.first is None})
+            with interrupts_held_but() as let, self._loading:
+                let(lambda: server.reload(thaw(variables), progress, then=named))
 
         if engine is None:
             # A pooled server reloads on the run's thread, between the steps it takes there (`waited`), at
-            # the same point of the run on every process.
-            loading()
+            # the same point of the run on every process, as one operation of theirs.
+            with within(server.programs.processes):
+                together("a rollout server's load", loading)
         else:
             engine.reload(loading)
 
@@ -650,61 +678,74 @@ class NativeRolloutServer:
         for its own futures' work beside the server (a reward scored, an environment stepped) to finish one
         or to submit a draw. The steps run where the run's other programs run, in the same order on every
         process: a thread of their own would enter the mesh's collectives in another order on each, and
-        its agreements interleave with the run's (ledger 4279). A step that fails on any process stops the
-        server on every one, each step's outcome agreed before the next round (`agreed`), every request it
-        holds settled with the failure (`Server.fail`)."""
+        its agreements interleave with the run's (ledger 4279). The rounds are one operation of the server's
+        processes (`together`), each step's outcome agreed before the next (`agreed`): a step that fails on
+        any, or an interrupt one takes in its own part of a round, as it waits or as they end, stops the
+        server on every one, each request it holds and the draw it is for settled with the failure
+        (`Server.fail`)."""
         server = self._server
         if server is None or not server.pooled:
-            while live := pending():
-                wait(live, return_when=FIRST_COMPLETED)
+            futures_waited(pending)
             return
         watched: set[Future] = set()
 
-        def word() -> dict[str, JSON]:
+        def waiting() -> Sequence[Future]:
             live = pending()
             for future in live:
                 if future not in watched:
                     watched.add(future)
                     future.add_done_callback(lambda _: self._woken.set())
-            return {"busy": server.busy, "waits": bool(live)}
+            return live
 
-        while True:
-            # Cleared before the round reads its futures and its server, so a draw finished or submitted
-            # after the read wakes the wait below.
-            self._woken.clear()
-            held, said = agreed_reads("rollout round", (word() for _ in range(1)), lambda held: held)
-            words = [each for each in said if isinstance(each, dict)]
-            assert held is not None and len(words) == len(said), "a round's word is read on every process"
-            if not any(each["waits"] for each in words):
-                return
-            if any(each["busy"] for each in words):
-                # Its outcome agreed before any process reads the next round: a step that fails on one
-                # process fails on every one (`agreed`'s PeerFailure), each failing its own server.
-                def stepped() -> None:
-                    server.step()
-                    server.wait_for_reads()
+        def word() -> dict[str, JSON]:
+            return {"busy": server.busy, "waits": bool(waiting())}
 
-                try:
+        def stepped() -> None:
+            server.step()
+            server.wait_for_reads()
+
+        def rounds() -> None:
+            while True:
+                # Cleared before the round reads its futures and its server, so a draw finished or submitted
+                # after the read wakes the wait below.
+                self._woken.clear()
+                held, said = agreed_reads("rollout round", (let(word) for _ in range(1)), lambda held: held)
+                words = [each for each in said if isinstance(each, dict)]
+                assert held is not None and len(words) == len(said), "a round's word is read on every process"
+                if not any(each["waits"] for each in words):
+                    return
+                if any(each["busy"] for each in words):
+                    # Its outcome agreed before any process reads the next round: a step that fails on one
+                    # process fails on every one (`agreed`).
                     agreed("rollout step", stepped)
-                except BaseException as failure:
-                    self._failure = failure
-                    server.fail(failure)
-                    raise
-            elif held["waits"]:
-                self._woken.wait()
+                elif held["waits"]:
+                    self._woken.wait()
+
+        with interrupts_held_but() as let, within(server.programs.processes):
+            try:
+                together("rollout rounds", rounds)
+            except BaseException as failure:
+                self._failure = failure
+                server.fail(failure)
+                raise
 
     def close(self) -> None:
         """Stop after the step in progress; every draw still outstanding fails."""
-        with self._futures:
-            self._closed = True
-        if self._engine is not None:
-            self._engine.stop()
-        with self._futures:
-            detached = list(self._outstanding)
-            self._outstanding.clear()
-        cancelled = RuntimeError("the rollout server closed before this draw finished")
-        for future in detached:
-            settled(future, cancelled)
+        # Held from the close's mark until each draw is settled, which nothing else would settle past it, an
+        # interrupt let in only as the engine's step in progress is waited for (`Engine.stop`).
+        with interrupts_held():
+            with self._futures:
+                self._closed = True
+            try:
+                if self._engine is not None:
+                    self._engine.stop()
+            finally:
+                with self._futures:
+                    detached = list(self._outstanding)
+                    self._outstanding.clear()
+                cancelled = RuntimeError("the rollout server closed before this draw finished")
+                for future in detached:
+                    settled(future, cancelled)
 
 
 def _served(variables: Variables, dtype: jnp.dtype) -> Variables:
@@ -788,7 +829,9 @@ class SafetensorsReload:
     def write(self, variables: Variables) -> None:
         """Write `variables` into `directory`, replacing each file atomically.
 
-        Every process of a pool calls it.
+        Every process of a pool calls it, and an interrupt one takes ends it on every one of them or on none
+        (`together`): one kept past its last agreement lands past its reading scope, whose failure would end
+        a pool that wrote it whole.
         """
         from dew.interop.releases import pooled_destination
 
@@ -797,12 +840,21 @@ class SafetensorsReload:
         # The pool's other processes read every tensor as the publisher does and write their small files to a
         # directory discarded, so none touches the live one the engine reads, every step of it agreed, the
         # write's among them (`pooled_destination`, as a saved run's export is).
-        with reading_home("weight export", writes=publishes):
-            pooled_destination(self.directory, published.save, publishes=publishes)
+        def written() -> None:
+            with reading_home("weight export", writes=publishes):
+                pooled_destination(self.directory, published.save, publishes=publishes)
+
+        together("weight export", written)
 
     def __call__(self, variables: Variables, version: int) -> None:
-        self.write(variables)
-        agreed("weight publication", lambda: self._publish(version) if jax.process_index() == 0 else None)
+        def published() -> None:
+            # An interrupt one process takes as they write ends the push on every one there, before a replica
+            # pauses or loads (row 21032).
+            self.write(variables)
+            _own_part("weight publication",
+                      lambda: self._publish(version) if jax.process_index() == 0 else None)
+
+        together("weight publication", published)
 
     def _publish(self, version: int) -> None:
         def reload(root: str) -> None:
@@ -819,15 +871,17 @@ class SafetensorsReload:
             _refused(version, self.engines, _on_every(self.engines, load))
 
 
+def _own_part[T](phase: str, operation: Callable[[], T]) -> T:
+    """`operation` agreed by the pool (`agreed`), interrupts let in as it runs, within an operation of several
+    rounds that holds them between (`together`): one landing in it is heard by every process there."""
+    return agreed(phase, lambda: interrupts_let(operation))
+
+
 def _on_every(engines: Sequence[str], call: Callable[[str], None]) -> dict[str, BaseException]:
     """Run `call` on every replica root at once, and return each failure by its replica."""
-    failures: dict[str, BaseException] = {}
-    with ThreadPoolExecutor(max_workers=max(1, len(engines)), thread_name_prefix="dew-weight-push") as pool:
-        for root, run in [(root, pool.submit(call, root)) for root in engines]:
-            failure = run.exception()
-            if failure is not None:
-                failures[root] = failure
-    return failures
+    with producing(max(1, len(engines)), "dew-weight-push") as begin:
+        runs = {root: begin(functools.partial(call, root)) for root in engines}
+    return {root: failure for root, run in runs.items() if (failure := run.exception()) is not None}
 
 
 def _refused(version: int, engines: Sequence[str], failures: Mapping[str, BaseException]) -> None:
@@ -1001,13 +1055,13 @@ class _Request:
             self._hold(socket.fromfd(connection.fileno(), connection.family, connection.type))
 
     def abort(self) -> None:
-        with self._holding:
+        with interrupts_held(), self._holding:
             self.aborted = True
             self._shut()
 
     def _hold(self, connection: socket.socket | None) -> None:
         """Hold `connection` in place of the one held, which is let go."""
-        with self._holding:
+        with interrupts_held(), self._holding:
             earlier, self._connection = self._connection, connection
             if self.aborted:
                 self._shut()
@@ -1089,24 +1143,30 @@ class Publication:
 
     @property
     def version(self) -> int:
-        with self._published:
+        with interrupts_held_but() as let, self._published:
             if self._launch is not None:
-                self._stamped(self._launch)
+                let(functools.partial(self._stamped, self._launch))
                 self._launch = None
             return self._version
 
     def load(self, variables: Variables, version: int) -> None:
-        with self._published:
-            agreed_same("version a publication loads", lambda: version)
+        def pushed() -> None:
             self._weights(variables, version)
             self._stamped(version)
-            self._launch = None
-            self._version = version
+
+        def loaded() -> None:
+            with interrupts_held_but() as let, self._published:
+                agreed_same("version a publication loads", lambda: version)
+                let(pushed)
+                self._launch = None
+                self._version = version
+
+        together("a publication's load", loaded)
 
     def _stamped(self, version: int) -> None:
         stamp = self._stamp
         if stamp is not None:
-            agreed("version stamp", lambda: stamp(version) if jax.process_index() == 0 else None)
+            _own_part("version stamp", lambda: stamp(version) if jax.process_index() == 0 else None)
 
 
 # The request field that makes each engine return the sampled ids themselves.
@@ -1255,8 +1315,8 @@ class _RequestServer:
         Only the request worker waits or talks to engines. A publisher waits
         for this request to arrive before changing its version.
         """
-        with self._changed:
-            self._changed.wait_for(lambda: self._ready(future, request))
+        with interrupts_held(), self._changed:
+            self._until(lambda: self._ready(future, request))
             if future.cancelled():
                 raise CancelledError
             if self._unserved is not None:
@@ -1286,25 +1346,42 @@ class _RequestServer:
         try:
             yield
         except BaseException as error:
-            with self._changed:
+            with interrupts_held(), self._changed:
                 if self._launch is not None:
                     self._unserved = f"{type(error).__name__}: {error}"
                 self._running = self._cohort = None
             raise
         else:
-            with self._changed:
+            with interrupts_held(), self._changed:
                 self._running = passes
         finally:
-            with self._changed:
+            with interrupts_held(), self._changed:
                 self._switching = False
-                self._changed.notify_all()
+                self._told()
 
     def drain(self, timeout: float | None = None) -> None:
         """Wait until no draw is outstanding, each ended, failed or cancelled with its request; TimeoutError
         past `timeout` seconds."""
-        with self._changed:
-            if not self._changed.wait_for(lambda: not self._outstanding, timeout=timeout):
-                raise TimeoutError(f"{len(self._outstanding)} rollout draws outstanding after {timeout} s")
+        with interrupts_held(), self._changed:
+            self._drained(timeout)
+
+    def _drained(self, timeout: float | None) -> None:
+        """`drain`, for a caller that holds `_changed`, which it takes no second time: the wait gives it back
+        whole, so the draws it waits for end."""
+        if not self._until(lambda: not self._outstanding, timeout):
+            raise TimeoutError(f"{len(self._outstanding)} rollout draws outstanding after {timeout} s")
+
+    def _until(self, ready: Callable[[], bool], timeout: float | None = None) -> bool:
+        """Wait, holding `_changed` once, until `ready()` holds, or `timeout` seconds at most; whether it
+        holds. Every block taking `_changed`, `_enqueue` or `_publishing` takes it with interrupts held, and
+        the main thread lets one in here alone, as it waits (`condition_waited`): from Python 3.14 one landing
+        past a lock's taking, before its block armed its release, left it taken, and the request workers,
+        which take it to end their draws, waited on it for ever."""
+        return condition_waited(self._changed, ready, timeout)
+
+    def _told(self) -> None:
+        """Wake every wait on `_changed`, holding it (`_until`)."""
+        condition_told(self._changed)
 
     def after_rollout(self) -> None:
         """Told once a rollout's draws are admitted, before the step trains on them: nothing here
@@ -1329,10 +1406,11 @@ class _RequestServer:
                 self._taken(request)
 
         def retired() -> None:
-            with self._changed:
+            with interrupts_held(), self._changed:
                 self._outstanding.pop(future, None)
-                self._changed.notify_all()
+                self._told()
 
+        @interrupts_held()
         def ended(sent: Future[Draw]) -> None:
             if sent.cancelled():
                 future.cancel()
@@ -1345,27 +1423,30 @@ class _RequestServer:
                 # its public future before the worker left the network.
                 retired()
 
+        @interrupts_held()
         def finished(done: Future[Draw]) -> None:
             if sending.done():
                 retired()
             elif done.cancelled() and not sending.cancel():
                 request.abort()
                 with self._changed:
-                    self._changed.notify_all()
+                    self._told()
 
-        with self._enqueue:
-            with self._changed:
-                request.passes = self._run_at(loop_passes)
-                self._outstanding[future] = request
-            # The pool holds its own lock as it cancels the queued, each of
-            # which takes the condition to retire.
-            try:
-                sending = self._pool.submit(drawn)
-            except RuntimeError:
-                retired()
-                raise
-        future.add_done_callback(finished)
-        sending.add_done_callback(ended)
+        # Held from the draw's entry among those outstanding until what settles and retires it is in place.
+        with interrupts_held():
+            with self._enqueue:
+                with self._changed:
+                    request.passes = self._run_at(loop_passes)
+                    self._outstanding[future] = request
+                # The pool holds its own lock as it cancels the queued, each of
+                # which takes the condition to retire.
+                try:
+                    sending = self._pool.submit(drawn)
+                except RuntimeError:
+                    retired()
+                    raise
+            future.add_done_callback(finished)
+            sending.add_done_callback(ended)
         return future
 
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
@@ -1373,23 +1454,27 @@ class _RequestServer:
 
     def _taken(self, request: _Request) -> None:
         """The engine has `request`, or it ended: no push overtakes it."""
-        with self._changed:
+        with interrupts_held(), self._changed:
             self._sent.discard(request)
-            self._changed.notify_all()
+            self._told()
 
     def drawing_version(self, draw: Future[Draw]) -> int | None:
-        with self._changed:
+        with interrupts_held(), self._changed:
             request = self._outstanding.get(draw)
             return None if request is None else request.version
 
     def load(self, variables: Variables, version: int) -> None:
+        together("a rollout engine's load", lambda: self._load(variables, version))
+
+    def _load(self, variables: Variables, version: int) -> None:
         def sent() -> int:
             with self._changed:
                 self._pushing = True
-                self._changed.wait_for(lambda: not self._sent)
+                self._until(lambda: not self._sent)
             return version
 
-        with self._publishing:
+        # Interrupts let in as it waits and as it pushes; what the push came to is told whole, so draws go on.
+        with interrupts_held_but() as let, self._publishing:
             try:
                 # A pool's first process pushes for every one, whose draws its engines draw too: the version
                 # each of them loads, or none, where threads of two processes met here with two.
@@ -1398,7 +1483,7 @@ class _RequestServer:
                 self._pushed(self._version, self._unserved)
                 raise
             try:
-                self._publish(variables, version)
+                let(lambda: self._publish(variables, version))
             except BaseException as failure:
                 self._pushed(self._version, f"{type(failure).__name__}: {failure}")
                 raise
@@ -1411,18 +1496,22 @@ class _RequestServer:
 
     def _pushed(self, version: int, unserved: str | None) -> None:
         """A push ended, its engines serving `version`, or none whole for `unserved`: draws go on, or fail."""
-        with self._changed:
+        with interrupts_held(), self._changed:
             self._version, self._unserved, self._pushing = version, unserved, False
-            self._changed.notify_all()
+            self._told()
 
     def close(self) -> None:
-        """Cancel every draw still outstanding, those in flight with the queued."""
-        self._pool.shutdown(wait=False, cancel_futures=True)
-        with self._changed:
-            outstanding = list(self._outstanding)
-        for future in outstanding:
-            future.cancel()
-        self._pool.shutdown(wait=True)
+        """Cancel every draw still outstanding, those in flight with the queued, and wait for each to end."""
+        # Held but as it waits for the draws (`drain`), every one of them cancelled by then; past them no
+        # worker has work, so the pool's end is short.
+        with interrupts_held():
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            with self._changed:
+                outstanding = list(self._outstanding)
+            for future in outstanding:
+                future.cancel()
+            self.drain()
+            self._pool.shutdown(wait=True)
 
 
 class OpenAIRolloutServer(_RequestServer):
@@ -1728,11 +1817,14 @@ class VLLMGenerateServer(_RequestServer):
                 self._launch()
             return self._version
 
-        with self._publishing:
-            if not self._launch_agreed:
-                agreed_same("stamp rollout launch", stamped)
-                self._launch = None
-                self._launch_agreed = True
+        def launching() -> None:
+            with interrupts_held(), self._publishing:
+                if not self._launch_agreed:
+                    agreed_same("stamp rollout launch", lambda: interrupts_let(stamped))
+                    self._launch = None
+                    self._launch_agreed = True
+
+        together("the rollout launch's stamp", launching)
 
     def _root(self, session: str | None) -> str:
         """The replica a draw of `session` is sent to: its name's 4-byte BLAKE2b digest, little-endian, modulo
@@ -1756,47 +1848,52 @@ class VLLMGenerateServer(_RequestServer):
         sessions, including turns still running tools, before any engine switches.
         Request workers never enter a process collective.
         """
-        agreed_same("rollout cohort depth", lambda: (passes, self._cohort))
-        if self._cohort == passes:
-            return
-        agreed("finish previous rollout sessions", sessions)
-        with self._publishing:
-            with self._changed:
-                agreed("drain previous rollout draws", lambda: self.drain(timeout=self._timeout))
-                self._cohort = passes
-                self._switching = True
-            with self._switched(passes):
-                agreed("set rollout cohort depth", lambda: self._switch_passes(passes)
-                       if jax.process_index() == 0 else None)
+        def switched() -> None:
+            agreed_same("rollout cohort depth", lambda: (passes, self._cohort))
+            if self._cohort == passes:
+                return
+            _own_part("finish previous rollout sessions", sessions)
+            with interrupts_held(), self._publishing:
+                with self._changed:
+                    agreed("drain previous rollout draws", lambda: self._drained(self._timeout))
+                    self._cohort = passes
+                    self._switching = True
+                with self._switched(passes):
+                    _own_part("set rollout cohort depth", lambda: self._switch_passes(passes)
+                              if jax.process_index() == 0 else None)
+
+        together("a rollout cohort's depth", switched)
 
     def _publish(self, variables: Variables, version: int) -> None:
         # A draw may proceed only after both the push and the KV cache wakeup.
         if self._sleeping:
-            agreed("vllm wake weights", lambda: _vllm_wake(self._control, ("weights",), self._timeout)
-                   if jax.process_index() == 0 else None)
+            _own_part("vllm wake weights", lambda: _vllm_wake(self._control, ("weights",), self._timeout)
+                      if jax.process_index() == 0 else None)
         super()._publish(variables, version)
         self._unstamped = False
         if self._sleeping:
-            agreed("vllm wake cache", lambda: _vllm_wake(self._control, ("kv_cache",), self._timeout)
-                   if jax.process_index() == 0 else None)
+            _own_part("vllm wake cache", lambda: _vllm_wake(self._control, ("kv_cache",), self._timeout)
+                      if jax.process_index() == 0 else None)
             self._sleeping = False
 
     def after_rollout(self, sessions: Callable[[], None] | None = None) -> None:
-        if not self._colocated_sleep:
-            return
+        if self._colocated_sleep:
+            together("the rollout engines' sleep", lambda: self._asleep(sessions))
+
+    def _asleep(self, sessions: Callable[[], None] | None) -> None:
         if sessions is not None:
-            agreed("finish rollout sessions before sleep", sessions)
-        with self._publishing, self._changed:
+            _own_part("finish rollout sessions before sleep", sessions)
+        with interrupts_held(), self._publishing, self._changed:
             if self._sleeping:
                 return
-            agreed("drain rollout draws before sleep", lambda: self.drain(timeout=self._timeout))
+            agreed("drain rollout draws before sleep", lambda: self._drained(self._timeout))
             # No version is available during sleep. The next acquisition must
             # publish even when its ordinary synchronization interval is longer.
             self._sleeping = True
             self._version = -1
             self._unserved = "the rollout engines are asleep"
-            agreed("vllm sleep", lambda: _vllm_sleep(self._control, self._sleep_level, self._timeout)
-                   if jax.process_index() == 0 else None)
+            _own_part("vllm sleep", lambda: _vllm_sleep(self._control, self._sleep_level, self._timeout)
+                      if jax.process_index() == 0 else None)
 
     def close_session(self, session_id: str) -> None:
         """Let every replica release what it keeps for session `session_id`: its idle blocks and its host

@@ -10,7 +10,8 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
-from dew._coordination import Produced, interrupts_held, interrupts_let
+from dew._coordination import Produced
+from dew._interrupts import interrupts_held, interrupts_let_compiling
 
 if TYPE_CHECKING:
     from dew.nn.kernels.verdict_store import Verdict
@@ -67,11 +68,11 @@ def ran(key: tuple, lowering: Lowering) -> None:
 def finished(key: tuple, lowering: Lowering, work: Callable[[], Result]) -> None:
     """`work`'s result, or its error, `lowering`'s: a failed one withdrawn, so the next asking lowers afresh,
     its error raised to each reader (`report.certified`, `refusals._settled_aside`). Ended with interrupts
-    held, the work alone let in (`interrupts_let`): an interrupt fails the lowering, never leaves it
+    held, the work alone let in (`interrupts_let_compiling`): an interrupt fails the lowering, never leaves it
     running."""
     with interrupts_held():
         try:
-            lowered = interrupts_let(work)
+            lowered = interrupts_let_compiling(work)
         except BaseException as error:
             withdrawn(key, lowering.future)
             lowering.future.set_exception(error)

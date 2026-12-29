@@ -130,7 +130,7 @@ def replaced[T](path: str | os.PathLike, write: Callable[[epath.Path], T], *, du
     between its making and its removal's beginning, where it would leak the one or leave the other beside
     `path` (row 20986).
     """
-    from dew._coordination import interrupts_held, interrupts_let
+    from dew._interrupts import interrupts_held, interrupts_let
 
     if is_uri(str(path)):
         return write(epath.Path(path))
@@ -218,7 +218,7 @@ def staged[T](directory: Path, write: Callable[[Path], T], *, rounds: Rounds = _
     where it would leave it beside the directory (row 20874), and one pending
     as the write begins is heard in its round by every process (row 20985).
     """
-    from dew._coordination import interrupts_held, interrupts_let
+    from dew._interrupts import interrupts_held, interrupts_let
 
     made: list[Path] = []
     modes: list[int] = []
@@ -372,7 +372,7 @@ def swapped[T](directory: Path, foreign: Callable[[Entries, Entries, Path], set[
     opening, or a folder's making, and its giving back's beginning, where it would leak it or leave it
     beside the tree (row 20874), and one pending as the write begins is heard in its round, by every
     process the rounds agree (row 20985)."""
-    from dew._coordination import interrupts_held
+    from dew._interrupts import interrupts_held
 
     swap = _Swap(_located(Path(directory)), foreign, exchange, replaces)
     with interrupts_held():
@@ -453,7 +453,7 @@ class _Swap:
         the destination's access, and put it in place in one call. The lock is waited for with interrupts let
         in, as another publisher of the release may hold it a long while: one landing in the wait, or as it
         ends, leaves it to the descriptor's closing (`given_back`), which releases it."""
-        from dew._coordination import interrupts_let
+        from dew._interrupts import interrupts_let
 
         staging, directory, lock = self.folders[0], self.directory, self.opened[0]
         interrupts_let(lambda: locked(lock))
@@ -486,7 +486,7 @@ class _Swap:
         interrupt pending as it begins is heard there by every process the rounds agree (row 20985: let in
         before its round, a pending one raised on one process alone while the others entered the write's
         agreement)."""
-        from dew._coordination import interrupts_let
+        from dew._interrupts import interrupts_let
 
         with scoped(_STAGED, (Path(os.path.abspath(self.folders[0])), self.directory)):
             return interrupts_let(lambda: write(self.folders[0]))
@@ -753,7 +753,7 @@ def _keeps_folder_group(parent: Path) -> bool | None:
     setgid bit cleared and, where it is in the maker's group, given another group the maker may give (one
     of its own, or any where it is root), and a folder made in it. None where no other group is the
     maker's to give, whose answer no probe reads (`_granted` then gives the publisher's group)."""
-    from dew._coordination import interrupts_held
+    from dew._interrupts import interrupts_held
 
     egid = os.getegid()
     others = sorted(set(os.getgroups()) - {egid}) or ([egid + 1] if os.geteuid() == 0 else [])
@@ -789,7 +789,7 @@ def _made_mode(parent: Path) -> int:
     """The mode a folder made in `parent` takes under the process's umask, the parent's setgid bit among it:
     read off one made and removed before anything is written, the umask read nowhere else, so no other
     thread's is changed."""
-    from dew._coordination import interrupts_held
+    from dew._interrupts import interrupts_held
 
     probe = _beside(parent / "probe", ".mode")
     # Made, read and removed with interrupts held, as `_keeps_folder_group`'s probe is (row 20874).

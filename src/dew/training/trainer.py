@@ -189,7 +189,7 @@ from dew.training.restoring import (
     resuming,
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
-from dew.training.runtime import Preempted, PreemptionNotice, signal_wake
+from dew.training.runtime import PreemptionNotice, signal_wake, waited
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, resumed_step, run_data
@@ -980,7 +980,7 @@ class Trainer(Generic[Loss, Effects]):
                 lambda rows, path: jax.ShapeDtypeStruct((len(rows), *rows[0].shape), rows[0].dtype)))
         if positioned:
             self.phase_passes.resumed(admit_checkpoint(self, resume))
-        state, position = (start.restoring.result() if start.restoring is not None else
+        state, position = (waited(start.restoring) if start.restoring is not None else
                            array_read(self, start, abstract, positioned=positioned)())
         refuse_lost_waiting(state, checkpoints, resume)
         state = restored(state, resume, self._shape.examples)
@@ -1251,7 +1251,7 @@ class Trainer(Generic[Loss, Effects]):
         SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on, or where the
         update window that step is inside closes. That step's state and data position are written, the final
         validation is skipped, and fit raises `Preempted`, which ends the program with status 143 unless
-        caught. Run it again and fit resumes from there.
+        caught. Run again, fit resumes there. A Ctrl-C in a pool stops every process at one step, unsaved.
 
         Previews are generated only when `preview=True` and a tracker receives them; scalar reporting never
         triggers preview work. `scored_to`, a directory, takes every validation batch's scoring artifacts at
@@ -1275,7 +1275,7 @@ class Trainer(Generic[Loss, Effects]):
         directory = None if self.checkpoints is None else self.checkpoints.directory
         self._ready()
         cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
-        with (_faults.recording(directory), signal_wake(),
+        with (signal_wake(), _faults.recording(directory),
               selecting(self.checkpoints if state is None else None) as scope):
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
@@ -1325,20 +1325,20 @@ class Trainer(Generic[Loss, Effects]):
                     raise error
 
             # One inventory from placement through return: saves and the final state share unstack programs.
-            with self._taking():
+            with run.stopping_together(), self._taking():
                 # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
                 with exited(closing), streaming.noting(self):
                     trained = dataclasses.replace(self._compiler.kept_after(lambda: self._training_loop(
                         plan, run, profiler, profile, scope, state)), compute=None)
-                if run.preempted is not None:
-                    raise Preempted(run.preempted)
-                returned = (trained if self._staging.stages > 1 else
-                            self._staging.unstacked(trained, consumed=True))
-                if self.phase_passes.sampled is not None:
-                    self._pass_draws.bind(returned, run.passes_words)
-                if after is not None:
-                    after(returned)
-                return returned
+                def returning() -> TrainState:
+                    returned = (trained if self._staging.stages > 1 else
+                                self._staging.unstacked(trained, consumed=True))
+                    if self.phase_passes.sampled is not None:
+                        self._pass_draws.bind(returned, run.passes_words)
+                    if after is not None:
+                        after(returned)
+                    return returned
+                return run.over(returning)
 
     def _fit_plan(
         self,
@@ -1868,7 +1868,7 @@ class Trainer(Generic[Loss, Effects]):
                 with fresh.preparing(self._settings(), run, begun) as start:
                     self._planned_unplaced(run, start, batch)
                     if start.resume is None and start.restoring is not None:
-                        state, _ = start.restoring.result()
+                        state, _ = waited(start.restoring)
                         drawn = self._configured(state), fresh.shardings
             if fresh.resume is None:
                 self._compiler.refuse_unplaced(
@@ -2092,8 +2092,7 @@ class Trainer(Generic[Loss, Effects]):
         # process, so where it is reached none asks. A notice reached inside an update window stops the run
         # where the window closes, its save holding none (a window's handed copies' partial sums,
         # `narrow.Handed`, a block's gradient on each device): the notice stays reached until then.
-        assert run.notice is not None
-        stopping = paused or cut or (not ending and run.notice.reached()
+        stopping = paused or cut or (not ending and run.boundary()
                                      and not update_open(state, phase="preemption window"))
         if not ending:
             self._saves(plan, run, interval, state, position, scores, evaluation_due=evaluation_due,

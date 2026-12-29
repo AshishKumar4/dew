@@ -17,7 +17,7 @@ import jax
 
 from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
-from dew._coordination import interrupts_held
+from dew._interrupts import interrupts_held
 from dew.nn.kernels import (
     assemblers,
     compiling,
@@ -531,7 +531,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     """Lower the launch alone at the caller's placement."""
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
-    from dew._coordination import interrupts_let_within
+    from dew._interrupts import interrupts_let_within
     from dew.nn.kernels.options import owned_program
     from dew.nn.kernels.replay import lowered_on, typed_map
     from dew.nn.programs import meshless, within_map

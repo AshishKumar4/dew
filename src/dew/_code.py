@@ -41,6 +41,7 @@ import rime as _rime
 from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
 from dew._imports import SeededModule, Walk, beneath
+from dew._interrupts import interrupts_held
 from dew._records import JSON
 from dew._sources import function_reads, own_source
 
@@ -508,12 +509,12 @@ class _Tree(Mapping[str, str]):
         self._lock = threading.Lock()
 
     def _lookup(self, module: str) -> str | None:
-        with self._lock:
+        with interrupts_held(), self._lock:
             if module in self.looked:
                 return self.looked[module]
         above = module.rpartition(".")[0]
         found = _located(module) if not above or self._holds(above) else None
-        with self._lock:
+        with interrupts_held(), self._lock:
             return self.looked.setdefault(module, found)
 
     def _holds(self, package: str) -> bool:
