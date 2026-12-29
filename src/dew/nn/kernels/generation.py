@@ -474,7 +474,9 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
     none fused a recurrence gradient's sums apart from its host's compile of it (row 9609). Its CUDA runtime
     and compile-time toolkit versions from the installed CUDA plugin (`cuda_toolkit`): XLA's
     `GemmRewriter` requires runtime >= 12.0.0 to emit `__cublas$lt$matmul$f8`, and a compile-only sm90 stating
-    none (`0.0.0`) widened FP8 dots to fp16 `__cublas$lt$matmul` (rows 12983, 12984)."""
+    none (`0.0.0`) widened FP8 dots to fp16 `__cublas$lt$matmul` (rows 12983, 12984). And the cuDNN that
+    plugin loads (`dew._cache.cuda_libraries`), without which XLA plans no cuDNN attention for it ("Deviceless
+    cuDNN compilation requires cuDNN >= 9.8")."""
     generation = target.generation
     version = capability(generation)
     shared, multiprocessors = target.shared_limit, target.multiprocessors
@@ -488,9 +490,13 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
     major, minor = version
     multiprocessor = target.multiprocessor
     l2 = "" if target.l2_bytes is None else f"\n  l2_cache_size: {target.l2_bytes}"
+    from dew._cache import cuda_libraries
+
     toolkit = cuda_toolkit()
     versions = ("" if toolkit is None else
                 f'\n  runtime_version: "{toolkit}"\n  compile_time_toolkit_version: "{toolkit}"')
+    if (cudnn := dict(cuda_libraries()).get("cudnn")) is not None:
+        versions += f'\n  dnn_version: "{cudnn // 100}.{cudnn % 100}.0"'
     return f"""gpu_device_info {{
   threads_per_block_limit: {multiprocessor.block_threads}
   threads_per_warp: {multiprocessor.warp_threads}

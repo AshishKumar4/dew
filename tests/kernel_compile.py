@@ -5,6 +5,7 @@ requirements and kernel identities from XLA's executable, including typed launch
 import contextlib
 import functools
 import importlib.util
+import json
 import re
 import tempfile
 from collections import Counter
@@ -127,6 +128,48 @@ def left_to_xla(generation: str) -> tuple[dict[str, str], ...]:
 
     launched = native_kernels(assembled.binaries(alone(explicit=True)))
     return declined_launches(alone(explicit=False)) if launched else ()
+
+
+FUSED = Path(__file__).with_name("fused_launches.json")
+"""The launches of Rime's GEMMs that compute more than their product (`fused_products`) in each model flow's
+Dew programs (`model_flows.FLOWS`) and the frontier step, by the flow and its program's kind: the GPU
+generations it was compiled for (`on`), and by where each was traced (`fused`) how many on each, a site named
+on none of them launching none there (`fused_launches.py` writes it)."""
+
+
+def fused_products(program: jax.stages.Compiled) -> Counter[str]:
+    """A compiled program's launches of Rime's GEMMs that compute more than their product, as each plan says
+    (Rime's `describe_custom_call_attributes`), by the whole name JAX traced each under, its module's path in
+    it, below the function compiled (`jit(...)`, which a program's wrapper names), without the scope of the
+    composite each was planned as (`instrumentation.traced_site`). One left plain is missing here, whether its
+    product is then XLA's or a launch of its own (row 21023); one that lost a part of what it computed beside
+    its product, and not all, is not."""
+    import rime
+
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import traced_site
+
+    found = Counter()
+    for op in (op for module in hlo.compiled_modules(program) for op in hlo.instructions(module)):
+        if op.custom_call_target == "__rime$kernel":
+            config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
+            if rime.describe_custom_call_attributes(config["attributes"])["fused"]:
+                found[traced_site(op.proto.metadata.op_name).partition("/")[2]] += 1
+    return found
+
+
+def held_fusions(flow: str, kind: str, program: jax.stages.Compiled, target: str) -> None:
+    """Raise unless the `flow`'s Dew program `kind`, compiled for the GPU generation `target` as it runs
+    there, launches fused all that is stated of it (`FUSED`), and that is stated: one left plain runs at the
+    product's speed, which Rime may leave to XLA by design (`left_to_xla`), so no other check reads it."""
+    stated, launched = json.loads(FUSED.read_text())[flow][kind], fused_products(program)
+    if target not in stated["on"]:
+        raise AssertionError(f"{flow}: {FUSED.name} says nothing of its {kind} on {target}, only on "
+                             f"{', '.join(stated['on'])}: write it anew (tests/fused_launches.py)")
+    if lost := {site: f"{launched[site]} of {on[target]}" for site, on in stated["fused"].items()
+                if launched[site] < on.get(target, 0)}:
+        raise AssertionError(f"{flow}: its {kind} launches fewer fused products on {target} than "
+                             f"{FUSED.name} states: {lost}")
 
 
 @contextlib.contextmanager
