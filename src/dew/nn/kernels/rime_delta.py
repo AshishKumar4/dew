@@ -197,7 +197,9 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
         scores = None
     else:
         w, inverse, states, corrected, scores = memory
-    # Only the tensor products need a narrow cotangent. The current-write reduction reads it in fp32.
+    # Only the tensor products need a narrow cotangent: they read dO in the tokens' dtype, as the upstream's
+    # chunked backward does (the fast forms' contract, a wide output's cotangent too). The current-write
+    # reduction reads it in fp32, and a skip its caller sums reads it whole.
     del wide
     write_cotangent = dout
     dout = dout.astype(key.dtype)

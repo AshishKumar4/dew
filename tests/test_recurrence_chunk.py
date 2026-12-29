@@ -1460,10 +1460,12 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
 def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round(read):
     """A 16-bit write gate's call with a skip (`D v`) on Rime's launches, at an H100's facts and lowered to
     their composites' meaning off a GPU, whose write and skip nearly cancel (`D` near -1 against a write gate
-    near 1): its launches' output, and the values' gradient through them, stay wide where the skip's adds to
-    them in the working precision, and round once, as the recurrence a token at a time does. Rounded to bf16
-    before the skip's sum, each kept none of the launches' low bits: Mamba-2's step write gate's output 28
-    times the reference's."""
+    near 1): its launches' output, and the values' gradient through them (`dV_new`), stay wide where the
+    skip's adds to them in the working precision, and round once, as the recurrence a token at a time does.
+    Rounded to bf16 before the skip's sum, each kept none of the launches' low bits: Mamba-2's step write
+    gate's output 28 times the reference's. Its output's cotangent is ones, exact in bf16, the dtype the
+    launches' products read it in (`rime_delta._backward`'s fast-form contract): the gradient's site is
+    `dV_new`'s own rounding, not a wide cotangent's."""
     from generation_support import rime_routes
 
     hooks = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True)
