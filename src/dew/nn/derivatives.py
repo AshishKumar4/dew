@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -965,10 +966,20 @@ class _Calling:
     def __call__(self, *args, **kwargs):
         from dew.nn.qwix_rules import held_rules
 
-        # Qwix's rules at the call, its reverse's past Qwix's interception (`_cache.QWIX_RULES`).
+        # Qwix's rules at the call, for the parts of its rule JAX traces past it (`_cache.QWIX_RULES`).
         with _cache.QWIX_RULES(held_rules()):
             context = _Context(_cache.captured())
-        return self.rule(context, *resolve_kwargs(self.primal, args, kwargs))
+        calling = _CALLING.set(context)
+        try:
+            return self.rule(context, *resolve_kwargs(self.primal, args, kwargs))
+        finally:
+            _CALLING.reset(calling)
+
+
+_CALLING: contextvars.ContextVar[_Context | None] = contextvars.ContextVar("dew_declared_calling",
+                                                                          default=None)
+"""The context of the declared call this thread is within (`_Calling`): a part of its rule JAX traces there
+(a differentiated call's forward) runs as its primal does, every read live at the module making it."""
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
@@ -986,13 +997,17 @@ class _Called:
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class _InContext:
     """A declared derivative's rule (`_Calling`'s rule's forward, tangent or backward): `function` over its
-    arguments past the context its call stood in (`_cache.captured`), traced under that context."""
+    arguments past the context its call stood in (`_cache.captured`), traced under that context where JAX
+    traces it past the call (`_CALLING`), the rules the call held answering its reads (`QWIX_RULES`)."""
 
     function: Callable
 
     def __call__(self, context: _Context, *args):
         from dew.nn.qwix_rules import interception_token
 
+        if _CALLING.get() is context:
+            # Traced within its call: in the context the call stands in, Qwix's rules read where they are.
+            return self.function(*args)
         # The providers the rule begins within: its call's held rules answer while no other enters.
         with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):
             return self.function(*args)

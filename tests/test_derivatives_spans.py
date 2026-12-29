@@ -5,6 +5,8 @@ counted (`derivations.spans`)."""
 
 import collections
 import contextlib
+import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -138,15 +140,46 @@ def _ruled(x, body: str):
     return x * (2.0 if attention_quantized.owner() is None else 3.0)
 
 
-@pytest.mark.parametrize("suspended", [False, True], ids=["read in the span", "within a suspended dispatch"])
-def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces, suspended):
+def _ruled_derivative(body: str):
+    """`_ruled` as a declared derivative (`derivatives.declared_derivative`): its forward `_ruled`'s, its
+    backward the cotangent scaled as `_ruled` scales `x`, the rule read where JAX traces it, past the call
+    (at transposition) the rules the call held (`dew._cache.QWIX_RULES`)."""
+    from dew.nn import attention_quantized, derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    def backward(saved, cotangent):
+        del saved
+        return (cotangent * (2.0 if attention_quantized.owner() is None else 3.0),)
+
+    return derivatives.declared_derivative(Protected(), lambda x: _ruled(x, body),
+                                           lambda x: (_ruled(x, body), None), backward)
+
+
+def _evaluated(model: Callable, x: jax.Array, scales: tuple[float, ...], differentiated: bool) -> None:
+    """Check `model`'s outputs over `x` are `x` at each of `scales`, jitted; `differentiated`, the sum of them
+    and its gradient, each output's backward scaling its cotangent as its forward scales `x`
+    (`_ruled_derivative`)."""
+    if not differentiated:
+        for each, scale in zip(jax.jit(model)(x), scales, strict=True):
+            np.testing.assert_array_equal(np.asarray(each), np.full(x.shape, scale, np.float32))
+        return
+    value, slope = jax.jit(jax.value_and_grad(lambda x: sum(jnp.sum(each) for each in model(x))))(x)
+    np.testing.assert_array_equal(np.asarray(value), np.float32(sum(scales) * x.size))
+    np.testing.assert_array_equal(np.asarray(slope), np.full(x.shape, sum(scales), np.float32))
+
+
+@pytest.mark.parametrize("way", ["read in the span", "within a suspended dispatch",
+                                 "declared, differentiated"])
+def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces, way):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
     reads the rule through its fact, None for the plain one (`dew.nn.qwix_rules.qwix_rule`), so it holds a
-    program for each answer, the selected sibling's never the plain one's, each taken again; and so where it
+    program for each answer, the selected sibling's never the plain one's, each taken again. And so where it
     reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`, as a quantized
     attention's launch runs), the rules at that boundary read through their fact in the span's own scope
-    before they are held within (`dew.nn.qwix_rules.held_rules`)."""
+    before they are held within (`dew.nn.qwix_rules.held_rules`); and where a declared derivative within it
+    reads the rule, differentiated: its forward, traced within its call, reads it live where it runs, its
+    backward, traced past the call, the rules the call held, read through their fact as it was made."""
     pytest.importorskip("qwix")
     from flax import linen as nn
 
@@ -155,10 +188,12 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     from dew.nn.derivative_kinds import Algebra
     from dew.quantization import Quantization
 
-    def body(x):
+    def read(x):
         return _ruled(x, "body")
 
-    span = derivatives.marked(Algebra(), (lambda x: _cache.unintercepted(body)(x)) if suspended else body)
+    body = {"read in the span": read, "within a suspended dispatch": lambda x: _cache.unintercepted(read)(x),
+            "declared, differentiated": _ruled_derivative("body")}[way]
+    span = derivatives.marked(Algebra(), body)
 
     class Sibling(nn.Module):
         @nn.compact
@@ -173,35 +208,41 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     model = Quantization(dtype="int8", patterns=("chosen",)).apply(Model())
     x = jnp.ones((4,), jnp.float32)
     variables = model.init(jax.random.key(0), x)
-
-    def applied():
-        plain, chosen = jax.jit(lambda x: model.apply(variables, x))(x)
-        np.testing.assert_array_equal(np.asarray(plain), np.full((4,), 2.0, np.float32))
-        np.testing.assert_array_equal(np.asarray(chosen), np.full((4,), 3.0, np.float32))
-
-    applied()
+    differentiated = way == "declared, differentiated"
+    _evaluated(lambda x: model.apply(variables, x), x, (2.0, 3.0), differentiated)
     traces()
-    applied()
+    _evaluated(lambda x: model.apply(variables, x), x, (2.0, 3.0), differentiated)
     assert traces() == {}
 
 
-def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_wherever_it_is_taken(traces):
-    """One marked span applying a model afresh (`Child().apply`: a root of its own, whose path reads () as
-    the quantized model's root does) that reads the quantized attention's rule, called at the root of a
-    model Qwix quantizes directly by a rule matching roots alone, then from a named module of it: the read
-    is held at the fresh model's root (`dew.nn.qwix_rules._from_begin`, told by the tree's root, never by a
-    path's prefix), so the span is traced once and taken again in the named module, both computing as the
-    quantized child, and the whole is taken again with no trace."""
+@pytest.mark.parametrize("differentiated", [False, True], ids=["its value", "declared, differentiated"])
+def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_wherever_it_is_taken(
+        traces, differentiated):
+    """One marked span applying a model afresh (`Child().apply`: a root of its own, whose paths read from ()
+    as the quantized model's do), whose named leaf reads the quantized attention's rule, called at the root
+    of a model Qwix quantizes directly by a rule matching its root, its module named `named` and a root's
+    `leaf`, then from `named`: the read is held at the fresh model's leaf (`dew.nn.qwix_rules._from_begin`,
+    told by the tree's root, never by a path's prefix, which would ask at `named/leaf`, which no rule
+    matches), so the span is traced once and taken again in the named module, both computing as the
+    quantized leaf, and the whole is taken again with no trace. And so where the leaf reads it in a declared
+    derivative, differentiated, its backward reading the rules its call held at the leaf, as it was made."""
     qwix = pytest.importorskip("qwix")
     from flax import linen as nn
 
-    from dew.nn import attention_quantized, derivatives
+    from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
+
+    ruled = _ruled_derivative("child") if differentiated else functools.partial(_ruled, body="child")
+
+    class Leaf(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return ruled(x)
 
     class Child(nn.Module):
         @nn.compact
         def __call__(self, x):
-            return _ruled(x, "child")
+            return Leaf(name="leaf")(x)
 
     span = derivatives.marked(Algebra(), lambda x: Child().apply({}, x))
 
@@ -215,17 +256,12 @@ def test_a_held_span_applying_a_model_afresh_reads_its_rule_at_that_models_root_
         def __call__(self, x):
             return span(x), Named(name="named")(x)
 
-    rule = qwix.QtRule(module_path="^$", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    rule = qwix.QtRule(module_path="|named|leaf", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     x = jnp.ones((4,), jnp.float32)
-
-    def applied():
-        for each in jax.jit(lambda x: model.apply({}, x))(x):
-            np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
-
-    applied()
+    _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
     assert traces() == {"child": 1}
-    applied()
+    _evaluated(lambda x: model.apply({}, x), x, (3.0, 3.0), differentiated)
     assert traces() == {}
 
 
