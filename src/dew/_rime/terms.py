@@ -56,23 +56,12 @@ class Operation:
     """One of JAX's operations as the term language speaks it (§1), declared on its primitive object
     (`OPERATIONS`): its `symbol` in the language (the primitive's own name), the term it is written as
     (`kind`: a binary or unary function, a comparison, a layout change, a reduction over its `monoid`, a cast,
-    a selection, a product), and what its value proves of its operand's (`_real_bound`, `_bounded`): a
-    magnitude at most 1 over a real operand of any magnitude (`bounded`; over a complex one, `sin(pi/2 +
-    89j)` is 2.2e38), one no larger than its operand's (`keeps_magnitude`), an integer it rounds to, no
-    larger than its operand's or 1 (`integral`: `ceil(2**-126)` is 1), a bitwise result, a boolean's at most
-    1 and an integer's any value of its dtype (`bitwise`: int32's `not(-2**31)` is `2**31 - 1`), a value at
-    most 0 where its operand is (`keeps_sign`; a conversion where it keeps the sign, `_keeps_sign`). Which
-    units an operation's work is the kernels' counter states (`operation_work.SPECIAL_FUNCTIONS`,
-    `cost.work`)."""
+    a selection, a product). What its value proves of its operand's is Rime's to say, and which units its
+    work is the kernels' counter states (`op_work.SPECIAL_FUNCTIONS`, `cost.work`)."""
 
     symbol: str
     kind: str
     monoid: str | None = None
-    bounded: bool = False
-    keeps_magnitude: bool = False
-    integral: bool = False
-    bitwise: bool = False
-    keeps_sign: bool = False
 
 
 OPERATIONS: dict[jcore.Primitive, Operation] = {}
@@ -84,34 +73,32 @@ for ordinary, equal-shape floating arrays; other equations outside the language 
 another library's primitive of the same name."""
 
 
-def _speaks(kind: str, *primitives: jcore.Primitive, **facts) -> None:
+def _speaks(kind: str, *primitives: jcore.Primitive, monoid: str | None = None) -> None:
     """Declares `primitives` operations of the language of `kind`, each under its own name."""
     for primitive in primitives:
-        OPERATIONS[primitive] = Operation(primitive.name, kind, **facts)
+        OPERATIONS[primitive] = Operation(primitive.name, kind, monoid)
 
 
 _speaks("binary", jax.lax.add_p, jax.lax.sub_p, jax.lax.mul_p, jax.lax.div_p, jax.lax.max_p, jax.lax.min_p,
         jax.lax.atan2_p, jax.lax.rem_p, jax.lax.nextafter_p)
 OPERATIONS[ad_util.add_jaxvals_p] = OPERATIONS[jax.lax.add_p]
 _speaks("binary", jax.lax.pow_p)
-_speaks("binary", jax.lax.and_p, jax.lax.or_p, jax.lax.xor_p, bitwise=True)
+_speaks("binary", jax.lax.and_p, jax.lax.or_p, jax.lax.xor_p)
 _speaks("unary", jax.lax.sign_p, jax.lax.integer_pow_p, jax.lax.square_p, jax.lax.erf_inv_p,
         jax.lax.is_finite_p, jax.lax.optimization_barrier_p)
 _speaks("unary", jax.lax.bitcast_convert_type_p)
-_speaks("unary", jax.lax.neg_p, jax.lax.abs_p, keeps_magnitude=True)
+_speaks("unary", jax.lax.neg_p, jax.lax.abs_p)
 _speaks("unary", jax.lax.exp_p, jax.lax.exp2_p, jax.lax.log_p, jax.lax.log2_p, jax.lax.log1p_p,
         jax.lax.expm1_p, jax.lax.sqrt_p, jax.lax.rsqrt_p)
-_speaks("unary", jax.lax.tanh_p, jax.lax.logistic_p, jax.lax.sin_p, jax.lax.cos_p, jax.lax.erf_p,
-        bounded=True)
-_speaks("unary", jax.lax.floor_p, jax.lax.ceil_p, jax.lax.round_p, integral=True)
-_speaks("unary", jax.lax.not_p, bitwise=True)
+_speaks("unary", jax.lax.tanh_p, jax.lax.logistic_p, jax.lax.sin_p, jax.lax.cos_p, jax.lax.erf_p)
+_speaks("unary", jax.lax.floor_p, jax.lax.ceil_p, jax.lax.round_p)
+_speaks("unary", jax.lax.not_p)
 _speaks("comparison", jax.lax.lt_p, jax.lax.le_p, jax.lax.eq_p, jax.lax.ne_p, jax.lax.ge_p, jax.lax.gt_p)
-_speaks("shape", jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.transpose_p, jax.lax.squeeze_p,
-        keeps_magnitude=True, keeps_sign=True)
+_speaks("shape", jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.transpose_p, jax.lax.squeeze_p)
 _speaks("reduction", jax.lax.reduce_sum_p, monoid="sum")
-_speaks("reduction", jax.lax.reduce_max_p, monoid="max", keeps_magnitude=True, keeps_sign=True)
-_speaks("reduction", jax.lax.reduce_min_p, monoid="min", keeps_magnitude=True, keeps_sign=True)
-_speaks("cast", jax.lax.convert_element_type_p, keeps_magnitude=True, keeps_sign=True)
+_speaks("reduction", jax.lax.reduce_max_p, monoid="max")
+_speaks("reduction", jax.lax.reduce_min_p, monoid="min")
+_speaks("cast", jax.lax.convert_element_type_p)
 _speaks("select", jax.lax.select_n_p)
 _speaks("clamp", jax.lax.clamp_p)
 _speaks("product", jax.lax.dot_general_p)
@@ -626,6 +613,25 @@ def _composed_broadcast(
     return None
 
 
+def _written(equation: jcore.JaxprEqn, laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]]
+             ) -> tuple[jcore.JaxprEqn, Operation | None, tuple[jcore.Var, dict] | None]:
+    """`equation` as a region writes it: its operation where the language speaks it (`_in_language`), a
+    broadcast of a variable already broadcast written as one broadcast of the first's source
+    (`_composed_broadcast`, recorded in `laid`), and that composition, None where none."""
+    composed = _composed_broadcast(equation, laid)
+    if composed is None:
+        return equation, _in_language(equation), None
+    written = equation.replace(invars=[composed[0]], params=composed[1])
+    return written, OPERATIONS[equation.primitive], composed
+
+
+def written_equations(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.JaxprEqn, Operation | None]]:
+    """`jaxpr`'s equations as a region writes them (`_written`), each with its operation (None outside the
+    language), in program order, none proven."""
+    laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]] = {}
+    return [_written(equation, laid)[:2] for equation in jaxpr.eqns]
+
+
 def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None,
                  targets: Sequence[jcore.Var] | None, deep: bool,
                  init: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
@@ -637,7 +643,7 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
     """Core walker for `proven`, shared between plain in-language proofs (`deep=False`) and deep slice
     proofs (`deep=True`, peeling calls, `concatenate`/`slice`/`stop_gradient`, NaN guards, and L2 norms)."""
     active_jaxprs = frozenset({id(jaxpr)}) if seen_jaxprs is None else seen_jaxprs | {id(jaxpr)}
-    needed = programs.read_by(jaxpr, targets) if targets is not None else None
+    needed = programs.read_by(jaxpr.eqns, targets) if targets is not None else None
     held: dict[jcore.Var, Magnitude | None] = {}
     apart: dict[jcore.Var, Apart] = {}
     for var in (*jaxpr.constvars, *jaxpr.invars):
@@ -669,13 +675,8 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
             continue
         if deep and len(equation.outvars) == 1:
             made_eq[equation.outvars[0]] = equation
-        operation = _in_language(equation)
-        composed = _composed_broadcast(equation, laid)
-        if composed is not None:
-            operation = OPERATIONS[equation.primitive]
+        written, operation, composed = _written(equation, laid)
         if equations is not None:
-            written = (equation if composed is None else
-                       equation.replace(invars=[composed[0]], params=composed[1]))
             equations.append((written, operation))
         if operation is not None:
             out = equation.outvars[0]
@@ -742,7 +743,7 @@ def contraction_slack(precision, left, right) -> int | None:
     of several primitive operations); None, no bound, where no source states its rounding (an FP8 preset's
     accumulation, an algorithm given by its own types). A preset's facts are JAX's own
     (`programs.dot_arithmetic`). The one reading of a contraction's mode: a traced product's bound
-    (`_bounded`) and a rewrite's bound of the product it makes in that mode (`engine._products`)."""
+    and a rewrite's of the product it makes in that mode."""
     if precision is None:
         return 0
     if isinstance(precision, jax.lax.DotAlgorithmPreset):
@@ -846,6 +847,18 @@ def _literals(literals: list, shapes: list, dtypes: dict, magnitudes: dict
     return literal
 
 
+def interned_parameters(equation: jcore.JaxprEqn, operation: Operation) -> Mapping:
+    """An admitted equation's parameters as its region interns them (`_interned`): a product accumulating in
+    its operands' own dtype one of no preferred type (`rules.plain`), any other's as written."""
+    given = equation.params
+    if operation.kind != "product":
+        return given
+    dtypes = {var.aval.dtype for var in equation.invars if isinstance(var.aval, ShapedArray)}
+    if dtypes != {given.get("preferred_element_type")}:
+        return given
+    return {**given, "preferred_element_type": None}
+
+
 def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Term], param: Callable) -> Term:
     """An admitted equation over its inputs' terms, written with its operation's constructor."""
     primitive = equation.primitive
@@ -863,11 +876,7 @@ def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Te
         rank = len(programs.shape_of(equation.invars[0]))
         return write(operation.monoid, axes, param(primitive, equation.params, layout=(rank,)))
     if operation.kind == "product":
-        given = dict(equation.params)
-        dtypes = {var.aval.dtype for var in equation.invars if isinstance(var.aval, ShapedArray)}
-        if dtypes == {given.get("preferred_element_type")}:
-            # A product accumulating in its operands' own dtype is one of no preferred type (`rules.plain`).
-            given["preferred_element_type"] = None
+        given = interned_parameters(equation, operation)
         operands = tuple(np.dtype(var.aval.dtype) if isinstance(var.aval, ShapedArray) else None
                          for var in equation.invars)
         (traced,) = (var.aval for var in equation.outvars if isinstance(var.aval, ShapedArray))

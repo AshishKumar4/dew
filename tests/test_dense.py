@@ -212,7 +212,7 @@ def test_a_biased_layers_reverse_mode_holds_its_cotangent_once(layer):
         # reads (`read_by`): the gradients leave through it.
         entries, exits = [], []
         for jaxpr in programs(program):
-            returned = read_by(jaxpr, jaxpr.outvars)
+            returned = read_by(jaxpr.eqns, jaxpr.outvars)
             for eqn in jaxpr.eqns:
                 if eqn.primitive is jax.lax.optimization_barrier_p:
                     sizes = sorted(var.aval.size for var in eqn.invars)

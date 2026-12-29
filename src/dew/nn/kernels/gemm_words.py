@@ -13,7 +13,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels import generation, selection, xla_products
-from dew.nn.kernels.gemm import _UNBUILT, RimeRead, _abstract, decoded_matrix, rime_read, wide_transpose
+from dew.nn.kernels.gemm import RimeRead, _abstract, decoded_matrix, rime_read, wide_transpose
 from dew.nn.kernels.grouped_rows import grouped_spec, product_sizes
 
 
@@ -103,8 +103,6 @@ def word_packed_rules(read: RimeRead, make_bank, interpret: bool, *,
         return xla_products.decoded_dot(r, decoded(r, w, *rest), None if dense else s)
 
     def value(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
-        if _UNBUILT.get():
-            return portable(r, w, s, *rest)
         with xla_products.interpreted_context(interpret):
             return xla_products.dispatched(kernel, portable, interpret, r, w, s, *rest)
 

@@ -380,10 +380,15 @@ def bank_row(value) -> TypeIs[BankRow]:
 
 
 def fetched_row(tree):
-    """`tree` in device memory (`fetched`), each bank's row it holds (`BankRow`) its row of the bank,
-    fetched alone (`fetched_at`)."""
-    return jax.tree.map(lambda leaf: fetched_at(leaf.bank, leaf.index, tuple(range(len(leaf.index))))
-                        if bank_row(leaf) else fetched(leaf), tree, is_leaf=bank_row)
+    """`tree` in device memory (`fetched`), each bank's row it holds (`BankRow`) its row of the bank, cut
+    where it lies (`sharding.leading_row`): a host bank's fetched alone, on the shard that owns it where an
+    Explicit axis splits the bank's leading axes, the others fetching nothing (row 20984's review: sliced
+    across that axis in host memory, a stage-split bank's row was refused as a placed objective's draw
+    read it)."""
+    from dew.nn.sharding import leading_row
+
+    return jax.tree.map(lambda leaf: leading_row(leaf.bank, leaf.index) if bank_row(leaf) else fetched(leaf),
+                        tree, is_leaf=bank_row)
 
 
 def placed_like(leaf, value: jax.Array) -> jax.Array:

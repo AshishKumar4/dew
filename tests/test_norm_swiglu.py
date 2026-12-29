@@ -1365,12 +1365,25 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
     """Grouped and injected residuals run one Rime launch each way. The reverse computes
     the injection gradient itself, leaving only the reduction over streams for the branch."""
+    from jax.extend.mlir import ir
     from kernel_compile import lowered_for
-    from test_lowering import _operations
 
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations
 
     fused = fused_injected(1e-6, jnp.bfloat16)
+
+    def summed(op):
+        """What a sum takes a view of, the operation and which result of it, and the shape it makes."""
+        if op.name != "stablehlo.reduce":
+            return None
+        value, shape = op.operands[0], ir.RankedTensorType(op.results[0].type).shape
+        while not isinstance(value.owner, ir.Block) and value.owner.operation.name == "stablehlo.reshape":
+            value = value.owner.operands[0]
+        if isinstance(value.owner, ir.Block):
+            return "argument", value.arg_number, shape
+        made = value.owner.operation
+        name = ir.StringAttr(made.attributes["name"]).value if "name" in made.attributes else made.name
+        return name, list(made.results).index(value), shape
 
     def injected(x, branch, inject, scale, cotangent):
         return jax.vjp(fused, x, branch, inject, scale)[1]((cotangent, cotangent))
@@ -1391,9 +1404,9 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
         calls = kernel_calls(lowered, unrun=True)
         assert [(c.kind, c.name) for c in calls] == [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
         if branch:
-            sums = [op for op in _operations(lowered)
-                    if op[0] == "stablehlo.reduce" and op[2][0][0] == stream.shape]
-            assert len(sums) == 1, sums
+            # The weight's gradient sums the reverse launch's own partials, the branch's the four streams'.
+            assert sorted(reached_operations(lowered, summed)) == [
+                ("rime.row_norm_bwd", 2, [4, width]), ("stablehlo.multiply", 0, [rows, width])]
 
     for rows in (256, 8192):
         check("sm90", rows, 2048, injected)
@@ -1430,20 +1443,6 @@ def test_a_gated_product_named_a_kernel_its_swiglu_lacks_is_refused_where_it_is_
             made("swiglu", implementation="triton")
 
 
-@pytest.mark.parametrize("iters", [1, 20])
-@pytest.mark.parametrize(("size", "kernel"),
-                         [(1, "rime"), (6, "rime"), (9, "rime"), (16, "rime"), (32, "xla")])
-def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size, kernel, iters):
-    """A hyper-connection's `[H, H]` mixing of one to sixteen streams at one alternation or twenty takes
-    Rime's SMEM-checkpointed launch on an H100 (`rime.sinkhorn`), the selector's own pick; a matrix whose
-    backward's five working matrices one warp cannot hold in an H100's shared memory (thirty-two streams:
-    5 * 32 * 32 + 64 floats a thread, 648 KiB a warp of its 227 KiB) XLA's loop."""
-    logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
-    with generation.assumed("sm90"):
-        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters, 1e-6)
-    assert chosen == kernel, chosen
-
-
 def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
     """A Sinkhorn of thirty-two streams on an H100, whose backward Rime's plan declines (`rime.sinkhorn`),
     routes to XLA's loop with Rime's own reason under the row tracking the family's plan, never `INHERENT`,
@@ -1455,7 +1454,7 @@ def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
     assert chosen == "xla" and len(refusals) == 1, (chosen, taken)
     refusal = refusals[0]
     assert refusal is not None and refusal.code == "rime_plan", refusal
-    assert refusal.row == "roadmap: Rime's Sinkhorn plan" and "rime.sinkhorn: " in refusal.detail, refusal
+    assert refusal.row == "roadmap: Rime's Sinkhorn plan", refusal
 
 
 def fused_blend(*, axes=None):

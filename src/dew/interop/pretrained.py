@@ -108,7 +108,7 @@ from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
 from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
-from dew.nn.sharding import boxed, current_boxes
+from dew.nn.sharding import also_boxed
 from dew.objectives.base import SavedTask
 from dew.registry import ModelConfig, from_record, projectors, record_fields, resolve_dtype, towers
 from dew.sampling.text import Sampling
@@ -1423,7 +1423,7 @@ def _placement(mesh: MeshSpec | Mesh | None, layout: Layout | None, *, on_host: 
     def placed(variables: Variables, model: RefinesLayout | None = None,
                axes: Mapping[tuple[str, ...], tuple[str | None, ...]] | None = None) -> Variables:
         # A loaded tree is plain: the axes it is placed by are its model's draw's (`axes`).
-        with boxed({**current_boxes(), **(axes or {})}):
+        with also_boxed(axes or {}):
             return place(variables, mesh, _refined(layout, model))
 
     return True, placed
@@ -1680,7 +1680,7 @@ def _pipeline_source(source: sources.SourceReference, root: Path, options: _Opti
         # A pipeline placed on a mesh is placed by its denoiser's draw and its encoders' own tables, one
         # loaded without its text encoder as one loaded with it (`pipeline_axes`).
         axes = pipeline_axes(loaded) if options.streaming and weights else {}
-        with boxed({**current_boxes(), **axes}):
+        with also_boxed(axes):
             return replace(loaded, variables=options.placed(loaded.variables), revision=commit)
 
     if dduf_file is not None:
@@ -1698,9 +1698,9 @@ def _pipeline_source(source: sources.SourceReference, root: Path, options: _Opti
         hub = None if configs is None or commit is None else source
         if not weights:
             return pipeline(*original.metadata(source, root, single_file, configs, hub))
-        with original.unpacked(source.file(root, single_file), configs, hub) as (
-                converted, published):
-            return replace(pipeline(converted), source=published)
+        return original.unpacked(source.file(root, single_file),
+                                 lambda converted, published: replace(pipeline(converted), source=published),
+                                 configs, hub)
     if variables is not None or not weights:
         return pipeline(directory, sources.StoredWeights(source.name, root, source.subfolder or ""))
     index = json.loads((directory / "model_index.json").read_text())

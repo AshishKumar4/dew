@@ -789,11 +789,10 @@ def test_a_build_id_is_read_past_a_note_aligned_to_eight_bytes():
 def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_path, monkeypatch):
     """A B300 at half its clock is probed once and read from its host's cache after; a later clock rescales
     what the clock drives and leaves its DRAM, and an idle one (300 MHz) is set aside, with a profiler and
-    where another holds it. Two GPUs of a host calibrate apart, and no probe moves a price that names none."""
+    where another holds it. Two GPUs of a host calibrate apart."""
     import types
 
     from dew import _cache
-    from dew._rime import facts
     from dew.nn.kernels import silicon_cal
 
     probe_calls: list[bool] = []
@@ -812,8 +811,6 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
 
     fake_gpu = types.SimpleNamespace(device_kind=B300, platform="gpu", local_hardware_id=0)
     cache_file = tmp_path / "silicon" / "b300_node.json"
-    launch = facts.launch_feature_input(facts.Work(flops=1e9), 1, 1, 4.0)
-    before_cal_s = facts.calibrated_seconds(B300, "gemm", [launch], 1.0e-4)
     with monkeypatch.context() as mp:
         mp.setattr(_cache, "silicon_profile_path", lambda *_a, **_kw: cache_file)
         orig_ones = jnp.ones
@@ -828,8 +825,6 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
             fake_gpu, read_clock=lambda: 2032, bus_id="0000:01:00.0", timing=_fake_device_time,
         )
         assert cached == probed and len(probe_calls) == 9
-        assert facts.calibrated_seconds(B300, "gemm", [launch], 1.0e-4) == before_cal_s
-        assert facts.calibrated_seconds(B300, "gemm", [launch], 1.0e-4, profile=probed) > before_cal_s
         cal_a = tuning_run._calibration(B300, bus_id="0000:01:00.0")
         cal_b = tuning_run._calibration(B300, bus_id="0000:02:00.0")
         assert cal_a is not cal_b

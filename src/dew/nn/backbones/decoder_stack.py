@@ -95,7 +95,7 @@ from .layer_names import (
 from .layer_plan import LayerSpec
 from .pass_published import PassPublished, run_layers
 from .spanned import in_recomputed_pass, spanned_run
-from .stack_view import StackView, _on_stage_axis, _whole
+from .stack_view import StackView, _off_stage_axis, _on_stage_axis, _whole
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -1196,7 +1196,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
             x = _updated_in_backward(run, residual_carry(x), attention_metadata, remat, first)
         elif len(runs) == 1 and _spans_alone(layer_bank, run, x, periodic=periodic, train=train,
-                                             decode=decode, fetching=fetching, store=store, inputs=inputs):
+                                             decode=decode, fetching=fetching, inputs=inputs):
             kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
             spanned, published = spanned_run(
                 run, x if layer_bank is None else SpanCarry(x, layer_bank.state), layer_bank, read_rows,
@@ -1540,21 +1540,19 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
 
 
 def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, x,
-                 *, periodic: bool, train: bool, decode: bool, fetching: bool, store,
+                 *, periodic: bool, train: bool, decode: bool, fetching: bool,
                  inputs) -> TypeIs[SpanReads | None]:
     """Whether a run takes the write-once reverse (`spanned.spanned_run`): a residual-read pass's over its
     period's repeats (`SpanReads`: a later evaluation's reading its finished offsets, a first pass's reading
     none), or one reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), a layer or a
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
-    training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its layers'
-    parameters stacked as its scan reads them (made: no initialization's), reading the publications the layers
-    before it left as operands of its own (`store`, `_run_store`: its layers only read them, but for their
-    rows of what the passes publish, each sub-block's operands and outputs, `RunPasses`), reading no per-layer
-    input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under no capture of its modules'
-    outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied on
-    its own would leave. An interceptor's or a quantizer's run spans too: its sub-blocks' program is staged
-    where the forward runs them, under its hooks (`spanned._staged`), drawing each stream they draw a row each
-    (`scoped.fanned_streams`, row 17115's review)."""
+    training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
+    layers' parameters stacked as its scan reads them (made: no initialization's), reading no per-layer
+    input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under no capture of its
+    modules' outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer
+    applied on its own would leave. An interceptor's or a quantizer's run spans too: its
+    sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
+    each stream they draw a row each (`scoped.fanned_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and inputs is None and LAYER_ROWS not in run.variables
@@ -1974,7 +1972,7 @@ class DecoderBank:
     """The collections from the run's variables to the tree the stack lies in, empty for the run's own.
     A nested model that trains nothing holds its variables under a collection of the run's, a
     distillation's frozen teacher under `teacher`, and a host layout banks its stacks there
-    (`dew.training.execution.frozen_trees`)."""
+    (`dew.training.execution.frozen_trees`), as a pipeline's state stacks them by stage there (`lies`)."""
     frozen: bool = False
     """Whether `params` holds none of this site's stacked runs on one stage (`CausalTransformer.stage_sites`):
     every layer of the stack lies outside `params` (in `FROZEN` or `QUANTIZATION`), so `StageLocal` writes
@@ -1984,6 +1982,14 @@ class DecoderBank:
     (`Loop.gathered`, `loop_gathering._gathered_params`), which a stage-local state therefore keeps on its
     layers (`StageLocal.of`); a decode, which gathers none, holds its runs stacked as one stage's scan reads
     them (`layer_names.scanned_store`)."""
+
+    def lies(self, path: tuple[str, ...]) -> bool:
+        """Whether the stack's layers lie at `path`, the keys to a mapping from a run's variables, or from a
+        mirror of its parameters (an optimizer's moment): at `namespace` in a collection below `root`, or, of
+        the run's own, below a mirror's root."""
+        depth = len(self.root)
+        return ((path[:depth] == self.root and len(path) > depth and path[depth + 1:] == self.namespace)
+                or (not self.root and path == self.namespace))
 
 
 def microbatch_count(rows: int) -> int:
@@ -2051,7 +2057,9 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
     state_io = _on_stage_axis(x.reshape((stages, slots, *x.shape[1:])))
     shift = _on_stage_axis(jnp.zeros((stages, *x.shape[1:]), x.dtype))
     mesh = jax.sharding.get_abstract_mesh()
-    stage_ids = jnp.arange(stages)
+    stage_ids = _on_stage_axis(jnp.arange(stages))
+    # Each stage's pick out of values every stage holds, by an index off the axis, then placed on it.
+    picking = _off_stage_axis(stage_ids)
 
     @functools.partial(jax.shard_map, mesh=mesh, in_specs=P(STAGE_AXIS),
                        out_specs=P(STAGE_AXIS), axis_names={STAGE_AXIS})
@@ -2085,12 +2093,12 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
         slot = step % slots
         stream = jax.lax.dynamic_index_in_dim(state_io, slot, 1, keepdims=False)
         stages_in = _on_stage_axis(jnp.where(
-            jax.lax.broadcasted_iota(jnp.int32, shift.shape, 0) == 0, stream, shift))
-        ids = jnp.clip(step - stage_ids, 0, count - 1)
+            _on_stage_axis(jax.lax.broadcasted_iota(jnp.int32, shift.shape, 0)) == 0, stream, shift))
+        ids = jnp.clip(step - picking, 0, count - 1)
         stage_inputs = (None if inputs is None else jax.tree.map(_on_stage_axis, jax.vmap(
             lambda index, stage: jax.tree.map(lambda value: jax.lax.dynamic_slice_in_dim(
                 jax.lax.dynamic_index_in_dim(value, index, 0, keepdims=False),
-                view.offset + stage * per_stage, per_stage, axis=2), inputs))(ids, stage_ids)))
+                view.offset + stage * per_stage, per_stage, axis=2), inputs))(ids, picking)))
         # A box its module drew a parameter in carries the stage axis unnamed (`stack_layers`).
         run = nn.vmap(call_stage, variable_axes={True: 0}, split_rngs={True: True},
                       in_axes=0, out_axes=0, spmd_axis_name=STAGE_AXIS,
@@ -2109,7 +2117,8 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
     # Microbatch 0 finished stages - 1 iterations in, so it sits that
     # many slots along; the rest follow it in order.
     order = (np.arange(slots) + (stages - 1) % slots) % slots
-    finished = state_io[:, order].reshape((count, *x.shape[1:]))
+    # The stages' slots hold the whole batch's microbatches, read as one off the stage axis.
+    finished = _off_stage_axis(state_io[:, order]).reshape((count, *x.shape[1:]))
     return _whole(finished, batch_axis)
 
 
@@ -2247,12 +2256,14 @@ def _settled(module: nn.Module, prefixes: tuple[str, ...], x: jax.Array, layer: 
     """The dtype `x` settles in through `module`'s first stored block: its own, promoted with the
     block's output's, evaluated abstractly (nothing sown or drawn, a placeholder `params` key flax
     draws any other stream from), as `CausalTransformer.residual_dtype` reads a decoder's. A
-    stage-local store's first block is its stacked run's first row."""
+    stage-local store's first block is its stacked run's first row, which the evaluation reads the shape
+    of alone: a slice of it is refused where an Explicit stage axis places the run."""
     names = [f'{prefix}0' for prefix in prefixes]
     first = {}
     for collection, tree in module.variables.items():
         staged = tree.get('stages', {})
-        held = {name: tree[name] if name in tree else jax.tree.map(lambda leaf: leaf[0], staged[name])
+        held = {name: tree[name] if name in tree else jax.tree.map(
+                    lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype), staged[name])
                 for name in names if name in tree or name in staged}
         if held:
             first[collection] = held

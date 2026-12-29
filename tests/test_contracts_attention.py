@@ -265,6 +265,95 @@ def test_a_quantized_attention_step_is_taken_again_with_no_trace():
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other), strict=True)
 
 
+class _CausalOnValues(nn.Module):
+    """Causal attention on Rime of zero queries and keys over `value`, its rows' cumulative means; and the
+    pullback of a `cotangent` taken within the call (`pulled`)."""
+
+    @nn.compact
+    def __call__(self, value):
+        zeros = jnp.zeros_like(value)
+        return attention.scaled_dot_product_attention(zeros, zeros, value, implementation="rime", causal=True)
+
+    def pulled(self, value, cotangent):
+        _, pullback = jax.vjp(lambda held: self.__call__(held), value)
+        return pullback(cotangent)[0]
+
+
+class _DeclaredOnValues(_CausalOnValues):
+    """`_CausalOnValues` whose call is a declared derivative's (`derivatives.declared_derivative`): its
+    forward saves the values, its backward pulls its cotangent back through the call again, a vjp traced
+    where the reverse runs, after the model's call returned."""
+
+    @nn.compact
+    def __call__(self, value):
+        from dew.nn.derivative_kinds import Protected
+        from dew.nn.derivatives import declared_derivative
+
+        def causal(held):
+            zeros = jnp.zeros_like(held)
+            return attention.scaled_dot_product_attention(zeros, zeros, held, implementation="rime",
+                                                          causal=True)
+
+        def backward(saved, cotangent):
+            return jax.vjp(causal, saved)[1](cotangent)
+
+        return declared_derivative(Protected(), causal, lambda held: (causal(held), held), backward)(value)
+
+
+def _launched(fn, *args) -> list:
+    """The Rime launches `fn` of abstract `args` lowers to for an H100 (compile-only), each by its name and
+    config, in program order."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    return [(call.name, call.config) for call in kernel_calls(lowered_for(fn, args, "sm90"))
+            if call.kind == "rime"]
+
+
+def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does():
+    """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
+    contexts), its attention on Rime, lowered for an H100: the rule at its call takes it to Rime's quantized
+    launch (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
+    lowering to the same launches, neither the plain model's."""
+    qwix = pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    direct, wrapped, plain = (
+        _launched(lambda x, model=model: model.apply({}, x), value)
+        for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
+                      Quantization(dtype="int8").apply(_CausalOnValues()), _CausalOnValues()))
+    assert direct == wrapped != plain, (direct, wrapped, plain)
+
+
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared"])
+def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
+    whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
+    there too, a declared derivative's backward pulling it back again, `_DeclaredOnValues`), lowered for an
+    H100: its forward and reverse launch what its call does within the provider (`pulled`), the quantized
+    launch's forward and straight-through reverse, never a plain attention's that a rule asked past its
+    provider takes."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    model = Quantization(dtype="int8").apply(_DeclaredOnValues() if staged == "declared"
+                                             else _CausalOnValues())
+    value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+
+    def past(x, cotangent):
+        called = functools.partial(model.apply, {})
+        _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, x)
+        return pullback(cotangent)[0]
+
+    def within(x, cotangent):
+        return model.apply({}, x, cotangent, method=_CausalOnValues.pulled)
+
+    assert _launched(past, value, value) == _launched(within, value, value)
+
+
 def _quantized_attention(**call):
     """An int8 Qwix model's call on Rime's quantized launch (`attention_quantized`) and its variables at
     `query`, `key`, `value` and `valid`, the call's other arguments `call`."""
@@ -469,8 +558,7 @@ def _gated_attention(implementation, cos, sin, **options):
     from dew.nn.rope import rotation_prologue
 
     def call(query, key, value, gate, query_weight, key_weight):
-        _, tokens, _, width = query.shape
-        rotate = functools.partial(rotation_prologue, cos, sin, width, tokens,
+        rotate = functools.partial(rotation_prologue, cos, sin, query.shape[1],
                                    norm=RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False))
         return attention.scaled_dot_product_attention(
             query, key, value, implementation=implementation, causal=True,
@@ -898,10 +986,10 @@ def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_i
 
     def routed(implementation):
         def call(query, key, value, weight):
-            rotated = rotation_prologue(*angles, width, tokens, norm=norm, weight=weight)
+            rotated = rotation_prologue(*angles, tokens, norm=norm, weight=weight)
             q, k = {"key": (None, rotated), "another": (Hook(_doubled), None)}.get(sites, (rotated, None))
             if mixed:
-                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, width, tokens,
+                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, tokens,
                                       span="trailing" if sites == "spans" else "leading")
             return attention.scaled_dot_product_attention(query, key, value, implementation=implementation,
                                                            causal=True, query_prologue=q, key_prologue=k)
@@ -943,7 +1031,7 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
     weight = {"weightless": None, "offset": (scale - 1).astype(jnp.bfloat16),
               "master": scale}.get(case, scale.astype(jnp.bfloat16))
     scaling = {"scale": 0.5, "after": 1.5} if changed else {}
-    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight, **scaling)
+    hook = rotation_prologue(cos, sin, tokens, norm=norm, weight=weight, **scaling)
     launched = rime_prologues(hook, hook if changed else NO_HOOK, query, key)
     taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
     sides = [side.value for side in hook.sides]

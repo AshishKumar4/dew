@@ -56,7 +56,7 @@ class ChannelCase:
         io, gate = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
         if io is None or gate is None or len(self.shape) != 3 or 0 in self.shape:
             return None
-        return _rime_rows.ChannelWalk(sm=sm, multiprocessors=_rime_rows.target_facts()[0], shape=self.shape,
+        return _rime_rows.ChannelWalk(sm=sm, shape=self.shape,
                                       io_dtype=io, gate_dtype=gate, group=self.group, starts=self.starts,
                                       wkv4=self.wkv4)
 

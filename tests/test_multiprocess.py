@@ -72,6 +72,7 @@ CLOCKED = 17
 one global order a last global batch of one row, which one share holds and the other does not."""
 
 LOG_WRITER = Path(__file__).with_name("log_writer_worker.py")
+INTERRUPTED = Path(__file__).with_name("interrupted_worker.py")
 
 
 def dumped_params(out: Path, suffix: str = ".npz") -> dict:
@@ -842,14 +843,26 @@ def test_a_pipeline_whose_stages_are_each_one_processs_checkpoints_and_resumes(t
     its local tier and resumes from it, then from its persistent tier, each stage writing its own rows; and
     the persistent checkpoint, the plain per-layer one with its frozen scalar a layer, resumes in this one
     process on one stage (row 10780: each rank read each stage's finite flag, and Orbax refused each
-    stage's rows as host-local)."""
+    stage's rows as host-local). The other way, a distillation one device left, its teacher stored banked,
+    goes on over the pool's stages, each process reading its own stage's layers of it (row 20966); and a
+    frozen bank saved in float64, which a process with x64 off reads on its host, is cast onto its own."""
+    import jax
+    from stage_save_worker import distilled, wide_run
     from test_stage_local import ADAM, decoder, stream, trainer
 
     from dew.checkpoints import Checkpoints
     from dew.training import MeshSpec
 
+    distilled(MeshSpec().build(jax.devices()[:1]), tmp_path / "one device", 1)
+    wide_run(tmp_path / "wide")
     pool = run_pool("stage_save", tmp_path / "pool", 2, devices=2, run_dir=tmp_path / "run",
-                    local_dir=tmp_path / "local", script=Path(__file__).with_name("stage_save_worker.py"))
+                    local_dir=tmp_path / "local", one_device=tmp_path / "one device",
+                    script=Path(__file__).with_name("stage_save_worker.py"))
+    assert [report["went_on"] for report in pool] == [[2, True]] * 2, pool
+    # Both processes hold the layer both stages run, and each the two its own stage does.
+    held = [[2, 2, 2, 0, 0], [2, 0, 0, 2, 2]]
+    assert [report["wide"] for report in pool] == [[["float32", count, True] for count in counts]
+                                                   for counts in held], pool
     assert [report["finite"] for report in pool] == [[True, False]] * 2, pool
     # A scalar on the second stage and a vector on the first, written and read back by the processes that
     # hold them, the other making each with no shard; read by unmodified Orbax, each array's sharding record
@@ -1393,7 +1406,9 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, w
 def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote(tmp_path, mode):
     """A local restore preserves supplied arrays and reads the same progress and late score on every
     rank as the persistent step, including after a replica replaced a missing local copy; a local write
-    alone at a scored step's number reads none of that score (`retried`)."""
+    alone at a scored step's number reads none of that score (`retried`). Where one rank's own part of a
+    restore fails (`lone_restore_failures`), both raise where it is agreed, before the read or the exchange
+    they make together (row 20965's review: the other went on into it alone)."""
     reports = run_pool(mode, tmp_path / "out", 2, name="made", run_dir=tmp_path / "run", fsdp_size=2,
                        local_dir=tmp_path / "local")
     for report in reports:
@@ -2063,6 +2078,50 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
 
 
 @pytest.mark.distributed
+def test_a_pools_release_whose_write_reads_home_ends_together_wherever_an_interrupt_lands(tmp_path):
+    """A release two ranks publish together, its write reading home an array spanning both ranks' devices
+    (`collective.read_home`), an interrupt landing on rank 1 at each point of the call, the read's preflight,
+    its plan's vote, its gather and their agreements among them: each landing ends the call on both ranks
+    together, rank 1 on its interrupt and rank 0 on the peer's failure, the release unpublished; or lets
+    both publish it, rank 1 raising its interrupt past the publication (the review of row 20985's head: a
+    landing in the read's vote or past it left rank 0 waiting in the vote or the gather)."""
+    first, second = run_pool("swept_release", tmp_path / "pool", 2, devices=1, timeout=900,
+                             script=INTERRUPTED)
+    swept = list(zip(first["swept"], second["swept"], strict=True))
+    assert len(swept) > 2, (first, second)
+    # Rank 0 hears rank 1's interrupt as the peer's failure of the round it lands in (`PeerFailure`), or of
+    # the outcome its read agrees (`PeerCancelled`).
+    stopped = (("PeerFailure", "KeyboardInterrupt"), ("PeerCancelled", "KeyboardInterrupt"))
+    together = (("published", "published"), ("published", "KeyboardInterrupt"), *stopped)
+    for landing, ended in enumerate(swept):
+        assert ended in together, (landing, swept)
+        assert first["held"][landing] == (ended[0] == "published"), (landing, first)
+    assert set(stopped) & set(swept) and swept[-1] == ("published", "published"), swept
+
+
+@pytest.mark.distributed
+def test_an_interrupt_at_each_point_of_one_ranks_part_of_a_pools_read_leaves_no_peer_waiting(tmp_path):
+    """An interrupt landing on one rank at each point of a read two ranks make together past each one's own
+    part (`_coordination.admitting`) ends the call on both: wherever it lands, either both join the read, the
+    interrupted rank raising once it has, or neither does, the peer hearing it at their agreement (row
+    20965's review: one landing as the rank agreed spent its word unsaid, one landing past it left the peer in
+    the read alone, and one landing between a round's two barriers left the peer at the second). Where the
+    peer's own part fails at the agreement the interrupt lands around, both end there, neither meeting the
+    other's failure again at the next."""
+    first, second = run_pool("admitted_read", tmp_path / "pool", 2, devices=1, script=INTERRUPTED)
+    assert len(first["swept"]) == len(second["swept"]) > 2, (first, second)
+    for landing, (peer, own, *joined) in enumerate(zip(first["swept"], second["swept"], first["joined"],
+                                                       second["joined"], strict=True)):
+        assert own in ("read", "KeyboardInterrupt"), (landing, second)
+        assert joined == [peer == "read"] * 2 and peer in ("read", "PeerFailure"), (landing, first, second)
+    assert set(first["failed"]) == {"OSError"}, first
+    assert set(second["failed"]) == {"PeerFailure", "KeyboardInterrupt"}, second
+    assert not first["failed_joined"] and not second["failed_joined"]
+    assert first["swept"][-1] == second["swept"][-1] == "read"
+    assert {"read", "PeerFailure"} <= set(first["swept"]), first
+
+
+@pytest.mark.distributed
 def test_a_pools_lowering_publishes_only_what_every_rank_lowered_to_the_path_every_rank_named(tmp_path):
     """A pool's lowering for a target (`published_lowering`, `dew lower`'s): a path one rank alone names is
     refused on both ranks before either lowers; a lowering one rank's interrupt ends is published by none,
@@ -2073,7 +2132,7 @@ def test_a_pools_lowering_publishes_only_what_every_rank_lowered_to_the_path_eve
     call on every rank, published by all or by none: its path holds the programs where its peer published
     (row 20867's review: one landing between the lowering and its agreement, or past it, left the peer
     waiting at the next agreement)."""
-    reports = run_pool("lowering_export", tmp_path / "pool", 2, devices=1, timeout=600)
+    reports = run_pool("lowering_export", tmp_path / "pool", 2, devices=1, timeout=600, script=INTERRUPTED)
     assert all(report["stated"] not in ("published", "returned") for report in reports), reports
     assert [report["interrupted"] for report in reports] == ["PeerCancelled", "KeyboardInterrupt"], reports
     assert [report["agreed"] for report in reports] == ["published"] * 2, reports

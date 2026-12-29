@@ -14,7 +14,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
-from dew._files import replacing
+from dew._files import replaced
 
 
 def path() -> Path:
@@ -82,6 +82,8 @@ def _replaced(name: str, entry: str | None) -> None:
             return
         if kept and not kept.endswith("\n"):
             kept += "\n"
-        with replacing(target) as written:
+        def write(written) -> None:
             written.write_text(kept + (entry or ""))
             os.chmod(written, 0o600)
+
+        replaced(target, write)

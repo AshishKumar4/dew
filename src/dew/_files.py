@@ -2,8 +2,8 @@
 
 A run's record, a sweep's ledger, a rung, exported weights and their index
 are all read by other processes or a later run, some while the writer is
-still running. `replacing` hands out a temporary path beside the target,
-unique to this write, and renames it over the target once the block ends with
+still running. `replaced` hands its write a temporary path beside the target,
+unique to this write, and renames it over the target once the write returns with
 its bytes flushed to disk, so a crash at any point leaves either file whole.
 `write_atomically` is that for data in memory, and `staged` is it for a
 directory, which a cache publishes once. A location with a scheme (`gs://`,
@@ -112,45 +112,59 @@ def stat_identity(path: str | os.PathLike) -> tuple[str, int, int]:
     return str(Path(path).resolve()), status.st_size, status.st_mtime_ns
 
 
-@contextlib.contextmanager
-def replacing(path: str | os.PathLike, *, durable: bool = True) -> Iterator[epath.Path]:
-    """A path to write the new contents of `path` at, published over it when
-    the block ends and removed if the block raises.
+def replaced[T](path: str | os.PathLike, write: Callable[[epath.Path], T], *, durable: bool = True) -> T:
+    """`write(temporary)`, given a path to write the new contents of `path` at, published over it as
+    `write` returns and removed if it raises; what `write` returns.
 
     The temporary sits in `path`'s directory, so the rename never crosses a
     filesystem, and is created for this write alone, so concurrent writers of
     one target (threads, processes) never share it. The file published has
     the mode a plain write gives: the target's own, or a new file's under the
-    umask. A location with a scheme yields `path` itself. `durable` flushes the
+    umask. A location with a scheme is given `path` itself. `durable` flushes the
     contents to the disk before they are published; a cache whose every entry verifies
     itself as it is read (a digest the reader checks) publishes without it, a write a
     crash tears read as a miss.
+
+    The temporary is made, published and removed with interrupts held, and `write` and its flush alone let
+    them in (`interrupts_let`), so no interrupt lands between its descriptor's opening and closing, or
+    between its making and its removal's beginning, where it would leak the one or leave the other beside
+    `path` (row 20986).
     """
+    from dew._coordination import interrupts_held, interrupts_let
+
     if is_uri(str(path)):
-        yield epath.Path(path)
-        return
+        return write(epath.Path(path))
     target = Path(path)
     temporary = epath.Path(_beside(target, ".tmp"))
-    os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
-    try:
-        yield temporary
-        if durable:
-            with open(temporary, "rb+") as written:
-                os.fsync(written.fileno())
-        with contextlib.suppress(FileNotFoundError):
-            os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with interrupts_held():
+        os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+        try:
+            written = interrupts_let(lambda: write(temporary))
+            if durable:
+                interrupts_let(lambda: _flushed(temporary))
+            with contextlib.suppress(FileNotFoundError):
+                os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+            os.replace(temporary, target)
+            return written
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _flushed(path: epath.Path) -> None:
+    """`path`'s contents flushed to the disk."""
+    with open(path, "rb+") as written:
+        os.fsync(written.fileno())
 
 
 def write_atomically(path: str | os.PathLike, contents: str | bytes, *, durable: bool = True) -> None:
-    """Write `contents`, text or bytes, as the whole of `path` (`replacing`, its `durable`)."""
-    with replacing(path, durable=durable) as temporary:
+    """Write `contents`, text or bytes, as the whole of `path` (`replaced`, its `durable`)."""
+    def write(temporary: epath.Path) -> None:
         if isinstance(contents, str):
             temporary.write_text(contents)
         else:
             temporary.write_bytes(contents)
+
+    replaced(path, write, durable=durable)
 
 
 def written_once(path: str | os.PathLike, contents: str | bytes) -> bool:
@@ -175,36 +189,74 @@ def written_once(path: str | os.PathLike, contents: str | bytes) -> bool:
         temporary.unlink(missing_ok=True)
 
 
-@contextlib.contextmanager
-def staged(directory: Path) -> Iterator[Path]:
-    """A directory to write the contents of `directory` into, renamed to it
-    when the block ends and removed if the block raises.
+class Rounds(Protocol):
+    """How `staged` and `swapped` take each round of a publication, its making and its commit: called where
+    nothing agrees them (`_called`), a pool's agreement of each where one does (`agreed_reading`)."""
+
+    def __call__[R](self, operation: Callable[[], R], /) -> R: ...
+
+
+def _called[R](operation: Callable[[], R], /) -> R:
+    """`operation()`: `staged`'s and `swapped`'s rounds where nothing agrees them."""
+    return operation()
+
+
+def staged[T](directory: Path, write: Callable[[Path], T], *, rounds: Rounds = _called) -> T:
+    """`write(staging)`, given a directory to write the contents of `directory` into, which is renamed to
+    it as `write` returns and removed if it raises; what `write` returns.
 
     A `directory` another writer published first is kept, whole, and this
     write dropped: every writer publishes by the one rename. The directory
     is private (mode 0700) while it is written, so no other user reads a
     file of it before its publication, and takes the mode a folder made
     beside it takes under the umask when it is published (`_made_mode`).
+    Its making, its write and its publication are each one of `rounds` in
+    turn (a pool's agreement of each, `dew.interop.releases.pooled_destination`;
+    one call by default). It is made, published and removed with interrupts
+    held, and `write` alone lets them in (`interrupts_let`), inside its round,
+    so no interrupt lands between its making and its removal's beginning,
+    where it would leave it beside the directory (row 20874), and one pending
+    as the write begins is heard in its round by every process (row 20985).
     """
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    # Read before anything is written: a probe made once the write is done could find no inode left.
-    mode = _made_mode(directory.parent)
-    staging = _beside(directory, "")
-    os.mkdir(staging, 0o700)
-    try:
-        yield staging
-        staging.chmod(mode)
-        published(staging, directory)
-    finally:
-        _removed(staging)
+    from dew._coordination import interrupts_held, interrupts_let
+
+    made: list[Path] = []
+    modes: list[int] = []
+
+    def prepared() -> None:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        # Read before anything is written: a probe made once the write is done could find no inode left.
+        modes.append(_made_mode(directory.parent))
+        made.append(_private_folder(_beside(directory, "")))
+
+    def committed() -> None:
+        made[0].chmod(modes[0])
+        published(made[0], directory)
+
+    with interrupts_held():
+        try:
+            rounds(prepared)
+            written = rounds(lambda: interrupts_let(lambda: write(made[0])))
+            rounds(committed)
+            return written
+        finally:
+            for folder in made:
+                _removed(folder)
 
 
-def local_directory(destination: str, what: str) -> Path:
+def _private_folder(path: Path) -> Path:
+    """`path`, a folder made private (mode 0700) for a write of its own, refused where an entry holds it."""
+    os.mkdir(path, 0o700)
+    return path
+
+
+def local_directory(destination: str | Path, what: str) -> Path:
     """`destination` as the local directory `what` is published at in one rename (`swapped`), read as the
-    string it is: refused where it is a store's location (a `<scheme>://` URI, `gs://`, `s3://`), where no
-    rename publishes it whole, and which a path's reading would turn into a local folder of the store's
-    name, its `//` lost (row 14124's rule, `dew.interop.releases.refused_store`; row 20868)."""
-    if is_uri(destination):
+    string it is, before anything is written: refused where it is a store's location (a `<scheme>://` URI,
+    `gs://`, `s3://`), where no rename publishes it whole, and which a path's reading would turn into a
+    local folder of the store's name, its `//` lost, reported as the store's (rows 14124, 20868). A
+    release's, a saved run's export's and a lowering's export's alike."""
+    if is_uri(str(destination)):
         raise ValueError(f"{destination} is a store's location, where no {what} is published whole; write it "
                          "to a local directory and copy that whole")
     return Path(destination)
@@ -276,14 +328,15 @@ def published_counterpart(path: Path) -> Path | None:
     return directory / absolute.relative_to(staging) if absolute.is_relative_to(staging) else None
 
 
-@contextlib.contextmanager
-def swapped(directory: Path, foreign: Callable[[Entries, Entries, Path], set[Path]], *,
-            exchange: Callable[[Path, Path], None] = exchange_directories,
-            replaces: Callable[[Entries, Entries], Replacements] = same_entries
-            ) -> Iterator[Path]:
-    """A sibling directory to write the whole of `directory` into, which replaces it when the block ends
-    in one call, so a write that fails at any file leaves the one `directory` held whole and the one
-    that succeeds is put in place whole; removed if the block raises, or if its own setup fails.
+def swapped[T](directory: Path, foreign: Callable[[Entries, Entries, Path], set[Path]],
+               write: Callable[[Path], T], *,
+               exchange: Callable[[Path, Path], None] = exchange_directories,
+               replaces: Callable[[Entries, Entries], Replacements] = same_entries,
+               rounds: Rounds = _called) -> T:
+    """`write(staging)`, given a sibling directory to write the whole of `directory` into, which replaces it
+    as `write` returns in one call, so a write that fails at any file leaves the one `directory` held whole
+    and the one that succeeds is put in place whole; removed if `write` raises, or if its own setup fails.
+    What `write` returns.
 
     The publication is failure-safe, not a reader's snapshot: a path names the new tree from the exchange
     on, so a reader that opens a release's files one by one across a save may read files of both; a
@@ -306,64 +359,109 @@ def swapped(directory: Path, foreign: Callable[[Entries, Entries, Path], set[Pat
     then takes, each file and folder it writes where the earlier tree held one by that name with that one's
     group and mode, so a private destination's weights, or a private component's in a group of its own,
     are never readable by others. Dew's publishers of one
-    destination take its validation and replacement in turn (`_publishing`, a lock file of its own beside
+    destination take its validation and replacement in turn (`_Swap.committed`, a lock file of its own beside
     it), so one cannot validate a tree another then replaces; a writer outside Dew is not excluded.
     The earlier one is removed once it is out of place. `exchange` is the one call that exchanges the two
     (`exchange_directories`, Linux's `renameat2`), a filesystem's own, which a test of a filesystem that
-    has none passes in."""
-    directory = _located(Path(directory))
+    has none passes in.
 
-    def existing() -> os.stat_result | None:
+    Its setup, its write and its replacement are each one of `rounds` in turn (a pool's agreement of each,
+    `dew.interop.releases.published_release`; one call by default). Its lock's descriptor and its staging
+    are made, recorded and given back with interrupts held (`_Swap`), and the write alone lets them in
+    (`interrupts_let`), inside its round (`_Swap.written`), so no interrupt lands between a descriptor's
+    opening, or a folder's making, and its giving back's beginning, where it would leak it or leave it
+    beside the tree (row 20874), and one pending as the write begins is heard in its round, by every
+    process the rounds agree (row 20985)."""
+    from dew._coordination import interrupts_held
+
+    swap = _Swap(_located(Path(directory)), foreign, exchange, replaces)
+    with interrupts_held():
+        try:
+            rounds(swap.prepared)
+            # The staging named as the destination's while it is written, set and reset held, the write alone
+            # let in: one landing as the context was set, before its reset was armed, left a later caller's
+            # counterpart the inner export's (`published_counterpart`).
+            written = rounds(lambda: swap.written(write))
+            rounds(swap.committed)
+            return written
+        finally:
+            swap.given_back()
+
+
+class _Swap:
+    """One `swapped` publication of `directory`: its lock's descriptor and its staging, each recorded as it
+    is made (`prepared`) and given back as the call ends (`given_back`), the staging only once this write
+    made it: a name another entry already holds raises before anything here is removed, which would remove
+    that entry; the tree it replaces as the write began, the mode a folder made beside it takes and whether
+    the filesystem gives an entry its folder's group (`grpid`), each read before anything is written."""
+
+    def __init__(self, directory: Path, foreign: Callable[[Entries, Entries, Path], set[Path]],
+                 exchange: Callable[[Path, Path], None],
+                 replaces: Callable[[Entries, Entries], Replacements]):
+        self.directory, self.foreign, self.exchange, self.replaces = directory, foreign, exchange, replaces
+        self.opened: list[int] = []
+        self.folders: list[Path] = []
+        self.before: os.stat_result | None = None
+        self.made = 0
+        self.grpid: bool | None = None
+
+    def existing(self) -> os.stat_result | None:
         """`directory`'s own stat where it exists, a directory of its own, else None: anything else
         there refused."""
+        directory = self.directory
         if not os.path.lexists(directory):
             return None
         if directory.is_symlink() or not directory.is_dir():
             raise FileExistsError(f"{directory} is no directory of its own, which an export replaces")
         return directory.stat()
 
-    if directory.name.startswith(PUBLISHING_LOCK):
-        raise ValueError(f"{directory} is named as Dew's publishers' locks are: export under another name")
-    working = Path(os.getcwd())
-    if working == directory or directory in working.parents:
-        raise ValueError(f"{directory} is or holds the working directory, which its replacement would "
-                         "leave removed: export from another")
-    # Refused before the block writes anything, and again before the replacement, as the path is then.
-    before = existing()
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    # A new tree's mode read before anything is written: a probe once the write is done could find no
-    # inode left.
-    made = _made_mode(directory.parent)
-    # Whether this filesystem gives an entry its folder's group where the folder is not setgid (`grpid`),
-    # read before anything is written, as the mode is.
-    grpid = _keeps_folder_group(directory.parent)
-    # Its publication's lock file made or opened now, before anything is written, and locked at the commit.
-    lock = _publication_lock(directory)
-    staging = _beside(directory, ".staging")
-    # The staging removed on the way out only once this write made it: a name another entry already holds
-    # raises before anything here is removed, which would remove that entry (train 1450's review, F4).
-    made_folders: list[Path] = []
-    try:
-        os.mkdir(staging, 0o700)
-        made_folders.append(staging)
-        # The group the filesystem gave a folder made beside the release, read before anything else changes
-        # it: a folder not setgid given another group than its maker's is `grpid`'s, whatever no probe read
-        # (row 14088: no folder made at the commit).
+    def prepared(self) -> None:
+        """Refuse what no export replaces, read the tree it replaces and the folder's rules, and make the
+        lock and the staging."""
+        directory = self.directory
+        if directory.name.startswith(PUBLISHING_LOCK):
+            raise ValueError(f"{directory} is named as Dew's publishers' locks are: export under another "
+                             "name")
+        working = Path(os.getcwd())
+        if working == directory or directory in working.parents:
+            raise ValueError(f"{directory} is or holds the working directory, which its replacement would "
+                             "leave removed: export from another")
+        # Refused before anything is written, and again before the replacement, as the path is then.
+        self.before = before = self.existing()
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        # A probe once the write is done could find no inode left.
+        self.made = _made_mode(directory.parent)
+        self.grpid = _keeps_folder_group(directory.parent)
+        # Its publication's lock file made or opened now, and locked at the commit.
+        self.opened.append(_publication_lock(directory))
+        staging = _private_folder(_beside(directory, ".staging"))
+        self.folders.append(staging)
+        # The group the filesystem gave a folder made beside the release, read before anything else
+        # changes it: a folder not setgid given another group than its maker's is `grpid`'s, whatever no
+        # probe read (row 14088: no folder made at the commit).
         initial = staging.lstat()
-        if grpid is None and not initial.st_mode & stat.S_ISGID and initial.st_gid != os.getegid():
-            grpid = True
+        if self.grpid is None and not initial.st_mode & stat.S_ISGID and initial.st_gid != os.getegid():
+            self.grpid = True
         if before is not None:
             # The group and setgid inheritance of the tree it replaces, before anything is written in it.
             if staging.stat().st_gid != before.st_gid:
                 os.chown(staging, -1, before.st_gid)
             staging.chmod(0o700 | (stat.S_IMODE(before.st_mode) & stat.S_ISGID))
-        with scoped(_STAGED, (Path(os.path.abspath(staging)), directory)):
-            yield staging
-        with _publishing(lock):
-            held_at = existing()
-            written = _entries(staging)
+
+    def committed(self) -> None:
+        """Under the lock, refuse a tree holding what the export neither writes nor owns, grant the staging
+        the destination's access, and put it in place in one call. The lock is waited for with interrupts let
+        in, as another publisher of the release may hold it a long while: one landing in the wait, or as it
+        ends, leaves it to the descriptor's closing (`given_back`), which releases it."""
+        from dew._coordination import interrupts_let
+
+        staging, directory, lock = self.folders[0], self.directory, self.opened[0]
+        interrupts_let(lambda: locked(lock))
+        try:
+            held_at = self.existing()
+            entries = _entries(staging)
             held = {} if held_at is None else _entries(directory)
-            refused = set() if held_at is None else foreign(written, held, directory)
+            refused = set() if held_at is None else self.foreign(entries, held, directory)
             if refused:
                 raise FileExistsError(f"{directory} holds {sorted(map(str, refused))}, which the export "
                                       "would not write: export into an empty directory, or one holding only "
@@ -371,21 +469,34 @@ def swapped(directory: Path, foreign: Callable[[Entries, Entries, Path], set[Pat
             # The groups and access the published tree takes, bound under the lock to what the destination
             # is now (audit 2026-11-27 P05: a publisher that began before another's commit, or against no
             # tree, chose them from another view), while the staging is still private.
-            mode = _granted(staging, directory, held_at, made, grpid, written, replaces(written, held))
-            if held_at is None:
-                staging.chmod(mode)
-                os.rename(staging, directory)
-                return
+            mode = _granted(staging, directory, held_at, self.made, self.grpid, entries,
+                            self.replaces(entries, held))
             staging.chmod(mode)
             if held:
-                exchange(staging, directory)
+                self.exchange(staging, directory)
             else:
-                # An empty directory is replaced by a rename, which every filesystem makes in one step.
+                # No tree, or an empty one, is replaced by a rename, which every filesystem makes in one step.
                 os.rename(staging, directory)
-    finally:
-        for folder in made_folders:
+        finally:
+            unlocked(lock)
+
+    def written[T](self, write: Callable[[Path], T]) -> T:
+        """`write(staging)`, the publication's write, one of its rounds (`swapped`): the staging named as the
+        destination's while it is written, set and reset held, the write alone let in, inside the round, so an
+        interrupt pending as it begins is heard there by every process the rounds agree (row 20985: let in
+        before its round, a pending one raised on one process alone while the others entered the write's
+        agreement)."""
+        from dew._coordination import interrupts_let
+
+        with scoped(_STAGED, (Path(os.path.abspath(self.folders[0])), self.directory)):
+            return interrupts_let(lambda: write(self.folders[0]))
+
+    def given_back(self) -> None:
+        """The staging (or the earlier tree an exchange put in its place) removed, the lock closed."""
+        for folder in self.folders:
             _removed(folder)
-        os.close(lock)
+        for descriptor in self.opened:
+            os.close(descriptor)
 
 
 def _removed(tree: Path) -> None:
@@ -642,43 +753,52 @@ def _keeps_folder_group(parent: Path) -> bool | None:
     setgid bit cleared and, where it is in the maker's group, given another group the maker may give (one
     of its own, or any where it is root), and a folder made in it. None where no other group is the
     maker's to give, whose answer no probe reads (`_granted` then gives the publisher's group)."""
+    from dew._coordination import interrupts_held
+
     egid = os.getegid()
     others = sorted(set(os.getgroups()) - {egid}) or ([egid + 1] if os.geteuid() == 0 else [])
     probe = _beside(parent / "probe", ".group")
-    probe.mkdir(0o700)
-    try:
-        # Read off the probe alone, setgid cleared, never off `parent`, whose group may change between any
-        # two reads of it (train 1430's review: two snapshots agreeing across a regrouping read a group the
-        # probe was never made under).
-        made = probe.stat()
-        probe.chmod(0o700)
-        if made.st_gid == egid:
-            if not others:
-                return None
-            try:
-                os.chown(probe, -1, others[0])
-            except OSError as refused:
-                # A maker whose rights give no other group (root without CAP_CHOWN, or in a namespace
-                # mapping none): no answer read, which a commit refuses where it decides a group.
-                logging.getLogger(__name__).info("no group probe of %s: %s", parent, str(refused))
-                return None
-        inner = probe / "inner"
-        inner.mkdir()
-        return inner.stat().st_gid == probe.stat().st_gid
-    finally:
-        _removed(probe)
+    # Made, read and removed with interrupts held, as a short probe is: one landing between its making and
+    # its removal left it beside the tree it was made for (row 20874).
+    with interrupts_held():
+        probe.mkdir(0o700)
+        try:
+            # Read off the probe alone, setgid cleared, never off `parent`, whose group may change between
+            # any two reads of it: two snapshots agreeing across a regrouping read a group the probe was
+            # never made under.
+            made = probe.stat()
+            probe.chmod(0o700)
+            if made.st_gid == egid:
+                if not others:
+                    return None
+                try:
+                    os.chown(probe, -1, others[0])
+                except OSError as refused:
+                    # A maker whose rights give no other group (root without CAP_CHOWN, or in a namespace
+                    # mapping none): no answer read, which a commit refuses where it decides a group.
+                    logging.getLogger(__name__).info("no group probe of %s: %s", parent, str(refused))
+                    return None
+            inner = probe / "inner"
+            inner.mkdir()
+            return inner.stat().st_gid == probe.stat().st_gid
+        finally:
+            _removed(probe)
 
 
 def _made_mode(parent: Path) -> int:
     """The mode a folder made in `parent` takes under the process's umask, the parent's setgid bit among it:
     read off one made and removed before anything is written, the umask read nowhere else, so no other
     thread's is changed."""
+    from dew._coordination import interrupts_held
+
     probe = _beside(parent / "probe", ".mode")
-    probe.mkdir()
-    try:
-        return stat.S_IMODE(probe.stat().st_mode)
-    finally:
-        probe.rmdir()
+    # Made, read and removed with interrupts held, as `_keeps_folder_group`'s probe is (row 20874).
+    with interrupts_held():
+        probe.mkdir()
+        try:
+            return stat.S_IMODE(probe.stat().st_mode)
+        finally:
+            probe.rmdir()
 
 
 def _located(directory: Path) -> Path:
@@ -693,12 +813,12 @@ def _located(directory: Path) -> Path:
 
 PUBLISHING_LOCK = ".dew-lock-"
 """The prefix of the file beside a release whose exclusive lock Dew's publishers of it take in turn
-(`_publishing`): `.dew-lock-` and a digest of the release's name, short whatever the name's length, a name
+(`_Swap.committed`): `.dew-lock-` and a digest of the release's name, short whatever the name's length, a name
 no release takes (`swapped` refuses one)."""
 
 
 def _publication_lock(directory: Path) -> int:
-    """Dew's lock file of `directory`'s publication opened (`_publishing`), its own file beside it named by a
+    """Dew's lock file of `directory`'s publication opened (`locked`), its own file beside it named by a
     digest of its name (`PUBLISHING_LOCK`), so one destination's publication holds no other's. The file is
     opened for writing, which an exclusive lock takes on every filesystem (NFS's among them), no link
     followed to it: an existing one as it is (a sticky folder refuses creating over another user's), else
@@ -716,18 +836,6 @@ def _lock_path(directory: Path) -> Path:
     and a digest of its name. Keyed by the name as given: publishers of one release name it alike; two
     spellings a case-folding filesystem takes for one entry take two locks (row 13744)."""
     return directory.parent / (PUBLISHING_LOCK + hashlib.sha256(os.fsencode(directory.name)).hexdigest()[:16])
-
-
-@contextlib.contextmanager
-def _publishing(lock: int) -> Iterator[None]:
-    """Hold Dew's lock of a release's publication, an exclusive lock of its lock file (`lock`, its
-    descriptor, `_publication_lock`; `locked`), so its publishers validate and replace it one at a time;
-    released on exit, the descriptor its caller's to close."""
-    locked(lock)
-    try:
-        yield
-    finally:
-        unlocked(lock)
 
 
 Lockable = int | io.IOBase

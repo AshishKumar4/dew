@@ -467,10 +467,6 @@ class GpuTarget(_facts.TargetView):
     def bf16_peak(self) -> float | None:
         return self.peaks.get("bf16")
 
-    @property
-    def fp8_peak(self) -> float | None:
-        return self.peaks.get("fp8")
-
     def tensor_rate(self, mode: str) -> float | None:
         return self._rime_handle.tensor_rate(mode)
 

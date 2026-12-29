@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import json
@@ -14,6 +15,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
+from float64_terms import float64_terms
 from map_judge import marked_seeds
 from model_support import assert_forwards_alike, float64_twin
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
@@ -30,12 +32,13 @@ from dew.nn.backbones.decoder_block import Mixture, remat_policy
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.backbones.looping import refined_point
-from dew.nn.hyper_connections import HyperConnections
+from dew.nn.hyper_connections import HyperConnection, HyperConnections
 from dew.nn.kernels import generation
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
 from dew.nn.moe import ROUTER_COLLECTION
+from dew.nn.norms import NormSite
 from dew.nn.pass_rules import (
     PassTransition,
     ResidualReads,
@@ -225,31 +228,154 @@ def test_fresh_transitions_and_write_control_leave_a_loop_at_its_stock_model(rul
                               seeds=SEEDS)
 
 
-def test_a_transitioned_loop_trains_alike_on_every_path():
-    """A loop whose transitions and write control are drawn nonzero computes its logits and their gradients
-    alike on every path a training call takes: its passes scanned as run plainly, and under a remat rung
-    keeping named residuals (its later passes' write control a traced operand of the rung); its whole window
-    recomputed (`Loop.remat`) as run eagerly; its cut window (`backprop_steps`) deduplicated across passes,
-    and its spans' sub-blocks stepped in chunks (`RematPolicy.spanned_chunk`), as the cut run plainly."""
+def _trained_sites() -> dict[str, tuple[CausalTransformer, str, CausalTransformer]]:
+    """The paths a training call of the transitioned loop takes, by label: each model, the layer scan it
+    runs under and the model its reference runs plainly."""
     looped, _ = _looped()
     eager = dataclasses.replace(_with_loop(looped, remat=False, backprop_steps=None), remat=None)
     cut = dataclasses.replace(_with_loop(looped, remat=False), remat=None)
     chunked = dataclasses.replace(
         looped, remat=dataclasses.replace(REMAT, spanned_local=True, spanned_chunk=1))
-    sites = (
-        (eager, "scanned", eager, "an eager loop scanned"),
-        (dataclasses.replace(eager, remat=REMAT), "scanned", eager, "an eager loop under a remat rung"),
-        (_with_loop(looped, backprop_steps=None), "scanned", eager, "a recomputed loop"),
-        (looped, "scanned", cut, "a recomputed cut window"),
-        (chunked, "scanned", cut, "a cut window stepped a chunk of a span at a time"),
-    )
+    return {"an eager loop scanned": (eager, "scanned", eager),
+            "an eager loop under a remat rung": (dataclasses.replace(eager, remat=REMAT), "scanned", eager),
+            "a recomputed loop": (_with_loop(looped, backprop_steps=None), "scanned", eager),
+            "a recomputed cut window": (looped, "scanned", cut),
+            "a cut window stepped a chunk of a span at a time": (chunked, "scanned", cut)}
+
+
+COLLAPSED = {NormSite.INPUT: "attn_hc", NormSite.POST_ATTENTION: "ffn_hc"}
+"""The hyper-connection site whose read each of a layer's pre-norms collapses (`CollapsingNorm.collapsed`)."""
+PRELUDE = frozenset((f"layers_{index}",) for index in range(LOOP.layers[0]))
+"""The layers before the loop: the first's streams are copies of one embedding, along every read."""
+
+
+@functools.cache
+def _read_cotangents(model: CausalTransformer):
+    """`model`'s training call's loss (its logits along a cotangent) by a probe beside each prelude
+    hyper-connection read's streams (`CollapsingNorm.collapsed`), and that loss's gradient in the probes,
+    compiled once: each read's streams, its weights and its norm's epsilon beside it, by its layer, site and
+    call."""
+    def site_of(context):
+        # The prelude's layers alone, whose calls lie in the model's own trace, outside the loop's programs.
+        path = context.module.path
+        if path[:1] not in PRELUDE:
+            return None
+        if isinstance(context.module, HyperConnection) and context.method_name == "mapping":
+            return path[:-1], path[-1]
+        if context.method_name == "collapsed" and path[-1] in COLLAPSED:
+            return path[:-1], COLLAPSED[path[-1]]
+        return None
+
+    def loss(probes, variables, ids, cotangent):
+        counted, read = collections.Counter(), {}
+
+        def interceptor(next_fun, args, kwargs, context):
+            site = site_of(context)
+            if site is None:
+                return next_fun(*args, **kwargs)
+            key = (*site, counted[(*site, context.method_name)])
+            counted[(*site, context.method_name)] += 1
+            if context.method_name == "mapping":
+                pre, post, comb = next_fun(*args, **kwargs)
+                read[key] = (args[0], pre, jnp.asarray(context.module.norm_eps, pre.dtype))
+                return pre, post, comb
+            # The read's streams, a probe beside them: its cotangent each stream's weight times the read's.
+            streams, *rest = args
+            return next_fun(streams + probes.get(key, 0.0), *rest, **kwargs)
+
+        with nn.intercept_methods(interceptor), generation.chosen(layer_scan="plain"):
+            logits = model.apply(variables, ids, train=True, loop_passes=jnp.int32(PASSES))
+        return jnp.vdot(logits, cotangent), read
+
+    return loss, jax.jit(jax.grad(loss, has_aux=True))
+
+
+def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
+    """Each prelude hyper-connection site's float64 terms of its pre-mixing rows' gradients, squared, by its
+    layer and site: `fn`'s first `hc` rows, `base`'s and `scale`'s first entries. A pre weight's gradient
+    sums its stream's products with the read's cotangent, which the read's norm leaves orthogonal to the
+    read, so where the streams lie along it (every stream at layer 0, a copy of one embedding) those
+    products cancel inside the gradient's sum over tokens: its terms are theirs, carried through that sum as
+    `float64_terms` carries a sum's terms."""
+    loss, pulled_by = _read_cotangents(model)
+    shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
+    probes = {key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()}
+    pulled, read = pulled_by(probes, variables, ids, cotangent)
+    squares = {}
+    for (layer, site, call), (streams, pre, eps) in read.items():
+        products = jnp.sqrt(jnp.sum(jnp.square(pulled[(layer, site, call)] * streams / pre[..., None]), -1))
+        weights = functools.reduce(lambda tree, name: tree[name], layer, variables["params"])[site]
+        scale = weights["scale"][0] if "scale" in weights else 1.0
+        hc, flat = streams.shape[-2], streams.reshape(*streams.shape[:2], -1)
+        normed = flat / jnp.sqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
+        mixes = (normed @ weights["fn"].T)[..., :hc]
+        slope = jax.nn.sigmoid(mixes * scale + weights["base"][:hc])
+        each = slope * (1 - slope) * products
+        rows, biases, scales = squares.get((layer, site), (0.0, 0.0, 0.0))
+        squares[(layer, site)] = (rows + jnp.einsum("bts,bti->si", jnp.square(each * scale),
+                                                    jnp.square(normed)),
+                                  biases + jnp.sum(jnp.square(each), axis=(0, 1)),
+                                  scales + jnp.sum(jnp.square(each * mixes)))
+    return squares
+
+
+def _raised(terms, floor) -> np.ndarray:
+    """`terms` with its first entries, as many as `floor` holds, at least `floor`."""
+    held = np.array(terms)
+    held[:len(floor)] = np.maximum(held[:len(floor)], floor)
+    return held
+
+
+def _trained_terms(reference: CausalTransformer):
+    """The terms of `reference`'s float64 training call (`float64_terms`), each hyper-connection site's
+    pre-mixing rows at least their terms through the cancellation inside them (`_stream_terms`)."""
+    model = float64_twin(reference)
+    truth = _trained(model, "plain")
+
+    def terms(variables, ids, cotangent):
+        logits, gradients = jax.tree.map(np.array, float64_terms(truth, variables, ids, cotangent)[1])
+        for (layer, site), held in _stream_terms(model, variables, ids, cotangent).items():
+            weights = functools.reduce(lambda tree, name: tree[name], layer, gradients["params"])[site]
+            for name, floor in zip(("fn", "base", "scale"), held, strict=True):
+                if name in weights:
+                    weights[name] = _raised(weights[name], np.atleast_1d(np.sqrt(np.asarray(floor))))
+        return logits, gradients
+    return terms
+
+
+@pytest.mark.parametrize("label", [
+    pytest.param("an eager loop scanned", id="eager-scanned",
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+    pytest.param("an eager loop under a remat rung", id="eager-remat",
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+    pytest.param("a recomputed loop", id="recomputed",
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+    pytest.param("a recomputed cut window", id="recomputed-cut",
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
+    pytest.param("a cut window stepped a chunk of a span at a time", id="chunked-cut",
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64))])
+def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
+    """A loop whose transitions and write control are drawn nonzero computes its logits and their gradients
+    alike on every path a training call takes: its passes scanned as run plainly, and under a remat rung
+    keeping named residuals (its later passes' write control a traced operand of the rung); its whole window
+    recomputed (`Loop.remat`) as run eagerly; its cut window (`backprop_steps`) deduplicated across passes,
+    and its spans' sub-blocks stepped in chunks (`RematPolicy.spanned_chunk`), as the cut run plainly."""
+    model, layer_scan, reference = _trained_sites()[label]
     # A gradient of a few elements a layer (a hyper-connection's scale) sums its tokens' terms, which some
     # draws cancel to a residue: seed 31's layers_0 hc scale is 1/700 of the median draw's, every program's
     # error there 2 to 3% of it, the plain cut window's own among them. Each row is sized by its terms.
-    for model, layer_scan, reference, label in sites:
-        assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
-                        _routed_draw(looped, 0x7E0), label, seeds=TRAINED_SEEDS,
-                        truth_fn=_trained(float64_twin(reference), "plain"), terms=True)
+    # A GDN's decay leaves and a later prelude layer's hyper-connection bases, a few elements a layer, sum
+    # their tokens' terms, one element ruling a draw's error: their pooled ratios' draws heavy-tailed about
+    # parity, which the weighed check judges in units of the reference's rounding there.
+    assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
+                    _routed_draw(_looped()[0], 0x7E0), label, seeds=marked_seeds(request),
+                    truth_fn=_trained(float64_twin(reference), "plain"), terms=_trained_terms(reference),
+                    conditioning=request.node.get_closest_marker("check1_shards").kwargs["conditioning"])
 
 
 def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time():
@@ -682,11 +808,16 @@ def test_plain_lora_names_no_routed_expert_of_a_fused_bank():
 
 
 # The exchange's draws spread over map tasks (`map_judge`), the trained sites' five looks' worth, a look a
-# task: its six layers' leaves of a few elements a layer resolve no sooner.
+# task: its six layers' leaves of a few elements a layer resolve no sooner. A group over two devices sends a
+# frozen expert one token now and then, whose kernel's gradient rows are that token's inputs times one row
+# each: a row's error is its input's, which cancellation upstream amplifies alike in both arms (gate_proj's
+# and up_proj's worst rows both 2.721e-02 of their size), one value ruling the row, so the site
+# declares its weighed check (`assert_as_exact`'s `conditioning`, sized paired at 256 on the fleet).
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("experts", "groups", "devices"), [
     pytest.param(8, 2, 2, id="8-2-2", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
-    pytest.param(8, 2, 4, id="8-2-4", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
+    pytest.param(8, 2, 4, id="8-2-4", marks=pytest.mark.check1_shards(
+        seeds=320, per_task=64, conditioning=256, conditioning_per_task=64)),
     pytest.param(6, 2, 3, id="6-2-3", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
     pytest.param(8, 8, 2, id="8-8-2", marks=pytest.mark.check1_shards(seeds=320, per_task=64))])
 def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, groups, devices, request):
@@ -728,7 +859,8 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
     # The routers' and norms' leaves, a few elements a layer, sum their tokens' terms: each row sized by them.
     assert_as_exact(as_given(meshed), dew_path(_differentiated(logits)), clearing(draw, clears),
                     f"grouped expert LoRA, {experts} experts in {groups} groups over {devices} devices",
-                    seeds=marked_seeds(request), truth_fn=_differentiated(applied(wide)), terms=True)
+                    seeds=marked_seeds(request), truth_fn=_differentiated(applied(wide)), terms=True,
+                    conditioning=request.node.get_closest_marker("check1_shards").kwargs.get("conditioning"))
 
 
 @pytest.mark.mesh(devices=2)

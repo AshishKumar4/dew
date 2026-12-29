@@ -75,14 +75,17 @@ def unpacked(path: str | os.PathLike[str]) -> Path:
     target = Path(dew_cache_dir()) / "dduf" / _key(source)
     if (target / "model_index.json").is_file():
         return target
-    with staged(target) as staging, open(source, "rb") as archive:
-        for name, (offset, length) in _local_entries(source).items():
-            destination = staging / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with open(destination, "wb") as out:
-                for start in range(0, length, _CHUNK):
-                    piece = min(_CHUNK, length - start)
-                    out.write(_ranged(archive, offset + start, piece, f"{source} {name}"))
+    def extracted(staging: Path) -> None:
+        with open(source, "rb") as archive:
+            for name, (offset, length) in _local_entries(source).items():
+                destination = staging / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with open(destination, "wb") as out:
+                    for start in range(0, length, _CHUNK):
+                        piece = min(_CHUNK, length - start)
+                        out.write(_ranged(archive, offset + start, piece, f"{source} {name}"))
+
+    staged(target, extracted)
     return target
 
 
@@ -160,11 +163,13 @@ def metadata(
 
     target = Path(dew_cache_dir()) / "dduf" / key
     if not (target / "model_index.json").is_file():
-        with staged(target) as staging:
+        def decoded(staging: Path) -> None:
             for name, encoded in files.items():
                 destination = staging / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(base64.b64decode(encoded))
+
+        staged(target, decoded)
     specs: dict[str, Mapping[str, jax.ShapeDtypeStruct]] = {
         file: {tname: stored_spec(tname, shape, tag, file) for tname, (shape, tag) in tensor_specs.items()}
         for file, tensor_specs in headers.items()

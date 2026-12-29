@@ -1013,81 +1013,27 @@ def gated_quantizations(program) -> int:
     return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
 
 
-def test_a_gated_activation_is_traced_once_at_each_domain():
-    """A gated activation's element program reads its captures and translates from one trace of it
-    (`mx_quantize.gated_program`), once at each domain: asked again at the same half-width it traces
-    nothing, at another it traces once more."""
-    from dew.nn.kernels import mx_quantize
-
-    bodies = []
-
-    def counted(gate, up):
-        bodies.append(gate.shape)
-        return gate * up
-
-    first = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 128))
-    again = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 128))
-    wider = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 256))
-    assert isinstance(first, str) and isinstance(wider, str) and again == first
-    assert bodies == [(256, 128), (256, 256)]
-
-
 _GAIN = [2.0]
 
 
-def test_a_gated_activation_reading_a_fact_is_translated_again_where_it_answers_otherwise():
-    """A gated activation whose arithmetic a declared fact chooses (`_facts.traced_fact`, as a model's
-    quantization rule is): its kept program holds where the fact answers as when it was made, is made again
-    where it answers otherwise, and a trace taking it reads the fact as its making did (`mx_quantize._GATED`,
-    `dew._cache.holding`)."""
-    from dew import _facts
-    from dew.nn.kernels import mx_quantize
-
-    @_facts.traced_fact
-    def gain() -> float:
-        return _GAIN[0]
-
-    def scaled(gate, up):
-        return gate * up * gain()
-
-    _GAIN[0] = 2.0
-    first = mx_quantize.gated_program(scaled, jnp.bfloat16, (256, 128))
-    _GAIN[0] = 3.0
-    second = mx_quantize.gated_program(scaled, jnp.bfloat16, (256, 128))
-    with _facts.recording() as reads:
-        again = mx_quantize.gated_program(scaled, jnp.bfloat16, (256, 128))
-    assert isinstance(first, str) and first != second and again == second
-    assert any(question[0].endswith(".gain") for question in reads), reads
-
-
-def test_a_gated_activations_kept_program_holds_no_activation_alive():
-    """A gated activation's program or refusal kept for its next quantization (`mx_quantize._GATED`) holds no
-    reference to it, a refusal's exception among it: a closure made for one call and dropped is collected,
-    whether Rime's element programs state it or not."""
+def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
+    """A gated MXFP8 quantization (`formats.MxFp8.gated`) binds its activation on each real logical
+    half-width, handles unhashable callables, invalidates cached programs when a traced fact changes,
+    releases dropped closures (stated and unstated), and declines captured device arrays with zero D2H
+    copy (rows 20643, 20972)."""
     import gc
     import weakref
 
-    from dew.nn.kernels import mx_quantize
-
-    for stated in (True, False):
-        made = (lambda gate, up: gate * up) if stated else (lambda gate, up: jnp.sort(gate, axis=-1) * up)
-        held = weakref.ref(made)
-        mx_quantize.gated_program(made, jnp.bfloat16, (256, 128))
-        del made
-        gc.collect()
-        assert held() is None
-
-
-def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
-    """A gated MXFP8 quantization binds its activation on the real logical half-width (not the [2, 3] probe),
-    shares one normalized descriptor between admission and emission, handles unhashable callables, and
-    declines captured device arrays without any device-to-host copy."""
-    from dew.nn.kernels import mx_quantize
+    from dew import _facts
 
     rng = np.random.default_rng(20643)
     joined = jnp.asarray(rng.normal(size=(256, 256)), jnp.bfloat16)
+    wider = jnp.asarray(rng.normal(size=(256, 512)), jnp.bfloat16)
+
+    observed: list[tuple[int, int]] = []
 
     def width_scaled(gate, up):
+        observed.append((int(gate.shape[0]), int(gate.shape[-1])))
         return gate * up / gate.shape[-1]
 
     class _UnhashableAct:
@@ -1096,24 +1042,60 @@ def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
         def __call__(self, gate, up):
             return gate * up / gate.shape[-1]
 
-    def expected(x):
+    def expected(x, factor=None):
         half = x.shape[-1] // 2
         g, u = x[..., :half].astype(jnp.bfloat16), x[..., half:].astype(jnp.bfloat16)
-        return formats.MxFp8.quantized((g * u / half).astype(jnp.bfloat16))
+        val = (g * u / half) if factor is None else (g * u * factor)
+        return formats.MxFp8.quantized(val.astype(jnp.bfloat16))
 
-    ref = expected(joined)
-    for act in (width_scaled, _UnhashableAct()):
-        with (generation.assumed("sm100"), generation.chosen(mx_quantize="rime"),
-              generation.routes() as routes):
-            got = jax.jit(lambda x, act=act: formats.MxFp8.gated(x, act, out_dtype=jnp.bfloat16))(joined)
-        assert [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE] == ["rime"], routes
+    # Distinct logical half-widths (128 and 256) and unhashable callables decode identically to reference;
+    # reusing one activation across two fresh outer traces at the same domain traces it once, then re-traces
+    # at a new logical half-width.
+    for x_in, acts in ((joined, (width_scaled, width_scaled, _UnhashableAct())), (wider, (width_scaled,))):
+        ref = expected(x_in)
+        for act in acts:
+            with (generation.assumed("sm100"), generation.chosen(mx_quantize="rime"),
+                  generation.routes() as routes):
+                got = jax.jit(lambda x, act=act: formats.MxFp8.gated(x, act, out_dtype=jnp.bfloat16))(x_in)
+            assert [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE] == ["rime"], routes
+            np.testing.assert_array_equal(
+                np.asarray(got.decoded(jnp.float32)), np.asarray(ref.decoded(jnp.float32)))
+    assert observed == [(256, 128), (256, 256)], observed
+
+    # A gated activation reading a declared `_facts.traced_fact` reuses its cached program at the same fact,
+    # re-translates once when the fact changes, and records its dependency on cache hits.
+    @_facts.traced_fact
+    def gain() -> float:
+        return _GAIN[0]
+
+    fact_traces: list[float] = []
+
+    def fact_scaled(gate, up):
+        val = gain()
+        fact_traces.append(val)
+        return gate * up * val
+
+    for val, want_traces in ((2.0, 1), (2.0, 1), (3.0, 2)):
+        _GAIN[0] = val
+        with generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
+            got_f = jax.jit(lambda x: formats.MxFp8.gated(x, fact_scaled, out_dtype=jnp.bfloat16))(joined)
         np.testing.assert_array_equal(
-            np.asarray(got.decoded(jnp.float32)), np.asarray(ref.decoded(jnp.float32)))
+            np.asarray(got_f.decoded(jnp.float32)), np.asarray(expected(joined, val).decoded(jnp.float32)))
+        assert len(fact_traces) == want_traces, (val, fact_traces)
+    with _facts.recording() as reads, generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
+        jax.jit(lambda x: formats.MxFp8.gated(x, fact_scaled, out_dtype=jnp.bfloat16)).trace(joined)
+    assert len(fact_traces) == 2, fact_traces
+    assert any(question[0].endswith(".gain") for question in reads), reads
 
-    # Distinct logical half-widths cache distinct element programs rather than sharing one fixed probe.
-    p128 = mx_quantize.gated_program(width_scaled, jnp.bfloat16, (256, 128))
-    p256 = mx_quantize.gated_program(width_scaled, jnp.bfloat16, (256, 256))
-    assert isinstance(p128, str) and isinstance(p256, str) and p128 != p256
+    # Neither cached programs nor cached refusals retain references to dropped activation closures.
+    for stated in (True, False):
+        made = (lambda gate, up: gate * up) if stated else (lambda gate, up: jnp.sort(gate, axis=-1) * up)
+        held = weakref.ref(made)
+        with generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
+            jax.jit(lambda x, fn=made: formats.MxFp8.gated(x, fn, out_dtype=jnp.bfloat16)).trace(joined)
+        del made
+        gc.collect()
+        assert held() is None
 
     # Captured concrete device array falls back cleanly to XLA with zero D2H copy during admission/tracing.
     device_gain = jnp.asarray(rng.uniform(0.5, 1.5, size=(128,)), jnp.float32)

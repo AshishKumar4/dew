@@ -1,4 +1,4 @@
-"""Case keys and dispatch for checked-in generated modules, without loading the dev-time registry."""
+"""Case keys and dispatch for the checked-in generated module, without loading the dev-time registry."""
 
 import dataclasses
 from collections.abc import Callable, Mapping, Sequence
@@ -7,55 +7,33 @@ from types import ModuleType
 import jax
 import jax.numpy as jnp
 from jax._src import core as jax_core
-from jax.core import ShapedArray
 
 from dew.nn.derivatives import Realization, Statement, bind
 
 
-def case_of(operands: Sequence) -> tuple:
-    """The flat, unplaced array ABI admitted by the generator."""
-    return tuple((tuple(value.shape), jnp.dtype(value.dtype).name) for value in operands)
-
-
-def refused(operands: Sequence) -> str | None:
-    """Why `operands` are not the generated ABI, strongly typed unplaced arrays alone: a Python number, a
-    weakly typed value or a placed one keys no case as the written math reads it. None where they are."""
-    for operand in operands:
-        if not (hasattr(operand, "shape") and hasattr(operand, "dtype")):
-            return f"an operand of type {type(operand).__name__}, not an array"
-        aval = jax.typeof(operand)
-        if not isinstance(aval, ShapedArray) or aval.weak_type or not aval.sharding.mesh.empty:
-            return f"an operand {aval}, not a strongly typed unplaced array"
-    return None
-
-
 @dataclasses.dataclass(frozen=True)
 class Forms:
-    """A generated function's checked forms by policy, target and case, and its return convention: one value
-    (`single`, its forms' one-element tuples unwrapped) or its forms' tuple."""
+    """A derived tangent's checked forms by policy, target and its operands' dtypes (`key`), each returning
+    its tangents as a tuple: printed over its operands' own extents in its layout (`dew.nn.derived.tangents`),
+    a form runs at every shape of it."""
 
-    single: bool
     cases: Mapping[tuple, Callable[..., tuple]]
-    shaped: bool = True
-    """Whether a case is keyed by its operands' shapes and dtypes (`case_of`), else by their dtypes alone
-    (`dtypes_of`): a derived tangent's form, printed over its operands' own extents in its layout
-    (`dew.nn.derived.tangents`), runs at every shape of it."""
     ranked: bool = True
-    """Whether a shape-general case's key holds its operands' ranks (`dtypes_of`): a rows form printed over
-    its operands' own rank (`reduced`, `kept`) runs at every rank, keyed by its dtypes alone."""
+    """Whether a key holds its operands' ranks (`dtypes_of`): a rows form printed over its operands' own rank
+    (`reduced`, `kept`) runs at every rank, keyed by its dtypes alone."""
 
 
 def dtypes_of(operands: Sequence, *, ranked: bool = True) -> tuple:
-    """A shape-general form's key: its operands' dtypes, by name, each with its rank (`float32[2]`), or
-    without it where the form runs at every rank (`Forms.ranked`)."""
+    """A form's key: its operands' dtypes, by name, each with its rank (`float32[2]`), or without it where
+    the form runs at every rank (`Forms.ranked`)."""
     names = (jnp.dtype(value.dtype).name for value in operands)
     return tuple(f"{name}[{len(value.shape)}]" if ranked else name
                  for name, value in zip(names, operands, strict=True))
 
 
 def key(forms: Forms, operands: Sequence) -> tuple:
-    """`operands`' case key in `forms`' table (`Forms.shaped`, `Forms.ranked`)."""
-    return case_of(operands) if forms.shaped else dtypes_of(operands, ranked=forms.ranked)
+    """`operands`' key in `forms`' table (`Forms.ranked`)."""
+    return dtypes_of(operands, ranked=forms.ranked)
 
 
 def reduced(rows) -> tuple[int, ...]:
@@ -85,21 +63,6 @@ def table(module: ModuleType, name: str) -> Forms:
     """The generated `module`'s table of `name`'s forms; one it lacks raises (the module is stale: generate
     it again)."""
     return getattr(module, table_name(name))
-
-
-def found(forms: Forms, operands: Sequence, policy: str, target: str) -> Callable[..., tuple] | None:
-    """The checked form for `operands`' exact policy, target and case key (`Forms.shaped`), one lookup;
-    None for operands of no generated ABI (`refused`) or a case the table does not hold."""
-    if refused(operands) is not None:
-        return None
-    return forms.cases.get((policy, target, key(forms, operands)))
-
-
-def call(forms: Forms, operands: tuple, policy: str, target: str):
-    """Run only the checked form for the exact policy, target and case key (`Forms.shaped`), as its function
-    returns."""
-    outputs = forms.cases[policy, target, key(forms, operands)](*operands)
-    return outputs[0] if forms.single else outputs
 
 
 def bound(primitive, *operands, **params):

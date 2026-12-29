@@ -70,6 +70,31 @@ def test_the_accurate_policy_takes_the_log_sum_exp_fold_whose_error_its_written_
     assert default.chosen.seconds == min(candidate.seconds for candidate in admitted)
 
 
+def test_a_contractions_normalization_moves_to_its_cheaper_side_where_its_error_holds():
+    """A causal attention backward's dV, queries first: the unnormalized probabilities, normalized by each
+    query's total along the contraction, take the totals to the narrower cotangent, on par with the form as
+    written and priced below it."""
+    keys, width = 256, 64
+
+    def normalized(exponentials, totals, cotangent):
+        return jnp.dot(exponentials / totals[None, :], cotangent, precision=jax.lax.Precision.HIGHEST)
+
+    def causal(seed):
+        rng = np.random.default_rng(seed)
+        logits = np.where(np.tri(keys, dtype=bool), rng.standard_normal((keys, keys)) * 8.0, -np.inf)
+        exponentials = np.exp(logits - logits.max(-1, keepdims=True))
+        return tuple(jnp.asarray(value, jnp.float32) for value in (
+            exponentials.T, exponentials.sum(-1), rng.standard_normal((keys, width))))
+
+    operands = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
+                     for shape in ((keys, keys), (keys,), (keys, width)))
+    admits = gate(normalized, causal)
+    choice = choose(normalized, operands, accurate=False, saturation=algebra.SATURATION, admits=admits)
+    (written,) = [candidate for candidate in choice.candidates if candidate.name == "as written"]
+    assert choice.chosen.seconds < written.seconds
+    assert admits(choice.chosen.function, normalized)
+
+
 @pytest.mark.parametrize("target", [None, "v5e"], ids=["here", "a TPU"])
 @pytest.mark.parametrize("function", [lambda x: jnp.log(1.0 + x), lambda x: jnp.exp(x) - 1.0],
                          ids=["log of one plus", "exp minus one"])

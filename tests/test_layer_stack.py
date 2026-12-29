@@ -656,13 +656,16 @@ def token_rows_draw(rows: int, length: int, salt: int):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
+@pytest.mark.parametrize("explicit", [(), ("data",), ("stage",)],
+                         ids=["auto", "explicit-data", "explicit-stage"])
 def test_a_pipelines_boxed_parameters_train_as_its_unboxed_ones(explicit):
     """A decoder pipelined over two stages of two microbatches, its stages a mapped axis and its iterations a
     scan, each naming its stacked axis none (`decoder_stack.pipelined_blocks`), applied with the boxed
-    variables its `init` returns on a mesh under the logical rules, its data axis explicit or not: a
-    training step's loss and gradients those of its unboxed variables (row 16971's sibling scans), its
-    program the pipeline's: one scan of the microbatches' iterations through the stages."""
+    variables its `init` returns on a mesh under the logical rules, its data or stage axis explicit or not:
+    a training step's loss and gradients those of its unboxed variables (row 16971's sibling scans), its
+    program the pipeline's: one scan of the microbatches' iterations through the stages (row 20953: over an
+    Explicit stage axis its slots, weights and finished rows were placed on no axis or the wrong one, and
+    its maps refused them)."""
     from dew.mesh import DEFAULT_RULES
     from dew.nn import programs
 

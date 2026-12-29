@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import types
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
@@ -382,6 +382,13 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     return _emitted(name, decomposition, products_work, args, attrs)
 
 
+def _emit_inlined[T](name: str, decomposition: Callable[..., T], inlined: Callable[..., T], *args: jax.Array,
+                     **attrs: AttrInput) -> T:
+    """`_emit`, whose value XLA runs as `inlined` computes it where Rime leaves a CUDA launch to it: the
+    decomposition's, in fewer launches. The decomposition stays what every derivative is of."""
+    return _emitted(name, decomposition, products_work, args, attrs, inlined=inlined)
+
+
 def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule, *args: jax.Array,
                      **attrs: AttrInput) -> T:
     """`_emit`, its launch's work as `work` states it (`Work`): a composite whose decomposition's products
@@ -391,8 +398,8 @@ def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule,
 
 
 def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
-                attrs: Mapping[str, AttrInput]) -> T:
-    """`_emit_working`'s composite."""
+                attrs: Mapping[str, AttrInput], *, inlined: Callable[..., T] | None = None) -> T:
+    """`_emit_working`'s composite, or `_emit_inlined`'s."""
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
@@ -423,7 +430,6 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
-    composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
 
     # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
     def meaning(*operands: jax.Array) -> T:
@@ -442,11 +448,16 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         dims = _launch_dims(plan)
         stated = {**({} if dims is None else {OUTPUT_DIMS: dims}),
                   **_stated_work(work, decomposition, clean, args)}
+    composite = lax.composite(decomposition if sm is None or inlined is None else inlined, name=name,
+                              version=COMPOSITE_VERSION)
 
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every
         # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
-        made = composite(*operands, **clean)
+        # A launch its call chose stays Rime's within a forced-XLA call around it (`xla_passthrough`): its
+        # mark stated off, which a nested call's lowering keeps over the marked call's.
+        with set_xla_metadata(**{NO_FUSION: "0"}):
+            made = composite(*operands, **clean)
         if not stated:
             return made
         return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **stated), made)
@@ -565,12 +576,11 @@ def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:
     return not any(math.prod(leaf.shape) for leaf in jax.tree.leaves(made))
 
 
-def _take_optional(
-    operands: tuple[jax.Array, ...], start: int, *present: bool,
-) -> tuple[tuple[jax.Array | None, ...], int]:
-    """Pull optional positional operands in order starting at `start`."""
+def _take_optional[T](operands: Sequence[T], start: int, *present: bool) -> tuple[tuple[T | None, ...], int]:
+    """Pull optional positional operands (or anything laid as they are: their flags) in order starting at
+    `start`."""
     cursor = start
-    taken: list[jax.Array | None] = []
+    taken: list[T | None] = []
     for is_present in present:
         if is_present:
             taken.append(operands[cursor])
@@ -601,70 +611,19 @@ def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -
     return jnp.where(first, laid, jnp.float32(empty))
 
 
-XLA_PASSTHROUGH = "rime.xla_passthrough"
-"""Unadmitted `stablehlo.composite` name wrapping forced-XLA calls on CUDA targets so Stage 5
-`RimeFusionRewriter` treats them as opaque even under direct `jax.jit().compile()`, while
-`RimeCompositeRewriter` silently declines them (no `output_dims`), `CallInliner` restores the plain
-XLA op, and Dew's own `lowered.rime_launch` / FLOP accounting walks their decomposition body."""
-
-
-@functools.lru_cache(maxsize=1)
-def _xla_passthrough_primitive():
-    """Call primitive lowering to `XLA_PASSTHROUGH` on XLA CUDA (`platform="cuda"`) and to a plain
-    inlined call on every other platform (`cpu`, `tpu`, `rocm`, `rime_cuda`), while inheriting full
-    JAX autodiff, batching, remat, sharding, and checkify rules from `eval_jaxpr`."""
-    from jax._src.interpreters import mlir
-    from jax._src.lax import eval_jaxpr, lax as lax_internal
-
-    prim = eval_jaxpr.create_call_primitive("rime_xla_passthrough")
-
-    def cuda_lowering(ctx, *args, call_jaxpr):
-        return lax_internal._composite_lowering(
-            ctx, *args, name=XLA_PASSTHROUGH, attributes=(), version=COMPOSITE_VERSION,
-            call_jaxpr=call_jaxpr)
-
-    mlir.register_lowering(prim, cuda_lowering, platform="cuda", cacheable=False)
-    return prim
+NO_FUSION = "rime_no_fusion"
+"""The frontend attribute a forced-XLA call's operations carry (`xla_passthrough`): Rime's Stage 5 rewriters
+(`RimeFusionRewriter`, `RimeCompositeRewriter`) take an instruction holding it as opaque, never fusing or
+rewriting it, where it reads "1". A Rime launch the call itself chose within (`_emitted`) reads "0"."""
 
 
 def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
-    """Wrap a forced-XLA call in `_xla_passthrough_primitive()` so XLA CUDA lowering emits
-    `rime.xla_passthrough` and Stage 5 fusion never rewrites it (including under direct `jax.jit`,
-    operand-sharded `compile_only_gpus`, `jax.grad`, and `jax.vmap`), while non-CUDA platforms
-    (`cpu`, `tpu`, `rocm`, `rime_cuda`), interpreted/`assumed` non-CUDA, `planned()`, and `_MEANING`
-    traces lower the plain operation untouched."""
-    from jax._src import core
-    from jax._src.interpreters import partial_eval as pe
-
-    from dew.nn.kernels import generation
-
-    if _PLANNING.get() is not None or _MEANING.get():
+    """`fn(*args)`, a forced-XLA call, each operation it lowers marked `NO_FUSION`
+    (`jax.experimental.xla_metadata.set_xla_metadata`, a frontend attribute its derivatives' operations take
+    too): Rime's Stage 5 fusion leaves it XLA's under any jit, transform and mesh, its operations plain HLO
+    that Shardy and the SPMD partitioner place as any other, and nothing where no Rime pass runs."""
+    with set_xla_metadata(**{NO_FUSION: "1"}):
         return fn(*args)
-    if generation.assumption() is not None and generation.lowering_capability() is None:
-        return fn(*args)
-    flat_args, _ = jax.tree_util.tree_flatten(args)
-    if not flat_args:
-        return fn(*args)
-    if not any(isinstance(x, core.Tracer) for x in flat_args) and generation.lowering_capability() is None:
-        return fn(*args)
-    in_avals = tuple(core.typeof(x) for x in flat_args)
-    # Shardy has no propagation rule for `stablehlo.composite` across multi-device `Auto` axes
-    # and would all-gather Auto-sharded operands; skip wrapping on Auto-sharded meshes (single-GPU,
-    # `Manual`, and `Explicit` meshes carry explicit shardings and partition without collectives).
-    meshes = [jax.sharding.get_abstract_mesh(),
-              *(aval.sharding.mesh for aval in in_avals if isinstance(aval, core.ShapedArray))]
-    if any(mesh.shape[axis] > 1 for mesh in meshes for axis in mesh.auto_axes):
-        return fn(*args)
-    closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
-    consts = closed.consts
-    const_avals = tuple(core.typeof(c) for c in consts)
-    if any(aval.sharding.mesh.shape[axis] > 1 for aval in const_avals
-           if isinstance(aval, core.ShapedArray) for axis in aval.sharding.mesh.auto_axes):
-        return fn(*args)
-    closed_jaxpr = type(closed)(pe.convert_constvars_jaxpr(closed.jaxpr), ())
-    flat_consts_and_args = core.auto_insert_reshard(*consts, *flat_args)
-    out_flat = _xla_passthrough_primitive().bind(*flat_consts_and_args, call_jaxpr=closed_jaxpr)
-    return jax.tree_util.tree_unflatten(jax.tree_util.tree_structure(out_shape), out_flat)
 
 
 def _logistic_f32(x: jax.Array) -> jax.Array:
@@ -674,11 +633,6 @@ def _logistic_f32(x: jax.Array) -> jax.Array:
 
 def _silu_f32(x: jax.Array) -> jax.Array:
     return x * _logistic_f32(x)
-
-
-def _gelu_tanh_f32(x: jax.Array) -> jax.Array:
-    k = jnp.float32(math.sqrt(2.0 / math.pi))
-    return jnp.float32(0.5) * x * (jnp.float32(1.0) + jnp.tanh(k * (x + jnp.float32(0.044715) * x * x * x)))
 
 
 _IO_DTYPE_TAGS: dict[jnp.dtype, str] = {

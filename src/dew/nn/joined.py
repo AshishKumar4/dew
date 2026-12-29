@@ -64,7 +64,7 @@ from .kernels.projections import (
     recipe_takes,
     shard_placement,
 )
-from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
+from .kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
 from .sharding import launched_whole, on_shards
 
 
@@ -305,17 +305,19 @@ def concatenates(projections: Sequence[nn.Module], x: jax.Array) -> TypeGuard[Se
     intercepting or caller capturing one's own call, no recipe taking them apart, a 16-bit product, each
     kernel held) but their widths' agreement, which a concatenation, each its own columns, does not ask.
     Initialization creates each projection's parameters through its own call."""
-    return _concatenation(projections, x) is not None
+    return isinstance(_concatenation(projections, x), tuple)
 
 
 def _concatenation(projections: Sequence[nn.Module], x: jax.Array):
-    """Read the accepted kernels and their recipe once, including for a single projection."""
+    """Read the accepted kernels and their recipe once, including for a single projection: the refusal of the
+    first requirement the projections fail (`JOIN_SUPPORTS`) where they fail one; None while initializing."""
     if projections[0].is_initializing():
         return None
     case = join_case(projections, x, widths=False)
+    refused = next((found for rule in JOIN_SUPPORTS if (found := rule.check(case)) is not None), None)
     leaves = case.projections.leaves
-    if leaves is None or not all(rule.holds(case) for rule in JOIN_SUPPORTS):
-        return None
+    if refused is not None or leaves is None:
+        return refused
     return leaves, case.projections.recipe
 
 
@@ -341,10 +343,13 @@ def prepared(x: jax.Array, leaves: Leaves) -> Prepared:
 
 
 def _projection(projection: nn.Module, x: jax.Array):
-    """A plain projection's one promoted read and the shard map gathering
-    its weight. No consumer may bypass a wrapper or an observed call."""
-    if not x.size or (plan := _concatenation((projection,), x)) is None:
+    """A plain projection's one promoted read and the shard map gathering its weight; the refusal of the first
+    requirement it fails (`_concatenation`), or None while initializing or over no rows. No consumer may
+    bypass a wrapper or an observed call."""
+    if not x.size:
         return None
+    if not isinstance(plan := _concatenation((projection,), x), tuple):
+        return plan
     leaves, recipe = plan
     layer, = leaves.layers
     (inputs, matrix, bias), = leaves.promotions(x)
@@ -360,15 +365,30 @@ def _projection(projection: nn.Module, x: jax.Array):
     return leaves, shards, recipe, layer.precision, matrix, bias, once
 
 
+def _unstored(form: Refusal) -> None:
+    """None, a projection storing no consumer for what of its own `form` the stored stage cannot take, which
+    its selector is told (`fused_gemm.EPILOGUE`): a call naming the stage fused raises there, never
+    falling back to the projection apart."""
+    from .kernels import fused_gemm
+
+    selected(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(form=form))
+
+
 def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
-    """Project rows with their squared block sums when that regional price wins."""
-    if (plan := _projection(projection, x)) is None:
-        return None
+    """Project rows with their squared block sums when that regional price wins; None where the stored
+    stage's selector (`fused_gemm.EPILOGUE`) gives the projection apart, told any refusal of its own form."""
+    if not isinstance(plan := _projection(projection, x), tuple):
+        # A projection no one GEMM stands in for.
+        return None if plan is None else _unstored(plan)
     from .programs import on_each_device
 
     leaves, shards, recipe, precision, weight, bias_shape, once = plan
-    if recipe or (shards is None and not launched_whole(x, leaves.kernels, leaves.stored)):
-        return None
+    if recipe:
+        return _unstored(Refusal('recipe', "a quantized projection's recipe forms its own rows",
+                                 row=INHERENT))
+    if shards is None and not launched_whole(x, leaves.kernels, leaves.stored):
+        return _unstored(Refusal('placement', "the projection's rows are no device's whole rows",
+                                 row=INHERENT))
     rows = (device_rows(x, shards[0]) if shards is not None else
             jax.ShapeDtypeStruct((math.prod(x.shape[:-1]), x.shape[-1]), x.dtype))
     after = NO_HOOK
@@ -376,7 +396,8 @@ def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
         after = jax.eval_shape(lambda b: bias_epilogue(b, weight.shape[-1], rows.dtype, rounded_once=once),
                                leaves.stored[0] if once else bias_shape)
         if after is None:
-            return None
+            return _unstored(Refusal('bias', "the projection's bias is no epilogue of its product",
+                                     row=INHERENT))
     with on_each_device() if shards is not None else contextlib.nullcontext():
         store = planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
     if store is None:
@@ -402,7 +423,7 @@ def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], j
     the forward and its VJP see it beside the product and its consumer.
     None elsewhere (no such split, a projection with a bias, or one no join takes as its own plain product,
     `concatenates`): the caller's own call then."""
-    if (plan := _projection(projection, x)) is None:
+    if not isinstance(plan := _projection(projection, x), tuple):
         return None
     leaves, shards, _, _, _, bias, _ = plan
     if shards is None or bias is not None:

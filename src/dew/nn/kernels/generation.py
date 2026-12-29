@@ -120,6 +120,21 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
                    portable=found is not None and found.portable, rime=found is not None and found.rime)
 
 
+def unplaced[T](work: Callable[[], T]) -> T:
+    """`work()` with no mesh in context (`programs.meshless`), on the GPU the call is placed on
+    (`as_target`), a compile-only one a mesh alone names among them: a launch traced there as a device runs it
+    is planned and priced on the facts its call's dispatch reads (`dew._rime.rows_dispatch.target_facts`),
+    not on this process's default device's. It runs with interrupts held, a short abstract trace
+    (`dew._coordination.interrupts_held`), so none leaves the call's trace without its mesh or with this GPU
+    assumed past it, and one that arrives lands where an enclosing hold lets it, or as the call returns."""
+    from dew._coordination import interrupts_held
+    from dew.nn import programs
+
+    target = gpu_target()
+    with interrupts_held(), programs.meshless(), as_target(target):
+        return work()
+
+
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
     """tokamax's kernels lowered for an assumed GPU on any host: tokamax checks the device a kernel runs on
     against this host's (its Triton attention raised "Not supported on cpu" for a step traced for a
@@ -149,7 +164,6 @@ class Choice(enum.StrEnum):
     GATED_MLP = 'gated_mlp'
     GATED_READ = 'gated_read'
     GEMM_EPILOGUE = 'gemm_epilogue'
-    GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
     INDEXER_SCORES = 'indexer_scores'
     """A lightning indexer's heads' relus of a query's agreements with every key its queries share, summed

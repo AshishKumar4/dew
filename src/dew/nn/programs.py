@@ -11,13 +11,9 @@ from __future__ import annotations
 import contextlib
 import enum
 import functools
-import importlib
-import io
 import math
-import pickle
-import sys
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from types import ModuleType, NotImplementedType
+from types import ModuleType
 from typing import NamedTuple, TypeGuard
 
 import jax
@@ -33,7 +29,6 @@ from jax._src import (
     effects as jax_effects,
     flattree,
     mesh as mesh_lib,
-    source_info_util,
     util as jax_util,
     xla_metadata as jax_xla_metadata,
 )
@@ -41,7 +36,6 @@ from jax._src.callback import io_callback_p, pure_callback_p
 from jax._src.debugging import debug_callback_p
 from jax._src.interpreters import partial_eval
 from jax._src.lax import lax as jax_lax_internal
-from jax._src.literals import TypedNdArray
 from jax._src.pallas.mpmd import mpmd_map_p
 from jax._src.pallas.pallas_call import pallas_call_p
 from jax.core import ShapedArray
@@ -486,12 +480,13 @@ def ragged_layout(lhs_rank: int, rhs_rank: int, numbers) -> RaggedLayout | None:
     return None
 
 
-def read_by(jaxpr: jcore.Jaxpr, sinks: Iterable) -> set[jcore.Var]:
-    """The variables of `jaxpr` that `sinks` read, themselves included: each sink's own, and every operand of
-    an equation one of whose results is read. A literal among `sinks` reads nothing. Effects are not
-    followed: what a value depends on, not what a program must still run (`live`)."""
+def read_by(equations: Sequence[jcore.JaxprEqn], sinks: Iterable) -> set[jcore.Var]:
+    """The variables of `equations` (a program's, in order: its `eqns`, or a region's as it writes them,
+    `dew._rime.terms.written_equations`) that `sinks` read, themselves included: each sink's own, and every
+    operand of an equation one of whose results is read. A literal among `sinks` reads nothing. Effects are
+    not followed: what a value depends on, not what a program must still run (`live`)."""
     read = {value for value in sinks if computed(value)}
-    for equation in reversed(jaxpr.eqns):
+    for equation in reversed(equations):
         if any(var in read for var in equation.outvars):
             read.update(value for value in equation.invars if computed(value))
     return read
@@ -578,7 +573,7 @@ def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None
     (`inlined`: one helper called twice two producers, not one), each equation's frames (the opened calls it
     was within, by number, outermost first) and each frame's tag. `opened(equation)` gives the body an
     equation runs as, its constants, the operands it reads and its frame's tag, None for a leaf; where None,
-    every call (`called`), as XLA runs it and a kernel's body reads it (`fused_gemm._inlined`), whose work a
+    every call (`called`), as XLA runs it and a kernel's body reads it, whose work a
     reader counts across what the calls held apart (a product added outside the call that made it, one
     multiply-add)."""
     opening = _called_opening if opened is None else opened
@@ -643,109 +638,18 @@ def traced_as(traced: jax.stages.Traced, closed: jcore.Jaxpr) -> jax.stages.Trac
     """jit's own trace `traced` of a program over another program `closed` of the same arguments and results
     (the trace with the work none of its outputs reads dropped, a jaxpr of its own): what it lowers, compiles
     and runs is `closed`, never traced again."""
-    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, "jaxpr": closed}, traced._in_tree,
+    return _retraced(traced, jaxpr=closed)
+
+
+def returning(traced: jax.stages.Traced, placements: Sequence) -> jax.stages.Traced:
+    """jit's own trace `traced` of a program whose results lie at `placements`, in their order, as if its jit
+    had stated them (`out_shardings`; JAX's `UnspecifiedValue` where it states none)."""
+    return _retraced(traced, out_shardings=tuple(placements))
+
+
+def _retraced(traced: jax.stages.Traced, **changed) -> jax.stages.Traced:
+    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, **changed}, traced._in_tree,
                              traced.out_tree, traced._consts, traced._fun_sourceinfo)
-
-
-def pickled(program: jcore.Jaxpr) -> bytes:
-    """`program`, a closed jaxpr, as a pickle carries it to another process (a lowering worker's,
-    `dew.nn.kernels.lowering_workers`), which `pickle.loads` reads back: each variable one object
-    however often the program reads it, each equation's primitive by the module attribute binding it, its
-    parameters, literals and constants as a pickle carries them, its nested programs alike, its equations'
-    names and contexts kept and their tracebacks left behind (no pickle carries one). A program of effects or
-    of a primitive no module of JAX's or Dew's binds raises `pickle.PicklingError`, and one of a part no
-    pickle carries (a custom derivative's rule, a function of the process that traced it) what pickling that
-    part raises, as a closure's does."""
-    held = io.BytesIO()
-    _ProgramPickler(held, protocol=pickle.HIGHEST_PROTOCOL).dump(program)
-    return held.getvalue()
-
-
-def _program_part(part) -> tuple | NotImplementedType:
-    """`part` of a program as `pickled` carries it: by what rebuilds it, NotImplemented for any other value,
-    which pickle takes as it is."""
-    if isinstance(part, jcore.Jaxpr):
-        if part.effects:
-            raise pickle.PicklingError(f"a program of effects is carried by no pickle: {part.effects}")
-        return _rebuilt_program, (part.constvars, part.invars, part.outvars, part.eqns, part.consts,
-                                  part.debug_info.resolve_result_paths(), part.is_high)
-    if isinstance(part, jcore.JaxprEqn):
-        return jax_core.new_jaxpr_eqn, (
-            part.invars, part.outvars, part.primitive, part.params, part.effects,
-            source_info_util.SourceInfo(None, part.source_info.name_stack), part.ctx)
-    if isinstance(part, jcore.DropVar):
-        return jcore.DropVar, (part.aval,)
-    if isinstance(part, jcore.Var):
-        return jcore.Var, (part.aval,)
-    if isinstance(part, jcore.Literal):
-        return jcore.Literal, (part.val, part.aval)
-    if isinstance(part, TypedNdArray):
-        # A literal's value by its array and its weak type (`_typed_array`), as JAX's own pickle means to
-        # carry it: its reduce passes the weak type where its constructor takes a type, so the value came
-        # back typed `True`. Its type's mesh is the tracing context's (a manual map's), which the process
-        # reading it states: a worker's kernel bound the parent's manual mesh beside its own automatic one.
-        return _typed_array, (np.asarray(part), part.aval.weak_type)
-    if isinstance(part, jcore.Primitive):
-        return _bound_primitive, (part.name, *_primitive_place(part))
-    return NotImplemented
-
-
-class _ProgramPickler(pickle.Pickler):
-    """`pickled`'s pickler: a program's parts by what rebuilds them (`_program_part`), every other value as
-    pickle takes it."""
-
-    reducer_override = staticmethod(_program_part)
-
-
-def _typed_array(array: np.ndarray, weak_type: bool) -> TypedNdArray:
-    """A literal's value `pickled` carried: `array`, weakly typed where `weak_type`, of no mesh."""
-    return TypedNdArray(array, ShapedArray(array.shape, array.dtype, weak_type=weak_type))
-
-
-def _rebuilt_program(constvars: list, invars: list, outvars: list, eqns: list, consts: list,
-                     debug_info: jcore.DebugInfo, is_high: bool) -> jcore.Jaxpr:
-    """A program `pickled` carried, of no effects."""
-    return jax_core.Jaxpr(constvars, invars, outvars, eqns, jax_core.no_effects, debug_info, is_high,
-                          consts=consts)
-
-
-_PRIMITIVE_PACKAGES = frozenset({"jax", "jaxlib", "dew"})
-"""The packages whose modules bind the primitives a carried program names (`_primitive_place`)."""
-
-
-@functools.cache
-def _primitive_places() -> dict[int, tuple[str, str, jcore.Primitive]]:
-    """Each primitive a module of `_PRIMITIVE_PACKAGES` this process imported binds, by its identity: the
-    module and attribute binding it, and itself (so no freed primitive lends its identity)."""
-    places: dict[int, tuple[str, str, jcore.Primitive]] = {}
-    for name, module in list(sys.modules.items()):
-        if module is None or name.partition(".")[0] not in _PRIMITIVE_PACKAGES:
-            continue
-        for attribute, value in list(vars(module).items()):
-            if isinstance(value, jcore.Primitive):
-                places.setdefault(id(value), (name, attribute, value))
-    return places
-
-
-def _primitive_place(primitive: jcore.Primitive) -> tuple[str, str]:
-    """The module and attribute binding `primitive` (`_primitive_places`, read again once where a module
-    imported since binds it); `pickle.PicklingError` where none does."""
-    held = _primitive_places().get(id(primitive))
-    if held is None or held[2] is not primitive:
-        _primitive_places.cache_clear()
-        held = _primitive_places().get(id(primitive))
-    if held is not None and held[2] is primitive:
-        return held[0], held[1]
-    raise pickle.PicklingError(f"no module of {sorted(_PRIMITIVE_PACKAGES)} binds the primitive "
-                               f"{primitive.name}")
-
-
-def _bound_primitive(name: str, module: str, attribute: str) -> jcore.Primitive:
-    """The primitive `module.attribute` binds, which a carried program names `name`."""
-    primitive = getattr(importlib.import_module(module), attribute)
-    if not isinstance(primitive, jcore.Primitive) or primitive.name != name:
-        raise pickle.UnpicklingError(f"{module}.{attribute} binds no primitive {name}")
-    return primitive
 
 
 _LAX = jax.lax
@@ -1586,6 +1490,24 @@ def meshless(mesh: jax.sharding.Mesh | None = None) -> Iterator[None]:
         mesh_lib.abstract_mesh_context_manager.set_local(abstract)
 
 
+def meshes_again() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """The meshes in context here, JAX's concrete one (whose devices a target's facts are read from) and its
+    abstract one, and the axes bound (a shard_map's body's), as a block that stands them again later, alone
+    (`meshless`), whatever stands around it: thread states apart from the settings `dew._cache.carried`
+    holds."""
+    concrete, abstract = mesh_lib.get_concrete_mesh(), jax.sharding.get_abstract_mesh()
+    axes = jax_core.get_axis_env()
+
+    @contextlib.contextmanager
+    def again() -> Iterator[None]:
+        with meshless(None if concrete.empty else concrete), jax.sharding.use_abstract_mesh(abstract):
+            # `meshless` puts back the axes that stood around it.
+            jax_core.axis_env_state.set_local(axes)
+            yield
+
+    return again
+
+
 @contextlib.contextmanager
 def on_host() -> Iterator[None]:
     """Compile-time evaluation on this host, no mesh in context (`meshless`): a step traced under its
@@ -1617,22 +1539,18 @@ def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, given: Sequence,
     return [read(atom) for atom in jaxpr.outvars]
 
 
-def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None, *,
-          mesh: mesh_lib.AbstractMesh | None = None) -> list:
+def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None) -> list:
     """`equation` bound over `operands` as JAX evaluates one (`jax.core.eval_jaxpr`): its parameters as its
     primitive binds them (`get_bind_params`: a staged custom rule's functions rebuilt from its programs) under
-    its own context; `params` in place of its own where given. Under the abstract mesh `mesh` where given (a
-    launch's tiles, which hold no placement of the program it was traced in), else under a manual map's
-    where one holds the operands and the equation was traced under another (a region a map runs on each
-    device's rows, its program traced outside the map: `fused_gemm`'s inliner), its
-    other configs and metadata its own (`meshed_context`). Its results as a list: each evaluator of a
-    program's equations binds them here (`dew.nn.widening`,
+    its own context; `params` in place of its own where given. Under a manual map's abstract mesh where one
+    holds the operands and the equation was traced under another (a region a map runs on each device's rows,
+    its program traced outside the map), its other configs and metadata its own (`meshed_context`). Its
+    results as a list: each evaluator of a program's equations binds them here (`dew.nn.widening`,
     `dew.algebra.forms`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
-    if mesh is None:
-        held = jax.sharding.get_abstract_mesh()
-        mesh = held if held.manual_axes and held != equation_mesh(equation.ctx) else None
+    held = jax.sharding.get_abstract_mesh()
+    mesh = held if held.manual_axes and held != equation_mesh(equation.ctx) else None
     context = equation.ctx if mesh is None else meshed_context(equation.ctx, mesh)
     with context.manager, typed_widths(equation):
         made = primitive.bind(*operands, **stated)
@@ -1653,7 +1571,7 @@ def equation_mesh(ctx: jax_core.JaxprEqnContext):
 
 def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnContext:
     """`ctx` with `mesh` the abstract mesh its equation binds under (`equation_mesh`), its other configs
-    and its metadata its own (`bound`'s `mesh`)."""
+    and its metadata its own (`bound`'s)."""
     configs = list(ctx.configs)
     configs[_config_place("abstract_mesh_context_manager")] = mesh
     # JAX makes a context from its metadata's items (a held key), which it holds as a dict.

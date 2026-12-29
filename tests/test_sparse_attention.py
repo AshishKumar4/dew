@@ -457,12 +457,11 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
 
 @pytest.mark.parametrize("label", ["indexer scores", "indexer scores, one query"])
 def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted(label):
-    """`indexer_scores`, a GPU's own launch of a lightning indexer's scores (row 17199: XLA wrote a QSA
-    layer's per-head agreements, 8.59 GB of fp32 at 32768 queries, only to sum them), interpreted over
-    blocks it fills in part (100 queries, or a decode step's one in its tile of 16, against 200 keys, 3 heads
-    of 48, a contraction short of its tile of 64): on par with `sum_h relu(q_h . k) * scale` written out
-    (Check 1)."""
-    from dew.nn.kernels.indexer_scores import indexer_scores
+    """`rime.indexer_scores`, a GPU's own launch of a lightning indexer's scores (row 17199: XLA wrote a QSA
+    layer's per-head agreements, 8.59 GB of fp32 at 32768 queries, only to sum them), its meaning here
+    (`composites.indexer_scores`; the launch on a GPU), over 100 queries or a decode step's one against 200
+    keys, 3 heads of 48: on par with `sum_h relu(q_h . k) * scale` written out (Check 1)."""
+    from dew._rime.composites import indexer_scores
 
     scale, length = 48 ** -0.5, 1 if "one query" in label else 100
 
@@ -476,19 +475,19 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
         agreements = jnp.einsum('bshd,btd->bsht', query.astype(wide), keys.astype(wide))
         return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
 
-    assert_as_exact(lambda query, keys: indexer_scores(query, keys, scale, interpret=True), written, draw,
-                    label, seeds=SEEDS[label])
+    assert_as_exact(lambda query, keys: indexer_scores(query, keys, scale), written, draw, label,
+                    seeds=SEEDS[label])
 
 
 def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
-    """`indexer_scores` over a paged cache's windows where they lie (`PagedEntries`; row 19335: a decode step
-    gathered each row's whole capacity of them first), interpreted: 201 windows of four slots a row, in pages
-    of six that every other window spans, lying in the page its last slot does, each row's pages anywhere in
-    the pool. The rows hold 70 and 150 of them, so one row's second block of 128 holds none and the other's
-    some: on par with the held windows' written scores (Check 1), zero past them. Every page neither row holds
+    """`rime.indexer_scores` over a paged cache's windows where they lie (`PagedEntries`; row 19335: a decode
+    step gathered each row's whole capacity of them first), its meaning here: 201 windows of four slots a
+    row, in pages of six that every other window spans, lying in the page its last slot does (its `per` and
+    `size`), each row's pages anywhere in the pool. The rows hold 70 and 150 of them: on par with the held
+    windows' written scores (Check 1), zero past them. Every page neither row holds
     keeps another's keys, thousands wide, which the tables name past each row's own, so a score that reads
     one is far off."""
-    from dew.nn.kernels.indexer_scores import indexer_scores
+    from dew._rime.composites import indexer_scores
     from dew.nn.paged_entries import PagedEntries
 
     per, size, columns, live, scale = 4, 6, 134, np.array([70, 150], np.int32), 48 ** -0.5
@@ -514,27 +513,61 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
 
     def scored(query, pool):
         keys = PagedEntries(pool, jnp.asarray(table), per, size)
-        return indexer_scores(query, keys, scale, live=jnp.asarray(live), interpret=True)
+        return indexer_scores(query, keys, scale, live=jnp.asarray(live))
 
     label = 'indexer scores over pages'
     assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
 
 
-def _indexer_scores_staged(target: str, queries: int, **shape) -> int:
-    """The shared bytes the one `indexer_scores` launch of `shape` stages (`_indexer_scores_compiled`)."""
-    return _indexer_scores_compiled(target, queries, **shape)["shared"]
+def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
+    """The indexer's scores of a key its row does not hold are zero, a NaN query's too, in XLA's program
+    (`held_scores`) as in Rime's launch: a slice starting before the first key (`offset=-1`, two windows; the
+    launch reads no negative position, `window_slice`'s bounds at both ends), a paged cache's keys past a
+    row's live ones (5 of 8) and in a page its table names none of (a sentinel, which the cache's readers of
+    entries read as zero too), while a held key's score is the whole keys' (a NaN query's NaN), dense keys
+    and a paged cache's alike."""
+    from dew._rime.composites import indexer_scores
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import held_scores, index_agreements
+
+    streams = jax.random.split(jax.random.key(19335), 2)
+    query = jax.random.normal(streams[0], (2, 3, 2, 16), jnp.bfloat16).at[0, 1].set(jnp.nan)
+    keys = jax.random.normal(streams[1], (2, 8, 16), jnp.bfloat16)
+    paged = PagedEntries(keys.reshape(4, 4, 16), jnp.asarray([[0, 1], [2, 3]], jnp.int32), 1, 4)
+    whole = np.asarray(held_scores(index_agreements(query, keys), None, 1.0))
+    assert np.isnan(whole[0, 1]).all() and not np.isnan(whole[1]).any()
+    for held in (keys, paged):
+        sliced = np.asarray(indexer_scores(query, held, 1.0, offset=jnp.int32(-1), window_count=2))
+        np.testing.assert_array_equal(sliced[..., 0], np.zeros_like(sliced[..., 0]))
+        np.testing.assert_array_equal(sliced[..., 1], whole[..., 0])
+    lived = np.asarray(indexer_scores(query, paged, 1.0, live=jnp.asarray([5, 8], jnp.int32)))
+    np.testing.assert_array_equal(lived[0, :, 5:], np.zeros_like(lived[0, :, 5:]))
+    np.testing.assert_array_equal(lived[0, :, :5], whole[0, :, :5])
+    np.testing.assert_array_equal(lived[1], whole[1])
+    # A page its table names none of (a negative sentinel, one past the pool) holds no key: one page of twos
+    # read by queries of ones scores 32 a key of its own page, and zero on either side.
+    ones, page = jnp.ones((1, 1, 1, 16), jnp.bfloat16), jnp.full((1, 4, 16), 2, jnp.bfloat16)
+    sentinel = PagedEntries(page, jnp.asarray([[-1, 0, 1]], jnp.int32), 1, 4)
+    named = np.asarray(indexer_scores(ones, sentinel, 1.0, live=jnp.asarray([12], jnp.int32)))
+    np.testing.assert_array_equal(named[0, 0], np.repeat(np.float32([0, 32, 0]), 4))
+    # Its readers of entries read none there either: zero, every entry in order and each one asked.
+    twos = np.repeat(np.float32([0, 2, 0]), 4)[None, :, None] * np.ones((1, 1, 16), np.float32)
+    np.testing.assert_array_equal(np.asarray(sentinel.gathered(), np.float32), twos)
+    asked = jnp.asarray([[0, 5, 9]], jnp.int32)
+    np.testing.assert_array_equal(np.asarray(sentinel.at(asked), np.float32), twos[:, [0, 5, 9]])
 
 
 def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width: int = 128,
-                             windows: int = 1024, paged: bool = False) -> dict:
-    """The one `indexer_scores` launch of two rows of `queries` queries, `heads` heads of `width` each, over
-    `windows` windows, compiled by XLA for the CUDA generation `target` (`kernel_compile.compile_kernels`):
-    the shared bytes it stages and its registers and stack frame a thread (`resources`); the windows whole,
-    or `paged`, a cache's of 16 a page, read through each row's table to its live ones."""
-    import types
+                             windows: int = 1024, paged: bool = False) -> tuple[list[str], list]:
+    """A call of two rows of `queries` queries, `heads` heads of `width` each, over `windows` windows, lowered
+    for the CUDA generation `target` and compiled: the Rime launches it lowers to, and the binaries of the
+    indexer's (`assembled.binaries`: each one's registers and stack frame a thread and the shared bytes its
+    launch stages); the windows whole, or `paged`, a cache's of 16 a page, read through each row's table to
+    its live ones."""
+    from kernel_compile import lowered_for
 
-    import kernel_compile
-
+    from dew.nn.kernels import assembled, compiling
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import summed_agreements
 
@@ -546,57 +579,182 @@ def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width
                          jax.ShapeDtypeStruct((2, windows // 16), jnp.int32), 4, 64),
             jax.ShapeDtypeStruct((2,), jnp.int32)) if paged else (
         jax.ShapeDtypeStruct((2, windows, width), jnp.bfloat16),)
-    case = types.SimpleNamespace(name=f"{queries} queries of {heads} heads of {width}",
-                                 call=lambda: (scored, (query, *keys)))
-    (record,) = kernel_compile.compile_kernels([case], target)
-    # A program XLA refused states the resources it asked past a block (`asked`), launching nothing.
-    assert "asked" not in record and "error" not in record, record
-    assert record["launches"].get("indexer_scores") == 1, record
-    return record
+    lowered = lowered_for(scored, (query, *keys), target)
+    compiled = compiling.xla_compiled(lowered, None)
+    found = [binary for binary in assembled.binaries(compiled) if binary.kind == "rime"]
+    return reached_operations(lowered, rime_launch), found
 
 
 @COMPILES_ON_CPU
 def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
-    """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
-    the Triton launch took 64 query rows a head, 63 of them masked), compiled by XLA for an A100 and a B200
-    (`kernel_compile.compile_kernels`): its one launch stages the shared bytes the launch of 16 queries does
-    (an mma.sync tile's rows), fewer than the launch of 64 queries, and as many over a paged cache's windows,
-    read through each row's table to its live ones; its scores on par with the written ones
-    (`test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted`, one query)."""
+    """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334: a
+    launch took 64 query rows a head, 63 of them masked), compiled for an A100 and a B200: its one Rime launch
+    stages fewer shared bytes than the launch of 64 queries, a prefill's, and no more than the launch of 16
+    queries (its heads packed into one query's stage), which stages no more than the prefill's; over a paged
+    cache's windows, read through each row's table to its live ones, at least as many as over dense windows
+    (its table's tile beside them) and still fewer than the prefill's."""
+    def staged(target, queries, **shape) -> int:
+        launches, (binary,) = _indexer_scores_compiled(target, queries, **shape)
+        assert launches == ["rime.indexer_scores"], launches
+        return binary.shared
+
     for target in ("sm80", "sm100"):
-        one, tile, whole = (_indexer_scores_staged(target, queries) for queries in (1, 16, 64))
-        assert one == tile < whole, (target, one, tile, whole)
-        assert _indexer_scores_staged(target, 1, paged=True) == one, target
+        one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
+        paged = staged(target, 1, paged=True)
+        assert one < whole and one <= tile <= whole and one <= paged < whole, (
+            target, one, tile, whole, paged)
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+@pytest.mark.parametrize("target", ["sm80", "sm90", "sm100", "sm103"])
 def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(target):
-    """An indexer's scores compile for an H100, a B200 and a B300 whatever the heads its model gives it: 16
-    of 16 over 32 windows (which XLA refused a B300, the launch's unrolled heads asking 1024 of its 512 tensor
-    memory columns, row 19869), over a paged cache's live windows too, and a long context's 32768 queries
-    over 8192 windows at 4 heads of 64 and at 8, 16 and 64 of 128 (a V3.2 indexer's). A launch's program
-    holds its loop over the heads, one head's scores at a time, so at 64 heads it stages as many shared
-    bytes as at 8, and holds no more registers a thread than at 8, spilling none (row 19893)."""
-    assert _indexer_scores_staged(target, 64, heads=16, width=16, windows=32)
-    assert _indexer_scores_staged(target, 64, heads=16, width=16, paged=True)
-    assert _indexer_scores_staged(target, 32768, heads=4, width=64, windows=8192)
+    """An indexer's scores compile to one Rime launch (`rime.indexer_scores`) on an A100, an H100, a B200
+    and a B300 whatever the heads its model gives it: 16 of 16 over 32 windows (row 19869), over a paged
+    cache's live windows too, a long context's 32768 queries over 8192 windows at 4 heads of 64, and at 8, 16
+    and 64 of 128 (a V3.2 indexer's), where its launch stages as many shared bytes at 64 heads as at 8 and
+    holds no more registers a thread, spilling none (row 19893)."""
+    shapes = [(64, {"heads": 16, "width": 16, "windows": 32}),
+              (64, {"heads": 16, "width": 16, "paged": True}),
+              (32768, {"heads": 4, "width": 64, "windows": 8192})]
+    for queries, shape in shapes:
+        launches, found = _indexer_scores_compiled(target, queries, **shape)
+        assert launches == ["rime.indexer_scores"] and len(found) == 1, (shape, launches, found)
     held = {heads: _indexer_scores_compiled(target, 32768, heads=heads, windows=8192)
             for heads in (8, 16, 64)}
-    staged = {heads: record["shared"] for heads, record in held.items()}
-    assert len(set(staged.values())) == 1, staged
-    resources = {heads: record["resources"]["indexer_scores"] for heads, record in held.items()}
-    assert all(registers <= resources[8][0] and frame == 0
-               for registers, frame in resources.values()), resources
+    assert all(launches == ["rime.indexer_scores"] and len(found) == 1
+               for launches, found in held.values()), held
+    binaries = {heads: found[0] for heads, (_, found) in held.items()}
+    assert len({binary.shared for binary in binaries.values()}) == 1, binaries
+    assert all(binary.registers <= binaries[8].registers and binary.frame == 0
+               for binary in binaries.values()), binaries
+
+
+@COMPILES_ON_CPU
+def test_a_library_arm_marked_with_the_indexer_is_refused_another_rime_launch():
+    """A library arm marked to make Rime's call as the indexer's kernel (`truths_ahead.library_arm`'s
+    `kernel`), checked on its executable compiled for an H100 (`library_checked`): the indexer's scores
+    (`summed_agreements`) pass; a top-k mask over the same scores, Rime's `__rime$kernel` too and no dot of
+    XLA's, is refused, its kernels none of them the indexer's, though the call alone would pass it."""
+    from kernel_compile import lowered_for
+    from truths_ahead import NotTheLibrary, library_checked
+
+    from dew.nn.kernels import compiling
+    from dew.nn.sparse_selection import summed_agreements, top_k_keys
+
+    query = jax.ShapeDtypeStruct((2, 64, 4, 64), jnp.bfloat16)
+    keys = jax.ShapeDtypeStruct((2, 512, 64), jnp.bfloat16)
+    scores = jax.ShapeDtypeStruct((2, 64, 512), jnp.float32)
+
+    def compiled(fn, *args):
+        return compiling.xla_compiled(lowered_for(jax.jit(fn), args, "sm90"), None)
+
+    def scored(q, k):
+        return summed_agreements(q, k, 0.125)
+
+    def masked(s):
+        return top_k_keys(s, jnp.ones(s.shape, bool), 16)
+
+    mark = ("__rime$kernel", "gpu", "indexer")
+    library_checked(compiled(scored, query, keys), mark, "the indexer's scores")
+    library_checked(compiled(masked, scores), (*mark[:2], None), "a top-k mask, its call alone")
+    with pytest.raises(NotTheLibrary):
+        library_checked(compiled(masked, scores), mark, "a top-k mask")
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("held", ["each lane's keys", "each lane's own pool", "keys every lane shares"])
+def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(held):
+    """`summed_agreements` mapped over two lanes (`jax.vmap`: bf16 queries `[2, 1, 4096, 8, 64]` over each
+    lane's keys `[2, 1, 1024, 64]`, a paged cache whose pool each lane holds its own read through each row's
+    table to its live windows, or keys every lane shares `[1, 1024, 64]`), lowered and compiled for a B300:
+    one Rime launch over both lanes (`sparse_selection._folded`: each lane's rows, its table moved to its own
+    pages; or each lane's queries along its row's, the shared keys read where they lie, one copy), never the
+    decomposition a composite's map evaluates past one lane, its binary through XLA's passes, its frame
+    none."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import assembled, compiling
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations, rime_launch
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import summed_agreements
+
+    query = jax.ShapeDtypeStruct((2, 1, 4096, 8, 64), jnp.bfloat16)
+    if held == "each lane's own pool":
+        def scored(query, pool, table, live):
+            return summed_agreements(query, PagedEntries(pool, table, 4, 64), 0.125, live=live)
+
+        operands, axes = (jax.ShapeDtypeStruct((2, 80, 16, 64), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((2, 1, 64), jnp.int32),
+                          jax.ShapeDtypeStruct((2, 1), jnp.int32)), 0
+        launched = [(2, 4096, 1024)]
+    else:
+        def scored(query, keys):
+            return summed_agreements(query, keys, 0.125)
+
+        shared = held == "keys every lane shares"
+        operands = (jax.ShapeDtypeStruct((1, 1024, 64) if shared else (2, 1, 1024, 64), jnp.bfloat16),)
+        axes = (0, None) if shared else 0
+        launched = [(1, 2 * 4096, 1024)] if shared else [(2, 4096, 1024)]
+    mapped = jax.vmap(scored, in_axes=axes)
+    lowered = lowered_for(mapped, (query, *operands), "sm103")
+    assert reached_operations(lowered, rime_launch) == ["rime.indexer_scores"], lowered
+    (call,) = [each for each in kernel_calls(lowered, unrun=True) if each.name.startswith("indexer_scores")]
+    assert [shape for shape, _ in call.signature[1]] == launched, call
+    if held == "keys every lane shares":
+        assert (1, 1024, 64) in [shape for shape, _ in call.signature[0]], call
+    found = assembled.binaries(compiling.xla_compiled(lowered, None))
+    scored_binaries = [binary for binary in found if binary.kind == "rime" and "indexer" in binary.kernel]
+    assert scored_binaries and all(binary.frame == 0 for binary in scored_binaries), [
+        binary.kernel for binary in found]
+
+
+def test_a_grouped_pools_uint8_tables_read_each_groups_own_pages():
+    """A pool of three groups of 128 pages, each row's uint8 table naming pages within its own group's part
+    (one row a group; the second's last entry its part's size: no page): read whole (`ungrouped`, its
+    tables indexing the whole pool in int32, `whole_pool_table`), each row reads its own group's pages, the
+    sentinel's none, as its group's part alone does, never a wrapped page of another group's."""
+    from dew.nn.paged_entries import PagedEntries
+
+    pool = jax.random.normal(jax.random.key(0), (3 * 128, 16, 8), jnp.float32)
+    table = jnp.asarray([[0, 127], [5, 128], [127, 0]], jnp.uint8)
+    whole = PagedEntries(pool, table, 4, 64, groups=3).gathered()
+    apart = jnp.concatenate([PagedEntries(pool[128 * group:128 * (group + 1)], table[group:group + 1], 4, 64)
+                             .gathered() for group in range(3)])
+    np.testing.assert_array_equal(np.asarray(whole), np.asarray(apart), strict=True)
+    assert not np.asarray(whole)[1, 16:].any()
+
+
+@pytest.mark.parametrize("narrow", [False, True], ids=["int32 tables", "uint8 tables of 128 pages a lane"])
+def test_an_indexers_lanes_each_read_their_own_pool_past_a_sentinel_page(narrow):
+    """Three lanes each holding a pool of one page, the middle lane's table naming a second (its pool's size:
+    no page), mapped over the lanes (`jax.vmap`) as one launch over their rows (`sparse_selection._folded`,
+    each lane's tables indexing the lanes' pools whole, `whole_pool_table`): each lane reads its own page
+    alone, the sentinel's windows none, never the next lane's page, as each lane's call alone does."""
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import _scored
+
+    def scored(query, pool, table):
+        return _scored(query, PagedEntries(pool, table, 4, 64), None, scale=0.125, window_count=None)
+
+    streams = jax.random.split(jax.random.key(0), 2)
+    query = jax.random.normal(streams[0], (3, 1, 2, 2, 32), jnp.bfloat16)
+    pages = 128 if narrow else 1
+    pool = jax.random.normal(streams[1], (3, pages, 16, 32), jnp.bfloat16)
+    table = jnp.asarray([[[0, pages - 1]], [[0, pages]], [[pages - 1, 0]]],
+                        jnp.uint8 if narrow else jnp.int32)
+    mapped = jax.vmap(scored)(query, pool, table)
+    alone = jnp.stack([scored(query[lane], pool[lane], table[lane]) for lane in range(3)])
+    np.testing.assert_array_equal(np.asarray(mapped), np.asarray(alone), strict=True)
+    assert not np.asarray(mapped)[1, ..., 16:].any()
 
 
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
     """A language-model objective's draw of a bf16 QSA decoder's variables (its `init` under
     `generation.drawing`, as a trainer draws them), its 32 tokens past its two kept windows of two, so its
     selection is read as its keys' bits (the indexer's scores, `summed_agreements`, and their packing,
-    `selected_bits`), for an assumed H100: its program holds no Pallas call, each selector taking XLA's
-    program in a draw (`INDEXER_SCORES`, `SELECTED_BITS`), where both staged Pallas Triton's launches at a
-    batch no step runs."""
+    `selected_bits`), for an assumed H100: its program holds no Rime launch, each selector taking XLA's
+    program in a draw (`INDEXER_SCORES`, `SELECTED_BITS`), where both staged launches at a batch no step
+    runs."""
     from test_causal_transformer import tiny as decoder
 
     from dew.nn import programs
@@ -609,8 +767,8 @@ def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
     objective = LMObjective(decoder(mixer=mixer, max_seq_len=32, dtype="bfloat16"), 32)
     with generation.assumed("sm90"), generation.drawing():
         traced = jax.make_jaxpr(objective.init)(jax.random.key(0))
-    launches = [str(eq.params.get("name_and_src_info")) for eq in programs.equations(traced.jaxpr)
-                if eq.primitive.name == "pallas_call"]
+    launches = [eq.params["name"] for eq in programs.equations(traced.jaxpr)
+                if eq.primitive.name == "composite" and eq.params["name"].startswith("rime.")]
     assert not launches, launches
 
 
@@ -627,7 +785,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
 
-    from dew.nn.kernels.lowered import TRITON_TARGET, kernel_calls, read_operations, triton_kernels, typed
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations, typed
     from dew.nn.mla import SELECTIONS
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
@@ -664,22 +822,27 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     agreements = ((1, length, spec.indexer_n_heads, length // 4), "f32")
 
     def formed(lowered) -> bool:
-        # Whether any operation of its program produces the heads' agreements.
-        return bool(read_operations(lowered,
-                                    lambda operation: agreements in typed(operation.results) or None))
+        # Whether any operation a run of its program reaches produces the heads' agreements: none of a Rime
+        # launch's decomposition, which the launch runs in place of.
+        return bool(reached_operations(lowered,
+                                       lambda operation: agreements in typed(operation.results) or None))
+
+    def scores(lowered) -> int:
+        # Its Rime launches of the indexer's scores.
+        return sum(call.kind == "rime" and call.name == "indexer_scores" for call in kernel_calls(lowered))
 
     for fn in (selected, trained):
         lowered = lowered_for(jax.jit(fn), (variables, x, docs), "sm103")
-        assert triton_kernels(lowered).get("indexer_scores") == 1, triton_kernels(lowered)
+        assert scores(lowered) == 1, kernel_calls(lowered)
         assert not formed(lowered)
         # The launch reads the queries and windows as they are, its tile's lanes past 96 none of theirs.
         read = [call.signature[0] for call in kernel_calls(lowered) if call.name == "indexer_scores"]
         assert read == [(((1, length, 8, 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
     # Observed, its scores still the launch's, which rank alike; the agreements formed for the observer.
     lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
-    assert triton_kernels(lowered).get("indexer_scores") == 1 and formed(lowered), triton_kernels(lowered)
+    assert scores(lowered) == 1 and formed(lowered), kernel_calls(lowered)
     on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
-    assert "indexer_scores" not in triton_kernels(on_t4)
+    assert not scores(on_t4)
 
     def heads(rows):
         return (jax.ShapeDtypeStruct((rows, length, 8, 96), jnp.bfloat16),
@@ -687,7 +850,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
 
     each_device = ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"])
     launched = _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
-                                   TRITON_TARGET)
+                                   "rime.indexer_scores")
     assert launched == each_device, launched
 
     def pooled(rows):
@@ -698,7 +861,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
         keys = PagedEntries(pool, table, 4, 64, groups=table.shape[0])
         return summed_agreements(query, keys, 0.125, live=live)
 
-    launched = _launched_on_meshes(over_pages, pooled, TRITON_TARGET)
+    launched = _launched_on_meshes(over_pages, pooled, "rime.indexer_scores")
     assert launched == each_device, launched
     split = Expected((("data", 2),), (PartitionSpec("data"),) * 4, frozenset())
     (call,) = kernel_calls(lowered_for(jax.jit(over_pages), pooled(2), "sm103", split))
@@ -925,11 +1088,43 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
         assert runs.sharding.is_equivalent_to(split, runs.ndim)
 
 
+def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
+    """A long-budget QSA piece (one row of 64 queries, 4 indexer heads of 32, kept 512 of 4096 windows) whose
+    caller opens its selections (`SELECTIONS`): its heads' agreements take more room a window than its keys
+    hold, so its chunk (256 windows, `qsa._chunk_width`) is narrower than its kept windows, and its program
+    forms its agreements a chunk at a time, never the 512 windows wide its kept-windows shortcut would."""
+    from dew.nn import programs
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.qsa import QSA, QSAIndexer, piece_bits
+
+    spec = QSA(4, 32, 2048, 4)
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    variables = jax.eval_shape(
+        lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
+                             method=lambda m, x: m.pooled(m(x)[1])))
+    table = jax.ShapeDtypeStruct((1, 256), jnp.int32)
+    held = (jax.ShapeDtypeStruct((1, 64, 4, 32), jnp.bfloat16),
+            PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), table, 4, 64),
+            PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), table, 4, 64),
+            jax.ShapeDtypeStruct((1, 64), jnp.int32), jax.ShapeDtypeStruct((1, 16384), jnp.int32),
+            jax.ShapeDtypeStruct((1, 16384), jnp.bool_))
+
+    def observed(v, *operands):
+        return indexer.apply(v, *operands, method=lambda m, *a: piece_bits(spec, *a, m), mutable=[SELECTIONS])
+
+    program = jax.make_jaxpr(observed)(variables, *held)
+    widths = {shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+              if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, 64, 4)}
+    assert 256 in widths and not any(width >= 512 for width in widths), widths
+
+
 def _check_sm103_chunked_qsa_compile():
     """Verify `sm103` `decode_slots` ranks a decode step's few queries in one pass, no loop or branch whose
     predicate the host would read (row 19031), long-budget `B=1, Q=32, budget=2048, T=16384` `piece_bits`
-    emits chunk-bounded `indexer_scores` (`< total` windows), with zero spills and zero frame, and Rime's
-    `packed_slot_bits` launch (`selected_bits='rime'`) of the piece's 512 words."""
+    emits chunk-bounded `indexer_scores` launches (`< total` windows), and Rime's `packed_slot_bits` launch
+    (`selected_bits='rime'`) of the piece's 512 words; each program compiled keeps its indexer launch as
+    Rime's binary, its stack frame none."""
     from kernel_compile import lowered_for
 
     from dew.nn.attention_masks import key_words
@@ -979,17 +1174,19 @@ def _check_sm103_chunked_qsa_compile():
     assert all(out_shape[-1] == 2048 for c in score_calls for out_shape, _ in c.signature[1]), score_calls
     v_calls = kernel_calls(lowered_p, unrun=True)
     v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
-    assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
+    # A chunk as wide as the keys' bytes hold its scores (`qsa._windows_winners`): 4096 windows of 32 bf16
+    # columns hold 2048 windows' fp32 scores of 32 queries, two passes, never the Mosaic mask's 1024.
+    assert v_scores and all(out_shape[-1] == 2048 for c in v_scores for out_shape, _ in c.signature[1])
     v_pack = [c for c in v_calls if c.kind == "rime" and c.name == "packed_slot_bits"]
     assert v_pack, [c.name for c in v_calls]
     expected_words = key_words(16384)
     assert all(out_shape == (1, expected_words, 32)
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
-    for mod, names in ((lowered, ("indexer_scores",)), (lowered_p, ("indexer_scores",))):
-        compiled = compiling.xla_compiled(mod, None)
-        bins = [b for b in assembled.binaries(compiled, named=names)
-                if any(k in b.kernel for k in names)]
-        assert bins and all(b.frame == 0 for b in bins), bins
+    # Each program compiled: its indexer launch survives XLA's passes as Rime's binary, its frame none.
+    for each in (lowered, lowered_p):
+        found = assembled.binaries(compiling.xla_compiled(each, None))
+        scored = [binary for binary in found if binary.kind == "rime" and "indexer" in binary.kernel]
+        assert scored and all(binary.frame == 0 for binary in scored), [binary.kernel for binary in found]
 
 
 def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged,
@@ -1004,7 +1201,8 @@ def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks
     from dew.nn.sparse_selection import _laid_keys
 
     # Multi-row slice_at with live=None must broadcast cleanly without reshape failure.
-    sliced_all = blocks_paged.slice_at(4, 16, live=None)
+    sliced_all, held_all = blocks_paged.slice_at(4, 16, live=None)
+    assert bool(np.all(np.asarray(held_all)))
     assert sliced_all.shape == (blocks_paged.table.shape[0], 16, blocks_paged.pool.shape[-1])
     np.testing.assert_array_equal(np.asarray(sliced_all), np.asarray(blocks_paged.gathered()[:, 4:20]))
 
@@ -1158,10 +1356,17 @@ def _check_observed_live_chunks_and_explicit_slots(
 
     qsa._scores = traced_scores
     try:
-        # Nine queries read the chunks their rows fill, and six, whose two heads' agreements are written here;
-        # three, a decode step's few, the table in one pass.
-        for times, live_hi, expected_offs in ((3, 40, [0]), (3, 150, [0, 128]), (2, 150, [0, 128]),
-                                              (1, 150, [0])):
+        # Each count of queries reads its rows' live windows a chunk at a time, its chunk as wide as its keys'
+        # bytes hold its scores (`qsa._chunk_width`): the table in one pass where they hold it all (a decode
+        # step's few queries), past it the chunks the rows fill; 64 times the queries take several.
+        def offsets(times: int, live_hi: int) -> list[int]:
+            chunk = qsa._chunk_width(_asked(q_arr, times), blocks_paged, blocks_paged.count, observing=False)
+            return [0] if blocks_paged.count <= chunk else list(range(0, live_hi, chunk))
+
+        cases = [(times, live_hi, offsets(times, live_hi))
+                 for times, live_hi in ((3, 40), (3, 150), (2, 150), (1, 150), (64, 150))]
+        assert len(cases[-1][2]) > 1, cases
+        for times, live_hi, expected_offs in cases:
             seen_offsets.clear()
             p_cur = jnp.asarray([[20 * per, 18 * per, -1], [live_hi * per, 25 * per, 10 * per]], jnp.int32)
             out_sl, _ = jax.jit(lambda q_, p_: indexer.apply(

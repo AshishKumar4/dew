@@ -21,7 +21,7 @@ import importlib.metadata
 import json
 import os
 import pickle
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import cached_property
 from pathlib import Path
 
@@ -33,6 +33,7 @@ import numpy as np
 from arm_arithmetic import drawn_on_the_host
 from generation_support import TOPOLOGY, node_target
 from gpu_flow import Cell, run_cells
+from kernel_compile import left_to_xla
 from model_support import float64_twin
 from reference_error import as_given, assert_as_exact
 from tier_wire import TRUTHS, preparing, unit_needs
@@ -811,7 +812,7 @@ def _compiled(flow: ModelFlow, named: Mapping[str, tuple[Callable, list]], arm: 
 ON_DEVICE = "on_device.json"
 """A flow's file in its store naming the programs its prepare could not prepare
 (`compiling.CompiledOnDevice`), each arm's, by the refusal's reason, which its run compiles on its GPU and
-names (`loaded`)."""
+names (`loaded`), and what XLA's Rime pass says there of a product Rime leaves to XLA (`held_launches`)."""
 
 
 def prepare(flow: ModelFlow, kind: str) -> bool:
@@ -846,7 +847,8 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
         (directory / f"{arm}.programs").unlink(missing_ok=True)
         if programs is not None:
             programs.save(directory / f"{arm}.programs")
-    (directory / ON_DEVICE).write_text(json.dumps({"programs": {**on_device, **refused}, "stamp": stamp()}))
+    (directory / ON_DEVICE).write_text(json.dumps({
+        "programs": {**on_device, **refused}, "left": left_to_xla(target.generation), "stamp": stamp()}))
     judge(flow, {}, kind, target)
     programs = need(flow, dew, reference, directory / "truths")
     (directory / NEED).write_text(json.dumps(programs))
@@ -915,7 +917,8 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
     from dew.training.ahead import AheadPrograms
 
     directory = store_of(flow, kind)
-    on_device = json.loads((directory / ON_DEVICE).read_text())["programs"]
+    stated = json.loads((directory / ON_DEVICE).read_text())
+    on_device = stated["programs"]
     held = {
         name: program for arm in ("dew", "reference") if (directory / f"{arm}.programs").exists()
         for name, program in AheadPrograms.load(directory / f"{arm}.programs").loaded().items()}
@@ -930,18 +933,22 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
             program, shapes = named[name]
             held[name] = jax.jit(functools.partial(_traced_under, program, kernels)).lower(*shapes).compile()
             truths.unprepared(f"{flow.name} {name}: {why}", AT_RUN, site=f"{flow.name} {name}")
-    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")})
+    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")},
+                  stated["left"])
     return {name: as_given(lambda params, *inputs, program=program: jax.device_get(
                 program(*jax.tree.leaves(params), *inputs))) for name, program in held.items()}
 
 
-def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled]) -> None:
+def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled],
+                  left: Sequence[Mapping[str, str]]) -> None:
     """Raise unless each of the flow's Dew programs runs every launch it planned as one: none XLA's Rime pass
-    declined after partitioning (`instrumentation.declined_launches`, row 20259), its composite's
-    decomposition run in its place, which check 1 passes at the decomposition's speed."""
+    declined after partitioning (`instrumentation.declined_launches`, row 20259) but the plain products Rime
+    leaves to XLA on this GPU (`left`, as the prepare read them: `kernel_compile.left_to_xla`), its
+    composite's decomposition run in its place, which check 1 passes at the decomposition's speed."""
     from dew.telemetry.instrumentation import declined_launches
 
-    declined = {name: found for name, program in programs.items() if (found := declined_launches(program))}
+    declined = {name: found for name, program in programs.items()
+                if (found := [each for each in declined_launches(program) if each not in left])}
     if declined:
         raise AssertionError(f"{flow.name}: XLA's Rime pass declined launches its programs planned: "
                              f"{declined}")

@@ -865,8 +865,8 @@ class CausalSelfAttention(nn.Module):
                 rows = None if shared and axes == KV_HEADS else module.rows(heads.dtype, weight, axes)
                 if rows is None:
                     heads, weight = constrain(module(heads, axes=axes), axes), None
-            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
-                                                   weight=weight, scale=scale)))
+            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, tokens, norm=rows, weight=weight,
+                                                   scale=scale)))
         (query, query_hook), (key, key_hook) = hooks
         return query, key, (query_hook, key_hook)
 
@@ -1081,7 +1081,8 @@ class CausalSelfAttention(nn.Module):
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         shared, key, prologues = pass_keys.published(self, kv_store, key, value, counted, positions,
-                                                     segment_ids, prologues, decode, append)
+                                                     segment_ids, prologues, decode, append,
+                                                     attention_metadata)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1091,14 +1092,12 @@ class CausalSelfAttention(nn.Module):
         if local and shared is None:
             attention = checkpoint_name(local_attention(
                 query, key, value, window=self.ctx.sliding_window, chunk=self.ctx.attention_chunk,
-                places=None if logical_positions is None else counted,
-                segment_ids=segment_ids,
+                places=None if logical_positions is None else counted, segment_ids=segment_ids,
                 max_segments=None if segment_ids is None else tokens.max_segments,
                 valid=tokens.valid, right_padded=tokens.right_padded,
                 key_valid=_keys_valid(attention_metadata, B, S),
                 dtype=self.ctx.dtype, precision=self.ctx.precision,
-                force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-                sinks=sinks,
+                force_fp32_for_softmax=self.ctx.force_fp32_for_softmax, sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap), Residual.CONTEXT)
             return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
@@ -1730,7 +1729,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         ratio = self.qsa.indexer_compress_ratio
         raw = store.entries(INDEX_KEYS, window_slots(self.qsa, firsts), rows)
-        means = window_means(self.qsa, raw.reshape(*firsts.shape, ratio, -1))
+        means = window_means(raw.reshape(*firsts.shape, ratio, -1))
         return window_keys(self.indexer, means, firsts, turn, traced=traced)
 
     @property

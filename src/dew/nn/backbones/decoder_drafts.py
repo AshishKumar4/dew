@@ -75,7 +75,7 @@ def draft(decoder: CausalTransformer, context, tokens, *, decode: bool = True,
     appends context, and with `context` None it drafts after what the
     cache already holds. A model without a drafter raises `ValueError`.
     """
-    valid = context_validity(decoder, context, coordinates)
+    valid = context_validity(context, coordinates)
     if decoder.block_draft is not None:
         return markov_draft(decoder.block_drafter, context, valid, tokens, decoder.anchor_embeddings,
                             decoder.head_scores, decoder.final_logit_softcap, decode=decode, choose=choose,
@@ -110,8 +110,7 @@ def reach(decoder: CausalTransformer, tokens, dtype):
     draft(decoder, jnp.zeros((tokens.shape[0], 1, width), dtype), tokens[:, -1], decode=False)
 
 
-def context_validity(decoder: CausalTransformer, context, coordinates: Coordinates | None
-                     ) -> jax.Array | None:
+def context_validity(context, coordinates: Coordinates | None) -> jax.Array | None:
     """The draft context's real positions `[B, M]` (`draft`): its layout's real slots, a padding
     document's left out (`real_slots`), None where every one is; a context of several documents a
     row is refused, since a draft continues one."""

@@ -142,13 +142,16 @@ def entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Ar
 
 def whole_pool_table(table: jax.Array, pages: int, groups: int) -> jax.Array:
     """A grouped pool's `table` `[rows, ...]`, its pages by row, indexing its `pages` whole: each group's
-    rows' past the start of the group's part (`grouped`), one that names none, the part's size, past every
-    page; an ungrouped pool's as it is."""
+    rows' past the start of the group's part (`grouped`), one that names none of the part (a negative
+    sentinel, or the part's size and past) past every page; an ungrouped pool's as it is."""
     if groups == 1:
         return table
+    # In int32: a narrow table's later groups' pages, and the sentinel past them, lie past its range.
+    table = table.astype(jnp.int32)
     rows, part = table.shape[0], pages // groups
-    starts = jnp.arange(rows, dtype=table.dtype) // (rows // groups) * part
-    return jnp.where(table < part, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
+    starts = jnp.arange(rows, dtype=jnp.int32) // (rows // groups) * part
+    named = (table >= 0) & (table < part)
+    return jnp.where(named, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
 
 
 def gather_slots(pool: jax.Array, pages: jax.Array, offsets: jax.Array) -> jax.Array:
@@ -168,13 +171,20 @@ def gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
 
 def window_slice(offset: jax.Array | int, count: int, total: int, rows: int,
                  live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Slice geometry `(entries, in_bounds, safe)` over `[offset, offset + count)` bounded by `total` and
-    optional per-row `live` `[rows]`: `entries` `[1, count]`, `in_bounds` and `safe` `[rows, count]`."""
+    """Slice geometry `(entries, in_bounds, safe)` over `[offset, offset + count)` bounded by `[0, total)` and
+    optional per-row `live` `[rows]`: `entries` `[1, count]`, `in_bounds` and `safe` `[rows, count]`. An entry
+    before the first (a slice starting at a negative offset) is in no bound, as one past the last."""
     entries = (jnp.asarray(offset, jnp.int32) + jnp.arange(count, dtype=jnp.int32))[None, :]
-    in_bounds = jnp.broadcast_to(entries < total, (rows, count))
+    in_bounds = jnp.broadcast_to((entries >= 0) & (entries < total), (rows, count))
     if live is not None:
         in_bounds = in_bounds & (entries < live[:, None])
     return entries, in_bounds, jnp.where(in_bounds, entries, 0)
+
+
+def _held(values: jax.Array, held: jax.Array) -> jax.Array:
+    """`values` `[rows, K, *shape]` where `held` `[rows, K]`, zero elsewhere."""
+    spread = held.reshape(*held.shape, *((1,) * (values.ndim - 2)))
+    return jnp.where(spread, values, jnp.zeros((), values.dtype))
 
 
 class PagedEntries(struct.PyTreeNode):
@@ -201,28 +211,41 @@ class PagedEntries(struct.PyTreeNode):
         """The same entries, each row's table naming its pages in the whole pool."""
         return self.replace(table=whole_pool_table(self.table, self.pool.shape[0], self.groups), groups=1)
 
-    def at(self, entries: jax.Array) -> jax.Array:
-        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`."""
+    def _read(self, entries: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Each row's `entries` `[rows, K]` as their pages hold them, `[rows, K, *shape]`, and whether each
+        lies in a page of the pool, `[rows, K]`: one whose table names no page of it (a negative sentinel, or
+        one past its pages) holds none, read from its first page in its place. The one read of entries the
+        public readers mask by it (`at`, `gathered`, `slice_at`, `slice_owned`)."""
         page, offset = self.places(entries)
         held = self.ungrouped()
         pages = gather_positions(held.table, page, like=page)
-        return gather_slots(held.pool[None], pages, offset)[:, :, 0]
+        present = (pages >= 0) & (pages < held.pool.shape[0])
+        return gather_slots(held.pool[None], jnp.where(present, pages, 0), offset)[:, :, 0], present
+
+    def at(self, entries: jax.Array) -> jax.Array:
+        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`: zero where its table names no page of
+        the pool (`_read`)."""
+        return _held(*self._read(entries))
 
     def _slice_entries(self, offset: jax.Array | int, count: int,
                        live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Gather `[offset, offset + count)` bounded by `self.count` and optional `live` `[rows]`."""
+        """Gather `[offset, offset + count)` bounded by `[0, self.count)`, optional `live` `[rows]` and the
+        pages the rows' tables name (`_read`)."""
         entries, in_bounds, safe = window_slice(offset, count, self.count, self.table.shape[0], live)
-        return entries, in_bounds, self.at(safe)
+        taken, present = self._read(safe)
+        return entries, in_bounds & present, taken
 
-    def slice_at(self, offset: jax.Array | int, count: int, live: jax.Array | None = None) -> jax.Array:
+    def slice_at(self, offset: jax.Array | int, count: int,
+                 live: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
         """Chunk `[offset, offset + count)` of each row's entries (`[rows, count, *shape]`), zeroing entries
-        past `self.count` (and past `live[row]` when given) without gathering full table width."""
+        outside `[0, self.count)` (and past `live[row]` when given) without gathering full table width, and
+        which of them each row holds (`[rows, count]`)."""
         rows = self.table.shape[0]
         if self.count == 0 or count == 0:
-            return jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype)
+            return (jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype),
+                    jnp.zeros((rows, count), jnp.bool_))
         _, in_bounds, taken = self._slice_entries(offset, count, live)
-        mask = in_bounds.reshape(rows, count, *((1,) * (taken.ndim - 2)))
-        return jnp.where(mask, taken, jnp.zeros((), taken.dtype))
+        return _held(taken, in_bounds), in_bounds
 
     def slice_owned(self, offset: jax.Array | int, count: int, live: jax.Array) -> jax.Array:
         """Chunk `[offset, offset + count)` of paged `INDEX_FIRSTS` (`[rows, count]`), masking out-of-range
@@ -238,7 +261,11 @@ class PagedEntries(struct.PyTreeNode):
     def gathered(self) -> jax.Array:
         """Every entry of each row in order, `[rows, count, *shape]`."""
         if self.size % self.per == 0:
-            return gather_pages(self.pool[None], self.ungrouped().table, 1)[:, :, 0]
+            # Each page's entries in order, those of a page the table names none of zero (`_read`'s rule).
+            table = self.ungrouped().table
+            present = (table >= 0) & (table < self.pool.shape[0])
+            pages = gather_pages(self.pool[None], jnp.where(present, table, 0), 1)[:, :, 0]
+            return _held(pages, jnp.repeat(present, self.pool.shape[1], axis=1))
         # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
         return self.at(jnp.broadcast_to(jnp.arange(self.count, dtype=jnp.int32),
                                         (self.table.shape[0], self.count)))

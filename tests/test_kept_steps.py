@@ -200,7 +200,9 @@ def test_a_pools_processes_take_the_step_its_first_process_kept(ran, tmp_path):
     and both take it, tracing none, and end as the pool that nobody stopped. The share of a GPU's memory each
     would have its own pool take, by what each finds of its host's GPUs, is no part of a CPU's step. Where one
     process cannot read the cache and JAX raises that, both raise, neither left waiting for the other; so do
-    both where the first cannot write its step there, which its writer's thread kept to itself (row 19994)."""
+    both where the first cannot write its step there, which its writer's thread kept to itself (row 19994),
+    in a run that returns its best model: its peer went on to that model's restore, which the first, its
+    write's failure raised as its loop ended, never joined (row 20965)."""
     ran("alone", 4, kept="other", processes=2)
     first = ran("run", 2, processes=2)
     assert all("step" in report["traced"] for report in first), first

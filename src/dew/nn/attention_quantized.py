@@ -19,12 +19,10 @@ from .attention_rime import rime_spans
 
 
 def owner():
-    """Active Qwix `dot_general` rule at the calling module, or None: within a quantized model's method (the
-    context a trace keys on, `dew._cache.QUANTIZED_TRACE`), Qwix's rule read through its fact, a module it
+    """Active Qwix `dot_general` rule at the calling module, or None: where Qwix intercepts the products,
+    under Dew's quantization or a model Qwix quantizes directly, its rule read through its fact, a module it
     leaves alone's None among its answers (`dew.nn.precision.qwix_rule`)."""
-    from dew._cache import QUANTIZED_TRACE
-
-    return None if QUANTIZED_TRACE.value is None else qwix_rule()
+    return qwix_rule()
 
 
 def quantizing():

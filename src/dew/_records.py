@@ -312,14 +312,15 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "blockwise_fp8": frozenset({"mosaic"}), "delta_decode": frozenset({"step"}),
     "diagonal_scan": frozenset({"mosaic_gpu"}), "gated_delta_rule": frozenset({"mosaic_gpu"}),
     "gated_mlp": frozenset({"wide"}), "generated": None, "gated_read": frozenset({"pallas"}),
-    "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "linear_ce": frozenset({"mosaic"}),
+    "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "indexer_scores": frozenset({"triton"}),
+    "linear_ce": frozenset({"mosaic"}),
     "memory_blend": frozenset({"pallas"}), "mx_quantize": frozenset({"pallas"}),
     "mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
     "nvfp4_quantize": frozenset({"pallas"}), "routed_sum": frozenset({"pallas"}),
     "router": frozenset({"fused"}), "selective_scan": frozenset({"mosaic_gpu"}),
     "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
     "ssd": frozenset({"mosaic_gpu"}), "swiglu": frozenset({"pallas"}), "syrk": None,
-    "wkv4": frozenset({"mosaic_gpu"}),
+    "wkv4": frozenset({"mosaic_gpu"}), "gemm_prologue": None,
     "attention": frozenset({"template", "inference"}), "attention_mainloop": None,
     "decode": frozenset({"template"}), "merge": None, "paged_decode": frozenset({"template", "triton"}),
     "prologue_pullback": frozenset({"pallas"}), "rms_norm": frozenset({"pallas"}),
@@ -328,7 +329,8 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
 """The kernels Dew retired since records were saved pinning them, by choice: a choice retired whole (None):
 `generated`, which ran the algebra's checked twins of a template's written math where a call's exact case was
 declared (rows 3272, 6109: on measurement the twins run in no program), `syrk`, the Mosaic symmetric product's
-(row 19961),
+(row 19961), `gemm_prologue`, the JAXpr fusion engine's producer stage, whose fusions Rime's fusion pass
+takes since the engine went,
 and a choice's kernels it no longer offers: the Mosaic router and the Pallas Sinkhorn and SwiGLU, whose calls
 Rime's launches take since the rows switch where they plan them, the Pallas gated read, memory blend and
 routed sum, Rime's since the second rows switch, the Mosaic short conv, diagonal, WKV4 and selective scans,
@@ -338,7 +340,8 @@ CUTLASS, Mosaic and routed-vector launches and the LM loss's Mosaic fused loss, 
 fused loss take since the GEMM switch (rows 19960, 19961), and the attention template's kernels, its mainloops
 and its merges (`template`, `inference` and `triton`'s paged decode among them), whose calls Rime's attention
 and decode take since the attention switch, the Mosaic top-k mask and the Pallas Triton packing of a
-selection's keys, Rime's `top_k_mask`'s and `packed_bits`' since, the Pallas collapsed norm, Rime's
+selection's keys, Rime's `top_k_mask`'s and `packed_bits`' since, the lightning indexer's Pallas Triton
+scores, Rime's `indexer_scores`' since, the Pallas collapsed norm, Rime's
 `mhc_collapsed_norm`'s since it reads a weight and an output of their own dtypes and an activation after it
 (row 20144), and the Pallas prologue pullback and MXFP8 and NVFP4 quantizations, Rime's `row_map`'s and
 `block_quantize`'s since (row 20142); and the unrolled layer loop a run named (`layer_scan='plain'`), whose

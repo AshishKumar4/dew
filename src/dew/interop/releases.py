@@ -24,14 +24,15 @@ import contextlib
 import dataclasses
 import json
 import tempfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
 import numpy as np
 from etils import epath
 
-from dew._files import Entries, Replacements, is_uri, same_entries, swapped, write_atomically
+from dew._coordination import interrupts_held, interrupts_let
+from dew._files import Entries, Replacements, local_directory, same_entries, swapped, write_atomically
 from dew.collective import agreed_reading, writes_weights
 from dew.interop.release_record import RELEASE_FILE, Release
 from dew.interop.safetensors_io import (
@@ -62,6 +63,7 @@ type Part = tuple[Mapping[str, object], Mapping[str, np.ndarray]]
 """One folder of a model's release: its config and its tensors by their names there."""
 
 
+@interrupts_held()
 def published_release(directory: str | Path, write: Callable[[Path], None], *, fresh: bool = False) -> None:
     """Publish what `write` writes into the directory it is given as the release at `directory`, the whole
     release one generation: built in a sibling directory and exchanged with the one `directory` held in one
@@ -69,63 +71,59 @@ def published_release(directory: str | Path, write: Callable[[Path], None], *, f
     release whole (row 13730), and a `directory` holding entries no release writes or owns
     (`foreign_entries`) is refused, those named. A pool's processes agree where each writes, then their
     writes, then the publisher's replacement, in turn: a process that fails at any of them is heard by the
-    others at the next round any takes, after which none takes another (`_coordination._unheard`). A pool's
+    others at the next round any takes, after which none takes another (`_coordination._unheard`). Each
+    round is taken with interrupts held, the write alone letting them in, inside its round, so one pending
+    as it begins is heard there by every process (row 20985). A pool's
     process that publishes none (`writes_weights`) writes in place, to a destination of its own; and a
     `fresh` directory, one its caller
     made empty and private for this write alone and publishes itself, is written in place. A location with
-    a scheme is refused before anything is written (`refused_store`)."""
-    refused_store(str(directory))
-    root = Path(directory)
-    in_place = fresh or not writes_weights()
-    with contextlib.ExitStack() as staged:
-        target = agreed_reading(lambda: root if in_place else staged.enter_context(
-            swapped(root, refused_entries, replaces=replaced_entries)))
-        agreed_reading(lambda: write(target))
-        agreed_reading(staged.close)
+    a scheme is refused before anything is written (`dew._files.local_directory`)."""
+    # Held from its call (the review of row 20985's head: one landing before a publisher's swap took its
+    # hold left the others in the write's agreement), the write alone let in, inside its round.
+    root = local_directory(directory, "release")
+    if fresh or not writes_weights():
+        agreed_reading(lambda: None)
+        agreed_reading(lambda: interrupts_let(lambda: write(root)))
+        agreed_reading(lambda: None)
+        return
+    swapped(root, refused_entries, write, replaces=replaced_entries, rounds=agreed_reading)
 
 
-def refused_store(destination: str) -> None:
-    """Refuse a release whose `destination` is a store's location (a `<scheme>://` URI, `gs://`, `s3://`),
-    before anything is written: a store has no rename, so no release there is published in one generation
-    (`dew._files.swapped`), and a URI taken as a local path loses its `//` and is written on this host's disk
-    under a name its export then reports as the store's (row 14124). Write it to a local directory and copy
-    that whole, or publish it to the Hub (`Pretrained.push_to_hub`)."""
-    if is_uri(destination):
-        raise ValueError(f"{destination} is a store's location, where no release is published whole; export "
-                         f"to a local directory and copy it there, or push it to the Hub")
-
-
-@contextlib.contextmanager
-def pooled_destination(destination: str | Path, *, publishes: bool, shared: bool = True,
-                       stage: Callable[[Path], contextlib.AbstractContextManager[Path]] | None = None
-                       ) -> Iterator[str | Path]:
-    """The directory this process writes a pool's release into, inside its reading scope
+def pooled_destination[T](destination: str | Path, write: Callable[[str | Path], T], *, publishes: bool,
+                          shared: bool = True, stage: Callable[..., T] | None = None) -> T:
+    """`write(directory)`, the directory this process writes a pool's release into, inside its reading scope
     (`dew.collective.reading_home`), every process taking the same rounds: made in one the pool agrees
-    (`agreed_reading`), the publisher's `destination` (or the staging `stage` makes of it), another
-    process's a scratch directory discarded where the pool shares `destination`, so none touches the live
-    one, and its own `destination` where it does not (`shared`); and committed in another as the
-    block ends, the staging published and the scratch removed, its removal failing nothing. A process that
+    (`agreed_reading`), the publisher's `destination` (or the staging `stage` makes of it, `rounds` its
+    making's and its publication's, `dew._files.staged`), another process's a scratch directory discarded
+    where the pool shares `destination`, so none touches the live one, and its own `destination` where it
+    does not (`shared`); and committed in another as `write` returns, the staging published and the scratch
+    removed, its removal failing nothing; what `write` returns. Its making, its write and its commit are
+    each a round every process takes, with interrupts held but in its write (row 20985). A process that
     fails making its directory, writing, or committing is heard by the others at that boundary, none left
     waiting in a round alone; a block whose writer publishes, a `stage` given none,
     agrees its own commit, and no round is taken after it. One lifecycle for every
     pooled release: a saved run's (`saved_sources.export_run`) and a rollout's weights
     (`inference.rollouts.SafetensorsReload`). A location with a scheme is the publisher's as named, no
     stage made of it."""
-    with contextlib.ExitStack() as held:
+    if publishes and stage is not None:
+        return stage(Path(destination), write, rounds=agreed_reading)
+    # Its rounds taken held, the write alone let in, inside its own round, as the publisher's staging takes
+    # them (`dew._files.staged`): the same rounds on every process, each write's nested ones within it.
+    with interrupts_held(), contextlib.ExitStack() as held:
         def made() -> str | Path:
             if not publishes and shared:
                 return Path(held.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
-            if not publishes:
-                return destination
-            return destination if stage is None else held.enter_context(stage(Path(destination)))
+            return destination
 
-        yield agreed_reading(made)
+        directory = agreed_reading(made)
+        written = agreed_reading(lambda: interrupts_let(lambda: write(directory)))
         if stage is None:
-            # The block's own publication agreed its commit (`published_release`): what is left, a scratch
+            # The writer's own publication agreed its commit (`published_release`): what is left, a scratch
             # removed, is this process's own.
             held.close()
         else:
             agreed_reading(held.close)
+        return written
 
 
 def replaced_entries(written: Entries, held: Entries) -> Replacements:
@@ -301,9 +299,9 @@ class ReleasePlan:
         (`writes_weights`) writes the release's small files in place, to a destination of its own
         (`saved_sources.export_run` discards one the pool shares), every process agreeing its setup, its
         writes and the publisher's replacement in turn; a location with a scheme is refused before anything
-        is written (`refused_store`); and a `fresh` directory, one its caller made empty and private for this
-        write alone, which it publishes itself (a cache release's staging, `saved_sources.export_run`), is
-        written in place."""
+        is written (`dew._files.local_directory`); and a `fresh` directory, one its caller made empty and
+        private for this write alone, which it publishes itself (a cache release's staging,
+        `saved_sources.export_run`), is written in place."""
         published_release(directory, lambda target: self._write(target, max_shard_size), fresh=fresh)
 
     def _write(self, root: Path, max_shard_size: int | str) -> None:

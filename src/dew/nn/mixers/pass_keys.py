@@ -18,7 +18,7 @@ from flax import linen as nn
 
 from dew._rime import composites
 from dew.layout import prefix_sum
-from dew.nn.attention import AttentionImpl, chosen_attention
+from dew.nn.attention import AttentionImpl
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
@@ -103,14 +103,16 @@ def shared_entry(module: CausalSelfAttention, kv_store: dict) -> tuple:
 
 
 def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array, places,
-              slots, documents: jax.Array | None, prologues: tuple[Hook, Hook] | None, decode: bool, append
+              slots, documents: jax.Array | None, prologues: tuple[Hook, Hook] | None, decode: bool, append,
+              metadata: AttentionMetadata | None
               ) -> tuple[PassKV | OwnWindow | None, jax.Array, tuple[Hook, Hook] | None]:
     """What a looped block's later pass reads beside its own keys, with the call's keys and prologues as both
     take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`), its keys
     at their tokens' `places`; over a cache its own keys of its window (`ringed`, beside its first pass's
     store, `opened`), or a layer sharing another's keys its provider's (`shared_window`), at their cache's
     `slots` (a sharer's its provider's), whatever places its tokens lie at; else None, a first pass's, whose
-    cached call publishes none."""
+    cached call publishes none. A first pass publishes its keys' validity as its call's coordinates
+    `metadata` state it (`passed`)."""
     window = module.ctx.pass_kv_window
     if isinstance(append, Reading) and window is not None:
         return ringed(module, kv_store, key, value, append, window), key, prologues
@@ -122,7 +124,7 @@ def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array
     if module.qsa is not None:
         raise ValueError(f"{module.name}: a later pass reads its first pass's keys (`pass_kv`) in a layer "
                          "choosing no keys of its own (QSA's)")
-    return passed(kv_store, name, key, value, places, documents, prologues)
+    return passed(kv_store, name, key, value, places, documents, prologues, metadata)
 
 
 def ringed(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array,
@@ -168,7 +170,8 @@ def _windowed(keys: jax.Array, values: jax.Array, positions: jax.Array, window: 
 
 
 def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, documents: jax.Array | None,
-           prologues: tuple[Hook, Hook] | None) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
+           prologues: tuple[Hook, Hook] | None, metadata: AttentionMetadata | None
+           ) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
     """The first pass's keys published under `name` where this call is a later pass's, beside the call's
     keys and prologues as both sources take them; else None, the call's keys and prologues as given, this
     first pass's call publishing its own: its keys and values as its kernel reads them, the key prologue its
@@ -176,12 +179,17 @@ def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, 
     keys take one rotation alone in the launch (normed before it), that rotation runs over both laid one
     after the other, each at its own angles; where their prologues stand apart (one call's keys rotated, the
     other's to be, as a call's route takes them; a norm's weight of each call's own), each source's keys
-    take their own prologue before it, the queries' still the launch's."""
+    take their own prologue before it, the queries' still the launch's. A first pass publishes its keys'
+    validity as its call states it (`PassKV.valid`: its tokens' own and the keys its coordinates `metadata`
+    hide), which a later pass reads of the first source beside its own call's."""
     own = None if prologues is None or prologues[1].fn is None else prologues[1]
     if name not in kv_store:
         rows, length = key.shape[:2]
+        hidden = None if metadata is None or metadata.key_valid is None else jnp.asarray(metadata.key_valid,
+                                                                                         bool)
         kv_store[name] = PassKV(key, value, jnp.broadcast_to(jnp.asarray(places, jnp.int32), (rows, length)),
-                                None if documents is None else jnp.asarray(documents), own)
+                                None if documents is None else jnp.asarray(documents), own,
+                                _both_valid(real_tokens(metadata, documents), hidden))
         return None, key, prologues
     shared: PassKV = kv_store[name]
     first = shared.prologue
@@ -197,6 +205,12 @@ def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, 
         shared.keys, first.fn, first.sides))
     key = key if own is None else prologued(key, own.fn, own.sides)
     return shared, key, None if prologues is None else (prologues[0], NO_HOOK)
+
+
+def _both_valid(one: jax.Array | None, other: jax.Array | None) -> jax.Array | None:
+    """Two validities `[B, S]` of one set of keys together, a key valid where both hold it; None where
+    neither restricts."""
+    return other if one is None else one if other is None else one & other
 
 
 def _laid_after(early: jax.Array, own: jax.Array) -> jax.Array:
@@ -322,22 +336,25 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
                                axis=-2)
     ids = None if documents is None else CrossDocuments(documents, jnp.concatenate(
         [documents if shared.documents is None else shared.documents, documents], axis=-1))
-    return laid._replace(runs=both, documents=ids, sources=first,
-                         valid=None if valid is None else jnp.concatenate([valid, valid], axis=-1))
+    first_valid = _both_valid(shared.valid, valid)
+    return laid._replace(runs=both, documents=ids, sources=first, valid=None if first_valid is None else (
+        jnp.concatenate([first_valid, jnp.ones_like(first_valid) if valid is None else valid], axis=-1)))
 
 
-def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
+def windowed(seen: jax.Array, width: int, real: jax.Array | None, first: jax.Array | None) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
     query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys of its causal prefix as it shows
     them, its own of its last `width + 1` real tokens up to its own, counted as `sources` counts them (the
     tokens' validity `real`, `counted`; by index where every slot is real), never by the places a caller's
-    mask states, whatever later keys groups or a caller's mask show it."""
+    mask states, whatever later keys groups or a caller's mask show it; the first pass's keys its own call
+    hid (`first`, `PassKV.valid`) none."""
     queries, keys = seen.shape[-2], seen.shape[-1]
     index = jnp.arange(keys, dtype=jnp.int32)
     prefix = (index[:queries, None] >= index[None, :])[None, None]
     held = index[None] if real is None else counted(jnp.broadcast_to(real, (seen.shape[0], keys)))
     near = (held[:, :queries, None] - held[:, None, :] <= width)[:, None]
-    return jnp.concatenate([seen & prefix, seen & prefix & near], axis=-1)
+    early = seen & prefix if first is None else seen & prefix & first[:, None, None, :]
+    return jnp.concatenate([early, seen & prefix & near], axis=-1)
 
 
 def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | OwnWindow | None,
@@ -361,13 +378,13 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
             or masking.query_places is not None or masking.query_slots is not None
             or isinstance(runs, KeyBits) or isinstance(documents, CrossDocuments)):
         laid = joined(shared, masking.key, masking.value, masking.key_places)
-        return _masked(masking, laid.key, laid.value, laid.key_places, windowed(_seen(masking), width, real),
+        return _masked(masking, laid.key, laid.value, laid.key_places,
+                       windowed(_seen(masking), width, real, shared.valid),
                        mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
                    valid=masking.valid, real=real, runs=runs, window=masking.window, width=width)
-    implementation = (masking.implementation if chosen_attention() == 'auto'
-                      else mask_kernel(masking.query, laid.key, decode=False))
-    return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)
+    # The call's own request, its kernel reading both sources' runs or refusing them (`key_runs`).
+    return masking._replace(**laid._asdict(), causal=False, window=None)
 
 
 def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl],

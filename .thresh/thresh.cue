@@ -153,7 +153,6 @@ seams: "kernel-choices": {
 		gated_mlp:          "the gated_mlp kernel, a choice a dispatch reports"
 		gated_delta_rule:   "the gated_delta_rule kernel, a choice a dispatch reports"
 		gemm_epilogue:      "the gemm_epilogue kernel, a choice a dispatch reports"
-		gemm_prologue:      "the gemm_prologue kernel, a choice a dispatch reports"
 		grouped_matmul:     "the grouped_matmul kernel, a choice a dispatch reports"
 		local_attention:    "the local_attention kernel, a choice a dispatch reports"
 		low_rank:           "the low_rank kernel (LoRA's adapted product fused or apart, row 1304), a choice a dispatch reports"
