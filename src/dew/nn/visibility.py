@@ -125,7 +125,8 @@ def block_starts(groups):
     groups = jnp.asarray(groups)
     batch, length = groups.shape
     index = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32), (batch, length))
-    opens = jnp.concatenate([jnp.ones((batch, 1), bool), groups[:, 1:] != groups[:, :-1]], axis=1)
+    # Each row's first token opens a run, placed as the row's ids are (an Explicit mesh's rows split).
+    opens = jnp.concatenate([jnp.ones_like(groups[:, :1], bool), groups[:, 1:] != groups[:, :-1]], axis=1)
     return prefix_max(jnp.where(opens, index, 0))
 
 
@@ -136,7 +137,7 @@ def block_ends(groups):
     batch, length = groups.shape
     index = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32), (batch, length))
     # A run's last token: the next one's id differs, or the row ends there.
-    last = jnp.concatenate([groups[:, 1:] != groups[:, :-1], jnp.ones((batch, 1), bool)], axis=1)
+    last = jnp.concatenate([groups[:, 1:] != groups[:, :-1], jnp.ones_like(groups[:, :1], bool)], axis=1)
     return prefix_min(jnp.where(last, index, length), reverse=True) + 1
 
 
