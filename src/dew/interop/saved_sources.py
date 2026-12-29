@@ -30,7 +30,7 @@ from jax.sharding import Mesh
 from dew._builds import dew_cache_dir
 from dew._code import whole_digest
 from dew._coordination import agreed_same, from_every_process, seen_by_every_process
-from dew._files import staged, write_atomically
+from dew._files import local_directory, staged, write_atomically
 from dew._records import JSON, class_record, json_value, mapped_strings, strings_of
 from dew.checkpoints import RUN_FILE
 from dew.collective import agreed_reading, reading_home
@@ -56,13 +56,11 @@ if TYPE_CHECKING:
 
 
 def refused_stores(destination: str | Path) -> None:
-    """Refuse an export to a store's location (`releases.refused_store`, row 14124) by every process of a
+    """Refuse an export to a store's location (`dew._files.local_directory`, row 14124) by every process of a
     pool alike, each naming its own destination, before any other round of its export, any release its run
     names fetched or a write: what `export_run` and `dew export` ask once, first."""
-    from dew.interop.releases import refused_store
-
     for named_by in from_every_process(str(destination)):
-        refused_store(named_by)
+        local_directory(named_by, "release")
 
 
 def export_run(run: SavedRun, destination: str | Path, *, ema: bool | None = None,
@@ -104,15 +102,17 @@ def export_admitted(run: SavedRun, destination: str | Path, *, ema: bool | None 
         publishes = not shared or jax.process_index() == 0
     # Restored before the writer reads its tensors home, each as the writer reaches it.
     plan = run_plan(run, ema=ema, mesh=mesh, layout=layout, built=built)
-    with (reading_home("saved run export", writes=publishes),
-          pooled_destination(destination, publishes=publishes, shared=shared,
-                             stage=staged if staging else None) as target):
+    def written(target: str | Path) -> None:
         # A staging's one publication is `staged`'s: the export writes it in place.
         plan.write(target, fresh=staging and publishes)
         if staging:
             # A cache release states the saved run it holds, which a run that reads it carries, in a round
             # the pool agrees as its others.
             agreed_reading(lambda: _write_held(Path(target), run, ema) if publishes else None)
+
+    with reading_home("saved run export", writes=publishes):
+        pooled_destination(destination, written, publishes=publishes, shared=shared,
+                           stage=staged if staging else None)
 
 
 def family_model(run: SavedRun, built: RunModel | None = None

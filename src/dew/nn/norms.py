@@ -643,13 +643,17 @@ class RMSNorm(nn.Module):
     mamba_ssm's Block and transformers' Mamba blocks cast the residual to the norm weight's dtype before
     the norm (`self.norm(residual.to(dtype=self.norm.weight.dtype))`)."""
 
+    @property
+    def reads_squares(self) -> bool:
+        """Whether the norm takes a projection's FP32 totals of its rows in place of them (`square_read`), as
+        its own form states, no parameter read."""
+        return (self.fp32_statistics and self.groups == 1 and self.activation is None
+                and type(self).__call__ is RMSNorm.__call__ and type(self).seam is RMSNorm.seam)
+
     @nn.nowrap
-    def square_read(self, rows) -> RmsRead | None:
-        """Bind the call consuming a projection's FP32 totals on its residual rows."""
-        if not (self.fp32_statistics and self.groups == 1 and self.activation is None
-                and type(self).__call__ is RMSNorm.__call__
-                and type(self).seam is RMSNorm.seam):
-            return None
+    def square_read(self, rows) -> RmsRead:
+        """Bind the call consuming a projection's FP32 totals on its residual rows, of a norm that reads them
+        (`reads_squares`)."""
         weight = self.weight(rows.shape[-1])
         # The projection supplies complete local rows. The norm replicates
         # the weight and applies it at its stored dtype on every row shard.

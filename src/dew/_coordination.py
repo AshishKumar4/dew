@@ -54,6 +54,14 @@ def spanned(mesh: jax.sharding.Mesh | None) -> tuple[int, ...]:
         {device.process_index for device in mesh.devices.flat}))
 
 
+def placed_on(tree) -> tuple[int, ...]:
+    """The processes whose devices `tree`'s leaves, arrays or shapes, are placed on, in order: those that all
+    take part in a read or a program over them, as each finds it for itself; none where no leaf is placed."""
+    shardings = {leaf.sharding for leaf in jax.tree.leaves(tree)
+                 if isinstance(getattr(leaf, "sharding", None), jax.sharding.Sharding)}
+    return tuple(sorted({device.process_index for sharding in shardings for device in sharding.device_set}))
+
+
 def within(processes: tuple[int, ...]) -> contextlib.AbstractContextManager[None]:
     """Limit host agreements and compilation cache reads to the processes sharing this mesh."""
     return scoped(PARTICIPANTS, processes)
@@ -83,11 +91,12 @@ def byte_groups[T](arrays: Sequence[T], budget: int, *, nbytes: Callable[[T], in
 
 def from_every_process(value) -> list:
     """Every rank's JSON-encodable `value`, in rank order, in one round of the
-    coordination service (`_round`). For the small host values a pool
-    shares; a device array goes through a collective."""
+    coordination service. For the small host values a pool shares; a device
+    array goes through a collective. A rank that failed before it meets the
+    others here, its word its failure, heard as at any agreement (`_agree`)."""
     if len(participants()) == 1:
         return [json.loads(json.dumps(value))]
-    return [json.loads(word) for word in _round(json.dumps(value), "every process's value")]
+    return [json.loads(word) for word in _agree("every process's value", None, json.dumps(value))]
 
 
 def spans_part_of_pool(devices: Iterable) -> bool:
@@ -260,15 +269,16 @@ def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] 
         assert held is not None
         return held[0]
     found = "" if held is None else json.dumps(held[0] if said is None else said(held[0]), sort_keys=True)
-    digests = _agree(phase, error, hashlib.sha256(found.encode()).hexdigest())
-    other = next((rank for rank, digest in enumerate(digests) if digest != digests[0]), None)
-    if other is not None:
-        # Every rank saw the same digests, so all take this second round, which names the values.
-        shown = _round(_shown(found), phase)
-        ranks = participants()
-        raise PoolDiffers(f"the {phase} differs between the processes: process {ranks[other]} has "
-                          f"{shown[other]}, and process {ranks[0]} has {shown[0]}",
-                          phase=phase, process=ranks[other])
+    with interrupts_held():
+        digests = _agree(phase, error, hashlib.sha256(found.encode()).hexdigest())
+        other = next((rank for rank, digest in enumerate(digests) if digest != digests[0]), None)
+        if other is not None:
+            # Every rank saw the same digests, so all take this second round, which names the values.
+            shown = _round(_shown(found), phase)
+            ranks = participants()
+            raise PoolDiffers(f"the {phase} differs between the processes: process {ranks[other]} has "
+                              f"{shown[other]}, and process {ranks[0]} has {shown[0]}",
+                              phase=phase, process=ranks[other])
     assert held is not None
     return held[0]
 
@@ -475,44 +485,46 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     tag = f" ({OUTCOME} {phase})"
     kind = "cancelled" if cancelled else "fatal" if fatal else "recoverable"
     word = f"= {tag}" if error is None else f"! {kind}: {_shown(f'{type(error).__name__}: {error}')}{tag}"
-    while True:
-        published = error is not None and publish_failure(error, f"phase {phase}")
-        words = _round(word, phase)
-        if published:
-            withdraw_failure()
-        if error is None or all(said.endswith(tag) for said in words):
-            break
-    failed = {rank: said for rank, said in zip(participants(), words, strict=True) if said != f"= {tag}"}
-    if not failed:
-        return None
+    with interrupts_held():
+        while True:
+            published = error is not None and publish_failure(error, f"phase {phase}")
+            words = _round(word, phase)
+            if published:
+                withdraw_failure()
+            if error is None or all(said.endswith(tag) for said in words):
+                break
+        failed = {rank: said for rank, said in zip(participants(), words, strict=True)
+                  if said != f"= {tag}"}
+        if not failed:
+            return None
 
-    def severity(said: str) -> int:
-        """0 for a cancellation, 1 for any other failure that ends every rank, 2 for one they go on past."""
-        if said.startswith("! cancelled: "):
-            return 0
-        return 1 if not said.endswith(tag) or said.startswith("! fatal: ") else 2
+        def severity(said: str) -> int:
+            """0 for a cancellation, 1 for another failure that ends every rank, 2 for one they go on past."""
+            if said.startswith("! cancelled: "):
+                return 0
+            return 1 if not said.endswith(tag) or said.startswith("! fatal: ") else 2
 
-    # The failure every rank names: the first cancelled, else the first fatal one, else the first.
-    rank = min(failed, key=lambda held: (severity(failed[held]), held))
-    ending, named = severity(failed[rank]) < 2, failed[rank][2:].removesuffix(tag)
-    if severity(failed[rank]) == 0 and not cancelled:
-        stop = PeerCancelled(f"Process phase {phase} was cancelled on rank {rank}: {named}", phase=phase,
-                             rank=rank)
-        # Heard as every process took this round (`HEARD`): an enclosing agreement it unwinds through takes
-        # no round of its own, which the cancelled process skips (`_unheard`; row 17461's review).
-        vars(stop)[HEARD] = participants()
-        if error is not None:
-            raise stop from error
-        raise stop
-    peer = PeerFailure(f"Process phase {phase} failed on rank {rank}: {named}", phase=phase, rank=rank)
-    if error is not None and (fatal or ending):
-        if not fatal:
-            error.add_note(peer.args[0])
-        vars(error)[HEARD] = participants()
-        raise error
-    if ending:
-        raise peer
-    return error if isinstance(error, Exception) else peer
+        # The failure every rank names: the first cancelled, else the first fatal one, else the first.
+        rank = min(failed, key=lambda held: (severity(failed[held]), held))
+        ending, named = severity(failed[rank]) < 2, failed[rank][2:].removesuffix(tag)
+        if severity(failed[rank]) == 0 and not cancelled:
+            stop = PeerCancelled(f"Process phase {phase} was cancelled on rank {rank}: {named}", phase=phase,
+                                 rank=rank)
+            # Heard as every process took this round (`HEARD`): an enclosing agreement it unwinds through
+            # takes no round of its own, which the cancelled process skips (`_unheard`; row 17461's review).
+            vars(stop)[HEARD] = participants()
+            if error is not None:
+                raise stop from error
+            raise stop
+        peer = PeerFailure(f"Process phase {phase} failed on rank {rank}: {named}", phase=phase, rank=rank)
+        if error is not None and (fatal or ending):
+            if not fatal:
+                error.add_note(peer.args[0])
+            vars(error)[HEARD] = participants()
+            raise error
+        if ending:
+            raise peer
+        return error if isinstance(error, Exception) else peer
 
 
 def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
@@ -523,21 +535,22 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     RuntimeError naming it. Its published failure (`publish_failure`) is
     withdrawn once every rank has met the agreement.
     """
-    published = error is not None and publish_failure(error, f"phase {phase}")
-    words = _round(f"! {_shown(f'{type(error).__name__}: {error}')}" if error is not None else f"= {word}",
-                   phase)
-    failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
-    if not failed:
-        return [said[2:] for said in words]
-    if published:
-        withdraw_failure()
-    first = participants()[failed[0]]
-    context = f"Process phase {phase} failed on rank {first}: {words[failed[0]][2:]}"
-    if error is not None:
-        error.add_note(context)
-        vars(error)[HEARD] = participants()
-        raise error
-    raise PeerFailure(context, phase=phase, rank=first)
+    word = f"= {word}" if error is None else f"! {_shown(f'{type(error).__name__}: {error}')}"
+    with interrupts_held():
+        published = error is not None and publish_failure(error, f"phase {phase}")
+        words = _round(word, phase)
+        failed = [rank for rank, said in enumerate(words) if said.startswith("!")]
+        if not failed:
+            return [said[2:] for said in words]
+        if published:
+            withdraw_failure()
+        first = participants()[failed[0]]
+        context = f"Process phase {phase} failed on rank {first}: {words[failed[0]][2:]}"
+        if error is not None:
+            error.add_note(context)
+            vars(error)[HEARD] = participants()
+            raise error
+        raise PeerFailure(context, phase=phase, rank=first)
 
 
 def _round(word: str, phase: str) -> list[str]:
@@ -554,6 +567,13 @@ def _round(word: str, phase: str) -> list[str]:
     pool size (`docs/performance.md`). A round is the next of the thread's
     stream (`agreeing_apart`), its number and its place in the service the
     stream's own.
+
+    Its caller holds interrupts (`interrupts_held`) from before it to past what
+    it does with the words (`_agree`, `agreed_outcome`, `agreed_same`; a
+    barrier's wait, in jaxlib, lets none land anyway). One landing between the
+    two barriers would leave the others at the second while this rank went on
+    to the next round, and one landing before a peer's failure is read would
+    have this rank take a round its peers, unwinding, never come to.
     """
     client, ranks = _client(), participants()
     directory, patience = f"dew/agreement/{_place()}", int(_patience_seconds * 1000)
@@ -914,12 +934,15 @@ def interrupts_held() -> Iterator[None]:
     else:
         yield
         return
-    hold = _Hold()
+    hold, heard = _Hold(), None
     try:
         interrupts.holds.append(hold)
         if outermost:
             signal.signal(signal.SIGINT, interrupts)
         yield
+    except BaseException as failure:
+        heard = vars(failure).get(HEARD)
+        raise
     finally:
         try:
             if outermost:
@@ -933,7 +956,14 @@ def interrupts_held() -> Iterator[None]:
                 interrupts.holds.remove(hold)
         # Handed on past the hold: to the enclosing one, or to the program's handler, back in its place.
         if hold.arrived:
-            (interrupts.program if outermost else interrupts)(signal.SIGINT, hold.arrived[0])
+            try:
+                (interrupts.program if outermost else interrupts)(signal.SIGINT, hold.arrived[0])
+            except BaseException as landed:
+                # Over a failure the pool heard, heard with it: the others unwind it as this rank does its
+                # interrupt, and meet it at no further agreement (`_unheard`).
+                if heard is not None:
+                    vars(landed)[HEARD] = heard
+                raise
 
 
 def interrupts_let[T](work: Callable[[], T]) -> T:
@@ -948,11 +978,14 @@ def interrupts_let[T](work: Callable[[], T]) -> T:
     block, its exit begun, skipped its drain, and the interrupt's traceback kept the suspended drain)."""
     main = threading.current_thread() is threading.main_thread()
     standing = signal.getsignal(signal.SIGINT) if main else None
-    if not isinstance(standing, _Interrupts) or not standing.holds:
+    if not isinstance(standing, _Interrupts) or not standing.holds or standing.firm:
         return work()
     hold = standing.holds[-1]
-    # An attribute's store calls nothing, so no interrupt lands before the protected call begins.
-    hold.forwarding = True
+    # An attribute's read and store call nothing, so no interrupt lands before the protected call begins.
+    # A let within another's work on the same hold (a fit's start inside its loop's) leaves it letting them in
+    # as it found it: one ending it held, and a later step's interrupt waited for the next let or the fit's
+    # end (the review of row 20855's landing).
+    was, hold.forwarding = hold.forwarding, True
     try:
         # What any enclosing hold kept lands here, the first point any of them lets one in, as one arriving
         # now would: kept by the outer one alone, it waited for it to end, the work blocked till then (the
@@ -963,7 +996,53 @@ def interrupts_let[T](work: Callable[[], T]) -> T:
             standing.program(signal.SIGINT, arrived[0])
         return work()
     finally:
-        hold.forwarding = False
+        hold.forwarding = was
+
+
+def interrupts_let_within[T](context: contextlib.AbstractContextManager[None],
+                             work: Callable[[], T]) -> T:
+    """`work()` within `context`, entered and left with interrupts held, so none leaves this thread in a
+    context half set or half put back; one landing in `work` lands as it would around the call: let in, or
+    kept where an enclosing hold keeps it. A call, not a block, as `interrupts_let` is."""
+    around = _innermost_hold()
+    kept = around is not None and not around.forwarding
+    with interrupts_held(), context:
+        return work() if kept else interrupts_let(work)
+
+
+@interrupts_held()
+def admitting[T](phase: str, placed, work: Callable[[Callable[[], None]], T]) -> T:
+    """`work(admitted)`, work each rank begins on its own (reads, checks) and goes on with as a collective, a
+    read onto where `placed`'s leaves are placed: it calls `admitted` between the two, where the outcome of
+    the first is agreed (`agreed`), once, by every rank that holds a device of them (`placed_on`), so none
+    enters the collective past another's failure; one that never calls it agrees as it ends. A tree placed on
+    one rank's devices, or on none, agrees nothing.
+
+    A call, which owns its agreement: interrupts are held through it, let in for the first part alone
+    (`interrupts_let`) and kept from the agreement to its end (`_Hold.firm`). One landing before the
+    agreement is this rank's failure, told there; one landing later is handed on once this rank has done
+    with the others what it told them it would, never between, which would leave them waiting in the
+    collective, or for a word this rank never gives. One rank's work lets them in throughout."""
+    ranks, hold = placed_on(placed), _innermost_hold()
+    pending = len(ranks) > 1
+
+    def agree(error: BaseException | None = None) -> None:
+        nonlocal pending
+        if pending:
+            # A store calls nothing, so none lands between it and the agreement.
+            if hold is not None:
+                hold.firm = True
+            pending = False
+            with within(ranks):
+                agree_process_phase(None if error is None else _unheard(error), phase=phase)
+
+    try:
+        done = interrupts_let(lambda: work(agree))
+    except BaseException as failure:
+        agree(failure)
+        raise
+    agree()
+    return done
 
 
 class _Interrupts:
@@ -976,8 +1055,13 @@ class _Interrupts:
         self.program = program
         self.holds: list[_Hold] = []
 
+    @property
+    def firm(self) -> bool:
+        """Whether any hold keeps what arrives whatever a call within it lets in (`_Hold.firm`)."""
+        return any(hold.firm for hold in self.holds)
+
     def __call__(self, number: int, frame: types.FrameType | None) -> None:
-        if self.holds and not self.holds[-1].forwarding:
+        if self.holds and (self.firm or not self.holds[-1].forwarding):
             self.holds[-1].arrived.append(frame)
         else:
             self.program(number, frame)
@@ -986,10 +1070,20 @@ class _Interrupts:
 @dataclasses.dataclass(eq=False)
 class _Hold:
     """An interrupt hold of the main thread's (`interrupts_held`): the frames the interrupts it kept arrived
-    in, and whether a block within it lets them in (`interrupts_let`)."""
+    in, whether a block within it lets them in (`interrupts_let`), and whether it is `firm`: keeping them to
+    its end whatever a call within it lets in, a compile's among them (`admitting`, past its agreement)."""
 
     arrived: list[types.FrameType | None] = dataclasses.field(default_factory=list)
     forwarding: bool = False
+    firm: bool = False
+
+
+def _innermost_hold() -> _Hold | None:
+    """The main thread's innermost hold (`interrupts_held`), None on another thread or where none stands."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    standing = signal.getsignal(signal.SIGINT)
+    return standing.holds[-1] if isinstance(standing, _Interrupts) and standing.holds else None
 
 
 class Produced[T](concurrent.futures.Future[T]):

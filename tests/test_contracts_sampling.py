@@ -1,6 +1,7 @@
 """Nested-derivative contracts of the samplers' seams: the flow time shift and a guided prediction (ledger
 2641; the harness is tests/contract_support.py)."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from contract_support import assert_drawn_contract, contract_draw, normal_draw
@@ -67,3 +68,15 @@ def test_a_guided_prediction_holds_every_order():
 
     assert_drawn_contract(guidance.guide, inputs, 1.0, "a guided prediction", truth_fn=affine,
                           plain_fn=affine)
+
+    # The endpoints' predictions are exact and a combination within float32's range is finite, where the
+    # affine form loses the one and overflows on the way to the other; so is its direction's.
+    ends = jnp.asarray([[1.0], [-0.0], [2.0 ** 127], [1.0]], jnp.float32)
+    others = jnp.asarray([[2.0 ** 30], [3.0], [-2.0 ** 127], [2.0]], jnp.float32)
+    scales = jnp.asarray([1.0, 1.0, 0.25, 4.0], jnp.float32)
+    large = jnp.asarray([[1.0], [1.0], [1.0], [1e38]], jnp.float32)
+    value, moved = jax.jvp(lambda c, u: guidance.guide(c, u, scales), (ends, others), (large, large))
+    expected = np.asarray([[1.0], [-0.0], [-2.0 ** 126], [-2.0]], np.float32)
+    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(np.asarray(moved), np.asarray(large))
+    np.testing.assert_array_equal(np.asarray(guidance.guide(others, ends, 0.0)), np.asarray(ends))

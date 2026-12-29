@@ -23,7 +23,7 @@ import jax
 import ml_dtypes
 import numpy as np
 
-from dew._files import published_counterpart, replacing, write_atomically
+from dew._files import published_counterpart, replaced, write_atomically
 from dew._records import JSON
 from dew.batch import unboxed
 from dew.collective import read_home, writes_weights
@@ -106,10 +106,12 @@ def _publish(
     hosted = {name: _host_array(array) for name, array in tensors().items()}
     if not writes_weights():
         return  # read as a pool's publisher reads them, and written by it alone
-    with replacing(path) as temporary:
+    def write(temporary) -> None:
         backend.save_file(hosted, os.fspath(temporary), metadata=None if metadata is None else dict(metadata))
         if metadata is not None and len(metadata) > 1:
             _sort_metadata(os.fspath(temporary))
+
+    replaced(path, write)
 
 
 def _sort_metadata(path: str) -> None:
@@ -541,7 +543,7 @@ def save_hf_layout(params, config: Mapping[str, object], directory,
     """Write the weights and config.json into `directory`, the layout a Hugging Face style loader reads.
 
     `save_sharded` writes the weights, as one file or as shards of at most
-    `max_shard_size`, and every file is replaced whole (`dew._files.replacing`), so a reader of the
+    `max_shard_size`, and every file is replaced whole (`dew._files.replaced`), so a reader of the
     directory never reads one half written. `params` is a flat table of named tensors, or a tree
     whose '/'-joined paths name them. The config is written as given; Dew
     does not translate its own config vocabulary into anyone else's.

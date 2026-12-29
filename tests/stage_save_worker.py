@@ -54,7 +54,100 @@ def mode_stage_save(args) -> dict:
     steps = [run(1, resume="never"), run(2), run(3, local=False)]
     return {"process_index": jax.process_index(), "finite": read, "steps": steps, "handled": staged_values,
             "refused": refused, "stray_refused": _stray(mesh.build(paired), args.run_dir),
+            "went_on": _went_on(mesh.build(paired), args.one_device),
+            "wide": _wide(mesh.build(paired), args.one_device),
             "lost": _lost(paired, args.run_dir, args.local_dir)}
+
+
+def distilled(mesh, directory, steps: int):
+    """A distillation of five layers, its frozen teacher its own, trained over `mesh` to `steps`, resuming the
+    run `directory` holds: its state, and the teacher it was given. Two stages split four of the layers."""
+    import jax
+    import jax.numpy as jnp
+    from flax import linen as nn
+    from test_distillation import decoder, fixed, token_batch, trainer_of
+
+    from dew.checkpoints import Checkpoints
+    from dew.objectives import DistillationObjective
+    from dew.objectives.lm import LMObjective
+
+    model = decoder(num_layers=5, num_heads=2, num_kv_heads=2, head_dim=8)
+    student, teacher = (nn.unbox(model.init(jax.random.key(seed), jnp.ones((1, 8), jnp.int32)))
+                        for seed in (3, 4))
+    given = jax.device_get(teacher["params"])
+    objective = DistillationObjective(*(LMObjective(model, 8, ema_decay=None, variables=variables)
+                                        for variables in (student, teacher)), alpha=0.25)
+    trainer = trainer_of(objective, Checkpoints(str(directory)), mesh=mesh)
+    return trainer.fit(fixed(token_batch(4, 32)), steps=steps, log_every=100), given
+
+
+def wide_run(directory) -> np.ndarray:
+    """A frozen bank of five layers of float64 scales, saved in a run at `directory` with x64 on; returned."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.batch import FROZEN
+    from dew.checkpoints import Checkpoints
+
+    bank = np.random.default_rng(0).normal(size=(5, 8))
+    with jax.enable_x64(new_val=True), Checkpoints(str(directory)) as checkpoints:
+        checkpoints.save(1, held_state({FROZEN: {"layers_0_4": {"scale": jnp.asarray(bank)}}}))
+    return bank
+
+
+def held_state(variables):
+    """A run's state at its first step holding `variables`, no optimizer's beside them."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.state import TrainState
+
+    one = jnp.asarray(1, jnp.int32)
+    return TrainState(step=one, microstep=one, updates=one, opt_state=(), ema=None, scale=None,
+                      window_size=one, key=jax.random.key(0),
+                      variables={"params": {"head": jnp.zeros(2)}, **variables})
+
+
+def _wide(mesh, directory) -> list:
+    """That bank (`wide_run`, beside `directory`) restored with x64 off onto two stages, four of its layers
+    split between them: of each layer, its dtype, how many of its shards this process holds, none of the
+    other's own, and whether each is the stored row cast."""
+    from pathlib import Path
+
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.batch import FROZEN
+    from dew.checkpoints import Checkpoints
+    from dew.training.stages import stage_mesh
+
+    bank = np.random.default_rng(0).normal(size=(5, 8)).astype(np.float32)
+    asked = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(
+        mesh, P())), held_state({FROZEN: {}}))
+    on = [mesh, *(stage_mesh(mesh, stage) for stage in (0, 0, 1, 1))]
+    asked.variables[FROZEN].update({f"layers_{index}": {"scale": jax.ShapeDtypeStruct(
+        (8,), jnp.float32, sharding=NamedSharding(where, P("fsdp")))} for index, where in enumerate(on)})
+    restored, _ = Checkpoints(str(Path(directory).with_name("wide"))).restore(asked, 1)
+    layers = [restored.variables[FROZEN][f"layers_{index}"]["scale"] for index in range(5)]
+    return [[layer.dtype.name, len(layer.addressable_shards), all(
+        np.array_equal(shard.data, row[shard.index]) for shard in layer.addressable_shards)]
+        for layer, row in zip(layers, bank, strict=True)]
+
+
+def _went_on(mesh, directory) -> list:
+    """The step a pool ends on, resuming over its stages the run one device left at `directory`, its teacher
+    stored banked; whether every layer of that teacher is as it was given wherever this process holds it."""
+    import jax
+
+    from dew.objectives.distillation import TEACHER
+
+    state, given = distilled(mesh, directory, 2)
+    whole = state.form.stored(state).variables[TEACHER]["params"]
+    return [int(state.step), jax.tree.structure(dict(whole)) == jax.tree.structure(given) and all(
+        np.array_equal(shard.data, want[shard.index])
+        for leaf, want in zip(jax.tree.leaves(whole), jax.tree.leaves(given), strict=True)
+        for shard in leaf.addressable_shards)]
 
 
 def paired_devices() -> list:
@@ -292,4 +385,5 @@ if __name__ == "__main__":
     parser = worker_parser(MODES, __doc__)
     parser.add_argument("--run-dir", help="the run's persistent checkpoints")
     parser.add_argument("--local-dir", help="every process's local checkpoint directory")
+    parser.add_argument("--one-device", help="a run one device left, which the pool goes on from")
     serve_mode(MODES, parser.parse_args(sys.argv[1:]))

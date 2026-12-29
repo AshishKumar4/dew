@@ -274,7 +274,8 @@ class Lowered(SystemExit):
         """`write`'s publication of the programs as `named`, made by the pool's first process alone."""
         if jax.process_index():
             return
-        with swapped(directory, _foreign) as staging:
+
+        def written(staging: Path) -> None:
             for (_, lowered), name in zip(self.programs, named, strict=True):
                 module = lowered.compiler_ir("stablehlo")
                 assert module is not None, "a lowered program holds its StableHLO module"
@@ -282,6 +283,8 @@ class Lowered(SystemExit):
                 module.operation.write_bytecode(held)
                 (staging / name).write_bytes(held.getvalue())
             (staging / PROGRAMS_FILE).write_text(json.dumps({"programs": list(named)}))
+
+        swapped(directory, _foreign, written)
 
     def _named(self) -> list[str]:
         """Each program's file name (`write`), a name called again numbered past its first."""

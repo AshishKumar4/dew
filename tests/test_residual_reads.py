@@ -376,7 +376,8 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     sub-block's later layers one bank (`ReadBank`). A launch handing out the float32 departure wrote a wide
     copy of the stream for the add to read back, each later pass's every layer, and the shift held across
     the layer another, which the add then wrote: twice the stream's bytes, twice over. A launch reading no
-    stream (a constant the reverse of a scan keeps, of no operand) hands none on."""
+    stream (a constant the reverse of a scan keeps, of no operand) hands none on: no launch's span of the
+    step, forward or reverse, reading the stream writes a float32 stream."""
     from jax.core import ShapedArray
 
     from dew.nn.derivative_kinds import KernelGlue, marked_call_p
@@ -391,23 +392,19 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     def loss(params):
         return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
 
-    def launched(equation) -> bool:
-        kind = equation.params.get("kind")
-        return (equation.primitive is marked_call_p and isinstance(kind, KernelGlue)
-                and kind.declared is not None
-                and kind.declared.contract == "test_a_bound_launch_holds_every_order")
-
     stream = (*tokens.shape, looped.emb_features)
 
-    def streams(atoms, dtype=None):
+    def streams(atoms, dtype):
         return any(isinstance(atom.aval, ShapedArray) and atom.aval.shape == stream
-                   and (dtype is None or atom.aval.dtype == dtype) for atom in atoms)
+                   and atom.aval.dtype == dtype for atom in atoms)
 
+    # The step, forward and reverse: each launch's span (`derivative_kinds.KernelGlue`) reading the bf16
+    # stream.
     launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
-                if launched(equation) and streams(equation.invars)]
+                if equation.primitive is marked_call_p and isinstance(equation.params["kind"], KernelGlue)
+                and streams(equation.invars, jnp.bfloat16)]
     assert launches
-    wide = [equation.params["kind"].declared.meaning for equation in launches
-            if streams(equation.outvars, jnp.float32)]
+    wide = [equation for equation in launches if streams(equation.outvars, jnp.float32)]
     assert not wide, wide
 
 
@@ -1638,8 +1635,8 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
     (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
     checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
-    more fusions than under the list alone (row 17115's review: the forward ran as no rung does, nine fusions
-    more; a replay staged apart, as no rung does, held one more)."""
+    more launches, fusions and either library's products, than under the list alone (row 17115's review: the
+    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more)."""
     from jax.sharding import Mesh
     from test_loop import tiny
 
@@ -1650,7 +1647,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     listed = REMAT_POLICIES["minimal"]
     ids = jnp.zeros((4, 128), jnp.int32)
 
-    def fusions(rung) -> int:
+    def launches(rung) -> int:
         loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
         # Heads 64 wide, as Rime's attention takes them on the GPU.
         model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop, emb_features=256)
@@ -1661,10 +1658,11 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
 
         with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
             compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
-        return sum(each.opcode == "fusion" for module in hlo.compiled_modules(compiled)
-                   for each in hlo.instructions(module))
+        return sum(each.opcode == "fusion" or each.custom_call_target == "__rime$kernel"
+                   or "cublas" in (each.custom_call_target or "")
+                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
 
-    assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)
+    assert launches(dataclasses.replace(listed, spanned_local=True)) <= launches(listed)
 
 
 def test_a_span_stages_its_sub_block_from_its_rows_types_alone():

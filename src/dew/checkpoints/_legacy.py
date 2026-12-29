@@ -21,7 +21,10 @@ import numpy as np
 import orbax.checkpoint as ocp
 from flax.core import FrozenDict
 
+from dew.batch import merge
+from dew.checkpoints._bank_rows import bank_of, rows_of
 from dew.checkpoints._packed import _names
+from dew.nn.backbones.layer_names import group_layers
 
 Path = tuple[str, ...]
 
@@ -95,13 +98,69 @@ def layered_banks[Tree: Mapping](template: Tree | None, stored) -> tuple[Tree | 
     return template, layered
 
 
+def _under(tree: Mapping, held: Mapping, *, inside: bool) -> dict:
+    """The part of `tree` whose leaves lie at paths `held` holds (`inside`), or the rest of it."""
+    kept = {}
+    for name, value in tree.items():
+        if name not in held:
+            part = {} if inside else value
+        elif isinstance(value, Mapping) and isinstance(held[name], Mapping):
+            part = _under(value, held[name], inside=inside)
+        else:
+            part = value if inside else {}
+        if not isinstance(part, Mapping) or part:
+            kept[name] = part
+    return kept
+
+
+def cut_banks(template: Mapping, stored: Mapping) -> tuple[Mapping, Callable[[Mapping], Mapping] | None]:
+    """`layered_banks`' inverse: `template`, one level of a stored collection's read, with the leaves of its
+    layers that `stored` holds in a bank under the run's name (a one-stage run's frozen model, or one its
+    CPU owned) read as that bank (`bank_of`), and what makes the layers of the read (`rows_of`); the
+    template and None where it holds none so. So a run continues over a layout that keeps those layers
+    apart, a pipeline's stages among them (row 20966)."""
+    reads, taken = dict(template), {}
+    for name, bank in stored.items():
+        layers = group_layers(name) if isinstance(bank, Mapping) else None
+        if layers is None or len(layers) == 1 or name in template:
+            continue
+        names = [f"layers_{index}" for index in layers]
+        rows = [_under(reads[each], bank, inside=True) if isinstance(reads.get(each), Mapping) else {}
+                for each in names]
+        if not rows[0] or len({jax.tree.structure(row) for row in rows}) > 1:
+            continue
+        taken[name] = names, rows
+        held = {_names(path): tuple(leaf.shape) for path, leaf in jax.tree_util.tree_leaves_with_path(bank)}
+        reads[name] = jax.tree_util.tree_map_with_path(
+            lambda path, *each, held=held: bank_of(held.get(_names(path)), *each), *rows)
+        for each in names:
+            reads[each] = _under(reads[each], bank, inside=False)
+            if not reads[each]:
+                del reads[each]
+    if not taken:
+        return template, None
+
+    def layered(read: Mapping) -> dict:
+        tree = {name: value for name, value in read.items() if name not in taken}
+        for name, (names, rows) in taken.items():
+            cut = jax.tree.map(rows_of, read[name], *rows)
+            for index, each in enumerate(names):
+                row = jax.tree.map(lambda held, index=index: held[index], cut,
+                                   is_leaf=lambda node: isinstance(node, tuple))
+                tree[each] = merge(tree.get(each, {}), row)
+        return tree
+    return reads, layered
+
+
 def banked_read(template: Mapping | None, stored
                 ) -> tuple[Mapping | None, Callable[[Mapping], Mapping] | None]:
-    """`template` as a read of `stored` (Orbax's metadata of it) takes it, and what stacks that read back
-    into `template`'s banks (`dew.inference.banks.stacked_bank`): the banks of each subtree that `stored`
-    holds on their layers alone, an earlier Dew's frozen model (`layered_banks`), read over their layers, the
-    first such subtree down each path; None where none is, the read `template`'s own. Every tier's read of a
-    collection takes it alike: the frozen store's and a local step's inline trees (rows 19635, 19826)."""
+    """`template` as a read of `stored` (Orbax's metadata of it) takes it, and what lays that read back
+    as `template` holds it: the banks of each subtree that `stored` holds on their layers alone, an earlier
+    Dew's frozen model (`layered_banks`), read over their layers and stacked
+    (`dew.inference.banks.stacked_bank`), and the layers it holds banked read as their banks and cut
+    (`cut_banks`), the first such subtree down each path; None where none is, the read `template`'s own.
+    Every tier's read of a collection takes it alike: the frozen store's and a local step's inline trees
+    (rows 19635, 19826)."""
     from dew.inference.banks import stacked_bank, stacked_like
 
     banks, layered = layered_banks(template, stored)
@@ -109,6 +168,9 @@ def banked_read(template: Mapping | None, stored
         return layered, lambda read: stacked_like(banks, read, stacked_bank)
     if template is None or not isinstance(stored, Mapping):
         return template, None
+    reads, cut = cut_banks(template, stored)
+    if cut is not None:
+        return reads, cut
     reads, stacks = dict(template), {}
     for name, value in template.items():
         if isinstance(value, Mapping) and isinstance(stored.get(name), Mapping):

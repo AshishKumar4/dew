@@ -605,7 +605,7 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
         return [builder.unary(_UNARY[name], args[0])]
     if name in ("max", "min") and _unsigned(eqn.outvars[0].aval.dtype):
         # An unsigned word's larger or smaller of two, its comparison's choice: a program's min and max are an
-        # FP32 value's (an E8M0 scale's decode clamps its exponent so, `bits.E8M0_SCALE_FORM`).
+        # FP32 value's (an E8M0 scale's decode clamps its exponent so, `bits.e8m0_decoded`).
         first = builder.binary("gt" if name == "max" else "lt", args[0], args[1])
         return [builder.select(first, args[0], args[1])]
     if name in _BINARY:

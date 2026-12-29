@@ -32,10 +32,9 @@ import functools
 import inspect
 import logging
 import math
-import operator
 import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -79,7 +78,6 @@ __all__ = [
     "Reverse",
     "Statement",
     "StraightThrough",
-    "Tiling",
     "added_cotangent",
     "bind",
     "bound_span",
@@ -340,8 +338,8 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     """`realization`'s value, a launch of `meaning`, an XLA program whose last operand is a parameter, or a
     tree of them (a projection's kernel and its bias, a norm's weight, an attention's sinks), its every
     derivative XLA's of `meaning` through `linear_tangent`, under the launch's policy
-    (`Realization.unread`, `nested`, `primal`), its value's and primal's spans `kind` (the launch declared
-    with its statement and its call's layout, `bound_kind`), the rule's own spans undeclared glue. Its
+    (`Realization.unread`, `nested`, `primal`), its value's and primal's spans `kind` (`bound_kind`), the
+    rule's own spans glue. Its
     reverse mode is the rule's: it reads its parameters only once its cotangent has arrived
     (`with_cotangent_arrived`; its rows through no barrier, which held them live from the forward to the
     backward's start) and returns the inputs' cotangents only with the parameters' gradients formed
@@ -389,31 +387,22 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         inputs, formed = with_gradients_formed(tuple(inputs), tuple(gradients))
         return (*inputs, *formed)
 
-    # The launch's value, its primal where it states one, and its forward, each a span declared with its
-    # statement, the forward's value its first outputs and what it saves after them; and its pullback a span
-    # declared with this reverse mode of its meaning as the statement's (`pulled`): the spans a reader
-    # replays as the meaning or its reverse, called as they are. The rule's own spans (its tangents, the rule
-    # around a level) are undeclared glue, as partial evaluation splits them into pieces that compute neither.
+    # The launch's value, its primal where it states one, and its forward, each a span of the launch's kind,
+    # the forward's value its first outputs and what it saves after them.
     value = bound_span(kind, realization.value)
     primal = None if (stated := _primal(realization)) is None else bound_span(kind, stated)
 
     def saving_nothing(*operands):
         return value(*operands), ()
 
-    # A forward told its live leaves (`live_forward`) takes them as its meaning does not: its span is glue.
     forward = (saving_nothing if realization.forward is None
-               else bound_span(undeclared(kind) if realization.live_forward else kind, realization.forward,
-                               saving=True))
+               else bound_span(kind, realization.forward, saving=True))
     reverse = backward if realization.pulled is None else realization.pulled
-    # The pullback states its meaning's reverse mode (`backward`), whatever pullback its launch runs: a
-    # launch's own (gemm's) runs its products through its kernels' dispatch, which states none of them.
-    pulled = (undeclared(kind) if kind.declared is None
-              else dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward)))
     return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
-        forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
+        forward, reverse, meaning, kind=kind, live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
         unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced,
-        wide_orders=True, pulled_kind=pulled))
+        wide_orders=True))
 
 
 def _primal(realization: Realization) -> Callable | None:
@@ -574,11 +563,6 @@ class Realization:
     forward: Callable | None = None
     zero_cotangents: bool = False
     differentiated_meaning: bool = False
-    tile: Tiling | None = None
-    """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
-    product's prologue on its base's tile beside its sides'): its value the meaning traced at its operands'
-    logical types and evaluated on each tile (`Tiling.evaluate`), each value derived from a shape the
-    logical one's, and every order of it the meaning's derivative evaluated alike (`_tiled`)."""
 
     def __post_init__(self):
         policy = (self.unread, self.primal, self.live_forward, self.traced, self.placed)
@@ -634,13 +618,12 @@ def _stated_kind(statement: Statement, realization: Realization) -> TangentKind:
 
 
 def _launch_kind(statement: Statement, realization: Realization) -> KernelGlue:
-    """`bound_kind` of a launch: its `KernelGlue`, declared with `statement`, so a reader reaches the meaning
-    its derivatives are XLA's of (a typed replay's widening), as a protected span's is; refused
-    (`ValueError`) where its arm binds it in another kind."""
+    """`bound_kind` of a launch: its `KernelGlue`; refused (`ValueError`) where its arm binds it in another
+    kind."""
     if realization.kind is not None and realization.kind != KernelGlue():
         raise ValueError(f"{statement.contract}: its arm binds its value in a KernelGlue span, not "
                          f"{realization.kind}")
-    return KernelGlue(declared=statement)
+    return KernelGlue()
 
 
 def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind:
@@ -697,10 +680,6 @@ def bind(statement: Statement, realization: Realization) -> Callable:
                          "of the realization's")
     if realization.launch and isinstance(law, Reverse):
         raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
-    if realization.tile is not None:
-        if fixed or statement.meaning is None or realization.launch or realization.pulled is not None:
-            raise ValueError(f"{statement.contract}: a tiled value is its meaning's of its operands alone")
-        return _tiled(statement.meaning, realization.tile, kind)
     if isinstance(law, Reverse):
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
@@ -1021,8 +1000,8 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     its, the rule traced under the trace context the call stood in (`_Calling`); a surrogate's tangent is
     `surrogate`'s, whose rule reads the surrogate's own value, so a second
     order meets the rule again (`TangentKind`). A protected kind that states the operation its primal
-    computes (`Protected.computes`) states it of the primal alone, as a launch's declared span (`KernelGlue`)
-    states its statement: the rule's span is of the kind stating nothing (`undeclared`), as partial
+    computes (`Protected.computes`) states it of the primal alone: the rule's span is of the kind stating
+    nothing (`undeclared`), as partial
     evaluation splits it into pieces that compute no such one operation; the statement it is declared with
     is the binder's to state (`bound_kind`). `rule_kind`, where given, is the rule's own kind apart from the
     primal's: an accurate primal kept `Protected` beside a rule the engine derived (`Algebra`,
@@ -1100,30 +1079,24 @@ class _BoundSpan:
         arrays = tuple(map(_array, held))
         plain = not named and len(leaves) == len(arrays) == len(operands) and all(
             array is operand for array, operand in zip(arrays, operands, strict=True))
-        # A positional call of arrays is already a marked call. Stating a second tree of the same
-        # operands would walk its layout and every leaf at every use, even on a cache hit.
+        # A positional call of arrays is already a marked call. Rebuilding a second tree of the same
+        # operands would walk every leaf at every use, even on a cache hit.
         if plain and not statics:
-            layout = operator.call
             call = function
         else:
             for index in places:
                 leaves[index] = None
             flags = tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held)
-            layout = functools.partial(_bound_span, structure, places, tuple(leaves), flags, statics)
-            call = functools.partial(layout, function)
+            call = functools.partial(_bound_span, structure, places, tuple(leaves), flags, statics, function)
         declared = kind
-        if isinstance(kind, KernelGlue) and kind.declared is not None:
-            declared = dataclasses.replace(kind, statics=statics, layout=layout,
-                                           operands=tuple(map(jax.typeof, arrays)))
-        elif isinstance(kind, Protected) and kind.declared is not None:
+        if isinstance(kind, Protected) and kind.declared is not None:
             declared = _called(kind, statics, plain)
         return marked(declared, call, saving=self.saving)(*arrays)
 
 
 def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed: tuple,
                 statics: tuple[tuple[int, object], ...], function: Callable, *arrays):
-    """`bound_span`'s span, and with its leading arguments bound, a declared launch's layout
-    (`KernelGlue.layout`): `function` over its arguments, those at `places` of the flattened `(operands,
+    """`bound_span`'s span: `function` over its arguments, those at `places` of the flattened `(operands,
     keywords)` (`structure`) the span's `arrays` (a forward's primal again `CustomVJPPrimal`, its flag
     `perturbed`), every other leaf its constant; its `statics` back at their positions, in order (`_placed`,
     every rule's one reconstruction)."""
@@ -1329,7 +1302,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
 def _pullbacks(*held) -> tuple[Callable, ...]:
     """The linearized program (`VJP.fun`, its node data's first) of each pullback of JAX's the trees among
     `held` hold (`jax.vjp`'s: a launch's forward saving one for its stated pullback, `Realization.pulled`),
-    each a tree's structure or a bound span's (`bound_span`'s layout, a partial over its call's tree), in the
+    each a tree's structure or a bound span's (`bound_span`'s call, a partial over its call's tree), in the
     order met: what a span's key states of each by its place among them and holds by its identity
     (`_span_key`), so an equal key reads the very same programs. No statement states a program linearized
     through a custom rule (its `bwd`, a callable whose digest is its identity); a held forward's calls hold
@@ -1397,12 +1370,7 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
         # A value of the enclosing trace the function closes over (a kernel's mask, a reference's operand) is
         # one of the call's operands, leading its arguments, as a closed-over value is no constant there.
         held = [isinstance(const, Tracer) for const in closed.consts]
-        span_kind = kind
         if any(held):
-            # A launch's layout calls its meaning over the span's own arrays: a span with lifted operands
-            # leading them is no call of its meaning, so it is declared as none.
-            if isinstance(kind, KernelGlue) and kind.layout is not None:
-                span_kind = undeclared(kind)
             lifted = [const for const, is_held in zip(closed.consts, held, strict=True) if is_held]
             closed = closed.replace(
                 constvars=[var for var, is_held in zip(closed.constvars, held, strict=True) if not is_held],
@@ -1411,11 +1379,7 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
                 consts=[const for const, is_held in zip(closed.consts, held, strict=True) if not is_held])
             flat = [*lifted, *flat]
         pruned, forwarded, repeated = _returned(closed, saving) or (closed, {}, {})
-        given = forwarded.keys() | repeated.keys()
-        if isinstance(span_kind, KernelGlue) and span_kind.declared is not None and given:
-            span_kind = dataclasses.replace(span_kind, kept=tuple(
-                index for index in range(len(closed.outvars)) if index not in given))
-        made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
+        made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=kind))
         # A value the span names at its top level (`checkpoint_name`) is named again as the call's output,
         # which the enclosing remat policy reads: inside the call, no policy sees it. Each is named once, so
         # a value the span returns twice is one residual (a forward's kept output, saved and the hook's).
@@ -1506,12 +1470,6 @@ def _rounded_value(x, rounded):
     return rounded.astype(x.dtype)
 
 
-def rounded_tangent(primals, tangents, value):
-    """The straight-through quantizer's tangent, the written input's (`StraightThrough(0)`), as the engine's
-    generated surrogate bodies read it (`tools.algebra.format_cases`)."""
-    return tangents[0]
-
-
 straight_through = bind(Statement("test_a_straight_through_rounding_holds_every_order",
                                   law=StraightThrough(0)), Realization(_rounded_value))
 """`rounded` forward, bit for bit in `x`'s dtype (`_rounded_value`), and `x`'s tangent at every order
@@ -1559,7 +1517,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
                    live_cotangents: bool = False, zero_cotangents: bool = False,
                    primal: Callable | None = None, nested: bool = True,
                    unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False,
-                   wide_orders: bool = False, pulled_kind: TangentKind | None = None) -> Callable:
+                   wide_orders: bool = False) -> Callable:
     """A fused kernel as one function of its operands, differentiated at every order through
     `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
     `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
@@ -1594,8 +1552,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
     launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
     a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
-    elsewhere (`widening.wide_pullback`, row 13588). `pulled_kind`, where given, is the pullback's span's own
-    kind (a launch's declared reverse, `_launched`), `kind` where None."""
+    elsewhere (`widening.wide_pullback`, row 13588)."""
     from dew.nn.kernels.generation import linear_map
 
     def produced_jvp(primals, tangents):
@@ -1632,7 +1589,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
                                        kept=True)
 
     pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind if pulled_kind is None else pulled_kind, pulled_by, pulled_jvp,
+        declared_tangent(kind, pulled_by, pulled_jvp,
                          nondiff_argnums=(3,), symbolic_zeros=True))
 
     def bounded_jvp(primals, tangents):
@@ -1700,46 +1657,3 @@ def _unreached_zeros(cotangent, outputs):
     arrived = structure.flatten_up_to(cotangent)
     return structure.unflatten([jnp.zeros_like(output) if each is None else each
                                 for each, output in zip(arrived, flat, strict=True)])
-
-
-class Tiling(Protocol):
-    """How a value runs on tiles of its operands (`Realization.tile`): `evaluate(function, *tiles)` runs a
-    function of whole operands (their logical types) on the tiles given, each value it derives from a
-    shape the logical one's; `doubled()` the tiling of those operands followed by their tangents, each
-    tangent tiled as its operand is (a meaning's derivative's operands). Hashable: a tiled meaning is
-    traced once a tiling."""
-
-    def evaluate(self, function: Callable, *tiles): ...
-
-    def doubled(self) -> Tiling: ...
-
-
-@functools.lru_cache(maxsize=256)
-def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
-    """`meaning` as a kernel's stage runs it on tiles of its operands (`Realization.tile`): evaluated on
-    the tiles by `tiling` at its operands' logical types; its tangent the meaning's forward derivative's
-    tangent evaluated alike over the operands and their tangents (`Tiling.doubled`), a tiled meaning again
-    (`_tangent_of`), so every order is the meaning's, each value derived from a shape the logical one's (a
-    row's width, not a padded tile's)."""
-    def value(*tiles):
-        return tiling.evaluate(meaning, *tiles)
-
-    def tangent(primals, tangents):
-        # The value from the primals alone beside the tangent's stage: a tiling whose evaluation a
-        # linearization cannot see into (a producer's prologue tile) leaves a
-        # primal formed with the tangents unknown to reverse mode.
-        return value(*primals), _tiled(_tangent_of(meaning, len(primals)), tiling.doubled(), kind)(
-            *primals, *tangents)
-
-    return contracted("test_the_fused_norms_and_products_hold_every_order")(
-        declared_tangent(kind, value, tangent))
-
-
-@functools.lru_cache(maxsize=256)
-def _tangent_of(meaning: Callable, count: int) -> Callable:
-    """`meaning`'s forward derivative's tangent as a function of its `count` operands and then their
-    tangents: one function a meaning and arity, so a tiled meaning's orders share it."""
-    def derived(*arrays):
-        return jax.jvp(meaning, arrays[:count], arrays[count:])[1]
-
-    return derived

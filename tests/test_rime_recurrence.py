@@ -702,6 +702,24 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
+def test_the_normalized_walks_meaning_gives_each_frame_to_the_key_the_walk_gives_it():
+    """The walk's meaning (`composites.wkv4_meaning`) ages each frame from the key that won it, rounded once
+    (`fma(age, decay, key)`), as Rime's walk does: at a decay of -1, a frame two tokens from its key
+    (0.125 + 5 * 2^-26) stays its key's against a last key of -1.875, which two additions would tie and
+    hand the frame. The last frame's cotangent reaches that key and the decay by its age alone."""
+    key = np.zeros((1, 6, 1), np.float32)
+    key[0, 3:, 0] = [np.uint32(0x3E000005).view(np.float32), -2.0, -1.875]
+    state = jnp.asarray([[[0.0], [0.0], [-np.inf]]], jnp.float32)
+
+    def top(key, decay):
+        return composites.wkv4_meaning(key, jnp.zeros_like(key), decay, jnp.zeros((1,), jnp.float32), state,
+                                       None, span_tokens=1)[1][0, 2, 0]
+
+    dk, ddecay = jax.grad(top, argnums=(0, 1))(jnp.asarray(key), jnp.full((1,), -1.0, jnp.float32))
+    np.testing.assert_array_equal(dk[0, :, 0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    np.testing.assert_array_equal(ddecay, [2.0])
+
+
 @COMPILES_ON_CPU
 def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     """A packed RWKV4 step with bf16 keys and fp32 values. Keep three fp32 carry components per turn,
@@ -727,7 +745,8 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     forward, = [call for call in calls if call.name == 'wkv4']
     reverse, = [call for call in calls if call.name == 'wkv4_bwd']
     (rows, turns, components, width), dtype = forward.signature[1][2]
-    assert (rows, components, width, dtype) == (*state.shape, 'f32')
+    # Each turn's checkpoint: its state's numerator and denominator, its frame's key and age (`wkv4_meaning`).
+    assert (rows, components, width, dtype) == (state.shape[0], 4, channels, 'f32')
     assert 1 < turns < length
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
@@ -743,7 +762,7 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.diagonal import diagonal_scan
-    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.nn.kernels.rwkv4 import recurrent_wkv4, wkv4
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
 
@@ -770,6 +789,10 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
           nn.logical_axis_rules((('activation_heads', 'tensor'),))):
         lowered = jax.jit(trained).trace(*operands).lower()
         compiled = lowered.compile()
+        if kind == 'wkv4':
+            # The walk's meaning a token at a time, each part of its carry split as its state is.
+            _, final = jax.jit(recurrent_wkv4).trace(*operands).out_info
+            assert final.sharding.spec == operands[-1].sharding.spec
     calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
     for name in (kind, f'{kind}_bwd'):
         call, = [each for each in calls if each.name == name]

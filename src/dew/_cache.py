@@ -962,10 +962,9 @@ KERNEL_TRIAL = _context(None, priced=False)
 @contextlib.contextmanager
 def trial() -> Iterator[None]:
     """A block whose traces are trials no program emits as traced (`dew.nn.kernels.report`'s
-    `certified`): a weighing of a region's forms (`fused_gemm.analysis`), a route asking whether a launch
-    keeps its tile; their launches certify nothing, a program tracing them for itself certifying each. Keyed
-    on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program never takes a trial's trace and its launches
-    uncertified; no price's or kernel's name's."""
+    `certified`): a route asking whether a launch keeps its tile; their launches certify nothing, a program
+    tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
+    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
     with KERNEL_TRIAL("trial"):
         yield
 
@@ -1436,6 +1435,12 @@ DISPATCHED = _fact_context(Bound({}), priced=False)
 """The dispatch each expert bank's mixture states (`dew.nn.sharding.boxed`), read as `BOXED` is, a
 bank's entry through its own fact (`dew.nn.sharding.dispatched_at`); no part of a price's or a kernel's
 name (`priced`)."""
+
+STAGE_SITES = _context(())
+"""The stage-local sites a run holds its stacked layers by (`dew.nn.sharding.held_by_stage`), which its rules
+read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): carried with the tables to a
+rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
+stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

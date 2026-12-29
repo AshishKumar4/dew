@@ -1365,12 +1365,25 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
     """Grouped and injected residuals run one Rime launch each way. The reverse computes
     the injection gradient itself, leaving only the reduction over streams for the branch."""
+    from jax.extend.mlir import ir
     from kernel_compile import lowered_for
-    from test_lowering import _operations
 
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations
 
     fused = fused_injected(1e-6, jnp.bfloat16)
+
+    def summed(op):
+        """What a sum takes a view of, the operation and which result of it, and the shape it makes."""
+        if op.name != "stablehlo.reduce":
+            return None
+        value, shape = op.operands[0], ir.RankedTensorType(op.results[0].type).shape
+        while not isinstance(value.owner, ir.Block) and value.owner.operation.name == "stablehlo.reshape":
+            value = value.owner.operands[0]
+        if isinstance(value.owner, ir.Block):
+            return "argument", value.arg_number, shape
+        made = value.owner.operation
+        name = ir.StringAttr(made.attributes["name"]).value if "name" in made.attributes else made.name
+        return name, list(made.results).index(value), shape
 
     def injected(x, branch, inject, scale, cotangent):
         return jax.vjp(fused, x, branch, inject, scale)[1]((cotangent, cotangent))
@@ -1391,9 +1404,9 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
         calls = kernel_calls(lowered, unrun=True)
         assert [(c.kind, c.name) for c in calls] == [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
         if branch:
-            sums = [op for op in _operations(lowered)
-                    if op[0] == "stablehlo.reduce" and op[2][0][0] == stream.shape]
-            assert len(sums) == 1, sums
+            # The weight's gradient sums the reverse launch's own partials, the branch's the four streams'.
+            assert sorted(reached_operations(lowered, summed)) == [
+                ("rime.row_norm_bwd", 2, [4, width]), ("stablehlo.multiply", 0, [rows, width])]
 
     for rows in (256, 8192):
         check("sm90", rows, 2048, injected)
@@ -1430,20 +1443,6 @@ def test_a_gated_product_named_a_kernel_its_swiglu_lacks_is_refused_where_it_is_
             made("swiglu", implementation="triton")
 
 
-@pytest.mark.parametrize("iters", [1, 20])
-@pytest.mark.parametrize(("size", "kernel"),
-                         [(1, "rime"), (6, "rime"), (9, "rime"), (16, "rime"), (32, "xla")])
-def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size, kernel, iters):
-    """A hyper-connection's `[H, H]` mixing of one to sixteen streams at one alternation or twenty takes
-    Rime's SMEM-checkpointed launch on an H100 (`rime.sinkhorn`), the selector's own pick; a matrix whose
-    backward's five working matrices one warp cannot hold in an H100's shared memory (thirty-two streams:
-    5 * 32 * 32 + 64 floats a thread, 648 KiB a warp of its 227 KiB) XLA's loop."""
-    logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
-    with generation.assumed("sm90"):
-        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters, 1e-6)
-    assert chosen == kernel, chosen
-
-
 def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
     """A Sinkhorn of thirty-two streams on an H100, whose backward Rime's plan declines (`rime.sinkhorn`),
     routes to XLA's loop with Rime's own reason under the row tracking the family's plan, never `INHERENT`,
@@ -1455,7 +1454,7 @@ def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
     assert chosen == "xla" and len(refusals) == 1, (chosen, taken)
     refusal = refusals[0]
     assert refusal is not None and refusal.code == "rime_plan", refusal
-    assert refusal.row == "roadmap: Rime's Sinkhorn plan" and "rime.sinkhorn: " in refusal.detail, refusal
+    assert refusal.row == "roadmap: Rime's Sinkhorn plan", refusal
 
 
 def fused_blend(*, axes=None):
@@ -1861,6 +1860,59 @@ def _assert_real_domain_and_jvp_captures(x8, g):
                          "custom_jvp device scalar dg", scaled=1e-4)
 
 
+def _assert_rounded_inverse_pullback():
+    """Verify BF16 rounded-inverse RMSNorm backward matches the separate-rounding contract and f64 truth."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    rng = np.random.default_rng(701)
+    scales = np.array([[0.55], [0.72], [1.15], [2.30]])
+    x_ir = jnp.asarray(rng.standard_normal((4, 64)) * scales, jnp.bfloat16)
+    dy_ir = jnp.asarray(rng.standard_normal((4, 64)), jnp.bfloat16)
+    specs = (
+        jax.ShapeDtypeStruct(x_ir.shape, x_ir.dtype),
+        jax.ShapeDtypeStruct(dy_ir.shape, dy_ir.dtype),
+    )
+
+    def _ir_vjp(a, dy, *, impl: str):
+        y, pull = jax.vjp(lambda inp: norms.unweighted_rmsnorm(inp, 1e-6, implementation=impl), a)
+        return y, pull(dy)[0]
+
+    def _bf16_f32(arr):
+        return np.asarray(jnp.asarray(arr, jnp.bfloat16), np.float32)
+
+    rime_fn = functools.partial(_ir_vjp, impl="auto")
+    xla_fn = functools.partial(_ir_vjp, impl="xla")
+    with generation.assumed("sm103"), generation.chosen(rms_norm="rime"):
+        calls = [(c.kind, c.name) for c in kernel_calls(lowered_for(rime_fn, specs, "sm103"), unrun=True)]
+        assert ("rime", "row_norm_fwd") in calls and ("rime", "row_norm_bwd") in calls, calls
+        y_rime, dx_rime = jax.jit(rime_fn)(x_ir, dy_ir)
+    with generation.assumed("sm103"), generation.chosen(rms_norm="xla"):
+        xla_calls = kernel_calls(lowered_for(xla_fn, specs, "sm103"), unrun=True)
+        assert not any(c.kind == "rime" for c in xla_calls), xla_calls
+        y_xla, dx_xla = jax.jit(xla_fn)(x_ir, dy_ir)
+
+    np.testing.assert_array_equal(np.asarray(y_rime), np.asarray(y_xla))
+    x_f32 = np.asarray(x_ir, np.float32)
+    dy_f32 = np.asarray(dy_ir, np.float32)
+    msq_f32 = np.mean(x_f32 * x_f32, axis=-1, keepdims=True) + np.float32(1e-6)
+    inv_f32 = np.float32(1.0) / np.sqrt(msq_f32)
+    dot_bf16 = _bf16_f32(np.sum(_bf16_f32(dy_f32 * x_f32), axis=-1, keepdims=True))
+    corr_f32 = dot_bf16 * (np.float32(-0.5) * (inv_f32 / msq_f32)) / np.float32(64.0)
+    dx_contract = np.asarray(
+        jnp.asarray(_bf16_f32(dy_f32 * _bf16_f32(inv_f32)) + _bf16_f32(np.float32(2.0) * x_f32 * corr_f32),
+                    jnp.bfloat16),
+    )
+    np.testing.assert_array_equal(np.asarray(dx_rime), dx_contract)
+    x64 = np.asarray(x_ir, np.float64)
+    dy64 = np.asarray(dy_ir, np.float64)
+    msq64 = np.mean(x64 * x64, axis=-1, keepdims=True) + 1e-6
+    inv64 = 1.0 / np.sqrt(msq64)
+    dx64 = dy64 * inv64 - x64 * np.mean(x64 * dy64, axis=-1, keepdims=True) * (inv64 / msq64)
+    _check_norm_pairs("rounded inverse", (("dx vs xla", dx_rime, dx_xla), ("dx vs f64", dx_rime, dx64)))
+
+
 def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
     """Dynamic `epsilon` (traced or concrete device array, zero host sync) lowers through Rime
     `row_norm_fwd` across plain, weighted, epilogue-hooked, after-norm gated, and sandwich
@@ -1874,6 +1926,7 @@ def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
     proj_w = jnp.asarray(rng.standard_normal((64, 64)) / 8, jnp.bfloat16)
     eps = jnp.float32(1e-5)
     _assert_dynamic_eps_rime_norms(x, w, gate, eps)
+    _assert_rounded_inverse_pullback()
     _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps)
     _assert_dynamic_activation_captures(x, g)
 

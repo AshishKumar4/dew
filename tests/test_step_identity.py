@@ -746,3 +746,45 @@ def test_a_change_in_the_policy_a_steps_function_is_jitted_under_refuses_exact_r
     for policy in (partitioned, jax.jit(_bumped, inline=True)):
         monkeypatch.setattr(sys.modules[__name__], "BUMPED", policy)
         assert refused(reader(), state)
+
+
+PROVIDERS = {
+    "closure": ("def provided(schema):\n    def provide(format):\n        return dict(schema)\n\n"
+                "    return provide\n"),
+    "classdict": ("def provided(__classdict__):\n    def provide(format):\n"
+                  "        return dict(__classdict__)\n\n    return provide\n"),
+    "partial": ("import functools\n\n\ndef provide(schema, format):\n    return dict(schema)\n\n\n"
+                "def provided(schema):\n    return functools.partial(provide, schema)\n"),
+}
+"""A module of a user's annotation providers, each made of a schema (`provided(SCHEMA)`): a closure over it by
+any name, the compiler's own among them, or a `functools.partial` of it."""
+
+
+@pytest.mark.parametrize("form", PROVIDERS)
+def test_a_step_reading_a_class_whose_annotations_a_users_provider_states_holds_that_providers_code(
+        tmp_path, monkeypatch, form):
+    """A step reading the annotations of a class whose provider a user set (`RowSchema.__annotate__ =
+    provided(SCHEMA)`, a module of its own, a closure over its schema by any name, the compiler's own among
+    them, or a `functools.partial` of it) holds the provider's code: editing what it gives (`str` to `int`)
+    changes what the step reaches. On Python 3.14 the provider sits where the compiler's annotation scope
+    does (`__annotate_func__`), which a step's identity leaves out as machinery; the user's stays (row
+    20957: skipped by its slot, then by the name its closure reads; row 20989: as a dunder no user wrote,
+    the user's provider was dropped, and a stale exact cursor accepted)."""
+    from dew.data.plan import StepIdentity
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    def held(kind: str) -> tuple[str, ...]:
+        (tmp_path / "row_schema_provider.py").write_text(f"{PROVIDERS[form]}\n\nSCHEMA = {{'x': {kind}}}\n")
+        (tmp_path / "row_schema.py").write_text(
+            "import typing\n\nfrom row_schema_provider import SCHEMA, provided\n\n\nclass RowSchema:\n"
+            "    x: str\n\n\nRowSchema.__annotate__ = provided(SCHEMA)\n\n\n"
+            "def parse(row):\n    return {name: hint(row[name])"
+            " for name, hint in typing.get_type_hints(RowSchema).items()}\n")
+        for module in ("row_schema", "row_schema_provider"):
+            sys.modules.pop(module, None)
+        importlib.invalidate_caches()
+        return StepIdentity.of(importlib.import_module("row_schema").parse).held
+
+    assert held("str") != held("int")

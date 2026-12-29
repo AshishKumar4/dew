@@ -240,23 +240,37 @@ class WritesSquares(Protocol):
 
 @runtime_checkable
 class ReadsSquares(Protocol):
-    """A norm accepting `Squared` in place of its rows."""
+    """A norm accepting `Squared` in place of its rows where its form `reads_squares`, bound to rows by
+    `square_read`."""
+
+    @property
+    def reads_squares(self) -> bool: ...
 
     def square_read(self, rows): ...
 
 
-def _output_statistics(producer: nn.Module, norm: nn.Module, rows) -> dict:
-    """Request a sum of squares only across an unobserved, direct edge.
-    Capturing or modifying either module must see its original array."""
+def _output_statistics(producer: nn.Module, norm: nn.Module, rows, *, direct: bool) -> dict:
+    """Request a sum of squares across a sublayer's edge into its output norm, which takes them where the edge
+    is `direct` (nothing changes the rows between), the producer returns its projection's rows unchanged and
+    the norm reads their sums. Whether its launch stores them is the stage selector's (`fused_gemm.EPILOGUE`),
+    which refuses a stage named fused where it cannot, told here of an edge of another form; unnamed, one
+    reads nothing more. Capturing or modifying either module must see its original array, which the edge then
+    keeps, the norm's parameters unread. A block being created runs no launch to choose."""
     from ..dense import intercepting, observed
-    from ..kernels import generation
+    from ..kernels import fused_gemm
+    from ..kernels.generation import Choice, kernel_named
+    from ..kernels.selection import selected
 
-    if (not producer.is_initializing()
-            and 'tcgen05' in generation.gpu_target().architecture.issuers
-            and not any(intercepting(module) or observed(module) for module in (producer, norm))
-            and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
-            and producer.writes_squares and (read := norm.square_read(rows)) is not None):
-        return {"_squares": read}
+    if producer.is_initializing():
+        return {}
+    own = direct and isinstance(producer, WritesSquares) and producer.writes_squares
+    read = norm.square_read if isinstance(norm, ReadsSquares) and norm.reads_squares else None
+    if (not own or read is None) and kernel_named(Choice.GEMM_EPILOGUE) != 'fused':
+        return {}
+    kept = any(intercepting(module) or observed(module) for module in (producer, norm))
+    if own and read is not None and not kept:
+        return {"_squares": read(rows)}
+    selected(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(own, read is not None, kept))
     return {}
 
 
@@ -1951,8 +1965,9 @@ class DecoderBlock(nn.Module):
             return self.self_attn(
                 x,
                 call,
-                **(_output_statistics(self.self_attn, self.attention_output_norm, x)
-                   if self.wiring.output_norms and self.mixer_conv is None else {}),
+                **(_output_statistics(self.self_attn, self.attention_output_norm, x,
+                                      direct=self.mixer_conv is None)
+                   if self.wiring.output_norms else {}),
                 **routes,
                 **(
                     {"train": train}
@@ -1966,9 +1981,10 @@ class DecoderBlock(nn.Module):
         """The MLP branch through its output norm. A parallel mixture or a
         convolution changes the rows before the norm can take their statistic."""
         with projection_role("mlp"):
-            direct = self.wiring.output_norms and self.parallel is None and self.feedforward_conv is None
+            direct = self.parallel is None and self.feedforward_conv is None
             hidden = self.mlp(rows, **self._feedforward_inputs(attention_metadata, rows.shape),
-                              **(_output_statistics(self.mlp, self.mlp_output_norm, rows) if direct else {}),
+                              **(_output_statistics(self.mlp, self.mlp_output_norm, rows, direct=direct)
+                                 if self.wiring.output_norms else {}),
                               **({} if self.parallel is not None else routes),
                               **({"train": train} if isinstance(self.mlp, ReadsTrain)
                                  and self.mlp.reads_train else {}))

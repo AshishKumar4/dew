@@ -133,13 +133,21 @@ def nameless(tmp_path, module=NAMELESS, source=""):
 
 
 def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
-    """A multi-output fusion takes the part and direction of the operators it fuses."""
-    time = nameless(tmp_path)
+    """A multi-output fusion takes the part and direction of the operators it fuses, and the name and frame it
+    is reported by are one of its fused ops' together, whether XProf's row states no frame or another op's,
+    each whole where it holds a space."""
+    time = nameless(tmp_path / "plain")
     assert time["by_part_kind_ms"] == {"norm": {"reduce": 2.0}}
     assert time["by_part_ms"] == {"norm": {"backward": 2.0}}
     # Its name and source its fused ops', so the op is found in the model's code from the split alone.
     [record] = time["top_ops"]
     assert "layers_3/input_layernorm" in record["framework"], record
+    assert record["source"] == "dew/nn/attention.py:292", record
+    elsewhere = "<div class='source-info' title='/root/dew/src/dew/nn/mlp.py:7'>mlp.py:7</div>"
+    spaced = NAMELESS.replace("input_layernorm/", "gate mixer/").replace("/root/dew/",
+                                                                         "/root/my project/dew/")
+    [record] = nameless(tmp_path / "spaced", spaced, elsewhere)["top_ops"]
+    assert record["framework"].endswith("layers_3/gate mixer/mul"), record
     assert record["source"] == "dew/nn/attention.py:292", record
 
 
@@ -231,8 +239,8 @@ def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_pat
     nv = jax.eval_shape(lambda x: composites.block_quantize(x, format="nvfp4", tensor_scale=1.0), source)
 
     def products(a, b, c, d):
-        return (composites.gemm(a[0], b[0], a[1], b[1], scale_mode="mxfp8", output_dtype=jnp.bfloat16),
-                composites.gemm(c[0], d[0], c[1], d[1], scale_mode="nvfp4", output_dtype=jnp.bfloat16))
+        return tuple(composites.gemm(x[0], y[0], x[1], y[1], scale_mode=mode, output_dtype=jnp.bfloat16)
+                     for x, y, mode in ((a, b, "block_scaled_mxfp8"), (c, d, "block_scaled_nvfp4")))
 
     program = lowered_for(products, (mx, mx, nv, nv), "sm103").compile()
     calls = [name for name, op in hlo_instructions(program).items() if op.target == "__rime$kernel"]

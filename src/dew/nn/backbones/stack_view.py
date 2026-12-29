@@ -226,8 +226,10 @@ class StackView:
                 or any(layer in tree for layer in self._by_layer))
 
     def splits(self, tree: Mapping) -> bool:
-        """A collection can omit a whole bank, but never just a few rows of one."""
-        return any(0 < sum(layer in tree for layer in group.layers) < len(group.layers)
+        """Whether `tree`, one collection, holds a bank's rows unlike one another, some of its layers and not
+        the others or some leaves of one alone, which no bank stacks (`_refuse_unlike`). A collection can omit
+        a whole bank."""
+        return any(len({jax.tree.structure(tree.get(layer)) for layer in group.layers}) > 1
                    for group in self._groups)
 
     def mirrored(self, collections: Mapping[str, Mapping]) -> StackView | None:
@@ -311,6 +313,9 @@ class StackView:
             if collection not in self.staged:
                 tree = self.stage_form(collection, tree, lambda rows, shape: _on_stage_axis(
                     jnp.asarray(stacked_rows(rows, shape))))
+            elif 'stages' in tree:
+                # A stage-local state's runs as its stages map them, each on its stage's devices.
+                tree['stages'] = jax.tree.map(_on_stage_axis, tree['stages'])
             # The layers a pipeline runs outside its stages (`StageSplit`) run beside it, so their
             # entries, a prefix's sown statistics among them, stay out of the stages' scan; the
             # entries the stages write merge back beside them.
@@ -503,8 +508,22 @@ class StackView:
 
 def _on_stage_axis(leaf):
     """`leaf`, its leading dimension placed on the stage axis of the mesh in context, the rest as the layout
-    and the batch's placement propagate them."""
+    and the batch's placement propagate them: an Explicit stage axis by the leaf's type, resharded there, its
+    other dimensions as its type places them; an Auto one by a constraint (`constrained`, which places Auto
+    axes alone). Every map of the pipeline reads its operands on the stage axis (row 20953: under an
+    Explicit stage axis its slots were placed on none, and the map refused them)."""
+    if STAGE_AXIS in jax.sharding.get_abstract_mesh().explicit_axes:
+        held = tuple(jax.typeof(leaf).sharding.spec)
+        leaf = jax.sharding.reshard(leaf, P(STAGE_AXIS, *(*held, *(None,) * leaf.ndim)[1:leaf.ndim]))
     return constrained(leaf, P(STAGE_AXIS, *([P.UNCONSTRAINED] * (leaf.ndim - 1))))
+
+
+def _off_stage_axis(leaf):
+    """`leaf`, its leading dimension on the stage axis, whole on every stage: an Explicit axis's resharded,
+    as JAX types no reshape across it nor pick by an index on it; an Auto one's propagation gathers it."""
+    if STAGE_AXIS not in jax.sharding.get_abstract_mesh().explicit_axes:
+        return leaf
+    return jax.sharding.reshard(leaf, P(None, *tuple(jax.typeof(leaf).sharding.spec)[1:]))
 
 
 def _whole(value, axis: int):

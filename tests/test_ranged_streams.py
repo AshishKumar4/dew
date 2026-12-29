@@ -11,6 +11,7 @@ fixture's whole-stack decoder is the reference arm, check 1 against it in float6
 import dataclasses
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -190,32 +191,49 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
-def _readers(compiled, count):
-    """Each native launch's input and output shapes and the exact slots supplying its fp32 statistics."""
+class _Launch(NamedTuple):
+    """A compiled step's native launch: each operand's shape and the launch and result it is a view of (None
+    where it is no launch's), its results' shapes, and those sources that are fp32 row statistics."""
+
+    name: str
+    inputs: list[tuple[int, ...]]
+    sources: list[tuple[str, int | None] | None]
+    outputs: list[tuple[int, ...]]
+    stats: set[tuple[str, int | None]]
+
+    def reads(self, source, shape) -> bool:
+        """Whether an operand of `shape` is a view of `source`."""
+        return (shape, source) in zip(self.inputs, self.sources, strict=True)
+
+
+def _launches(compiled, count) -> list[_Launch]:
+    """A compiled step's native launches, `count` the rows whose statistics they share."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import element_type
 
     module, = hlo.compiled_modules(compiled)
     entry = {op.name: op for op in hlo.instructions(module) if op.entry}
-    launches = {name for name, op in entry.items() if op.custom_call_target == "__rime$kernel"}
-    for name in launches:
-        shapes, stats = [], set()
-        for argument in entry[name].operands:
-            value = entry[argument]
-            shape = value.proto.shape
-            shapes.append(tuple(shape.dimensions))
-            if element_type(shape) != "f32" or math.prod(shape.dimensions) != count:
-                continue
-            while value.opcode in ("reshape", "bitcast"):
-                value = entry[value.operands[0]]
-            slot = None
-            if value.opcode == "get-tuple-element":
-                slot, value = value.proto.tuple_index, entry[value.operands[0]]
-            if value.name in launches:
-                stats.add((value.name, slot))
+    names = {name for name, op in entry.items() if op.custom_call_target == "__rime$kernel"}
+
+    def source(value):
+        while value.opcode in ("reshape", "bitcast"):
+            value = entry[value.operands[0]]
+        slot = None
+        if value.opcode == "get-tuple-element":
+            slot, value = value.proto.tuple_index, entry[value.operands[0]]
+        return (value.name, slot) if value.name in names else None
+
+    found = []
+    for name in names:
+        operands = [entry[argument] for argument in entry[name].operands]
+        shapes = [operand.proto.shape for operand in operands]
+        inputs, sources = [tuple(shape.dimensions) for shape in shapes], [source(each) for each in operands]
         result = entry[name].proto.shape
-        outputs = [tuple(s.dimensions) for s in result.tuple_shapes or (result,)]
-        yield shapes, outputs, stats
+        found.append(_Launch(
+            name, inputs, sources, [tuple(s.dimensions) for s in result.tuple_shapes or (result,)],
+            {read for shape, read in zip(shapes, sources, strict=True) if read is not None
+             and element_type(shape) == "f32" and math.prod(shape.dimensions) == count}))
+    return found
 
 
 @pytest.mark.parametrize("mode", ["narrow", "wide", "training", "split", "host"])
@@ -263,7 +281,7 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         branch = jax.ShapeDtypeStruct((devices, rows, 2048), factors, sharding=split)
         ids = None
     with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
-          generation.chosen(rms_norm="rime", gated_read="rime")):
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
         lowered = jax.jit(step).lower(variables, streams, injection, branch, ids)
     calls = kernel_calls(lowered)
     norm, = (call for call in calls if call.name == "row_norm_fwd")
@@ -275,31 +293,44 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         memory = compiled.memory_analysis()
         held = branch.size * branch.dtype.itemsize
         assert memory is not None and memory.host_argument_size_in_bytes == held, memory
-    consumers = list(_readers(compiled, rows * 4))
+    launches = _launches(compiled, rows * 4)
     streams_shape, read_shape, joint = (rows, 8192), (rows, 2048), (rows, 260)
-    projections = [stats for inputs, outputs, stats in consumers
-                   if (8192, 260) in inputs and streams_shape in inputs and joint in outputs]
-    assert len(projections) == 1 and len(projections[0]) == 1, consumers
-    assert all((8192, 4) not in inputs for inputs, _, _ in consumers)
-    # Gate and stream input rows have the same shape. Only the forward emits the narrower read.
-    shared = [(inputs, outputs) for inputs, outputs, stats in consumers if projections[0] <= stats]
-    assert any(inputs.count(streams_shape) == 2 and read_shape in outputs
-               for inputs, outputs in shared), consumers
+    projection, = (each for each in launches
+                   if (8192, 260) in each.inputs and streams_shape in each.inputs and joint in each.outputs)
+    assert all((8192, 4) not in each.inputs for each in launches)
+    # Every reader of the streams takes the norm's first result, as the projection does. The cost model joins
+    # the norm into its readers, each then taking its one row statistic too, or runs it apart, that result
+    # then the normed rows.
+    normed = projection.sources[projection.inputs.index(streams_shape)]
+    assert normed is not None and normed[1] == 0 and len(projection.stats) <= 1, launches
+    source, = (each for each in launches if each.name == normed[0])
+    assert (rows * 4,) in source.outputs, launches
+
+    def takes_streams(each, at):
+        return (each.inputs[at], each.sources[at], each.stats) == (streams_shape, normed, projection.stats)
+
+    # The gate and the streams have one shape: the read's first operand is the gate's product, its second
+    # the streams, forward and in the pullback that makes both their cotangents.
+    reads = [each for each in launches if each.inputs[:2] == [streams_shape] * 2]
+    read, = (each for each in reads if each.outputs == [read_shape])
+    assert takes_streams(read, 1) and read.sources[0] not in (None, normed), launches
     if train:
-        # The gate pullback produces both wide cotangents. The weight pullback reduces over tokens.
-        assert any(read_shape in inputs and streams_shape in inputs and outputs.count(streams_shape) == 2
-                   for inputs, outputs in shared), consumers
-        assert any(joint in inputs and streams_shape in inputs and (1, 8192, 260) in outputs
-                   for inputs, outputs in shared), consumers
+        pullback, = (each for each in reads if each.outputs == [streams_shape] * 2)
+        assert takes_streams(pullback, 1) and pullback.sources[0] == read.sources[0], launches
+        assert pullback.inputs[2] == read_shape, launches
+        # The weight pullback reduces over tokens.
+        assert any(each.inputs[1] == joint and (1, 8192, 260) in each.outputs and takes_streams(each, 0)
+                   for each in launches), launches
 
 
 @pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",
                                   "hopper"])
 def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     """Check shared statistics on Blackwell and register use in a wide Hopper training step. A fused norm
-    replays for each tile of N its product stages, so Rime joins it where N is one tile ("one tile": 128
-    columns, where the product must read the scale and row statistic beside its input) and may keep it
-    apart where N spans several (1536 columns); either way the forward and both pullbacks are there."""
+    replays for each tile of N its product stages, so on Hopper Rime joins it where N is one tile ("one
+    tile": 128 columns, where the product must read the scale and row statistic beside its input) and may
+    keep it apart where N spans several (1536 columns), or on Blackwell, whose product then waits for each
+    stage it computes; either way the forward and both pullbacks are there."""
     from kernel_compile import lowered_for
 
     from dew.nn.backbones.decoder_block import _read_prenormed, residual_normed
@@ -335,36 +366,46 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
 
     with generation.chosen(rms_norm="rime", grouped_matmul="rime"):
         call = trained if kind in ("train", "weights", "hopper") else projected
-        compiled = lowered_for(call, args, "sm90" if hopper else "sm103").compile()
-    consumers = list(_readers(compiled, rows))
-    launches = [(set(inputs), stats) for inputs, _, stats in consumers]
-    fused = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
-    if hopper or (not fused and kind != "one tile"):
+        compiled = lowered_for(call, args, "sm90" if hopper or kind == "one tile" else "sm103").compile()
+    launches = _launches(compiled, rows)
+    x, y = (rows, depth), (rows, width)
+    trains, weights = kind in ("train", "weights", "hopper"), kind in ("weights", "hopper")
+    # The forward and each gradient the call takes are native, by their input pairs and results, whatever
+    # the route, the gate or the tile.
+    made = [({x, matrix}, y)]
+    if trains:
+        made.append(({y, matrix}, x))
+    if weights:
+        made.append(({x, y}, matrix))
+    products = [[each for each in launches if pair <= set(each.inputs)
+                 and any(shape[-2:] == output for shape in each.outputs)] for pair, output in made]
+    assert all(products), (made, launches)
+    # A product that takes the norm's depth scale takes its row statistic.
+    fused = [each.stats for each in launches if {matrix, (depth,), x} <= set(each.inputs)]
+    if fused:
+        product, = fused
+        assert product, launches
+        if trains:
+            assert any(product & each.stats for each in launches
+                       if matrix not in each.inputs and x in each.inputs), launches
+        if weights:
+            assert any(product & each.stats for each in products[2]), launches
+    else:
+        assert kind != "one tile", launches
+        # The cost model may choose a separate norm, whose first result each product of the rows then reads.
+        norms = [(each.name, slot) for each in launches for slot in (0, None)
+                 if {x, (depth,)} <= set(each.inputs) and each.outputs[0] == x and (rows,) not in each.inputs]
+        for (pair, _), found in zip(made, products, strict=True):
+            assert x not in pair or any(each.reads(norm, x) for each in found for norm in norms), launches
+        if trains:
+            # The norm's pullback takes the statistic its forward made.
+            assert any({name for name, _ in each.stats} & {name for name, _ in norms} for each in launches
+                       if {x, (depth,), (rows,)} <= set(each.inputs)), launches
+    if hopper:
         from dew.nn.kernels import assembled
 
-        # The cost model may choose a separate norm. Identify the forward and the pullbacks the call
-        # takes by their input pairs and results, irrespective of the chosen gate or tile.
-        x, y = (rows, depth), (rows, width)
-        made = [({x, matrix}, y)]
-        if kind in ("train", "weights", "hopper"):
-            made.append(({y, matrix}, x))
-        if kind in ("weights", "hopper"):
-            made.append(({x, y}, matrix))
-        for pair, output in made:
-            assert any(pair <= set(inputs) and any(shape[-2:] == output for shape in outputs)
-                       for inputs, outputs, _ in consumers), (pair, output, consumers)
-        if hopper:
-            binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
-            assert len(binaries) == len(consumers) and all(b.frame == 0 for b in binaries), binaries
-        return
-    product, = fused
-    assert product, launches
-    if kind in ("train", "weights"):
-        assert any(product & stats for shapes, stats in launches
-                   if matrix not in shapes and (rows, depth) in shapes), launches
-    if kind == "weights":
-        assert any(product & stats for shapes, stats in launches
-                   if {(rows, depth), (rows, width)} <= shapes), launches
+        binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
+        assert len(binaries) == len(launches) and all(b.frame == 0 for b in binaries), binaries
 
 
 def _decoder_step(model, batch, length):

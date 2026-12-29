@@ -92,12 +92,12 @@ def _wrap_folded_domain(hook: Callable, expanded: tuple[bool, ...], folded_axes:
     """Wrap a `ColumnLocal(rows_local=True)` hook in `_FoldedLogicalHook` so mapped non-row sides folded
     onto `'groups'` and lifted captures (`_LiftedCall`) keep their logical `(rows_each, ...)` domain on both
     XLA and Rime. Hooks declaring non-None `out_forms` (e.g. `SUMMED`) stay unfolded."""
-    from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue, stated_forms
+    from .hooks import ColumnLocal, StatedEpilogue, stated_forms
 
     if any(form is not None for form in (stated_forms(hook) or ())):
         return None
     inner = hook.source if isinstance(hook, tuning.Prepared) else hook
-    stated = inner if isinstance(inner, (StatedEpilogue, StatedPrologue)) else None
+    stated = inner if isinstance(inner, StatedEpilogue) else None
     col_local = stated.fn if stated is not None else inner
     if not (isinstance(col_local, ColumnLocal) and col_local.rows_local):
         return None
@@ -116,12 +116,12 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
     original dimensions and wrapping the hook row-by-row to preserve each side's original rank."""
     from dew.nn.kernels.axes import RUNS, is_whole, run_of
 
-    from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue
+    from .hooks import ColumnLocal, StatedEpilogue
 
     if hook is None:
         return None, arrays, axes_of
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    if isinstance(source, (StatedEpilogue, StatedPrologue)):
+    if isinstance(source, StatedEpilogue):
         source = source.fn
     if not (isinstance(source, ColumnLocal) and source.rows_local):
         return None

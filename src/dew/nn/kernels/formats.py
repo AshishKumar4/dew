@@ -140,28 +140,15 @@ def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) 
     return depth_fn(groups, word, code)
 
 
-def natural_depth(group, word, code):
-    """The depth word `word`'s code `code` of 16-deep block `group` holds in OCP's natural order (`NvFp4`):
-    its own, a word's eight codes eight consecutive depths, code `i` at bits `4i`, as Blackwell's
-    block-scaled MMA, Rime's packed reads and every exporter read them."""
-    return group * formats_of.NVFP4.depth + word * 8 + code
-
-
-def staged_rows(depth: int) -> np.ndarray:
-    """The depth each code of an `NvFp4`'s words holds, word `w`'s code `j` at depth `8w + j`: its own
-    order."""
-    return _staged_rows(depth, formats_of.NVFP4.depth, bits.E2M1.width, natural_depth, "NVFP4")
-
-
 def form_version(encoder: str, order: np.ndarray) -> bytes:
-    """The 8-byte digest of a packed encoding: its bit-form `encoder` (`bits.BitForm.version`) and the
-    staged depth `order` (`staged_rows(NVFP4_STAGE)`). Changing either invalidates stored words."""
+    """The 8-byte digest of a packed encoding: its words' `encoder`, a hex name of how a word holds its
+    codes, and the depth `order` its codes lie in. Changing either invalidates stored words."""
     return hashlib.sha256(bytes.fromhex(encoder) + np.asarray(order, "<i4").tobytes()).digest()[:8]
 
 
-FORM = form_version(hashlib.sha256(b"dew:nvfp4:natural-nibbles").hexdigest()[:16], staged_rows(NVFP4_STAGE))
+FORM = form_version(hashlib.sha256(b"dew:nvfp4:natural-nibbles").hexdigest()[:16], np.arange(NVFP4_STAGE))
 """The version of the form an `NvFp4`'s words are packed by (`form_version`: OCP's natural nibble order and
-its depth order, `staged_rows`), as the bytes a matrix states beside its words (`NvFp4.form`): words packed
+its depths in their own order), as the bytes a matrix states beside its words (`NvFp4.form`): words packed
 by another form decode wrong by this one, so a load refuses them and asks for them repacked from the source
 weights (`NvFp4.checked`; rows 6101, 8662), but an earlier Dew's staged one (`STAGED_FORM`), whose words a
 restore repacks (`restored`)."""
@@ -177,38 +164,34 @@ def staged_depth(group, word, code):
     return STAGED_GROUP * group + formats_of.NVFP4.depth * code + word
 
 
-def staged_form_rows(depth: int) -> np.ndarray:
-    """The depth each code of an earlier Dew's staged words held (`staged_depth`), word `w`'s code `j` at
-    position `8w + j`."""
-    return _staged_rows(depth, STAGED_GROUP, bits.E2M1.width, staged_depth, "NVFP4")
-
-
-STAGED_FORM = form_version(bits.NVFP4_BFLOAT16_FORM.version, staged_form_rows(NVFP4_STAGE))
-"""The form an earlier Dew packed an `NvFp4`'s words by, before OCP's natural order (`FORM`): each word
-`bits.NVFP4_BFLOAT16_FORM`'s encoder of its eight codes, in the staged depth order (`staged_depth`). A
-checkpoint of it restores, its words repacked in natural order (`natural_words`), each code its own."""
+STAGED_FORM = bytes.fromhex("74c8719c0677ae08")
+"""The form an earlier Dew packed an `NvFp4`'s words by, before OCP's natural order (`FORM`), as its
+checkpoints hold it: each word an invertible linear re-encoding of its eight codes (`_staged_codes` reads
+it), in the staged depth order (`staged_depth`). A checkpoint of it restores, its words repacked in natural
+order (`natural_words`), each code its own."""
 
 
 def natural_words(words: jax.Array | np.ndarray) -> jax.Array:
     """An `NvFp4`'s words packed by `STAGED_FORM` (`[..., width, depth / 8]`) packed again in OCP's natural
-    order (`FORM`): each code decoded where its staged order put it (`bits.nvfp4_codes`, its depth's by
-    `_unstaged`) and packed at its own depth (`_staged_words`), every code the same; its block scales lie in
-    the depths' own order under either form."""
+    order (`FORM`): each code read where its staged order put it (`_staged_codes`, its depth's by `_unstaged`)
+    and packed at its own depth (`bits.packed`), every code the same; its block scales lie in the depths' own
+    order under either form."""
     decode = functools.partial(_unstaged, codes_of=_staged_codes, group=STAGED_GROUP,
                                code_width=bits.E2M1.width, depth_fn=staged_depth, label="NVFP4")
     # Each matrix's own, over every leading axis: a bank's groups, a stack of banks' layers before them.
     for _ in range(jnp.ndim(words) - 2):
         decode = jax.vmap(decode)
-    return jnp.swapaxes(_staged_words(jnp.swapaxes(decode(jnp.asarray(words, jnp.uint32)), -1, -2)), -1, -2)
+    return bits.packed(decode(jnp.asarray(words, jnp.uint32)), bits.E2M1)
 
 
 def _staged_codes(words: jax.Array, *, axis: int) -> jax.Array:
-    """Each of an earlier Dew's staged words' eight E2M1 codes (`STAGED_FORM`'s, `bits.nvfp4_codes`: its
-    form's decode, a word's codes its consecutive places) along a new axis of the result at `axis`, as
-    `_unstaged` lays them, in fp32."""
-    flat = words.reshape(-1, words.shape[-1])
-    codes = bits.nvfp4_codes(flat.T, jnp.float32).T.reshape(*words.shape, 8)
-    return jnp.moveaxis(codes, -1, axis)
+    """Each of an earlier Dew's staged words' eight E2M1 codes (`STAGED_FORM`'s), uint32 along a new axis of
+    the result at `axis`, as `_unstaged` lays them: a rotation, shifts and XORs of the word bring them two a
+    register, low half first, a code's sign at its half's bit 15 and its other three bits at bits 6 to 8."""
+    turned = (words >> 6) | (words << 26)
+    registers = (words ^ turned, words ^ (words << 6), words ^ (turned << 2), words << 2)
+    return jnp.stack([((register >> (half + 12)) & 8) | ((register >> (half + 6)) & 7)
+                      for register in registers for half in (0, 16)], axis=axis)
 
 
 def _checked_form(found: set[bytes], expected: bytes, label: str, factory: str) -> None:

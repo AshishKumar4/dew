@@ -636,8 +636,7 @@ def assumed_on_cpu(generation_name: str):
 
     stack = contextlib.ExitStack()
     stack.enter_context(generation.assumed(generation_name))
-    stack.enter_context(generation.chosen(attention="xla", rms_norm="xla", swiglu="xla", gemm_epilogue="xla",
-                                          gemm_prologue="xla"))
+    stack.enter_context(generation.chosen(attention="xla", rms_norm="xla", swiglu="xla", gemm_epilogue="xla"))
     return stack
 
 

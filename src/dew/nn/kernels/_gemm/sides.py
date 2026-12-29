@@ -72,7 +72,7 @@ def split(sides: tuple[Side, ...], hook: str,
     return tuple(arrays), tuple(axes_of)
 
 
-def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tuple:
+def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array | None, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
     value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), a `whole` axis
     as the tuple of its entries its hook takes (`axes.entries`), a block of the depth
@@ -160,20 +160,13 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
 
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import tuning
-    from dew.nn.kernels._gemm.hooks import (
-        ColumnLocal,
-        Formed,
-        Parted,
-        Residualized,
-        StatedEpilogue,
-        StatedPrologue,
-    )
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, Formed, Parted, Residualized, StatedEpilogue
 
     if fn is None or isinstance(fn, Parted | Formed | Residualized | tuning.Prepared):
         return fn, arrays, axes_of
     if isinstance(fn, ColumnLocal):
         inner = fn.hook
-    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+    elif isinstance(fn, StatedEpilogue):
         inner = fn.fn
     else:
         inner = fn
@@ -191,7 +184,7 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
         extra_axes.append(side_axes)
     if isinstance(fn, ColumnLocal):
         wrapped: Callable = dataclasses.replace(fn, hook=lifted.fn)
-    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+    elif isinstance(fn, StatedEpilogue):
         wrapped = dataclasses.replace(fn, fn=lifted.fn)
     else:
         wrapped = lifted.fn

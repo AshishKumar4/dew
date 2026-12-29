@@ -161,7 +161,8 @@ def test_the_precision_seams_hold_every_order():
     """`precision`'s correctly rounded division (a primitive of its own), compensated sum, rounded operand,
     sum of products rounded once and unit norm at an eps of its caller's, over rows of four and of one
     (each a custom derivative): every order finite wherever float64 is a normal float32 and the plain
-    formula, the division, the sum, the identity, the sum of products and the norm as JAX writes them, is."""
+    formula, the division, the sum, the identity, the sum of products and the norm as JAX writes them, is. The
+    rounded operand's value is the cast's and its derivative the identity's, exactly."""
     numerator, denominator = normal_draw(2648, (5, 4), (5, 4))
     numerator_direction, denominator_direction = normal_draw(2649, (5, 4), (5, 4))
     (cotangent,) = normal_draw(2650, (5, 4))
@@ -186,9 +187,17 @@ def test_the_precision_seams_hold_every_order():
                     "a compensated sum of pairs",
                     truth_fn=lambda values, low: plain_sum(values + low),
                     plain_fn=lambda values, low: plain_sum(values) + plain_sum(low))
-    assert_contract(lambda x: precision.rounded_operand(x, jnp.bfloat16), (numerator,),
-                    (numerator_direction,), cotangent, "a rounded operand",
-                    plain_fn=lambda x: x.astype(jnp.bfloat16).astype(x.dtype))
+    for dtype in (jnp.bfloat16, jnp.float16):
+        rounding = functools.partial(precision.rounded_operand, dtype=dtype)
+        # Its value the cast's and its derivative the identity's, exactly, forward and reverse.
+        value, tangent = jax.jvp(rounding, (numerator,), (numerator_direction,))
+        (pulled,) = jax.vjp(rounding, numerator)[1](cotangent)
+        for found, expected in ((value, numerator.astype(dtype).astype(numerator.dtype)),
+                                (tangent, numerator_direction), (pulled, cotangent)):
+            np.testing.assert_array_equal(np.asarray(found), np.asarray(expected), err_msg=str(dtype))
+        assert_contract(rounding, (numerator,), (numerator_direction,), cotangent,
+                        f"an operand rounded to {jnp.dtype(dtype).name}",
+                        plain_fn=lambda x, dtype=dtype: x.astype(dtype).astype(x.dtype))
 
     def plain_unit(x):
         # A unit norm at an eps of its caller's, its value's static: its derivative the one derivation's.
@@ -563,7 +572,7 @@ def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
             bind(statement, realization)
     assert bound_kind(rounded, Realization(jnp.round)) == Surrogate()
     launched = bound_kind(launch, Realization(jnp.sin, launch=True))
-    assert isinstance(launched, KernelGlue) and launched.declared is launch
+    assert launched == KernelGlue()
     protected = bound_kind(launch, Realization(jnp.sin, kind=Protected()))
     assert isinstance(protected, Protected) and protected.declared is launch
 

@@ -38,8 +38,7 @@ import importlib.util
 import json
 import os
 import shutil
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -253,12 +252,11 @@ def _weights_file(library: str) -> str:
     return f"{Declared(library, '').stem}.safetensors"
 
 
-@contextmanager
-def unpacked(path: str | os.PathLike[str], configs: Path | None = None,
-             hub: sources.SourceReference | None = None) -> Iterator[tuple[Path, Path]]:
-    """The diffusers directory a single-file checkpoint describes, as
-    `(directory, published)`: the directory to load now and where it lives
-    in Dew's cache once the load succeeds.
+def unpacked[T](path: str | os.PathLike[str], load: Callable[[Path, Path], T], configs: Path | None = None,
+                hub: sources.SourceReference | None = None) -> T:
+    """`load(directory, published)` of the diffusers directory a single-file
+    checkpoint describes: the directory to load now and where it lives in
+    Dew's cache once the load succeeds; what `load` returns.
 
     `configs` is a diffusers directory whose model_index.json and component
     configs describe the checkpoint, as `from_single_file(config=...)` takes
@@ -271,9 +269,9 @@ def unpacked(path: str | os.PathLike[str], configs: Path | None = None,
 
     The cache entry is named by the file, the Hub commit or the contents of
     a local directory's configs, and diffusers' version, and a cached
-    conversion is returned before the file is read. A new one is
-    written into a staging directory, which is published with one rename
-    when the caller's block exits without an error, so an interrupted or
+    conversion is loaded before the file is read. A new one is
+    written into a staging directory (`dew._files.staged`), which is
+    published with one rename once `load` returns, so an interrupted or
     failed load leaves nothing cached.
     """
     _converts()
@@ -290,13 +288,13 @@ def unpacked(path: str | os.PathLike[str], configs: Path | None = None,
     origin = _origin(configs, hub, metadata)
     target = Path(dew_cache_dir()) / "single_file" / _key(source, origin)
     if (target / "model_index.json").is_file():
-        yield target, target
-        return
+        return load(target, target)
     if not checkpoint:
         stored, _ = read_file(source, copy_on_write=True)
         checkpoint = {name: _torch_view(np.asarray(tensor)) for name, tensor in stored.items()}
     index = pipeline_index(configs)
-    with staged(target) as staging:
+
+    def written(staging: Path) -> T:
         _publish_metadata(staging, configs, metadata, index)
         missing = []
         for name, library, tensors in converted(checkpoint, configs, index):
@@ -329,7 +327,9 @@ def unpacked(path: str | os.PathLike[str], configs: Path | None = None,
                     f"{source.name} carries no weights for {empty}, and {origin} has none for them either; "
                     f"put their diffusers-format weights under {configs}/<component>/ or load the file from "
                     "a repo that ships them")
-        yield staging, target
+        return load(staging, target)
+
+    return staged(target, written)
 
 
 def _borrowed_specs(
@@ -408,8 +408,7 @@ def metadata(
     target = Path(dew_cache_dir()) / "single_file" / f"{key}-metadata"
     index = pipeline_index(configs)
     if not (target / "model_index.json").is_file():
-        with staged(target) as staging:
-            _publish_metadata(staging, configs, meta_files, index)
+        staged(target, lambda staging: _publish_metadata(staging, configs, meta_files, index))
     entries: dict[str, Mapping[str, jax.ShapeDtypeStruct]] = {}
     absent: list[str] = []
     for name, library, tensors in converted(checkpoint, configs, index):

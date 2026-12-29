@@ -178,7 +178,8 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
 
 
 def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
-    """Wrap a forced-XLA grouped/dense product in `rime.xla_passthrough` on XLA CUDA targets."""
+    """A forced-XLA grouped/dense product, its operations marked as Rime's fusion leaves them
+    (`composites.common.xla_passthrough`)."""
     from . import selection
 
     if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
@@ -197,7 +198,7 @@ def xla_contracted_dot(
     through `sharding.contracted_placement`, and when Explicit axes split a contracted dimension on both
     operands under forced `grouped_matmul="xla"`, or keeps some of them partial and sums the others, runs
     the local dot inside `shard_map` with its non-manual output placement and emits `jax.lax.psum` outside
-    `rime.xla_passthrough`, so post51 preserves composite identity on the local dot
+    the forced-XLA marker (`composites.common.xla_passthrough`), the local dot marked alone
     (`contracted.partial_contraction`)."""
     from dew.mesh import contracted_placement, summed_over
 

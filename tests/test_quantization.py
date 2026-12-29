@@ -8,6 +8,7 @@ import functools
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 
@@ -231,6 +232,60 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
     assert_quantized_alike(applied("scanned", direct, held), applied("plain", direct, held),
                            applied("plain", float64_twin(trained), widened(variables)),
                            "Qwix's own PTQ decoder scanned and unrolled")
+
+
+def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
+    """A Dense layer Qwix quantizes directly (`qwix.quantize_model` with a provider that runs unjitted,
+    which sets none of Dew's quantization contexts), stepped through `dew.jit`: the rule its provider answers
+    within the call (`dew.nn.precision.qwix_rule`, read where the layer hands Qwix its product) is the
+    call's own, never the step's, where Qwix answers none, so the step's program is taken again at the next
+    identical call with no trace (`executable_only`)."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.dense import Dense
+    from dew.telemetry.compiles import executable_only
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    variables = model.init(jax.random.key(1), x)
+    step = dew.jit(lambda x: model.apply(variables, x))
+    first = step(x)
+    with executable_only():
+        again = step(x)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(again), strict=True)
+
+
+def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_module():
+    """One `dew.jit` contraction (`float32_einsum`) called plain, then within a module Qwix quantizes
+    directly (`qwix.quantize_model`, its provider's jits left jitted, so the step's program is held) at the
+    same shapes: its plain program held Qwix's rule absent (`dew.nn.precision.qwix_rule`, read where none
+    intercepts), which Qwix's interception answers otherwise, so the step is traced again there and computes
+    as a step first called within the module, never as its plain program."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.precision import float32_einsum
+
+    def product(x, kernel):
+        return float32_einsum("bi,io->bo", x, kernel)
+
+    class Projected(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return self.step(x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    provider = qwix.QtProvider([rule])
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    warmed, cold = dew.jit(product), dew.jit(product)
+    variables = Projected(dew.jit(product)).init(jax.random.key(1), x)
+    plain = warmed(x, variables["params"]["kernel"])
+    within = qwix.quantize_model(Projected(warmed), provider).apply(variables, x)
+    first = qwix.quantize_model(Projected(cold), provider).apply(variables, x)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(first), strict=True)
+    assert not np.array_equal(np.asarray(within), np.asarray(plain))
 
 
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])

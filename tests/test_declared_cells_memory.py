@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from generation_support import COMPILES_ON_CPU
 from kernel_compile import lowered_for
 
 from dew.distributed.placement import Layout
@@ -156,6 +157,38 @@ def test_a_primal_dense_bf16_xla_fallback_stores_bf16_as_xlas_own_dot_does():
             jax.ShapeDtypeStruct(w.shape, w.dtype, sharding=NamedSharding(rows, PartitionSpec())))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(rows):
         assert set(_dot_dtypes(jax.jit(product).trace(*pair).lower())) == {"f32"}
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("sm", ["sm86", "sm103"])
+def test_a_plain_product_rime_leaves_to_xla_stores_bf16_in_one_launch(sm):
+    """A bf16 product alone, its kernel unnamed, compiled for an A10 and a B300 by Rime's passes and XLA's
+    library products: the one launch, cuBLAS's, stores bf16. One storing its fp32 sums, and their conversion
+    after it, ran a B300's 512 rows by 4096x4096 in 15.7 us, against 12.1."""
+    shapes = [jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((512, 4096), (4096, 4096))]
+    compiled = lowered_for(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16), shapes, sm).compile(
+        compiler_options={"xla_gpu_enable_triton_gemm": False})
+    assert _cublas_dtypes(compiled) == ["bf16"]
+
+
+@COMPILES_ON_CPU
+def test_a_plain_products_tangent_sums_its_terms_before_rounding_wherever_its_value_is_stored():
+    """`rime.gemm` differentiated where Rime leaves its value to XLA (a B300), and run on a CPU: each entry's
+    two terms, x = 129/128 by dw = -255/256 and dx = 1 by w = 1, cancel to -127/32768 below a bf16 ulp of
+    either, so they are fp32 products, rounded once after their sum."""
+    from dew._rime import composites
+
+    def tangent(x, w, dx, dw):
+        return jax.jvp(lambda x, w: composites.gemm(x, w, output_dtype=jnp.bfloat16), (x, w), (dx, dw))[1]
+
+    def rows(value):
+        return jnp.zeros((4, 2), jnp.bfloat16).at[:, 0].set(value)
+
+    operands = [rows(value) for value in (129 / 128, 1, 1, -255 / 256)]
+    np.testing.assert_array_equal(np.asarray(jax.jit(tangent)(*operands), np.float32), -127 / 32768)
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        lowered = jax.jit(tangent).lower(*(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands))
+    assert _dot_dtypes(lowered).count("f32") >= 2, _dot_dtypes(lowered)
 
 
 def a_dense_bf16_products_tangent_sums_its_terms_before_rounding(product: str) -> None:

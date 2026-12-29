@@ -214,14 +214,13 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
         w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
         # Rime's row norm reads a supplied sum of squares (`has_total`); Pallas's launch, a collapsed read's
         # alone, none.
-        assert not norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
-        assert norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
+        assert norm_swiglu.supplied_total_refused("pallas", x_spec, w_spec, jnp.bfloat16) is not None
+        assert norm_swiglu.supplied_total_refused("rime", x_spec, w_spec, jnp.bfloat16) is None
         sand_rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
         sand_w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16)
         sand_norm = RMSNorm(implementation="auto")
         sand_req = sand_norm.apply(
             {"params": {"scale": jnp.ones((2048,), jnp.float32)}}, sand_rows, method=sand_norm.square_read)
-        assert sand_req is not None
         with jax.default_matmul_precision("tensorfloat32"), generation.chosen(gemm_epilogue="fused"):
             # Rime's element programs support `output_summed` (`fused_gemm.SUMMED`), so both projections
             # emit partial sums of squares beside their product.
@@ -239,7 +238,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
             assert rime_res is not None
             assert rime_res.rows.shape == (4096, 2048) and rime_res.total.shape == (4096, 1)
         with generation.chosen(rms_norm="rime"):
-            assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+            assert norm_swiglu.supplied_total_refused("auto", x_spec, w_spec, jnp.bfloat16) is None
             assert norm_swiglu.rms_kernel(
                 "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
         assert norm_swiglu.gated_rms_kernel(

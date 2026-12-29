@@ -1698,9 +1698,9 @@ def _pipeline_source(source: sources.SourceReference, root: Path, options: _Opti
         hub = None if configs is None or commit is None else source
         if not weights:
             return pipeline(*original.metadata(source, root, single_file, configs, hub))
-        with original.unpacked(source.file(root, single_file), configs, hub) as (
-                converted, published):
-            return replace(pipeline(converted), source=published)
+        return original.unpacked(source.file(root, single_file),
+                                 lambda converted, published: replace(pipeline(converted), source=published),
+                                 configs, hub)
     if variables is not None or not weights:
         return pipeline(directory, sources.StoredWeights(source.name, root, source.subfolder or ""))
     index = json.loads((directory / "model_index.json").read_text())

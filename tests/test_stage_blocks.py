@@ -17,11 +17,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import float64_held
+from flax import linen as nn
 from jax.sharding import NamedSharding, PartitionSpec as P
 from reference_error import as_given, assert_as_exact, without_ynn
 
 from dew.mesh import batch_axes
 from dew.nn.attention_residuals import AttentionResiduals
+from dew.nn.backbones.layer_names import staged_runs
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.sharding import pipeline_microbatches
 from dew.registry import models
@@ -206,3 +208,27 @@ def test_a_unets_stages_beside_the_sequence_axis_compute_what_one_device_compute
     redraws drawn by CI's map tasks (`check1_shards`), 96 a task: a task's compile took 40 s and each
     seed 0.53 s on armada (cProfile, 62a555f178)."""
     stacks_as_one_device("unet", "stage2_sequence2")
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_dits_blocks_held_by_stage_compute_over_an_explicit_stage_axis_what_they_do_over_an_auto_one():
+    """A DiT whose blocks its run holds stacked by stage (`staged_runs` of its `stage_sites`), a stage's on
+    its own device, gives the output and gradients over an Explicit stage axis it gives over an Auto one (row
+    20993: the dtype its stream settles in was read off a slice of the blocks' bank, which an Explicit stage
+    axis refuses)."""
+    name, fields, kind = CASES["dit"]
+    model = models.build(name, **fields)
+    inputs, cotangent = drawn(kind)(0)
+    variables = nn.unbox(initialized(model, kind, inputs))
+    held, results = staged_runs(model.stage_sites(variables, 2), variables), []
+    assert "stages" in held["params"], sorted(held["params"])
+    for explicit in ((), ("stage",)):
+        mesh = MeshSpec(stage=2, explicit=explicit).build(jax.devices()[:2])
+        whole = NamedSharding(mesh, P())
+        split = NamedSharding(mesh, P("stage"))
+        placed = jax.tree_util.tree_map_with_path(lambda path, leaf, split=split, whole=whole: jax.device_put(
+            leaf, split if jax.tree_util.DictKey("stages") in path else whole), held)
+        with jax.set_mesh(mesh), pipeline_microbatches(2):
+            results.append(jax.device_get(jax.jit(pulled(model, call_of(kind)))(
+                placed, *jax.device_put((inputs, cotangent), whole))))
+    jax.tree.map(np.testing.assert_array_equal, *results)

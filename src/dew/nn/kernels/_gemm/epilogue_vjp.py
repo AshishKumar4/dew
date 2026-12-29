@@ -29,8 +29,8 @@ def read_rounded_alone(jaxpr, var, width) -> bool:
 
 def rounding(jaxpr, var):
     """The value of `jaxpr` that is `var` rounded, where `var`'s one reader is that conversion, or a call
-    whose program's is (`dew.nn.programs.called`: an epilogue its fused consumer's derivative declares,
-    `fused_gemm._declared`), its output then the call's; None otherwise."""
+    whose program's is (`dew.nn.programs.called`: an epilogue whose consumer declares its derivative), its
+    output then the call's; None otherwise."""
     reading = [eqn for eqn in jaxpr.eqns if var in eqn.invars]
     if len(reading) != 1:
         return None
@@ -50,8 +50,7 @@ def passes_cotangent(vjp: tuple, at: int, dtypes: tuple, narrow) -> bool:
     `narrow` holds, or a value rounded to such a dtype and only widened since (a nonlinear epilogue's
     cotangent of a bf16 rounding of its accumulator: the rounding's transpose rounds it to bf16, its
     widening back holds it), read from the VJP's own program, its result traced back through conversions
-    and calls (`converted_from`: a fused consumer's declared derivative transposes inside its call,
-    `fused_gemm._declared`, row 14270)."""
+    and calls (`converted_from`: a consumer's declared derivative transposes inside its call, row 14270)."""
     closed, cotangents = vjp
     chain = converted_from(closed.jaxpr, closed.jaxpr.outvars[at])
     narrow = jnp.dtype(narrow)

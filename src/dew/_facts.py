@@ -10,6 +10,7 @@ import functools
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from types import MappingProxyType
+from typing import NamedTuple
 
 from dew._records import scoped
 
@@ -20,12 +21,27 @@ and the answer it got."""
 type Held[Value] = tuple[Value, Facts]
 """A held value with the facts its making read (`holding`)."""
 
-_RECORDINGS: contextvars.ContextVar[tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]] = (
-    contextvars.ContextVar("fact_recordings", default=()))
-"""The facts read within each open `recording`, innermost last: what a trace records into, no trace reads,
-so a trace held by its state (`dew.nn.kernels.options.trace_context`) is held in any recording's scope
-(`recording` registers it `dew._cache.untraced` as it first sets it: this module imports no JAX as it
-loads)."""
+type Scope = Callable[[], Hashable]
+"""What names the context a scoped fact's answers hold in (`scoped_fact`): a token, None outside it."""
+
+
+class _Open(NamedTuple):
+    """An open `recording`: the facts read within it, and each scope's token as it opened (`_SCOPES`)."""
+
+    reads: dict[Hashable, tuple[Callable[[], Hashable], Hashable]]
+    opened: Mapping[Scope, Hashable]
+
+
+_RECORDINGS: contextvars.ContextVar[tuple[_Open, ...]] = contextvars.ContextVar("fact_recordings", default=())
+"""Each open `recording`, innermost last: what a trace records into, no trace reads, so a trace held by its
+state (`dew.nn.kernels.options.trace_context`) is held in any recording's scope (`recording` registers it
+`dew._cache.untraced` as it first sets it: this module imports no JAX as it loads)."""
+
+_SCOPES: dict[Scope, None] = {}
+"""Every scoped fact's scope (`scoped_fact`), in declaration order: what a recording notes as it opens."""
+
+_SCOPED: dict[str, Scope] = {}
+"""Each scoped fact's scope by the fact's name, as its recorded keys lead with it (`replay`)."""
 
 _LOCK = threading.Lock()
 """Guards concurrent reads and writes of shared `Facts` recording dicts when a block's context is copied
@@ -116,9 +132,20 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
     from dew import _cache
 
     _cache.untraced(_RECORDINGS)
-    reads: dict[Hashable, tuple[Callable[[], Hashable], Hashable]] = {}
-    with scoped(_RECORDINGS, (reads,) if alone else (*_RECORDINGS.get(), reads)):
-        yield reads
+    opened = _Open({}, MappingProxyType({scope: scope() for scope in _SCOPES}))
+    with scoped(_RECORDINGS, (opened,) if alone else (*_RECORDINGS.get(), opened)):
+        yield opened.reads
+
+
+def _reaching(scope: Scope | None) -> tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]:
+    """The open recordings a fact of `scope` read now reaches: every one for an unscoped fact, a scoped one's
+    those opened within the scope it answers in now (its token as they opened as now), so an answer a
+    library gives within its own call never reaches a recording around the call."""
+    recordings = _RECORDINGS.get()
+    if scope is None or not recordings:
+        return tuple(each.reads for each in recordings)
+    now = scope()
+    return tuple(each.reads for each in recordings if scope in each.opened and each.opened[scope] == now)
 
 
 def detached() -> contextlib.AbstractContextManager[None]:
@@ -163,14 +190,18 @@ def of(fact: Callable, reads: Facts) -> Facts:
 
 
 def replay(reads: Facts) -> None:
-    """`reads`, a held value's (`recording`'s), recorded into each open recording, as if read again: a trace
-    taking a held value read what its making read."""
-    if not (recordings := _RECORDINGS.get()):
+    """`reads`, a held value's (`recording`'s), recorded into each open recording a read of each now reaches
+    (`_reaching`), as if read again: a trace taking a held value read what its making read."""
+    if not _RECORDINGS.get():
         return
-    held = copied(reads)
+    by_scope: dict[Scope | None, dict[Hashable, tuple[Callable[[], Hashable], Hashable]]] = {}
+    for key, answered in copied(reads).items():
+        scope = _SCOPED.get(key[0]) if isinstance(key, tuple) and isinstance(key[0], str) else None
+        by_scope.setdefault(scope, {})[key] = answered
     with _LOCK:
-        for recorded in recordings:
-            recorded.update(held)
+        for scope, held in by_scope.items():
+            for recorded in _reaching(scope):
+                recorded.update(held)
 
 
 @contextlib.contextmanager
@@ -221,12 +252,30 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
     read records its question and answer into each open `recording`, so a held value holds where each answer
     its making read holds (`still`). A fact read but by its reader is an input no recording holds, a stale
     value's."""
+    return _declared(reader, None)
+
+
+def scoped_fact[**Question, Answer](scope: Scope) -> Callable[[Callable[Question, Answer]],
+                                                               Callable[Question, Answer]]:
+    """Declare a reader a fact (`traced_fact`) whose answers hold within the context `scope` names (a
+    library's call that sets them: Qwix's rule within its interception, `dew.nn.precision.qwix_rule`): a read
+    records into the recordings opened within the scope it is read in alone (`_reaching`), as a replay does,
+    so a value made around the call holds on what it reads itself, never on the call's own answers."""
+    _SCOPES[scope] = None
+    return lambda reader: _declared(reader, scope)
+
+
+def _declared[**Question, Answer](reader: Callable[Question, Answer],
+                                  scope: Scope | None) -> Callable[Question, Answer]:
+    """`reader` declared a fact (`traced_fact`) of `scope` (`scoped_fact`), None for none."""
     name = f"{reader.__module__}.{reader.__qualname__}"
+    if scope is not None:
+        _SCOPED[name] = scope
 
     @functools.wraps(reader)
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
-        if recordings := _RECORDINGS.get():
+        if recordings := _reaching(scope):
             # A positional question made of scalars has no shared parts. Its empty
             # keyword mapping states as (), just as a restored recording expects.
             args = (question, ()) if not named and _plain(question) else stated((question, named))

@@ -2,6 +2,7 @@
 
 import functools
 
+import gemm_matrix
 import jax
 import jax.numpy as jnp
 import kernel_matrix
@@ -14,81 +15,11 @@ import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 from arm_store import ShapedAlike
 from gpu_flow import Cell, by_turn, covering, in_parts, parted, run_cells
-from jax.experimental.pallas import fuser
 from reference_error import ahead_arm, assert_as_exact
-from test_gemm_template import rms_norm as template_rms_norm
 
-from dew.nn.kernels import fused_gemm, gemm, generation
-from dew.nn.norms import rms_normalized
+from dew.nn.kernels import gemm, generation
 
 pytestmark = pytest.mark.gpu(reason="compiled GEMM kernels")
-
-
-def _fused_projection_training():
-    """Fused and reference update steps and their draw; the input cotangent exercises both RMS norm paths.
-    Reference: the plain program main's GEMM tests take (`test_gemm_template`), outside the template."""
-    rows, depth, width = 256, 256, 256
-    sizes = (0, 100, 150)
-    groups = np.asarray(sizes, np.int32)
-
-    def native(x, params):
-        normalized = rms_normalized(x, params["norm"], 1e-6, x.dtype, scale_offset=False,
-                                    scale_after_cast=False, fp32_statistics=True, implementation="xla")
-        projected = fused_gemm.product(normalized, params["weight"].astype(x.dtype), groups,
-                                        out_dtype=jnp.float32)
-        return jax.nn.silu(projected + params["bias"]) + x[:, :width].astype(jnp.float32)
-
-    def reference(x, params):
-        work = jnp.promote_types(x.dtype, jnp.float32)
-        normalized = template_rms_norm(x, params["norm"])
-        matrices = params["weight"].astype(x.dtype).astype(work)
-        # Rows past the routed ones take no expert: ragged_dot leaves them zero.
-        projected = jax.lax.ragged_dot(normalized.astype(work), matrices, groups, preferred_element_type=work)
-        return jax.nn.silu(projected + params["bias"]) + x.astype(work)[:, :width]
-
-    def step(forward):
-        def update(x, params, targets):
-            def loss(x, params):
-                values = forward(x, params)
-                return jnp.mean(jnp.square(values - targets)), values
-
-            (value, outputs), (dx, gradients) = jax.value_and_grad(
-                loss, argnums=(0, 1), has_aux=True)(x, params)
-            updated = jax.tree.map(lambda p, g: p - 0.25 * g, params, gradients)
-            after = forward(x, updated)
-            return value, outputs, dx, gradients, updated, jnp.mean(jnp.square(after - targets))
-        return update
-
-    def draw(seed):
-        # NumPy's, as a site's draws are: a GPU tier's prepare computes on no device (rows 8505, 8506).
-        rng = np.random.default_rng(seed)
-        x = rng.normal(size=(rows, depth)).astype(jnp.bfloat16)
-        x[:2] = 0
-        # Master weights begin at representable operand values; the update itself stays in fp32.
-        weight = (rng.normal(size=(len(sizes), depth, width)) / np.sqrt(depth)).astype(jnp.bfloat16)
-        params = {"weight": weight.astype(np.float32),
-                  "norm": rng.uniform(0.8, 1.2, depth).astype(np.float32),
-                  "bias": (rng.normal(size=width) * 0.1).astype(np.float32)}
-        return x, params, rng.normal(size=(rows, width)).astype(np.float32)
-
-    return step(fuser.fuse(native)), step(reference), draw
-
-
-def a_fused_projection_trains_its_producer_and_epilogue():
-    # At the default precision, as a run's products are: Rime's grouped GEMM runs the fused producer and
-    # epilogue and every product of the step (row 19989), and the step holds against the plain program.
-    from dew.nn.kernels import assembled
-
-    native, reference, draw = _fused_projection_training()
-    with jax.default_matmul_precision("default"), generation.routes() as taken:
-        assert_as_exact(jax.jit(native), jax.jit(reference), draw,
-                        "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
-        compiled = jax.jit(native).lower(*draw(0)).compile()
-    fused = {route.choice for route in taken if route.kernel == "fused"}
-    assert fused == {generation.Choice.GEMM_PROLOGUE, generation.Choice.GEMM_EPILOGUE}, taken
-    # The executable this GPU runs: Rime's grouped products, forward and kernel gradient alike (row 20004).
-    launched = {binary.kernel.split("__")[0] for binary in assembled.binaries(compiled)}
-    assert {"grouped_gmm", "grouped_tgmm"} <= launched, launched
 
 
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
@@ -158,8 +89,7 @@ def _chain_cells() -> list[Cell]:
 
 
 def _encode_cells() -> tuple[Cell, ...]:
-    """The quantize epilogue's FP8 encodes: `bits.encode_form`'s PTX inline (`inline_forms.registers`),
-    which the interpreter runs as the form's evaluation instead (algebra.md §7.3, row 14105)."""
+    """The quantize epilogue's codes, a native launch's bytes against its quantizer's (row 14105)."""
     return (
         Cell("an NVFP4 launch writes its quantizer's bytes, div.rn.f32 holding them",
              gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes,
@@ -221,9 +151,6 @@ def _kernel_cells() -> list[Cell]:
     """The GEMM kernels flow's cells (`gpu_flow.covering`): each kept for a GPU-only fault by name, the fewest
     others covering native axes, the rest the CPU's, interpreted and compile-gated."""
     return covering([
-        Cell("a fused projection trains its producer and epilogue",
-             a_fused_projection_trains_its_producer_and_epilogue, "sm90",
-             native={"launch": "fuser's stages", "pass": "training"}),
         *_scale_edge_cells(), *_encode_cells(),
         Cell("the blockwise FP8 kernel gradient is on par",
              gemm_blockwise.a_blockwise_kernel_gradient_is_on_par, "sm90", fault="red on the sm90 tier"),
@@ -236,6 +163,10 @@ def _kernel_cells() -> list[Cell]:
                native={"launch": "nvfp4 packed"})
           for name in ("sm90", "sm80")),
         *_syrk_and_tail_cells(),
+        *(Cell(f"a projection's stored squares are on par: {name} {dtype}",
+               functools.partial(gemm_matrix.a_projections_stored_squares_are_on_par, name, dtype), name,
+               native={"launch": "stored squares", "dtype": dtype})
+          for name, dtype in gemm_matrix.SQUARED),
     ])
 
 
@@ -266,13 +197,6 @@ def test_the_gemm_matrix_holds_on_this_gpu(part):
     """GEMM's check-1 matrix (`gemm_matrix`): Rime's launches' training step on par with the reference
     path's, XLA's ragged dot, every cell on its own GPU, a part of them each (`GEMM_PARTS`)."""
     run_cells(parted(kernel_matrix.cells_on("gemm", "gpu"), part, GEMM_PARTS))
-
-
-@kernel_matrix.on_its_gpus("fused_gemm")
-def test_the_fused_gemm_matrix_holds_on_this_gpu():
-    """The fused GEMM's check-1 matrix (`fused_gemm_matrix`): producer and consumers fused into
-    the launch's stages on par with XLA's, every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("fused_gemm", "gpu"))
 
 
 @kernel_matrix.on_its_gpus("nvfp4")

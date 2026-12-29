@@ -131,7 +131,7 @@ def whole(count: int, block: int) -> int:
     return -(-count // block) * block
 
 
-def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows: int) -> jax.Array:
+def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array | None, rows: int) -> jax.Array:
     """A side operand of one value a group (its `GROUPS` axis, `[G, ...]`) at each of `rows` rows: each
     group's value at each of its rows, a row past the groups' the last's (its output unrouted). When there
     is a single group (`array.shape[axis] == 1`), expands via `lax.broadcast_in_dim` rather than gathering by
@@ -153,6 +153,7 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
             source = whole_along(array, axis) if parts is not None and parts[axis] is not None else array
             out_shape = (*source.shape[:axis], rows, *source.shape[axis + 1:])
             return jax.lax.broadcast_in_dim(source, out_shape, tuple(range(source.ndim)), out_sharding=whole)
+        assert group_sizes is not None, "multi-group side requires group_sizes"
         groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
         return array.at[(slice(None),) * axis + (groups,)].get(
             mode="promise_in_bounds", out_sharding=whole, wrap_negative_indices=False)

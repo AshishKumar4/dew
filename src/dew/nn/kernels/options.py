@@ -48,7 +48,7 @@ from dew._stated import Unestablished
 from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
-from dew.nn.programs import pruned, traced_as
+from dew.nn.programs import pruned, returning, traced_as
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, made, measured, spanned, spanning, tracing
 
@@ -603,8 +603,10 @@ def lowering(platforms: tuple[str, ...]) -> Iterator[list[tuple[str, jax.stages.
     """Within the block, a call of a program through Dew's compile point (`OuterProgram`) traces and lowers
     it over its arguments (shapes where a caller hands shapes) and answers with its results' shapes,
     compiling and running nothing: one whose arguments sit on an abstract mesh (devices of a target this
-    host is not) lowers for `platforms`, any other for its own devices' backend. The list it yields holds
-    each lowering, in the order of the calls, with its program's name (`OuterProgram.called`)."""
+    host is not) lowers for `platforms`, any other for its own devices' backend. Over a mesh each states
+    where its results lie (`lowered.laid_results`), so a program that reads another's takes them where that
+    one leaves them, whichever compiler compiles each. The list it yields holds each lowering, in the order
+    of the calls, with its program's name (`OuterProgram.called`)."""
     lowered: list[tuple[str, jax.stages.Lowered]] = []
     with _records.scoped(_LOWERING, (platforms, lowered)):
         yield lowered
@@ -1210,7 +1212,11 @@ class OuterProgram:
             abstract = any(isinstance(getattr(leaf, "sharding", None), NamedSharding)
                            and isinstance(leaf.sharding.mesh, AbstractMesh)
                            for leaf in jax.tree.leaves((args, kwargs)))
+            from dew.nn.kernels.lowered import laid_results
+
             lowered = traced.lower(lowering_platforms=platforms if abstract else None)
+            if (laid := laid_results(lowered)) is not None:
+                lowered = returning(traced, laid).lower(lowering_platforms=platforms if abstract else None)
             lowerings.append((self.called, lowered))
             return shapes_of(_visible_outputs(lowered))
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
@@ -1903,8 +1909,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
                         if variable not in apart and not isinstance(value, decimal.Context)
                         and not _at_default(variable, held := stated(value))),
                        key=lambda pair: (pair[0].name, id(pair[0])))
-    entry = (sharding.trace_context(), sharding.stage_sites())
-    return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
+    return (traced, mesh_lib.get_concrete_mesh(), sharding.trace_context(), tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
             tuple((name, value) for name in sorted(_environment.KEYED)
                   if (value := os.getenv(name)) is not None),

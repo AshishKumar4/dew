@@ -30,13 +30,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import SymbolicZero
-from jax.extend import core
 
 from dew._rime import composites, rows_dispatch as _rime_rows
-from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 
-from .. import programs
 from ..precision import declares_fp32_products, exact_float32
 from ..sharding import (
     automatic_axes,
@@ -53,7 +50,7 @@ from ..sharding import (
 from . import generation
 from .generation import INHERENT, Choice
 from .row_maps import shard_spec, whole_rows
-from .selection import Kernel, Op, Requirement, forced, select
+from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select
 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -368,16 +365,23 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, b
     return _selected(NORM, case, implementation)
 
 
-def consumes_supplied_total(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
-                            dynamic_epsilon: bool = False) -> bool:
-    """Whether the norm's resolved kernel consumes a GEMM-supplied sum of squares without refusing pins:
-    Rime's launch reading it (`has_total`), its first pass skipped."""
+def supplied_total_refused(implementation: str, x, scale, dtype, fp32_statistics: bool = True, *,
+                           dynamic_epsilon: bool = False) -> Refusal | None:
+    """Why the norm's resolved kernel reads no sum of squares a GEMM supplies, None where Rime's launch reads
+    it (`has_total`), its first pass skipped. A norm named onto a launch that does not take it answers with
+    that refusal, its code and row kept and its norm named: the choice asking is another's
+    (`fused_gemm.StoredLaunch`), and the norm's own call raises its refusal."""
+    unread = Refusal('consumer', "the norm after the projection reads no supplied sum of squares")
     explicit = generation.kernel_named(Choice.RMS_NORM)
     if (implementation if explicit is None else explicit) not in ('auto', RIME_NORM.name):
-        return False
+        return unread
     eps = jax.ShapeDtypeStruct((), jnp.float32) if dynamic_epsilon else None
-    return (rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True, epsilon=eps)
-            == RIME_NORM.name)
+    try:
+        kernel = rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True,
+                            epsilon=eps)
+    except KernelRefused as refused:
+        return dataclasses.replace(refused.first, detail=str(refused))
+    return None if kernel == RIME_NORM.name else unread
 
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
@@ -488,8 +492,7 @@ def _realized(forward, backward) -> Realization:
     reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
     (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
     at the operands' leaves a reverse pass differentiates (`live`), every higher order XLA's of the call's
-    meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
-    (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue)."""
+    meaning. Its value is its primal too, where no derivative is taken."""
     def pulled(saved, operands, cotangents, live):
         leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents), operands,
                                                         strict=True) if operand is not None]
@@ -575,52 +578,15 @@ def _norm(epsilon: float, dtype, offset: bool, after_cast: bool, scale, activati
 class _Stored:
     """A fused norm's meaning (its launch's `Statement.meaning`): `portable` given the weight, its `at`th
     operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
-    its weight partials before rounding); `gated` where a gate is its second operand, `collapsed` where its
-    rows are streams it reads collapsed (`collapsed_rms_norm`). Read as the norm it states by a product's
-    prologue (`norm_stage`), a plain or seam's norm alone."""
+    its weight partials before rounding)."""
     portable: Callable
     norm: _Norm
     at: int
-    gated: bool = False
-    collapsed: bool = False
 
     def __call__(self, *operands):
         weight = operands[self.at]
         stored = None if weight is None else weight.astype(self.norm.stored)
         return self.portable(*operands[:self.at], stored, *operands[self.at + 1:])
-
-
-class NormStage(NamedTuple):
-    """A fused RMS norm's launch as a product's prologue stage (`norm_stage`): its meaning, XLA's arithmetic
-    of the norm, as a closed program over the launch's operands (`program`), the normed rows its `rows`th
-    output (a seam's second, after its stream)."""
-    program: core.Jaxpr
-    rows: int
-
-
-def norm_stage(equation, shape: tuple[int, ...]) -> NormStage | None:
-    """The prologue stage a fused RMS norm's launch is to a product whose rows are `shape` (`[rows, depth]`):
-    `equation` its value's span, declared with its statement (`derivative_kinds.KernelGlue.declared`, a
-    bound launch's), of a plain norm or a seam's (`rms_norm`, `stream_rms_norm`; no gate) whose rows are
-    `shape`'s; its meaning a program a product's prologue splits as a written norm's (`fused_gemm._split`: the
-    rows' statistic in XLA, their scaling on each loaded tile), its derivative the launch's own. None for any
-    other equation."""
-    from dew.nn.derivative_kinds import marked_call_p
-
-    kind = equation.params.get("kind") if equation.primitive is marked_call_p else None
-    if not isinstance(kind, KernelGlue) or kind.declared is None or kind.layout is None:
-        return None
-    layout, meaning = kind.layout, kind.declared.meaning
-    if not isinstance(meaning, _Stored) or meaning.gated or meaning.collapsed or len(shape) != 2:
-        return None
-    rows, given = meaning.at - 1, programs.shape_of(equation.invars[0])
-    # Its rows those of the product's, every axis but the features' read as one (a `[batch, tokens, features]`
-    # stream's normed into a projection's rows).
-    if (len(given) < 2 or (math.prod(given[:-1]), given[-1]) != tuple(shape) or rows >= len(equation.outvars)
-            or programs.shape_of(equation.outvars[rows]) != given):
-        return None
-    operands = [jax.ShapeDtypeStruct(var.aval.shape, var.aval.dtype) for var in equation.invars]
-    return NormStage(jax.make_jaxpr(lambda *arrays: layout(meaning, *arrays))(*operands), rows)
 
 
 def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *,
@@ -689,7 +655,7 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
         return _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_Stored(portable, norm, 2, collapsed=True)),
+                           meaning=_Stored(portable, norm, 2)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, _parted_axes(axes), (streams, pre, scale), (False, False, True), 2, kept=1)
 
@@ -799,8 +765,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
     def projected_meaning(rows, total, weight):
         return portable(rows, None if weight is None else weight.astype(norm.stored))
 
-    meaning = projected_meaning if projected else _Stored(portable, norm, len(operands) - 1,
-                                                         gated=gate is not None)
+    meaning = projected_meaning if projected else _Stored(portable, norm, len(operands) - 1)
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
