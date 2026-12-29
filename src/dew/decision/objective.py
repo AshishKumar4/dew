@@ -671,8 +671,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
 
         scored_model = self._exits(self.model)
 
-        def query(_site, anchor, at, tau):
-            return scored_model.refined(variables, anchor, at, tau, inputs, train=True,
+        def query(_site, anchor, at, tau, store):
+            return scored_model.refined(variables, anchor, at, tau, inputs, train=True, store=store,
                                         rngs=query_rngs(step.key), progress=self.progress(step))
 
         rows = inputs.tokens.shape[0]

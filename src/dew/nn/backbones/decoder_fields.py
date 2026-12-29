@@ -222,17 +222,22 @@ def _plain_between_passes(model: CausalTransformer, name: str) -> bool:
     return any(left <= start and stop <= right for left, right in itertools.pairwise(bounds))
 
 
-def _shared_selection(model: CausalTransformer, kinds: Mapping[str, ResolvedKind]) -> None:
-    """Refuse a loop whose passes share a selection (`Loop.share_selection`) over a block that makes none."""
+def _shared_passes(model: CausalTransformer, kinds: Mapping[str, ResolvedKind]) -> None:
+    """Refuse a loop whose passes share what its block's first pass leaves over a block whose layers leave
+    none of it: a selection (`Loop.share_selection`, `MixerBase.shares_pass_selection`) or the first pass's
+    keys (`Loop.pass_kv_window`, `MixerBase.reads_pass_kv`)."""
     loop, types = model.loop, model.per_layer_types
-    if loop is None or not loop.share_selection:
+    if loop is None:
         return
     block = [kinds[types[index]].mixer or model.layer_mixer for index in range(model.num_layers)
              if loop.repeats(index, model.num_layers)]
-    if not any(mixer.shares_pass_selection for mixer in block):
+    if loop.share_selection and not any(mixer.shares_pass_selection for mixer in block):
         raise ValueError("a loop's passes share the selection of its block's sparse attention "
                          "(Loop.share_selection), and this block holds no layer that chooses its keys "
                          "(QSAAttentionMixer)")
+    if loop.pass_kv_window is not None and not any(mixer.reads_pass_kv for mixer in block):
+        raise ValueError("a loop's later passes read its first pass's keys beside their own "
+                         "(Loop.pass_kv_window), and this block holds no attention layer that reads them")
 
 
 def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKind]):
@@ -282,7 +287,7 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     if model.loop is not None and model.loop.schedule(model.num_layers)[-1][1] > model.num_layers:
         raise ValueError(f"the loop's block {model.loop.schedule(model.num_layers)[-1]} ends past layer "
                          f"{model.num_layers}")
-    _shared_selection(model, kinds)
+    _shared_passes(model, kinds)
     if model.partial_rotary_factor is not None and not 0 < model.partial_rotary_factor <= 1:
         raise ValueError(
             "partial_rotary_factor must be within (0, 1], "
