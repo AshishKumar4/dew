@@ -1578,7 +1578,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), may
         update faster than the fit `priced` reads at fewest (`Priced`): its roofline alone below, a bound its
         gathers, unread until it compiles, only add to; every process alike."""
-        key, measured = (split, self.rung()), self.lowered_here(split)
+        key = (split, self.rung())
+        if key in self.lowered and self.lowered[key].program is None:
+            return True  # A miss whose lowering was let go, crossed: `fits_here` reads its miss again.
+        measured = self.lowered_here(split)
         cost = update_seconds(self.lowered[key], split, priced.target)
         if not all(self.gather(cost is not None and cost < priced.fewest)):
             return False
@@ -1972,14 +1975,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def untried(self, candidates: Sequence[int], jumped: Sequence[Rung], fits: Callable[[int], bool]
                 ) -> int | None:
-        """The split a place the jump asked fits at among the legal splits its walk left untried (`lowered`
-        keeps each split a rung was measured at), coarsest first, the objective left at it; None where none
-        fits: XLA schedules each split anew, so a prediction rules none out, and a jump's walk can pass over a
-        split that fits (a forecast from a finer split's miss)."""
+        """The split a place the jump asked fits at among the legal splits its walk left untried (`probes`
+        hold each split a rung was measured at, a split lowered beside a compile none), coarsest first, the
+        objective left at it; None where none fits: XLA schedules each split anew, so a prediction rules none
+        out, and a jump's walk can pass over a split that fits (a forecast from a finer split's miss)."""
+        measured = {(probe.split, json.dumps(probe.rung, sort_keys=True)) for probe in self.probes}
         for rung in jumped:
             self.at(rung)
             for split in candidates:
-                if (split, self.rung()) not in self.lowered and fits(split):
+                if (split, self.rung()) not in measured and fits(split):
                     return split
         return None
 

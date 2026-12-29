@@ -162,3 +162,30 @@ def test_a_kept_refusal_is_raised_again_only_where_no_room_since_could_reach_wha
     assert past_refusal(kept(1, 2), mesh, None, unplaced=True) is None
     short(copies // 2)
     assert past_refusal(kept(1), mesh, None, unplaced=True) is None
+
+
+def test_a_split_lowered_beside_a_compile_is_untried_and_a_released_miss_is_crossed():
+    """A split lowered beside a compile (`FitSearch.beside_start`) and never compiled is no split measured: a
+    jump's walk of the splits it left (`FitSearch.untried`) asks it, here the only one that fits, where a
+    forecast passed over it. And a miss whose lowering was let go is crossed, not priced
+    (`FitSearch.cheaper`): a climb past it reads it again without a compile, asking the next heavier place."""
+    from types import SimpleNamespace
+
+    from dew.nn.kernels import generation
+    from dew.training.planning import FitSearch
+    from dew.training.repricing import Priced
+
+    trainer = lm(policy="auto")
+    search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
+                       lambda _: None, trainer.objective, trainer.device_mesh, xla_defaults=False,
+                       narrow=True, ns_group=None, base=None, resumed=None)
+    start, tried = search.rung_now(), []
+    search.lowered[2, search.rung()] = SimpleNamespace(program=object())
+    search.lowered[4, search.rung()] = SimpleNamespace(program=None)
+
+    def fits(split: int) -> bool:
+        tried.append(split)
+        return split == 2
+
+    assert search.untried([1, 2, 4], [start], fits) == 2 and tried == [1, 2], tried
+    assert search.cheaper(4, Priced(generation.gpu_target("NVIDIA H100 80GB HBM3"), 1, 0.0))

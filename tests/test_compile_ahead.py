@@ -761,12 +761,13 @@ STEP_TRACED = "/dew/tests/device_step_traced"
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them():
-    """A step split in two over two FSDP devices whose data steps run on the device, its parts made once by a
-    companion program (`prepare`). Lowered for a GPU, the companion states where each part lies and the step
-    takes its part there (row 21056: neither said, so each compiler laid them for itself), by the one lowering
-    that then compiles (row 21092: it was traced and lowered again); compiled here, the two run one after the
-    other."""
+@pytest.mark.parametrize("devices", [2, 1])
+def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them(devices):
+    """A step split in two over two FSDP devices, or on one, whose data steps run on the device, its parts
+    made once by a companion program (`prepare`). Lowered for a GPU, the companion states where each part lies
+    and the step takes its part there (row 21056: neither said, so each compiler laid them for itself), by the
+    one lowering that then compiles (rows 21092, 21157: it was traced and lowered again, over a mesh, then on
+    one device); compiled here, the two run one after the other."""
     from dew.training._candidates import lowered_for
 
     events: list[str] = []
@@ -775,7 +776,8 @@ def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them
         events.append(event)
 
     model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
-    trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+    trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1),
+                      mesh=MeshSpec(fsdp=devices).build(jax.devices()[:devices]),
                       key=jax.random.key(0), split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
     trainer.phase_passes.read(((_NoopDeviceStep(),),))
     batch, state = {"text": np.ones((4, 8), np.int32)}, trainer.place()[0]
