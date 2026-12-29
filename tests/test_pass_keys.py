@@ -570,6 +570,7 @@ def test_a_later_pass_over_forks_on_rows_and_sequences_of_h100s_keeps_its_rows_a
     from kernel_compile import compiling_for
     from sharded import MOVES, collective_axes
 
+    from dew._devices import cuda_lowering
     from dew.layout import Forks
     from dew.nn.kernels.generation import compile_only_gpus
 
@@ -597,7 +598,8 @@ def test_a_later_pass_over_forks_on_rows_and_sequences_of_h100s_keeps_its_rows_a
                  typed((ROWS, LENGTH, FEATURES), jnp.bfloat16, tokens))
     with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="xla", rms_norm="xla"), \
             generation.routes() as routes:
-        compiled = jax.jit(pulled).trace(*arguments).lower().compile()
+        # Lowered for CUDA by name: a host without a GPU picks no platform for a mesh of several of them.
+        compiled = jax.jit(pulled).trace(*arguments).lower(lowering_platforms=(cuda_lowering(),)).compile()
     attended = [route for route in routes if route.choice == generation.Choice.ATTENTION]
     assert attended and all(route.kernel == route.preferred for route in attended), attended
     moved = {(kind, axes) for kind, axes in collective_axes(compiled, mesh)
