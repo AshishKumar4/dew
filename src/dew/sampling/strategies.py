@@ -1640,7 +1640,7 @@ class Block(NamedTuple):
     `StepState` they leave, its `plan.block + 1` slots of tokens per row with both log probabilities
     each records, the slots each row keeps, which rows ended so far, which a criterion finished in
     this block, and how many candidates each row was `offered` and how many it `matched`, its first among
-    both, none for a row that drew no block (`Survival`)."""
+    both, none for a row that drew no block, and whether it took a `bonus` past them (`Survival`)."""
 
     state: DecoderState
     step: StepState
@@ -1654,7 +1654,8 @@ class Block(NamedTuple):
     """Each slot's target's likeliest tokens where its chain records them (`_emission`)."""
     offered: jax.Array | None = None
     matched: jax.Array | None = None
-    """Both None for a tree's block, whose candidates at a place are several."""
+    bonus: jax.Array | None = None
+    """All three None for a tree's block, whose candidates at a place are several."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1663,9 +1664,9 @@ class Survival:
     place of a block, `[plan.block]`, how many were `offered` a candidate there, how many `tested` it
     against the target, `kept` it and `rejected` it. The first place holds the target's own token, kept
     untested; a place after a rejected one is offered and never tested, and `kept / tested` is a place's
-    acceptance given the places before it. `bonus` counts the blocks that kept every candidate they were
-    offered, whose last token the target drew after them all, and `emitted` the tokens the rows took, fewer
-    than the kept ones where a budget or a criterion ended a row within its block."""
+    acceptance given the places before it. `bonus` counts the blocks whose row took a token the target drew
+    after every candidate it was offered, which one a budget or a criterion ended among them did not, and
+    `emitted` the tokens the rows took, fewer than the kept ones where a row ended so."""
 
     blocks: int
     offered: np.ndarray
@@ -1678,19 +1679,20 @@ class Survival:
     @classmethod
     def none(cls, block: int) -> Survival:
         """Of no blocks yet, each at most `block` wide."""
-        return cls.of(block, np.zeros(0, np.int32), np.zeros(0, np.int32), 0)
+        return cls.of(block, np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros(0, bool), 0)
 
     @classmethod
-    def of(cls, block: int, offered: np.ndarray, matched: np.ndarray, emitted: int) -> Survival:
-        """Of blocks at most `block` wide, by each one's `offered` and `matched` counts (`Block`), zero where
-        no block was drawn."""
+    def of(cls, block: int, offered: np.ndarray, matched: np.ndarray, bonus: np.ndarray, emitted: int
+           ) -> Survival:
+        """Of blocks at most `block` wide, by each one's `offered` and `matched` counts and `bonus` (`Block`),
+        zero where no block was drawn."""
         offered, matched = np.ravel(offered), np.ravel(matched)
         places = np.arange(block)
         reached = np.sum(offered[:, None] > places, axis=0)
         kept = np.sum(matched[:, None] > places, axis=0)
         rejected = np.bincount(matched[matched < offered], minlength=block)
         return cls(int(kept[0]), reached, np.where(places > 0, kept + rejected, 0), kept, rejected,
-                   int(np.sum((matched > 0) & (matched == offered))), emitted)
+                   int(np.sum(bonus)), emitted)
 
     def __add__(self, other: Survival) -> Survival:
         return Survival(*(getattr(self, field.name) + getattr(other, field.name)
@@ -1790,7 +1792,8 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
         acceptance=None if state.acceptance is None else _learned(state.acceptance, plan, matched, offered,
                                                                   active))
     return Block(following, walked, emitted, recorded.behavior, recorded.raw, keep, terminated, stopped, head,
-                 *(jnp.where(active, places, 0) for places in (offered, matched)))
+                 *(jnp.where(active, places, 0) for places in (offered, matched)),
+                 active & emitted_last & (matched == offered))
 
 
 def _committed_state(ops: DecodeOps, state: DecoderState, after: DecoderState,

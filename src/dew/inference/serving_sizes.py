@@ -172,6 +172,14 @@ class Padding:
         return Reading(drawing, fed, tuple(sorted(least.items())),
                        min(drawing, *least.values()) if apart else 0.0)
 
+    def unfed(self, tokens: int, iterations: int, *, apart: bool) -> float:
+        """The share of a step's seconds that its `tokens` of prompts take past what its rows draw
+        (`reading`): all that a step of the prompts alone spends (`StepSizes.alone`), which runs in its
+        place where no row draws."""
+        reading = self.reading(tokens, iterations, apart)
+        past = reading.past(tokens)
+        return past / (reading.drawing + past)
+
     def completed(self, iteration: int, slots: int, requests: Iterable[tuple[int, int, int, int]],
                   occupied: dict[int, int]) -> None:
         """Count iterations where all rows keep drawing as well as those where a request ends."""
@@ -391,6 +399,14 @@ class StepSizes:
         devices: not mixed into theirs (`Dense.mixed`), nor on a mesh of their own (`apart`)."""
         return not (self.rows.placement.mixed or self.apart)
 
+    @property
+    def by_width(self) -> bool:
+        """Whether a step takes the waiting prompts of one padded width together (`bucketed`): where they
+        prefill in a forward of their own (`two_forwards`) and the step takes as few as lose them least
+        (`spreads`). A server told its admission fills each step with as many as wait, whatever their
+        widths."""
+        return self.two_forwards and self.spreads
+
     def alone(self, *, drawing: bool, final: bool) -> bool:
         """Whether a step whose pieces end a prompt (`final`) or end none runs their forward and feeds no row
         (`Dense.alone`), beside rows that are `drawing` or none: beside none a step that drafts and verifies
@@ -564,24 +580,25 @@ class StepSizes:
         its own width, as beside it each of these would be padded to it, and with it each that reads a page
         it is to write (`NextPiece.after`): however few of these a step takes, a page's writer is before its
         reader."""
-        def width(piece: NextPiece) -> int:
-            return self.piece([(piece.start, piece.end, piece.most)]).width
-
+        widths = {group: [self.piece([(piece.start, piece.end, piece.most)]).width for piece in rows]
+                  for group, rows in waiting.items()}
         first = min(waiting, key=lambda group: (waiting[group][0].seat, group))
-        oldest = waiting[first][0]
-        step = width(oldest)
+        fields, step = waiting[first][0].fields, widths[first][0]
         taken: dict[int, list[NextPiece]] = {}
         alike: dict[int, int] = {}
         for group, rows in waiting.items():
-            fits = [piece for piece in rows if piece.fields == oldest.fields and width(piece) <= step]
-            held: list[NextPiece] = []
+            fits = [(width, piece) for width, piece in zip(widths[group], rows, strict=True)
+                    if piece.fields == fields and width <= step]
+            held: list[tuple[int, NextPiece]] = []
+            seats: set[int] = set()
             # Oldest first within each, as `sorted` keeps what it finds equal in order.
-            for piece in sorted(fits, key=lambda piece: width(piece) < step):
-                if {*piece.after} <= {before.seat for before in held}:
-                    held.append(piece)
+            for width, piece in sorted(fits, key=lambda fit: fit[0] < step):
+                if seats.issuperset(piece.after):
+                    held.append((width, piece))
+                    seats.add(piece.seat)
             if held:
-                taken[group] = held
-                alike[group] = sum(width(piece) == step for piece in held)
+                taken[group] = [piece for _, piece in held]
+                alike[group] = sum(width == step for width, _ in held)
         return taken, alike
 
     def waiting(self, pieces: Sequence[NextPiece], lost: Callable[[int, int], float] | None, *,
