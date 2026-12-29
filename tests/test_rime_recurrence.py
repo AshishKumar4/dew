@@ -989,9 +989,8 @@ def test_the_portable_wkv4_walk_scans_each_devices_own_rows():
     """RWKV4 on its portable route over values an Explicit `parts` axis splits by rows: the walk's operands
     are placed once, at the channel walk's boundary (`rwkv4._walked`), and the recurrence scans each device's
     own rows (row 21146: the meaning placed its operands again and scanned every row)."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-
     from jax.core import ShapedArray
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.rwkv4 import wkv4
