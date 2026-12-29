@@ -1512,13 +1512,16 @@ def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.usefixtures("unshared")
-def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devices_hold():
-    """A server prefilling on a mesh of its own: every program it compiles as it opens (its decoding step,
-    `resident_formats`) traces within the steps' room it sized (`Programs.fitted`, `dew._cache.WORKSPACE`),
-    never the unbounded room of before it knew it, and its prefills within their own mesh's
-    (`PrefillMesh.workspace`): what that mesh's devices hold less its copy of the weights, more than the
-    decoding mesh's, whose devices hold the rows' state beside them. Each request draws what it draws
-    alone."""
+@pytest.mark.parametrize("apart", [True, False], ids=["on devices of its own", "on the decoding device"])
+def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devices_hold(apart):
+    """A server prefilling on a mesh of its own, on GPUs of a gigabyte (`stand_in_gpus`): every program it
+    compiles as it opens (its decoding step, `resident_formats`), from its first within the steps' room it
+    sized on (`Programs.fitted`, `dew._cache.WORKSPACE`), traces within it, never the unbounded room of
+    before it knew it, and its prefills within their own mesh's (`PrefillMesh.workspace`): what each of that
+    mesh's devices holds less what of the server lies on it (`steps_room`), more than the decoding mesh's
+    on a device of its own, which holds its copy of the weights alone, and the decoding mesh's own on the
+    decoding device, which holds the weights, both copies, and the rows' cache. Each request draws what it
+    draws alone."""
     rooms: list = []
 
     def heard(event: str, seconds: float, **named: object) -> None:
@@ -1528,10 +1531,11 @@ def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devi
     lone, requests = task(GREEDY, capacity=128), [("1" * 40, 4)]
     jax.monitoring.register_event_duration_secs_listener(heard)
     try:
-        server = Server.from_task(lone, slots=2, capacity=128,
-                                  prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
-        opened = list(rooms)
-        assert_drawn_alone(served(server, requests), lone, requests)
+        with stand_in_gpus(jax.devices()[:2], 1 << 30, share=1.0):
+            server = Server.from_task(lone, slots=2, capacity=128, prefill_mesh=MeshSpec().build(
+                jax.devices()[1:2] if apart else jax.devices()[:1]))
+            opened = list(rooms)
+            assert_drawn_alone(served(server, requests), lone, requests)
     finally:
         jax.monitoring.unregister_event_duration_listener(heard)
     programs = server.programs
@@ -1539,7 +1543,8 @@ def test_a_servers_steps_and_its_prefills_compile_within_the_room_their_own_devi
     # Every program it compiles from its first within the steps' room on (its opening steps), within it.
     assert programs.workspace in opened and None not in opened[opened.index(programs.workspace):], opened
     assert programs.apart.workspace in rooms[len(opened):]
-    assert programs.apart.workspace > programs.workspace
+    assert (programs.apart.workspace > programs.workspace) if apart else (
+        programs.apart.workspace == programs.workspace)
 
 
 @pytest.mark.mesh(devices=2)

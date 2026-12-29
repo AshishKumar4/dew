@@ -649,16 +649,22 @@ def _cheapest_width(widths: Sequence[int], total: int, priced: Callable[[int], M
     table, each pass of a width `priced` as its routes trace it (`launches.mixed_seconds`), a width whose
     launches Rime's planner declines passed over. A pass whose launches or work state no price at one width
     states none at another (Rime's planner prices no scores or top-k launch yet), so none is priced past
-    it; the widest where none is priced (fewer passes, each a launch and a merge reading the winners
-    again)."""
+    it; where none is priced, the widest the planner takes (fewer passes, each a launch and a merge reading
+    the winners again), and the widest of all where it declines every one, whose trace states why."""
     known: dict[int, float] = {}
+    taken: int | None = None
     for width in widths:
         found = priced(width)
+        if found.declined is not None:
+            continue
+        taken = width if taken is None else taken
         if found.seconds is not None:
             known[width] = found.seconds * -(-total // width)
-        elif found.declined is None and width < total:
+        elif width < total:
             break
-    return min(known, key=lambda width: (known[width], -width)) if known else widths[0]
+    if known:
+        return min(known, key=lambda width: (known[width], -width))
+    return widths[0] if taken is None else taken
 
 
 def _live_windows(place, ratio: int) -> jax.Array:

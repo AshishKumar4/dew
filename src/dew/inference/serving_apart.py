@@ -59,8 +59,9 @@ class PrefillMesh:
         self.program = Dispatched(apart_program(), varying=Dispatched.APART)
         self.variables = self.copied(variables)
         self.workspace: int | None = None
-        """The bytes its devices hold for a prefill's temporaries beside its copy of the weights, the least of
-        every process's (`Programs.fitted`, `steps_room`), which every prefill traces under (`running`,
+        """The bytes its devices hold for a prefill's temporaries beside what the server keeps on them (its
+        copy of the weights, and the decoding mesh's arrays on a device the meshes share), the least of every
+        process's (`Programs.fitted`, `steps_room`), which every prefill traces under (`running`,
         `dew._cache.WORKSPACE`): its devices' own, which may be smaller GPUs than the decoding mesh's; None
         before the server sizes it."""
         self._narrow: dict[tuple[int, int], tuple] = {}

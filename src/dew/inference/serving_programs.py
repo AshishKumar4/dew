@@ -345,7 +345,7 @@ class Programs:
         of 2,048 slots (row 20303). Its steps' room (`workspace`) is what its devices hold as stated less
         `weights`, the drafts' tables and all the state at the pool's pages (`steps_room`), the least of every
         process's; a mesh its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less
-        its copy of the weights."""
+        what of all those and its copy of the weights lies on them."""
         # The tables the drafts read held first, within one agreement (a process that fails to make them
         # stops every process there), so the room the pool is sized by is what they leave; no round where
         # the policy drafts by none.
@@ -382,15 +382,17 @@ class Programs:
                 model = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=pages))
                 shapes = self.shapes(model, weights)
                 placed = placed_of(shapes)
-        # Its steps' room: the stated capacity less its weights, the drafts' tables and all its state, the
-        # pool at the pages every process holds among it.
+        # Its steps' room, and a prefill mesh's: what each device holds less all the server keeps on it, its
+        # weights, the drafts' tables, its state with the pool at the pages every process holds among it and a
+        # prefill mesh's copy of the weights, however its meshes share devices.
+        apart = self.apart
+        resident = (weights, self.tables, placed, kept, None if apart is None else apart.variables)
         _, said = self.agreed("a server's steps' room", lambda: steps_room(
-            devices, capacity=capacity, state=(weights, self.tables, placed, kept)), int)
+            devices, capacity=capacity, state=resident), int)
         self.workspace = min(said)
-        if (apart := self.apart) is not None:
-            # A mesh its prompts prefill on holds its copy of the weights alone between its calls: its room.
+        if apart is not None:
             _, said = self.agreed("a server's prefill room", lambda: steps_room(
-                list(apart.whole.addressable_devices), capacity=capacity, state=apart.variables), int)
+                list(apart.whole.addressable_devices), capacity=capacity, state=resident), int)
             apart.workspace = min(said)
         return model, shapes
 

@@ -1134,13 +1134,14 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(wi
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
-def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_past_an_unpriced_one(priced):
+@pytest.mark.parametrize("way", ["priced", "unpriced", "declined at its widest"])
+def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_past_an_unpriced_one(way):
     """A chunked ranking over 384 windows within room for passes of 200 (`qsa._cheapest_width` of the widths
     `qsa._pass_widths` admits): where each pass is priced (here a launch and a scores tile apiece), two
     passes of 192, whole tiles of the scores launch (`qsa.RANK_TILE`), for less than two of the room's own
     200, though narrower; where a pass's price is none (Rime's planner prices no scores launch yet), no other
-    width is priced past the first, and the room's widest runs."""
+    width is priced past the first, and the room's widest runs; and where the planner declines that widest
+    and takes the next unpriced, the next, never the width it declined."""
     from dew.nn import qsa
     from dew.nn.kernels import launches
 
@@ -1148,11 +1149,13 @@ def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_
 
     def pass_priced(width: int) -> launches.Mixed:
         asked.append(width)
-        return launches.Mixed(0.5 + -(-width // qsa.RANK_TILE) if priced else None)
+        if way == "declined at its widest" and width == 200:
+            return launches.Mixed(None, "a pass of 200 declined")
+        return launches.Mixed(0.5 + -(-width // qsa.RANK_TILE) if way == "priced" else None)
 
-    widths = qsa._pass_widths(384, 200)
-    assert (qsa._cheapest_width(widths, 384, pass_priced), asked) == (
-        (192, [200, 192, 128, 64]) if priced else (200, [200]))
+    chosen = qsa._cheapest_width(qsa._pass_widths(384, 200), 384, pass_priced)
+    assert (chosen, asked) == {"priced": (192, [200, 192, 128, 64]), "unpriced": (200, [200]),
+                               "declined at its widest": (192, [200, 192])}[way]
 
 
 @pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])
