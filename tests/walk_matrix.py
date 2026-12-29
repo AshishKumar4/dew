@@ -148,7 +148,7 @@ def _diagonal_draw(seed: int, length: int, dtype, packed: bool):
     return x.astype(dtype), g.astype(np.float32), state.astype(np.float32), starts, cotangents
 
 
-def _wkv4_draw(seed: int, length: int, dtype, packed: bool):
+def wkv4_draw(seed: int, length: int, dtype, packed: bool):
     """RWKV4's operands: a channel's decay and bonus, keys spread over a few units (the running maximum's
     range) and values in `dtype`, fla's carry entering (`rwkv4.wkv4` reads its eps as a key of no age) whose
     denominator is positive and numerator its values' mean's scale, fp32, the documents (`_starts`) and the
@@ -176,9 +176,9 @@ def _step(choice: str, kernel: str):
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s rows by seed (`_diagonal_draw`, `_wkv4_draw`)."""
+    """A draw of `case`'s rows by seed (`_diagonal_draw`, `wkv4_draw`)."""
     dtype, packed = jnp.dtype(case["dtype"]), case["documents"] == "packed"
-    draw = _diagonal_draw if case["op"] == "diagonal_scan" else _wkv4_draw
+    draw = _diagonal_draw if case["op"] == "diagonal_scan" else wkv4_draw
     return lambda seed: draw(seed, LENGTH, dtype, packed)
 
 
