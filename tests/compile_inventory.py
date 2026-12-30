@@ -4,17 +4,19 @@ plans for a GPU generation a pin changes, beside the train, which runs every tes
 
     python tests/compile_inventory.py [PATH ...]   every test of `tests`, or of each PATH, CI's selection
 
-A test compiles for a GPU target where its code, that of the tests' own functions, classes and tables it
-names, however deep, or one of its parameters puts a GPU target in force (`generation.assumed`,
-`compile_only_gpus`, `gpu_mesh`) or names one of the roster's (`targets.TARGETS`, a target or a generation,
-SKU or alias of it): a test whose generations a table derives from the roster (`test_declared_cells_memory`'s
-`FAMILIES`) is one, as one naming its H100 in a helper. Fails, listing nothing, where a file fails to
-collect, so a broken import never reads as a shorter list."""
+A test compiles for a GPU target where its code, that of the tests' own functions, classes, tables and the
+fixtures it names, however deep, or one of its parameters puts a GPU target in force (`generation.assumed`,
+`compile_only_gpus`, `gpu_mesh`) or names one of the roster's (`targets.TARGETS`, a target, or a generation,
+SKU, alias or CUDA architecture of one, alone or as a word of a string): a test whose generations a table
+derives from the roster (`test_declared_cells_memory`'s `FAMILIES`) is one, as one naming its H100 in a
+helper or a fixture, or its `sm_90a` to a planner. Fails, listing nothing, where a file fails to collect,
+so a broken import never reads as a shorter list."""
 
 import contextlib
 import dataclasses
 import functools
 import inspect
+import re
 import sys
 import types
 from collections.abc import Iterator
@@ -31,7 +33,12 @@ def _entries() -> tuple[frozenset[int], frozenset[str]]:
     from dew.nn.kernels import generation, targets
 
     every = [*targets.TARGETS.values(), *targets.SKU_TARGETS.values()]
-    names = {*targets.TARGETS, *(sku for sku, _ in targets.SKU_TARGETS),
+    # Each generation's CUDA architecture as Rime's planner names it (`rows_dispatch.target_sm`: `sm_90a`),
+    # and without its suffix (`sm_80`).
+    architectures = {f"sm_{major}{minor}{suffix}" for major, minor in filter(None, map(targets.capability,
+                                                                                         targets.TARGETS))
+                     for suffix in ("", "a")}
+    names = {*targets.TARGETS, *(sku for sku, _ in targets.SKU_TARGETS), *architectures,
              *(name for each in every for name in (each.generation, each.device_kind, *each.aliases))}
     held = (generation.assumed, generation.compile_only_gpus, generation.gpu_mesh, targets.TARGETS,
             targets.SKU_TARGETS)
@@ -105,6 +112,31 @@ def _parts(value) -> Iterator:
         yield wrapped
 
 
+def _requested(test) -> Iterator:
+    """The fixtures `test` names, as its module or the tests' conftest defines them, and theirs in turn: its
+    own arguments', never an autouse fixture's, which every test takes."""
+    requesting, read = [inspect.unwrap(test)], set()
+    while requesting:
+        function = requesting.pop()
+        if not isinstance(function, types.FunctionType) or function in read:
+            continue
+        read.add(function)
+        # The test's module's and the tests' conftest's, where one is collected.
+        scopes = (function.__globals__, *(vars(each) for each in (sys.modules.get("conftest"),) if each))
+        for name in inspect.signature(function).parameters:
+            for scope in scopes:
+                if name in scope:
+                    yield scope[name]
+                    requesting.append(inspect.unwrap(scope[name]))
+                    break
+
+
+def _named_in(value: str, names: frozenset[str]) -> bool:
+    """Whether `value` is one of the roster's `names` or holds one as a word (a program's source a test runs
+    in a fresh process, a target a planner is asked of)."""
+    return value in names or not names.isdisjoint(re.findall(r"\w+", value))
+
+
 def compiles(test, params: dict) -> bool:
     """Whether `test` (a test's function) with `params` puts a GPU target in force or names one."""
     from dew.nn.kernels.targets import GpuTarget
@@ -113,13 +145,14 @@ def compiles(test, params: dict) -> bool:
     # A decorated test past its decorators' wrappers (functools.wraps', Hypothesis' `given`, whose closure
     # holds it).
     wrapper = _held(getattr(test, "__closure__", None) or ())
-    pending, read = [inspect.unwrap(test), *wrapper, *params.values()], set()
+    pending, read = [inspect.unwrap(test), *wrapper, *_requested(test), *params.values()], set()
     while pending:
         value = pending.pop()
         if id(value) in read:
             continue
         read.add(id(value))
-        if id(value) in held or isinstance(value, GpuTarget) or (isinstance(value, str) and value in names):
+        named = isinstance(value, str) and _named_in(value, names)
+        if named or id(value) in held or isinstance(value, GpuTarget):
             return True
         pending.extend(_parts(value))
     return False
