@@ -6,7 +6,7 @@ import collections
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -322,7 +322,7 @@ def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) ->
     return False
 
 
-def relays(held: Accumulation | None, pending: Accumulation) -> bool:
+def relays(held: Accumulation | None, pending: Accumulation) -> TypeGuard[Accumulation]:
     """Whether a state's window (`held`) replays the batches of a step compiled for `pending` but sums its
     gradient laid out otherwise, so the step reads it once its sums are laid out as its own where it holds
     microbatches (`dew.training._windows.window_for`; row 21391: two layouts at one split, one stacking its

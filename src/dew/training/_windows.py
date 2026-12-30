@@ -135,24 +135,24 @@ def relaid(window: Accumulation, params: Variables, pending: Accumulation,
     beside its copy's (`with_partials`). Exact: the sums are the same, laid out otherwise, and every other
     leaf is as the window holds it."""
     held, wanted = stacked_in(window.gradient, params), handed_in(placement.compute)
-    placed, laid = placement.variables["params"], placement.window.gradient
+    placed, laid = placement.variables["params"], placement.window
     paths = frozenset(() if wanted is None else wanted.paths)
 
-    def summed(gradient: Variables) -> Variables:
-        own = gradient if held is None else folded_partials(gradient, held, placed)
-        if wanted is None:
-            return own
-        stacks = jax.tree_util.tree_map_with_path(
-            lambda path, leaf: jnp.zeros(leaf.shape, leaf.dtype) if dict_keys(path) in paths else None,
-            pending.gradient)
-        return with_partials(own, stacks, wanted, placed)
+    def summed(window: Accumulation) -> Accumulation:
+        own = window.gradient if held is None else folded_partials(window.gradient, held, placed)
+        if wanted is not None:
+            stacks = jax.tree_util.tree_map_with_path(
+                lambda path, leaf: jnp.zeros(leaf.shape, leaf.dtype) if dict_keys(path) in paths else None,
+                pending.gradient)
+            own = with_partials(own, stacks, wanted, placed)
+        return dataclasses.replace(window, gradient=own)
 
-    given = tuple((leaf.shape, leaf.dtype, leaf.sharding) for leaf in jax.tree.leaves(window.gradient))
-    key = ("relaid", held, wanted, jax.tree.structure(window.gradient), given, jax.tree.structure(laid),
+    given = tuple((leaf.shape, leaf.dtype, leaf.sharding) for leaf in jax.tree.leaves(window))
+    key = ("relaid", held, wanted, jax.tree.structure(window), given, jax.tree.structure(laid),
            tuple(jax.tree.leaves(laid)))
     program = holding(_WINDOWS, key, lambda: owned_program(summed, out_shardings=laid), held=32)
     with jax.set_mesh(next(sharding.mesh for sharding in jax.tree.leaves(laid))):
-        return window.replace(gradient=program(window.gradient))
+        return program(window)
 
 
 def window_for(current: TrainState, pending: Accumulation, placement: Placement[TrainState],

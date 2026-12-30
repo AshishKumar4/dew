@@ -49,7 +49,7 @@ A TPU fuses the cast into the matmul, so the copy there only adds writes.
 """
 
 import math
-from typing import NamedTuple, Self
+from typing import NamedTuple, Self, cast
 
 import jax
 import jax.numpy as jnp
@@ -236,7 +236,8 @@ def _handed_over(paths: tuple[tuple[str, ...], ...], sharding: jax.sharding.Name
     """`paths`' copies stacked as `sharding`, a stack's, lies: over its leading dimension's axes."""
     parts = spec_partitions(sharding.spec)
     lead = parts[0] if parts else None
-    return HandedCopies(paths, (lead,) if isinstance(lead, str) else tuple(lead or ()), sharding.mesh)
+    return HandedCopies(paths, (lead,) if isinstance(lead, str) else tuple(lead or ()),
+                        cast(jax.sharding.Mesh, sharding.mesh))
 
 
 def stacked_in(gradient: Variables | None, params: Variables) -> HandedCopies | None:
