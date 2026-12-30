@@ -85,7 +85,7 @@ from .precision import (
     rms_statistics,
     widened,
 )
-from .sharding import RESIDUAL, sums_first
+from .sharding import RESIDUAL, residual_axes, sums_first
 
 __all__ = ["HyperConnections"]
 
@@ -246,15 +246,26 @@ def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
     return portable(logits)
 
 
-def mix_streams(post, comb, output, streams):
+@sums_first
+def mix_streams(post, comb, output, streams, *, axes=None):
     """Write the sublayer's output into every stream over the mixed residual.
 
     Stream k becomes `post[k] output + sum_j comb[j, k] streams[j]`
-    (modeling_glm5_next.py:1316-1318).
+    (modeling_glm5_next.py:1316-1318): Rime's fused `rime.mhc_stream_mix` launch on a GPU where selected
+    (`norm_swiglu.STREAM_MIX`, accumulating in fp32 with one final cast to `streams.dtype` and fp32
+    intermediate gradients in backward), XLA's portable arithmetic otherwise.
     """
-    dtype = streams.dtype
-    mixed = float32_einsum('bsjk,bsjd->bskd', comb.astype(dtype), streams)
-    return post.astype(dtype)[..., None] * output[..., None, :] + mixed
+    from .kernels import norm_swiglu
+
+    def portable(streams, comb, post, output):
+        dtype = streams.dtype
+        mixed = float32_einsum('...jk,...jd->...kd', comb.astype(dtype), streams)
+        return post.astype(dtype)[..., None] * output[..., None, :] + mixed
+
+    read_axes = residual_axes(output) if axes is None else axes
+    if norm_swiglu.stream_mix_kernel('auto', streams, comb, post, output, axes=read_axes) == 'rime':
+        return norm_swiglu.mhc_stream_mix(streams, comb, post, output, portable, axes=read_axes)
+    return portable(streams, comb, post, output)
 
 
 class HyperConnection(nn.Module):
