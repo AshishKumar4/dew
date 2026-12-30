@@ -1,8 +1,8 @@
 """Python seam for Rime's native Rust algebra engine (`rime-algebra`).
 
 Provides:
-- Hash-consed immutable DAG nodes (`Term`, `Token`, `Affine`, `Chunk`) with O(1) identity
-  equality and hashing and zero diamond blowup.
+- Hash-consed immutable DAG nodes (`Term`) with O(1) identity equality and hashing and zero diamond
+  blowup.
 - Iterative O(V+E) postorder typed DAG and fact builder (`TypedJobBuilder`) emitting closed
   `(CtorId, FuncId, RelId)` tags with zero s-expression formatting.
 - Iterative O(V+E) postorder decoder (`decode_checked_dag`) turning validated Rust `CheckedDag`
@@ -112,16 +112,6 @@ def _schema() -> _Schema:
     )
 
 
-def func_id(name: str) -> int:
-    """Returns the closed `FuncId` byte tag for `name` directly from `rime_algebra::schema`."""
-    return _schema().funcs[name]
-
-
-def rel_id(name: str) -> int:
-    """Returns the closed `RelId` byte tag for `name` directly from `rime_algebra::schema`."""
-    return _schema().rels[name]
-
-
 _BOUND_CTORS: dict[object, str] = {}
 """Native Rust schema op name directly bound to each Python constructor function."""
 
@@ -159,7 +149,7 @@ def _arg_key(arg: NodeArg) -> tuple | AlgebraNode:
 
 
 class AlgebraNode:
-    """Hash-consed immutable DAG node for `Term`, `Token`, `Affine`, and `Chunk`.
+    """Hash-consed immutable DAG node of a native sort (`Term`).
 
     Structurally equal nodes share one Python object via `_INTERN`, so equality is `is` and
     hashing is an O(1) cached integer read without recursive traversal. Every node
@@ -294,325 +284,6 @@ class Term(AlgebraNode):
     def dot(self, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
         return Term, (self, other, params)
 
-    @classmethod
-    @_ctor("TermState")
-    def state(cls, index: int, side: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (index, side)
-
-    @_ctor("TermHeld")
-    def held(self, side: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (self, side)
-
-    @_ctor("TermStepped")
-    def stepped(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (self,)
-
-    @_ctor("TermMerged")
-    def merged(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (self,)
-
-    @_ctor("TermFinished")
-    def finished(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (self,)
-
-
-class Token(AlgebraNode):
-    """Native DAG representation of `linear_scan.Token`."""
-
-    __slots__ = ()
-
-    @classmethod
-    @_ctor("TokenState")
-    def state(cls) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, ()
-
-    @classmethod
-    @_ctor("TokenSecond")
-    def second(cls) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, ()
-
-    @classmethod
-    @_ctor("TokenPair")
-    def pair(cls, first: Token, second: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (first, second)
-
-    @classmethod
-    @_ctor("TokenValue")
-    def value(cls, index: int) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (int(index),)
-
-    @classmethod
-    @_ctor("TokenLiteral")
-    def literal(cls, value: float) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (float(value),)
-
-    @classmethod
-    @_ctor("TokenZero")
-    def zero(cls) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, ()
-
-    @classmethod
-    @_ctor("TokenScalar")
-    def scalar(cls, value: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (value,)
-
-    @classmethod
-    @_ctor("TokenColumn")
-    def column(cls, vector: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (vector,)
-
-    @classmethod
-    @_ctor("TokenRow")
-    def row(cls, vector: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (vector,)
-
-    @_ctor("TokenTimes")
-    def times(self, other: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return Token, (self, other)
-
-    @_ctor("TokenPlus")
-    def plus(self, other: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return Token, (self, other)
-
-    @classmethod
-    @_ctor("TokenRead")
-    def read(cls, vector: Token, matrix: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (vector, matrix)
-
-    @classmethod
-    @_ctor("TokenApplied")
-    def applied(cls, matrix: Token, vector: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (matrix, vector)
-
-    @classmethod
-    @_ctor("TokenExp")
-    def exp(cls, value: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (value,)
-
-    @classmethod
-    @_ctor("TokenExp2")
-    def exp2(cls, value: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
-        return cls, (value,)
-
-
-class Affine(AlgebraNode):
-    """Native DAG representation of `linear_scan.Affine`."""
-
-    __slots__ = ()
-
-    @classmethod
-    @_ctor("AffineDecayed")
-    def decayed(
-        cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token
-    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (int(base2), int(per_key), exponent, left, right)
-
-    @classmethod
-    @_ctor("AffineDecayedAcross")
-    def decayed_across(
-        cls, base2: int, per_key: int, exponent: Token, across: Token, left: Token, right: Token
-    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (int(base2), int(per_key), exponent, across, left, right)
-
-    @classmethod
-    @_ctor("AffineCorrected")
-    def corrected(
-        cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token, correction: Token
-    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (int(base2), int(per_key), exponent, left, right, correction)
-
-    @classmethod
-    @_ctor("AffineErasedBefore")
-    def erased_before(
-        cls,
-        base2: int,
-        per_key: int,
-        exponent: Token,
-        erase: Token,
-        correction: Token,
-        left: Token,
-        right: Token,
-    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (int(base2), int(per_key), exponent, erase, correction, left, right)
-
-    @classmethod
-    @_ctor("AffineCorrectedBefore")
-    def corrected_before(
-        cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token, correction: Token
-    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (int(base2), int(per_key), exponent, left, right, correction)
-
-    @classmethod
-    @_ctor("AffineCoupled")
-    def coupled(
-        cls,
-        base2: int,
-        first: Token,
-        lam: Token,
-        second: Token,
-        left: Token,
-        right: Token,
-        correction: Token,
-    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (int(base2), first, lam, second, left, right, correction)
-
-    @classmethod
-    @_ctor("AffineReadout")
-    def readout(cls, reader: Token, free: Token) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (reader, free)
-
-    @classmethod
-    @_ctor("AffineApplied")
-    def applied(cls, reader: Token, free: Token) -> tuple[type[Affine], tuple[NodeArg, ...]]:
-        return cls, (reader, free)
-
-
-class Chunk(AlgebraNode):
-    """Native DAG representation of `linear_scan.Chunk`."""
-
-    __slots__ = ()
-
-    @classmethod
-    @_ctor("ChunkToken")
-    def token(cls, name: str) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (str(name),)
-
-    @classmethod
-    @_ctor("ChunkEntering")
-    def entering(cls) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, ()
-
-    @classmethod
-    @_ctor("ChunkPrefix")
-    def prefix(cls) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, ()
-
-    @classmethod
-    @_ctor("ChunkDecay")
-    def decay(cls, part: str, prefix: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (str(part), prefix)
-
-    @classmethod
-    @_ctor("ChunkAcrossPrefix")
-    def across_prefix(cls) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, ()
-
-    @classmethod
-    @_ctor("ChunkAcross")
-    def across(cls, part: str, prefix: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (str(part), prefix)
-
-    @classmethod
-    @_ctor("ChunkLoop")
-    def loop(cls, values: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (values,)
-
-    @classmethod
-    @_ctor("ChunkPlain")
-    def plain(cls, values: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (values,)
-
-    @classmethod
-    @_ctor("ChunkPair")
-    def pair(cls, outputs: Chunk, state: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (outputs, state)
-
-    @_ctor("ChunkOutputs")
-    def outputs(self) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self,)
-
-    @_ctor("ChunkState")
-    def state(self) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self,)
-
-    @classmethod
-    @_ctor("ChunkGram")
-    def gram(
-        cls, left: Chunk, right: Chunk, apart: int, between: Chunk
-    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (left, right, int(apart), between)
-
-    @_ctor("ChunkRows")
-    def rows(self, scale: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self, scale)
-
-    @_ctor("ChunkTimes")
-    def times(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self, other)
-
-    @_ctor("ChunkMatmul")
-    def matmul(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self, other)
-
-    @_ctor("ChunkPlus")
-    def plus(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self, other)
-
-    @_ctor("ChunkMinus")
-    def minus(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return Chunk, (self, other)
-
-    @classmethod
-    @_ctor("ChunkSpread")
-    def spread(
-        cls, readers: Chunk, values: Chunk, keys: Chunk, between: Chunk
-    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (readers, values, keys, between)
-
-    @classmethod
-    @_ctor("ChunkWeighed")
-    def weighed(
-        cls, scores: Chunk, values: Chunk, between: Chunk
-    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (scores, values, between)
-
-    @classmethod
-    @_ctor("ChunkColumns")
-    def columns(cls, state: Chunk, whole: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (state, whole)
-
-    @classmethod
-    @_ctor("ChunkApplied")
-    def applied(cls, state: Chunk, readers: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (state, readers)
-
-    @classmethod
-    @_ctor("ChunkDecayed")
-    def decayed(cls, state: Chunk, whole: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (state, whole)
-
-    @classmethod
-    @_ctor("ChunkWritten")
-    def written(
-        cls, keys: Chunk, values: Chunk, to_last: Chunk
-    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (keys, values, to_last)
-
-    @classmethod
-    @_ctor("ChunkSolve")
-    def solve(cls, lower: Chunk, given: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (lower, given)
-
-    @classmethod
-    @_ctor("ChunkDoubled")
-    def doubled(cls, lower: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (lower,)
-
-    @classmethod
-    @_ctor("ChunkSubstituted")
-    def substituted(cls, lower: Chunk, given: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
-        return cls, (lower, given)
-
-
-_SORT_BY_NAME: dict[str, type[AlgebraNode]] = {
-    cls.__name__: cls for cls in (Term, Token, Affine, Chunk)
-}
-_OP_TO_CLS: dict[str, type[AlgebraNode]] = {
-    op: _SORT_BY_NAME[sort]
-    for op, sort in _schema().ctor_sorts.items()
-    if sort in _SORT_BY_NAME
-}
-
 
 def ref_of(constructor: ConstructorRef) -> str:
     """Canonical constructor op tag directly bound on `constructor`."""
@@ -668,7 +339,6 @@ class TypedJobBuilder:
 
     def __init__(self) -> None:
         schema = _schema()
-        self._ctor_ids = schema.ctors
         self._func_ids = schema.funcs
         self._rel_ids = schema.rels
         nt = schema.node_tags
@@ -755,11 +425,6 @@ class TypedJobBuilder:
             return self._intern(self._int_ids, value, self._tag_int, value)
         raise TypeError(f"unsupported typed algebra argument {arg!r} of type {type(arg).__name__}")
 
-    def bind_form_of(self, token: Token) -> int:
-        """Emits the search-only `(form_of token)` Affine root node for scan token recognition."""
-        tok_id = self.bind(token)
-        return self._emit_node((self._tag_ctor, self._ctor_ids["form_of"], [tok_id]))
-
     def emit_relation(self, name: str, *args: NodeArg) -> None:
         self._seeds.append((self._seed_fact, self._rel_ids[name], [self.bind_value(a) for a in args]))
 
@@ -774,9 +439,6 @@ class TypedJobBuilder:
     def emit_root(self, name: str, target: AlgebraNode | int) -> None:
         target_id = self.bind(target) if isinstance(target, AlgebraNode) else int(target)
         self._roots.append((name, target_id))
-
-    def handle_of(self, node: AlgebraNode) -> int | None:
-        return self._node_ids.get(node)
 
     def take_delta(
         self,
@@ -795,8 +457,8 @@ class TypedJobBuilder:
 
 def decode_checked_dag(payload: CheckedDagDict) -> ArenaValue:
     """Iterative O(V+E) postorder decoder turning a validated Rust `CheckedDag` payload directly
-    into a hash-consed `AlgebraNode`, tuple, or scalar with zero regex or JSON atom parsing: each entry by
-    its form (children before parents, as Rust validated them)."""
+    into a hash-consed `Term`, tuple, or scalar with zero regex or JSON atom parsing: each entry by its form
+    (children before parents, as Rust validated them)."""
     dt = _schema().dag_tags
     scalar_tags = (dt["Int"], dt["Float"], dt["Str"])
     tag_empty, tag_vec, tag_ctor, tag_prim = dt["VecEmpty"], dt["VecOf"], dt["Ctor"], dt["PrimCtor"]
@@ -810,12 +472,11 @@ def decode_checked_dag(payload: CheckedDagDict) -> ArenaValue:
             case (tag, list() as children) if tag == tag_vec:
                 decoded[node_pos] = tuple(decoded[int(child)] for child in children)
             case (tag, str() as op, list() as children) if tag == tag_ctor:
-                decoded[node_pos] = _OP_TO_CLS[op](op, tuple(_as_node_arg(decoded[int(child)])
-                                                             for child in children))
+                decoded[node_pos] = Term(op, tuple(_as_node_arg(decoded[int(child)]) for child in children))
             case (tag, str() as op, str() as prim, list() as children) if tag == tag_prim:
                 args: list[NodeArg] = [_as_node_arg(decoded[int(child)]) for child in children]
                 args.insert(1, prim)
-                decoded[node_pos] = _OP_TO_CLS[op](op, tuple(args))
+                decoded[node_pos] = Term(op, tuple(args))
             case _:
                 raise ValueError(f"unknown CheckedDag node {entry!r} at index {node_pos}")
     return decoded[payload["root"]]

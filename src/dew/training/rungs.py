@@ -65,14 +65,11 @@ RECORD_VERSION = 5
 
 
 def search_policy() -> tuple:
-    """Settings that can change a step's memory without changing any input shape.
-    Rule membership is independent of the process's hash seed."""
-    rules = {name: sorted(value) if isinstance(value, frozenset) else value
-             for name, value in vars(_cache.ALGEBRA.value).items()}
+    """Settings that can change a step's memory without changing any input shape."""
     target = generation.assumption()
     mode = None if target is None else (target.generation, target.interpreted, target.portable)
     return (numerics_record(), _cache.KERNEL_CHOICES.value, _cache.KERNEL_PINS.value,
-            rules, sorted(compiler_options().items()), mode)
+            sorted(compiler_options().items()), mode)
 
 
 def _leaf_identity(leaf, *, device_independent: bool) -> list:

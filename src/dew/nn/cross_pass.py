@@ -23,6 +23,10 @@ A deep loop's passes may also read a memory of every pass before the last (`Cros
 more slot of the bank), condition each controller on a continuous pass clock (`CrossPass.read_at`: `h`
 gains its time's row), and read each pass's output once more as it leaves the block (`CrossPass.core_read`);
 each drawn so a later pass is still the first (`message_pass`).
+
+A server packs each layer's merges once for the weights it serves (`served_merge_tables`), as vLLM's stacked
+controllers are: a layer then reads its bank once for every sublayer input it merges it into
+(`served_messages`), and its mixer's sites run their controllers as one batched product down and one up.
 """
 
 from __future__ import annotations
@@ -32,7 +36,8 @@ import contextvars
 import dataclasses
 import math
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -41,7 +46,7 @@ from flax import linen as nn
 
 from .. import _cache
 from .._records import ADDED
-from .attention_residuals import DepthAttention, depth_read
+from .attention_residuals import DepthAttention, depth_query, depth_read
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
@@ -56,11 +61,18 @@ from .pass_rules import (
     halving_time,
     knot_weights,
 )
-from .precision import at_least_fp32, computed_dot
+from .precision import at_least_fp32, computed_dot, computed_einsum
 from .sharding import declared
 
 MERGE_PREFIX = "cross_pass_"
 """The name of a block's merges, each `MERGE_PREFIX` and its site (`DecoderBlock.cross_pass`)."""
+
+MLP_MERGE = f"{MERGE_PREFIX}mlp"
+"""The name of a block's feed-forward's merge, whose input is formed once its mixer has written."""
+
+SERVED_MERGES = "served_merges"
+"""The collection a served decoder's packed merges lie in (`served_merge_tables`): tables of the served
+weights alone, derived once a snapshot, which no checkpoint holds."""
 
 MESSAGES_UNWRITTEN = ("the source's format holds no cross-pass messages, which this decoder has trained; a "
                       "run's checkpoint or release keeps them")
@@ -343,32 +355,131 @@ class CrossPassMerge(nn.Module):
         return (self.input_down, self.message_down, self.gain, self.forget,
                 *((self.added,) if self.spec.additive else ()))
 
-    def __call__(self, read: jax.Array, bank: jax.Array) -> jax.Array:
+    def __call__(self, read: jax.Array, bank: jax.Array, messages: ServedMessages | None = None) -> jax.Array:
         """`read` `[B, S, D]` with `bank` `[B, S, blocks, D]` merged in, in `read`'s dtype: as it is where a
         quantization may own it (a rule over its depth mixture's path among them) or a caller watches it or
         its depth mixture, each product in the merge's own scope, else as a block's sites read their bank
-        together (`merged_sites`)."""
+        together (`merged_sites`), from the block's `messages` where a server reads them."""
         if watched_or_owned(self) or watched_or_owned(self.depth):
             # The bank in the read's dtype, as the sites read it together.
             return _merged(read, self.depth(bank.astype(read.dtype)), self.controller(), self.spec,
                            self.norm_eps, _timed(_cache.read_ambient(_CLOCK), self.timing()))
-        return merged_sites((self,), read, bank)[0]
+        return merged_sites((self,), read, bank, messages)[0]
 
 
-def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.Array, ...], bank: jax.Array
-                 ) -> tuple[jax.Array, ...]:
+def served_merge_tables(params: Mapping) -> dict:
+    """`{SERVED_MERGES: ...}` of `params`' merges, each layer's packed under the names of its own modules, the
+    leading axes of a stacked layer kept: the sites that merge the bank into one sublayer's input
+    (`_merge_groups`) hold, under the first's name, `down` `[sites, 2D, r]`, each site's input and message
+    down projections, and `up` `[sites, r, n * D]`, its gain, forget and (additive) added ones, both as
+    stored: a merge multiplies in its read's dtype, a wide residual's in fp32 whatever the decoder computes
+    in, and casts them there as it casts its own (`_merged_served`, `_merged`); and under the layer's first
+    name `queries` `[D, sites]`, every site's depth query, in at least fp32 as a merge forms its
+    own (`merged_sites`). Empty where `params` holds no merge."""
+    def joined(sites: Sequence[Mapping], names: Sequence[str], axis: int) -> jax.Array:
+        return jnp.stack([jnp.concatenate([site[name] for name in names], axis=axis) for site in sites],
+                         axis=-3)
+
+    def packed(node: Mapping) -> dict:
+        found = {name: child for name, value in node.items() if isinstance(value, Mapping)
+                 and not name.startswith(MERGE_PREFIX) and (child := packed(value))}
+        if not (groups := _merge_groups(name for name in node if name.startswith(MERGE_PREFIX))):
+            return found
+        for names in groups:
+            sites = [node[name] for name in names]
+            ups = [name for name in ("gain", "forget", "added") if name in sites[0]]
+            found[names[0]] = {"down": joined(sites, ("input_down", "message_down"), -2),
+                               "up": joined(sites, ups, -1)}
+        depths = [node[name]["depth"] for names in groups for name in names]
+        wide = at_least_fp32(depths[0]["kernel"].dtype)
+        found[groups[0][0]]["queries"] = jnp.stack(
+            [depth_query(depth["kernel"], depth.get("scale"), wide) for depth in depths], axis=-1)
+        return found
+
+    tables = packed(params)
+    return {SERVED_MERGES: tables} if tables else {}
+
+
+def _merge_groups(names: Iterable[str]) -> list[tuple[str, ...]]:
+    """A layer's merges by the sublayer whose input each reads, its mixer's sites, then its feed-forward's,
+    each group in name order: the order its tables hold them in (`served_merge_tables`)."""
+    names = sorted(names)
+    groups = (tuple(name for name in names if name != MLP_MERGE),
+              tuple(name for name in names if name == MLP_MERGE))
+    return [group for group in groups if group]
+
+
+def _by_name(merges: Sequence[CrossPassMerge]) -> dict[str, CrossPassMerge]:
+    """`merges` by the name its block gives each (`DecoderBlock.cross_pass`)."""
+    return {merge.name: merge for merge in merges if merge.name is not None}
+
+
+class ServedMessages(NamedTuple):
+    """What a layer's merges read of the bank, one read for them all (`served_messages`): each merge's name,
+    and its depth mixture `[B, S, sites, D]`."""
+
+    names: tuple[str, ...]
+    mixed: jax.Array
+
+
+def served_messages(merges: Sequence[CrossPassMerge], bank: jax.Array, dtype) -> ServedMessages | None:
+    """What all of a layer's `merges` read of `bank` `[B, S, blocks, D]` in `dtype`, where the call holds
+    their packed tables (`served_merge_tables`); None where it holds none, or a quantization may own one or a
+    caller watches it, whose calls run through its module (`merged_sites`)."""
+    named = _by_name(merges)
+    names = tuple(name for group in _merge_groups(named) for name in group)
+    first = named[names[0]]
+    if not first.has_variable(SERVED_MERGES, "queries") or any(
+            watched_or_owned(merge) or watched_or_owned(merge.depth) for merge in merges):
+        return None
+    return ServedMessages(names, depth_read(
+        bank.astype(dtype), first.get_variable(SERVED_MERGES, "queries"), norm_eps=first.norm_eps,
+        normalize_values=first.spec.normalize_values, scaled=first.spec.scaled))
+
+
+def _merged_served(merges: Sequence[CrossPassMerge], reads: tuple[jax.Array, ...], shared: bool,
+                   messages: ServedMessages) -> tuple[jax.Array, ...]:
+    """`merged_sites` of one sublayer's `merges` from their packed tables and the layer's `messages`: every
+    site's input and message joined, one batched product down and one up over the sites, as vLLM's stacked
+    controllers run them; an input all of them read (`shared`) normalized once."""
+    named = _by_name(merges)
+    names, read_by = _merge_groups(named)[0], dict(zip(named, reads, strict=True))
+    first, spec, compute = named[names[0]], merges[0].spec, reads[0].dtype
+    wide = at_least_fp32(compute)
+    raw = jnp.stack([messages.mixed[:, :, messages.names.index(name)] for name in names]).astype(wide)
+    message = residual_rmsnorm(raw, first.norm_eps)
+    u = (reads[0][None] if shared else jnp.stack([read_by[name] for name in names])).astype(wide)
+    sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(first.norm_eps, wide))
+    joined = jnp.concatenate([jnp.broadcast_to(u / sigma, message.shape), message], axis=-1)
+    state = computed_einsum('tbsd,tdr->tbsr', joined, first.get_variable(SERVED_MERGES, "down"),
+                            dtype=compute)
+    if spec.read_at is not None and (at := _cache.read_ambient(_CLOCK)) is not None:
+        timed = jnp.stack([jnp.einsum('r,rk->k', at, named[name].clock) for name in names])
+        state = state + timed[:, None, None].astype(state.dtype)
+    gates = jnp.tanh(computed_einsum('tbsr,tro->tbso', state, first.get_variable(SERVED_MERGES, "up"),
+                                     dtype=compute))
+    merged = _gated(u, sigma, raw, message, gates, spec, compute)
+    return tuple(merged[names.index(name)] for name in named)
+
+
+def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.Array, ...], bank: jax.Array,
+                 messages: ServedMessages | None = None) -> tuple[jax.Array, ...]:
     """Each of `merges`' merge of `bank` `[B, S, blocks, D]` into `read` `[B, S, D]` (a block's input sites
     of one sublayer input, `DecoderBlock`'s), or into each site's own of `read` given one a site (a layer
     reading its depth a site at a time, `DecoderBlock.depth_sites`), in the reads' dtype: the bank read and
     normalized once for them all and every site's depth query scored in one product (`depth_read`, row
-    12923), each site's controller its own (`_merged`). Each merge's parameters are its own as
-    `CrossPassMerge` declares them, so a saved decoder loads as it is."""
+    12923), each site's controller its own (`_merged`); or, where a server's call read the bank for the
+    whole layer (`messages`, `served_messages`), the sites' controllers one batched product each way
+    (`_merged_served`). Each merge's parameters are its own as `CrossPassMerge` declares them, so a saved
+    decoder loads as it is."""
     spec, eps = merges[0].spec, merges[0].norm_eps
     if any(merge.spec != spec or merge.norm_eps != eps for merge in merges):
         raise ValueError("merges read one bank together only under one message spec and norm epsilon")
     reads = read if isinstance(read, tuple) else (read,) * len(merges)
     if len(reads) != len(merges):
         raise ValueError(f"{len(reads)} reads for {len(merges)} sites' merges")
+    if messages is not None:
+        return _merged_served(merges, reads, not isinstance(read, tuple), messages)
     if any(watched_or_owned(merge) or watched_or_owned(merge.depth) for merge in merges):
         # A merge a quantization may own or a caller watches runs through its module, each apart: its call
         # captured, intercepted and quantized as any module's (`CrossPassMerge.__call__`).
@@ -383,8 +494,7 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
     # once their cotangent has arrived and forms the gradients of (`derivatives._launched`).
     def merged(reads, bank, at, parameters):
         wide = at_least_fp32(reads[0].dtype)
-        queries = jnp.stack([scale.astype(wide) * kernel[:, 0].astype(wide)
-                             for scale, kernel, *_ in parameters], axis=1)
+        queries = jnp.stack([depth_query(kernel, scale, wide) for scale, kernel, *_ in parameters], axis=1)
         mixed = depth_read(bank.astype(reads[0].dtype), queries, norm_eps=eps,
                            normalize_values=spec.normalize_values, scaled=spec.scaled)
         return tuple(_merged(each, mixed[:, :, site], controller, spec, eps, _timed(at, clock))
@@ -401,6 +511,16 @@ def _timed(at: jax.Array | None, clock: jax.Array | None) -> jax.Array | None:
     """The controller state's row of the pass's clock weights `at` (`[rows]`) over `clock` `[rows, rank]`,
     None where either is."""
     return None if at is None or clock is None else jnp.einsum('r,rk->k', at, clock)
+
+
+def _gated(u: jax.Array, sigma: jax.Array, raw: jax.Array, message: jax.Array, gates: jax.Array,
+           spec: CrossPass, compute) -> jax.Array:
+    """The merge's mix of its input `u` and `message` by its joined `gates` (gain, forget, an additive's
+    added), in `compute`."""
+    gain, forget, *added = jnp.split(gates, 2 + spec.additive, axis=-1)
+    sent = gain * (message if spec.normalize_message else raw) + (added[0] if added else 0)
+    kept = (1 - forget) * u
+    return (kept + (sigma * sent if spec.scale_by_input_rms else sent)).astype(compute)
 
 
 def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps: float,
@@ -424,7 +544,4 @@ def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps:
     if timed is not None:
         state = state + timed.astype(state.dtype)
     gates = jnp.tanh(computed_dot(state, jnp.concatenate(ups, axis=1), dtype=compute))
-    gain, forget, *added = jnp.split(gates, len(ups), axis=-1)
-    sent = gain * (message if spec.normalize_message else raw) + (added[0] if added else 0)
-    kept = (1 - forget) * u
-    return (kept + (sigma * sent if spec.scale_by_input_rms else sent)).astype(read.dtype)
+    return _gated(u, sigma, raw, message, gates, spec, compute)

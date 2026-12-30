@@ -1757,12 +1757,12 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
 def forward_mode_attention():
     """Trace the attention calls inside for `jax.jvp`.
 
-    Splash takes its own derivative at every order. TPU Flash and GPU
-    kernels with only a reverse-mode rule need a forward-mode tangent.
-    Inside this context each such call keeps the fused kernel for its value and
-    takes its tangent from the reference path's JVP, which materializes the
-    `[B, H, Q, K]` probabilities once. Consistency models (sCM, rCM) run their
-    JVP inside it and train outside it, on the fused backward.
+    Splash takes its own derivative at every order, and a GPU kernel with only a reverse-mode rule takes
+    its forward mode from Rime's meaning walked a block of keys at a time at every call (`_ran`). Inside
+    this context a GPU call prefers Rime's launch, its value and its tangent one walk
+    (`attention_kernels._reference_takes`), and TPU Flash keeps its fused kernel for its value and takes
+    its tangent from the reference path's JVP, which materializes the `[B, H, Q, K]` probabilities once.
+    Consistency models (sCM, rCM) run their JVP inside it and train outside it, on the fused backward.
     """
     with _cache.FORWARD_MODE_ATTENTION(1):
         yield
@@ -1985,9 +1985,18 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
                                       *arms.arrays, *arms.operands, primal_alone=True,
                                       parameters=arms.parameters)
     fused = on(kernel, fill, takes=arms.hooked and kernel == 'rime')
-    if not _cache.FORWARD_MODE_ATTENTION.value or not reverse_only(kernel):
+    if not reverse_only(kernel):
         return fused(*arms.arrays, *arms.operands)
-    return forward_differentiable(fused, on('reference', fill), *arms.arrays, *arms.operands,
+    walk = on('rime', fill)
+
+    def walked(*arrays):
+        # Rime's meaning (`BLOCKWISE`'s), no launch planned: the walk the tangent is XLA's of either way.
+        with composites.meaning():
+            return walk(*arrays)
+
+    # Its own custom VJP its reverse mode, as measured; its forward mode Rime's walk, whose memory is a
+    # flash attention's, at every call: an ordinary `jax.jvp` met a custom VJP's refusal.
+    return forward_differentiable(fused, walked, *arms.arrays, *arms.operands, own_reverse=True,
                                   parameters=arms.parameters)
 
 
@@ -2090,7 +2099,7 @@ def unlowered_launch[Tree](choice: str, kernel: str, why: str, like: Tree) -> Tr
 
 
 def forward_differentiable(value, tangent, *arrays, precision: str | None = None, primal_alone: bool = False,
-                           parameters: tuple[int, ...] = ()):
+                           own_reverse: bool = False, parameters: tuple[int, ...] = ()):
     """`value(*arrays)`, whose JVP is `tangent`'s: a kernel that defines only
     its reverse-mode derivative, or none, takes its derivatives from a
     reference computing the same function, reverse mode as the transposed JVP.
@@ -2103,7 +2112,10 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     of, and a differentiated call's output is `tangent`'s too: its forward and its derivatives one
     kernel's (a split route's FlashAttention or cuDNN forward beside Rime's training, `primal_alone`). The
     arrays at `parameters` are the call's parameters (a bias, the sinks), whose gradients reverse mode
-    forms with the others' cotangents (`derivatives.with_tangents_formed_at`)."""
+    forms with the others' cotangents (`derivatives.with_tangents_formed_at`). With `own_reverse`, `value`'s
+    own first-order reverse (a reverse-only kernel's custom VJP, which its forward's `jax.vjp` saves) is the
+    call's, and `tangent`'s its forward mode and every order past the first (a stated reverse,
+    `derivatives.Realization.pulled`)."""
     def meaning(*arrays):
         with contextlib.nullcontext() if precision is None else _facts.at_matmul_precision(precision):
             return tangent(*arrays)
@@ -2113,8 +2125,21 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     def formed(*tangents):
         return with_tangents_formed_at(tuple(tangents), parameters)
 
+    def forward(*arrays):
+        return jax.vjp(value, *arrays)
+
+    def pulled(pullback, arrays, cotangent, live):
+        del arrays
+        whole = jax.tree.leaves(pullback(cotangent))
+        return tuple(whole[index] for index in live)
+
+    if own_reverse:
+        realization = Realization(value, kind=KernelGlue(), forward=forward, pulled=pulled, nested=False)
+    else:
+        realization = Realization(value, kind=KernelGlue(), schedule=formed,
+                                  differentiated_meaning=primal_alone)
     attend = bind(Statement("test_a_fused_attention_call_in_forward_mode_holds_every_order", meaning=meaning),
-                  Realization(value, kind=KernelGlue(), schedule=formed, differentiated_meaning=primal_alone))
+                  realization)
     return attend(*arrays)
 
 

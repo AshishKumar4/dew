@@ -757,3 +757,30 @@ def rime_memory_blend_bwd(flat_mixing: jax.Array, flat_rate: jax.Array, flat_cot
         kind="memory_blend", streams=size, backward=True, branch_dtype=total_dtype)
     dlanes = dlanes_row.reshape(rows_n, size, width).transpose(1, 0, 2)
     return dlanes, dtotal_row.reshape(rows_n, width)
+
+
+def rime_mhc_stream_mix_fwd(streams: jax.Array, comb: jax.Array, post: jax.Array,
+                            output: jax.Array) -> jax.Array:
+    """Run mHC residual stream mix forward via `rime.mhc_stream_mix` (`kind='mhc_residual_mix'`), transposing
+    `comb` `[..., from, to]` to the kernel's `[..., to, from]` while reading `streams` `[..., H, D]` in
+    place."""
+    size, width = streams.shape[-2], streams.shape[-1]
+    rows_n = math.prod(streams.shape[:-2])
+    mix = jnp.swapaxes(comb, -1, -2).reshape(rows_n, size * size).astype(jnp.float32)
+    out = composites.mhc_stream_mix(
+        streams.reshape(rows_n, size * width), mix, post.reshape(rows_n, size).astype(jnp.float32),
+        output.reshape(rows_n, width), kind="mhc_residual_mix", streams=size, backward=False)
+    assert isinstance(out, jax.Array)
+    return out.reshape(streams.shape)
+
+
+def rime_mhc_stream_mix_bwd(flat_mix: jax.Array, flat_post: jax.Array, flat_cot: jax.Array,
+                            size: int, dtype, output_dtype) -> tuple[jax.Array, jax.Array]:
+    """Run mHC residual stream mix backward `(dstreams, doutput)` via `rime.mhc_stream_mix`
+    (`kind='mhc_residual_mix'`)."""
+    rows_n, width = flat_cot.shape[0], flat_cot.shape[2]
+    dstreams_row, doutput_row = composites.mhc_stream_mix(
+        flat_cot.reshape(rows_n, size * width).astype(dtype), flat_mix.astype(jnp.float32),
+        flat_post.astype(jnp.float32), kind="mhc_residual_mix", streams=size, backward=True,
+        branch_dtype=output_dtype)
+    return dstreams_row.reshape(rows_n, size, width), doutput_row.reshape(rows_n, width)

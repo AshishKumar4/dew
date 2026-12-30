@@ -33,7 +33,7 @@ from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
-from dew.nn.cross_pass import CrossPass, CrossPassMerge
+from dew.nn.cross_pass import SERVED_MERGES, CrossPass, CrossPassMerge
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.pass_rules import TimeReads
 from dew.optim import AdamW
@@ -48,12 +48,17 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
 """Gated delta nets, a hybrid's recurrent layers, whose one input site their mixer reads."""
 
 SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "packed gradients": 8, "packed watched": 8,
-         "retrofitted": 8, "shared cache": 8}
+         "retrofitted": 8, "shared cache": 8, "served": 32}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
 MESSAGES = CrossPass(block_size=2, rank=4)
 """Messages over blocks of two layers through a controller of rank 4."""
+
+RELEASED = dataclasses.replace(MESSAGES, additive=False, scaled=True, gained=False, scale_by_input_rms=False,
+                               normalize_message=False)
+"""The messages Inkling 2 Mini's config states (`dew.interop.families.inkling`): no gain on a depth query, the
+message neither normalized nor scaled by its input."""
 
 CLOCKED = dataclasses.replace(MESSAGES, memory_lanes=2, read_at=TimeReads(3), core_read=True)
 """`MESSAGES` reading a memory of two lanes beside its bank, its controllers on a pass clock of three knots,
@@ -297,6 +302,49 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
 
     assert_as_exact(decoded, dew_path(prefixes_forward(looped, 4)), draw, "decode", seeds=SEEDS["decode"],
                     truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
+
+
+@attending("reference")
+@pytest.mark.parametrize("form, messages", [
+    ("attention", MESSAGES), ("depth", RELEASED), ("scanned", dataclasses.replace(MESSAGES, block_size=4)),
+    ("attention", dataclasses.replace(MESSAGES, additive=False, normalize_values=False, scaled=True,
+                                      read_at=TimeReads(3)))],
+    ids=["attention", "depth", "scanned", "attention on a clock"])
+def test_a_server_decodes_over_its_packed_merges_as_the_full_passes_compute(form, messages):
+    """A decoder passing messages over three passes, its gates drawn off zero, decodes over the tables a
+    server packs of its merges (`served_tables`: each layer's sites' controllers stacked, its bank read once
+    for them and its feed-forward) what its full passes over each prefix compute from the merges' own
+    parameters, its logits on par with theirs in float64 (check 1): its layers a scan's or each its own, its
+    controllers on the passes' clock, and its depth residuals' cached state written in place where the full
+    passes join it. The tables are a bf16 decoder's of the same weights, which holds them as stored: over a
+    residual kept in fp32 (`residual_in_fp32`) its merges multiply in fp32 too. Tables of other weights
+    decode otherwise, so the decode reads them."""
+    looped = decoder(form, steps=3, messages=messages)
+    steps, derive = decode_steps(looped), looped.clone(dtype="bfloat16").served_tables()
+
+    def served(variables, ids, tables=None):
+        held = {**variables, **derive(variables if tables is None else tables)}
+        return decode_with(steps, held, ids[:, :4], ids[:, 4:], prefilled=True)
+
+    draw = gated_draw(looped, salt=0xC408)
+    assert_as_exact(served, dew_path(prefixes_forward(looped, 4)), draw, f"{form}, {messages} served",
+                    seeds=SEEDS["served"], truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
+    (variables, ids), (other, _) = draw(0), draw(1)
+    assert not np.array_equal(served(variables, ids), served(variables, ids, other))
+
+
+def test_a_server_of_a_quantized_loop_packs_none_of_its_merges():
+    """A quantization owns its model's products, so each merge of a served quantized loop runs as its module
+    from its own parameters, stored as their rules store them: the server derives no table of them, where it
+    packs the same loop's in float."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization, quantize_for_serving
+
+    looped = decoder("attention", steps=2)
+    variables, ids = gated_draw(looped)(0)
+    assert set(looped.served_tables()(variables)) == {SERVED_MERGES}
+    quantized, _ = quantize_for_serving(looped, variables, Quantization(), ids)
+    assert quantized.served_tables() is None
 
 
 def _traced(fn, **_):

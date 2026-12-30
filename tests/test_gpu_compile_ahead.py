@@ -646,12 +646,15 @@ import jax.numpy as jnp
 from kernel_compile import lowered_for
 
 from dew.nn.kernels.compiling import targeted
+from dew.telemetry import hlo
 
 heads = (jax.ShapeDtypeStruct((1, 16, 1, 64), jnp.bfloat16),) * 3
 attention = functools.partial(jax.nn.dot_product_attention, implementation="cudnn")
 for generation in ("sm80", "sm103"):
     lowered = lowered_for(attention, heads, generation)
-    assert "__cudnn$fmha" in lowered.compile(targeted(lowered, None)).as_text(), generation
+    (module,) = hlo.compiled_modules(lowered.compile(targeted(lowered, None)))
+    fused = [target for _, target, _, _ in hlo.custom_calls(module, lambda target: target)]
+    assert any(target.startswith("__cudnn$fmha") for target in fused), (generation, fused)
 """
 """Compiles cuDNN's fused attention for two generations' GPUs."""
 

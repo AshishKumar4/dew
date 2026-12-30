@@ -27,7 +27,6 @@ import jax.numpy as jnp
 
 from dew import _cache
 from dew._hashing import fmix32
-from dew.algebra.scan import Reads, turned
 from dew.nn.activations import logistic, silu
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
@@ -44,6 +43,7 @@ from dew.nn.precision import (
 
 from ..sharding import grouped_heads, manual_map, placed_like
 from . import generation, short_conv
+from .decays import turned
 
 if TYPE_CHECKING:
     from dew._rime.rows_dispatch import StagedStep
@@ -78,6 +78,10 @@ class Conv:
 Erase = Literal['tied', 'read', 'untied', 'additive', 'values']
 """What the delta rule erases a token (`Hooks.erase`)."""
 
+Reads = Literal['after', 'before', 'apart']
+"""Where a readout reads its state (`Hooks.reads`): after its token's update, as it enters, or after its
+decay apart from its group's writes (`Hooks.ranks`)."""
+
 @dataclasses.dataclass(frozen=True)
 class Gates:
     """The gates from their pre-activations, a head's or, under a decay a key dimension (`Hooks.decay`
@@ -110,13 +114,10 @@ class Hooks:
     `rated`: the write gate times the head's `rate` (Mamba's discretization, `A dt` with `dt` the
     write gate), a value kind defined on a contraction, `rate <= 0` and the write gate `>= 0`, which
     its callers hold and a port may take as given (mamba_ssm's kernels clamp each decay to at most
-    one); a skip `D v`, and the epilogue; and `write_bound`, the largest write gate
-    a layer declares of l2-normalized keys (its config's: 1 for a sigmoid's, 2 for twice a sigmoid's, the
-    negative-eigenvalue delta rule's), which bounds the delta rule's chunk inverse (`inverse_bound`).
+    one); a skip `D v`, and the epilogue.
     `unit_reads` declares the reads a read erase's keys erase along (`erase` 'read') l2-normalized, each of
-    at most unit norm (an epsilon's normalization gives less), as `write_bound` declares its keys, which the
-    kernels' read erase takes alone (an undeclared one is a transition of its own,
-    `recurrence_chunk._transition`).
+    at most unit norm (an epsilon's normalization gives less), which the kernels' read erase takes alone (an
+    undeclared one is a transition of its own, `recurrence_chunk._transition`).
     `decay_bound`, a finite negative number where given, is the least log decay a token a layer proves
     (Kimi delta attention's `lower_bound` times a sigmoid), which a decay a key dimension's port prefix
     reads (`fla_gdn.prefix_limbs`); None where it proves none. The
@@ -151,7 +152,6 @@ class Hooks:
     rated: bool = False
     skip: bool = False
     output: OutputNorm | None = None
-    write_bound: float | None = None
     unit_reads: bool = False
     decay_bound: float | None = None
     reads: Reads = 'after'
@@ -173,27 +173,10 @@ class Hooks:
     """A second state coupled to the memory, None for none: 'momentum', Momentum DeltaNet's (fla's
     momentum_delta_rule), the delta rule's error gathered into a momentum `M` the memory steps along, `w =
     p^T S - v`, `M' = mu M + k w^T`, `S' = alpha S - beta M'`, read `q^T S'`: its decay a head's `alpha =
-    exp(log_decay)`, the momentum's `mu = exp(Gated.momentum_decay)`, the write gate `beta` at most
-    `write_bound` (which its chunks' forms are bounded by, `dew.algebra.coupled_scan`), and its erase key `p`
-    the keys (`erase` 'tied') or its own (`erase` 'untied', `Gated.erase_key`, its caller's to normalize and
-    to scale, fla's by alpha); the state `[..., 2, Dk, Dv]`, the memory then the momentum. Its forms are the
-    portable math's alone, derived from the pair's token update (`recurrence_mainloop._delta_forms`)."""
-
-    @property
-    def inverse_bound(self) -> float | None:
-        """The largest entry of the delta rule's chunk inverse `(I + A)^-1` its form proves, None where it
-        proves none: keys of unit norm (the op's `l2norm`, or as `write_bound` declares) and write gates at
-        most `b` (a sigmoid's from the `gates`, else the declared `write_bound`) with `b` at most two. Each
-        transition `I - beta k k^T` then has its eigenvalues in [1 - b, 1], within [-1, 1], and a decay
-        at most one scales it, so a product of them is no expansion; an entry below the diagonal is
-        `-beta_i k_i^T (T_{i-1} ... T_{j+1}) k_j` (decays included), at most `b`, and a product of a chunk's
-        partial inverse and its system, `w_i . k_j` with `|w_i| <= b`, too. Unnormalized keys with
-        `beta |k|^2` past two grow it geometrically (an eigenvalue past -1)."""
-        if not self.delta or self.erase != 'tied' or self.coupled is not None:
-            return None
-        sigmoid = self.gates is not None and self.gates.write == 'sigmoid'
-        bound = 1.0 if self.l2norm and sigmoid else self.write_bound
-        return bound if bound is not None and bound <= 2.0 else None
+    exp(log_decay)`, the momentum's `mu = exp(Gated.momentum_decay)`, the write gate `beta`, and its erase
+    key `p` the keys (`erase` 'tied') or its own (`erase` 'untied', `Gated.erase_key`, its caller's to
+    normalize and to scale, fla's by alpha); the state `[..., 2, Dk, Dv]`, the memory then the momentum. Its
+    forms are the portable math's alone, written from the pair's token map (`recurrence_coupled.forms`)."""
 
     @property
     def group(self) -> int:
@@ -263,12 +246,12 @@ class Hooks:
         uncoupled = (not self.delta or self.decay != 'scalar' or self.gates is not None or self.rated
                      or self.reads != 'after' or self.ranks > 1 or self.own_weight or self.turns
                      or self.value_decay or self.substeps > 1 or self.skip
-                     or self.erase not in ('tied', 'untied') or self.write_bound is None)
+                     or self.erase not in ('tied', 'untied'))
         if self.coupled is not None and (self.coupled != 'momentum' or uncoupled):
             raise ValueError(f"a coupled momentum ('momentum') is the delta rule's under a decay a head's, "
-                             f"read after its token, of one update, its erase key the keys' or its own, its "
-                             f"write gate bounded (`write_bound`), without gates, a rate, ranks, turns, an "
-                             f"own write's weight, a decay along the values or a skip: not {self}")
+                             f"read after its token, of one update, its erase key the keys' or its own, "
+                             f"without gates, a rate, ranks, turns, an own write's weight, a decay along the "
+                             f"values or a skip: not {self}")
         if self.turns < 0 or (self.turns and (self.delta or self.own_weight or self.rated
                                               or self.decay != 'scalar' or self.reads == 'before')):
             raise ValueError(f"a state turns its key pairs under a decay a head's, unrated, without the "
@@ -332,7 +315,7 @@ def update(state, query, key, value, decay, write, *, delta: bool, reads: Reads 
     dimension, `(q * own)^T ((beta k) c^T)`, RWKV6's bonus (`Hooks.own_weight`), beside the query's whole
     read of it where it reads the state after the update, as the chunked form adds it. `turn` `[..., A]`,
     where given, turns the state's first `A` key pairs by `e^{-i turn}` before its decay (`Hooks.turns`,
-    `scan.turned`), which a readout of the state entering the token reads none of. `erase` `(a, b)`, where
+    `decays.turned`), which a readout of the state entering the token reads none of. `erase` `(a, b)`, where
     given, erases with vectors of its own (`Hooks.erase` 'untied': `-(beta a) (b^T D S)`; with `additive`,
     'additive': `-a (b^T S)`) where the delta rule's correction takes its keys', the token writing its values
     as they are; `across` `[..., Dv]`, where given, decays the state's values' side too (`Hooks.value_decay`,

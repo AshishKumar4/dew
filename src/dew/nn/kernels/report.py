@@ -68,7 +68,6 @@ from dew.nn.kernels.refusals import (
     spilled,
     unblocked,
 )
-from dew.telemetry import derivations
 
 if TYPE_CHECKING:
     import tokamax
@@ -811,7 +810,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
         if not refusals:
             break
         try:
-            with _proposing(list(refusals)) as proposal:
+            with _proposing(list(refusals)):
                 retraced, alone, isolated = _stepped_alone(
                     relower, options, {site.shared for site in refusals.values()}, past,
                     pool_gather=pool_gather)
@@ -839,7 +838,6 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
                 _kept_launch(*alias)
         if replacement is None:
             break
-        derivations.commit(proposal)
         for refusal, kernel in (*refusals, *isolated):
             _record(refusal, frozenset({kernel}))
         _held(found)

@@ -1002,7 +1002,8 @@ def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, 
                            _chunk: int) -> jax.Array:
     """`rime.indexer_scores` as Dew's XLA program computes it (`sparse_selection.taken_keys`,
     `index_agreements`): each query's heads' agreements with the keys of its row's slice `[offset, offset +
-    chunk)` (a paged cache's `keys` its pool, `rest` its table first, each entry at its run's owning slot),
+    chunk)` (`offset` `[1]` every row's, `[B]` each row's own; a paged cache's `keys` its pool, `rest` its
+    table first, each entry at its run's owning slot),
     summed past their relu, times `scale`, zero at each key the row does not hold (`held_scores`: outside the
     keys or past its `live` first): `[B, S, chunk]` f32."""
     from dew.nn.paged_entries import PagedEntries
@@ -1011,7 +1012,7 @@ def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, 
     del total_keys, uses_pdl
     (table, live, offset), _ = _take_optional(rest, 0, paged, has_live, has_offset)
     held = keys if table is None else PagedEntries(keys, table, per, size)
-    taken, valid = taken_keys(held, live=live, offset=0 if offset is None else offset[0], window_count=_chunk)
+    taken, valid = taken_keys(held, live=live, offset=0 if offset is None else offset, window_count=_chunk)
     return held_scores(index_agreements(query, taken), valid, scale)
 
 
@@ -1028,7 +1029,8 @@ def indexer_scores(query: jax.Array, keys, scale: float, *, live: jax.Array | No
     """Emit `rime.indexer_scores` (`_indexer_scores_decomp`'s scores) of 16-bit `query` `[B, S, H, D]`
     against the keys every query shares, `keys` `[B, T, D]` or a paged cache's where they lie
     (`PagedEntries`, ungrouped: its pool and each row's table), over slice `[offset, offset + chunk)`
-    (`chunk = T` where `window_count` is None)."""
+    (`chunk = T` where `window_count` is None), `offset` one for every row or each row's own `[B]` (Rime's
+    launch reads `[1]` as every row's)."""
     from dew.nn.paged_entries import PagedEntries
 
     paged = isinstance(keys, PagedEntries)
@@ -1036,7 +1038,7 @@ def indexer_scores(query: jax.Array, keys, scale: float, *, live: jax.Array | No
     stated = not (isinstance(offset, int) and offset == 0)
     operands = (query, *((keys.pool, keys.table.astype(jnp.int32)) if paged else (keys,)),
                 *(() if live is None else (live.astype(jnp.int32),)),
-                *((jnp.asarray(offset, jnp.int32).reshape(1),) if stated else ()))
+                *((jnp.asarray(offset, jnp.int32).reshape(-1),) if stated else ()))
     # A call reading its rows' live keys alone works the most they take (`bounded_products_work`: Rime skips
     # each tile past a row's live count), one of fixed keys its decomposition's products.
     return _emit_working("rime.indexer_scores",

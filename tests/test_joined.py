@@ -247,6 +247,17 @@ def test_a_packed_delta_nets_gates_run_apart_where_a_run_names_them_apart():
             np.testing.assert_array_equal(gated, apart)
 
 
+def _under_mixer_recipe(numerics, run):
+    """Run `run` under `numerics` with the mixer projection role active."""
+    from dew.nn.numerics import projection_role
+
+    def recipe_run(*operands):
+        with generation.run_precision(numerics), projection_role("mixer"):
+            return run(*operands)
+
+    return recipe_run
+
+
 @pytest.mark.parametrize("recipe", [
     "blockwise_fp8", "mxfp8",
     # NVFP4's emulated quantization of every arm's products and gradients took its cell past one group's
@@ -261,7 +272,7 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
     join them). NVFP4 takes all three and joins them, one recipe product fewer, each gate's columns and
     cotangent at its own tensor scale (`projections.joined_columns`, row 16536); where the recipe takes
     neither (the blockwise recipe's 128-wide blocks), they join, one dot fewer."""
-    from dew.nn.numerics import NUMERICS_PRESETS, projection_role
+    from dew.nn.numerics import NUMERICS_PRESETS
 
     numerics = next(each for each in NUMERICS_PRESETS.values()
                     if each.low_precision is not None and each.low_precision.recipe == recipe)
@@ -270,12 +281,7 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
     params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(23), leaf.shape),
                           layer.init(jax.random.key(22), jnp.zeros((2, 32, 128), jnp.bfloat16)))
     draw = drawing(params, (2, 32, 128), jnp.bfloat16)
-
-    def under(run):
-        def recipe_run(*operands):
-            with generation.run_precision(numerics), projection_role("mixer"):
-                return run(*operands)
-        return recipe_run
+    under = functools.partial(_under_mixer_recipe, numerics)
 
     x = draw(0)[1]
     with row_joins("delta_gates", joins=False):
@@ -460,5 +466,123 @@ def test_projections_whose_kernels_vary_over_a_checked_shard_map_run_side_by_sid
         under = (generation.assumed("sm90"), generation.chosen(attention="xla"))
         # Rime's GEMMs take the query, key and value apart (row 19966).
         assert _qkv_routes(layer, params, x, *under, apply=mapped)[:1] == ["apart"], varying
+
+
+def _assert_mixer_lora_handoff(layer, params, x_val, cot, call, target_mod: str) -> None:
+    """Verify LoRA interception hands off `side_by_side` cleanly to apart with live `lora_B` gradients."""
+    from dew.lora import LoRA
+
+    adapted = LoRA(rank=4, modules=(target_mod,)).apply(layer, params, key=jax.random.key(1))
+    a_vars = nn.unbox(adapted.variables)
+    rng = np.random.default_rng(20922)
+
+    def set_nonzero_b(path, leaf):
+        if getattr(path[-1], "key", None) == "lora_B":
+            return jnp.asarray(rng.normal(scale=0.1, size=leaf.shape).astype(np.float32), leaf.dtype)
+        return leaf
+
+    a_vars_nz = jax.tree_util.tree_map_with_path(set_nonzero_b, a_vars)
+
+    def adapted_loss(variables):
+        out = (adapted.model.apply(variables, x_val, call) if call is not None
+               else adapted.model.apply(variables, x_val))
+        assert isinstance(out, jax.Array)
+        return jnp.sum((out * cot).astype(jnp.float32)), out
+
+    with row_joins("qkv"):
+        (_, out_z), _ = jax.value_and_grad(adapted_loss, has_aux=True)(a_vars)
+        (_, out_nz), grads_nz = jax.value_and_grad(adapted_loss, has_aux=True)(a_vars_nz)
+    assert np.any(np.asarray(out_nz) != np.asarray(out_z))
+    b_grads = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(grads_nz)
+               if getattr(path[-1], "key", None) == "lora_B"]
+    assert b_grads and all(np.any(np.asarray(g) != 0) for g in b_grads), b_grads
+
+
+@pytest.mark.parametrize("kind", ["gdn", "kda", "kda_full_gate", "lightning"])
+def test_linear_mixers_join_input_projections_under_fp8_recipe_with_apart_parity(kind):
+    """`GatedDeltaNet` (`in_proj_qkv, in_proj_z`), `KimiDeltaAttention` (`q_proj, k_proj, v_proj`,
+    plus `g_proj` when `full_rank_gate`), and `LightningAttention` (`qkv_proj, output_gate`) join their
+    shared-input projections through `joined.side_by_side` under FP8 recipes in both training and cached
+    multi-token prefill/replay (`decode=True`), hold Check 1 value and gradient parity against `qkv='apart'`
+    from float64 truth, keep KDA's one-row BF16 decode barrier, and hand off cleanly under LoRA."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kda import KimiDeltaAttention
+    from dew.nn.mixers.lightning import LightningAttention, lightning_slopes
+    from dew.nn.numerics import LowPrecision, Numerics
+
+    numerics = Numerics(low_precision=LowPrecision(recipe="blockwise_fp8", roles=("mixer",)))
+    x_shape = (2, 32, 128)
+    depth = jnp.zeros((2, 32), jnp.int32) if kind == "lightning" else None
+    call = MixerCall(depth=depth) if depth is not None else None
+    decode_call = MixerCall(decode=True, depth=depth)
+    if kind == "gdn":
+        layer = GatedDeltaNet(emb_features=128, num_k_heads=4, num_v_heads=4, head_k_dim=32, head_v_dim=32,
+                              dtype=jnp.bfloat16)
+        saved_products = 1
+    elif kind == "kda":
+        layer = KimiDeltaAttention(emb_features=128, num_heads=4, head_dim=32, dtype=jnp.bfloat16)
+        saved_products = 2
+    elif kind == "kda_full_gate":
+        layer = KimiDeltaAttention(emb_features=128, num_heads=4, head_dim=32, full_rank_gate=True,
+                                   dtype=jnp.bfloat16)
+        saved_products = 3
+    else:
+        layer = LightningAttention(emb_features=128, num_heads=4, head_dim=32, layers=2,
+                                   slopes=lightning_slopes(4), dtype=jnp.bfloat16)
+        saved_products = 1
+
+    wide_layer = layer.clone(dtype=jnp.float64)
+
+    def run_layer(params, x_in):
+        return layer.apply(params, x_in, call) if call is not None else layer.apply(params, x_in)
+
+    def run_wide(params, x_in):
+        return wide_layer.apply(params, x_in, call) if call is not None else wide_layer.apply(params, x_in)
+
+    def run_cached(params, x_in):
+        return layer.apply(params, x_in, decode_call, mutable=["cache"])
+
+    def run_wide_cached(params, x_in):
+        return wide_layer.apply(params, x_in, decode_call, mutable=["cache"])
+
+    x_init = jnp.zeros(x_shape, jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x_init, call) if call is not None
+                      else layer.init(jax.random.key(0), x_init))
+    draw = drawing(params, x_shape, jnp.bfloat16)
+    under = functools.partial(_under_mixer_recipe, numerics)
+
+    _, x_val, cot = draw(0)
+    for label, target_run in (("train", run_layer), ("cached", run_cached)):
+        with row_joins("qkv", joins=False):
+            apart_n = recipe_products("blockwise_fp8", under(target_run), params, x_val)
+        auto_n = recipe_products("blockwise_fp8", under(target_run), params, x_val)
+        with row_joins("qkv"):
+            joined_n = recipe_products("blockwise_fp8", under(target_run), params, x_val)
+        assert auto_n == joined_n == apart_n - saved_products, (kind, label, apart_n, auto_n, joined_n)
+
+    assert_joined_as_exact("qkv", under(with_gradients(run_layer)), draw, with_gradients(run_wide),
+                           f"mixer {kind} side_by_side under blockwise_fp8",
+                           seeds=JOINED_SEEDS["recipe gates"])
+    assert_joined_as_exact("qkv", under(run_cached), lambda seed: draw(seed)[:2], run_wide_cached,
+                           f"mixer {kind} cached prefill side_by_side under blockwise_fp8",
+                           seeds=JOINED_SEEDS["recipe gates"])
+    if kind == "kda":
+        single_token = jnp.zeros((1, 1, 128), jnp.bfloat16)
+        graph = jax.make_jaxpr(lambda p, t: layer.apply(p, t, MixerCall(decode=True), mutable=["cache"]))(
+            params, single_token)
+        traced = list(equations(graph, platform="cuda"))
+        qkv_barriers = [
+            equation for equation in traced
+            if equation.primitive is jax.lax.optimization_barrier_p
+            and len(equation.invars) == 3 and len(equation.outvars) == 3
+            and all(getattr(var.aval, "shape", None) == (1, 1, 128) for var in equation.outvars)
+        ]
+        assert any(
+            concat.primitive is jax.lax.concatenate_p and tuple(concat.invars) == tuple(barrier.outvars)
+            for barrier in qkv_barriers for concat in traced
+        ), qkv_barriers
+
+    target_mod = "in_proj_qkv" if kind == "gdn" else "qkv_proj" if kind == "lightning" else "q_proj"
+    _assert_mixer_lora_handoff(layer, params, x_val, cot, call, target_mod)
 
 

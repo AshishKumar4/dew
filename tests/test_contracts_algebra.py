@@ -14,9 +14,9 @@ import pytest
 from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
 from reference_error import assert_as_exact, assert_within_roundings, seeds_for
 
-from dew.algebra import scan
 from dew.nn import means
 from dew.nn.derivatives import linear_tangent
+from dew.nn.kernels import decays
 
 
 def _plain(outputs, totals, anchors):
@@ -450,7 +450,7 @@ def test_a_decayed_pair_holds_its_derivatives():
 
     def paired(x):
         rows = jnp.zeros_like(keys).at[1, 0].set(x)
-        return scan._paired(rows, keys, decay)[1, 0]
+        return decays.paired(rows, keys, decay)[1, 0]
 
     assert jax.jit(jax.grad(jax.grad(lambda x: jnp.square(paired(x)))))(jnp.float32(3)) == 2
 
@@ -465,7 +465,7 @@ def test_a_reset_key_keeps_a_nan_factor_out_of_its_pair_and_its_derivatives(fact
     def pair(left):
         group = ((left, right, reset.reshape(1, 1, 2), jnp.ones((1, 1, 2), jnp.float32)) if factored
                  else (left, right, reset.reshape(1, 1, 1, 2), None))
-        (found,) = scan._portable_pairs(group)
+        (found,) = decays.portable_pairs(group)
         return found[0, 0, 0]
 
     left = jnp.ones((1, 1, 2), jnp.float32)
@@ -482,7 +482,8 @@ def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
     ones, decay = jnp.ones((1, 1, 1), jnp.float32), jnp.ones((1, 1, 1, 1), jnp.float32)
 
     def total(x):
-        moving, held = scan._portable_pairs((x, ones, decay, None), (jnp.zeros_like(ones), ones, decay, None))
+        moving, held = decays.portable_pairs((x, ones, decay, None),
+                                             (jnp.zeros_like(ones), ones, decay, None))
         return jnp.sum(moving + jnp.sqrt(held))
 
     _, tangent = jax.jvp(total, (ones,), (ones,))

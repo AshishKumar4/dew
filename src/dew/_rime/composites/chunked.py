@@ -277,7 +277,7 @@ def _turned(memory, frame, *, transpose: bool = False):
     """
     if frame is None:
         return memory
-    from dew.algebra.scan import rotated
+    from dew.nn.kernels.decays import rotated
 
     cos, sin = frame[..., None, :, 0], frame[..., None, :, 1]
     return rotated(memory, cos, -sin if transpose else sin, axis=-2)

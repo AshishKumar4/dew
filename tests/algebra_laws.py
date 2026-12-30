@@ -3,7 +3,7 @@ element its own symbol, a dtype's largest magnitude read as a finite value below
 two sides' equality decided (`_equal`): each comparison the sides hold decided each way in turn (`_cases`),
 each maximum and minimum by each order of the values it compares (`_orderings`), and the two sides'
 difference zero as a rational function of exponentials (`_zero`). The rules' soundness proofs read it
-(tests/test_algebra_rules_sound.py), as does a scan's affine reading (tests/test_linear_scan.py)."""
+(tests/test_algebra_rules_sound.py), as does the doubled inverse's (tests/test_recurrence_forms.py)."""
 
 import functools
 import itertools
