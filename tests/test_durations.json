@@ -1399,98 +1399,100 @@ null,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run": [
-6.796,
+10.813,
 null,
 298192896,
 "task"
 ],
-"tests/test_armada_reuse.py::test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_mainlines_table_holds": 2.756,
+"tests/test_armada_reuse.py::test_a_plan_looks_as_many_rows_up_at_once_as_its_store_answers_best[files]": 0.061,
+"tests/test_armada_reuse.py::test_a_plan_looks_as_many_rows_up_at_once_as_its_store_answers_best[the Worker]": 0.041,
+"tests/test_armada_reuse.py::test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_mainlines_table_holds": 3.151,
 "tests/test_armada_reuse.py::test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplaced": [
-2.28,
+2.398,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller of a task cancelled]": [
-6.255,
+8.744,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller of a task whose artifacts are full]": [
-8.521,
+10.094,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller]": [
-8.349,
+16.778,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[task]": [
-8.627,
+14.114,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_whose_inputs_cannot_be_read_still_asks_for_its_epoch_and_revokes": [
-2.801,
+6.72,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_pinned": [
-2.504,
+3.695,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time": [
-3.637,
+4.341,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file": [
-3.398,
+5.054,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_task_its_cached_row_and_a_targeted_run_name_the_same_tests_a_cpu_can_run": [
-4.698,
+6.146,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_cause": [
-2.434,
+4.284,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_compile_invalid_standalone_string_before_future_import_invalidates_cached_row": [
-2.176,
+1.773,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse": [
-1.633,
+1.4,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_site_classes_keeps_eager_cell_draw_cpu_classes_while_site_costs_excludes_them": [
-0.035,
+0.031,
 null,
 298192896,
 "task"
 ],
 "tests/test_armada_reuse.py::test_the_modules_an_environment_installs_are_owned_as_importlib_tells": [
-3.675,
+1.033,
 null,
 298192896,
 "task"
