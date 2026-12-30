@@ -386,7 +386,9 @@ def read_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Arra
     `declined` it for. Any other reads the two joined, through the attention's own dispatch, which runs it
     or refuses the call it does not take: the block's keys first, so a row that sees its context's first
     `count` `[B]` slots reads one run of keys from the start, stated by its length, where cuDNN would read a
-    mask of it as a dense bias; a mask states a context seen in part alone."""
+    mask of it as a dense bias; a mask states a context seen in part alone. The logits are `block_scores`'s
+    whichever kernel runs it: a kernel that hands the call to the reference would round them to a 16-bit
+    query's dtype."""
     named = chosen_attention()
     if named in ('auto', 'reference'):
         handed = declined if named == 'auto' and backend() == 'gpu' else None
@@ -399,7 +401,7 @@ def read_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Arra
     real = None if seen is None or count is not None else jnp.concatenate(
         [jnp.ones((rows, block), bool), seen], axis=1)
     return scaled_dot_product_attention(query, *joined, dtype=query.dtype, precision=precision,
-                                        implementation=named, key_valid=real,
+                                        implementation=named, key_valid=real, scale_logits=True,
                                         key_value_seq_lengths=None if count is None else count + block)
 
 
