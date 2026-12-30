@@ -13,6 +13,7 @@ import math
 from collections.abc import Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
+import jax
 import numpy as np
 
 from dew._devices import is_gpu
@@ -20,12 +21,11 @@ from dew.telemetry.instrumentation import WeightGather, counting, gathered_weigh
 from dew.training.memory import pipelines
 
 if TYPE_CHECKING:
-    import jax
     from jax.sharding import Mesh
 
     from dew.nn.kernels.targets import GpuTarget
     from dew.training.ladder import Rung
-    from dew.training.planning import FitSearch
+    from dew.training.planning import FitSearch, Planned
 
 _log = logging.getLogger(__name__)
 
@@ -261,12 +261,13 @@ def faster(search: FitSearch, split: int, priced: Priced) -> bool:
 
 class Tried(enum.Enum):
     """How a place a reprice asked fared (`attempted`): its floor no faster than the fit's update
-    (`DEARER`), fit but estimated no faster (`SLOWER`), fit on attached GPUs and held as the fit's
-    challenger (`CHALLENGED`), or missed (`MISSED`)."""
+    (`DEARER`), fit but estimated no faster (`SLOWER`), fit on attached GPUs but handing the state on
+    otherwise than the fit (`UNLIKE`: no contest of the two could hand it from one to the other, `alike`),
+    or missed (`MISSED`)."""
 
     DEARER = enum.auto()
     SLOWER = enum.auto()
-    CHALLENGED = enum.auto()
+    UNLIKE = enum.auto()
     MISSED = enum.auto()
 
 
@@ -280,8 +281,14 @@ def attempted(search: FitSearch, order: Order, named: list[str], priced: Priced)
     reads (`faster`), the search left standing there: each asked while its floor is faster
     (`FitSearch.cheaper`), named the first time, compiled (`FitSearch.fits_here`), and how it fared
     (`Tried`) handed back to `order`, which names the next or ends; None, the search put back at the fit,
-    where it ends (row 21136: the one walk every reprice takes, its order and its misses its own)."""
+    where it ends (row 21136: the one walk every reprice takes, its order and its misses its own). On
+    attached GPUs, where only the two's runs tell (`FitSearch.timed`), the first that fits and hands the
+    state on as the fit does (`alike`) is held as the fit's challenger (`FitSearch.challenger`,
+    `dew.training.contest`), the fit's split returned and the search put back at the fit: no place past it
+    is compiled, none of which a contest could time beside it (row 21278: the walk went on through every
+    order, each a compile, past the one challenger a fit holds)."""
     fit = search.rung_now()
+    plan = search.found(priced.split) if search.timed else None
     asking = next(order, None)
     while asking is not None:
         place, split = asking
@@ -293,10 +300,14 @@ def attempted(search: FitSearch, order: Order, named: list[str], priced: Priced)
                 named.append(search.rung())
             if not search.fits_here(split):
                 tried = Tried.MISSED
-            elif search.timed:
+            elif plan is not None:
                 # Attached GPUs time the two (`dew.training.contest`): no count bounds either's elapsed time.
-                search.challenged(split)
-                tried = Tried.CHALLENGED
+                challenger = search.found(split)
+                if alike(plan, challenger, relaid=search.relaid):
+                    search.challenger = challenger
+                    search.at(fit)
+                    return priced.split
+                tried = Tried.UNLIKE
             elif faster(search, split, priced):
                 return split
             else:
@@ -352,3 +363,25 @@ def lightened(search: FitSearch, finer: Sequence[int], lighter: Sequence[Rung]) 
         index: int | None = 0
         while index is not None and (yield place, finer[index]) is Tried.MISSED:
             index = search.after(finer, index)
+
+
+def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:
+    """Whether two plans of a step hand the run's state on alike, so an update of one follows an update of
+    the other with the state as it is, its window laid out for the next one's split
+    (`dew.training._windows.laid_out`): the same companions, the state each prepare takes and each commit
+    makes placed alike, and the step's arguments placed alike too at one split, the window's microbatches
+    the one thing a split shapes; at one split alone where the state's window is never laid out again
+    (`relaid` False: DiLoCo's groups, whose split their first step binds, `_windows.resumed_stepping`)."""
+    pairs = ((plan.prepare, challenger.prepare), (plan.commit, challenger.commit),
+             (plan.sampled, challenger.sampled))
+    if any((ours is None) != (theirs is None) for ours, theirs in pairs):
+        return False
+
+    def placed(executable: jax.stages.Compiled) -> tuple[list, list]:
+        return jax.tree.leaves(executable.input_shardings), jax.tree.leaves(executable.output_shardings)
+
+    held = all(placed(ours.executable) == placed(theirs.executable)
+               for ours, theirs in pairs if ours is not None and theirs is not None)
+    if plan.split != challenger.split:
+        return held and relaid
+    return held and placed(plan.executable) == placed(challenger.executable)
