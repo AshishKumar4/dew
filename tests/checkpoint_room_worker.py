@@ -311,8 +311,9 @@ def unclearable(args) -> dict:
     it clears a save that failed for room (`unclearable_save`, step 2's every save refused), or as its
     projection's worker deletes the payloads a step kept for its weights alone no longer holds
     (`undeletable_projection`), or a bucket's transport failing as it deletes them, which raises no `OSError`
-    (`untransported_projection`), or as that worker cannot start (`unstartable_projection`). Reports the
-    failure each process raised."""
+    (`untransported_projection`), or as that worker cannot start (`unstartable_projection`), or as it deletes
+    step 1 for the room step 3's save, refused once, needs (`unprunable_save`). Reports the failure each
+    process raised."""
     import threading
     import types
 
@@ -331,7 +332,8 @@ def unclearable(args) -> dict:
                     "unclearable_save": ("cleared", _room),
                     "undeletable_projection": ("_rmtrees", checkpointing),
                     "unstartable_projection": ("threading", checkpointing),
-                    "untransported_projection": ("rmtree", type(epath.Path(run)))}[args.mode]
+                    "untransported_projection": ("rmtree", type(epath.Path(run))),
+                    "unprunable_save": ("rmtree", type(epath.Path(run)))}[args.mode]
     held = getattr(module, name)
 
     class Unstarted(threading.Thread):
@@ -345,6 +347,9 @@ def unclearable(args) -> dict:
 
     def refused(*options) -> None:
         if name == "rmtree":
+            pruned = args.mode == "unprunable_save" and options[0].name.isdigit()
+            if jax.process_index() == 0 and pruned:
+                raise PermissionError(13, f"Permission denied deleting {options[0]}")
             if jax.process_index() == 0 and threading.current_thread().name == "checkpoint projection":
                 raise TransportError(f"the transport ended deleting {options[0]}")
             held(*options)
@@ -360,8 +365,9 @@ def unclearable(args) -> dict:
         refused = types.SimpleNamespace(**{**vars(threading), "Thread": Unstarted if jax.process_index() == 0
                                            else threading.Thread})
 
-    if args.mode == "unclearable_save":
-        checkpoints = Quoted(run, scheduled({2: 1 << 30}), nospace, room=Quota(0), keep=10)
+    if args.mode in ("unclearable_save", "unprunable_save"):
+        refusals = {2: 1 << 30} if args.mode == "unclearable_save" else {3: 1}
+        checkpoints = Quoted(run, scheduled(refusals), nospace, room=Quota(0), keep=10)
     else:
         kept = Keep(latest=1, every=1, weights_only=True) if "projection" in args.mode else 10
         checkpoints = Checkpoints(run, keep=kept)
@@ -374,6 +380,92 @@ def unclearable(args) -> dict:
     finally:
         setattr(module, name, held)
     return {"raised": None}
+
+
+def interrupted_deletion(args) -> dict:
+    """One process saving every step of a fit, its projection's first deletion of what a step kept for its
+    weights alone no longer holds held up until 10 s after an interrupt lands as the run waits for that
+    deletion (`Checkpoints._deleted`): reports the failure the run raised, and whether the deletion still ran
+    as it did (row 21411: the interrupt left the run at once, the deletion running on unjoined, which no
+    close waited for)."""
+    import os
+    import signal
+    import sys
+    import time
+
+    from affine_run import Regression
+
+    import dew.checkpoints as checkpointing
+    from dew.checkpoints import Checkpoints, Keep
+
+    held, started, release = checkpointing._rmtrees, threading.Event(), threading.Event()
+
+    def slow(paths, failures) -> None:
+        if not started.is_set():
+            started.set()
+            release.wait(120)
+        held(paths, failures)
+
+    def waiting() -> bool:
+        frame = sys._current_frames().get(threading.main_thread().ident)
+        while frame is not None and frame.f_code.co_name != "_deleted":
+            frame = frame.f_back
+        return frame is not None
+
+    def interrupting() -> None:
+        started.wait(120)
+        while not waiting():
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(10)
+        release.set()
+
+    checkpointing._rmtrees = slow
+    threading.Thread(target=interrupting, daemon=True).start()
+    raised = None
+    try:
+        fitted(Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True)),
+               Regression(), steps=4)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        running = any(thread.name == "checkpoint projection" and thread.is_alive()
+                      for thread in threading.enumerate())
+        checkpointing._rmtrees = held
+        release.set()
+    return {"raised": raised, "running": running}
+
+
+def replica_local(args) -> dict:
+    """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
+    disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
+    checkpoints opened again: reports the step the pool reads and the directory each process names as the
+    one it reads it from (`Checkpoints.source`), rank 1 the holder's replica."""
+    import shutil
+
+    import jax
+    import optax
+    from affine_run import BATCH, Counting, Regression
+    from jax.experimental import multihost_utils
+
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    def opened() -> Checkpoints:
+        return Checkpoints(str(args.out.parent / "run"), local_every=1,
+                           local_directory=str(args.out.parent / f"local{jax.process_index()}"))
+
+    rows = Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH)
+    with opened() as checkpoints:
+        Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints).fit(
+            rows, steps=2, checkpoint_final=False)
+    if jax.process_index() == 1:
+        shutil.rmtree(checkpoints.local_path)
+    multihost_utils.sync_global_devices("rank 1's local copies lost")
+    with opened() as reopened:
+        latest = reopened.latest
+        return {"latest": latest, "source": None if latest is None else reopened.source(latest)}
 
 
 def unlockable_local(args) -> dict:
@@ -392,7 +484,9 @@ def unlockable_local(args) -> dict:
     flock, resumed = fcntl.flock, args.mode == "unlockable_resume"
 
     def refused(fd, operation):
-        if operation & (fcntl.LOCK_SH if resumed else fcntl.LOCK_EX) and jax.process_index() == 0:
+        # The run's own lock, its writer's publication on its thread untouched.
+        moving = operation & fcntl.LOCK_EX and threading.current_thread() is threading.main_thread()
+        if (operation & fcntl.LOCK_SH if resumed else moving) and jax.process_index() == 0:
             raise (PermissionError(errno.EACCES, "Permission denied") if resumed
                    else OSError(errno.ENOLCK, "No locks available"))
         return flock(fd, operation)
@@ -555,7 +649,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "undeletable_projection": unclearable, "unstartable_projection": unclearable,
          "local_backend_full": local_backend_full, "local_open_refused": local_backend_full,
          "untransported_projection": unclearable, "unlockable_local": unclearable,
-         "unlockable_resume": unclearable,
+         "unlockable_resume": unclearable, "unprunable_save": unclearable,
+         "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

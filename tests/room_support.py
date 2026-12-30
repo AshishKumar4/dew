@@ -114,13 +114,14 @@ class Landing(Checkpoints):
 
 
 class LocalFull(Checkpoints):
-    """Checkpoints whose local copy of step `full` finds its host's disk full as it lands, once: the write its
-    manager began ends with no step committed and its wait raises no space. `held_beside` holds, for each
-    local step, the committed steps on the disk as it was written."""
+    """Checkpoints whose local copy of step `full` fails as it lands, once: the write its manager began ends
+    with no step committed and its wait raises `failure(step)`, no space by default. `held_beside` holds, for
+    each local step, the committed steps on the disk as it was written."""
 
-    def __init__(self, directory: str, full: int, **options):
+    def __init__(self, directory: str, full: int, failure: Callable[[int], BaseException] = nospace,
+                 **options):
         super().__init__(directory, **options)
-        self.full, self._patched, self.held_beside = full, None, {}
+        self.full, self.failure, self._patched, self.held_beside = full, failure, None, {}
 
     def _open_local(self):
         manager = super()._open_local()
@@ -138,7 +139,7 @@ class LocalFull(Checkpoints):
             def wait_until_finished() -> None:
                 waited()
                 if filled:
-                    raise nospace(filled.pop())
+                    raise self.failure(filled.pop())
 
             manager.save, manager.wait_until_finished, self._patched = written, wait_until_finished, manager
         return manager

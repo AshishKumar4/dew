@@ -140,7 +140,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Room, cleared, landed, need, need_here, written
+from dew.checkpoints._room import Room, by_owner, cleared, landed, need, need_here, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -1175,21 +1175,14 @@ class Checkpoints:
         return self._local_manager
 
     def _local_latest(self, *, pinned: tuple[int, object] | None = None) -> int | None:
-        """The newest local step the pool can read (`_local.readable`), or the one of `pinned`, a step and its
-        save's id, where it still can read that save."""
+        """The newest local step the pool can read, or the one of `pinned` (`_local.latest`)."""
         if self._reading_resume is not None:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
-        self._recovery, self._local_place = None, None
-        inventory = _local.held(self)
-        found = _local.readable(self, inventory,
-                                lambda copy: pinned is None or (copy.step, copy.save) == pinned)
-        if found is None:
-            return None
-        self._recovery = found.recovery
-        self._local_place = found.copy.step, inventory.places.get(found.copy, self.local_path)
-        return found.copy.step
+        found = _local.latest(self, pinned)
+        self._recovery, self._local_place = found.recovery, found.place
+        return found.step
 
     def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
         """Share the first holder's read or its failure with those that share this process's agreements."""
@@ -1520,18 +1513,24 @@ class Checkpoints:
         """Join the last projection's deletion (`_project`), every process at one meeting, raising what it
         failed on on every one: process 0's own failure, a `PeerFailure` on the others. A step whose deletion
         failed reads as cut, and its leftovers go at a later process's first projection."""
-        deleting, self._deleting = self._deleting, None
-        if deleting is None:
+        if (deleting := self._deleting) is None:
             return
         worker, failures, _ = deleting
 
         def joined() -> None:
             if worker is not None:
-                interrupts_let(worker.join)
+                try:
+                    interrupts_let(worker.join)
+                finally:  # An interrupt let in waits for the deletion's end, which none can stop, to land.
+                    worker.join()
             if failures:
                 raise failures[0]
 
-        agreed("a projection's deletion settled", joined)
+        try:
+            by_owner("a projection's deletion settled", joined)
+        finally:  # Held until its worker ends: a close, or the next projection, drains it first.
+            if worker is None or not worker.is_alive():
+                self._deleting = None
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES
