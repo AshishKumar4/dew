@@ -1210,8 +1210,8 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
                 wide = vals[0].dtype
                 at_w = jnp.asarray(at, wide)
                 sh = mixed_sources._portable_shares(
-                    list(vals), q, lambda t: jnp.tensordot(at_w, t.astype(wide), axes=1), anchored=True,
-                    known=kn, valid=jnp.asarray(valid_np, wide), norm_eps=1e-6, scaled=True,
+                    list(vals), q, lambda table: jnp.tensordot(at_w, table.astype(wide), axes=1),
+                    anchored=True, known=kn, valid=jnp.asarray(valid_np, wide), norm_eps=1e-6, scaled=True,
                     fixed_scores=fx)
                 nm, _ = mixed_sources._normalized_stream(vals, st, 1e-6, wide, dtype=wide)
                 return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm))
