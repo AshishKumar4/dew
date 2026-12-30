@@ -359,12 +359,23 @@ def lightened(search: FitSearch, finer: Sequence[int], lighter: Sequence[Rung]) 
     """Each of the `finer` splits at each of the `lighter` remats, each keeping more of a recurrence's values
     the fit recomputes (`keeping.RECURRENT`), whose replay reads memory more than it computes: lightest
     first, at the fit's head and options, over the finer splits from the coarsest, each miss's forecast
-    naming the next (`FitSearch.after`); the next place past one that fits or is dearer."""
+    naming the next (`FitSearch.after`); the next place past one that fits or is dearer. Because
+    `FitSearch.cheaper` screens solely by the fit's shared `Floor` at `split`, any `DEARER` split is
+    remembered once and skipped for every remaining place."""
     fit = search.rung_now()
+    dearer: set[int] = set()
     for place in (dataclasses.replace(fit, modules=each.modules) for each in lighter):
         index: int | None = 0
-        while index is not None and (yield place, finer[index]) is Tried.MISSED:
-            index = search.after(finer, index)
+        while index is not None:
+            if (split := finer[index]) in dearer:
+                break
+            outcome = yield place, split
+            if outcome is Tried.MISSED:
+                index = search.after(finer, index)
+            else:
+                if outcome is Tried.DEARER:
+                    dearer.add(split)
+                break
 
 
 def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:

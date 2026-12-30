@@ -1270,6 +1270,32 @@ def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_
                                "declined at its widest": (192, [200, 192])}[way]
 
 
+def test_a_mixed_price_traces_its_computation_once_and_holds_it_while_its_facts_hold():
+    """`launches.mixed_seconds` of a computation of a Rime launch (an indexer's scores) beside XLA's work
+    around it, for a B200 (a ranking pass's price, `qsa._widest_pass`'s widths): one typed trace states its
+    launches' plans and the work around them, none traced again to quote the launches, and a call alike reads
+    the price held, untraced, while the facts it read answer alike (`composites.held_verdict`); a B300's is
+    another target's, traced afresh."""
+    from dew._rime.composites import indexer_scores
+    from dew.nn.kernels import generation, launches
+
+    traced = []
+
+    def scored(query, keys):
+        traced.append(None)
+        return jnp.max(indexer_scores(query, keys, 0.125), axis=-1)
+
+    query = jax.ShapeDtypeStruct((1, 64, 4, 32), jnp.bfloat16)
+    keys = jax.ShapeDtypeStruct((1, 512, 32), jnp.bfloat16)
+    with generation.assumed("sm100"):
+        first = launches.mixed_seconds(("scores", 512), scored, query, keys)
+        again = launches.mixed_seconds(("scores", 512), scored, query, keys)
+    assert len(traced) == 1 and first == again, (traced, first, again)
+    with generation.assumed("sm103"):
+        launches.mixed_seconds(("scores", 512), scored, query, keys)
+    assert len(traced) == 2, traced
+
+
 @pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])
 def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks(queries):
     """A long-budget QSA piece (one row of 64 queries, 4 indexer heads of 32, kept 512 of 4096 windows) whose

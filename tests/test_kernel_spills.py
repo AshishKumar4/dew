@@ -901,3 +901,92 @@ def test_a_binary_states_its_threads_and_the_registers_its_roles_reconfigure_to(
     assert (binary.threads, binary.decreased, binary.raised) == (384, 40, 232), binary
 
 
+def test_compiled_together_with_collecting_compiles_in_parallel_preserves_mesh_shardings_and_defers_untuned():
+    """`collecting()` inside `compiled_together()` lowers on the calling thread, compiles distinct programs
+    concurrently, registers multiple distinct empty collectors for the same pending program by identity,
+    preserves Shardy-propagated multi-device output shardings across chained calls, runs
+    `on_compiled_together` callbacks after settlement, and defers only `Untuned` programs under
+    `picks_read()`."""
+    import secrets
+
+    import kernel_compile as kc
+
+    from dew.nn.kernels import options
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.options import RIME_REWRITER_PASS, without_pass
+    from dew.telemetry.compiles import BACKEND
+
+    f1 = owned_program(lambda x: x * 2.0 + 1.0)
+    f2 = owned_program(lambda x: jnp.sin(x) + 3.0)
+    chained = owned_program(lambda y: y - 5.0)
+    # Distinct per-run constants ensure the two parallel witnesses miss any warm persistent XLA cache.
+    salt_a = 1.0 + (secrets.randbelow(1_000_000) + 1) * 1e-6
+    salt_b = 2.0 + (secrets.randbelow(1_000_000) + 1) * 1e-6
+    f_par_a = owned_program(lambda x: x * salt_a + 1.0)
+    f_par_b = owned_program(lambda x: jnp.cos(x) + salt_b)
+    devices = jax.devices()[:min(2, len(jax.devices()))]
+    mesh = jax.sharding.Mesh(np.array(devices), ("data",))
+    placed = jax.ShapeDtypeStruct((8,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("data")))
+
+    with jax.set_mesh(mesh), options.collecting() as serial:
+        y_serial = f1(placed)
+        chained(y_serial)
+    f1.released()
+    chained.released()
+
+    met = threading.Barrier(2, timeout=10.0)
+    overlapped: list[bool] = []
+
+    def heard(event: str, _duration: float, **_) -> None:
+        if event == BACKEND and threading.current_thread().name.startswith("dew-compile_"):
+            with contextlib.suppress(threading.BrokenBarrierError):
+                party = met.wait()
+                overlapped.append(True)
+                if party == 0:
+                    met.abort()
+
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        with (compiling.using_slots(compiling.CompileSlots(lambda: 2)),
+              jax.set_mesh(mesh), options.compiled_together()):
+            with options.collecting() as parallel:
+                y_par = f1(placed)
+                chained(y_par)
+                f2(placed)
+                f_par_a(placed)
+                f_par_b(placed)
+            # Second fresh empty collector staging the same pending program must also receive its executable.
+            with options.collecting() as second:
+                f2(placed)
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
+    assert overlapped, "expected concurrent XLA compiles under compiled_together+collecting"
+    assert set(serial) <= set(parallel), (set(serial), set(parallel))
+    assert len(second) == 1 and set(second) <= set(parallel), (set(second), set(parallel))
+    assert y_par.sharding == y_serial.sharding, (y_par, y_serial)
+
+    hook_ran: list[set[str]] = []
+    f3 = owned_program(lambda x: x * 3.0 - 1.0)
+    with jax.set_mesh(mesh), options.compiled_together():
+        with options.collecting() as third:
+            f3(placed)
+        options.on_compiled_together(lambda: hook_ran.append(set(third)))
+        assert not hook_ran, "callback must wait until the parallel batch settles"
+    assert hook_ran == [set(third)] and len(third) == 1, (hook_ran, third)
+
+    # Under picks_read(), a real untuned sm90 matmul defers while a sibling elementwise program compiles.
+    gpu_mesh = jax.sharding.Mesh(compile_only_gpus("sm90", 1), ("x",))
+    gpu_sharding = NamedSharding(gpu_mesh, PartitionSpec())
+    lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16, sharding=gpu_sharding)
+    rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16, sharding=gpu_sharding)
+    vec = jax.ShapeDtypeStruct((16,), jnp.float32, sharding=gpu_sharding)
+    ok_prog = owned_program(lambda x: jnp.sin(x) + 7.0, step={"xla_gpu_autotune_level": 0})
+    untuned_prog = owned_program(jnp.matmul, step=without_pass(None, RIME_REWRITER_PASS))
+    with (kc.compiling_for("sm90", gpu_mesh), compiling.for_devices(), compiling.picks_read() as deferred,
+          options.compiled_together(), options.collecting() as picked):
+        ok_prog(vec)
+        untuned_prog(lhs, rhs)
+    assert len(picked) == 1 and deferred == [untuned_prog.called], (picked, deferred)
+    assert ok_prog.keeps() and not untuned_prog.keeps()
+
+

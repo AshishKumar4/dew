@@ -938,10 +938,15 @@ def span_reads(module, reads: ResidualReads, span: tuple[int, int], run: tuple[i
 
     def stacked(sites, *, mid: bool = False):
         held = sites[first - span[0]:end - span[0]]
-        tables, starts, partial = jax.tree.map(
-            lambda *each: jnp.stack(each),
-            *(row(site, layer, mid=mid) for layer, site in zip(range(first, end), held, strict=True)))
-        fixed_scores = batched_fixed_scores(tables, fixed, weights, eps=eps, scaled=reads.scaled)
+        rows = [row(site, layer, mid=mid) for layer, site in zip(range(first, end), held, strict=True)]
+        tables, starts, partial = jax.tree.map(lambda *each: jnp.stack(each), *rows)
+        # `tables` stacks each layer on axis 0 for `jax.lax.scan`, placing `L` ahead of `Replicas.stack`'s
+        # device axis (`[L, devices, r, D]`); `batched_fixed_scores` runs outside the scan and expects valid
+        # `Replicas` with the device axis first (`[devices, L, r, D]`).
+        batched_queries = over_replicas(
+            lambda *each: jnp.stack(each), *(layer_tables.queries for layer_tables, _, _ in rows))
+        fixed_scores = batched_fixed_scores(
+            tables._replace(queries=batched_queries), fixed, weights, eps=eps, scaled=reads.scaled)
         return tables, starts, partial, fixed_scores
 
     eps = module.loop_reads[0].norm_eps

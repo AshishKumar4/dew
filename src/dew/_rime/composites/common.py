@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 from jax import lax
+from jax._src import util as jax_util
 from jax.core import ShapedArray
 from jax.experimental.xla_metadata import set_xla_metadata
 
@@ -115,8 +116,9 @@ def planning_target() -> str | None:
 
 
 @contextlib.contextmanager
-def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
-    """Collect plans for one target, keeping the target fact local to this probe."""
+def plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
+    """Collect the plans of the launches traced in the block for one target, keeping the target fact local
+    to it: what a probe quotes (`quoted`)."""
     planning = _Planning(target_sm)
     with _facts.answering(planning_target), scoped(_PLANNING, planning):
         yield planning.verdicts
@@ -126,15 +128,21 @@ def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
 def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
     """Report each composite's admission after tracing the block under the target's planner."""
     verdicts = []
-    with _plans(target_sm) as calls:
+    with plans(target_sm) as calls:
         yield verdicts
     verdicts.extend((name, plan.reason) for name, plan in calls)
 
 
 def _probe(target_sm: str, launch: Callable, *operands) -> Quote:
-    with _plans(target_sm) as calls:
+    with plans(target_sm) as calls:
         # A fresh wrapper keeps the probe separate from the caller's JIT trace.
         jax.eval_shape(lambda *ops: launch(*ops), *operands)
+    return quoted(calls)
+
+
+def quoted(calls: list[tuple[str, Quote]]) -> Quote:
+    """The verdict and duration of the launches a trace planned (`plans`): none traced, the reasons any
+    refused, no price where any states none, else their seconds summed."""
     if not calls:
         return Quote("no composite", None)
     refused = [f"{name}: {plan.reason}" for name, plan in calls if plan.reason is not None]
@@ -193,6 +201,80 @@ def verdict(sm: str, asked, launch: Callable, *operands) -> str | None:
     return quote(sm, asked, launch, *operands).reason
 
 
+_GENERATION_MOD = None
+_OPTIONS_TUNING_MODS = None
+_ROWS_DISPATCH_MOD = None
+_DERIV_DEPS = None
+_WORK_ATTRS = None
+_VARYING_LIKE = None
+_CONVERT_ELEMENT_TYPE = None
+
+
+def _generation_mod():
+    global _GENERATION_MOD
+    if _GENERATION_MOD is None:
+        from dew.nn.kernels import generation
+
+        _GENERATION_MOD = generation
+    return _GENERATION_MOD
+
+
+def _options_tuning():
+    global _OPTIONS_TUNING_MODS
+    if _OPTIONS_TUNING_MODS is None:
+        from dew.nn.kernels import options, tuning
+
+        _OPTIONS_TUNING_MODS = (options, tuning)
+    return _OPTIONS_TUNING_MODS
+
+
+def _rows_dispatch():
+    global _ROWS_DISPATCH_MOD
+    if _ROWS_DISPATCH_MOD is None:
+        from dew._rime import rows_dispatch
+
+        _ROWS_DISPATCH_MOD = rows_dispatch
+    return _ROWS_DISPATCH_MOD
+
+
+def _deriv_deps():
+    global _DERIV_DEPS
+    if _DERIV_DEPS is None:
+        from dew.nn.derivative_kinds import KernelGlue
+        from dew.nn.derivatives import contracted, declared_tangent, seal_span
+        from dew.nn.kernels.outputs import OUTPUT_DIMS
+
+        _DERIV_DEPS = (KernelGlue, contracted, declared_tangent, seal_span, OUTPUT_DIMS)
+    return _DERIV_DEPS
+
+
+def _work_attrs():
+    global _WORK_ATTRS
+    if _WORK_ATTRS is None:
+        from dew.telemetry.instrumentation import BOUNDED, HARDWARE_FLOPS, MODEL_FLOPS, UNSIZED
+
+        _WORK_ATTRS = (BOUNDED, HARDWARE_FLOPS, MODEL_FLOPS, UNSIZED)
+    return _WORK_ATTRS
+
+
+def _varying_like():
+    global _VARYING_LIKE
+    if _VARYING_LIKE is None:
+        from dew.nn.sharding import varying_like
+
+        _VARYING_LIKE = varying_like
+    return _VARYING_LIKE
+
+
+def _convert_element_type_fn():
+    global _CONVERT_ELEMENT_TYPE
+    if _CONVERT_ELEMENT_TYPE is None:
+        from jax._src.lax.lax import _convert_element_type
+
+        _CONVERT_ELEMENT_TYPE = _convert_element_type
+    return _CONVERT_ELEMENT_TYPE
+
+
 def quote(sm: str, asked, launch: Callable, *operands) -> Quote:
     """Rime's verdict and duration for the exact launches traced at the call's operands: one trace of a call's
     launches for every call alike in a process (a model's layers of one shape, its forward and its dispatch's
@@ -202,23 +284,36 @@ def quote(sm: str, asked, launch: Callable, *operands) -> Quote:
     each answers as it did (`_facts.still`), and those facts read again where it is (`_facts.replay`). The
     probe's routes are its own (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller
     runs. The one cache of the planner's verdicts."""
-    from dew.nn.kernels import generation
+    return held_verdict(sm, asked, operands, lambda unplaced: _probe(sm, launch, *unplaced))
 
-    operands = jax.tree.map(_unplaced, operands)
+
+def held_verdict[Found](sm: str, asked, operands: tuple, compute: Callable[[tuple], Found]) -> Found:
+    """`compute(operands)` (each abstract operand unplaced, `_unplaced`) for every call alike in a process, by
+    its key (`verdict_key`: `sm`, the context a trace reads, `asked` and the operands' types), held beside the
+    facts it read (`_facts.recording`), so it is computed again only where each answers as it did
+    (`_facts.still`), and those facts read again where it is (`_facts.replay`); its trace's routes its own
+    (`generation.routes(alone=True)`): decisions no caller runs. The one cache of what a trace of a call's
+    launches states: a quote of them (`quote`), or of them and the work around them (`dew.nn.kernels.
+    launches.mixed_seconds`)."""
+    generation = _generation_mod()
+    operands = (tuple(_unplaced(op) for op in operands)
+                if all(op is None or isinstance(op, (_ABSTRACT, _ARRAYS, _PLAIN)) for op in operands)
+                else jax.tree.map(_unplaced, operands))
     place, held = verdict_key(sm, (asked, operands))
-    for quoted, reads, _ in _VERDICTS.get(place, ()):
+    for found, reads, _ in _VERDICTS.get(place, ()):
         if _facts.still(reads):
             _facts.replay(reads)
-            return quoted
+            return found
     with _facts.recording() as reads, generation.routes(alone=True):
-        quoted = _probe(sm, launch, *operands)
-    _VERDICTS.setdefault(place, []).append((quoted, _facts.copied(reads), held))
-    return quoted
+        found = compute(operands)
+    _VERDICTS.setdefault(place, []).append((found, _facts.copied(reads), held))
+    return found
 
 
-_VERDICTS: dict[Hashable, list[tuple[Quote, _facts.Facts, tuple]]] = {}
-"""Rime's planner's verdicts by their key (`verdict`), each beside the facts its trace read and the objects
-its key names by identity, which the entry holds so that no other takes their ids."""
+_VERDICTS: dict[Hashable, list[tuple[Any, _facts.Facts, tuple]]] = {}
+"""What traces of calls' launches state by their key (`held_verdict`): a quote or a mixed price, each beside
+the facts its trace read and the objects its key names by identity, which the entry holds so that no other
+takes their ids."""
 
 
 def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
@@ -231,7 +326,7 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     closes over, each keyed so: a launch a call builds anew, closing over its statics, keyed alike for every
     call alike), a partial by its function and arguments, a dataclass by its fields' keys, and any other leaf
     by its identity; the objects keyed by identity returned apart."""
-    from dew.nn.kernels import options, tuning
+    options, tuning = _options_tuning()
 
     held: list = []
     parted: dict[int, Hashable | None] = {}
@@ -295,9 +390,7 @@ def declined_here(launch: Callable, *operands) -> str | None:
 
 def quote_here(launch: Callable, *operands) -> Quote:
     """Quote a launch against the active target and its actual hardware limits."""
-    from dew._rime.rows_dispatch import target_sm
-
-    if (sm := target_sm()) is None:
+    if (sm := _rows_dispatch().target_sm()) is None:
         return Quote("no target names Rime's GPU", None)
     return quote(sm, launch, launch, *operands)
 
@@ -333,7 +426,7 @@ def in_meaning() -> bool:
 
 
 def _verdict(plan: XlaCompositePlanDict) -> str | None:
-    """The planner's reason for refusing a composite's `plan` (`composite_plan`); None where it takes it."""
+    """The planner's reason for refusing a composite's `plan` (`_plan_of`); None where it takes it."""
     return None if plan["admitted"] else (plan["reason"] or "declined")
 
 
@@ -397,67 +490,26 @@ def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule,
     return _emitted(name, decomposition, work, args, attrs)
 
 
-def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
-                attrs: Mapping[str, AttrInput], *, inlined: Callable[..., T] | None = None) -> T:
-    """`_emit_working`'s composite, or `_emit_inlined`'s."""
-    from dew._rime.rows_dispatch import target_sm
-    from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.derivatives import contracted, declared_tangent
-    from dew.nn.kernels.outputs import OUTPUT_DIMS
+@functools.lru_cache(maxsize=1024)
+def _declared_composite(
+    name: str,
+    decomposition: Callable,
+    body: Callable,
+    clean_entries: tuple[tuple[str, type, bool | int | float | str | tuple[int, ...]], ...],
+    stated_entries: tuple[tuple[str, str], ...],
+) -> Callable:
+    """Build and cache the `declared_tangent` wrapper for one `(name, decomposition, body, attrs, metadata)`
+    so repeated layer emissions reuse one immutable `launched` closure instead of allocating fresh wrappers
+    and re-digesting them on every call."""
+    kernel_glue, contracted, declared_tangent, seal_span, _ = _deriv_deps()
+    clean = types.MappingProxyType({key: attr for key, _, attr in clean_entries})
+    stated = types.MappingProxyType(dict(stated_entries))
+    composite = lax.composite(body, name=name, version=COMPOSITE_VERSION)
 
-    clean = {k: v for k, raw in _formed(name, attrs).items() if (v := _normalize_attr(raw)) is not None}
-    planning = _PLANNING.get()
-    if _makes_nothing(decomposition, args, clean):
-        # Nothing to make (a grouped product of no rows): no launch, every planner taking it.
-        if planning is not None:
-            planning.verdicts.append((name, Quote(None, 0.0)))
-        return decomposition(*args, **clean)
-    if planning is not None:
-        # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
-        planning_target()
-        jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
-        plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
-        planning.verdicts.append((name, Quote(_verdict(plan), plan["seconds"])))
-        if planning.apart:
-            return decomposition(*args, **clean)
-        # Its results as the planner's probe reads them, their types alone: the decomposition traced once
-        # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
-        # Each varying over its operands' manual axes, as the decomposition's own output does (no composite
-        # holds a collective): a carry, branch or pullback in a manual region reads its type.
-        from dew.nn.sharding import varying_like
-
-        tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
-    if _MEANING.get():
-        return decomposition(*args, **clean)
-
-    # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
-    def meaning(*operands: jax.Array) -> T:
+    def meaning(*operands: jax.Array):
         return decomposition(*operands, **clean)
 
-    # A program traced for a CUDA target must be admitted by Rime's lowering: silently emitting a declined
-    # composite lets XLA inline its plain-JAX decomposition unnoticed. Raise `CompositeDeclined` outside
-    # probe contexts (`planned`) instead; any non-CUDA trace runs the decomposition XLA inlines.
-    sm = target_sm()
-    if sm is None:
-        stated: dict[str, str] = {}
-    else:
-        plan = composite_plan(sm, name, decomposition, clean, args)
-        if not plan["admitted"]:
-            raise CompositeDeclined(name, sm, plan["reason"] or "declined")
-        dims = _launch_dims(plan)
-        stated = {**({} if dims is None else {OUTPUT_DIMS: dims}),
-                  **_stated_work(work, decomposition, clean, args)}
-    composite = lax.composite(decomposition if sm is None or inlined is None else inlined, name=name,
-                              version=COMPOSITE_VERSION)
-
-    def launched(*operands: jax.Array) -> T:
-        # Its results' own operation states them, the composite alone: a scope would state them on every
-        # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
-        # A launch its call chose stays Rime's within a forced-XLA call around it (`xla_passthrough`): its
-        # mark stated off, which a nested call's lowering keeps over the marked call's. Traced in a scope of
-        # its name, its decomposition's operations among it: the traced name XLA keeps on whatever runs it
-        # after partitioning, Rime's launch or what Rime leaves it to (`instrumentation.RIME_COMPOSITES`).
+    def launched(*operands: jax.Array):
         with set_xla_metadata(**{NO_FUSION: "0"}), jax.named_scope(name):
             made = composite(*operands, **clean)
         if not stated:
@@ -465,60 +517,92 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **stated), made)
 
     def tangent(primals, tangents):
-        # The value the declared function's own, so a derivative of this rule meets the rule again.
         return declared(*primals), jax.jvp(meaning, primals, tangents)[1]
 
     declared = contracted("test_silu_holds_every_order")(
-        declared_tangent(KernelGlue(), launched, tangent))
-    return declared(*args)
+        declared_tangent(kernel_glue(), launched, tangent))
+    seal_span(launched, (body,))
+    seal_span(tangent, (decomposition, body))
+    return declared
 
 
-def _stated_work(work: WorkRule, decomposition: Callable, attrs: Mapping[str, AttrInput],
-                 operands: tuple[jax.Array, ...]) -> dict[str, str]:
-    """The frontend attributes a launch states its work by (`Work`, `work`'s), or unsized where `work` cannot
-    state it (`instrumentation.UNSIZED`: a loop of products whose trips its decomposition does not state).
-    Once for each rule, decomposition, attributes and operand types (`_work_of`)."""
-    from dew.telemetry.instrumentation import BOUNDED, HARDWARE_FLOPS, MODEL_FLOPS, UNSIZED
+jax_util.register_cache(_declared_composite, "dew._rime.composites.common._declared_composite")
 
-    stated = _work_of(work, decomposition, tuple(sorted(attrs.items())), _types(operands))
-    if isinstance(stated, str):
-        _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", stated)
-        return {UNSIZED: "1"}
-    return {MODEL_FLOPS: repr(stated.model), HARDWARE_FLOPS: repr(stated.hardware),
-            **({BOUNDED: "1"} if stated.bounded else {})}
+
+type _AttrEntries = tuple[tuple[str, type, bool | int | float | str | tuple[int, ...]], ...]
+
+
+def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
+                attrs: Mapping[str, AttrInput], *, inlined: Callable[..., T] | None = None) -> T:
+    """`_emit_working`'s composite, or `_emit_inlined`'s."""
+    clean = {k: v for k, raw in _formed(name, attrs).items() if (v := _normalize_attr(raw)) is not None}
+    planning = _PLANNING.get()
+    if _makes_nothing(decomposition, args, clean):
+        # Nothing to make (a grouped product of no rows): no launch, every planner taking it.
+        if planning is not None:
+            planning.verdicts.append((name, Quote(None, 0.0)))
+        return decomposition(*args, **clean)
+    if planning is None and _MEANING.get():
+        return decomposition(*args, **clean)
+    clean_entries: _AttrEntries = tuple((k, type(v), v) for k, v in sorted(clean.items()))
+    rows_dispatch = _rows_dispatch()
+    sm = planning.target_sm if planning is not None else rows_dispatch.target_sm()
+    if planning is not None:
+        # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
+        planning_target()
+        jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
+    operand_types = _types(args) if sm is not None else ()
+    plan, dims = (
+        (None, None) if sm is None
+        else _plan_of(sm, rows_dispatch.target_facts(sm), name, decomposition, clean_entries, operand_types))
+    if planning is not None:
+        assert plan is not None
+        planning.verdicts.append((name, Quote(_verdict(plan), plan["seconds"])))
+        if planning.apart:
+            return decomposition(*args, **clean)
+        varying_like = _varying_like()
+        tree, typed = _results_of(decomposition, clean_entries, operand_types)
+        return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
+    if plan is None:
+        stated_entries: tuple[tuple[str, str], ...] = ()
+    else:
+        if not plan["admitted"]:
+            assert sm is not None
+            raise CompositeDeclined(name, sm, plan["reason"] or "declined")
+        work_entries = _work_of(work, decomposition, clean_entries, operand_types)
+        if dims is None:
+            stated_entries = work_entries
+        else:
+            _, _, _, _, output_dims = _deriv_deps()
+            stated_entries = tuple(sorted(((output_dims, dims), *work_entries)))
+    body = decomposition if sm is None or inlined is None else inlined
+    return _declared_composite(name, decomposition, body, clean_entries, stated_entries)(*args)
 
 
 @functools.lru_cache(maxsize=1024)
-def _work_of(work: WorkRule, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
-             operands: tuple[jax.ShapeDtypeStruct, ...]) -> Work | str:
-    """`work`'s statement of a launch of `decomposition` at `operands`, or why it cannot state it."""
+def _work_of(work: WorkRule, decomposition: Callable, clean_entries: _AttrEntries,
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> tuple[tuple[str, str], ...]:
+    """`work`'s frontend FLOP attributes for `decomposition` at `operands`, cached once per shape."""
     from dew.nn.flops import MissingFlopsCount
 
+    bounded, hardware_flops, model_flops, unsized = _work_attrs()
+    attrs = {key: attr for key, _, attr in clean_entries}
     try:
-        return work(decomposition, operands, **dict(attrs))
+        stated = work(decomposition, operands, **attrs)
     except MissingFlopsCount as missing:
-        return str(missing)
+        _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", str(missing))
+        return ((unsized, "1"),)
+    entries = {model_flops: repr(stated.model), hardware_flops: repr(stated.hardware),
+               **({bounded: "1"} if stated.bounded else {})}
+    return tuple(sorted(entries.items()))
 
 
 def _launch_dims(plan: XlaCompositePlanDict) -> str | None:
     """The dimensions a launch states its outputs by (`OUTPUT_DIMS`, which a step's walk reads a launch's
     buffers by, `live_buffers._custom`, and a fit search scales them with its rows by), as its kernel's
-    contract states them (`plan`'s, `composite_plan`); None where Rime declines it."""
+    contract states them (`plan`'s, `_plan_of`); None where Rime declines it."""
     dims = plan["output_dims"] if plan["admitted"] else None
     return None if dims is None else json.dumps(dims, separators=(",", ":"))
-
-
-def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[str, AttrInput],
-                   operands: tuple[jax.Array, ...]) -> XlaCompositePlanDict:
-    """Rime's plan of `name`'s launch on `sm` over `operands` (`rime.codegen_plan_xla_composite`), its
-    results typed as `decomposition`'s, planned and not emitted, on the target's device as XLA describes it
-    to Rime's lowering (`rows_dispatch.target_facts`: its multiprocessors and a block's opt-in shared memory):
-    whether its lowering admits it (and why not), its layouts and aliases, and its outputs' dimensions as its
-    kernel's contract states them. The one statement a launch's admission and its dimensions are read from,
-    once for each composite, attributes, operand types and device."""
-    from dew._rime.rows_dispatch import target_facts
-
-    return _plan_of(sm, target_facts(sm), name, decomposition, tuple(sorted(attrs.items())), _types(operands))
 
 
 def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
@@ -531,13 +615,11 @@ def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
 def _placeholder(output: jax.ShapeDtypeStruct) -> jax.Array:
     """A probe's value of `output`'s type, its weak type among it, so the launch glue around it promotes as
     the program's own output does (`_emitted` within `planned`)."""
-    from jax._src.lax.lax import _convert_element_type
-
     zeros = lax.full(output.shape, 0, output.dtype)
     if not output.weak_type:
         return zeros
     # `jnp.asarray` keeps the weak type of what it is handed and types it an Array.
-    return jnp.asarray(_convert_element_type(zeros, output.dtype, weak_type=True))
+    return jnp.asarray(_convert_element_type_fn()(zeros, output.dtype, weak_type=True))
 
 
 _Typed = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]
@@ -546,14 +628,15 @@ unplaced."""
 
 
 @functools.lru_cache(maxsize=1024)
-def _results_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+def _results_of(decomposition: Callable, clean_entries: _AttrEntries,
                 operands: tuple[jax.ShapeDtypeStruct, ...]) -> _Typed:
-    """`decomposition`'s results at `operands` under `attrs`: their tree and types, traced once
+    """`decomposition`'s results at `operands` under `clean_entries`: their tree and types, traced once
     (`jax.eval_shape`) for every plan and planner's probe of a call alike, each at its shape, dtype and weak
     type alone (a context mesh's placement no part of the key, as the probe's operands are unplaced:
     `_unplaced`), and outside any open planner, so nothing it traces adds a verdict."""
+    attrs = {key: attr for key, _, attr in clean_entries}
     with scoped(_PLANNING, None):
-        leaves, tree = jax.tree.flatten(jax.eval_shape(functools.partial(decomposition, **dict(attrs)),
+        leaves, tree = jax.tree.flatten(jax.eval_shape(functools.partial(decomposition, **attrs),
                                                        *operands))
     return tree, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, weak_type=leaf.weak_type)
                        for leaf in leaves)
@@ -561,17 +644,21 @@ def _results_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...
 
 @functools.lru_cache(maxsize=1024)
 def _plan_of(sm: str, facts: tuple[int, int], name: str, decomposition: Callable,
-             attrs: tuple[tuple[str, AttrInput], ...],
-             operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
+             clean_entries: _AttrEntries,
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> tuple[XlaCompositePlanDict, str | None]:
     sm_count, shared = facts
-    _, typed = _results_of(decomposition, attrs, operands)
-    return _rime.codegen_plan_xla_composite(sm, name, operands, typed, dict(attrs),
+    _, typed = _results_of(decomposition, clean_entries, operands)
+    pairs = tuple((key, attr) for key, _, attr in clean_entries)
+    plan = _rime.codegen_plan_xla_composite(sm, name, operands, typed, dict(pairs),
                                             sm_count=sm_count, smem_per_block_optin=shared)
+    return plan, _launch_dims(plan)
 
 
 def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:
     """Whether a composite at `args` makes no element: every output of its decomposition empty, which only an
     empty operand allows (its shapes traced only then)."""
+    if all(isinstance(arg, _ARRAYS) and 0 not in arg.shape for arg in args):
+        return False
     if all(math.prod(jnp.shape(arg)) for arg in jax.tree.leaves(args)):
         return False
     made = jax.eval_shape(lambda *operands: decomposition(*operands, **attrs), *args)
@@ -671,9 +758,7 @@ def formed_accurate(accurate: bool | None) -> bool:
     (`generation.numerics`)."""
     if accurate is not None:
         return accurate
-    from dew.nn.kernels import generation
-
-    return generation.numerics().accurate
+    return _generation_mod().numerics().accurate
 
 
 def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput]:

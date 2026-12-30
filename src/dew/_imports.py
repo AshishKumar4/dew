@@ -14,7 +14,7 @@ import contextlib
 import itertools
 import re
 import threading
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 _IMPORTERS = frozenset({"import_module", "__import__"})
 _LOADERS = frozenset({"spec_from_file_location", "exec_module", "run_path", "run_module"})
@@ -96,6 +96,7 @@ class Walk:
         # Each module's summary (its imports, sites, lookups and tables read) by the code its walk passes
         # through none of (`apart`) and its name: one read past no excluded package's table is every scope's.
         self._summaries: dict[tuple[tuple[str, ...], str], SeededModule] = {}
+        self._walked_own: set[tuple[tuple[str, ...], str]] = set()
         self._apart: tuple[str, ...] = ()
         self._table_looked: dict[str, frozenset[str]] = {}
         self._looking: list[set[str]] = []
@@ -135,7 +136,7 @@ class Walk:
         their own files, so a closure kept for later is held to those lookups alone, not to every lookup the
         process made (`dew._code`'s `_sound`)."""
         with self._walking:
-            return frozenset().union(*(self._summaries[apart, module][2] for module in modules))
+            return frozenset().union(*(self._summary_required(apart, module)[2] for module in modules))
 
     def module_entry(self, module: str, apart: tuple[str, ...] = ()
                      ) -> tuple[list[str], list[str], list[str], list[str]]:
@@ -143,8 +144,14 @@ class Walk:
         modules, dynamic sites, looked-up names, and lazy packages whose tables it queried (in first-read
         order)."""
         with self._walking:
-            imported, sites, looked, tables_used = self._summaries[apart, module]
+            imported, sites, looked, tables_used = self._summary_required(apart, module)
             return sorted(imported), list(sites), sorted(looked), list(tables_used)
+
+    def _summary_required(self, apart: tuple[str, ...], module: str) -> SeededModule:
+        found = self._summary_for(apart, module)
+        if found is None:
+            raise KeyError((apart, module))
+        return found
 
     @contextlib.contextmanager
     def seeding(self, seed: Callable[[str], SeededModule | None]) -> Iterator[None]:
@@ -156,6 +163,60 @@ class Walk:
                 yield
             finally:
                 self._seed = previous
+
+    def _summary_for(self, apart: tuple[str, ...], module: str, *, own_only: bool = False
+                     ) -> SeededModule | None:
+        key = (apart, module)
+        if (held := self._summaries.get(key)) is not None and (not own_only or key in self._walked_own):
+            return held
+        whole_key = ((), module)
+        if (apart and (whole := self._summaries.get(whole_key)) is not None
+                and (not own_only or whole_key in self._walked_own)
+                and not any(beneath(package, apart) for package in whole[3])):
+            return whole
+        return None
+
+    def _traverse(
+        self,
+        roots: Sequence[str],
+        apart: tuple[str, ...],
+        resolve: Callable[[str], tuple[frozenset[str], tuple[str, ...]] | None],
+        *,
+        release_ast: bool,
+    ) -> tuple[frozenset[str], tuple[str, ...]] | None:
+        seen: set[str] = set()
+        sites: set[str] = set()
+        pending = [root for root in roots if not beneath(root, apart)]
+        while pending:
+            module = pending.pop()
+            if module in seen:
+                continue
+            resolved_mod = resolve(module)
+            if resolved_mod is None:
+                return None
+            seen.add(module)
+            imported, found = resolved_mod
+            sites.update(found)
+            pending.extend(name for name in imported - seen if not beneath(name, apart))
+            if release_ast:
+                self._parsed.pop(module, None)
+                self._trees.pop(module, None)
+                self._sources.pop(module, None)
+        return frozenset(seen), tuple(sorted(sites))
+
+    def cached_closure(self, roots: Sequence[str], apart: tuple[str, ...] = ()
+                       ) -> tuple[frozenset[str], tuple[str, ...]] | None:
+        """Return `(modules, sites)` purely from summaries parsed by this process's own AST walk via the
+        canonical traversal (never cross-hydrating unverified disk summaries across roots), else `None`."""
+        with self._walking:
+            if any(not self.holds(root) for root in roots):
+                return None
+            return self._traverse(
+                roots, apart,
+                lambda module: (None if (summary := self._summary_for(apart, module, own_only=True)) is None
+                                else summary[:2]),
+                release_ast=False,
+            )
 
     def parsed(self, module: str) -> ast.Module:
         """`module`'s whole tree, its TYPE_CHECKING blocks among it, parsed once a walk: what a type checker
@@ -211,12 +272,9 @@ class Walk:
         with self._walking:
             apart = self._apart
             key = (apart, module)
-            if (held := self._summaries.get(key)) is not None:
+            if (held := self._summary_for(apart, module)) is not None:
+                self._summaries.setdefault(key, held)
                 return held[:2]
-            whole = self._summaries.get(((), module))
-            if apart and whole is not None and not any(beneath(package, apart) for package in whole[3]):
-                self._summaries[key] = whole
-                return whole[:2]
             if self._seed is not None and (seeded := self._seed(module)) is not None:
                 self._summaries[key] = seeded
                 return seeded[:2]
@@ -239,6 +297,7 @@ class Walk:
                 tables_used = tuple(self._using_tables.pop())
             summary = (frozenset(found.modules - {module}), tuple(sorted(found.sites)), looked, tables_used)
             self._summaries[key] = summary
+            self._walked_own.add(key)
             return summary[:2]
 
     def closure(self, *roots: str, apart: tuple[str, ...] = ()) -> tuple[frozenset[str], tuple[str, ...]]:
@@ -253,28 +312,16 @@ class Walk:
             if absent:
                 raise LookupError(f"no module of the tree is named {', '.join(absent)}")
             scope, self._apart = self._apart, apart
-            seen: set[str] = set()
-            sites: set[str] = set()
-            pending = [root for root in roots if not beneath(root, apart)]
             try:
-                while pending:
-                    module = pending.pop()
-                    if module in seen:
-                        continue
-                    seen.add(module)
-                    imported, found = self.imports(module)
-                    sites.update(found)
-                    pending.extend(name for name in imported - seen if not beneath(name, apart))
-                    self._parsed.pop(module, None)
-                    self._trees.pop(module, None)
-                    self._sources.pop(module, None)
+                walked_closure = self._traverse(roots, apart, self.imports, release_ast=True)
+                assert walked_closure is not None
+                return walked_closure
             finally:
                 # Let go however the walk ends, a module changed under it among them (`_Changed`).
                 self._parsed.clear()
                 self._trees.clear()
                 self._sources.clear()
                 self._apart = scope
-            return frozenset(seen), tuple(sorted(sites))
 
 
 def beneath(module: str, names: Collection[str]) -> bool:

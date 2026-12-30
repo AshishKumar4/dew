@@ -1925,3 +1925,90 @@ def test_span_offsets_shared_slots_cancelling_cotangents():
     assert_as_exact(jax.jit(shared_grad), dew_path(jax.jit(mat_grad)), _draw,
                     "shared SpanOffsets slots with cancelling cotangents", seeds=8,
                     truth_fn=jax.jit(truth_grad))
+
+
+def test_differential_attention_reference_writes_no_fp32_normed_copy():
+    """MFU03: `DecoderBlock._reference` scales the small `[B, S, H]` strength projection by the inverse RMS
+    instead of materializing a full `[B, S, D]` fp32 normalized copy across `value_and_grad` on `sm103`,
+    while holding float64 parity against `residual_rmsnorm(stream) @ strength + bias`."""
+    import math
+
+    from cold_compiles import uncached
+    from kernel_compile import lowered_for
+    from reference_error import assert_rows_near
+
+    from dew.nn.activations import logistic
+    from dew.nn.attention_residuals import AppliedShift, PassRead
+    from dew.nn.backbones import decoder_block
+    from dew.nn.inputs import REFERENCE_START, Reference
+    from dew.nn.norms import residual_rmsnorm
+    from dew.training.live_buffers import assignment_of
+
+    # 1. Float64 value + gradient parity of `DecoderBlock._reference` against normed-first formula.
+    reads = ResidualReads(1, TimeReads(3), differential_attention=True)
+    small = CausalTransformer(vocab_size=VOCAB, num_layers=1, emb_features=32, num_heads=4, num_kv_heads=2,
+                              head_dim=8, mlp_features=64, max_seq_len=16, dtype="float64",
+                              loop=Loop(2, step_norm=False, rule=reads))
+    block, = small.counted_blocks()
+    rng = np.random.default_rng(20922)
+    x_np = rng.normal(size=(2, 8, 32))
+    cot_np = rng.normal(size=(2, 8, 4))
+
+    def ref_strength(stream_in, strength_in, bias_in):
+        normed = residual_rmsnorm(stream_in, block.norm_eps)
+        logits = jnp.einsum('...d,dh->...h', normed, strength_in) + bias_in
+        start = (logistic(jnp.asarray(decoder_block._STRENGTH_START, jnp.float64))
+                 - jnp.asarray(REFERENCE_START, jnp.float64))
+        return jnp.sum((logistic(logits) - start) * jnp.asarray(cot_np, jnp.float64))
+
+    with jax.enable_x64(new_val=True):
+        v_small = nn.unbox(block.init(jax.random.key(0), jnp.asarray(x_np, jnp.float64)))
+        v_small["params"]["differential_strength"] = jnp.asarray(rng.normal(size=(32, 4)) * 0.2, jnp.float64)
+        v_small["params"]["differential_bias"] = jnp.asarray(rng.normal(size=(4,)) * 0.1, jnp.float64)
+
+        def got_strength(stream_in, strength_in, bias_in):
+            params = {**v_small, "params": {**v_small["params"],
+                                            "differential_strength": strength_in,
+                                            "differential_bias": bias_in}}
+            passed = PassRead(AppliedShift(stream_in, stream_in, stream_in.dtype), differential=True)
+            ref = block.apply(params, passed, stream_in, method=block._reference)
+            assert isinstance(ref, Reference)
+            return jnp.sum(ref.strength * jnp.asarray(cot_np, jnp.float64))
+
+        got_vg = jax.value_and_grad(got_strength, argnums=(0, 1, 2))(
+            jnp.asarray(x_np, jnp.float64), v_small["params"]["differential_strength"],
+            v_small["params"]["differential_bias"])
+        ref_vg = jax.value_and_grad(ref_strength, argnums=(0, 1, 2))(
+            jnp.asarray(x_np, jnp.float64), v_small["params"]["differential_strength"],
+            v_small["params"]["differential_bias"])
+    for g_leaf, r_leaf in zip(jax.tree.leaves(got_vg), jax.tree.leaves(ref_vg), strict=True):
+        assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                         np.asarray(r_leaf, np.float64).reshape(-1, 1),
+                         "differential _reference f64", scaled=1e-11)
+
+    # 2. Production sm103 bf16 live-buffer check: at most 1 full-width fp32 buffer (the cotangent alone,
+    # never a saved `[B, S, D]` fp32 normed copy).
+    batch, seq, width, heads = 2, 2048, 2048, 32
+    big = CausalTransformer(vocab_size=128, num_layers=1, emb_features=width, num_heads=heads,
+                            num_kv_heads=4, head_dim=64, mlp_features=4096, max_seq_len=seq,
+                            dtype="bfloat16", loop=Loop(2, step_norm=False, rule=reads))
+    big_block, = big.counted_blocks()
+    x_sp = jax.ShapeDtypeStruct((batch, seq, width), jnp.bfloat16)
+    v_big = nn.unbox(jax.eval_shape(big_block.init, jax.random.key(0), x_sp))
+    cot_sp = jax.ShapeDtypeStruct((batch, seq, heads), jnp.float32)
+
+    def sm103_step(variables, stream_in, cot_in):
+        passed = PassRead(AppliedShift(stream_in, stream_in, stream_in.dtype), differential=True)
+        ref = big_block.apply(variables, passed, stream_in, method=big_block._reference)
+        assert isinstance(ref, Reference)
+        return jnp.sum(ref.strength * cot_in)
+
+    with uncached():
+        comp = lowered_for(jax.value_and_grad(sm103_step, argnums=(0, 1)),
+                           (v_big, x_sp, cot_sp), "sm103").compile()
+    intervals = assignment_of(comp).intervals()
+    assert intervals is not None
+    full_elems = batch * seq * width
+    wide = [(iv.instruction, iv.shape) for iv in intervals
+            if iv.dtype == "f32" and math.prod(iv.shape) == full_elems]
+    assert len(wide) <= 1, wide

@@ -251,8 +251,17 @@ def test_a_hooked_launch_keys_by_what_its_hooks_compute_and_round_trips():
 
     first, again_alike = keyed(closure(2.0), closure(3.0), (0,)), keyed(closure(2.0), closure(3.0), (0,))
     assert key(first) == key(again_alike)
+    assert isinstance(first.op, _HookedKernel)
+    assert isinstance(first.op.prologue, str) and first.op.prologue.startswith("traced:v2:")
     [again] = stored([first])
     assert (again.op, again.autotuning_cache_key) == key(first)
+    # Warm-store coexistence: a pre-existing legacy `traced:` entry stays intact while `traced:v2:` loads.
+    legacy = json.loads(json.dumps(pick_store._entry(pick_store._described(first), tuning.Timings())))
+    legacy["op"]["fields"]["prologue"] = "traced:0000000000000000"
+    current = pick_store._entry(pick_store._described(first), tuning.Timings())
+    raw = json.dumps({"device_kind": "test", "data": [legacy, current]}).encode()
+    ours, foreign = pick_store._partitioned("test.json", raw)
+    assert not foreign and len(ours) == 2 and pick_store._stored_key(first) in ours
     added = functools.partial(lambda combine, tile: combine(tile, tile), jnp.add)
     multiplied = functools.partial(lambda combine, tile: combine(tile, tile), jnp.multiply)
     assert key(keyed(closure(2.0), added, (0,))) != key(keyed(closure(2.0), multiplied, (0,)))

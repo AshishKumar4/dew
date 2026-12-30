@@ -1517,23 +1517,36 @@ def _blocks_summed(lhs_t, rhs_t, group_blocks, row_scales, column_scales) -> jax
     """`blockwise_fp8_kernel_gradient`'s portable arm: each 128-row block's scaled partial as the blockwise
     product's portable arm forms one (`xla_products.step_scaled`: the block's FP8 values' products,
     exact in bfloat16, summed into fp32 by the ragged dot XLA folds into no FP8 GEMM, then its depth rows'
-    and columns' scales), added in order into its group's fp32 sum. A dot of the widened codes was folded
-    by XLA into cuBLASLt's narrower-summing FP8 GEMM under deterministic ops, far further from float64 on
-    a GH200."""
-    depth, width, blocks = lhs_t.shape[0], rhs_t.shape[0], row_scales.shape[0]
-    groups = group_blocks.shape[0]
-    owner = jnp.repeat(jnp.arange(groups), group_blocks, total_repeat_length=blocks)
-    every_row = jnp.asarray([depth], jnp.int32)
+    and columns' scales), added in order into its group's fp32 sum."""
+    groups, total_blocks = group_blocks.shape[0], row_scales.shape[0]
+    owner = jnp.repeat(jnp.arange(groups), group_blocks, total_repeat_length=total_blocks)
 
-    def block(index, total):
-        rows = jax.lax.dynamic_slice_in_dim(lhs_t, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
-        columns = jax.lax.dynamic_slice_in_dim(rhs_t, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
-        # The block as a one-block product: the depth's rows its rows, the block's columns its one matrix.
-        scaled = xla_products.step_scaled(rows, columns.T[None], every_row, row_scales[index][None],
-                                            column_scales[index][None, None])
-        return total.at[owner[index]].add(scaled)
+    def run(local_operands: tuple[jax.Array, ...]) -> jax.Array:
+        local_lhs, local_rhs, local_owner, local_rows, local_cols = local_operands
+        depth, width, blocks = local_lhs.shape[0], local_rhs.shape[0], local_rows.shape[0]
+        every_row = jnp.asarray([depth], jnp.int32)
+        if groups == 1 and blocks == 1:
+            return xla_products.step_scaled(local_lhs, local_rhs.T[None], every_row, local_rows[0][None],
+                                            local_cols[0][None, None])[None]
+        placed = xla_products.ragged_placement((None, (local_lhs, 0), (local_rhs, 0)), local_owner)
+        zeros = placed_zeros((groups, depth, width), jnp.float32, placed, local_lhs, local_rhs)
 
-    return jax.lax.fori_loop(0, blocks, block, jnp.zeros((groups, depth, width), jnp.float32))
+        def block(index, total):
+            rows = jax.lax.dynamic_slice_in_dim(local_lhs, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
+            columns = jax.lax.dynamic_slice_in_dim(local_rhs, index * SCALE_DEPTH, SCALE_DEPTH, axis=1)
+            scaled = xla_products.step_scaled(rows, columns.T[None], every_row, local_rows[index][None],
+                                              local_cols[index][None, None])
+            return total.at[local_owner[index]].add(scaled)
+
+        return jax.lax.fori_loop(0, blocks, block, zeros)
+
+    return xla_products.explicit_block_sum(
+        (lhs_t, rhs_t, owner, row_scales, column_scales),
+        (1, 1, 0, 0, 0),
+        ((lhs_t, 0), (rhs_t, 0)),
+        total_blocks,
+        run,
+    )
 
 
 MXFP8 = _scaled_op(generation.Choice.MXFP8, "an MX product")

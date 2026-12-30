@@ -239,26 +239,71 @@ class TickGatedTracker(RecordingTracker):
 
 
 def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_past_it():
-    """A compiled program's modules are read from XLA once within a plan's block (`modules_held`), however
-    many of its readers ask, nested blocks sharing the outermost's; a program the block drops (a fit
-    search's probe) is let go with its modules; past it each read takes its own and none is kept beside the
-    program, whose module copies a live trainer or server would otherwise hold for as long as it runs (row
-    20292)."""
+    """A compiled program's modules, entry-argument map, and active walked module are shared within a plan's
+    block (`modules_held`), nested blocks sharing the outermost's; probes drop with their reads and decoded
+    proto graphs (at most one decoded module held at a time), concurrent workers sharing the context never
+    race, and past the block each read takes its own (row 20292)."""
+    import concurrent.futures
+    import contextvars
     import weakref
 
     compiled = jax.jit(lambda x: x * 2).lower(jnp.ones(4)).compile()
+    other = jax.jit(lambda x: x * 3).lower(jnp.ones(4)).compile()
     with hlo.modules_held():
         with hlo.modules_held():
             first = hlo.compiled_modules(compiled)
         assert first and hlo.compiled_modules(compiled) is first
+        assert hlo.entry_arguments(compiled) == (0,)
+        first_walk = hlo.walked_module(compiled)
+        assert first_walk is not None and hlo.walked_module(compiled) is first_walk
+        walk_ref = weakref.ref(first_walk)
+        del first_walk
+        # Walking another candidate evicts the prior decoded proto graph immediately.
+        assert hlo.walked_module(other) is not None
+        gc.collect()
+        assert walk_ref() is None
         probe = jax.jit(lambda x: x + 1).lower(jnp.ones(4)).compile()
-        assert hlo.compiled_modules(probe)
+        assert hlo.compiled_modules(probe) and hlo.walked_module(probe) is not None
+        assert hlo.entry_arguments(probe) == (0,)
         dropped = weakref.ref(probe)
         del probe
         gc.collect()
         assert dropped() is None
+        # Dropping a walked probe on a worker thread while another thread looks up `walked_module` never
+        # deadlocks, and concurrent workers copying `modules_held` (as `_count` does) never race.
+        transient = [jax.jit(lambda x, k=idx: x + k).lower(jnp.ones(4)).compile() for idx in range(4)]
+
+        def _worker(slot: int) -> tuple[int, tuple[int | None, ...] | None]:
+            exe = transient[slot]
+            read = (len(hlo.compiled_modules(exe)), hlo.entry_arguments(exe))
+            assert hlo.walked_module(exe) is not None
+            transient[slot] = compiled
+            del exe
+            return read
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(contextvars.copy_context().run, _worker, idx) for idx in range(4)]
+            for _ in range(8):
+                assert hlo.walked_module(compiled) is not None
+            assert all(fut.result() == (1, (0,)) for fut in futs)
+        exit_walk = hlo.walked_module(compiled)
+        assert exit_walk is not None
+        exit_walk_ref = weakref.ref(exit_walk)
+        del exit_walk
+    # Leaving `modules_held` clears the last decoded proto graph synchronously without waiting for GC.
+    assert exit_walk_ref() is None
     assert hlo.compiled_modules(compiled) is not first
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
+    assert hlo.entry_arguments(compiled) == (0,)
+    from dew.telemetry import instrumentation
+
+    m = jnp.ones((32, 32))
+    dot_exe = jax.jit(lambda a, b: jnp.tanh(a @ b + a @ b)).lower(m, m).compile()
+    lean, lean_entry = instrumentation._read(dot_exe, described=False)
+    full, full_entry = instrumentation._read(dot_exe, described=True)
+    assert lean_entry == full_entry and instrumentation.hlo_flops(dot_exe).hardware > 0
+    assert set(lean[lean_entry].counted) == {n for n, op in full[full_entry].instructions.items()
+                                             if op.op in instrumentation._COUNTED_OPS or op.called}
 
 
 def test_a_programs_memory_analysis_is_read_once_within_a_plans_block(monkeypatch):
@@ -868,6 +913,7 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
     once the other lets its slot go: a compile on a thread of its own takes it, nothing counted waiting or
     held (row 20854's review: a wait let in as it handed off the slots' lock, from Python 3.14, left the
     lock let go, and its block's end raised for a lock it no longer held, its count of waits off)."""
+    from dew import _waits
     from dew.nn.kernels import compiling
 
     def took(slots: compiling.CompileSlots, taken: threading.Event, release: threading.Event) -> None:
@@ -875,14 +921,18 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
             taken.set()
             release.wait(60)
 
-    def let_go(release: threading.Event, over: threading.Event, calls: list[int], gated: list[int | None]
-               ) -> None:
-        # Once the wait blocks on its gate, the event it got there at; the slot let go only where the wait
-        # has not ended by itself, an interrupt before it having landed there.
-        while not compiling._GATES and not over.is_set():
+    def waiting(slots: compiling.CompileSlots) -> bool:
+        wake = _waits.installed()
+        return wake is not None and wake._on is compiling._CHANGED and slots._waiting > 0
+
+    def let_go(slots: compiling.CompileSlots, release: threading.Event, over: threading.Event,
+               calls: list[int], gated: list[int | None]) -> None:
+        # Once the wait blocks on its SignalWake, the event it got there at; the slot let go only where the
+        # wait has not ended by itself, an interrupt before it having landed there.
+        while not waiting(slots) and not over.is_set():
             time.sleep(0.001)
-        gated.append(calls[0] if compiling._GATES else None)
-        if not over.wait(5):
+        gated.append(calls[0] if waiting(slots) else None)
+        if not over.wait(0.5):
             release.set()
 
     landing = 0
@@ -892,9 +942,12 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
         other = threading.Thread(target=took, args=(slots, taken, release), daemon=True)
         other.start()
         assert taken.wait(60)
-        waits = (inspect.unwrap(compiling.CompileSlots.held), compiling._waited_for)
+        waits = (inspect.unwrap(compiling.CompileSlots.held), compiling.CompileSlots.acquire,
+                 compiling._waited_for)
         with an_interrupt_at(landing, *waits) as calls:
-            threading.Thread(target=let_go, args=(release, over, calls, gated), daemon=True).start()
+            threading.Thread(
+                target=let_go, args=(slots, release, over, calls, gated), daemon=True
+            ).start()
             try:
                 with slots.held():
                     pass

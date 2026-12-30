@@ -6,6 +6,7 @@ as the device module that declares most facts (`dew.nn.kernels.generation`) does
 import contextlib
 import contextvars
 import dataclasses
+import enum
 import functools
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
@@ -52,10 +53,66 @@ into worker threads."""
 _PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
 """The types whose values state themselves (`stated`), told by the type alone: most of what a fact is asked
 and answers is made of them."""
+_JAX = None
+_STATED_DEPS: tuple[type, type, type] | None = None
+
+
+def _jax():
+    """Lazily import `jax` once, keeping module import free of JAX and avoiding per-call `sys.audit` hooks."""
+    global _JAX
+    if _JAX is None:
+        import jax
+
+        _JAX = jax
+    return _JAX
+
+
+def _stated_deps() -> tuple[type, type, type]:
+    """Lazily resolve `(jax.Array, dew._cache.Same, dew.nn.kernels.targets.GpuTarget)` once, avoiding
+    per-call `import` statements (and `sys.audit` hooks) while keeping module import free of JAX."""
+    global _STATED_DEPS
+    if _STATED_DEPS is None:
+        jax = _jax()
+
+        from dew._cache import Same
+        from dew.nn.kernels.targets import GpuTarget
+
+        _STATED_DEPS = (jax.Array, Same, GpuTarget)
+    return _STATED_DEPS
 
 
 def _plain(members: tuple) -> bool:
     return all(type(member) in _PLAIN for member in members)
+
+
+_LAST_STATED_RULES: tuple[tuple, tuple] | None = None
+
+
+def _is_plain_rules(rules) -> bool:
+    """Whether `rules` is an immutable tuple of `(str, str | None | tuple[str, ...])` pairs."""
+    if type(rules) is not tuple:
+        return False
+    for pair in rules:
+        if type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str:
+            return False
+        axis = pair[1]
+        if axis is None or type(axis) is str:
+            continue
+        if type(axis) is not tuple or not all(type(axis_name) is str for axis_name in axis):
+            return False
+    return True
+
+
+def stated_rules(rules) -> tuple:
+    """`tuple(map(stated, rules))`, fast-pathed by identity for immutable plain logical-axis rules."""
+    global _LAST_STATED_RULES
+    cached = _LAST_STATED_RULES
+    if cached is not None and cached[0] is rules:
+        return cached[1]
+    if _is_plain_rules(rules):
+        _LAST_STATED_RULES = (rules, rules)
+        return rules
+    return tuple(map(stated, rules))
 
 
 def stated(value) -> Hashable:
@@ -66,16 +123,12 @@ def stated(value) -> Hashable:
     it holds again (a graph sharing a part) is stated whole once and then by its place among those first
     stated (`Again`), so a graph sharing its parts at every level states in time and size linear in its
     parts, not in its paths (an answer two levels of which shared each part grew exponentially); a part
-    holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), and a tuple of
-    plain values, are their own statement wherever they sit, told before any part is walked: most questions
-    and answers a trace reads are one (a trace's context states 40 of them a call,
-    `options.trace_context`)."""
-    if type(value) in _PLAIN or (type(value) is tuple and _plain(value)):
+    holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), an `Enum`, and a
+    flat tuple of plain values state themselves wherever they sit, told before any part is walked."""
+    top = type(value)
+    if top in _PLAIN or (top is tuple and _plain(value)) or isinstance(value, enum.Enum):
         return value
-    import jax
-
-    from dew._cache import Same
-    from dew.nn.kernels.targets import GpuTarget
+    jax_array, same_cls, gpu_target = _stated_deps()
 
     # Keep each part alive while walking the graph. Its index becomes readable once
     # stated, so a back edge to an unfinished part still means the object itself.
@@ -83,24 +136,25 @@ def stated(value) -> Hashable:
 
     def state(value) -> Hashable:
         kind = type(value)
-        # A plain value and a tuple of them state themselves wherever they sit, never a place among parts
-        # (`Again`): a question a restart asks again holds them as its arguments (a module's path twice).
-        if kind in _PLAIN or (kind is tuple and _plain(value)):
+        # A plain value, Enum, and a tuple of them state themselves wherever they sit, never a place among
+        # parts (`Again`): a question a restart asks again holds them as its arguments (a module's path).
+        if kind in _PLAIN or (kind is tuple and _plain(value)) or isinstance(value, enum.Enum):
             return value
-        if kind not in (tuple, list, dict):
-            if isinstance(value, jax.Array):
-                return Same(value)
-            if isinstance(value, GpuTarget):
+        if kind is not tuple and kind is not list and kind is not dict:
+            if isinstance(value, jax_array):
+                return same_cls(value)
+            if isinstance(value, gpu_target):
                 return value._rime_handle
-            if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
-                    not dataclasses.is_dataclass(value) or isinstance(value, type)):
-                return value if isinstance(value, Hashable) else Same(value)
+            if (kind is not set and kind is not frozenset and kind is not MappingProxyType
+                    and not isinstance(value, Mapping | list | tuple | set | frozenset)
+                    and (not dataclasses.is_dataclass(value) or isinstance(value, type))):
+                return value if kind.__hash__ is not None else same_cls(value)
         at = id(value)
         if (held := first.get(at)) is not None:
-            return Same(value) if held[1] is None else Again(held[1])
+            return same_cls(value) if held[1] is None else Again(held[1])
         position = len(first)
         first[at] = (value, None)
-        if isinstance(value, Mapping):
+        if isinstance(value, dict | MappingProxyType | Mapping):
             # Sort before numbering the parts, independently of insertion order.
             statement = tuple((key, state(answer)) for key, answer in sorted(
                 value.items(), key=lambda entry: repr(entry[0])))
@@ -164,9 +218,31 @@ def copied(reads: Facts) -> Facts:
         return MappingProxyType(dict(reads))
 
 
+def is_recording() -> bool:
+    """Whether any `recording` scope is open in this context."""
+    return bool(_RECORDINGS.get())
+
+
 def still(reads: Facts) -> bool:
     """Whether each fact of `reads` (a `recording`'s) answers now as it did when it was read."""
     return all(asked() == answer for asked, answer in copied(reads).values())
+
+
+def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | None:
+    """Return None when every fact of `reads` still matches its recorded answer (without allocating sets),
+    else the frozenset of current `(question, current_answer)` pairs (`answered`)."""
+    frozen = copied(reads)
+    if not frozen:
+        return None
+    entries = tuple(frozen.items())
+    for index, (question, (asked, answer)) in enumerate(entries):
+        current = asked()
+        if current != answer:
+            out: list[tuple[Hashable, Hashable]] = [(q, a) for q, (_, a) in entries[:index]]
+            out.append((question, current))
+            out.extend((q, fn()) for q, (fn, _) in entries[index + 1:])
+            return frozenset(out)
+    return None
 
 
 def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
@@ -193,10 +269,20 @@ def of(fact: Callable, reads: Facts) -> Facts:
 def replay(reads: Facts) -> None:
     """`reads`, a held value's (`recording`'s), recorded into each open recording a read of each now reaches
     (`_reaching`), as if read again: a trace taking a held value read what its making read."""
-    if not _RECORDINGS.get():
+    recordings = _RECORDINGS.get()
+    if not recordings:
+        return
+    frozen = copied(reads)
+    if not frozen:
+        return
+    if not _SCOPED or not any(isinstance(k, tuple) and isinstance(k[0], str) and k[0] in _SCOPED
+                              for k in frozen):
+        with interrupts_held(), _LOCK:
+            for open_rec in recordings:
+                open_rec.reads.update(frozen)
         return
     by_scope: dict[Scope | None, dict[Hashable, tuple[Callable[[], Hashable], Hashable]]] = {}
-    for key, answered in copied(reads).items():
+    for key, answered in frozen.items():
         scope = _SCOPED.get(key[0]) if isinstance(key, tuple) and isinstance(key[0], str) else None
         by_scope.setdefault(scope, {})[key] = answered
     with interrupts_held(), _LOCK:
@@ -295,9 +381,7 @@ def matmul_precision() -> str | None:
     """JAX's matmul precision as the process holds it now (`jax_default_matmul_precision`), the one a product
     stating none multiplies at: a fact a trace reads where what it makes depends on it (a launch's derived
     config, `dew.nn.kernels.templates.base`), so a value made under one precision holds under it alone."""
-    import jax
-
-    return jax.config.jax_default_matmul_precision
+    return _jax().config.jax_default_matmul_precision
 
 
 @contextlib.contextmanager
@@ -306,9 +390,7 @@ def at_matmul_precision(name: str | None) -> Iterator[None]:
     its own answers of `matmul_precision` kept from the recordings around it (`answering`): a value made
     reading its caller's precision and the block's held the block's alone, and was taken under a caller at
     the block's."""
-    import jax
-
-    with answering(matmul_precision), jax.default_matmul_precision(name):
+    with answering(matmul_precision), _jax().default_matmul_precision(name):
         yield
 
 
@@ -316,6 +398,4 @@ def at_matmul_precision(name: str | None) -> Iterator[None]:
 def x64() -> bool:
     """Whether JAX makes arrays 64 bits wide as the process holds it now (`jax_enable_x64`): a fact a trace
     reads, as `matmul_precision` is."""
-    import jax
-
-    return bool(jax.config.jax_enable_x64)
+    return bool(_jax().config.jax_enable_x64)

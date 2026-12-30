@@ -789,3 +789,205 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
     kept = ("narrow", "split", "pipelined", "xla_defaults")
     assert all(probes[1].get(at) == probes[0].get(at) for at in kept), probes
+
+
+@contextlib.contextmanager
+def _overlap_listener(*, hold_beside: bool = False, wait_overlap: bool = False
+                      ) -> Iterator[dict[str, object]]:
+    """Observe XLA backend compiles through JAX monitoring without monkeypatching Dew internals."""
+    lowered_at: list[float] = []
+    speculate_done = threading.Event()
+    first_held = threading.Event()
+    state: dict[str, object] = {"threads": [], "overlapped": False}
+    active_pool = [0]
+    cond = threading.Condition()
+
+    def heard(event: str, duration: float, **_) -> None:
+        now = time.monotonic()
+        name = threading.current_thread().name
+        if threading.current_thread() is threading.main_thread() and EVENTS.get(event) == "lowered":
+            lowered_at.append(now)
+        elif event == BACKEND:
+            with cond:
+                threads = state["threads"]
+                assert isinstance(threads, list)
+                threads.append(name)
+            if hold_beside and name.startswith("dew-speculate"):
+                speculate_done.set()
+            elif hold_beside and name.startswith("dew-compile_") and not first_held.is_set():
+                first_held.set()
+                begun = now - duration
+                for _ in range(3000):
+                    if speculate_done.is_set():
+                        break
+                    if any(t >= begun for t in lowered_at):
+                        speculate_done.wait(timeout=0.5)
+                        break
+                    speculate_done.wait(timeout=0.02)
+            elif wait_overlap and name.startswith("dew-compile_"):
+                with cond:
+                    active_pool[0] += 1
+                    try:
+                        if active_pool[0] >= 2:
+                            state["overlapped"] = True
+                            cond.notify_all()
+                        else:
+                            cond.wait(timeout=0.4)
+                    finally:
+                        active_pool[0] -= 1
+
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        yield state
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
+
+
+def test_fit_search_beside_start_compiles_next_split_concurrently_with_serial_parity(tmp_path, monkeypatch):
+    """While a cold start compiles at `split=1`, `FitSearch.beside_start` lowers and submits `split=2` on
+    `dew-speculate`, consuming the prefetched executable on the next probe without recompiling and matching
+    the serial search probe-for-probe; a peer rejecting `Prefetch.take` votes to recompile together."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune
+    from token_support import token_rows
+
+    from dew.distributed.batches import batch_shardings
+    from dew.nn.kernels import compiling
+    from dew.nn.kernels.generation import chosen
+    from dew.training._candidates import candidate_for
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
+    from dew.training.planning import FitSearch
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "cal"))
+    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
+        need1 = need_ahead(hybrid(ROOMY, None, 1), HYBRID_TEXT)
+        need2 = need_ahead(hybrid(ROOMY, None, 2), HYBRID_TEXT)
+    assert need2 < need1, (need1, need2)
+    room = (need1 + need2) // 2
+
+    # Run parallel arm first with 2 compile slots so 2-vCPU CI containers exercise overlap deterministically.
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "beside_parallel"))
+    with (compiling.using_slots(compiling.CompileSlots(lambda: 2)),
+          chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"),
+          _overlap_listener(hold_beside=True) as observed):
+        parallel_plan = planned(hybrid(room), HYBRID_TEXT)
+    compiled_beside = parallel_plan.get("compiled_beside")
+    assert isinstance(compiled_beside, dict) and compiled_beside.get("split") == 2, parallel_plan
+    threads = observed["threads"]
+    assert isinstance(threads, list) and any(t.startswith("dew-speculate") for t in threads), threads
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "beside_serial"))
+    with (compiling.using_slots(compiling.CompileSlots(lambda: 1)),
+          chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla")):
+        serial_plan = planned(hybrid(room), HYBRID_TEXT)
+    assert (parallel_plan["split"], parallel_plan["remat"]) == (serial_plan["split"], serial_plan["remat"])
+    par_probes, ser_probes = parallel_plan.get("probes"), serial_plan.get("probes")
+    assert isinstance(par_probes, list) and isinstance(ser_probes, list)
+    assert [(p["split"], p["remat"], p["fits"]) for p in par_probes if isinstance(p, dict)] == [
+        (p["split"], p["remat"], p["fits"]) for p in ser_probes if isinstance(p, dict)]
+
+    # Verify rank-disagreed Prefetch.take votes to recompile instead of diverging.
+    disagreed = [False]
+
+    def peer_misses_prefetch(value):
+        if value is True and not disagreed[0]:
+            disagreed[0] = True
+            return [True, False]
+        return [value]
+
+    small_batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
+    small_trainer = fine_tune(MeshSpec().build(gpus("sm80", limit=ROOMY)), split=1)
+    with (stepping_whole(), _targeted(small_trainer, small_batch, what="step",
+                                      platforms=(frozenset({"gpu"}),)) as at):
+        mesh = small_trainer.device_mesh
+        stepped = step_batch(small_trainer, small_batch)
+        stepping = small_trainer._stepping()
+        with stepping.traced_on(mesh, {}) as schedule:
+            low_cand = candidate_for(stepping, at.start.abstract, stepped, schedule,
+                                     batch_shardings(mesh, stepped), NamedSharding(mesh, P()), 1, narrow=True)
+            search = FitSearch(
+                lambda split, *_a, **_kw: low_cand, lambda _c: None, small_trainer.objective, mesh,
+                xla_defaults=False, narrow=True, ns_group=None, base=None, resumed=None,
+                gather=peer_misses_prefetch)
+            with search.beside.compiling(2):
+                key = (1, search.rung())
+                opts = search.compiled_options(low_cand)
+                search.beside.seed(key, low_cand.lowered, opts,
+                                   compiling.Attempt(None, RuntimeError("seeded sentinel")))
+                with Compiles(None) as compiles:
+                    _, _, _, probe, _ = search.measured(1, low_cand)
+                assert disagreed[0] and compiles.count >= 1 and probe.fits, (
+                    disagreed[0], compiles.count, probe)
+
+
+def test_frontier_below_and_compile_ahead_started_compile_in_parallel_with_serial_parity(
+        tmp_path, monkeypatch):
+    """`FitSearch.below` compiles unasked lighter frontier rungs in parallel waves and `ahead.started()`
+    compiles independent companion and multi-suite validation programs concurrently with serial parity."""
+    from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune
+    from token_support import token_rows
+
+    from dew.checkpoints import Checkpoints, Keep
+    from dew.data.sources.memory import Memory
+    from dew.nn.kernels import compiling
+    from dew.nn.kernels.generation import chosen
+    from dew.training.ahead import _targeted, compile_ahead, step_batch, stepping_whole
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "cal_below"))
+    with chosen(attention="xla"):
+        below_room = need_ahead(decoder(ROOMY, "minimal", tiled=True), TEXT)
+
+    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
+    val_a = Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)
+    val_b = Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=2)).batch(BATCH // 2)
+    fit_args = {"steps": 4, "eval_every": 2, "preview": True, "validation": {"a": val_a, "b": val_b}}
+
+    def run_below(subdir: str) -> dict:
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / subdir))
+        trainer = decoder(below_room)
+        with (chosen(attention="xla"), stepping_whole(),
+              _targeted(trainer, TEXT, what="step", platforms=(frozenset({"gpu"}),)) as at):
+            trainer._compiled_plan(at.start.abstract, step_batch(trainer, TEXT), None, frontier=True,
+                                   placed=at.start.placed_variables)
+        return record(trainer.plan, "plan")
+
+    def run_started(subdir: str):
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / subdir))
+        trainer = fine_tune(MeshSpec().build(gpus("sm80", limit=ROOMY)), split=1, samples=PREVIEW,
+                            checkpoints=Checkpoints(str(tmp_path / f"ckpt_{subdir}"),
+                                                    keep=Keep(ranked=False)))
+        return compile_ahead(trainer, batch, fit=fit_args)
+
+    # Run parallel arms with 2 compile slots so 2-vCPU CI containers exercise overlap deterministically.
+    with compiling.using_slots(compiling.CompileSlots(lambda: 2)):
+        with _overlap_listener(wait_overlap=True) as below_obs:
+            par_plan = run_below("below_parallel")
+        with _overlap_listener(wait_overlap=True) as started_obs:
+            parallel_started = run_started("started_parallel")
+    assert below_obs["overlapped"] and started_obs["overlapped"], (below_obs, started_obs)
+
+    with compiling.using_slots(compiling.CompileSlots(lambda: 1)):
+        ser_plan = run_below("below_serial")
+        serial_started = run_started("started_serial")
+    assert set(parallel_started.starts) == set(serial_started.starts)
+    par_light, ser_light = par_plan.get("lighter"), ser_plan.get("lighter")
+    assert isinstance(par_light, list) and isinstance(ser_light, list)
+    assert [(p["split"], p["remat"], p["fits"]) for p in par_light if isinstance(p, dict)] == [
+        (p["split"], p["remat"], p["fits"]) for p in ser_light if isinstance(p, dict)]
+
+
+@pytest.mark.distributed
+def test_two_processes_admit_collective_compiles_with_differing_rank_local_limits(tmp_path):
+    """Two processes compiling the same collective lowerings with differing rank-local `LIMIT_EXIT` options
+    rendezvous on the same production `compile-admit` stream in both `attempts` and `xla_compiled` without
+    splitting across option keys."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    read_rounds = Path(__file__).with_name("read_rounds_worker.py")
+    reports = run_pool("collective_admission", tmp_path / "admit", 2, script=read_rounds, timeout=300)
+    assert reports[0]["option_key"] != reports[1]["option_key"], reports
+    assert reports[0]["tag_a"] == reports[1]["tag_a"] and reports[0]["stream_a"] == reports[1]["stream_a"]
+    assert reports[0]["tag_b"] == reports[1]["tag_b"] and reports[0]["stream_b"] == reports[1]["stream_b"]
+    assert all(report["ok"] and report["rounds_a"] >= 1 and report["rounds_b"] >= 1 for report in reports)

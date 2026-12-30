@@ -34,6 +34,7 @@ import numpy as np
 from jax.core import eval_jaxpr
 
 from dew._rime import composites, rows_dispatch
+from dew.mesh import spec_axes
 from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.generation import INHERENT, Choice
@@ -43,6 +44,7 @@ from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
+    explicit_placement,
     explicit_spec,
     manual_map,
     replica_operand,
@@ -235,19 +237,84 @@ def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, 
     return (shares, normed), (operands, shares, dots, rms_inv, stream_rms_inv)
 
 
-def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
-    """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a leading axis of rows,
+def _zero_like_aval(shape: tuple[int, ...], dtype, aval) -> jax.Array:
+    """Zero array of `shape`/`dtype` preserving `aval`'s Explicit sharding and Manual varying axes."""
+    placed = explicit_placement(aval)
+    if placed is not None and (spec_axes(placed.spec) & set(placed.mesh.explicit_axes)):
+        buf = jnp.zeros(shape, dtype, out_sharding=placed)
+    else:
+        buf = jnp.zeros(shape, dtype)
+    return varying_like(buf, aval)
+
+
+def _scan_tiled_axis(pull: Callable, rowed, init, *, axis: int, rows: int, tile: int, blocks: int,
+                     rem: int, whole):
+    """Scan over non-leading `axis` writing each tile in place (`dynamic_update_slice_in_dim`) into a
+    pre-laid-out buffer so no full-size `moveaxis` transpose copy or tail `concatenate` is allocated. Reuses
+    `whole`'s output shapes when already traced (`tile is None`), or seeds from block 0 when `tile` was given
+    explicitly so nested `jax.make_jaxpr` never runs on outer JVP tracers."""
+    if whole is not None:
+        traced, (summed_shapes, per_row_shapes) = whole
+        summed_n = len(jax.tree.leaves(summed_shapes))
+        per_avals = jax.tree.unflatten(jax.tree.structure(per_row_shapes), traced.out_avals[summed_n:])
+        buf_init = jax.tree.map(
+            lambda each, aval: _zero_like_aval(
+                (*each.shape[:axis], rows, *each.shape[axis + 1:]), each.dtype, aval),
+            per_row_shapes, per_avals)
+        total_init, start_block = init, 0
+    else:
+        first_piece = jax.tree.map(lambda leaf: jax.lax.slice_in_dim(leaf, 0, tile, axis=axis), rowed)
+        summed_0, per_row_0 = pull(first_piece)
+        total_init = summed_0 if init == () else jax.tree.map(jnp.add, init, summed_0)
+        buf_init = jax.tree.map(
+            lambda first: jax.lax.dynamic_update_slice_in_dim(
+                _zero_like_aval((*first.shape[:axis], rows, *first.shape[axis + 1:]),
+                                first.dtype, jax.typeof(first)),
+                first, 0, axis=axis),
+            per_row_0)
+        start_block = 1
+
+    def trip_sliced(carry, block):
+        total_c, out_buf = carry
+        piece = jax.tree.map(
+            lambda leaf: jax.lax.dynamic_slice_in_dim(leaf, block * tile, tile, axis=axis), rowed)
+        summed_i, per_row = pull(piece)
+        out_buf = jax.tree.map(
+            lambda buf, tile_out: jax.lax.dynamic_update_slice_in_dim(
+                buf, tile_out, block * tile, axis=axis),
+            out_buf, per_row)
+        return (jax.tree.map(jnp.add, total_c, summed_i), out_buf), None
+
+    if start_block < blocks:
+        (total, joined), _ = jax.lax.scan(
+            trip_sliced, (total_init, buf_init), jnp.arange(start_block, blocks, dtype=jnp.int32))
+    else:
+        total, joined = total_init, buf_init
+    if not rem:
+        return total, joined
+    full = blocks * tile
+    summed_t, tail_out = pull(jax.tree.map(
+        lambda leaf: jax.lax.slice_in_dim(leaf, full, rows, axis=axis), rowed))
+    joined = jax.tree.map(
+        lambda buf, tile_out: jax.lax.dynamic_update_slice_in_dim(buf, tile_out, full, axis=axis),
+        joined, tail_out)
+    return jax.tree.map(jnp.add, total, summed_t), joined
+
+
+def over_row_tiles(pull: Callable, rowed, tile: int | None = None, *, axis: int = 0,
+                   group_scale: int = 1, zero: tuple[()] | None = None):
+    """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a tiled `axis` of rows,
     `tile` rows a trip where given (a grouped read's one group a trip, its rows tiled within it), else as many
-    as hold a trip's working set within its operands' own bytes (`fitting_tile`): one call where they hold
-    every row's (the program the tile was read from, run as traced: `pull` traced once), else a scan over
-    the whole tiles and one call over the rows left. `summed` added over the trips, from zeros varying as
-    its sums do (`sharding.varying_like`: a map's manual axes its operands vary over), and `per_row` (each
-    leaf's leading axis the trip's rows) rejoined over every row: no operand padded, no row held past its
-    trip's."""
-    rows = jax.tree.leaves(rowed)[0].shape[0]
+    as hold a trip's working set within its operands' own bytes (`tiled_rows`, scaled down by `group_scale`
+    when a tile packs multiple sources): one call where they hold every row's (the program the tile was read
+    from, run as traced: `pull` traced once), else a scan over the whole tiles and one call over the rows
+    left. `summed` added over the trips, from `zero` where given (skipping nested tracing so forward-mode JVP
+    traces cleanly) else zeros varying as its sums do (`sharding.varying_like`), and `per_row` (each leaf's
+    `axis` the trip's rows) rejoined over every row: no operand padded, no row held past its trip's."""
+    rows = jax.tree.leaves(rowed)[0].shape[axis]
     if tile is None:
         whole = jax.make_jaxpr(pull, return_shape=True)(rowed)
-        tile = fitting_tile(whole[0], rows, len(jax.tree.leaves(whole[1][0])))
+        tile = tiled_rows(whole[0], rows, len(jax.tree.leaves(whole[1][0])), group_scale=group_scale)
     else:
         whole = None
     if tile >= rows:
@@ -258,26 +325,40 @@ def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
                                   eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(rowed)))
     blocks, rem = divmod(rows, tile)
     full = blocks * tile
-    head = jax.tree.map(lambda leaf: leaf[:full].reshape(blocks, tile, *leaf.shape[1:]), rowed)
-    # A sum's type is its trips' alike, the whole call's or a tile's.
-    traced, (summed, _) = whole if whole is not None else jax.make_jaxpr(pull, return_shape=True)(
-        jax.tree.map(lambda leaf: leaf[0], head))
-    avals = jax.tree.unflatten(jax.tree.structure(summed), traced.out_avals[:len(jax.tree.leaves(summed))])
-    zero = jax.tree.map(lambda each, aval: varying_like(jnp.zeros(each.shape, each.dtype), aval),
-                        summed, avals)
+    if zero is not None:
+        init = zero
+    else:
+        traced, (summed, _) = (
+            whole if whole is not None else jax.make_jaxpr(pull, return_shape=True)(
+                jax.tree.map(lambda leaf: jax.lax.slice_in_dim(leaf, 0, tile, axis=axis), rowed)))
+        avals = jax.tree.unflatten(jax.tree.structure(summed),
+                                   traced.out_avals[:len(jax.tree.leaves(summed))])
+        init = jax.tree.map(lambda each, aval: _zero_like_aval(each.shape, each.dtype, aval), summed, avals)
+
+    if axis != 0 or rem != 0:
+        return _scan_tiled_axis(pull, rowed, init, axis=axis, rows=rows, tile=tile, blocks=blocks, rem=rem,
+                                whole=whole)
 
     def trip(total, piece):
-        summed, per_row = pull(piece)
-        return jax.tree.map(jnp.add, total, summed), per_row
+        summed_i, per_row = pull(piece)
+        return jax.tree.map(jnp.add, total, summed_i), per_row
 
-    total, joined = jax.lax.scan(trip, zero, head)
+    head = jax.tree.map(lambda leaf: leaf.reshape(blocks, tile, *leaf.shape[1:]), rowed)
+    total, joined = jax.lax.scan(trip, init, head)
     joined = jax.tree.map(lambda leaf: leaf.reshape(full, *leaf.shape[2:]), joined)
-    if not rem:
-        return total, joined
-    summed, per_row = pull(jax.tree.map(lambda leaf: leaf[full:], rowed))
-    return (jax.tree.map(jnp.add, total, summed),
-            jax.tree.map(lambda head_rows, tail_rows: jnp.concatenate([head_rows, tail_rows], axis=0),
-                         joined, per_row))
+    return total, joined
+
+
+def tiled_rows(traced: jcore.Jaxpr, rows: int, summed: int, *, group_scale: int = 1) -> int:
+    """Row count per tile from `fitting_tile`, scaled down by `group_scale` for multi-source groups and
+    snapped to an exact divisor of `rows` in `[tile // 2, tile]` when one exists so no tail `concatenate`
+    copy or duplicate tail program is emitted."""
+    tile = max(1, fitting_tile(traced, rows, summed) // group_scale)
+    if tile < rows and rows % tile:
+        even = next((cand for cand in range(tile, max(1, tile // 2) - 1, -1) if rows % cand == 0), None)
+        if even is not None:
+            tile = even
+    return tile
 
 
 def fitting_tile(traced: jcore.Jaxpr, rows: int, summed: int) -> int:
@@ -307,11 +388,15 @@ def cast_source_bar(source, dv: jax.Array):
 
 
 def knot_mix(weights: jax.Array, table: jax.Array) -> jax.Array:
-    """Mix `table`'s few knot rows (`[knots, D]`) by per-row `weights` (`[rows, knots]`) elementwise so XLA
-    fuses the sum into its consumer instead of launching a tiny-K `[rows, knots] @ [knots, D]` GEMM and
-    materializing a wide `[rows, D]` panel."""
-    return functools.reduce(jnp.add, (weights[:, knot:knot + 1] * table[knot][None, :]
-                                      for knot in range(table.shape[0])))
+    """Mix `table`'s few leading knot rows (`[knots, *tail]`) by `weights` (`[*lead, knots]`) elementwise
+    so XLA fuses the sum into its consumer instead of launching a tiny-K GEMM or flattening Explicit
+    leading/trailing shardings (`*lead`, `*tail` preserved verbatim)."""
+    lead_pad = (None,) * (weights.ndim - 1)
+    tail_pad = (None,) * (table.ndim - 1)
+    return functools.reduce(
+        jnp.add,
+        (weights[(..., knot, *tail_pad)] * table[knot][lead_pad] for knot in range(table.shape[0])),
+    )
 
 
 def _adapted_tile_pullback(
@@ -542,12 +627,7 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
         rows_of = place(*lead, None)
         tables = [replica_operand(table) for table in operands[2 + rowed:]]
         rowed_ops = operands[2:2 + rowed]
-        if given is not None and rowed:
-            target_sharding = jax.sharding.NamedSharding(given.mesh, rows_of)
-            rowed_ops = tuple(
-                op if (op is None or (spec := explicit_spec(op)) is None or spec.spec == rows_of)
-                else jax.sharding.reshard(op, target_sharding)
-                for op in rowed_ops)
+
         def own(*held):
             # Each table of copies its device's own copy, every other operand as the map hands it.
             return read(*held[:2 + rowed], *(local(table) for (_, _, local), table

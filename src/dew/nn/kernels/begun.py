@@ -16,7 +16,7 @@ import jax
 from dew import _cache, _facts, _records
 from dew._coordination import Produced, begun_behind
 from dew._facts import Facts
-from dew._interrupts import interrupts_let_compiling
+from dew._interrupts import interrupts_held, interrupts_let_compiling
 from dew.nn.kernels.options import OuterProgram, compiler_policy, pallas_backends_imported, taken
 
 _log = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ class Compiling:
     """The facts its trace read (`_facts.recording`), a Dew program's."""
 
 
-def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
+def compiling(program: OuterProgram, *args, _pre_admit: bool | None = None, **kwargs) -> Compiling:
     """`program` lowered here over these arguments (arrays or shapes), its first compile begun in a daemon
     thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
     while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
@@ -68,6 +68,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         return Compiling(program, abstract, lowered, compiling.Behind.settled(compiling.Attempt(ahead())),
                          offline, policy, options_key=options_key, refused=refused, reads=reads)
     attempt = compiling.Behind()
+    admit_now = compiling.is_collective(lowered) if _pre_admit is None else _pre_admit
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -77,20 +78,38 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         _log.warning("the process waits to exit for a program's compile it began beside its work, still "
                      "running")
 
-    def attempted() -> None:
-        attempt.set_running_or_notify_cancel()
+    # Acquire the SlotTicket and hand it to the spawned worker under one interrupt hold so a pending SIGINT
+    # cannot unwind between acquisition and handoff leaving an unreleased reservation.
+    with interrupts_held():
+        ticket = None
+        if admit_now:
+            slots = compiling.compile_slots()
+            ticket = slots.acquire_for_lowered(lowered, None)
+
+        def attempted() -> None:
+            attempt.set_running_or_notify_cancel()
+            try:
+                with enter():
+                    def _run():
+                        with (_facts.detached(), compiling.behind(attempt),
+                              contextlib.nullcontext() if ticket is None
+                              else compiling.using_ticket(ticket)):
+                            return compiling.attempted(lowered, None)
+
+                    attempt.set_result(context.run(_run))
+            except BaseException as error:
+                # Its reader raises it (`attempting`).
+                attempt.set_exception(error)
+            finally:
+                if ticket is not None:
+                    ticket.release()
+
         try:
-            with enter():
-                def _run():
-                    with _facts.detached(), compiling.behind(attempt):
-                        return compiling.attempted(lowered, None)
-
-                attempt.set_result(context.run(_run))
-        except BaseException as error:
-            # Its reader raises it (`attempting`).
-            attempt.set_exception(error)
-
-    begun_behind(attempted, name="dew-compile-ahead", waiting=said)
+            begun_behind(attempted, name="dew-compile-ahead", waiting=said)
+        except BaseException:
+            if ticket is not None:
+                ticket.release()
+            raise
     return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
                      refused=refused, reads=reads)
 

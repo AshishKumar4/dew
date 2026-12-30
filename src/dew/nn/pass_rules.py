@@ -1004,12 +1004,13 @@ def _write_controlled(context: jax.Array, prior: jax.Array, tables: WriteTables,
     hidden = (jnp.einsum('bshd,khdr->bskr', u_delta, w_gate_u, out_sharding=rows)
               + jnp.einsum('bsf,kfr->bskr', feat, t.w_gate_f.astype(wide)) + t.b_gate_1.astype(wide))
     gate = silu(jnp.sum(hidden * knots[..., None], axis=-2))
+    from .kernels.mixed_sources import knot_mix
+
     k_count, rank_dim = w_gate_out.shape[:2]
     weighed_gate = gate[:, :, None, :] * knots[:, :, :, None]
     gate_k = weighed_gate.reshape(*weighed_gate.shape[:-2], k_count * rank_dim)
     w_out_k = w_gate_out.reshape(k_count * rank_dim, heads, head_dim)
-    bias_k = functools.reduce(
-        jnp.add, (knots[:, :, idx:idx + 1, None] * b_gate_out[idx][None, None] for idx in range(k_count)))
+    bias_k = knot_mix(knots, b_gate_out)
     dg = jnp.tanh(jnp.einsum('bsm,mhd->bshd', gate_k, w_out_k) + bias_k)
     return (u_delta + dg * u_delta).astype(context.dtype)
 

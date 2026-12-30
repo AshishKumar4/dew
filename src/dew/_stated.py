@@ -12,6 +12,8 @@ JAX's and Flax's values, and the refusals of a value with no form (`Unestablishe
 
 from __future__ import annotations
 
+import abc
+import builtins
 import contextvars
 import dataclasses
 import dis
@@ -31,6 +33,7 @@ import jax
 import jax.extend
 import numpy as np
 import rime as _rime
+from jax._src import util as jax_util
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import Tracer
 from jax.experimental.layout import Format
@@ -65,17 +68,27 @@ class Unestablished(ValueError):
     naming it (`dew.training.ahead.Keeping.refused`), and a handing compiles as without its file."""
 
 
-def _coded(module: str | None, at: str) -> str:
-    """`module`, the module a class or function at `at` is defined in, where its code is a file or a version
-    states it: refused where it has none (a notebook's or a shell's `__main__`)."""
+def _has_coded_source(module: str | None) -> bool:
+    """Whether `module` or an enclosing package has a source file or built-in/frozen origin."""
     name = module or ""
+    found = sys.modules.get(name) if name else None
+    if found is not None and getattr(found, "__file__", None) is not None:
+        return True
     while name:
         found = sys.modules.get(name)
         origin = getattr(getattr(found, "__spec__", None), "origin", None)
         if found is not None and (getattr(found, "__file__", None) is not None
                                   or origin in ("built-in", "frozen")):
-            return module or ""
+            return True
         name = name.rpartition(".")[0]
+    return False
+
+
+def _coded(module: str | None, at: str) -> str:
+    """`module`, the module a class or function at `at` is defined in, where its code is a file or a version
+    states it: refused where it has none (a notebook's or a shell's `__main__`)."""
+    if _has_coded_source(module):
+        return module or ""
     raise Unestablished(f"{at}: defined in {module!r}, which has no source file")
 
 
@@ -104,6 +117,8 @@ def _named(value, at: str) -> tuple[str, str] | None:
     module, name = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
     if (not isinstance(module, str) or not isinstance(name, str) or module not in sys.modules
             or module == "__main__"):
+        return None
+    if "<locals>" in name and not isinstance(value, type):
         return None
     source = sys.modules[module]
     held = source
@@ -236,18 +251,58 @@ def _normalized(name: str) -> str:
     return "-".join(part for part in name.lower().replace("_", "-").replace(".", "-").split("-") if part)
 
 
-def _wrapping(value, at: str) -> tuple[str, Mapping] | None:
-    """Checks Flax bound-module refusal and user-code wrappers (`custom_rule`)."""
-    flax_module = sys.modules.get("flax.linen.module")
-    if (flax_module is not None and isinstance(value, flax_module.Module)
-            and inspect.getattr_static(value, "scope", None) is not None):
-        raise Unestablished(f"{at}: a Flax module bound to its variables, which no statement holds")
-    if _sources.hand_written(inspect.getattr_static(value, "__wrapped__", None), _walked):
+_OUTER_PROGRAM = None
+_CUSTOM_RULE = None
+_RECORD_FIELDS_FLAX: types.ModuleType | None = None
+_RECORD_FIELDS_TOKEN = abc.get_cache_token()
+_STATED_OTHERWISE: tuple[type, ...] | None = None
+_BUILTIN_TYPE_LEAVES: dict[type, _rime.StatedLeaf] = {}
+_CONCRETE_CONTAINERS = (tuple, list, set, frozenset, dict, types.MappingProxyType, functools.partial)
+
+
+def _outer_program():
+    global _OUTER_PROGRAM
+    if _OUTER_PROGRAM is None:
+        from dew.nn.kernels.options import OuterProgram
+
+        _OUTER_PROGRAM = OuterProgram
+    return _OUTER_PROGRAM
+
+
+def _custom_rule():
+    global _CUSTOM_RULE
+    if _CUSTOM_RULE is None:
         from dew.nn.derivatives import custom_rule
 
-        if (rule := custom_rule(value)) is not None:
+        _CUSTOM_RULE = custom_rule
+    return _CUSTOM_RULE
+
+
+def _wrapping(value, at: str) -> tuple[str, Mapping] | None:
+    """Checks Flax bound-module refusal and user-code wrappers (`custom_rule`)."""
+    kind = type(value)
+    if kind is types.FunctionType:
+        wrapped = value.__dict__.get("__wrapped__")
+    else:
+        flax_module = sys.modules.get("flax.linen.module")
+        if (flax_module is not None and isinstance(value, flax_module.Module)
+                and inspect.getattr_static(value, "scope", None) is not None):
+            raise Unestablished(f"{at}: a Flax module bound to its variables, which no statement holds")
+        if not isinstance(value, type) and not any("__wrapped__" in base.__dict__ for base in kind.__mro__):
+            if kind.__dictoffset__ == 0:
+                wrapped = None
+            elif not any("__dict__" in base.__dict__
+                         and type(base.__dict__["__dict__"]) is not types.GetSetDescriptorType
+                         for base in kind.__mro__):
+                wrapped = object.__getattribute__(value, "__dict__").get("__wrapped__")
+            else:
+                wrapped = inspect.getattr_static(value, "__wrapped__", None)
+        else:
+            wrapped = inspect.getattr_static(value, "__wrapped__", None)
+    if _sources.hand_written(wrapped, _walked):
+        if (rule := _custom_rule()(value)) is not None:
             return rule
-        raise Unestablished(f"{at}: a {type(value).__module__}.{type(value).__qualname__} wrapping a "
+        raise Unestablished(f"{at}: a {kind.__module__}.{kind.__qualname__} wrapping a "
                             "function of the user's own code")
     return None
 
@@ -643,31 +698,146 @@ def _pytreedef_synthetic(tree, at: str, entry: _Entry) -> _rime.StatedNode:
     return _rime.StatedNode(_NK.TREE_NODE, b"", children)
 
 
+@jax_util.weakref_lru_cache(maxsize=4096, trace_context_in_key=False)
+def _named_function_entry(
+    function: types.FunctionType,
+    identity: tuple[str, str, bool],
+) -> tuple[weakref.ref[types.ModuleType], tuple[str, ...], _rime.StatedLeaf] | None:
+    """Weak-keyed canonical named leaf for a non-walked module-level library function; holds only a weak ref
+    to the defining module and verifies the live module binding on every read so reloads or monkeypatches
+    never retain old modules or serve stale leaves."""
+    module, qualname, _ = identity
+    if module == "__main__" or "<locals>" in qualname or module not in sys.modules:
+        return None
+    if _walked(module):
+        return None
+    source = sys.modules[module]
+    parts = tuple(qualname.split("."))
+    held = source
+    for part in parts:
+        held = getattr(held, part, None)
+    if held is not function or not _has_coded_source(module):
+        return None
+    return weakref.ref(source), parts, _rime.StatedLeaf(_NK.NAMED, f"{module}\0{qualname}".encode())
+
+
+def _custom_rule_node(wrapped_rule: tuple[str, Mapping], cur_at: str, entry: _Entry) -> _rime.StatedNode:
+    rule_kind, rule_parts = wrapped_rule
+    return _rime.StatedNode(_NK.CUSTOM_RULE, rule_kind.encode(), [
+        _named_field(pname.encode(), pval, f"{cur_at} (its {pname})", entry, cur_at)
+        for pname, pval in rule_parts.items()
+    ], interned=True)
+
+
+def _function_ask(cur: types.FunctionType, cur_at: str, entry: _Entry
+                  ) -> _rime.StatedLeaf | _rime.StatedNode:
+    """Canonical statement for an exact Python function (`types.FunctionType`), checking the weak-keyed
+    named-leaf cache first when unwrapped and non-local, then falling through to walked/wrapped/named/closure
+    rules."""
+    module, qualname = cur.__module__, cur.__qualname__
+    if ("__wrapped__" not in cur.__dict__ and isinstance(module, str) and isinstance(qualname, str)
+            and "<locals>" not in qualname):
+        cached_fn = _named_function_entry(cur, (module, qualname, _INSTALLED.get()))
+        if cached_fn is not None:
+            source_ref, parts, leaf = cached_fn
+            source = source_ref()
+            if source is not None and sys.modules.get(module) is source:
+                if len(parts) == 1:
+                    if source.__dict__.get(parts[0]) is cur:
+                        return leaf
+                else:
+                    held = source
+                    for part in parts:
+                        held = getattr(held, part, None)
+                    if held is cur:
+                        return leaf
+    if _walked(module):
+        return _walked_code(cur, cur_at, entry)
+    if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
+        return _custom_rule_node(wrapped_rule, cur_at, entry)
+    if (named := _named(cur, cur_at)) is not None:
+        return _rime.StatedLeaf(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
+    payload = f"{_coded(module, cur_at)}\0{qualname}\0{_code(cur.__code__)}".encode()
+    reads = (_reads_synthetic(cur, cur_at, entry), cur_at, entry)
+    return _rime.StatedNode(_NK.FUNCTION, payload, [reads], interned=True)
+
+
+def _type_ask(cur: type, cur_at: str, entry: _Entry) -> _rime.StatedLeaf | _rime.StatedNode:
+    """Canonical statement for a plain `type` (no custom metaclass), reusing immortal leaves for builtins
+    and skipping `inspect.getattr_static` when no base defines `__wrapped__`."""
+    module = cur.__module__
+    if module == "builtins":
+        if (builtin_leaf := _BUILTIN_TYPE_LEAVES.get(cur)) is not None:
+            return builtin_leaf
+        qualname = cur.__qualname__
+        if getattr(builtins, qualname, None) is cur:
+            leaf = _rime.StatedLeaf(_NK.NAMED, f"builtins\0{qualname}".encode())
+            _BUILTIN_TYPE_LEAVES[cur] = leaf
+            return leaf
+    if _walked(module):
+        return _walked_code(cur, cur_at, entry)
+    if (any("__wrapped__" in base.__dict__ for base in cur.__mro__)
+            and (wrapped_rule := _wrapping(cur, cur_at)) is not None):
+        return _custom_rule_node(wrapped_rule, cur_at, entry)
+    if "_dew_made" in vars(cur):
+        made = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
+        return _rime.StatedNode(_NK.MADE_CLASS, b"", [made], interned=True)
+    if (named := _named(cur, cur_at)) is not None:
+        return _rime.StatedLeaf(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
+    _refuse_local(cur, cur_at)
+    return _rime.StatedLeaf(_NK.CLASS, f"{_coded(module, cur_at)}\0{cur.__qualname__}".encode())
+
+
+@jax_util.weakref_lru_cache(maxsize=4096, trace_context_in_key=False)
+def _record_fields_cached(
+    kind: type,
+) -> tuple[list[str] | None, str, weakref.ref[types.ModuleType] | None, bool]:
+    global _STATED_OTHERWISE
+    mod_name = kind.__module__
+    if not _sources.generated(kind):
+        return None, mod_name, None, False
+    names = _sources.field_names(kind)
+    if _STATED_OTHERWISE is None:
+        flax_module = sys.modules.get("flax.linen.module")
+        _STATED_OTHERWISE = (
+            np.generic, np.ndarray, np.dtype, Tracer, jax.Array, _outer_program(), PjitFunction,
+            types.ModuleType, logging.Logger, types.FunctionType, type, tuple, list, set,
+            frozenset, Mapping, functools.partial, types.MethodType, _rime_facts.TargetHandle,
+            _rime_facts.TargetView, *_RIME_VALUE_TYPES,
+            *(() if flax_module is None else (flax_module.Module,)),
+        )
+    answering = ("__wrapped__", "__qualname__", "__getattr__", "__getattribute__")
+    blocked = (issubclass(kind, _STATED_OTHERWISE) or "aval" in names or hasattr(kind, "aval")
+               or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering))
+    found = None if blocked else names
+    if found is None:
+        return None, mod_name, None, False
+    mod_obj = sys.modules.get(mod_name)
+    return found, mod_name, (None if mod_obj is None else weakref.ref(mod_obj)), _sources.own_source(mod_name)
+
+
 def _record_fields(kind: type) -> list[str] | None:
     """The names of the fields that state an instance of `kind`, a class a generator made
     (`_sources.generated`), as `kind` stands now; None where a check the walk makes before a record's may
     answer for an instance: a subclass of a type stated otherwise, a Flax module (refused where bound), what
     JAX takes for an array by its `aval`, a class naming another or answering for attributes it does not
     hold, or one whose methods read annotations by what its instance holds (`_of_instance`)."""
-    if not _sources.generated(kind):
-        return None
-
-    from dew.nn.kernels.options import OuterProgram
-
-    names = _sources.field_names(kind)
-    # Flax is loaded where a module of its exists.
+    global _RECORD_FIELDS_FLAX, _RECORD_FIELDS_TOKEN, _STATED_OTHERWISE
     flax_module = sys.modules.get("flax.linen.module")
-    stated_otherwise = (np.generic, np.ndarray, np.dtype, Tracer, jax.Array, OuterProgram, PjitFunction,
-                        types.ModuleType, logging.Logger, types.FunctionType, type, tuple, list, set,
-                        frozenset, Mapping, functools.partial, types.MethodType, _rime_facts.TargetHandle,
-                        _rime_facts.TargetView, *_RIME_VALUE_TYPES,
-                        *(() if flax_module is None else (flax_module.Module,)))
-    answering = ("__wrapped__", "__qualname__", "__getattr__", "__getattribute__")
-    if (issubclass(kind, stated_otherwise) or "aval" in names or hasattr(kind, "aval")
-            or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)
-            or (_sources.own_source(kind.__module__) and not _read_alike(kind))):
+    token = abc.get_cache_token()
+    if flax_module is not _RECORD_FIELDS_FLAX or token != _RECORD_FIELDS_TOKEN:
+        _record_fields_cached.cache_clear()
+        _RECORD_FIELDS_FLAX = flax_module
+        _RECORD_FIELDS_TOKEN = token
+        _STATED_OTHERWISE = None
+    found, mod_name, mod_ref, is_own = _record_fields_cached(kind)
+    if found is None:
         return None
-    return names
+    mod_obj = None if mod_ref is None else mod_ref()
+    if ((is_own or mod_obj is None or sys.modules.get(mod_name) is not mod_obj)
+            and _sources.own_source(mod_name) and not _read_alike(kind)):
+        return None
+    return found
 
 
 def _read_alike(kind: type) -> bool:
@@ -691,28 +861,43 @@ def _ask(cur, cur_at: str, entry: _Entry
     containers, a callable, a library's value."""
     # Every child of a tree is another tree definition. Only the payloads of its nodes (types,
     # mutable metadata and pullbacks) need the general policy. Rime still visits those on every walk.
-    if type(cur) is jax.tree_util.PyTreeDef:
+    kind = type(cur)
+    if kind is jax.tree_util.PyTreeDef:
         return _pytreedef_synthetic(cur, cur_at, entry)
+    if kind is types.FunctionType:
+        return _function_ask(cur, cur_at, entry)
+    if kind is type:
+        return _type_ask(cur, cur_at, entry)
+    if isinstance(cur, np.dtype):
+        key = _rime.plain_key(cur, domain=_DOMAIN, sized=True, placed=_PLACED.get(),
+                              stated_functions=_keys.StatedFunctions, unstated=_keys.Unstated)
+        if key is not None:
+            return _rime.StatedLeaf(_NK.NATIVE, key.encode())
     if isinstance(cur, np.ndarray):
         # Plain arrays are native nodes. An ndarray subclass can change the meaning
         # of its buffer, including when captured by a transform's closure.
         if type(cur) is np.ma.MaskedArray:
-            parts = (type(cur), cur.data, cur.mask, cur.fill_value, cur.hardmask)
+            parts = (kind, cur.data, cur.mask, cur.fill_value, cur.hardmask)
             return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in parts])
         if cur is np.ma.masked:
             return _rime.StatedLeaf(_NK.NAMED, b"numpy.ma\0masked")
         if type(cur) is np.memmap:
-            parts = (type(cur), np.asarray(cur), cur.filename, cur.offset, cur.mode)
+            parts = (kind, np.asarray(cur), cur.filename, cur.offset, cur.mode)
             return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in parts])
-        raise Unestablished(f"{cur_at}: {type(cur).__qualname__} has no stated array representation")
+        raise Unestablished(f"{cur_at}: {kind.__qualname__} has no stated array representation")
     if (stated := _program_or_code(cur, cur_at, entry)) is not None:
         return stated
     if isinstance(cur, defaultdict):
-        parts = (type(cur), cur.default_factory, dict(cur))
+        parts = (kind, cur.default_factory, dict(cur))
         return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in parts], interned=True)
-    if isinstance(cur, tuple | list | set | frozenset | Mapping | functools.partial):
+    if isinstance(cur, _CONCRETE_CONTAINERS):
         return None
-    if (stated := _callable(cur, cur_at, entry)) is not None:
+    if kind is types.MethodType or isinstance(cur, _RIME_VALUE_TYPES):
+        if (stated := _callable(cur, cur_at, entry)) is not None:
+            return stated
+    elif isinstance(cur, Mapping):
+        return None
+    elif (stated := _callable(cur, cur_at, entry)) is not None:
         return stated
     return _library_value(cur, cur_at, entry)
 
@@ -722,9 +907,7 @@ def _program_or_code(cur, cur_at: str, entry: _Entry
     """An outer program, a jitted function, a module, a logger, code `_walked` states with what it reads, a
     wrapper of the user's code (`custom_rule`), a class a function of Dew's made, or a value its module holds
     under its own name; None for any other."""
-    from dew.nn.kernels.options import OuterProgram
-
-    if isinstance(cur, OuterProgram):
+    if isinstance(cur, _outer_program()):
         return _rime.StatedNode(_NK.OUTER_PROGRAM, b"", [
             (cur.function, f"{cur_at} (its function)", entry),
             (cur.arguments, f"{cur_at} (its arguments)", entry),
@@ -754,11 +937,7 @@ def _program_or_code(cur, cur_at: str, entry: _Entry
     if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
         return _walked_code(cur, cur_at, entry)
     if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
-        rule_kind, rule_parts = wrapped_rule
-        return _rime.StatedNode(_NK.CUSTOM_RULE, rule_kind.encode(), [
-            _named_field(pname.encode(), pval, f"{cur_at} (its {pname})", entry, cur_at)
-            for pname, pval in rule_parts.items()
-        ], interned=True)
+        return _custom_rule_node(wrapped_rule, cur_at, entry)
     if isinstance(cur, type) and "_dew_made" in vars(cur):
         made = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
         return _rime.StatedNode(_NK.MADE_CLASS, b"", [made], interned=True)
@@ -883,7 +1062,7 @@ def _library_value(cur, cur_at: str, entry: _Entry
                 *(_named_field(oname.encode(), getattr(cur, oname), f"{cur_at}.{oname}", entry, cur_at)
                   for oname in sorted(names)),
             ], interned=True)
-    key = _rime.plain_key(cur, domain=_DOMAIN, sized=_keys.keys_are_sized(), placed=_PLACED.get(),
+    key = _rime.plain_key(cur, domain=_DOMAIN, sized=True, placed=_PLACED.get(),
                           stated_functions=_keys.StatedFunctions, unstated=_keys.Unstated)
     if key is not None:
         return _rime.StatedLeaf(_NK.NATIVE, key.encode())
@@ -904,7 +1083,7 @@ def _walk(known: Mapping[int, JSON], *, unordered: bool = False) -> _rime.Stated
     its place here where `here`, a primitive's functions as its class states them
     (`_keys.StatedFunctions`)."""
     return _rime.StatedWalk(_ask, _record_fields, known, Unestablished, unordered=unordered, jax_values=True,
-                            own=_OWN.get(), sized=_keys.keys_are_sized(), placed=_PLACED.get(),
+                            own=_OWN.get(), sized=True, placed=_PLACED.get(),
                             here=_HERE.get(), stated_functions=_keys.StatedFunctions, unstated=_keys.Unstated)
 
 
@@ -949,8 +1128,14 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     by the function that does: the statement a Dew before it held them made (`dew.data.plan`), a data step's
     found by the parameters its `rows` are handed to (`dew._annotations.rows_of`), and those of a method or a
     class, `value`, by the `receiver` it is bound to, or that is an instance of it (`called_on`)."""
+    resolved_rows = NO_STEPS if rows is None else rows
+    if (installed == _INSTALLED.get() and own == _OWN.get() and here == _HERE.get()
+            and placed == _PLACED.get() and left is _LEFT.get() and resolved_rows is _ROWS.get()
+            and receiver is None):
+        digest, _ = _walk(known).digest(value, at, _EMPTY_ENTRY)
+        return digest
     with (scoped(_OWN, own), scoped(_HERE, here), scoped(_PLACED, placed), scoped(_LEFT, left),
-          scoped(_ROWS, NO_STEPS if rows is None else rows)):
+          scoped(_ROWS, resolved_rows)):
         digest, _ = stated_with_stats(value, at, known, installed=installed, receiver=receiver)
     return digest
 
