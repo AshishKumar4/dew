@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import itertools
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple, overload
 
@@ -218,14 +217,6 @@ class ResidualSite:
 def sources(state, finished: int, partial):
     """The `finished` blocks of `state` with `partial` after them: what one site mixes."""
     return jnp.concatenate([state[:, :, :finished], partial[:, :, None, :]], axis=2)
-
-
-def split_sources(state, finished: int, *partials) -> tuple[jax.Array, ...]:
-    """`sources` as the parts they lie in, the `finished` blocks of `state` and each of `partials` after them:
-    what a cached forward's site mixes (`depth_read`), which no reverse pass reads again, so it copies none of
-    the state to join them."""
-    blocks = (state[:, :, :finished],) if finished else ()
-    return (*blocks, *(partial[:, :, None] for partial in partials))
 
 
 def zero_read_eps(eps: float, *, reads_zeros: bool) -> float:
@@ -866,11 +857,11 @@ def depth_query(kernel: jax.Array, scale: jax.Array | None, wide) -> jax.Array:
     return query if scale is None else scale.astype(wide) * query
 
 
-def depth_attended(values: jax.Array | tuple[jax.Array, ...], scale: jax.Array, kernel: jax.Array, *,
-                   norm_eps: float, normalize_values: bool, scaled: bool = False) -> jax.Array:
-    """`DepthAttention`'s mixture of `values` `[B, S, n, D]`, or its parts (`depth_read`), by its query's
-    `scale` `[D]` and `kernel` `[D, 1]`, in `values`' dtype (`depth_read`'s of one query)."""
-    query = depth_query(kernel, scale, at_least_fp32(jax.tree.leaves(values)[0].dtype))
+def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
+                   normalize_values: bool, scaled: bool = False) -> jax.Array:
+    """`DepthAttention`'s mixture of `values` `[B, S, n, D]` by its query's `scale` `[D]` and `kernel`
+    `[D, 1]`, in `values`' dtype (`depth_read`'s of one query)."""
+    query = depth_query(kernel, scale, at_least_fp32(values.dtype))
     return depth_read(values, query[:, None], norm_eps=norm_eps, normalize_values=normalize_values,
                       scaled=scaled)[:, :, 0]
 
@@ -894,7 +885,7 @@ def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias
     return jnp.sum(summed * weights, axis=2).astype(values.dtype)
 
 
-def depth_read(values: jax.Array | tuple[jax.Array, ...], queries: jax.Array, *, norm_eps: float,
+def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
                normalize_values: bool, scaled: bool = False) -> jax.Array:
     """`values` `[B, S, n, D]` mixed over their `n` sources by each of `queries` `[D, q]` (each a
     `DepthAttention`'s pseudo-query, `scale * kernel`), `[B, S, q, D]` in `values`' dtype: the sources read
@@ -902,35 +893,24 @@ def depth_read(values: jax.Array | tuple[jax.Array, ...], queries: jax.Array, *,
     over the sources in fp32, and both contractions in `values`' compute dtype under the run's precision
     (`dew.nn.precision.computed_einsum`: a bf16 run's Tensor Cores, `ACCURATE`'s exact float32; row 12918).
     With `normalize_values` the mixture sums the sources as their keys read them; with `scaled` each score
-    is over the root of the width. Sources that lie apart are a tuple of such arrays, in order, each read
-    where it lies (`split_sources`)."""
-    parts = values if isinstance(values, tuple) else (values,)
-    keys = tuple(residual_rmsnorm(part, norm_eps) for part in parts)
-    mixed = depth_mixed(keys, queries, keys if normalize_values else parts, scaled=scaled)
-    return mixed.astype(parts[0].dtype)
+    is over the root of the width."""
+    keys = residual_rmsnorm(values, norm_eps)
+    mixed = depth_mixed(keys, queries, keys if normalize_values else values, scaled=scaled)
+    return mixed.astype(values.dtype)
 
 
-def depth_mixed(keys: tuple[jax.Array, ...], queries: jax.Array, values: tuple[jax.Array, ...], *,
-                scaled: bool = False) -> jax.Array:
-    """`values`, parts `[B, S, n_i, D]` of a site's sources, summed over all of them by one softmax over the
-    sources of `keys` (alike) against each of `queries` `[D, q]`, `[B, S, q, D]` in at least fp32: the scores
-    and the sum `computed_einsum`'s, in the sources' compute dtype under the run's precision, each score over
-    the root of the width `D` in at least fp32 where `scaled`, before its softmax."""
-    compute = values[0].dtype
-
-    def summed(weights: jax.Array, part: jax.Array) -> jax.Array:
-        return computed_einsum('bsnq,bsnd->bsqd', weights, part, dtype=compute)
-
-    scores = [computed_einsum('bsnd,dq->bsnq', part, queries, dtype=compute) for part in keys]
+def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scaled: bool = False) -> jax.Array:
+    """`values` `[B, S, n, D]` summed over their `n` sources by the softmax over the sources of `keys`
+    (alike) against each of `queries` `[D, q]`, `[B, S, q, D]` in at least fp32: the scores and the sum
+    `computed_einsum`'s, in the sources' compute dtype under the run's precision, each score over the root
+    of the width `D` in at least fp32 where `scaled`, before its softmax."""
+    compute = values.dtype
+    scores = computed_einsum('bsnd,dq->bsnq', keys, queries, dtype=compute)
     if scaled:
-        wide = at_least_fp32(scores[0].dtype)
-        scores = [each.astype(wide) * jnp.asarray(queries.shape[0] ** -0.5, wide) for each in scores]
-    if len(scores) == 1:
-        return summed(jax.nn.softmax(scores[0], axis=2), values[0])
-    # The scores alone are joined, a few floats a token: the sources stay where they lie.
-    weights = jnp.split(jax.nn.softmax(jnp.concatenate(scores, axis=2), axis=2),
-                        list(itertools.accumulate(part.shape[2] for part in keys))[:-1], axis=2)
-    return functools.reduce(jnp.add, map(summed, weights, values))
+        wide = at_least_fp32(scores.dtype)
+        scores = scores.astype(wide) * jnp.asarray(keys.shape[-1] ** -0.5, wide)
+    weights = jax.nn.softmax(scores, axis=2)
+    return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
 def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None):

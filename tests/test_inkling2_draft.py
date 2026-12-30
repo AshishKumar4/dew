@@ -24,6 +24,7 @@ from dew.layout import coordinates as laid_out
 from dew.nn.block_draft import ContextStore
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
+from dew.nn.kernels.selection import KernelRefused
 from dew.nn.kv_cache import KVCache
 from dew.sampling import Sample, Sampling, Speculative, generate
 
@@ -414,6 +415,40 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, targe
             assert all(cache['held'][name].shape in {given.shape for given in launch['inputs']}
                        for launch in reads), launches
         assert any(launch.get('initial') == 'carried_values' for launch in launches), launches
+
+
+@pytest.mark.parametrize('target, named, dtype, kernel', [
+    ('sm103', None, 'bfloat16', 'rime'), ('sm103', None, 'float32', 'reference'),
+    ('sm103', 'xla', 'bfloat16', 'xla'), (None, None, 'float32', 'reference'), (None, 'xla', 'float32', 'xla')])
+def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target, named, dtype, kernel):
+    """The kernel a run names for its attention reads a block's cached context too, and the read says which
+    ran: Rime's launch where a GPU takes the list; on a GPU that does not, the block's own read, with why;
+    another named one over the context and the block joined, to the same output. A named one that does not
+    take the call refuses it."""
+    valid = np.arange(CONTEXT[1])[None] < np.array([0, 3, 40, CONTEXT[1]])[:, None]
+    operands = normal_drawn(0x3C7F, (CONTEXT[0], 8, 4, 64), *((*CONTEXT, 2, 64),) * 2,
+                            *((CONTEXT[0], 8, 2, 64),) * 2, dtype=jnp.dtype(dtype))(0)
+    beside = Beside(KVCache(page_size=16), None)
+    cache = nn.unbox(beside.init(jax.random.key(0), *operands, valid=valid))['cache']
+
+    def read(name):
+        named_here = {} if name is None else {'attention': name}
+        with contextlib.nullcontext() if target is None else generation.assumed(target), (
+                generation.chosen(**named_here)), generation.routes() as routes:
+            made = jax.make_jaxpr(lambda *given: beside.apply({'cache': cache}, *given, valid=valid,
+                                                              mutable=['cache'])[0])(*operands)
+        return made, [each for each in routes if each.choice == generation.Choice.ATTENTION]
+
+    program, [route] = read(named)
+    assert (route.kernel, route.forced) == (kernel, named)
+    declined = target is not None and kernel == 'reference'
+    assert (route.preferred == 'rime' and route.refusal is not None) if declined else route.refusal is None
+    if target is None:
+        ran, plain = (jax.core.eval_jaxpr(each.jaxpr, each.consts, *operands)[0]
+                      for each in (program, read('reference')[0]))
+        np.testing.assert_allclose(ran, plain, rtol=1e-5, atol=1e-6)
+        with pytest.raises(KernelRefused, match='rime'):
+            read('rime')
 
 
 @attending('reference')

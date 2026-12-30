@@ -34,12 +34,14 @@ from flax.typing import Dtype, PrecisionLike
 from dew._rime import composites
 from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
+from dew.nn.attention import chosen_attention, scaled_dot_product_attention
 from dew.nn.attention_masks import KeySpans
 from dew.nn.dense import Dense, watched_or_owned
-from dew.nn.kernels.generation import Choice, backend
-from dew.nn.kernels.selection import forced
+from dew.nn.kernels.generation import INHERENT, Choice, backend, route
+from dew.nn.kernels.selection import Refusal
 from dew.nn.kv_cache import (
     CURSOR,
+    RIME_ROWS,
     CacheSpec,
     KVCache,
     KVSpec,
@@ -190,8 +192,8 @@ class Context(NamedTuple):
 
     def attended(self, query, keys, values, precision: PrecisionLike) -> jax.Array:
         """A block's `query` `[B, K, H, D]` over this context and the block's own `keys` and `values` `[B, K,
-        KV, D]` (`attended_beside`)."""
-        return attended_beside(query, (self.keys, keys), (self.values, values), self.seen, precision)
+        KV, D]` (`read_beside`)."""
+        return read_beside(query, (self.keys, keys), (self.values, values), self.seen, precision)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -208,20 +210,22 @@ class StoredContext:
         slots in place and goes on from the block's own softmax (`block_state`), so no page is copied out and
         the output rounds once, after both. A merge of two finished attentions would round the context's to
         the query's dtype first. A row of no context is its block's alone, the launch walking no key of it.
-        Any other kernel, one the caller names among them, reads the slots the call reaches gathered beside
-        the block's."""
+        A list Rime declines, and any other kernel the run names, reads the slots the call reaches gathered
+        (`read_beside`), which says why."""
         store, count = self.store, jnp.minimum(self.anchor, self.store.keys_read)
         # A launch reads 16-bit queries alone (`kv_cache.RIME_READS`), whose products are whole in fp32 at any
         # `precision`; a wider block's are the gathered read's, at its own.
-        if forced(Choice.ATTENTION) in (None, 'rime') and store.attends_rows(query, None, None, carried=True):
+        declined, named = list_declined(store, query), chosen_attention()
+        if declined is None and named in ('auto', 'rime'):
+            route(Choice.ATTENTION, kernel='rime', forced=None if named == 'auto' else named)
             ends = jnp.broadcast_to(count[:, None], query.shape[:2])
             spans = KeySpans(jnp.zeros_like(ends), ends, None, None, keys=store.keys_read)
             turned = query if store.rotation is None else rotated(query, store.rotation)
             return store.attend_rows(turned, spans, None, None,
                                      carried=block_state(query, keys, values, precision))
         held, stored = store.read(cut=True)
-        return attended_beside(query, (store.plain(held), keys), (stored, values),
-                               jnp.arange(held.shape[1]) < count[:, None], precision)
+        return read_beside(query, (store.plain(held), keys), (stored, values),
+                           jnp.arange(held.shape[1]) < count[:, None], precision, declined)
 
 
 class ContextStore(nn.Module):
@@ -365,6 +369,38 @@ class DraftAttention(nn.Module):
         values = self._heads(self.v_proj(x), spec.num_kv_heads)
         attended = context.attended(query, keys, values, self.precision)
         return self.o_proj(attended.astype(x.dtype).reshape(rows, length, spec.num_heads * spec.head_dim))
+
+
+def list_declined(store: KVStore, query) -> Refusal | None:
+    """Why Rime's launch does not walk `store`'s rows for a block's `query` from the block's own softmax
+    (`KVStore.attends_rows`), None where it does."""
+    if store.attends_rows(query, None, None, carried=True):
+        return None
+    case = store.case(query, softcap=None, arithmetic=False, named='auto', sinks=None, carried=True)
+    return RIME_ROWS.refused(case) or Refusal(
+        'list', "a mesh axis splits the block's sequence, or the run names another kernel for its cache's "
+        "reads (`generation.chosen`)", INHERENT, kind='handoff')
+
+
+def read_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array], seen,
+                precision: PrecisionLike = None, declined: Refusal | None = None) -> jax.Array:
+    """A block's queries over the context's keys and its own, as `attended_beside` takes them, by the kernel
+    the run names for its attention (`chosen_attention`). Where it names none, or the reference, the one
+    softmax over the two where they lie, reported so, on a GPU with what Rime's launch over a store
+    `declined` it for. Any other reads the two joined, through the attention's own dispatch, which runs it
+    or refuses the call it does not take."""
+    named = chosen_attention()
+    if named in ('auto', 'reference'):
+        handed = declined if named == 'auto' and backend() == 'gpu' else None
+        route(Choice.ATTENTION, kernel='reference', preferred=None if handed is None else 'rime',
+              refusal=handed, forced=None if named == 'auto' else named)
+        return attended_beside(query, keys, values, seen, precision)
+    own = jnp.ones((query.shape[0], keys[1].shape[1]), bool)
+    joined = (jnp.concatenate([part.astype(query.dtype) for part in parts], axis=1)
+              for parts in (keys, values))
+    return scaled_dot_product_attention(query, *joined, dtype=query.dtype, precision=precision,
+                                        implementation=named,
+                                        key_valid=jnp.concatenate([seen, own], axis=1))
 
 
 def attended_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array], seen,
