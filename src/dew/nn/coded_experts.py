@@ -15,17 +15,26 @@ from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
-from dew.nn.activations import GatedActivation, gated_product, relu2, swiglu_clamped
+from dew.nn.activations import GatedActivation, Situ, gated_hook, gated_product, relu2, swiglu_clamped
 from dew.nn.coded_rows import RoundedRows, fp8_bank_product
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import bank_shares, on_shares, summed_shares
 from dew.nn.fake_quant import fp8_row_blocks
-from dew.nn.gated_mlp import named_gated_product
-from dew.nn.kernels import formats
+from dew.nn.gated_mlp import named_gated_product, separate_activation
+from dew.nn.kernels import coded_launches, formats
 from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.product import SCALE_DEPTH
-from dew.nn.moe import Adapters, _computed, _ExpertKernel, _plain_rows, adapted_rows, expert_projection
+from dew.nn.moe import (
+    Adapters,
+    _computed,
+    _ExpertKernel,
+    _named,
+    _plain_rows,
+    adapted_rows,
+    expert_projection,
+)
+from dew.nn.numerics import projection_role
 from dew.nn.residuals import Residual
 
 
@@ -93,17 +102,37 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKe
 def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
                   compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
                   limit: float | None, form: str, scatter: jax.Array | Combined | None = None,
-                  adapted: Adapters | None = None) -> jax.Array:
+                  adapted: Adapters | None = None, *, launched: bool = True) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
     and the hidden activation for the down projection, each product's sums taking its rows' scales before
     their one rounding. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
-    `kernels` a gated MLP's three or a `relu2` one's two."""
+    `kernels` a gated MLP's three or a `relu2` one's two. Where banks packed in the rows' own format and a
+    GPU's launches take the codes themselves (`coded_launches`), they multiply those, unless not `launched`:
+    this reading of the rows' values is their meaning."""
     *opening, down = kernels
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
     table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
-    tokens = RoundedRows(source.astype(compute), form)
+    source = source.astype(compute)
+
+    def valued(tokens, table, sizes, first, banks) -> jax.Array:
+        held = banks if first is None else tuple(Layered(bank, first // bank.shape[1]) for bank in banks)
+        read = tokens if table is None else Gathered(tokens, table, None)
+        return coded_experts(read, held, sizes, compute, implementation, precision, activation, limit, form,
+                             launched=False)
+
+    if launched and adapted is None and len(opening) == 2 and not (
+            isinstance(activation, Situ) or separate_activation(activation)):
+        layered = isinstance(down, Layered)
+        with projection_role("experts"), _named(implementation):
+            served = coded_launches.launches(
+                form, gated_hook(activation, limit), source, None if table is None else table.rows,
+                group_sizes, down.layer if layered else None,
+                tuple(kernel.stack for kernel in kernels) if layered else kernels, valued)
+        if served is not None:
+            return checkpoint_name(_scattered(_computed(served(), compute), scatter), Residual.DOWN_PROJ)
+    tokens = RoundedRows(source, form)
     project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
                                 implementation=implementation, precision=precision)
     names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)

@@ -793,14 +793,16 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
                            rounded_to: str | None = None, dynamic_tensor_scale: bool = False,
                            prologue: str | None = None, input_parts: int = 1,
                            decoded_dtype: str | None = None, kept_dtype: str | None = None,
-                           scale_group_blocks: int = 1,
-                           slices: tuple[int, ...] = ()) -> tuple[jax.Array, ...]:
+                           scale_group_blocks: int = 1, slices: tuple[int, ...] = (),
+                           per_row_46_mae: bool = False) -> tuple[jax.Array, ...]:
     """`rime.block_quantize`: the source `x` (its rows past `live` zeros, each value first rounded to
     `rounded_to`) through its `prologue` where given (an element program of its `input_parts` column parts
     side by side, its sides the operands after the tensor scale; its output kept in `kept_dtype`),
     quantized along its last axis (along its rows with `transpose`, the codes written
     transposed; in both where `dual_orientation`): its codes and scale bytes (`_quantize_blocks_f32`), or
-    with `decoded_dtype` each code times its block's scale in that dtype in the source's layout. A batch
+    with `decoded_dtype` each code times its block's scale in that dtype in the source's layout. With
+    `per_row_46_mae` each row takes a scale of its own in place of a tensor's (`bits.nvfp4_rows_coded`): its
+    NVFP4 codes two a byte, its blocks' E4M3 scales and the rows' fp32 ones. A batch
     `[B, rows, depth]` lays its tiled scales `[B, rows / 128, depth / 128, 512]`, each tile's bytes in the
     order a matrix's `[32, 16]` holds them."""
     from dew._rime import hooks
@@ -832,6 +834,11 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
         src = stored.astype(jnp.float32)
     else:
         src = xf
+    if per_row_46_mae:
+        from dew.nn.kernels import bits, formats, nvfp4_quantize
+
+        raw, blocks, by_row = bits.nvfp4_rows_coded(src)
+        return nvfp4_quantize.packed(raw), formats.scales_tiled(blocks) if tiled_scales else blocks, by_row
     if decoded_dtype is not None:
         from dew.nn.kernels import mx_quantize
 
@@ -850,11 +857,11 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
                    tensor_scale_buf: jax.Array | None = None,
                    prologue: str | None = None, input_parts: int = 1, decoded_dtype: DTypeLike | None = None,
                    kept_dtype: DTypeLike | None = None, scale_group_blocks: int = 1,
-                   slices: tuple[int, ...] = (),
+                   slices: tuple[int, ...] = (), per_row_46_mae: bool = False,
                    accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, single or dual orientation, a prologue
     program's output of its `sides` where given, decoded where `decoded_dtype`, single-pass residual NVFP4
-    terms where `slices` is non-default)."""
+    terms where `slices` is non-default, NVFP4 at each row's own scale where `per_row_46_mae`)."""
     ops: list[jax.Array] = [x]
     if live is not None:
         ops.append(jnp.asarray(live, dtype=jnp.int32).reshape(1))
@@ -878,7 +885,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         kept_dtype=None if kept_dtype is None else _dtype_tag(jnp.dtype(kept_dtype)),
         scale_group_blocks=scale_group_blocks if scale_group_blocks > 1 else None,
         slices=norm_slices if (norm_slices and norm_slices != (0,)) else None,
-        accurate=accurate, uses_pdl=uses_pdl)
+        per_row_46_mae=True if per_row_46_mae else None, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],

@@ -1,0 +1,173 @@
+"""An expert layer's products over its input rows' own codes: a release that rounds its experts' inputs
+(`dew.nn.coded_rows`) to the format it stores their banks in computes on a GPU whose tensor cores multiply the
+two, each row coded once and each bank read where it lies. The gate and up banks are two halves of one grouped
+product, and the hidden activation is formed and coded in one launch for the down product. A row's own scale
+and a bank's factor are taken on each product's fp32 sums, before their one rounding."""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+from collections.abc import Callable
+
+import jax
+import jax.numpy as jnp
+
+from dew._rime import composites, rows_dispatch
+from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels import formats, generation, grouped_matmul, mx_quantize, selection
+from dew.nn.kernels._gemm.hooks import Hooks
+from dew.nn.kernels.grouped_rows import as_groups, group_offsets
+from dew.nn.sharding import launched_whole
+
+type Bank = formats.NvFp4 | formats.MxFp8Bank
+type Rows = tuple[jax.Array, jax.Array, jax.Array | None]
+"""Coded rows as a launch reads them: their codes (two a byte in NVFP4), their blocks' scales, and NVFP4's
+rows' own fp32 scales."""
+
+STORED = {'nvfp4': formats.NvFp4, 'mxfp8': formats.MxFp8Bank}
+"""The packed bank a format's rows multiply as codes."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Layer:
+    """What an expert layer's launches are told of it: the `form` of its rows and banks, and its gated
+    activation's element `program` (`mx_quantize.gated_program`)."""
+
+    form: str
+    program: str
+
+
+def _coded(x: jax.Array, form: str, **options) -> Rows:
+    """`x`'s rows coded to `form`, an element program of its column halves formed first where `options` state
+    one."""
+    if form == 'nvfp4':
+        codes, scales, by = composites.block_quantize(x, format=form, per_row_46_mae=True, **options)
+        return codes, scales, by
+    codes, scales = composites.block_quantize(x, format=form, **options)
+    return codes, jax.lax.bitcast_convert_type(scales, jnp.float8_e8m0fnu), None
+
+
+def _held(rows: Rows, bank: Bank) -> Rows:
+    """`rows` as deep as `bank` holds its matrices: past their own depth, zero codes under zero scales
+    (`formats.NvFp4`'s whole stages)."""
+    codes, scales, by = rows
+    if isinstance(bank, formats.MxFp8Bank):
+        return rows
+    past = bank.words.shape[-1] * bank.words.dtype.itemsize - codes.shape[-1]
+    if not past:
+        return rows
+    blocks = bank.scales.shape[-1] - scales.shape[-1]
+    return jnp.pad(codes, ((0, 0), (0, past))), jnp.pad(scales, ((0, 0), (0, blocks))), by
+
+
+def _codes(bank: Bank) -> jax.Array:
+    """`bank`'s codes `[matrices, width, ...]` as the launch reads them, a stack's layers one axis of them."""
+    if isinstance(bank, formats.MxFp8Bank):
+        return as_groups(jnp.asarray(bank.codes))
+    words = as_groups(jnp.asarray(bank.words))
+    packed = jax.lax.bitcast_convert_type(words, jnp.uint8)
+    return packed.reshape(*words.shape[:-1], words.shape[-1] * words.dtype.itemsize)
+
+
+def _factors(banks: tuple[Bank, ...], first: jax.Array | None, groups: int) -> list[jax.Array]:
+    """Each NVFP4 bank's factor of the matrix each group reads, a stack's from its `first` on."""
+    held = [jnp.asarray(bank.scale).reshape(-1) for bank in banks if isinstance(bank, formats.NvFp4)]
+    return held if first is None else [jax.lax.dynamic_slice_in_dim(each, first, groups) for each in held]
+
+
+def _scaled(sums: jax.Array, row: jax.Array, factor: jax.Array) -> jax.Array:
+    """A product's sums times their row's scale and their group's factor."""
+    return sums * (row * factor)
+
+
+def _halves_scaled(sums: jax.Array, row: jax.Array, first: jax.Array, second: jax.Array,
+                   later: jax.Array) -> jax.Array:
+    """`_scaled` of two banks' sums side by side, each half's its own bank's factor (`later`, one over the
+    second's columns)."""
+    return sums * (row * jnp.where(later > 0, second, first))
+
+
+def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.Array | None,
+             table: jax.Array | None) -> jax.Array:
+    """Each group's `rows` (`table`'s of them where given) times its matrix of each of `banks`, side by side
+    `[rows, banks * width]`, in bfloat16."""
+    codes, scales, by = _held(rows, banks[0])
+    count = codes.shape[0] if table is None else table.shape[0]
+    width = banks[0].shape[-1]
+    sides, axes, epilogue = [], (), None
+    if by is not None:
+        sides = [by if table is None else by[table], *_factors(banks, first, sizes.shape[0])]
+        axes, epilogue = (('rows',), ('groups',)), _scaled
+        if len(banks) == 2:
+            sides.append((jnp.arange(2 * width) >= width).astype(jnp.float32))
+            axes, epilogue = (*axes, ('groups',), ('columns',)), _halves_scaled
+    program = grouped_matmul.epilogue_program(
+        Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=('bfloat16',)), tuple(sides),
+        jnp.dtype(jnp.bfloat16), (count, len(banks) * width))
+    made = composites.grouped_gmm(
+        codes, _codes(banks[0]), group_offsets(sizes), scales,
+        *(as_groups(jnp.asarray(bank.scales)) for bank in banks), *(() if table is None else (table,)),
+        *(() if program is None else program.operands(tuple(sides), axes_of=axes)),
+        w1=_codes(banks[1]) if len(banks) == 2 else None,
+        scale_mode='block_scaled_nvfp4' if by is not None else 'block_scaled_mxfp8',
+        gather_mode='none' if table is None else 'gathered_rows', output_dtype=jnp.dtype(jnp.bfloat16),
+        hook=None if program is None else program.text, first=first)
+    assert isinstance(made, jax.Array), "a product of one output"
+    return made
+
+
+def _served(tokens: jax.Array, table: jax.Array | None, sizes: jax.Array, first: jax.Array | None,
+            banks: tuple[Bank, Bank, Bank], *, layer: Layer) -> jax.Array:
+    """The down product's rows of the expert-sorted rows `table` reads of `tokens`: four launches."""
+    gate, up, down = jax.lax.stop_gradient(banks)
+    pair = _product(_coded(tokens, layer.form), (gate, up), sizes, first, table)
+    hidden = _coded(pair, layer.form, prologue=layer.program, input_parts=2)
+    return _product(hidden, (down,), sizes, first, None)
+
+
+@dataclasses.dataclass(frozen=True)
+class Case:
+    """A layer's launches as their selector reads them: Rime's planner's answer on all of them together, at
+    their operands' shapes, and whether each operand is whole where it runs."""
+
+    asked: composites.Launch
+    whole: bool
+
+
+CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
+    selection.Kernel[Case]('rime', (
+        selection.Requirement('placement', lambda case: case.whole, "a mesh axis splits the layer's "
+                              "operands, and its launches read whole ones", 'ledger 1306', kind='handoff'),
+        selection.analysed('rime', lambda case: rows_dispatch.plan_refused(case.asked.declined, "GEMM"),
+                           generation.INHERENT, 'handoff')), rime=True),
+    selection.Kernel('xla', (), generic=True, portable=True)))
+"""An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
+`implementation`): Rime's launches wherever its planner takes all of them, else each product over the same
+rows' values by its own selector (`coded_experts.coded_experts`)."""
+
+
+def launches(form: str, activation: Callable, tokens: jax.Array, table: jax.Array | None, sizes: jax.Array,
+             layer: jax.Array | None, banks: tuple, meaning: Callable[..., jax.Array]
+             ) -> Callable[[], jax.Array] | None:
+    """The layer's launches bound to its operands where the selector runs them, None where it hands the layer
+    to its products apart: `tokens` in bfloat16 through three packed `banks` of the rows' own `form` (a gate,
+    an up and a down, read at a stack's `layer` where given), the gated `activation` one Rime's element
+    programs state. Their derivatives are `meaning`'s, the same layer over the rows' values."""
+    if (tokens.dtype != jnp.bfloat16
+            or not all(isinstance(bank, STORED.get(form, ())) and bank.shape[-3] == sizes.shape[0]
+                       and not (isinstance(bank, formats.NvFp4) and bank.columned) for bank in banks)):
+        return None
+    rows = tokens.shape[0] if table is None else table.shape[0]
+    program = mx_quantize.gated_program(activation, jnp.bfloat16, (rows, banks[0].shape[-1]))
+    if not isinstance(program, str):
+        return None
+    first = None if layer is None else jnp.asarray(layer, jnp.int32) * banks[0].shape[1]
+    operands = (tokens, table, sizes, first, banks)
+    served = functools.partial(_served, layer=Layer(form, program))
+    if selection.select(CODED, Case(composites.launch(served, *operands),
+                                    launched_whole(operands))).kernel != 'rime':
+        return None
+    bound = bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=meaning),
+                 Realization(served))
+    return functools.partial(bound, *operands)

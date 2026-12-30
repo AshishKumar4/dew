@@ -235,13 +235,16 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     return jnp.sum(out, axis=1).astype(x.dtype)
 
 
-@pytest.mark.parametrize('form, held', [('nvfp4', 'dense'), ('nvfp4', 'packed'), ('mxfp8', 'dense'),
-                                        ('fp8_128', 'dense')])
+@pytest.mark.parametrize('form, held', [('nvfp4', 'dense'), ('nvfp4', 'packed'), ('nvfp4', 'launched'),
+                                        ('mxfp8', 'dense'), ('mxfp8', 'launched'), ('fp8_128', 'dense')])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held):
-    """A layer whose release declares its experts' inputs quantized, its banks dense or packed as NVFP4
-    words, on par with vLLM's arithmetic (check 1), its routing weights taken in the combine where vLLM
-    multiplies them in before the down product's rounding. An FP8 row has two blocks of a scale each."""
+    """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
+    stores them, on par with vLLM's arithmetic (check 1), its routing weights taken in the combine where vLLM
+    multiplies them in before the down product's rounding. An FP8 row has two blocks of a scale each. On a
+    Blackwell the packed layer's products are `launched` over its rows' codes (`coded_launches.CODED`), here
+    as those launches' own meaning."""
     experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
+    packs = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}.get(form)
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       dtype=jnp.bfloat16)
     choice = np.random.default_rng(3)
@@ -252,20 +255,25 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held):
 
     def draw(seed):
         x, *kernels = drawn(seed)
-        banks = [formats.NvFp4.quantized(each) for each in kernels] if held == 'packed' else kernels
-        return x, banks, [packed_values(bank) for bank in banks] if held == 'packed' else kernels
+        banks = kernels if held == 'dense' else [packs(each) for each in kernels]
+        return x, banks, kernels if held == 'dense' else [packed_values(bank) for bank in banks]
 
     def dew(x, banks, values):
         del values
         kernels = {name: {'kernel': bank} for name, bank in zip(
             ('gate_proj', 'up_proj', 'down_proj'), banks, strict=True)}
-        return layer.apply({QUANTIZATION if held == 'packed' else 'params': kernels}, x, routed, indices)
+        return layer.apply({'params' if held == 'dense' else QUANTIZATION: kernels}, x, routed, indices)
 
     def stated(x, banks, values):
         del banks
         return _experts(form, x, routed, indices, *values)
 
-    assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}', seeds=16)
+    with (generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext(),
+          generation.routes() as routes):
+        jax.make_jaxpr(dew)(*draw(0))
+        assert any(route.kernel == 'rime' and route.choice == generation.Choice.GROUPED_MATMUL
+                   for route in routes) == (held == 'launched')
+        assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}', seeds=16)
 
 
 def test_a_rounded_row_passes_its_derivatives_through():
