@@ -281,7 +281,7 @@ def _on_shards(local: Callable[..., jax.Array], spans: KeySpans, *whole: jax.Arr
                                                                                          strict=True)]
     plan = _query_plan(named)
     if plan is None or not any(plan.spec):
-        return local(spans, *whole)
+        return local(_each_rows(spans), *whole)
     specs = [_spec_on(plan, leaf, side) for leaf, side in named]
     arrays = [jax.sharding.reshard(leaf, jax.sharding.NamedSharding(plan.mesh, spec))
               for leaf, spec in zip(arrays, specs, strict=True)]
@@ -291,13 +291,22 @@ def _on_shards(local: Callable[..., jax.Array], spans: KeySpans, *whole: jax.Arr
     out = jax.sharding.PartitionSpec(*bound[:2])
 
     def shard(*given):
-        return local(jax.tree_util.tree_unflatten(tree, given[:len(arrays)]), *given[len(arrays):])
+        held = jax.tree_util.tree_unflatten(tree, given[:len(arrays)])
+        return local(_each_rows(held), *given[len(arrays):])
 
     every = jax.sharding.PartitionSpec()
     with typed_mesh(arrays[0]):
         return manual_map(shard, (*specs, *(every,) * len(whole)), out)(
             *arrays, *(jax.sharding.reshard(each, jax.sharding.NamedSharding(plan.mesh, every))
                        for each in whole))
+
+
+def _each_rows(spans: KeySpans) -> KeySpans:
+    """`spans` with each array of one row every row shares (a call's documents `[1, K]` beside its rows' own
+    packed words) laid out to the rows the others hold: its readers walk each row's arrays together. On a
+    device's own rows (`_on_shards`), those rows alone, never a copy of the call's."""
+    rows = max(leaf.shape[0] for leaf in jax.tree.leaves(spans))
+    return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *leaf.shape[1:])), spans)
 
 
 def _reads(spans: KeySpans) -> jax.Array:
@@ -483,8 +492,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     start, end = jnp.zeros_like(index), jnp.full_like(index, keys)
     # Each query's document's first key and one past its last, which bound a block's keys; 0 for padding.
     floor, bound = start, end
-    query_ids, key_ids = (None, None) if segment_ids is None else document_ids(segment_ids)
-    query_ids = None if query_ids is None else _laid(plan, query_ids)
+    query_ids, key_ids = (None, None) if segment_ids is None else _sides_laid(plan, document_ids(segment_ids))
+    positions = None if positions is None else _sides_laid(plan, positions)
     order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys)
     present = run_hi > run_lo
     if segment_ids is not None:
@@ -842,12 +851,22 @@ def _spec_on(plan: jax.sharding.NamedSharding, x, names: tuple) -> jax.sharding.
                                         for name, size in zip(names, jnp.shape(x), strict=True)))
 
 
-def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array) -> jax.Array:
-    """`x`, a call's rows by its queries `[B, Q]`, at `plan` (`_query_plan`); itself off one."""
+def _laid(plan: jax.sharding.NamedSharding | None, x: jax.Array,
+          names: tuple[str | None, ...] = ("rows", "queries")) -> jax.Array:
+    """`x`, a call's rows by its queries `[B, Q]` or by its keys (`names` `("rows", None)`, the keys whole),
+    at `plan` (`_query_plan`); itself off one."""
     if plan is None:
         return x
-    spec = _spec_on(plan, x, ("rows", "queries"))
+    spec = _spec_on(plan, x, names)
     return jax.sharding.reshard(x, jax.sharding.NamedSharding(plan.mesh, spec))
+
+
+def _sides_laid(plan: jax.sharding.NamedSharding | None,
+                sides: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+    """A call's query side `[B, Q]` and key side `[B, K]` (its documents, its places) at `plan`
+    (`_query_plan`): the queries' as they lie, the keys' whole over the keys at the queries' rows, which a
+    sort, search or gather in document order reads along."""
+    return _laid(plan, sides[0]), _laid(plan, sides[1], ("rows", None))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
