@@ -1594,7 +1594,9 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
         assert any(r.choice is generation.Choice.GROUPED_MATMUL and r.kernel == "rime"
                    for r in fwd_routes), fwd_routes
         fwd_rime = [bin_info for bin_info in fwd_bins if bin_info.kind == "rime"]
-        assert any(bin_info.kernel.startswith("rime_gemm_") for bin_info in fwd_rime), fwd_rime
+        want_prefix = "rime_gmm_" if (b > 1 and at_shape[1] == 1) else "rime_gemm_"
+        assert any(bin_info.kernel.startswith(want_prefix) for bin_info in fwd_rime), (
+            b, at_shape, want_prefix, fwd_rime)
         assert all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in fwd_rime), fwd_rime
 
         with generation.assumed("sm103"), refusals.scope():
@@ -1603,7 +1605,8 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
             vg_bins = assembled.binaries(vg_exe)
         assert not declined_launches(vg_exe), declined_launches(vg_exe)
         vg_rime = [bin_info for bin_info in vg_bins if bin_info.kind == "rime"]
-        assert any(bin_info.kernel.startswith("rime_gemm_") for bin_info in vg_rime), vg_rime
+        assert any(bin_info.kernel.startswith(want_prefix) for bin_info in vg_rime), (
+            b, at_shape, want_prefix, vg_rime)
         assert all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in vg_rime), vg_rime
         walked = hlo.walk(hlo_module(vg_exe))
         by_id = {inst.id: inst for comp in walked.computations for inst in comp.instructions}

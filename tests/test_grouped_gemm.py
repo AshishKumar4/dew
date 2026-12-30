@@ -122,6 +122,44 @@ def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_grad
                                    (want_out, want_rows, want_matrix, want_vectors), strict=True):
             np.testing.assert_array_equal(found, expected.astype(np.float32), err_msg=f"layer {layer}")
 
+    # Native `rime.grouped_gmm` `shared_matrix` (row 20922): single `[1, 64, 128]` matrix shared across
+    # 3 logical groups with compact `("groups", "columns")` epilogue compiles natively on `sm103` (zero
+    # spills, zero declined launches) and its composite decomposition matches exact truth incl. tail rows.
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import assembled, refusals
+    from dew.telemetry.instrumentation import declined_launches
+
+    def rime_call(rows_in, matrix_in, vectors_in):
+        hook = Hook(added, (Side(vectors_in, ("groups", "columns")),))
+        with generation.chosen(grouped_matmul="rime"):
+            return gemm.gemm(rows_in, matrix_in, sizes, epilogue=hook, out_dtype=jnp.float32,
+                             precision=jax.lax.Precision.DEFAULT)
+
+    with generation.assumed("sm103"), refusals.scope():
+        decomp_out, *decomp_grads = jax.jit(
+            lambda r_in, m_in, v_in: (
+                (res := jax.vjp(rime_call, r_in, m_in, v_in))[0], *res[1](cotangent))
+        )(rows, stack[0], vectors)
+        compiled_sm103 = lowered_for(
+            rime_call,
+            tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in (rows, stack[0], vectors)),
+            "sm103").compile()
+        sm103_bins = assembled.binaries(compiled_sm103)
+    assert not declined_launches(compiled_sm103), declined_launches(compiled_sm103)
+    rime_bins = [b for b in sm103_bins if b.kind == "rime"]
+    assert any(b.kernel.startswith("rime_gmm_") for b in rime_bins), rime_bins
+    assert all(b.frame == 0 and b.registers > 0 for b in rime_bins), rime_bins
+    read0 = np.asarray(stack[0, 0], np.float32)
+    want_out0 = (np.concatenate([routed @ read0, np.zeros((160 - routed_rows, 128), np.float32)])
+                 + np.asarray(vectors)[every_owner])
+    want_rows0 = np.concatenate([dy @ read0.T, np.zeros((50, 64), np.float32)])
+    want_mat0 = (routed.T @ dy)[None]
+    for found, expected in zip(
+            (np.asarray(decomp_out, np.float32), *(np.asarray(g, np.float32) for g in decomp_grads)),
+            (want_out0, want_rows0, want_mat0, want_vectors), strict=True):
+        np.testing.assert_array_equal(found, expected.astype(np.float32), err_msg="rime shared_matrix")
+
 
 @pytest.mark.parametrize("named", [None, "xla"])
 def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_each_groups(named):
