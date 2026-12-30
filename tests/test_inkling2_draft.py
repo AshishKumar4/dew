@@ -428,9 +428,10 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
 @pytest.mark.parametrize('holes', [True, False])
 def test_a_named_kernel_reads_a_given_context_and_the_block_as_one_softmax(holes):
     """A block's bf16 queries over an uncached context and the block's own keys, where the run names jax.nn's
-    attention, on par with jax.nn's own call over the two as they lie and the mask they mean, from the one
-    softmax over both in float64 (check 1): a row that sees every other key of the context, its last few, a
-    run cut short with gaps, or none; and, where nothing marks the keys, every row all of them."""
+    attention, on par with jax.nn's own call over the two as they lie, from the one softmax over both in
+    float64 (check 1): under the mask they mean, where a row sees every other key of the context, its last
+    few, a run cut short with gaps, or none; and, where nothing marks the keys, under no mask, as the read
+    itself then states none."""
     slots = np.arange(40)
     seen = np.stack([slots % 2 == 0, slots >= 31, (slots % 7 > 0) & (slots < 30), slots < 0])
     draw = normal_drawn(0x3C80, (4, 8, 4, 64), *((4, 40, 2, 64),) * 2, *((4, 8, 2, 64),) * 2,
@@ -447,7 +448,7 @@ def test_a_named_kernel_reads_a_given_context_and_the_block_as_one_softmax(holes
         held, read = (jnp.repeat(jnp.concatenate(pair, axis=1), 2, axis=2)
                       for pair in ((keys, own_keys), (values, own_values)))
         sees = np.concatenate([marked, np.ones(own_keys.shape[:2], bool)], axis=1)[:, None, None]
-        return jax.nn.dot_product_attention(query, held, read, mask=jnp.asarray(sees))
+        return jax.nn.dot_product_attention(query, held, read, mask=jnp.asarray(sees) if holes else None)
 
     assert_as_exact(attended, jaxs, draw, f'a block beside a given context, holes {holes}', seeds=16,
                     truth_fn=functools.partial(_one_softmax, seen=marked, rounded=False))
