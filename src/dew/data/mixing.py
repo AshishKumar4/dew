@@ -396,19 +396,25 @@ COUNTER = "dew.corpus_counts"
 PASS = "dew.pass"
 """The pass of indexed rows a stream reads in its position (`dew.data.passes.IndexedStream`): from 0, which a
 position before it was named holds."""
-OPENING = "dew.opening"
-"""In the position of a reader that opens its parts as it reads them (a mix's member, `_MixRead`; a place of a
-sequential read, `dew.data.shards._SequentialIterator`), the passes of indexed rows a part opens at
-(`opened`): those after the passes it reached when a repeat read it last (`reached`), which the repeat's
-rewind names (`rewound`)."""
-ENDED = "dew.ended"
-"""In a sequential read's position, the passes each place it read to its end reached (`reached`)."""
+READ = "dew.read"
+"""In the position of a reader that opens its parts as it reads them, a lazy reader (a mix's member,
+`_MixRead`; a sequential read's places, `dew.data.shards._SequentialIterator`), the passes of indexed rows
+each part reached when it was last read (`reached`): one for a mix's member, one a place for a sequential
+read, its open part's as it stands among them. Where a repeat reads each pass as its own, its rewind marks
+the lazy reader so (`ADVANCING`), and each part it opens from then on reads past them (`opened`)."""
+ADVANCING = "dew.advancing"
+"""Whether a lazy reader's parts open past the passes they last reached (`READ`), as a repeat's rewind that
+reads each pass as its own marks it (`rewound`)."""
 
 
 def reached(state: object) -> object:
-    """The passes of indexed rows a position holds (`PASS`), every other part of it left out, the
-    mappings and sequences leading to them kept; None where it holds none."""
+    """The passes of indexed rows a position holds (`PASS`), every other part of it left out, the mappings and
+    sequences leading to them kept; a lazy reader's its parts' frontier (`READ`), which it keeps itself, its
+    open part's among it; None where it holds none. The one projection a lazy reader keeps of what each part
+    read, open or ended."""
     match state:
+        case Mapping() if READ in state:
+            return {READ: state[READ]} if state[READ] else None
         case Mapping():
             kept = {key: part if key == PASS else reached(part) for key, part in state.items()}
             held = {key: part for key, part in kept.items() if part is not None}
@@ -420,8 +426,11 @@ def reached(state: object) -> object:
 
 
 def _following(passes: object) -> object:
-    """`passes` (`reached`), each the pass after it."""
+    """`passes` (`reached`), each pass of indexed rows the one after it; a lazy reader's frontier as it is,
+    which the reader moves past itself as it opens each part (`opened`)."""
     match passes:
+        case Mapping() if READ in passes:
+            return passes
         case Mapping():
             return {key: integer(part, "a pass of indexed rows") + 1 if key == PASS else _following(part)
                     for key, part in passes.items()}
@@ -431,8 +440,11 @@ def _following(passes: object) -> object:
 
 
 def _placed(state: object, passes: object) -> object:
-    """`state` with each pass of indexed rows `passes` names (`OPENING`) where it names it."""
+    """`state`, a part just opened, at `passes` (`_following`): each pass of indexed rows they name where they
+    name it, and a lazy reader within it given its frontier to read past (`READ`, `ADVANCING`)."""
     match state, passes:
+        case Mapping(), Mapping() if READ in passes:
+            return {**state, READ: passes[READ], ADVANCING: True}
         case Mapping(), Mapping():
             return {key: passes[key] if key == PASS and key in passes
                     else _placed(part, passes[key]) if key in passes else part for key, part in state.items()}
@@ -443,13 +455,13 @@ def _placed(state: object, passes: object) -> object:
     return state
 
 
-def opened[Opened: pygrain.DatasetIterator](reader: Opened, passes: object) -> Opened:
-    """`reader`, a part a reader opens as it reads it, at the passes of indexed rows `passes` names
-    (`OPENING`): the one way a part a repeat reopens reads the passes after those it reached, as a part
-    open throughout the pass is moved on by the repeat's rewind (`rewound`), its own repeats' passes after
-    theirs too."""
-    if passes is not None:
-        reader.set_state(_placed(reader.get_state(), passes))
+def opened[Opened: pygrain.DatasetIterator](reader: Opened, read: object, advancing: bool) -> Opened:
+    """`reader`, a part a lazy reader opens, past the passes of indexed rows it reached when last `read`
+    (`reached`) where its lazy reader is `advancing`, a lazy reader within it past its own parts': the one
+    way a part a repeat reopens reads its own next passes, as a part the repeat holds open throughout its
+    pass is moved on by the repeat's rewind (`rewound`)."""
+    if advancing and read is not None:
+        reader.set_state(_placed(reader.get_state(), _following(read)))
     return reader
 NUMBERS = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == COUNT)
 BY_KIND = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == KINDS)
@@ -1176,15 +1188,18 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         self._opened: pygrain.DatasetIterator[Batch] | None = None
         self._cached: Mapping[str, object] | None = None
         self._counted: Mapping[str, object] | None = None
-        self._opening: object = None
-        """The passes of indexed rows it opens its member at (`OPENING`), which a repeat's rewind names."""
+        self._last: object = None
+        """The passes of indexed rows its member reached when last read (`READ`), and whether it opens past
+        them (`ADVANCING`), as a repeat's rewind marks it."""
+        self._advancing = False
 
     def _open(self) -> pygrain.DatasetIterator[Batch]:
         if self._opened is None:
-            self._opened = opened(iter(self._source), self._opening)
+            self._opened = iter(self._source)
             if self._counted is not None:
                 self._opened.set_state(rewound(self._opened.get_state(), self._counted))
                 self._counted = None
+            opened(self._opened, self._last, self._advancing)
         return self._opened
 
     def _read(self) -> Batch:
@@ -1198,13 +1213,13 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
 
     def get_state(self) -> Mapping[str, object]:
         if self._opened is None:
-            return {_UNOPENED: self._counted, OPENING: self._opening}
+            return {_UNOPENED: self._counted, READ: self._last, ADVANCING: self._advancing}
         if self._cached is None:
             self._cached = self._opened.get_state()
-        return {"parent": self._cached, OPENING: self._opening}
+        return {"parent": self._cached, READ: reached(self._cached), ADVANCING: self._advancing}
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        self._opening = state.get(OPENING)
+        self._last, self._advancing = state.get(READ), bool(state.get(ADVANCING, False))
         if _UNOPENED in state:
             held = state[_UNOPENED]
         else:
@@ -1291,19 +1306,19 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
     holds them (`COUNTER`: its counts, run of rejections and warning): a pass read again goes on
     counting the corpus, where a restored position replaces its counts. Where the repeat reads each pass
     as its own (`advancing`), the indexed rows under it read the pass after the one `current` holds
-    (`PASS`). Every other part of a position is the iterator's own and is left as `start` has it. A mix's
-    corpus the pass had not opened at its start (`_MixRead`'s `_UNOPENED`) is rewound to that, carrying
-    the position it holds now, open or not, whose counters, every one its stages keep, it takes on as it
-    opens again."""
+    (`PASS`), and a lazy reader under it opens each of its parts afresh past the passes it last reached
+    (`READ`, `ADVANCING`), which it keeps itself, open or ended. Every other part of a position is the
+    iterator's own and is left as `start` has it. A mix's corpus the pass had not opened at its start
+    (`_MixRead`'s `_UNOPENED`) is rewound to that, carrying the position it holds now, open or not, whose
+    counters, every one its stages keep, it takes on as it opens again."""
+    if advancing and READ in start:
+        # A lazy reader: each part opens afresh past what it read, open or ended, as `current` holds it.
+        frontier = {READ: current.get(READ), ADVANCING: True}
+        if "place" in start:  # A sequential read, at its first place, none open.
+            return {**start, **frontier}
+        return {_UNOPENED: current.get("parent", current.get(_UNOPENED)), **frontier}
     if _UNOPENED in start:
-        carried = current.get("parent", current.get(_UNOPENED))
-        # The member reopens past the passes it reached as this pass read it, or as an earlier one did.
-        return {_UNOPENED: carried,
-                OPENING: _following(reached(carried)) if advancing else start.get(OPENING)}
-    if ENDED in start:  # A sequential read: each place reopens past the passes it reached.
-        ended = record(current.get(ENDED, {}), "a sequential read's ended places")
-        return {**start, OPENING: {place: _following(passes) for place, passes in ended.items()}
-                if advancing else start.get(OPENING, {})}
+        return {_UNOPENED: current.get("parent", current.get(_UNOPENED))}
     shared = [key for key in start if key in current]
     parts = _rewound_parts([start[key] for key in shared], [current[key] for key in shared], advancing)
     kept = {**start, **dict(zip(shared, parts, strict=True))}

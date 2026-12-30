@@ -619,6 +619,28 @@ def test_a_repeat_inside_a_joined_member_reads_on_past_the_passes_it_reached():
     assert len(set(passes)) == 4, passes
 
 
+@pytest.mark.parametrize("shape", ["cut", "nested"])
+def test_a_repeated_concatenation_reads_its_shuffled_member_on_where_a_cut_or_a_join_holds_it(shape):
+    """A concatenation of shuffled indexed rows beside an expansion, repeated: cut above it to its first four
+    rows, which leaves its first member open as each pass ends (`cut`), or itself the first member of
+    another such concatenation (`nested`). Each pass reads the shuffled member on in an order of its own, the
+    member it held open or a lazy reader it opened afresh reading past what it last read (`mixing.READ`;
+    row 21235's review: a member a cut held open, and a concatenation's within one, replayed the first
+    pass)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
+    halved = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1")
+    joined = concat([shuffled, halved])
+    chain = joined.take(4) if shape == "cut" else concat([joined, halved])
+    data = compile(chain.repeat(3).batch(1), read="indexed", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [_held(batch)[0] for batch in stream]
+    member = [row for row in read if row < 16]
+    size = 4 if shape == "cut" else 16
+    passes = [tuple(member[at:at + size]) for at in range(0, 3 * size, size)]
+    assert len(member) == 3 * size and len(set(passes)) == 3, read
+
+
 def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_first_empty_pass():
     """A stream (an expansion) shuffled in a window, cut to its first row and filtered of every row, repeated
     endlessly: its window draws each pass as it drew the first, and no step under it reads the indexed rows'
