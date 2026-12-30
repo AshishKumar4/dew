@@ -17,7 +17,6 @@ import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
-from dew import algebra
 from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
@@ -134,7 +133,7 @@ def test_native_algebra_product_work_sums_and_scan_schedule():
     def price(target):
         return linear_scan.derive(
             linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1), corrects=True,
-            schedule=rime_facts.Fused(target), precision=None, saturation=algebra.SATURATION, checked=True,
+            schedule=rime_facts.Fused(target), precision=None, checked=True,
         ).price.value
 
     h100, a100 = price(target_h100), price(target_a100)
@@ -320,7 +319,7 @@ def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
 def test_a_take_from_an_input_is_priced_by_what_it_takes_not_the_whole(taking):
     """XLA's work around a launch (`pricing.segments_priced`) taking 8 rows of 256 from an input, as a paged
     pool's pages are gathered through its table, or a dynamic slice of them: priced by the rows it takes and
-    its indices (`pricing._read_bytes`), alike from an input of 1,024 rows and one of a million, never the
+    its indices (`pricing._leaf_reads`), alike from an input of 1,024 rows and one of a million, never the
     input whole, nor unpriced."""
     from dew.nn.kernels import launches
 

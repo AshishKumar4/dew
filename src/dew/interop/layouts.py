@@ -27,8 +27,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
 from dew import _records
+from dew._members import declared_type
 from dew.interop.config_records import NativeFields
-from dew.registry import Annotation, Configured, configured, declared_type, resolve_alias
+from dew.registry import Annotation, Configured, configured, resolve_alias
 
 if TYPE_CHECKING:
     import numpy as np

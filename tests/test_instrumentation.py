@@ -261,6 +261,56 @@ def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
 
 
+def test_a_programs_memory_analysis_is_read_once_within_a_plans_block(monkeypatch):
+    """A compiled program's memory analysis, which serializes its buffer assignment at each read, is read from
+    XLA once within a plan's block (`modules_held`) however many of its readers ask (its sizes, its outputs'
+    placement, its buffers' walk), and at each read past it, its sizes and placement read of one."""
+    import weakref
+
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.training.live_buffers import assignment_of
+
+    reads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    analysed = jax.stages.Compiled.memory_analysis
+
+    def counted(compiled):
+        reads[compiled] = reads.get(compiled, 0) + 1
+        return analysed(compiled)
+
+    monkeypatch.setattr(jax.stages.Compiled, "memory_analysis", counted)
+    compiled = jax.jit(lambda x: jnp.tanh(x @ x.T).sum()).lower(jnp.ones((64, 32))).compile()
+    with hlo.modules_held():
+        compiled_memory(compiled)
+        assignment_of(compiled)
+        assignment_of(compiled)
+    assert reads[compiled] == 1
+    assignment_of(compiled)
+    assert reads[compiled] == 2
+    fresh = jax.jit(lambda x: jnp.cos(x @ x.T).sum()).lower(jnp.ones((64, 32))).compile()
+    compiled_memory(fresh)
+    assert reads[fresh] == 1
+
+
+def test_a_starts_plan_before_its_state_is_placed_reads_each_programs_memory_analysis_once(monkeypatch):
+    """A run's start plans its first step before its state is placed (`StepCompiler.planned_unplaced`), each
+    program it compiles read once within the plan (`hlo.modules_held`), as a plan after placement is: its
+    memory analysis, which its sizes, its outputs' placement and its buffers' walk each read, serializing its
+    buffer assignment at each read (three reads of each step a live GH200 compiled, row 20727)."""
+    import weakref
+
+    reads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    analysed = jax.stages.Compiled.memory_analysis
+
+    def counted(compiled):
+        reads[compiled] = reads.get(compiled, 0) + 1
+        return analysed(compiled)
+
+    monkeypatch.setattr(jax.stages.Compiled, "memory_analysis", counted)
+    trainer = make_trainer()
+    trainer.fit(Loader(lambda partition: batches(), None, batch=BATCH, records=None), steps=1)
+    assert reads and set(reads.values()) == {1}, dict(reads)
+
+
 def test_a_plans_count_records_its_rung_once_done_and_holds_no_program_past_its_caller(tmp_path):
     """A plan's FLOP count runs behind its asker (`instrumentation.counting`), the plan's rung record taking
     it once it is done (`rungs.kept_counted`, the write registered while the count is pending, as a run's
@@ -276,7 +326,7 @@ def test_a_plans_count_records_its_rung_once_done_and_holds_no_program_past_its_
     compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
     pending: Produced[StepFlops | None] = Produced()
     record, named = tmp_path / "rung.json", rungs.fingerprint(compiled)
-    written = rungs.kept_counted(record, {"step": "x @ x"}, None, {"split": 1}, named, pending)
+    written = rungs.kept_counted(record, {"step": "x @ x"}, {"split": 1}, named, pending)
     assert not written.done() and not record.exists()
     pending.set_result(rungs.plan_flops(None, compiled, named).result())
     written.result()
@@ -314,7 +364,7 @@ def test_a_counts_and_its_records_readers_cannot_cancel_the_work_each_waits_for(
         try:
             assert reached.wait(60)
             second = counting(compiled)
-            written = rungs.kept_counted(record, {"step": "x @ x"}, None, {"split": 1}, named, second)
+            written = rungs.kept_counted(record, {"step": "x @ x"}, {"split": 1}, named, second)
             assert second is first and not second.cancel() and not written.cancel()
         finally:
             released.set()
@@ -365,7 +415,7 @@ def test_a_failed_build_raises_its_own_failure_and_leaves_none_for_the_next(tmp_
     record, key = tmp_path / "rung.json", {"step": "x @ x"}
 
     def build() -> None:
-        compiler._rung_kept(record, key, None, {"split": 1}, "named", failed)()
+        compiler._rung_kept(record, key, {"split": 1}, "named", failed)()
         raise Unbuilt
 
     with pytest.raises(Unbuilt) as raised:
@@ -610,7 +660,7 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
     count's failure as its own; row 20824: the newer ended first, so a drain that waited on none passed; row
     20855: one landing as a block's exit began, still let in, skipped the drain, and the kept traceback held
     the suspended drain and the holds' handler)."""
-    from dew._coordination import interrupts_held, interrupts_let
+    from dew._interrupts import interrupts_held, interrupts_let
     from dew.training.compiler import StepCompiler
 
     class Uncounted(RuntimeError):
@@ -899,7 +949,7 @@ def test_an_interrupt_at_each_point_of_reading_a_refusal_leaves_its_readers_cont
     from jax._src import core as jax_core, mesh as mesh_lib
 
     from dew._cache import Carried
-    from dew._coordination import interrupts_held, interrupts_let, interrupts_let_within
+    from dew._interrupts import interrupts_held, interrupts_let, interrupts_let_within
     from dew.nn.kernels import selection
     from dew.nn.kernels.generation import INHERENT, Choice
     from dew.nn.programs import _unmeshed
@@ -960,7 +1010,7 @@ def test_an_interrupt_at_each_point_of_a_call_off_its_callers_mesh_leaves_that_m
     from jax._src import core as jax_core, mesh as mesh_lib
 
     from dew import _records
-    from dew._coordination import interrupts_held, interrupts_let_within
+    from dew._interrupts import interrupts_held, interrupts_let_within
     from dew.nn import programs
     from dew.nn.kernels import generation, kernel_names, launches, replay
 
@@ -1025,7 +1075,7 @@ def test_an_interrupt_at_each_point_of_pricing_a_projection_on_each_device_leave
     from jax._src import config as jax_config, core as jax_core
     from jax.sharding import AxisType, Mesh
 
-    from dew._coordination import interrupts_held, interrupts_let_within
+    from dew._interrupts import interrupts_held, interrupts_let_within
     from dew.nn import programs
     from dew.nn.kernels import generation, projections
 
@@ -1068,7 +1118,7 @@ def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_
     interrupt after the inner let returns lands in the outer work at once (the review of row 20855's
     landing: the inner let's end held them, so a fresh fit's later steps and input waits kept a SIGINT till
     the fit ended)."""
-    from dew._coordination import interrupts_held, interrupts_let
+    from dew._interrupts import interrupts_held, interrupts_let
 
     landed = []
 
@@ -1092,12 +1142,42 @@ def test_an_interrupt_after_a_let_within_another_of_one_hold_lands_in_the_outer_
     assert landed == ["in the work"], landed
 
 
+@pytest.mark.parametrize("let", [False, True], ids=["held", "let in around it"])
+def test_a_compile_within_an_operation_of_several_processes_lets_an_interrupt_in_by_the_operation_alone(let):
+    """A program met first within an operation several processes share (`interrupts_held(shared=True)`,
+    `dew._coordination.together`) keeps an interrupt landing in its trace to the operation's end, the program
+    compiled and run: its peers may be entering that program already (row 21033's review: a pooled load let
+    one end its own process's compile of the move they were in). Where the operation lets it in around the
+    program, it lands there, as it does outside one."""
+    from dew._interrupts import interrupts_held, interrupts_let
+    from dew.nn.kernels.options import program
+
+    traced, ran = [], []
+
+    def doubled(x):
+        traced.append(None)
+        signal.raise_signal(signal.SIGINT)
+        return 2 * x
+
+    def work() -> None:
+        ran.append(float(program(doubled)(jnp.float32(3))))
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt), interrupts_held(shared=True):
+            interrupts_let(work) if let else work()
+            ran.append("on")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert traced and ran == ([] if let else [6.0, "on"]), ran
+
+
 def test_an_interrupt_kept_as_a_compile_begins_lands_at_its_wait_for_a_slot_another_holds():
     """An interrupt kept as a compile begins, under its hold (`compiling.xla_compiled`'s), lands at its wait
     for the one compile slot, the first point it lets one in, while another compile still holds that slot,
     and leaves the slots as they were (the review of row 20854's head: kept by the outer hold alone, it
     waited for that hold's end, the compile blocked until the other let its slot go)."""
-    from dew._coordination import interrupts_held
+    from dew._interrupts import interrupts_held
     from dew.nn.kernels import compiling
 
     slots, taken, release = compiling.CompileSlots(lambda: 1), threading.Event(), threading.Event()
@@ -1275,7 +1355,7 @@ def test_an_interrupt_at_each_point_of_an_interrupt_hold_leaves_the_programs_han
     task's results)."""
     import weakref
 
-    from dew._coordination import interrupts_held
+    from dew._interrupts import interrupts_held
 
     class Captured:
         """What a program's handler holds (asyncio's runner: its task)."""
@@ -1316,7 +1396,7 @@ def test_an_interrupt_hold_lets_go_the_programs_handler_as_it_ends():
     asyncio's runner's, a partial of its task's, kept the task and the results it held past the run)."""
     import weakref
 
-    from dew._coordination import interrupts_held
+    from dew._interrupts import interrupts_held
 
     class Captured:
         """What a program's handler holds (asyncio's runner: its task)."""
@@ -1517,14 +1597,14 @@ def test_an_interrupt_at_each_call_of_a_rung_records_write_leaves_the_next_write
         pending: Produced[StepFlops | None] = Produced()
         with an_interrupt_at(landing, rungs.kept_counted) as calls:
             try:
-                rungs.kept_counted(record, {"step": "x"}, None, {"split": 1}, None, pending)
+                rungs.kept_counted(record, {"step": "x"}, {"split": 1}, None, pending)
             except KeyboardInterrupt:
                 interrupted = True
             else:
                 interrupted = False
         assert interrupted == (calls[0] > landing)
         later: Produced[StepFlops | None] = Produced()
-        written = rungs.kept_counted(record, {"step": "x"}, None, {"split": 2}, None, later)
+        written = rungs.kept_counted(record, {"step": "x"}, {"split": 2}, None, later)
         pending.set_result(None)
         later.set_result(None)
         assert written.result(timeout=60) is None
@@ -1533,6 +1613,95 @@ def test_an_interrupt_at_each_call_of_a_rung_records_write_leaves_the_next_write
             break
         landing += 1
     assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_traces_fact_records_and_held_values_leaves_their_locks_free():
+    """An interrupt landing at each point a compile's trace records the facts it reads and takes the values
+    held under them (`dew._facts`: `copied`, `replay`, a fact's read; `dew._cache.holding`), where a compile
+    lets interrupts into its trace (`dew.jit`), ends that compile or lets it run on, and leaves the locks
+    they take free: the next compile runs (Python 3.14: one landing past a lock's taking, before its block
+    armed its release, left it taken, and the next trace waited on it for ever)."""
+    from dew import _cache, _facts, jit
+    from dew.nn import activations, norms
+
+    def stream(by: float) -> Callable[[jax.Array, jax.Array], jax.Array]:
+        """A program of its own, its trace cold."""
+        def normed(x: jax.Array, scale: jax.Array) -> jax.Array:
+            return by * norms.stream_rms_normalized(x, None, scale, 1e-6, jnp.float32, scale_offset=False,
+                                                    scale_after_cast=False, fp32_statistics=True,
+                                                    activation=activations.silu)[1]
+        return normed
+
+    x, scale = jnp.ones((4, 128), jnp.float32), jnp.ones((128,), jnp.float32)
+    landing = 0
+    while True:
+        with an_interrupt_at(landing, _cache.holding, _facts.copied, _facts.replay, _facts.x64) as calls:
+            try:
+                jit(stream(landing + 1.0))(x, scale)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        assert float(jit(stream(-1.0 - landing))(x, scale).sum()) < 0
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_the_tables_a_compile_reads_leaves_their_locks_free():
+    """An interrupt landing at each point a trace or a compile reads or writes one of the tables it shares
+    with other threads (a run's compiled steps, `CodeBounded`; the cache's events, `CacheReads`; Dew's
+    modules by name; a hooked program's key; an algebra node; the programs admitted to the devices,
+    `Resident`) leaves every lock free: another thread then takes them all (Python 3.14: one landing past a
+    lock's taking, before its block armed its release, left it taken for ever)."""
+    from dew._code import _Tree
+    from dew._rime.algebra import AlgebraNode, Token
+    from dew.communicators import Resident
+    from dew.nn.kernels import kept_lowerings
+    from dew.telemetry.compiles import CACHE_EVENTS, CacheReads
+    from dew.training.memory import CodeBounded
+
+    held: CodeBounded[int, str] = CodeBounded()
+    reads, modules, resident = CacheReads(), _Tree(), Resident()
+
+    def used(key: int) -> None:
+        held.hold(key, "a step", 1)
+        assert held.get(key) == "a step" and key in held and len(held) and key in list(held)
+        held.pop(key)
+        for event in CACHE_EVENTS:
+            reads.event(event)
+        reads.counts()
+        assert modules.get("dew") and modules.get(f"dew.none{key}") is None
+
+        body = jax.make_jaxpr(lambda x: x + key)(1.0).jaxpr
+        kept_lowerings.hooked_program(body)
+        Token.value(1000 + key)
+        resident.watch(key, body)
+        resident.dispatched(key)
+
+    tables = (CodeBounded.hold, CodeBounded.get, CodeBounded.pop, CodeBounded.__contains__,
+              CodeBounded.__iter__, CodeBounded.__len__, CacheReads.event, CacheReads.counts, _Tree._lookup,
+              kept_lowerings.hooked_program, AlgebraNode.__new__, Resident.watch, Resident.ran)
+    landing = 0
+    while True:
+        with an_interrupt_at(landing, *tables) as calls:
+            try:
+                used(landing)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        apart = threading.Thread(target=used, args=(-1 - landing,), daemon=True)
+        apart.start()
+        apart.join(60)
+        assert not apart.is_alive(), f"an interrupt at {landing} left a table's lock taken"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > len(tables)
 
 
 def test_an_interrupt_at_each_point_of_a_compilers_rung_hand_off_leaves_any_write_published_its_drains(
@@ -1553,7 +1722,7 @@ def test_an_interrupt_at_each_point_of_a_compilers_rung_hand_off_leaves_any_writ
         pending: Produced[StepFlops | None] = Produced()
         with an_interrupt_at(landing, StepCompiler._keep_rung, rungs.kept_counted) as calls:
             try:
-                compiler._rung_kept(record, {"step": "x"}, None, {"split": 1}, None, pending)()
+                compiler._rung_kept(record, {"step": "x"}, {"split": 1}, None, pending)()
             except KeyboardInterrupt:
                 interrupted = True
             else:
@@ -1593,8 +1762,19 @@ def test_a_public_compile_publishes_its_rung_record_whole_and_a_later_compile_ta
     marked = 7 * model
     keep_rung(record, kept["key"], {**kept["rung"], "flops": [named, marked, *rest]})
     taken = _cache.read_kept(record)
+    replace, replaced = os.replace, []
+
+    def watched(source: str | os.PathLike, target: str | os.PathLike) -> None:
+        replaced.append(pathlib.Path(target))
+        replace(source, target)
+
     later = make_trainer()
+    monkeypatch.setattr(os, "replace", watched)
     later.compile(state, batch)
+    later._compiler.steps_kept()
+    monkeypatch.setattr(os, "replace", replace)
+    # Taken, the record is left as it is: not written again, even with its own contents.
+    assert record not in replaced, replaced
     assert list(tmp_path.glob("*.json")) == [record] and _cache.read_kept(record) == taken
     assert (read := later.step_flops) is not None and read.model == marked
 
@@ -1624,7 +1804,7 @@ def test_a_rung_records_write_on_a_count_already_done_is_handed_on_before_it_is_
     done.set_result(None)
     watcher = threading.Thread(target=watched, daemon=True)
     watcher.start()
-    written = rungs.kept_counted(tmp_path / "rung.json", {"step": "x"}, None, {"split": 1}, None, done)
+    written = rungs.kept_counted(tmp_path / "rung.json", {"step": "x"}, {"split": 1}, None, done)
     returned.set()
     watcher.join(60)
     assert held == [True] and written.result(timeout=60) is None

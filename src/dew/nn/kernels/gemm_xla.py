@@ -4,7 +4,7 @@
 import dataclasses
 import itertools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -204,6 +204,8 @@ class Transposed:
     precision: PrecisionLike
     out_dtype: object
     unreduced: frozenset[str] = frozenset()
+    mapped_splits: tuple["MeshAxes", "MeshAxes"] | None = None
+    cell_units: tuple[int, int] | None = None
 
 
 def _topo_axes(claims: Sequence[tuple[str, ...]]) -> tuple[str, ...] | None:
@@ -250,12 +252,15 @@ def _kept_shard_prod(claim: tuple[str, ...], cand_pos: dict[str, int], mesh) -> 
 
 
 def _reconcile_side_splits(base_axes: tuple[str, ...], entries: dict["MeshAxes", int], forbid: set[str],
-                           dim_size: int, mesh) -> tuple[str, ...] | None:
+                           dim_size: int, mesh, *, unit: int = 1) -> tuple[str, ...] | None:
     """Combine compatible, divisible side axis claims extending `base_axes`. When all claims cannot
-    coexist due to divisibility or order cycles, search unique legal axis placements extending
-    `base_axes` in order against the full side byte scores to avoid the most side gather traffic."""
+    coexist due to divisibility (including any hook cell `unit`) or order cycles, search unique legal axis
+    placements extending `base_axes` in order against the full side byte scores to avoid the most side
+    gather traffic."""
     from dew.mesh import mesh_axes
 
+    if unit <= 0:
+        return None
     base_set = set(base_axes)
     other_forbid = forbid - base_set
 
@@ -263,7 +268,7 @@ def _reconcile_side_splits(base_axes: tuple[str, ...], entries: dict["MeshAxes",
         return 1 if mesh is None else math.prod(mesh.shape[a] for a in axes)
 
     def fits(axes: tuple[str, ...]) -> bool:
-        return dim_size % shard_prod(axes) == 0
+        return dim_size % (shard_prod(axes) * unit) == 0
 
     side_weights: dict[tuple[str, ...], int] = {}
     cand_axes: list[str] = []
@@ -276,9 +281,9 @@ def _reconcile_side_splits(base_axes: tuple[str, ...], entries: dict["MeshAxes",
             if axis not in base_set and axis not in cand_axes:
                 cand_axes.append(axis)
     base_prod = shard_prod(base_axes)
-    if not cand_axes or dim_size % base_prod != 0:
+    if not cand_axes or dim_size % (base_prod * unit) != 0:
         return None
-    fitting_axes = [a for a in cand_axes if dim_size % (base_prod * shard_prod((a,))) == 0]
+    fitting_axes = [a for a in cand_axes if dim_size % (base_prod * shard_prod((a,)) * unit) == 0]
     if not fitting_axes:
         return None
     all_claims = [base_axes, *side_weights] if base_axes else list(side_weights)
@@ -320,7 +325,7 @@ def _reconcile_side_splits(base_axes: tuple[str, ...], entries: dict["MeshAxes",
             if used_mask & bit:
                 continue
             nxt_prod = cur_prod * axis_size[axis]
-            if dim_size % nxt_prod == 0:
+            if dim_size % (nxt_prod * unit) == 0:
                 cur.append(axis)
                 search(cur, base_idx, used_mask | bit, nxt_prod)
                 cur.pop()
@@ -332,6 +337,7 @@ def _reconcile_side_splits(base_axes: tuple[str, ...], entries: dict["MeshAxes",
 def gradient_cell_splits(
     operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple, *,
     cell_only: bool = False, reserved=(), dim_reserved: dict | None = None, mesh=None,
+    cell_units: Mapping[str, int] | None = None,
 ) -> tuple | None:
     """Derive one Explicit `(rows, columns)` cell split for a kernel gradient (`gemm_route._kept_splits` and
     `transposed_mainloop` alike, rows 17944, 20945): product operands (`lhs`, `rhs`) place their dimensions
@@ -372,18 +378,37 @@ def gradient_cell_splits(
         if dim_reserved is not None else next(iter(product[name]), None)
         for name in names
     )
-    splits: dict[str, MeshAxes] = dict(zip(
+    base_splits: dict[str, MeshAxes] = dict(zip(
         names,
         placed_once(product_entries, reserved),
         strict=True,
     ))
     mesh = mesh or next((s.mesh for op in operands
                          if op is not None and (s := explicit_spec(op)) is not None), None)
+    # Keep a product operand's base split pinned only when it satisfies the hook's cell unit; when its
+    # full split divides a cell (e.g. 384 cols on 2x4 = 48 < unit 32), release it into subset scoring
+    # alongside side claims so both mapped and portable paths pick the same legal subset (e.g. 4x96).
+    splits: dict[str, MeshAxes] = {}
+    claims: dict[str, dict[MeshAxes, int]] = {name: dict(sided_bytes[name]) for name in names}
+    for name, op_idx in (('rows', 0), ('columns', 1)):
+        entry = base_splits[name]
+        unit = 1 if cell_units is None else cell_units.get(name, 1)
+        axes = mesh_axes(entry)
+        prod = 1 if mesh is None else math.prod(mesh.shape[a] for a in axes)
+        if unit > 0 and operands[op_idx].shape[1] % (prod * unit) == 0:
+            splits[name] = entry
+        else:
+            splits[name] = None
+            if unit > 0 and entry is not None:
+                op = operands[op_idx]
+                claims[name][entry] = claims[name].get(entry, 0) + op.size * op.dtype.itemsize
     used = set(reserved) | {axis for entry in splits.values() for axis in mesh_axes(entry)}
     for name, op_idx in (('rows', 0), ('columns', 1)):
         forbid = used if dim_reserved is None else used | set(dim_reserved.get(name, ()))
+        unit = 1 if cell_units is None else cell_units.get(name, 1)
         merged = _reconcile_side_splits(
-            mesh_axes(splits[name]), sided_bytes[name], forbid, operands[op_idx].shape[1], mesh,
+            mesh_axes(splits[name]), claims[name], forbid, operands[op_idx].shape[1], mesh,
+            unit=unit,
         )
         if merged is not None:
             splits[name] = merged[0] if len(merged) == 1 else merged
@@ -397,10 +422,13 @@ def gradient_cell_splits(
 
 
 def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arrays: tuple,
-                      prologue_axes: tuple, epilogue_arrays: tuple, epilogue_axes: tuple):
+                      prologue_axes: tuple, epilogue_arrays: tuple, epilogue_axes: tuple, *,
+                      cell_units: Mapping[str, int] | None = None,
+                      fixed_splits: Mapping[str, "MeshAxes"] | None = None):
     """Derive one Explicit `(rows, columns)` cell placement from the original `gemm_t` operands (matching
-    `gemm_route._kept_splits`) constrained against the formed `(left, right)` contraction operands, then
-    align `(left, right)`'s free dimension so no duplicate-axis `PartitionSpec` is ever formed."""
+    `gemm_route._kept_splits`) constrained against the formed `(left, right)` contraction operands, or bind
+    the exact `fixed_splits` already chosen by `gemm_route.cells_mapped`, then align `(left, right)`'s free
+    dimension so no duplicate-axis `PartitionSpec` is ever formed."""
     from dew.mesh import explicit_placement, mesh_axes, spec_partitions, with_partitions
 
     operands = (orig_lhs, orig_rhs, group_sizes, *prologue_arrays, *epilogue_arrays)
@@ -425,16 +453,24 @@ def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arr
 
     l_cur, l_dim0, l_aux = _formed_axes(left)
     r_cur, r_dim0, r_aux = _formed_axes(right)
-    # Only both-sided contracted axes remain contracted across devices; a one-sided dim-0 axis is
-    # gathered off dim 0 before contraction anyway, so free dimensions may claim it directly.
-    found = gradient_cell_splits(
-        operands, prologue_axes, 3 + len(prologue_arrays), epilogue_axes,
-        reserved=l_dim0 & r_dim0,
-        dim_reserved={'rows': l_aux, 'columns': r_aux},
-        mesh=mesh,
-    )
-    assert found is not None
-    _, splits, _ = found
+    if fixed_splits is not None:
+        splits = fixed_splits
+    else:
+        # Only both-sided contracted axes remain contracted across devices; a one-sided dim-0 axis is
+        # gathered off dim 0 before contraction anyway, so free dimensions may claim it directly.
+        found = gradient_cell_splits(
+            operands, prologue_axes, 3 + len(prologue_arrays), epilogue_axes,
+            reserved=l_dim0 & r_dim0,
+            dim_reserved={'rows': l_aux, 'columns': r_aux},
+            mesh=mesh,
+            cell_units=cell_units,
+        )
+        assert found is not None
+        _, splits, _ = found
+
+    # When bound to an admitted `manual_map`, drop pending `reduced`/`unreduced` over the axes the map took
+    # manual so resharding matches `placed_for_map` even when formed operands carry auxiliary sums.
+    clear_aux = explicit - set(mesh.manual_axes) if fixed_splits is not None else frozenset()
 
     def _align_free(operand, current, split):
         if split is not None:
@@ -454,10 +490,16 @@ def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arr
             kept_non_exp = tuple(a for a in mesh_axes(entries[1]) if a not in explicit)
             merged = (*kept_non_exp, *split_axes)
             entries[1] = None if not merged else merged[0] if len(merged) == 1 else merged
-        if tuple(entries) == orig_entries:
+        cur_aux = frozenset() if current is None else (current.spec.reduced | current.spec.unreduced)
+        drop_aux = bool(cur_aux & clear_aux)
+        if tuple(entries) == orig_entries and not drop_aux:
             return operand, split
-        spec = (with_partitions(current.spec, tuple(entries))
-                if current is not None else jax.sharding.PartitionSpec(*entries))
+        if current is None:
+            spec = jax.sharding.PartitionSpec(*entries)
+        elif drop_aux:
+            spec = with_partitions(current.spec, tuple(entries), over=cur_aux - clear_aux)
+        else:
+            spec = with_partitions(current.spec, tuple(entries))
         return jax.sharding.reshard(operand, jax.sharding.NamedSharding(mesh, spec)), split
 
     left, row_split = _align_free(left, l_cur, splits['rows'])
@@ -471,9 +513,19 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     """`gemm.gemm_t`'s value in XLA at `call`: each group's rows of `prologue(lhs)` (at its gather `tables`'
     entries) transposed times its rows of `rhs`, through the epilogue beside `epilogue_arrays`; a primal-only
     call's dense product a direct bf16 dot where its target takes one (`direct_bf16`, `direct_dtype`)."""
-    from dew.mesh import spec_partitions
+    from dew.mesh import spec_partitions, sums_taken
 
     orig_lhs, orig_rhs = lhs, rhs
+    if call.mapped_splits is not None:
+        from dew.nn.sharding import reductions_dropped
+
+        if tables is not None:
+            lhs = lhs if tables[0] is None else reductions_dropped(sums_taken(lhs))
+            rhs = rhs if tables[1] is None else reductions_dropped(sums_taken(rhs))
+        if call.prologue is not None:
+            lhs, prologue_arrays = reductions_dropped(sums_taken((lhs, prologue_arrays)))
+        if epilogue_arrays:
+            epilogue_arrays = reductions_dropped(sums_taken(epilogue_arrays))
     lhs, rhs = gathered((lhs, rhs), (None, None) if tables is None else tables)
     sizes = None if group_sizes is None else group_sizes.astype(jnp.int32)
     if call.prologue is not None:
@@ -494,15 +546,20 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     # stage's) an unbatched operand, which ragged_dot's batching rule refuses. Summed in `wide` in their
     # own dtype: operands widened first made an sm120's 4096-token gate_up weight gradient an fp32
     # product, slower than the bf16 one exact in fp32. A sum over rows an Explicit axis splits lands whole
-    # (`_place_transposed`), the depth and width placed identically to `cells_mapped` (from original product
-    # operands first, then side-claimed splits on free axes, constrained against formed operands). A dense
-    # call's is XLA's own dot, as the forward's (`xla_products.xla_dot`: one group's ragged dot ran an A100's
-    # gate_up weight gradient far behind the template's), each summed as `precision.accumulated` sums a
-    # contraction (XLA's own on a CPU, row 5448).
+    # (`_place_transposed`), using the exact splits bound by `cells_mapped` when admitted or the whole
+    # solver with pre-computed hook `cell_units` on fallback. A dense call's is XLA's own dot, as the
+    # forward's (`xla_products.xla_dot`: one group's ragged dot ran an A100's gate_up weight gradient far
+    # behind the template's), each summed as `precision.accumulated` sums a contraction (XLA's own on a
+    # CPU, row 5448).
+    fixed_splits = (None if call.mapped_splits is None
+                    else {'rows': call.mapped_splits[0], 'columns': call.mapped_splits[1]})
+    cell_units = (None if call.cell_units is None
+                  else {'rows': call.cell_units[0], 'columns': call.cell_units[1]})
     left, right, placed = _place_transposed(
         orig_lhs, orig_rhs, lhs.astype(compute), rhs.astype(compute),
         None if call.dense else group_sizes,
         prologue_arrays, call.prologue_axes, epilogue_arrays, call.epilogue_axes,
+        cell_units=cell_units, fixed_splits=fixed_splits,
     )
     if call.dense:
         target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)

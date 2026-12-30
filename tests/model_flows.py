@@ -21,7 +21,7 @@ import importlib.metadata
 import json
 import os
 import pickle
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from functools import cached_property
 from pathlib import Path
 
@@ -33,7 +33,7 @@ import numpy as np
 from arm_arithmetic import drawn_on_the_host
 from generation_support import TOPOLOGY, node_target
 from gpu_flow import Cell, run_cells
-from kernel_compile import left_to_xla
+from kernel_compile import held_fusions
 from model_support import float64_twin
 from reference_error import as_given, assert_as_exact
 from tier_wire import TRUTHS, preparing, unit_needs
@@ -820,12 +820,16 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
     kind's, each of a flow's prepare's halves within the task's deadline where the whole flow was not
     (train 1540's red block: a user's sinks flow's sm90 prepare at 428 to over 490 s of 490): its arms
     compiled for the node's GPU into the kind's store, Dew's arm's routes held to the ones it is for
-    (`held_routes`), the reference arm's to its reference path; then every draw's truth (`judge`). The
+    (`held_routes`) and its launches to the fused ones stated of it (`held_fusions`; a program left to its
+    GPU, once its run compiles it there: `loaded`), the reference arm's to its reference path; then every
+    draw's truth (`judge`). The
     choices its Dew arm's compile claims on the node's GPU (`claimed`) are published in its store (`CLAIMS`),
     once, for every kind's admission (`unclaimed`). Whether it prepared: none where no kind's published
     claims hold a choice the flow is for and every kind's are published, the flow's skip, whole, which its
     run reads again; a kind whose others have yet to publish prepares, its run deciding. A flow naming a
     route it is for onto the reference path is refused before that (`held_pins`)."""
+    from dew.training.ahead import host_gpus
+
     held_pins(flow)
     held_process(flow)
     target = node_target()
@@ -840,6 +844,9 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
     if unclaimed(flow, target.generation):
         return False
     held_routes(flow, found, target.generation)
+    if dew is not None:
+        on_node = host_gpus(target.generation, os.environ[TOPOLOGY], 1)
+        held_fusions(flow.name, kind, dew.programs[f"{kind} dew"].loaded(on_node), target.generation)
     with generation.chosen(**reference_kernels()):
         reference, found, refused = _compiled(flow, named, "reference", target, kind)
     held_reference(flow, found[kind])
@@ -848,7 +855,7 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
         if programs is not None:
             programs.save(directory / f"{arm}.programs")
     (directory / ON_DEVICE).write_text(json.dumps({
-        "programs": {**on_device, **refused}, "left": left_to_xla(target.generation), "stamp": stamp()}))
+        "programs": {**on_device, **refused}, "target": target.generation, "stamp": stamp()}))
     judge(flow, {}, kind, target)
     programs = need(flow, dew, reference, directory / "truths")
     (directory / NEED).write_text(json.dumps(programs))
@@ -933,22 +940,20 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
             program, shapes = named[name]
             held[name] = jax.jit(functools.partial(_traced_under, program, kernels)).lower(*shapes).compile()
             truths.unprepared(f"{flow.name} {name}: {why}", AT_RUN, site=f"{flow.name} {name}")
-    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")},
-                  stated["left"])
+            if name.endswith(" dew"):
+                held_fusions(flow.name, kind, held[name], stated["target"])
+    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")})
     return {name: as_given(lambda params, *inputs, program=program: jax.device_get(
                 program(*jax.tree.leaves(params), *inputs))) for name, program in held.items()}
 
 
-def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled],
-                  left: Sequence[Mapping[str, str]]) -> None:
+def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled]) -> None:
     """Raise unless each of the flow's Dew programs runs every launch it planned as one: none XLA's Rime pass
-    declined after partitioning (`instrumentation.declined_launches`, row 20259) but the plain products Rime
-    leaves to XLA on this GPU (`left`, as the prepare read them: `kernel_compile.left_to_xla`), its
-    composite's decomposition run in its place, which check 1 passes at the decomposition's speed."""
+    declined after partitioning (`instrumentation.declined_launches`, row 20259), its composite's
+    decomposition run in its place, which check 1 passes at the decomposition's speed."""
     from dew.telemetry.instrumentation import declined_launches
 
-    declined = {name: found for name, program in programs.items()
-                if (found := [each for each in declined_launches(program) if each not in left])}
+    declined = {name: found for name, program in programs.items() if (found := declined_launches(program))}
     if declined:
         raise AssertionError(f"{flow.name}: XLA's Rime pass declined launches its programs planned: "
                              f"{declined}")

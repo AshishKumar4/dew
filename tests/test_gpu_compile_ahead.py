@@ -629,6 +629,34 @@ def test_a_deviceless_compile_stores_nothing_a_device_run_reads(tmp_path):
     assert ran("run") == {"read": 0}
 
 
+ATTENTION = """
+import functools
+
+import jax
+import jax.numpy as jnp
+from kernel_compile import lowered_for
+
+from dew.nn.kernels.compiling import targeted
+
+heads = (jax.ShapeDtypeStruct((1, 16, 1, 64), jnp.bfloat16),) * 3
+attention = functools.partial(jax.nn.dot_product_attention, implementation="cudnn")
+for generation in ("sm80", "sm103"):
+    lowered = lowered_for(attention, heads, generation)
+    assert "__cudnn$fmha" in lowered.compile(targeted(lowered, None)).as_text(), generation
+"""
+"""Compiles cuDNN's fused attention for two generations' GPUs."""
+
+
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_cudnns_attention_compiles_ahead_for_gpus_this_host_holds_none_of(tmp_path):
+    """A compile-only GPU states the cuDNN this CUDA plugin loads, without which XLA refuses each program of
+    cuDNN's attention built for it. In a process that sees no GPU, as a CPU host builds one: where cuDNN sees
+    one it takes its kernels for that, and has none for another generation's."""
+    (tmp_path / "attention.py").write_text(ATTENTION)
+    subprocess.run([sys.executable, str(tmp_path / "attention.py")], check=True,
+                   env={**environment_of(tmp_path), "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"})
+
+
 FRESH_WEIGHT_SEEDS = 8
 """Check 1's declared draws of a fresh state's weights on the GPU, placed against drawn under JAX's default
 lowering (`seeds_for`: the two programs share every bit and differ only in how they round from them)."""

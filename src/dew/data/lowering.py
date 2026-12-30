@@ -1180,6 +1180,8 @@ class _Build:
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
+    unnamed: frozenset[str] = frozenset()
+    """The rules the position it reads on from names none of (`dew.data.plan.SINCE`), read as they were."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1196,8 +1198,7 @@ class _Build:
         mixed = any(isinstance(chain.source, Mixture) for chain in chains(pipeline))
         shuffled = any(isinstance(stage, Shuffle) for stage in _steps(pipeline))
         batched = any(isinstance(stage, Batched) for stage in _steps(pipeline))
-        # Held layouts have already left the stage list. Both readers previously scored the private
-        # columns of a counted or numbered multi-axis best-fit as if the caller had declared them.
+        # A memory read's held layouts have left the stage list (`_written`).
         ranked = any(isinstance(stage, Pack) and stage.along and stage.policy == "best-fit"
                      and (stage.numbered or _consumes(chain) or (chain is pipeline and self.stamped))
                      for chain in chains(pipeline) for stage in _written(chain.source, chain.stages))
@@ -2179,10 +2180,11 @@ class _Build:
         """This share's batches, through the stages after the batch."""
         return iter(self.made(pipeline, partition, fill=fill).read)
 
-    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *,
-             fill: bool = True) -> Lowered:
+    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0,
+             unnamed: frozenset[str] = frozenset(), *, fill: bool = True) -> Lowered:
         """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
-        making = dataclasses.replace(self, noted={}, tables=self.loading.tables_share(pipeline))
+        tables = self.loading.tables_share(pipeline)
+        making = dataclasses.replace(self, noted={}, unnamed=unnamed, tables=tables)
         stream, after = making.batched(pipeline, partition, offset, fill=fill)
         return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 

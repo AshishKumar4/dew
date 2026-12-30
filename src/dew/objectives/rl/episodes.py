@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew._coordination import (
+    PeerCancelled,
     PeerFailure,
     agree_process_phase,
     agreed,
@@ -586,7 +587,8 @@ class EpisodeCollector:
         if not started:
             raise error
         primary = next((slot for slot in started if slot.error is not None), started[0])
-        cancelled = isinstance(error, (AsyncCancelledError, CancelledError, KeyboardInterrupt, PeerFailure))
+        cancelled = isinstance(error, (AsyncCancelledError, CancelledError, KeyboardInterrupt, PeerCancelled,
+                                       PeerFailure))
         explicit = isinstance(error, _StatusStop)
         if explicit:
             cancelled = primary.status == EpisodeStatus.CANCELLED

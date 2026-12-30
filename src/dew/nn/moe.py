@@ -24,7 +24,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -40,7 +40,7 @@ from dew._records import scoped
 from dew._rime import composites
 from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes
-from dew.nn.copies import read_narrow
+from dew.nn.copies import read_narrow, wide_reads
 from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
@@ -120,6 +120,7 @@ from .kernels.combined import Combined
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
+from .parameters import stored_param
 from .pass_rules import RowWeights, weighed_rows
 from .precision import (
     at_least_fp32,
@@ -550,15 +551,15 @@ class Router(nn.Module):
         # The kernel is the router's own parameter, not a nested Dense, so
         # the leaf is `gate/kernel` where a Hugging Face sparse layer keeps
         # `gate.weight`.
-        self.kernel = self.param(
-            'kernel', declared(normal_kernel(self.init_std, nn.initializers.lecun_normal())['kernel_init'],
-                               self.kernel_axes), (self.in_features, self.num_experts), jnp.float32)
+        drawn = normal_kernel(self.init_std, nn.initializers.lecun_normal())['kernel_init']
+        self.kernel = stored_param(self, 'kernel', declared(drawn, self.kernel_axes),
+                                   (self.in_features, self.num_experts), jnp.float32)
         if self.pass_rows:
             # A row a later pass of a loop (`Loop.router_deltas`), drawn at zero: a pretrained router routes
             # every pass as it routed the first.
             axes = None if self.kernel_axes is None else ('groups', *self.kernel_axes)
-            self.pass_delta = self.param('pass_delta', declared(nn.initializers.zeros, axes),
-                                         (self.pass_rows, self.in_features, self.num_experts), jnp.float32)
+            self.pass_delta = stored_param(self, 'pass_delta', declared(nn.initializers.zeros, axes),
+                                           (self.pass_rows, self.in_features, self.num_experts), jnp.float32)
         if self.expert_bias:
             self.bias = self.variable(
                 EXPERT_BIAS_COLLECTION, EXPERT_BIAS, declared(jnp.zeros, ('exp',)),
@@ -794,7 +795,7 @@ def _plain_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.
 
 
 def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKernel | Layered,
-                      group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
+                      group_sizes: jax.Array | None, dtype: Dtype | None, implementation: str,
                       precision: PrecisionLike, bias: jax.Array | None = None,
                       scatter: jax.Array | Combined | None = None,
                       tensor_scale: jax.Array | None = None, recipe: bool = True,
@@ -832,7 +833,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     stack, layer = (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
     packed = isinstance(stack, _PACKED_EXPERTS)
     compute = _projection_dtype(x, stack, *(() if bias is None else (bias,)), dtype=dtype)
-    if weight_axes is not None and (shares := bank_shares(kernel, weight_axes)) is not None:
+    if (group_sizes is not None and weight_axes is not None
+            and (shares := bank_shares(kernel, weight_axes)) is not None):
         def projected(x, kernels, sizes, landed, bias):
             (share,) = kernels
             return expert_projection(x, share, sizes, compute, implementation, precision, bias=bias,
@@ -881,6 +883,11 @@ def _plus_bias(acc: jax.Array, bias: jax.Array) -> jax.Array:
     return acc + bias
 
 
+def _plus_prior(acc: jax.Array, prior: jax.Array) -> jax.Array:
+    """An adapter's product sums plus its base output before one rounding (`Adapters._project`)."""
+    return acc + prior
+
+
 def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
                        second: _ExpertKernel | Layered, group_sizes: jax.Array, dtype: Dtype | None,
                        implementation: str, precision: PrecisionLike) -> tuple[jax.Array, jax.Array]:
@@ -898,6 +905,69 @@ def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
     return first_rows, second_rows
 
 
+class Adapters(NamedTuple):
+    """An expert MLP's projections' low-rank updates (`LowRank`, None for a projection an adapter leaves
+    alone), in its projections' order, over its dispatch's rows, `sizes` counting its groups' (an adapter
+    set's an expert's adapters apart): each factor's product a grouped one in `dtype` under `implementation`
+    and `precision` (`expert_projection`), no recipe's, its factors read as stored, its dropout's rows
+    whole."""
+
+    updates: tuple[LowRank | None, ...]
+    sizes: jax.Array
+    dtype: Dtype
+    implementation: str
+    precision: PrecisionLike
+
+    def adapts(self, *indices: int) -> bool:
+        """Whether an update adds to any of the projections at `indices`."""
+        return any(self.updates[index] is not None for index in indices)
+
+    def added(self, index: int, x: jax.Array | Gathered | formats.MxFp8, out: jax.Array,
+              scatter: jax.Array | Combined | None = None) -> jax.Array:
+        """`out`, the projection at `index`'s product of the rows `x`, with its update added where it takes
+        one, each output row where `scatter` places the product's (`LowRank.added`)."""
+        update = self.updates[index]
+        if update is None:
+            return out
+        return update.added(out, self._rows(x, update), self._project, self.sizes, scatter)
+
+    def paired(self, x: jax.Array | Gathered | formats.MxFp8, outs: tuple[jax.Array, jax.Array]
+               ) -> tuple[jax.Array, jax.Array]:
+        """A gated MLP's gate and up products of the rows `x` (`outs`), each with its update added, the two
+        through one product of their `a` where both take one (`LowRank.paired`)."""
+        first, second = self.updates[0], self.updates[1]
+        if first is None or second is None:
+            return self.added(0, x, outs[0]), self.added(1, x, outs[1])
+        return first.paired(second, outs, self._rows(x, first, second), self._project, self.sizes)
+
+    def _rows(self, x: jax.Array | Gathered | formats.MxFp8, *updates: LowRank
+              ) -> jax.Array | Gathered | formats.MxFp8:
+        """`x` as `updates` read it: whole where any draws its dropout over it."""
+        return x if all(update.key is None for update in updates) else _whole_rows(x, self.dtype)
+
+    def _project(self, rows, factor: jax.Array, counts: jax.Array | None,
+                 scatter: jax.Array | Combined | None = None,
+                 prior: jax.Array | None = None) -> jax.Array:
+        if prior is not None:
+            assert scatter is None and isinstance(rows, jax.Array)
+            compute = _projection_dtype(rows, factor, dtype=self.dtype)
+            with _named(self.implementation):
+                return jnp.asarray(gemm.gemm(
+                    jnp.asarray(rows, compute), factor, counts, compute=compute, out_dtype=compute,
+                    precision=self.precision,
+                    epilogue=Hook(_plus_prior, (Side(prior, ('rows', 'columns')),))))
+        return expert_projection(rows, factor, counts, self.dtype, self.implementation, self.precision,
+                                 scatter=scatter, recipe=False)
+
+
+def _wide_combine(scatter: Combined, dtype: Dtype) -> Combined:
+    """`scatter` holding its token combine accumulator in at least fp32 so base, initial, and linear adapter
+    updates sum in one wide accumulator before one final round to `dtype`."""
+    wide = at_least_fp32(dtype)
+    init = None if scatter.initial is None else scatter.initial.astype(wide)
+    return dataclasses.replace(scatter, initial=init, wide=True)
+
+
 def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel | Layered,
                   up: _ExpertKernel | Layered, down: _ExpertKernel | Layered, group_sizes: jax.Array,
                   dtype: Dtype | None, implementation: str, precision: PrecisionLike,
@@ -905,7 +975,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
                   scatter: jax.Array | Combined | None = None,
                   scales: tuple[jax.Array | None, ...] | None = None,
                   noted: Callable[[jax.Array], None] | None = None,
-                  adapted: Callable[..., jax.Array] | None = None,
+                  adapted: Adapters | None = None,
                   partial: tuple[str, ...] = ()) -> jax.Array:
     """A gated expert MLP's output (gate, up, down projections of `x`'s expert-sorted rows with `activation`,
     clamped by `limit`), fusing gate+up+activation when `gated_mlp.fuses_grouped` chooses fused (via the GEMM
@@ -950,7 +1020,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
             down_prologue=not recipe_takes_experts(down_stack),
             whole=whole, group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer,
-            prologue=prologue.get('prologue'), adapted=adapted is not None)
+            prologue=prologue.get('prologue'), adapted=adapted is not None and adapted.adapts(0, 1))
     # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
     # `hook` and `unadapted` requirements).
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):
@@ -964,7 +1034,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
                               if paired is None else
                               _paired_call(paired, group_sizes, compute, implementation, precision))
         if adapted is not None:
-            gate_rows, up_rows = adapted(0, x, gate_rows), adapted(1, x, up_rows)
+            gate_rows, up_rows = adapted.paired(x, (gate_rows, up_rows))
         gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                               checkpoint_name(up_rows, Residual.UP_PROJ))
         hidden = named_gated_product(gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit)))
@@ -972,58 +1042,46 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
             noted(hidden)
 
         def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
-            return _computed(expert_projection(
+            return expert_projection(
                 hidden, down, group_sizes, compute, implementation, precision, scatter=landed,
-                tensor_scale=down_scale, weight_axes=EXPERT_AXES['down_proj'], partial=partial), compute)
+                tensor_scale=down_scale, weight_axes=EXPERT_AXES['down_proj'], partial=partial)
 
-        return down_rows(scatter) if adapted is None else adapted_rows(adapted, 2, hidden, down_rows, scatter)
+        return _computed(adapted_rows(adapted, 2, hidden, down_rows, scatter), compute)
     gate_rows, up_rows, hidden = _paired_call(
         paired, group_sizes, compute, implementation, precision, epilogue=rounded_gated(hook, compute),
         named=(Residual.GATE_PROJ, Residual.UP_PROJ, None))
     # Named where a remat policy reads them too, as the down projection's operands (`fused_products`).
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
-    with _named(implementation):
-        # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
-        apart = _sums_after(scatter, down_layer is not None or isinstance(down_stack, _PACKED_EXPERTS)
-                            or bool(partial))
-        out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute,
-                        out_dtype=at_least_fp32(compute) if partial else compute, precision=precision,
-                        layer=down_layer, scatter=None if apart else scatter,
-                        prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
-                        applied_name=kept_gated_product(explicit=permutation is not None))
-        out = summed_shares(out, partial, compute)
-    return _computed(_combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out,
-                     compute)
+
+    def fused_down(landed: jax.Array | Combined | None) -> jax.Array:
+        with _named(implementation):
+            # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
+            apart = _sums_after(landed, down_layer is not None or isinstance(down_stack, _PACKED_EXPERTS)
+                                or bool(partial))
+            out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute,
+                            out_dtype=at_least_fp32(compute) if partial else compute, precision=precision,
+                            layer=down_layer, scatter=None if apart else landed,
+                            prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
+                            applied_name=kept_gated_product(explicit=permutation is not None))
+            out = summed_shares(out, partial, compute)
+        return _combined_with(out, landed) if isinstance(landed, Combined) and apart else out
+
+    return _computed(adapted_rows(adapted, 2, hidden, fused_down, scatter), compute)
 
 
-def low_rank_added(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, update: LowRank | None,
-                   sizes: jax.Array, dtype: Dtype, implementation: str, precision: PrecisionLike,
-                   scatter: jax.Array | None = None) -> jax.Array:
-    """`out`, an expert bank's product (`expert_projection`) of the rows `x`, with an adapter's low-rank
-    `update` of the same rows added where given, `sizes` counting its groups' (an adapter set's an expert's
-    adapters apart), each output row where `scatter` places the product's: its factors' products no
-    recipe's, read as stored, its dropout's rows whole."""
-    if update is None:
-        return out
-
-    def project(rows, factor: jax.Array, counts: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
-        return expert_projection(rows, factor, counts, dtype, implementation, precision, scatter=scatter,
-                                 recipe=False)
-
-    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, sizes, scatter)
-
-
-def adapted_rows(adapted: Callable[..., jax.Array], index: int, rows, product: Callable[..., jax.Array],
+def adapted_rows(adapted: Adapters | None, index: int, rows, product: Callable[..., jax.Array],
                  scatter: jax.Array | Combined | None) -> jax.Array:
-    """A last projection's `product` of `rows` with its adapter's update (`adapted`, at its `index`) added to
-    each expert's rows, each landed at its slot where `scatter` places them: where `scatter` weighs and sums
-    them into their tokens (`Combined`), the update joins each row before that one combine, which adds its
-    `initial` (a mixture's shared experts' output) once; an update combined apart added it again (row
-    19312)."""
-    landed = None if isinstance(scatter, Combined) else scatter
-    out = adapted(index, rows, product(landed), landed)
-    return _scattered(out, scatter) if isinstance(scatter, Combined) else out
+    """A last projection's `product` of `rows`, each landed at its slot where `scatter` places it, with its
+    adapter's update (`adapted`, at its `index`) added where it takes one (`Adapters.added`): where
+    `scatter` weighs and sums the rows into their tokens (`Combined`), both base and adapter accumulate into
+    one wide token sum with `initial` added once before one final round to the compute dtype (row 19312)."""
+    if adapted is None or not adapted.adapts(index):
+        return product(scatter)
+    if isinstance(scatter, Combined):
+        held = _wide_combine(scatter, adapted.dtype)
+        return _computed(adapted.added(index, rows, product(held), held), adapted.dtype)
+    return adapted.added(index, rows, product(scatter), scatter)
 
 
 def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
@@ -1223,8 +1281,8 @@ class ExpertLinear(nn.Module):
         # With the expert dimension as a batch axis, fan_in is per expert and
         # every expert initialises like the matching Dense of a dense MLP. A served checkpoint's packed
         # bank stands in for it where its collection holds one (`dew.nn.dense.packed_matrix`).
-        self.kernel = packed_matrix(self, 'kernel', lambda: self.param(
-            'kernel',
+        self.kernel = packed_matrix(self, 'kernel', lambda: stored_param(
+            self, 'kernel',
             declared(normal_kernel(self.init_std, nn.initializers.variance_scaling(
                 1.0, 'fan_in', 'truncated_normal', in_axis=-2, out_axis=-1,
                 batch_axis=(0,)))['kernel_init'], self.kernel_axes, self.dispatch),
@@ -1813,9 +1871,13 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
     (`overflow_rounds`), a wire's rows in each form `project` takes (`AcceptsMxFp8`, `MxFp8Only`)."""
-    leaves, wide, read = _read_wide(parameters)
+    overflowing = most > share
+    leaves, wide, read = _read_wide(parameters, deferred=overflowing)
 
     def read_projected(rows, leaves, wide, runs):
+        if overflowing:
+            with wide_reads():
+                return projected(rows, read(leaves, wide), runs)
         return projected(rows, read(leaves, wide), runs)
 
     use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
@@ -1995,9 +2057,8 @@ class ExpertProjection(BankProjection):
                 x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
                 tensor_scale=tensor_scale, weight_axes=weight_axes))
 
-        def adapted(index: int, x, out: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
-            return low_rank_added(out, x, updates[index], grouped, self.dtype, self.implementation,
-                                  self.precision, scatter)
+        adapted = (Adapters(updates, grouped, self.dtype, self.implementation, self.precision)
+                   if any(update is not None for update in updates) else None)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
@@ -2006,16 +2067,14 @@ class ExpertProjection(BankProjection):
         # covers both (residuals.RESIDUALS).
         if self.activation == 'relu2':
             up_scale, down_scale = scales
-            up = checkpoint_name(adapted(0, tokens, linear(
-                tokens, kernels[0], tensor_scale=up_scale, weight_axes=EXPERT_AXES['up_proj'])),
-                Residual.UP_PROJ)
+            up = linear(tokens, kernels[0], tensor_scale=up_scale, weight_axes=EXPERT_AXES['up_proj'])
+            up = checkpoint_name(up if adapted is None else adapted.added(0, tokens, up), Residual.UP_PROJ)
             hidden_rows.append(relu2(up))
 
             def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
                 return linear(hidden_rows[0], kernels[1], landed, down_scale, EXPERT_AXES['down_proj'])
 
-            out = (down_rows(slots) if updates[1] is None
-                   else adapted_rows(adapted, 1, hidden_rows[0], down_rows, slots))
+            out = adapted_rows(adapted, 1, hidden_rows[0], down_rows, slots)
             return checkpoint_name(out, Residual.DOWN_PROJ), observed()
         # The gate and up projections read the same rows: one paired product, their gated product its
         # epilogue and the down projection's prologue (`gated_experts`).
@@ -2023,8 +2082,7 @@ class ExpertProjection(BankProjection):
         out = checkpoint_name(gated_experts(
             tokens, gate, up, down, sizes, self.dtype, self.implementation, self.precision, self.activation,
             self.swiglu_limit, slots, scales=scales if any(self.delayed) else None,
-            noted=hidden_rows.append if self.delayed[-1] else None,
-            adapted=adapted if any(update is not None for update in updates) else None), Residual.DOWN_PROJ)
+            noted=hidden_rows.append if self.delayed[-1] else None, adapted=adapted), Residual.DOWN_PROJ)
         return out, observed()
 
 

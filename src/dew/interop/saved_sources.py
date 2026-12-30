@@ -29,7 +29,7 @@ from jax.sharding import Mesh
 
 from dew._builds import dew_cache_dir
 from dew._code import whole_digest
-from dew._coordination import agreed_same, from_every_process, seen_by_every_process
+from dew._coordination import agreed_same, from_every_process, seen_by_every_process, together
 from dew._files import local_directory, staged, write_atomically
 from dew._records import JSON, class_record, json_value, mapped_strings, strings_of
 from dew.checkpoints import RUN_FILE
@@ -92,27 +92,31 @@ def export_admitted(run: SavedRun, destination: str | Path, *, ema: bool | None 
     `staging` export publishes through `staged`, which keeps a release written already, and states the
     saved run it holds (`HELD_FILE`); another replaces the release in one call (`ReleasePlan.write`).
     Every process returns once the release is published, the pool agreeing its commit (ledgers 2874,
-    2992)."""
+    2992), and an interrupt one takes ends the export on every one of them or on none (`together`)."""
     from dew.interop.releases import pooled_destination
 
-    named, shared = Path(destination), False
-    if publishes is None:
-        shared = (jax.process_count() > 1 and len(set(from_every_process(named.name))) == 1
-                  and all(seen_by_every_process(str(named.parent))))
-        publishes = not shared or jax.process_index() == 0
-    # Restored before the writer reads its tensors home, each as the writer reaches it.
-    plan = run_plan(run, ema=ema, mesh=mesh, layout=layout, built=built)
-    def written(target: str | Path) -> None:
-        # A staging's one publication is `staged`'s: the export writes it in place.
-        plan.write(target, fresh=staging and publishes)
-        if staging:
-            # A cache release states the saved run it holds, which a run that reads it carries, in a round
-            # the pool agrees as its others.
-            agreed_reading(lambda: _write_held(Path(target), run, ema) if publishes else None)
+    def exported() -> None:
+        named, shared, publishing = Path(destination), False, publishes
+        if publishing is None:
+            shared = (jax.process_count() > 1 and len(set(from_every_process(named.name))) == 1
+                      and all(seen_by_every_process(str(named.parent))))
+            publishing = not shared or jax.process_index() == 0
+        # Restored before the writer reads its tensors home, each as the writer reaches it.
+        plan = run_plan(run, ema=ema, mesh=mesh, layout=layout, built=built)
 
-    with reading_home("saved run export", writes=publishes):
-        pooled_destination(destination, written, publishes=publishes, shared=shared,
-                           stage=staged if staging else None)
+        def written(target: str | Path) -> None:
+            # A staging's one publication is `staged`'s: the export writes it in place.
+            plan.write(target, fresh=staging and publishing)
+            if staging:
+                # A cache release states the saved run it holds, which a run that reads it carries, in a
+                # round the pool agrees as its others.
+                agreed_reading(lambda: _write_held(Path(target), run, ema) if publishing else None)
+
+        with reading_home("saved run export", writes=publishing):
+            pooled_destination(destination, written, publishes=publishing, shared=shared,
+                               stage=staged if staging else None)
+
+    together("saved run export", exported)
 
 
 def family_model(run: SavedRun, built: RunModel | None = None
@@ -380,17 +384,20 @@ def released_run(name_or_dir: str | Path, *, step: int | str | None = None, ema:
     if kind is not None:
         built = saved_source(run, kind, name_or_dir, "load", released=True).built
     release = Path(dew_cache_dir()) / RELEASES / _fingerprint(run, ema)
-    lacking = any(from_every_process(not release.is_dir()))
-    if not lacking:
-        if not (release / HELD_FILE).is_file():
+
+    def filled() -> None:
+        if any(from_every_process(not release.is_dir())):
+            # One that holds the release already keeps it (`staged`). A key reads each host's own checkpoint
+            # files (`_fingerprint`), which copies of one checkpoint on several hosts may stamp apart, so a
+            # pool shares a release only where every process asks for the one.
+            export_run(run, release, ema=ema, mesh=mesh, layout=layout, staging=True, built=built)
+        elif not (release / HELD_FILE).is_file():
             # A release written before releases recorded what they hold: its key is a function of the run,
             # the step and the EMA choice (`_fingerprint`), so it holds these.
             _write_held(release, run, ema)
-        return release
-    # One that holds the release already keeps it (`staged`). A key reads each host's own checkpoint
-    # files (`_fingerprint`), which copies of one checkpoint on several hosts may stamp apart, so a pool
-    # shares a release only where every process asks for the one.
-    export_run(run, release, ema=ema, mesh=mesh, layout=layout, staging=True, built=built)
+
+    # What the pool found missing it fills together, no process leaving between the two (row 21034).
+    together("a saved run's release", filled)
     return release
 
 
@@ -500,6 +507,12 @@ def releases_here(record: Mapping[str, object], *, mesh: MeshSpec | Mesh | None 
     a checkpoint written before such paths were left out lists) is not lacking: the path is read from the
     run (row 15377: a fresh host needed the parent's whole 30 GB run to rebuild tokenizer files the run
     held)."""
+    return together("a record's releases", lambda: _releases_here(record, mesh, layout, trust, run))
+
+
+def _releases_here(record: Mapping[str, object], mesh: MeshSpec | Mesh | None, layout: Layout | None,
+                   trust: Sequence[str], run: str | None) -> Mapping[str, object]:
+    """`releases_here`'s record, a round a release it lists (`together`)."""
     listed = record.get(RELEASE_SOURCES)
     if not isinstance(listed, dict):
         return record

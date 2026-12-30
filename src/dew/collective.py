@@ -1,8 +1,8 @@
 """A pool's global arrays brought to the host together: a tree's leaves gathered to every process or the
 first (`collective_host`), each group's transfer agreed before the next (`dew._coordination`'s agreement), and
 the scope in which a pool's processes read the same arrays home one at a time (`reading_home`, `read_home`,
-`agreed_reading`). Apart from the agreement it rides on: a mesh's gather compiles through Dew's compile point
-(`dew.nn.kernels.options.program`), which no core module imports."""
+`agreed_reading`, `writes_together`). Apart from the agreement it rides on: a mesh's gather compiles through
+Dew's compile point (`dew.nn.kernels.options.program`), which no core module imports."""
 
 from __future__ import annotations
 
@@ -19,17 +19,16 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._coordination import (
     _heard,
-    _innermost_hold,
     _unheard,
+    admitting_same,
     agree_process_phase,
     agreed,
-    agreed_same,
     byte_groups,
-    interrupts_held,
-    interrupts_let,
     publish_failure,
     spans_part_of_pool,
+    together,
 )
+from dew._interrupts import interrupts_held
 from dew._records import scoped
 
 GATHER_BYTES = 256 * 2 ** 20
@@ -175,14 +174,7 @@ def collective_host[T](value: T, *, phase: str, held_by: Literal["every", "first
         jax.block_until_ready(leaves)
         return plan
 
-    # The rank's own preflight alone lets interrupts in, its outcome the plan's agreement; past the vote the
-    # gathers, their programs' compiles and their agreements run firmly held (`_Hold.firm`), so one landing
-    # there lands once every rank has read what it agreed to, never stranding the others in a gather, its
-    # compile or a vote (the review of row 20985's head).
-    with interrupts_held():
-        agreed_same(f"{phase} global array gather plan", lambda: interrupts_let(preflight))
-        if (hold := _innermost_hold()) is not None:
-            hold.firm = True
+    def gathered_home(_plan: list) -> T:
         for group in gather_groups([leaves[index] for index in global_indices]):
             indices = [global_indices[position] for position in group]
             error = None
@@ -203,6 +195,11 @@ def collective_host[T](value: T, *, phase: str, held_by: Literal["every", "first
         except BaseException as failure:
             error = _unheard(failure)
         agree_process_phase(error, phase=f"{phase} tree reconstruction")
+        return materialized
+
+    # The rank's own preflight alone lets interrupts in, its outcome the plan's agreement: one landing past
+    # the vote lands once every rank has read what it agreed to (the review of row 20985's head).
+    materialized = admitting_same(f"{phase} global array gather plan", preflight, gathered_home)
     return materialized if held else None
 
 
@@ -262,3 +259,13 @@ def agreed_reading[T](operation: Callable[[], T]) -> T:
     refused its share before it does; a plain call outside one."""
     phase = _READS_HOME.get()
     return operation() if phase is None else agreed(f"{phase}'s writes", operation)
+
+
+def writes_together[T](operation: Callable[[], T]) -> T:
+    """`operation()`, a write of several rounds (`agreed_reading`): inside `reading_home` one the pool does
+    `together`, and outside one, where nothing agrees them, this process's own, held to its end."""
+    phase = _READS_HOME.get()
+    if phase is not None:
+        return together(f"{phase}'s writes", operation)
+    with interrupts_held():
+        return operation()

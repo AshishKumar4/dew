@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
-from dew.batch import DOCUMENTS_FIELD, FROZEN, PROBES, Batch, Variables
+from dew.batch import FROZEN, PROBES, Batch, Variables
 from dew.inputs import InputSpec
 from dew.nn import categorical
 from dew.nn.precision import at_least_fp32
@@ -107,9 +107,7 @@ class Supervised(Objective[Ratio]):
             return float(self.work(batch))
         model = self.model if model is None else model
         lengths = self.real_lengths(batch)
-        # A numbered pack's documents each draw a time, which the query reads a token apart.
-        query = (0.0 if self.refinement is None else
-                 self.refinement.work(model, lengths, token_time=DOCUMENTS_FIELD in batch))
+        query = 0.0 if self.refinement is None else self.refinement.work(model, lengths)
         return super().training_flops(model, batch) + query
 
     def fresh_variables(self, key: jax.Array, held: Variables | None) -> Variables:
@@ -166,9 +164,9 @@ class Supervised(Objective[Ratio]):
             assert self.refinement is not None
             rows = losses.shape[0]
 
-            def query(_site, anchor, at, tau):
+            def query(_site, anchor, at, tau, store):
                 def asked(module, *point):
-                    return module.refined(*point, train=True, **progress)
+                    return module.refined(*point, train=True, store=store, **progress)
                 return estimate(self.model.apply(variables, anchor, at, tau, batch[self.field],
                                                  rngs=query_rngs(step.key), method=asked), at)
 

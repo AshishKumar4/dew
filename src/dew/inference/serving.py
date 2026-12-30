@@ -108,10 +108,12 @@ from jax.experimental import checkify
 from jax.sharding import Mesh
 from jax.typing import ArrayLike
 
-from dew._coordination import first_ready, spanned, within
+from dew._coordination import first_ready, spanned, together, within
 from dew._hashing import array_fingerprint
+from dew._interrupts import interrupts_firm, interrupts_held, interrupts_held_but
 from dew._records import JSON
 from dew._rime.rows_dispatch import target_sm
+from dew._waits import Notice
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Settled, Variables
 from dew.collective import pinned
 from dew.distributed.held_rows import HeldRows
@@ -156,7 +158,6 @@ from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Lacking, cut_piece, shorter
 from dew.inference.serving_rows import (
-    DenseRows,
     NextPiece,
     PagedRows,
     Row,
@@ -318,7 +319,7 @@ class Server:
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
-        self._stirred, self._woken = threading.Event(), threading.Event()
+        self._stirred, self._woken = Notice(), Notice()
         """Set by a submission, a withdrawal or a reload (`_stir`): the first cleared as each step begins, the
         second set as each read ends too, for whoever waits to look again (`wait_for_reads`)."""
         self._reads: tuple[Row, ...] = ()
@@ -377,9 +378,6 @@ class Server:
             """
             if self.mixed_refusal is None:
                 self._mix(shapes.decoder.cache, variables)
-            elif isinstance(rows, DenseRows) and rows.chunk is not None and prefill_mesh is None:
-                raise ValueError(f"chunked prefill over a dense cache runs in the mixed admitting step, "
-                                 f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
             self.programs.open(model, shapes, self._handed)
@@ -409,10 +407,14 @@ class Server:
         prompt's length and whether it carries image or block groups: name one of each that matters, a
         program each. A request with a count of passes of its own still compiles at its first step.
         Prefills on a mesh of their own compile too, and none runs. Serialize it with `step`, as `reload` is;
-        over several processes every process prepares alike."""
-        named = [np.zeros(prompt, np.int32) if isinstance(prompt, (int, np.integer)) else prompt
-                 for prompt in prompts]
-        self._prepare_rows([self._prepared(prompt, 0, 0, 0) for prompt in named])
+        over several processes every process prepares alike, as one operation (`together`)."""
+        def compiled() -> None:
+            named = [np.zeros(prompt, np.int32) if isinstance(prompt, (int, np.integer)) else prompt
+                     for prompt in prompts]
+            self._prepare_rows([self._prepared(prompt, 0, 0, 0) for prompt in named])
+
+        with within(self.programs.processes):
+            together("a server's preparation", compiled)
 
     def _prepare_rows(self, rows: Sequence[Row]) -> None:
         """Prepare the admissions for these prompts, including a reload's actual replay lengths."""
@@ -696,6 +698,11 @@ class Server:
         which the caller serializes it with. A released server admits no request until `reload` hands it
         weights, its cache opened anew: an episode collector's served cohorts, one server reloaded with each
         cohort's snapshot (`dew.objectives.rl.EpisodeCollector.cache`)."""
+        with interrupts_held(), within(self.programs.processes):
+            together("a server's release", self._emptied)
+
+    def _emptied(self) -> None:
+        """Let go of what `release` does."""
         # A server over several processes releases with no request on any of them, where one releasing
         # alone beside a process still holding one discarded the buffers their next step reads.
         if not self.idle():
@@ -722,16 +729,25 @@ class Server:
         read their histories'. It begins as a batch does, refused while a request runs or waits, every
         process the server spans entering it together. Any other server's requests share what is there in a
         block or out of one."""
-        if self.sizes.repeatable:
+        if not self.sizes.repeatable:
+            yield
+            return
+        batched = self._batched
+
+        def begun() -> None:
             if not self.idle():
                 raise ValueError("a batch begins with no request running or waiting on any process its "
                                  "server spans; settle them (run) first")
             self._anew()
-        within, self._batched = self._batched, True
+            self._batched = True
+
+        # Its end armed before it begins, whatever ends it: a batch left standing begins no later one anew.
         try:
+            with interrupts_held(), within(self.programs.processes):
+                together("a server's batch", begun)
             yield
         finally:
-            self._batched = within
+            self._batched = batched
 
     def _anew(self) -> None:
         """Begin a batch of a repeatable server, no row seated, from what it opened with: no page named by an
@@ -1075,7 +1091,7 @@ class Server:
         self.arrived()
 
     def reload(self, variables: Variables, progress: Progress | None = None, *,
-               borrowed: bool = False) -> None:
+               borrowed: bool = False, then: Callable[[], None] | None = None) -> None:
         """Install a new snapshot before the next step. Serialize this call with `step`. Shapes,
         static fields and nonfloating dtypes must match. Floating leaves are cast to the served
         dtype. Give `progress` only in the form the server was built with.
@@ -1088,7 +1104,38 @@ class Server:
         weights before it draws on, so each token is drawn from one snapshot's own reading of all before it:
         no key, recurrent state, drafter state or score of the old weights is read again, and a reload costs
         a prefill of each running row. Old prefixes stop being shared. A released server opens a fresh
-        cache."""
+        cache.
+
+        An interrupt ends it as the snapshot is read and placed (`prepared`), the server left on the weights,
+        the rows and the cache it had, or lands once the server serves the snapshot whole and `then`, where
+        given, has said so (a rollout server names its version by it): the latter alone over several
+        processes, on each of them (`together`), so none serves a snapshot another does not. A failure once
+        the weights change, as the cache is opened or a repeatable server's rows are prepared, stops the
+        server on every process (`fail`), which would serve neither snapshot whole."""
+        changing = False
+
+        def reloading() -> None:
+            nonlocal changing
+            serve = self.prepared(variables, progress, borrowed=borrowed)
+            with interrupts_firm():
+                changing = True
+                serve()
+                if then is not None:
+                    then()
+
+        with within(self.programs.processes):
+            try:
+                together("a server's reload", reloading)
+            except Exception as failure:
+                if changing:
+                    self.fail(failure)
+                raise
+
+    def prepared(self, variables: Variables, progress: Progress | None = None, *,
+                 borrowed: bool = False) -> Callable[[], None]:
+        """What serves the snapshot `variables` (`reload`'s), once it is checked and placed beside the weights
+        served, which nothing changes until then. Called, it changes the weights, their tables, the rows and
+        the cache."""
         # Checked on the stored layers, a row at a time, and laid out as the server opened.
         sites, staged, served = self._scanned
         # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
@@ -1139,6 +1186,13 @@ class Server:
         (served, derived, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)
         with self.programs.context():
             opening = self._store_opening(served, self.progress if progress is None else progress)
+
+        return functools.partial(self._reloaded, served, derived, copied, opening, progress)
+
+    def _reloaded(self, served: Variables, derived: Variables, copied: Variables | None,
+                  opening: Opening | None, progress: Progress | None) -> None:
+        """Serve `served`, placed (`prepared`), its tables `derived`, a prefill mesh's copy `copied` and its
+        prefix store `opening`, at `progress` where given."""
         replay = self._seated_again()
         self.variables, self.programs.tables = served, derived
         if self.programs.apart is not None and copied is not None:
@@ -1223,11 +1277,13 @@ class Server:
         back. Over a cache of no host tier (`PagedKV.host_pages`) they give way with no copy."""
         self._session(session_id, closes=False)
 
+    @interrupts_held()
     def _session(self, session: str, *, closes: bool) -> None:
         if isinstance(self.rows, PagedRows):
             self.rows.sessions.say(session, closes=closes)
             self._stir()
 
+    @interrupts_held()
     def cancel(self, ticket: Ticket) -> None:
         """Withdraw `ticket`'s request, from any thread: one still waiting is dropped where it would seat
         (the ticket's own `cancel`), and one running is retired at the next step, each of its rows' slots
@@ -1260,13 +1316,14 @@ class Server:
             row.session = session
         # The queue alone changes under the fence; a row of no budget settles after it, its callbacks free to
         # submit or close.
-        with self.admitting():
-            for row in rows:
-                if row.budget:
-                    self._waiting.append(row)
-                else:
-                    self._waiting.check()
-        self._stir()
+        with interrupts_held():
+            with self.admitting():
+                for row in rows:
+                    if row.budget:
+                        self._waiting.append(row)
+                    else:
+                        self._waiting.check()
+            self._stir()
         for row in rows:
             if not row.budget:
                 self._finish(row, terminated=False)
@@ -1393,7 +1450,16 @@ class Server:
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
         stepping. The previous call's device results can overlap the current call. It waits for no read of
-        the prefix store: where nothing else is left to do it returns, `awaiting` one."""
+        the prefix store: where nothing else is left to do it returns, `awaiting` one.
+
+        On the main thread an interrupt lands as it returns, or in what it compiles where one process steps
+        the server, which fails it: what a step takes, a withdrawn request, a row's slot, a finished one's
+        draws, it settles before it ends."""
+        with interrupts_firm() if self.pooled else interrupts_held():
+            self._stepped()
+
+    def _stepped(self) -> None:
+        """One step (`step`), interrupts held."""
         self._stirred.clear()
         self._reads, self._halted = (), False
         if self.sizes.repeatable and not self._batched and not any(self.programs.agreed(
@@ -1598,15 +1664,21 @@ class Server:
 
     def run(self) -> None:
         """Step until every queued and running request has resolved. A step that fails stops the server:
-        every request it holds settles with the failure (`fail`), which `run` raises."""
-        try:
-            while any(self.programs.agreed("serving run", self._busy, bool)[1]):
-                self.step()
-                self.wait_for_reads()
-            self._settle()
-        except BaseException as failure:
-            self.fail(failure)
-            raise
+        every request it holds settles with the failure (`fail`), which `run` raises. The server's processes
+        run it as one operation (`together`): an interrupt one takes lands between two steps, in what they
+        agree there, or as they end the run, so each of them stops at one step or returns."""
+        with interrupts_held_but() as let, within(self.programs.processes):
+            def served() -> None:
+                while any(self.programs.agreed("serving round", lambda: let(self._busy), bool)[1]):
+                    self.step()
+                    self.wait_for_reads()
+                self._settle()
+
+            try:
+                together("serving run", served)
+            except BaseException as failure:
+                self.fail(failure)
+                raise
 
     def _busy(self) -> bool:
         """Whether a request of this process's waits for a slot or holds one, refused once the server
@@ -2258,6 +2330,7 @@ class Server:
             self._finished = [*without(self._finished, entry), (slot, entry)]
             self._holding.add(slot)
 
+    @interrupts_held()
     def fail(self, failure: BaseException) -> None:
         """Stop after `failure`: every waiting and running request settles with it, and a later
         submission or step is refused."""

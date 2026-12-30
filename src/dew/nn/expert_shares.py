@@ -22,6 +22,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
 
+from .copies import WideCopy, wide_copy_of, wide_read, wide_reads
 from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
 from .expert_routes import Gathered
 from .kernels import formats
@@ -29,7 +30,7 @@ from .kernels.combined import Combined
 from .precision import rounded_to, widened
 from .sharding import automatic_axes, manual_map
 
-type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | Layered
+type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | WideCopy | Layered
 
 PACKED_BANKS = (formats.NvFp4, formats.MxFp8Bank)
 """The packed banks a map hands each device its share of, each leaf as its matrix lies (`leaf_axes`)."""
@@ -42,12 +43,16 @@ class Shares(NamedTuple):
     depth: tuple[str, ...]
     width: tuple[str, ...]
 
-    def placed(self, bank: Bank) -> P | Layered | formats.NvFp4 | formats.MxFp8Bank:
+    def placed(self, bank: Bank) -> P | Layered | formats.NvFp4 | formats.MxFp8Bank | WideCopy:
         """`bank` as the map takes it, a stack's at its layer where it is one: a packed bank's each leaf split
         as its matrix's depth and width lie in it (`leaf_axes`: its codes' and block scales' `[..., width,
         depth / n]`, a tensor scale a column's width)."""
         stack = bank.stack if isinstance(bank, Layered) else bank
-        if isinstance(stack, PACKED_BANKS):
+        if isinstance(stack, WideCopy):
+            # A copy beside its master (`copies.WideCopy`): both split alike, as the copy's matrix lies.
+            spec = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
+            placed = jax.tree.map(lambda _: spec, stack)
+        elif isinstance(stack, PACKED_BANKS):
             # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names.
             mesh = {None: None, "depth": self.depth or None, "width": self.width or None}
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
@@ -69,6 +74,8 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
     themselves."""
     automatic = set(automatic_axes())
     stack = bank.stack if isinstance(bank, Layered) else bank
+    # A copy read beside its master (`copies.WideCopy`) lies as its copy, both of one shape and placement.
+    stack = stack.copy if isinstance(stack, WideCopy) else stack
     if not automatic or not isinstance(stack, (jax.Array, *PACKED_BANKS)) or recipe_takes_experts(stack):
         return None
     explicit = automatic <= set(jax.sharding.get_abstract_mesh().explicit_axes)
@@ -127,13 +134,21 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
         """`value` whole on every device: each of its arrays unsplit, its absent fields absent."""
         return jax.tree.map(lambda _: P(), value)
 
+    banks = tuple(wide_copy_of(bank) or bank for bank in banks)
     x, banks = _laid_depth(x, banks, shares[0])
     tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
-    landed = (whole(scatter)._replace(initial=None if scatter.initial is None else columns)
+    landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
               if isinstance(scatter, Combined) else whole(scatter))
     placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
               None if bias is None else columns)
-    return manual_map(product, placed, columns)(_widened(x), banks, jnp.asarray(group_sizes), scatter, bias)
+
+    def inner(x, banks, sizes, landed, bias):
+        with wide_reads():
+            opened = tuple(wide_read(bank.master, bank.copy) if isinstance(bank, WideCopy) else bank
+                           for bank in banks)
+            return product(x, opened, sizes, landed, bias)
+
+    return manual_map(inner, placed, columns)(_widened(x), banks, jnp.asarray(group_sizes), scatter, bias)
 
 
 def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:

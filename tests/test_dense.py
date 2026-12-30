@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from flax.errors import ScopeParamShapeError
 from reference_error import as_given, assert_as_exact, with_gradients
 
 from dew.nn.conv import Conv
@@ -107,6 +108,34 @@ def test_a_layer_initializes_and_computes_what_flaxs_does(ours, flaxs, build, dt
             variables, x)
     assert got.dtype == expected.dtype
     np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32))
+
+
+def test_a_layer_refuses_a_held_kernel_of_another_shape_as_flaxs_does():
+    """A held kernel of another shape than its layer draws is refused, Flax's `ScopeParamShapeError`, as
+    Flax's own layer refuses it: read against the shape its initializer draws, where Flax traced the
+    initializer again at every read (`dew.nn.parameters.stored_param`)."""
+    variables = Dense(4).init(jax.random.key(0), jnp.ones((2, 5)))
+    for layer in (Dense(4), nn.Dense(4)):
+        with pytest.raises(ScopeParamShapeError):
+            layer.apply(variables, jnp.ones((2, 3)))
+
+
+def test_a_layer_reads_its_held_kernel_tracing_its_initializer_once_a_process(monkeypatch):
+    """A layer's held kernel read in each of its traces is checked against its initializer's draw traced once
+    a process (`dew.nn.parameters.stored_param`), where Flax traced the initializer again at every read of
+    every trace, a large model's every layer's in each loss and step it traced."""
+    from jax._src import random as jax_random
+
+    drawn = []
+    truncated_normal = jax_random.truncated_normal
+    monkeypatch.setattr(jax_random, "truncated_normal",
+                        lambda *args, **kwargs: drawn.append(args) or truncated_normal(*args, **kwargs))
+    layer = Dense(7)
+    variables = layer.init(jax.random.key(0), jnp.ones((2, 11)))
+    drawn.clear()
+    for rows in (2, 4, 8):
+        jax.jit(layer.apply)(variables, jnp.ones((rows, 11)))
+    assert len(drawn) <= 1
 
 
 @pytest.mark.mesh(devices=2)

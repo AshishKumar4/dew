@@ -516,7 +516,8 @@ def product_cases(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_
     return forward, gradient, kernel
 
 
-def batched_launched(lhs: jax.Array, rhs: jax.Array, *, out_dtype, trans_rhs: bool,
+def batched_launched(lhs: jax.Array | jax.ShapeDtypeStruct, rhs: jax.Array | jax.ShapeDtypeStruct, *,
+                     out_dtype, trans_rhs: bool,
                      product: Product, whole: bool, interpret: bool) -> Callable | None:
     """Native `rime.batched_gemm` launch for plain 3D `[B, M, K] @ [B, N, K]^T` products
     (`templates.gemm.batched`), or None when the call should fold through `grouped_gmm` or XLA instead."""

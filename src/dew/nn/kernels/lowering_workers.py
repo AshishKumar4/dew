@@ -27,7 +27,8 @@ import numpy as np
 from jax._src.core import ManualAxisType
 
 from dew import _cache, _isolated, _pool, _records
-from dew._coordination import Produced, interrupts_held
+from dew._coordination import Produced
+from dew._interrupts import interrupts_held
 from dew.nn.kernels import compiling, generation, kept_lowerings
 from dew.telemetry.records import traceback_text
 

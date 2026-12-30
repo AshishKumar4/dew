@@ -63,7 +63,7 @@ cheapest, with the cheapest and the most stable extractions."""
 
 
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
-           saturation: engine.Saturation, admits: Callable[[Callable, Callable], bool],
+           admits: Callable[[Callable, Callable], bool],
            in_range: Callable[[Callable], bool] | None = None, baseline: Callable | None = None,
            equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
            laws: Sequence[tuple[str, Callable]] = (), variants: int = VARIANTS) -> Choice:
@@ -90,8 +90,8 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     through its outputs, `unit_norm.laws`): proposed beside the extractions, each at its own price. `variants`
     is each root's count of forms proposed (`VARIANTS`; a range filter's choice reads more, among forms one
     price apart, one ordering of a product in range where another is not)."""
-    written, candidates = proposed(function, operands, saturation=saturation, equal=equal, linear=linear,
-                                   laws=laws, variants=variants)
+    written, candidates = proposed(function, operands, equal=equal, linear=linear, laws=laws,
+                                   variants=variants)
     return select(written, candidates, admits=admits, accurate=accurate, in_range=in_range, baseline=baseline)
 
 
@@ -104,7 +104,7 @@ def term_sets() -> tuple[str, ...]:
                  if spec["name"] not in ("carrying", "carried", "undifferentiated extrema"))
 
 
-def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, saturation: engine.Saturation,
+def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *,
              equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
              laws: Sequence[tuple[str, Callable]] = (),
              variants: int = VARIANTS) -> tuple[Candidate, list[Candidate]]:
@@ -121,8 +121,7 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     literals, expected = cost.region_contract(region, roots=roots)
     outcome = _rime.native_algebra_saturate_and_extract(
         *builder.build(), region.equations, region.depth, list(term_sets()), facts, "fused",
-        *cost.region_payload(region, facts), growth=saturation.growth, iter_depth=saturation.depth,
-        root_name="main", compute_before=True, also_extract_stable=True,
+        *cost.region_payload(region, facts), root_name="main", compute_before=True, also_extract_stable=True,
         per_root_variants=variants, literals=literals, expected_roots=expected,
     )
     before_cost = outcome["before_cost"]

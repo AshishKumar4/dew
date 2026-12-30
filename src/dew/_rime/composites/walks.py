@@ -15,7 +15,6 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew.mesh import MeshAxes, explicit_placement, named_partitions, spec_partitions
 from dew.nn.precision import softplus
 from dew.nn.sharding import varying_like
 
@@ -285,14 +284,10 @@ def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.
     The carry, `state`'s, the final one's and the one before each turn (the backward's checkpoint), is its
     numerator and denominator in that frame, the frame's key and the tokens it has aged since (`wkv4_carry`;
     no derivative reads the count): a walk taken up again from its carry goes on as if it had not been cut.
-    A reset empties it. A tie for the new frame belongs to the key. What a token's step reads is placed alike
-    first (`_walked_alike`), so the carry enters the walk placed as each step leaves it."""
+    A reset empties it. A tie for the new frame belongs to the key. It walks one shard's rows and channels,
+    which the walk's caller placed (`dew.nn.kernels.rwkv4`'s channel walk)."""
     batch, length, _ = key.shape
     fresh = jnp.zeros((batch, length), bool) if starts is None else starts != 0
-    along = ("rows", "time", "channels")
-    key, value, fresh, decay, bonus, state = _walked_alike(
-        (key, along), (value, along), (fresh, along[:2]), _channels(decay), _channels(bonus),
-        (state, ("rows", None, "channels")))
     tokens = tuple(jnp.swapaxes(part, 0, 1) for part in (key, value, fresh))
     state = varying_like(state, *tokens, decay, bonus)
     rate = jnp.broadcast_to(decay, state[:, 0].shape).astype(state.dtype)
@@ -328,38 +323,6 @@ def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.
                                         tokens)
     checkpoints = laid([part[::span_tokens].swapaxes(0, 1) for part in before], 2)
     return out.swapaxes(0, 1).astype(jnp.result_type(key, value)), laid(final, 1), checkpoints
-
-
-def _channels(x: jax.Array) -> tuple[jax.Array, tuple[str, ...]]:
-    """A channel's parameter `[C]`, or a row's `[B, C]`, beside the walk's dimensions of its axes
-    (`_walked_alike`)."""
-    return x, ("channels",) if x.ndim == 1 else ("rows", "channels")
-
-
-def _walked_alike(*operands: tuple[jax.Array, tuple[str | None, ...]]) -> list[jax.Array]:
-    """Each operand, an array beside the walk's dimension each of its axes is (its rows, its time, its
-    channels; None for one the walk reads whole, a carry's fields), placed at one placement of the walk where
-    an Explicit axis places any of them: the rows and the channels as JAX places an elementwise result from
-    the operands (`dew.nn.sharding.named_partitions`), the time and every other axis whole, which a walk
-    token by token goes along. A token's step then reads values placed alike and leaves its carry so (row
-    21104: keys whole beside values or documents split by rows left a carry that entered whole split), every
-    spec is built from the walk's alone, so no mesh axis places two axes of one operand, and each reshard's
-    transpose places its cotangent as its operand was. The native walk's map takes the same placement
-    (`dew.nn.kernels.diagonal.channel_plan`)."""
-    planned = named_partitions(operands, ("rows", "channels"))
-    if planned is None:
-        return [x for x, _ in operands]
-    mesh, (rows, channels) = planned
-    walk: dict[str | None, MeshAxes] = {"rows": rows, "channels": channels}
-    walked = []
-    for x, dimensions in operands:
-        held = tuple(walk.get(named) for named in dimensions)
-        placed = explicit_placement(jax.typeof(x))
-        same = (placed is not None and placed.mesh == mesh
-                and held == spec_partitions(placed.spec, x.ndim))
-        walked.append(x if same else jax.sharding.reshard(
-            x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*held))))
-    return walked
 
 
 def wkv4_ages(state: jax.Array) -> jax.Array:

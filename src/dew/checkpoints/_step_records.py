@@ -18,7 +18,15 @@ import orbax.checkpoint as ocp
 from etils import epath
 
 from dew import _position
-from dew._coordination import agreed, agreed_same, from_every_process, pool_size
+from dew._coordination import (
+    agreed,
+    agreed_same,
+    by_rank,
+    from_every_process,
+    pool_size,
+    seen_by_every_process,
+)
+from dew._files import is_uri
 from dew._records import JSON, json_value, record
 from dew.mesh import LogicalAxes
 
@@ -229,3 +237,28 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
             f"a share's readers read the same records, so no one of them is "
             f"where the share stopped.")
     return mine[0]
+
+
+def check_shared(directory: str) -> None:
+    """Refuse a directory the processes of a pool do not all see.
+
+    Orbax writes one checkpoint across a pool: every process writes the
+    shards it holds, process 0 writes the metadata and commits the step once
+    they all have, and a restore reads shards other processes wrote. On
+    disks of their own, process 0 commits a step without the others' shards
+    while they see no step at all, so a resume trains different states on
+    different processes. Process 0 leaves a file in the directory and every
+    process looks for it; a bucket is one store for every process already.
+    """
+    if jax.process_count() == 1 or is_uri(directory):
+        return
+    blind = [rank for rank, saw in by_rank(seen_by_every_process(directory)).items() if not saw]
+    if blind:
+        raise ValueError(
+            f"The checkpoint directory {directory} is not shared: process(es) {blind} of "
+            f"{jax.process_count()} do not see the file process 0 wrote there. A checkpoint "
+            f"is written by every process of the pool and read back by any, so the "
+            f"directory has to be one every process reads and writes, on a shared "
+            f"filesystem or in a bucket. Each host's own disk can hold local checkpoints "
+            f"beside it (local_directory). A process may miss it holding a lookup it cached before the "
+            f"directory or one above it was moved or remade on an NFS server (`lookupcache`).")

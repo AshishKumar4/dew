@@ -283,7 +283,7 @@ def _asked_here(asks: Callable[[], Iterator[Refusal]]) -> Callable[[], list[Refu
     whose value is made, and an interrupt leaves the reader's own context as it stood
     (`interrupts_let_within`), the reasons to be asked again."""
     from dew import _cache, _facts
-    from dew._coordination import interrupts_let_within
+    from dew._interrupts import interrupts_let_within
     from dew.nn.programs import meshes_again
 
     from . import tuning
