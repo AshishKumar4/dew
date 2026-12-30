@@ -343,10 +343,10 @@ def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
 UNDECAYED = recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True)
-UNDECAYED_TURNED = dataclasses.replace(TURNED, decay='none')
-"""A linear write gate with its skip, and a turned one, under no decay: the forms whose launch properties the
-Rime tests below hold, which Rime's launches train while they refuse a head's written decay's training
-(ledger 21335, `recurrence_chunk._trains_written`), the properties none of the decay's."""
+"""A linear write gate with its skip under no decay: the form whose launch properties the Rime tests below
+hold, which Rime's launches train while they refuse a head's written decay's training (ledger 21335,
+`recurrence_chunk._trains_written`), the properties none of the decay's. A turned state turns under a head's
+decay alone, so Rime's launches train no turned call until then."""
 """Mamba-3's form: a decay a head's, a write gate, the skip, and the state's first key pairs turned each token
 (`Hooks.turns`), two pairs unturned. Its sites' oracle is the recurrence a token at a time, the spec's own
 where the upstream has no form at the cell's dtype (docs/design/testing.md's recurrence cells): mamba_ssm's
@@ -575,13 +575,13 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, UNTIED))))
 
 
-@pytest.mark.parametrize("hooks", [UNDECAYED_TURNED, UNDECAYED], ids=["turned", "written"])
-def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot(hooks):
+def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot():
     """All documents enter the same slots in both calls. Unused table capacity must not grow
     the tape by a copy of those slots per chunk."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
+    hooks = UNDECAYED
     operands, _ = narrowed_draw(hooks, 0, value_width=16)
     fork = entering_documents(operands, by_firsts=True)
 
@@ -1168,16 +1168,14 @@ def test_a_call_in_lanes_leaves_what_each_of_its_documents_does_alone(kernel):
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
                          ids=["slots alone", "entry writes", "by firsts alone"])
-@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8], UNDECAYED_TURNED],
-                         ids=["a head's decay", "a key dimension's decay", "turned memory"])
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries, by_firsts):
     """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
     whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
     H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
     terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
     check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
-    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`).
-    A turned child loads a parent into its own basis and sends gradients back in the parent's."""
+    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`)."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
