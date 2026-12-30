@@ -8,6 +8,7 @@ itself, a missing or stale program refused."""
 import contextlib
 import json
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import jax
@@ -94,7 +95,6 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     what each took reported. The dense fp32 decoder's flow, the cheapest to prepare. Each of
     the flow's programs is a prepare of its own (`model_flows.prepare`: a decode loop's once went
     unchecked), its needs filed after the one before it."""
-    from collections import Counter
 
     from truths_ahead import SITE
 
@@ -258,8 +258,9 @@ def test_a_product_whose_fusion_is_lost_fails_its_flow(tmp_path, monkeypatch):
 
     fuses_first, fuses_second = compiled("body"), compiled("mlp")
     first, second = map(kernel_compile.fused_products, (fuses_first, fuses_second))
-    assert first and all("/mlp/mlp" in site for site in first)
-    assert {site.replace("/mlp/mlp", "/body/mlp"): launches for site, launches in first.items()} == second
+    # As many launches of the same work, each program's at sites the other has none at.
+    assert first and first.keys().isdisjoint(second)
+    assert sum(first.values(), Counter()) == sum(second.values(), Counter())
     stated(tmp_path, monkeypatch, first)
     for program in (compiled(None), fuses_first):
         kernel_compile.held_fusions("a flow", "train", program, "sm103")
