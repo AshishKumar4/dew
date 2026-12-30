@@ -8,11 +8,13 @@ at its own count and code, publishes that plan as the run's, and lets the other 
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import statistics
 import time
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
@@ -43,6 +45,27 @@ waited on the host or on another process does not move."""
 ORDER = (0, 1, *(each for _ in range(TIMED) for each in (0, 1)))
 """Which plan each update of a contest runs, the run's (0) and its challenger's (1): each warmed once, then
 the two in turn, so a drift over the contest weighs on both alike."""
+
+_BRANCHING: contextvars.ContextVar[bool] = contextvars.ContextVar("dew contests branching", default=False)
+
+
+@contextlib.contextmanager
+def branching() -> Iterator[None]:
+    """Steps run within it update a branch of the run apart from it (a cooldown's, `dew.training._cooling`),
+    each contest the run's steps hold running the run's plan there (`Contest.plan`), untimed, its turns, its
+    vote and what it ran untouched (row 21305: a cooldown's discarded updates finished a contest's vote and
+    switched the run's plan)."""
+    token = _BRANCHING.set(True)
+    try:
+        yield
+    finally:
+        _BRANCHING.reset(token)
+
+
+def branched() -> bool:
+    """Whether the steps run now update a branch of the run (`branching`)."""
+    return _BRANCHING.get()
+
 
 ALONE = (0,) * (1 + TIMED)
 """The updates the run's plan runs alone while its challenger is not compiled (`Deferred`): warmed once,
@@ -141,9 +164,12 @@ class Contest:
         self.seconds: tuple[list[float], list[float]] = ([], [])
         self.update = 0.0
         """The seconds the update it began has run so far."""
-        self.begun = self.whole = False
-        """Whether an update it began at a boundary is under way (`ORDER[at]`'s), and whether every call of
-        it so far was its own: only such an update is timed."""
+        self.begun = self.whole = self.inspected = False
+        """Whether an update it began at a boundary is under way (`ORDER[at]`'s), whether every call of it so
+        far was its own, only such an update timed, and whether a call of it ran sampled (`Inspection`):
+        such an update counts for neither plan, the same plan's turn next, so each plan is timed over
+        updates of one dispatch however the run's inspection falls (row 21310: inspecting every second
+        update timed the challenger's updates sampled, the plan's not)."""
         self.joining: int | None = None
         """The plan its calls run inside an update another step opened (`met`), the one of that update's
         window, till the update ends."""
@@ -162,6 +188,11 @@ class Contest:
         if self.taken is not None:
             return self.taken[0]
         return self.order[self.at] if self.joining is None else self.joining
+
+    @property
+    def plan(self) -> Contestant:
+        """The run's plan: the one it took, else the one it contests."""
+        return self.contestants[0] if self.taken is None else self.taken[1]
 
     @property
     def running(self) -> Contestant:
@@ -205,6 +236,8 @@ class Contest:
         return self.joining is not None
 
     def __call__(self, state: TrainState, batch: Batch, /, sampled: bool = False) -> tuple:
+        if branched():
+            return self.plan.step(state, batch, sampled)
         if self.taken is not None:
             which, taken = self.taken
             stepped = taken.step(state, batch, sampled)
@@ -216,7 +249,8 @@ class Contest:
                 return self(state, batch, sampled)
         joined, running = self.joining is not None, self.turn
         if not joined and not self.begun:
-            self.begun, self.whole, self.update = True, True, 0.0
+            self.begun, self.whole, self.update, self.inspected = True, True, 0.0, False
+        self.inspected = self.inspected or (sampled and not joined)
         began = time.perf_counter()
         stepped = jax.block_until_ready(self.contestants[running].step(state, batch, sampled))
         self.update += 0.0 if joined else time.perf_counter() - began
@@ -239,6 +273,9 @@ class Contest:
         own) and past its first warm, the contest on to the next, and once every update has run, the faster
         taken where each plan ran `TIMED` timed, else the run's plan; `active` where the state the run holds
         is its own step's."""
+        if self.inspected:  # An update of another dispatch: none of the order's.
+            self.inspected, self.update = False, 0.0
+            return
         turn = self.order[self.at]
         if timed and turn in self.order[:self.at]:  # Past its plan's warming update.
             self.seconds[turn].append(self.update)

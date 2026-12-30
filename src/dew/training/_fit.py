@@ -91,7 +91,7 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
-from dew.training.contest import Contest
+from dew.training.contest import Contest, branched
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
@@ -1036,13 +1036,13 @@ class FitRun:
         key, opened = signature, False
         if state.inner is not None or (held is not None and self.keyed_last == signature):
             pass  # The state the step it runs returned, or a DiLoCo group's.
-        elif isinstance(step, Contest) and step.taken is None:
+        elif isinstance(step, Contest) and step.taken is None and not branched():
             size = int(state.window_size)
             opened = bool(update_open(state, "a contest's next update"))
             key = signature if step.met(size, opened) else (signature, size // accumulation)
         else:
             split = (None if (stated := plan()) is None else stated.split) if held is None else (
-                step.running.planned.split if isinstance(step, Contest) else self.splits.get(signature))
+                step.plan.planned.split if isinstance(step, Contest) else self.splits.get(signature))
             if held is None or split is not None:
                 size = int(state.window_size)
                 bound = split is not None and size != split * accumulation

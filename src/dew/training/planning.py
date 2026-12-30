@@ -115,6 +115,7 @@ from dew.training.repricing import (
     outpaced,
     staged,
 )
+from dew.training.profiling import pgle_runs
 from dew.training.rollout import rows_split
 from dew.training.stages import gathering_planned
 
@@ -2461,8 +2462,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     @property
     def timed(self) -> bool:
-        """Whether its devices run steps to time (`dew.training.contest`), none a compile-only GPU's."""
-        return not deviceless(self.mesh.devices.flat[0])
+        """Whether its devices run steps to time against each other (`dew.training.contest`): none a
+        compile-only GPU's, nor any under JAX's AutoPGLE, which guides the one plan a search admits
+        (`Planned.guided`), no challenger beside it (row 21307: it guided the plan, and a contest could take
+        the challenger it never guided for the rest of the run)."""
+        return not deviceless(self.mesh.devices.flat[0]) and not pgle_runs()
 
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""

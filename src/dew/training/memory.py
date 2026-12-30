@@ -865,18 +865,20 @@ class CodeBounded[K: Hashable, V]:
 
     def held_again(self, key: K, value: V, charge: int, holds: Callable[[V], bool]) -> None:
         """Hold `value` at `key` charged `charge`, as `hold`, only where `key` still holds what `holds` names:
-        an entry let go past the budget is not held again (a contest that settles, `dew.training.contest`)."""
+        an entry let go past the budget is not held again (a contest that settles, `dew.training.contest`).
+        No entry is made (`made`): the one held is its key's still (row 21311: each of a contest's turns
+        counted a compile its run never made)."""
         with interrupts_held(), self._lock:
-            gone = (self._holding(key, value, charge) if key in self._held and holds(self._held[key][0])
-                    else [])
+            gone = (self._holding(key, value, charge, anew=False)
+                    if key in self._held and holds(self._held[key][0]) else [])
         self._gone(gone)
 
-    def _holding(self, key: K, value: V, charge: int) -> list[K]:
-        """`hold`'s change under the lock: the keys it let go."""
+    def _holding(self, key: K, value: V, charge: int, *, anew: bool = True) -> list[K]:
+        """`hold`'s change under the lock, an entry made where `anew`: the keys it let go."""
         if key in self._held:
             self.bytes -= self._held.pop(key)[1]
         self._held[key], self.bytes = (value, charge), self.bytes + charge
-        self.made += 1
+        self.made += anew
         gone = []
         while self.bytes > self.budget and (oldest := next(iter(self._held))) != key:
             self.bytes -= self._held.pop(oldest)[1]

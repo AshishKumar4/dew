@@ -136,6 +136,8 @@ def test_a_contest_runs_the_two_in_turn_and_holds_the_faster_as_its_signatures_o
     assert ran == [("plan", "challenger")[each] for each in ORDER] == counted + more, ran
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
     assert run.compiled.values() == [(contest, "challenger")] and run.compiled.bytes == 7
+    # Each turn held its entry again, no compile made (row 21311).
+    assert run.compiled.made == 1, run.compiled.made
     assert run.launched == {"signature": "challenger"} and faked.laid == []
     _run(contest, 2, state)
     assert ran[len(ORDER):] == ["challenger"] * 2, ran
@@ -311,6 +313,59 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
         assert run.compiled.values() == [(contest, settled[0][0])]
 
 
+def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(faked):
+    """A cooldown's branch, whose updates the run discards, steps through the run's steps
+    (`contest.branching`): each runs the run's plan, untimed, the contest's turn, its timings and what it
+    ran as they were, so the run's next update is its challenger's still and the vote is the run's own
+    (row 21305: six discarded cooldown updates finished a contest's vote and switched the run's plan)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 1.0, "challenger", ran, 1, 4))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    run = _held(contest, 2)
+    state, _ = _run(contest, 1)
+    held = (contest.at, contest.ran, contest.seconds, run.compiled.values())
+    with contests.branching():
+        _run(contest, len(ORDER))
+    assert ran == ["plan"] * (1 + len(ORDER)) and settled == [], ran
+    assert (contest.at, contest.ran, contest.seconds, run.compiled.values()) == held
+    _run(contest, len(ORDER) - 1, state)
+    assert ran[1 + len(ORDER):] == [("plan", "challenger")[each] for each in ORDER[1:]], ran
+    assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_an_inspected_update_counts_for_neither_plan_and_each_is_timed_over_its_own_dispatch(faked):
+    """A run inspecting every second update (`Inspection`), each sampled: an update a sampled call ran counts
+    for neither plan, the same plan's turn next, so each plan runs a sampled update and then the update it
+    is timed over, of one dispatch, and the contest's vote reads like updates (row 21310: the fixed order
+    timed the challenger's updates sampled and the plan's not)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 1.0, "challenger", ran, 1, 4))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    _held(contest, 2)
+    state = SimpleNamespace(open=False, within=0, window_size=object())
+    for update in range(2 * len(ORDER)):
+        state, _ = contest(state, None, sampled=update % 2 == 0)
+    assert ran == [("plan", "challenger")[each] for each in ORDER for _ in range(2)], ran
+    assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_a_search_under_autopgle_holds_no_challenger_beside_the_plan_it_guides():
+    """Under JAX's AutoPGLE a search admits one plan, which it guides (`Planned.guided`): on devices that
+    run steps it times none against another (`FitSearch.timed`), holding no challenger a contest could take
+    unguided (row 21307)."""
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
+    search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
+                       lambda _: None, trainer.objective, trainer.device_mesh, xla_defaults=False,
+                       narrow=True, ns_group=None, base=None, resumed=None)
+    assert search.timed
+    enabled = jax.config.jax_enable_pgle
+    jax.config.update("jax_enable_pgle", True)
+    try:
+        assert not search.timed
+    finally:
+        jax.config.update("jax_enable_pgle", enabled)
+
+
 def test_a_contests_runs_steps_launch_its_plans_record_made_once(faked):
     """A contest held in a fit's steps (`FitRun.hold_step`) states what its plan launches as the record its
     plan's contestant made (`Contestant.launched`), none made again for the same plan, whose role callbacks
@@ -358,7 +413,8 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
     """A run whose stated steps are fewer than a contest's holds none; one that states none may. Two plans
     whose prepare takes the state placed otherwise would need it copied between them: no contest; at one
     split their steps' placements must agree too, where a split's own shapes the window alone; and where
-    the state's window is never laid out again (DiLoCo's), only plans of one split hand it on."""
+    the state's window is never laid out again (DiLoCo's), only plans of one split hand it on. Two plans
+    of one placement hand it on alike as the fitted contest's do (`test_a_save_inside_a_contest_...`)."""
     assert window(None) and window(len(ORDER)) and not window(len(ORDER) - 1)
     mesh = jax.make_mesh((2,), ("x",), devices=jax.devices()[:2])
     shaped = jax.ShapeDtypeStruct((8,), np.float32)
@@ -371,7 +427,6 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
         return SimpleNamespace(split=split, executable=compiled(P()), sampled=None, commit=None,
                                prepare=SimpleNamespace(executable=compiled(prepared)))
 
-    assert alike(plan(2, P("x")), plan(4, P("x"))) and alike(plan(2, P("x")), plan(2, P("x")))
     assert not alike(plan(2, P("x")), plan(4, P()))
     assert alike(plan(2, P("x")), plan(2, P("x")), relaid=False)
     assert not alike(plan(2, P("x")), plan(4, P("x")), relaid=False)
