@@ -1478,7 +1478,7 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
 class SumsWide(Protocol):
     """A Linear's `dot_general` with a policy of its own over its precision and its result, which states its
     sums without the policy's last rounding, what a caller that scales the sums multiplies by, and that
-    rounding apart: of rows bf16 holds (`narrow`), as the policy takes its own, or of rows it does not."""
+    rounding apart. `narrow` says whether bf16 holds the rows, which a bf16 algorithm asks."""
 
     @property
     def asked(self) -> PrecisionLike:
@@ -1489,7 +1489,7 @@ class SumsWide(Protocol):
         """The same product, returning its sums in at least fp32 as they are."""
         ...
 
-    def settled(self, sums: jax.Array, *, narrow: bool) -> jax.Array:
+    def settled(self, sums: jax.Array) -> jax.Array:
         """`unrounded`'s `sums` as the policy returns them."""
         ...
 
@@ -1510,8 +1510,7 @@ class _Fp32Result:
         del narrow
         return self
 
-    def settled(self, sums: jax.Array, *, narrow: bool) -> jax.Array:
-        del narrow
+    def settled(self, sums: jax.Array) -> jax.Array:
         return sums
 
 
@@ -2178,17 +2177,19 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
-def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike) -> jnp.dtype:
-    """The dtype a head computes in over states its source rounds to FP8 at fp32 scales: at least fp32, since
-    they are no bf16 numbers, and so neither they nor their logits round to it, in the head's own call
-    (`_HeadDotGeneral`) as in the output table every other reader of the logits contracts. The bf16 algorithm,
-    stated for the model or for the run (`asks_bf16`), asks for operands those states are not, and is refused.
-    States rounded at powers of two are bf16 numbers (`fake_quant.fp8_rows_fit_bf16`), a head's as any."""
-    if asks_bf16(precision):
+def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike, *, narrow: bool) -> Dtype | None:
+    """The dtype a head computes in over states its source rounds to FP8, in its own call (`_HeadDotGeneral`)
+    as in the output table every other reader of the logits contracts: at least fp32, neither the states nor
+    their logits rounded to bf16. The bf16 algorithm, stated for the model or for the run (`asks_bf16`), asks
+    for bf16 operands: states rounded at powers of two are such (`narrow`, `fake_quant.fp8_rows_fit_bf16`), a
+    head of them computing in `dtype` as any head asked so, and ones at fp32 scales are not, and refused."""
+    if not asks_bf16(precision):
+        return at_least_fp32(dtype)
+    if not narrow:
         raise ValueError("the head's source rounds its states to FP8 at fp32 scales, which the "
                          "BF16_BF16_F32 precision stated for the model or its run would round again: state "
                          "another, or load the source with unrounded_inputs")
-    return at_least_fp32(dtype)
+    return dtype
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2209,14 +2210,16 @@ class _HeadDotGeneral:
             lhs, rhs, preferred_element_type=at_least_fp32(lhs.dtype))
 
     def unrounded(self, *, narrow: bool) -> Callable[..., jax.Array]:
-        """The head's sums: of bf16 states, its bf16 product's where it rounds to bf16, else over states
-        its source rounds (`unrounded_head`)."""
-        if not narrow:
-            return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked))
-        return bf16_dot_general if rounds_to_bf16(self.dtype, self.asked) else self
+        """The head's sums over states its source rounds (`unrounded_head`)."""
+        held = dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked, narrow=narrow))
+        return bf16_dot_general if self._named_bf16() else held
 
-    def settled(self, sums: jax.Array, *, narrow: bool) -> jax.Array:
-        return bf16_logits(sums) if narrow and rounds_to_bf16(self.dtype, self.asked) else sums
+    def settled(self, sums: jax.Array) -> jax.Array:
+        return bf16_logits(sums) if self._named_bf16() else sums
+
+    def _named_bf16(self) -> bool:
+        """Whether a stated bf16 algorithm, no default, makes this head's product bf16's."""
+        return asks_bf16(self.asked) and rounds_to_bf16(self.dtype, self.asked)
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:

@@ -146,7 +146,7 @@ def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtyp
     if isinstance(product, SumsWide):
         fits = form.startswith("fp8") and fp8_rows_fit_bf16(form)
         return Sums(product.unrounded(narrow=fits), narrow if asks_bf16(product.asked) else dtype, wide,
-                    functools.partial(product.settled, narrow=fits))
+                    product.settled)
     if product not in (None, jax.lax.dot_general, float32_dot_general):
         raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
                          f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")
