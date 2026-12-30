@@ -189,7 +189,10 @@ def test_a_bf16_layers_forward_runs_on_rimes_launches_and_its_training_on_none()
     with generation.assumed("sm90"), generation.routes() as found:
         jax.eval_shape(loss, *operands)
         program = jax.make_jaxpr(trained)(*operands)
-    assert {route.kernel for route in found if route.choice == "gated_delta_rule"} == {"rime"}, found
+    # The forward's route Rime's; the training's the portable math's, Rime refused it its gradient.
+    routes = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in found
+              if route.choice == "gated_delta_rule"}
+    assert routes == {("rime", None), ("xla", "gradient")}, found
     launched = {each.params["name"] for each in programs.equations(program.jaxpr)
                 if each.primitive.name == "composite" and each.params["name"].startswith("rime.")}
     assert not launched, launched

@@ -47,6 +47,7 @@ from dew.nn.kernels import (
     ssd,
 )
 from dew.nn.linear import causal_conv1d
+from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.programs import equations, high_expansion, scan_counts
 from dew.nn.sharding import manual_map
 
@@ -1166,6 +1167,28 @@ def test_the_rime_ssd_scan_holds_its_orders():
 
     assert_drawn_contract(_rime_ssd, draw, 1.0, "the rime ssd scan", truth_fn=plain_ssd,
                           plain_fn=plain_ssd, taking=("primal", "vjp"), seeds=SIZED_SEEDS)
+
+
+@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
+def test_the_automatic_ssd_scan_holds_its_orders(taken):
+    """Every order of Mamba-2's SSD in fp32 as its layer reaches it at an H100's facts (`mamba2.chunk_ssd`,
+    the scan's selector choosing; its composites' decompositions off a GPU): its primal on the kernel the
+    selector takes, every derivative on the binding's (`recurrence_chunk._per_product`, which trains the
+    scan off Rime's linear rule until its launches give each step's decay gradient its own, ledger 21335),
+    the skip added after, against the token recurrence."""
+    def draw(seed, scale):
+        return ssd_draw(2674 + 4096 * seed, scale, heads=1)
+
+    assert_drawn_contract(_automatic_ssd, draw, 1.0, "the automatic ssd scan", truth_fn=plain_ssd,
+                          plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
+
+
+def _automatic_ssd(*operands):
+    """`mamba2.chunk_ssd` on the scan's selector's route at an H100's facts, unjitted as the Rime delta rule's
+    arms are (`_rime_delta_arms`): a derivative traces it through its Python, its launches selected within
+    the target it assumes."""
+    with generation.assumed("sm90" if INTERPRETED else None):
+        return chunk_ssd(*operands, chunk_size=64)
 
 
 def _rime_ssd(x, dt, A, B, C, D, state=None):
