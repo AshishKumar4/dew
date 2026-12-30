@@ -9,6 +9,7 @@ rows: a block's sums apart would write an output for each 128 channels."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable
@@ -183,13 +184,15 @@ class Fp8Rows(NamedTuple):
     scales: jax.Array
 
 
-def fp8_row_codes(x: jax.Array, form: str) -> Fp8Rows:
+def fp8_row_codes(x: jax.Array, form: str, *, agreed: Callable | None = None) -> Fp8Rows:
     """`x` `[rows, depth]` rounded to `form`, a format of FP8 rows (`fake_quant.FP8_ROWS`), as its codes and
-    each 128-deep step's scale, its block's."""
+    each 128-deep step's scale, its block's: of the magnitudes `agreed` makes of the steps' own where given
+    (`fake_quant.fp8_scaled_blocks`)."""
     depth = x.shape[-1]
     steps = -(-depth // SCALE_DEPTH)
     block, power = fp8_row_blocks(form, steps * SCALE_DEPTH)
-    codes, scales = fp8_rows(_to_steps(x), block, power_of_two=power)
+    block = block if agreed is None else SCALE_DEPTH
+    codes, scales = fp8_rows(_to_steps(x), block, power_of_two=power, agreed=agreed)
     each = jnp.repeat(scales, block // SCALE_DEPTH, axis=-1)[:, :steps]
     return Fp8Rows(codes.astype(jnp.float8_e4m3fn), each.astype(jnp.float32).T)
 
@@ -215,11 +218,51 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
     return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, jnp.dtype(out_dtype or x.dtype))
 
 
-def fp8_share_block(form: str, depth: int) -> int:
-    """The inputs a device's share of a bank `depth` deep must hold whole: a step of the product's and a block
-    of rows rounded to `form`, each under a scale."""
-    block, _ = fp8_row_blocks(form, depth)
-    return math.lcm(SCALE_DEPTH, block)
+def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tuple[str, ...]
+              ) -> tuple[jax.Array, Fp8Rows, Fp8Bank]:
+    """The rows, their codes in `form` and the bank as `fp8_bank_product` takes them on a device whose map
+    splits the inputs over `axes`: `x` `[rows, share]` and `bank` its share of the codes, under its share of
+    the scales or, of a split that cuts a 128-deep step (`Shares.cut`), all of them. Such a share is laid
+    where it lies in the whole steps it spans, zeros beside it, which add nothing to the device's sums. A
+    block of the rows several devices hold takes its scale from its largest magnitude over all of them."""
+    share, size = x.shape[-1], math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in axes)
+    every = -(-share * size // SCALE_DEPTH)
+    block, _ = fp8_row_blocks(form, every * SCALE_DEPTH)
+    if share * size == share or share % block == 0:
+        return x, fp8_row_codes(x.astype(compute), form), bank
+    start = jax.lax.axis_index(axes) * share
+    first, steps = start // SCALE_DEPTH, share // SCALE_DEPTH
+    if share % SCALE_DEPTH:
+        # Shares start a multiple of `apart` into a step.
+        apart = math.gcd(share, SCALE_DEPTH)
+        steps = -(-(share + SCALE_DEPTH - apart) // SCALE_DEPTH)
+
+        def laid(plane: jax.Array) -> jax.Array:
+            held = jnp.zeros((*plane.shape[:-1], steps * SCALE_DEPTH), plane.dtype)
+            return jax.lax.dynamic_update_slice_in_dim(held, plane, start % SCALE_DEPTH, axis=-1)
+
+        x, bank = laid(x), dataclasses.replace(
+            bank, codes=laid(bank.codes), scales=_steps_from(bank.scales, first, steps, axis=-2))
+
+    def agreed(peaks: jax.Array) -> jax.Array:
+        # Every step's largest magnitude over the devices, then each block's over its steps.
+        held = jnp.zeros((*peaks.shape[:-2], every + steps), peaks.dtype)
+        held = jax.lax.dynamic_update_slice_in_dim(held, peaks[..., 0], first, axis=-1)
+        held = jax.lax.pmax(held[..., :every], axes)
+        if (spanned := block // SCALE_DEPTH) > 1:
+            of = jnp.pad(held, [(0, 0)] * (held.ndim - 1) + [(0, -every % spanned)])
+            largest = jnp.max(of.reshape(*of.shape[:-1], -1, spanned), axis=-1)
+            held = jnp.repeat(largest, spanned, axis=-1)[..., :every]
+        return _steps_from(held, first, steps, axis=-1)[..., None]
+
+    return x, fp8_row_codes(jax.lax.stop_gradient(x).astype(compute), form, agreed=agreed), bank
+
+
+def _steps_from(plane: jax.Array, first: jax.Array, steps: int, *, axis: int) -> jax.Array:
+    """`steps` of `plane`'s along `axis` from the step `first` on, zeros past its last."""
+    past = [(0, 0)] * plane.ndim
+    past[axis] = (0, steps)
+    return jax.lax.dynamic_slice_in_dim(jnp.pad(plane, past), first, steps, axis=axis)
 
 
 def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str | None, ...] | None, *,
@@ -229,8 +272,7 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
     each device multiplies the rows it holds by its share of the matrix, their fp32 sums added over a split
     depth before their one rounding, as the parts of the rows' gradient are over a split width. An axis that
     splits the depth and the rows both hands each device every row's share of the depth and scatters their
-    sums back to the rows it held. Where a split cuts a block (`expert_shares.block_shares`), the product is
-    its selector's over the whole."""
+    sums back to the rows it held. A split may cut a block (`fp8_share`)."""
     from dew.mesh import mesh_axes, spec_axes, spec_partitions
     from dew.nn.expert_shares import block_shares, summed_shares
     from dew.nn.precision import widened
@@ -239,16 +281,15 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
     compute = x.dtype
     bank = jax.tree.map(lambda plane: jnp.asarray(plane)[None], matrix)
 
-    def product(x: jax.Array, bank: Fp8Bank, out_dtype: Dtype) -> jax.Array:
-        rows = RoundedRows(x.reshape(-1, x.shape[-1]), form, compute)
-        out = fp8_bank_product(rows.x, rows.codes, bank, jnp.full((1,), len(rows.x), jnp.int32),
-                               out_dtype=out_dtype)
+    def product(x: jax.Array, bank: Fp8Bank, over: tuple[str, ...], out_dtype: Dtype) -> jax.Array:
+        rows, codes, bank = fp8_share(x.reshape(-1, x.shape[-1]), form, compute, bank, over)
+        out = fp8_bank_product(rows, codes, bank, jnp.full((1,), len(rows), jnp.int32), out_dtype=out_dtype)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
-    shares = block_shares(bank, (None, *(axes or (None, None))), fp8_share_block(form, x.shape[-1]))
+    shares = block_shares(bank, (None, *(axes or (None, None))), SCALE_DEPTH)
     if shares is None:
-        return product(x, bank, out_dtype)
-    depth, width = shares
+        return product(x, bank, (), out_dtype)
+    depth, width, _ = shares
     held = [mesh_axes(part) for part in spec_partitions(rows_on_mesh(x), x.ndim - 1)]
     # Each dimension's axes that split nothing of the matrix, and those its partial sums scatter over.
     apart = [tuple(axis for axis in over if axis not in depth + width) for over in held]
@@ -256,8 +297,8 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
 
     def shared(x: jax.Array, bank: Fp8Bank) -> jax.Array:
         if not depth:
-            return product(x, bank, out_dtype)
-        sums = product(x, bank, at_least_fp32(compute))
+            return product(x, bank, (), out_dtype)
+        sums = product(x, bank, depth, at_least_fp32(compute))
         for dimension, over in enumerate(scattered):
             if over:
                 sums = jax.lax.psum_scatter(sums, over, scatter_dimension=dimension, tiled=True)

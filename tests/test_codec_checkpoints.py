@@ -900,6 +900,39 @@ def _direct_shapes(source, wide):
             lambda x: (x.shape, x.dtype), live.variables)
 
 
+@pytest.mark.parametrize("chunks", [None, 4], ids=["whole", "interleaved"])
+def test_a_fused_fp8_weight_gives_each_linear_its_own_columns(chunks):
+    """A weight stored fused along its outputs gives each of its Linears the columns of codes the dense load
+    restores of its values, its members side by side or interleaved. A load of shapes alone does so at an
+    extent no host holds, as it forms nothing of the weight's."""
+    from dew.interop.quantized_loads import with_banks
+    from dew.interop.streaming import WeightLayout
+    from dew.interop.unread import Unread
+    from dew.nn.kernels.formats import Fp8Bank
+    from dew.quantization import QUANTIZATION
+
+    def bound(bank, depth, widths):
+        names = [f"proj_{at}" for at in range(len(widths))]
+        layout = WeightLayout("fused.weight", tuple(("params", name, "kernel") for name in names),
+                              (sum(widths), depth), transpose=(1, 0), concatenate=-1, chunks=chunks)
+        leaves = {name: {"kernel": Unread((depth, width), np.float32)}
+                  for name, width in zip(names, widths, strict=True)}
+        held = with_banks({"params": leaves}, (layout,), {"fused.weight": bank})[QUANTIZATION]
+        return layout, [held[name]["kernel"] for name in names]
+
+    rng, widths = np.random.default_rng(0xF5ED), (64, 32, 96)
+    bank = Fp8Bank(rng.integers(-8, 9, (192, 256)).astype(jnp.float8_e4m3fn),
+                   rng.uniform(1, 2, (2, 192)).astype(np.float32))
+    layout, members = bound(bank, 256, widths)
+    restored = layout.restored(np.asarray(bank.decoded()).T, [(256, width) for width in widths])
+    for member, kernel in zip(members, restored, strict=True):
+        np.testing.assert_array_equal(member.decoded(), kernel)
+    shape, extent = jax.ShapeDtypeStruct, 1 << 20
+    unread = Fp8Bank(shape((extent, extent), jnp.float8_e4m3fn), shape((extent // 128, extent), jnp.float32))
+    _, members = bound(unread, extent, (extent // 2, extent // 2))
+    assert [member.shape for member in members] == [(extent, extent // 2)] * 2
+
+
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():
     """A source of FP8 blocks of 32 inputs under powers of two: each layer's routed experts, served packed,
     are one `MxFp8Bank` whose planes are the stored codes and the scales' exponent bytes, stored raw, E8M0 or

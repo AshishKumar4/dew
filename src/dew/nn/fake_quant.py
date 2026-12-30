@@ -12,6 +12,7 @@ bit against the arithmetic (row 14171).
 """
 
 import re
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -145,9 +146,12 @@ def _channel_blocks(x, block: int):
     return x.reshape(*x.shape[:-1], x.shape[-1] // block, block)
 
 
-def fp8_scaled_blocks(x, block: int, *, power_of_two: bool = True, floor: float = AMAX_FLOOR):
+def fp8_scaled_blocks(x, block: int, *, power_of_two: bool = True, floor: float = AMAX_FLOOR,
+                      agreed: Callable | None = None):
     """`x` in fp32 blocks of `block` channels and each block's scale (`fp8_block_scale`), resolving any
-    Explicit `unreduced` partial sums before computing block scales (row 18766)."""
+    Explicit `unreduced` partial sums before computing block scales (row 18766). `agreed`, where given, makes
+    of these blocks' largest magnitudes `[..., blocks, 1]` those their scales are formed of (a block other
+    devices hold channels of, `coded_rows.fp8_share`)."""
     from dew.nn.sharding import sums_taken
 
     x = sums_taken(x)
@@ -156,6 +160,7 @@ def fp8_scaled_blocks(x, block: int, *, power_of_two: bool = True, floor: float 
 
     def scales(local):
         peak = largest_magnitude(local, -1, keepdims=True)
+        peak = peak if agreed is None else agreed(peak)
         return fp8_block_scale(peak.astype(wide), power_of_two=power_of_two, floor=floor)
 
     return blocks.astype(wide), bitwise(scales, blocks)
@@ -261,7 +266,8 @@ def fp8_rows_fit_bf16(form: str) -> bool:
     return power
 
 
-def fp8_rows(x, block: int, *, power_of_two: bool, floor: float = AMAX_FLOOR):
+def fp8_rows(x, block: int, *, power_of_two: bool, floor: float = AMAX_FLOOR,
+             agreed: Callable | None = None):
     """`x` `[..., depth]` rounded to E4M3 at a scale for each `block` channels, a row's last block the
     channels left: its codes' values `[..., depth]` and the scales `[..., blocks]`, in at least fp32, whose
     products are the rounded values: the inputs an FP8 release rounds as its model runs (DeepSeek's
@@ -270,7 +276,7 @@ def fp8_rows(x, block: int, *, power_of_two: bool, floor: float = AMAX_FLOOR):
     depth = x.shape[-1]
     short = -depth % block
     whole = jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, short)]) if short else x
-    blocks, scales = fp8_scaled_blocks(whole, block, power_of_two=power_of_two, floor=floor)
+    blocks, scales = fp8_scaled_blocks(whole, block, power_of_two=power_of_two, floor=floor, agreed=agreed)
     return fp8_codes(blocks / scales).reshape(whole.shape)[..., :depth], scales[..., 0]
 
 
