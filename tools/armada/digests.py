@@ -66,8 +66,8 @@ def code_digest(data: bytes, name: str) -> bytes:
     """The hash of Python text `data` (file `name`'s, at any commit) as code: its syntax tree, with no
     comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
     (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
-    compile."""
-    return digested(data, name).code
+    compile. Of a text digested already (`DIGESTS`), what that came to."""
+    return (DIGESTS.get(hashlib.sha256(data).digest()) or digested(data, name)).code
 
 
 SHARED_DISTRIBUTIONS = re.compile(r"pytest|pytest-.+|pluggy|jax|jaxlib|jax-.+|libtpu.*|nvidia-.+")
