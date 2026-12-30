@@ -278,7 +278,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
 
 class Stop(NamedTuple):
-    """Where a check-1 site's judge last stopped (`stopped_sites`): the latest `look` of its judgements
+    """Where a check-1 site's judge last passed (`stopped_sites`): the latest look of its judgements
     (`STOPPED`), and each of its test's cells' by its parameter id (`CELL_STOPS`), none where it judged
     one."""
 
@@ -288,11 +288,14 @@ class Stop(NamedTuple):
 
 def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], Stop]:
     """The check-1 sites of `sites` (each its file and test) by the look their judge's last run on a class the
-    tasks run on (`pinned_classes`) stopped at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
+    tasks run on (`pinned_classes`) passed at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
     classes', which the plan's first wave then draws to (`costs.waves_of`, `site_entries`): read with the
     plan's read token from each class's last-run record (`record_key`, whatever inputs it ran on and whatever
-    its key), apart from reuse, which it never grants. A site no class's record names a stop of, a record or
-    field missing, or a Worker that did not answer, draws its first look first."""
+    its key), apart from reuse, which it never grants. A red judge's stop says nothing of where its site
+    passes once mended (2026-12-30: three sites red at their last look were drawn whole in each train after,
+    106,000 of one's 138,000 CPU-seconds of draws, where 128 to 1,280 of 2,880 units decided them). A site no
+    class's record names a passing stop of, a record or field missing, or a Worker that did not answer, draws
+    its first look first."""
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
     if not sites or not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
         return {}
@@ -301,8 +304,8 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
         return isinstance(value, int) and not isinstance(value, bool)
 
     def stop(site: tuple[str, str]) -> Stop:
-        rows = [(ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
-                or {} for each in held]
+        found = [ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) for each in held]
+        rows = [record["row"] for record in found if record is not None and record["row"]["exitCode"] == 0]
         cells: dict[str, int] = {}
         for row in rows:
             for cell, look in (row.get(ci.CELL_STOPS) or {}).items():
@@ -610,8 +613,9 @@ def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = No
 
 
 STOPPED = "check1_stop"
-"""A check-1 site judge's row's word for the look its judgement stopped at, the latest of its references'
-(`stopped`), which the next plan's first wave draws to (`stopped_sites`)."""
+"""A check-1 site judge's row's word for the look its judgement stopped at, the latest of its references',
+in the plan's units, its weighed check's past its unweighted one's (`stopped`), which the next plan's first
+wave draws to where it passed (`stopped_sites`)."""
 
 CELL_STOPS = "check1_cell_stops"
 """A check-1 site judge's row's word for the look each cell of its test stopped at, by the cell's parameter
@@ -713,8 +717,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     names no row: armada reads one whose map tasks did not all pass red under its task's name, naming them,
     which a named row would leave not graded. A check-1 site's tasks past its first wave are later, each
     wave's (`costs.waves_of`, its `later` the wave) run only where its judge asks for it past the waves
-    before, its weighed check's with its last; its first wave draws to its first look, or to the look its
-    judge last stopped at (`stops`, `stopped_sites`): its judge judges each look over that look's seeds alone
+    before, its weighed check's after them all; its first wave draws to its first look, or to the look its
+    judge last passed at (`stops`, `stopped_sites`): its judge judges each look over that look's seeds alone
     (`parity.staged_site`), so its verdict is the one it reaches asking, and it asks for nothing its pool
     holds. Where its judge stopped its test's cells at looks apart (`CELL_STOPS`), the site draws whole to
     their lowest, and each cell stopped past it draws each later wave its look reaches in the first wave, by

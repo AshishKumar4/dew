@@ -2,6 +2,7 @@
 seeds sharded across map tasks that record their draws and one judge that pools them, on small test files
 written here, each task run as armada starts it."""
 
+import dataclasses
 import json
 import os
 import re
@@ -259,6 +260,17 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
                          looks=looks(512))
     assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
+    # A weighed check's units by its own looks, after the last of the site's.
+    weighed = dataclasses.replace(mark, weighed=staged_units(128), weighed_per_task=320, weighed_timed=128,
+                                  weighed_looks=looks(128))
+    past = [(640, 704), (704, 768), (768, 896), (896, 1280)]
+    assert ci.costs.waves_of(weighed) == [*ci.costs.waves_of(mark), *past[:2], (768, 1280)]
+    assert ci.costs.waves_of(weighed, 640)[1:] == ci.costs.waves_of(weighed)[4:]
+    assert ci.costs.waves_of(weighed, 704) == [(0, 704), *past[1:]]
+    assert ci.costs.draws_of(weighed)[-3:] == [(704, 768), (768, 1088), (1088, 1280)]
+    assert ci.costs.cut_draws(weighed, {False: None, True: None}, 30.0, stop=704)[-5:] == [
+        (640, 704), (704, 768), (768, 896), (896, 1216), (1216, 1280)]
+    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1216)] == [0, 0, 1, 3]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]
     assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),
@@ -1277,8 +1289,9 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
     """Check 1 as armada runs it with the test cache on: a judge over its first stage passes where it decides
     (`check1_stop` its first look), and where it finds something asks for the later draws (`ask_later`, seeds
     16 to 80) and is red asking (armada's `more`); the judge over every seed fails as one that drew them all.
-    The next plan of its changed file draws the asked site's later draws in its first wave (`stopped_sites`),
-    whose judge asks nothing and judges alike; a site its first look decided keeps its later ones later. Each
+    The next plan of its changed file draws the later draws of a site that passed over them in its first wave
+    (`stopped_sites`), whose judge asks nothing and judges alike; a site its first look decided, or one red at
+    its last, keeps its later ones later. Each
     site run inline, under a supervisor whose environment names draws, records, a pool, an ask and a stages
     log (`running.site_child`), judges as pooled: on par passes, halved fails (GateFailure), and a product
     about PARITY spread by draw is undecided (Inconclusive)."""
@@ -1309,6 +1322,9 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
         1, None, staged_units(16), "GateFailure")
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
+    again = planned(ci)
+    assert waves(again, "test_on_par") == waves(again, "test_halved") == [False, True]
+    passed(cache_worker, ci.STOPPED, staged_units(16))
     again = planned(ci)
     assert waves(again, "test_on_par") == [False, True] and not any(waves(again, "test_halved"))
     eager = pool(again, "test_halved", maps(again, "test_halved"), "again")
@@ -1364,6 +1380,7 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     whole = judged([entries[each] for each in entries[judge]["after"]], entries, "first")
     assert (whole["exitCode"], whole.get(ci.STOPPED), whole.get(ci.CELL_STOPS)) == (
         1, staged_units(16), {"par": 16, SLOW: staged_units(16)})
+    passed(cache_worker, ci.CELL_STOPS, {"par": 16, SLOW: staged_units(16)})
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
@@ -1379,11 +1396,21 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     assert alone and {(record["cell"], f"[{SLOW}]" in record["site"]) for record in alone} == {(SLOW, True)}
     monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-2"))
     assert {record["task_start"] for record in ci.run_keys.site_records("3.12", name, "test_cells")} == {0}
+    passed(cache_worker, ci.CELL_STOPS, {"par": 16, SLOW: staged_units(16)})
     source.write_text(source.read_text().replace(f'ids=["par", "{SLOW}"]', 'ids=["par", "matmul+half.2"]'))
     renamed = planned(ci)
     [stale, *_] = [renamed[each] for each in renamed[judge]["after"] if f"[{SLOW}]" in renamed[each]["split"]]
     assert entry_task(ci, monkeypatch, stale, out, artifacts=tmp_path / ".verdict/stale") == 0
     assert not list((tmp_path / ".verdict/stale").rglob("*.pkl"))
+
+
+def passed(cache_worker, word: str, stop: object) -> None:
+    """The records of the red judge whose row says it stopped at `stop` (`word`), as had it passed there."""
+    _, stored, _ = cache_worker
+    for at, body in stored.items():
+        found = json.loads(body)
+        if isinstance(found, dict) and (row := found.get("row") or {}).get(word) == stop:
+            stored[at] = json.dumps({**found, "row": {**row, "exitCode": 0}}).encode()
 
 
 def cached_checkout(ci, tmp_path: Path, monkeypatch, cache_worker, site: str) -> Path:
@@ -1617,6 +1644,14 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
         [name, "src/draws.py", "src/later.py", "src/halved.py", "src/retried.py"])
     first = drawn / f"{cell}.inputs.json"
     first.write_text("null")
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+    # Drawn on another host, which says what it found of its inputs beside their code: here as there, or
+    # no key's.
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(drawn))
+    ci.run_keys.drawn_inputs("3.12", ci.row("3.12", name, f"test_cells[{SLOW}].draws-16-80"),
+                             ["src/halved.py", "probe:absent"], ci.run_keys.Reading())
+    assert "probe:absent" in ci.run_keys.site_inputs("3.12", judge, [name])
+    (tmp_path / "absent").write_text("")
     assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
     first.unlink()
     assert ci.run_keys.site_inputs("3.12", judge, [name]) is None

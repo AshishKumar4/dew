@@ -456,11 +456,13 @@ def marked_sites(name: str, text: str) -> "dict[str, Mark]":
     (`PARITY_STAGES`)."""
     stages = loaded(PARITY_STAGES)
     return {site: costs.Mark(stages.staged_units(declared) if check1 else declared, counts["per_task"],
-                       line, declared, stages.staged_units(counts.get("conditioning", 0)),
+                       line, declared, stages.staged_units(weighed),
                        counts.get("conditioning_per_task", 0), check1,
-                       stages.looks(declared) if check1 else ())
+                       stages.looks(declared) if check1 else (), weighed,
+                       stages.looks(weighed) if weighed else ())
             for site, (kind, counts, line) in session.declared_marks(name, text).items()
-            for declared, check1 in [(counts[invocation.SHARDS[kind]], kind == "check1_shards")]}
+            for declared, check1, weighed in [(counts[invocation.SHARDS[kind]], kind == "check1_shards",
+                                               counts.get("conditioning", 0))]}
 
 
 def site_task(python: str, name: str, test: str, span: tuple[int, int] | None = None) -> str:
@@ -512,9 +514,11 @@ def looked_entry(path: str, looked: str) -> bool:
             or (parent == looked and entry.partition(".")[0] == "__init__"))
 
 
-def drawn_inputs(python: str, row_name: str, depends: list[str] | None) -> None:
+def drawn_inputs(python: str, row_name: str, depends: list[str] | None, reading: Reading | None = None
+                 ) -> None:
     """Keep what check-1 map task `row_name` ran on (`depends`, None where that is not known) among its
-    artifacts, for its judge (`site_inputs`)."""
+    artifacts, for its judge (`site_inputs`); where another host drew for the judge's (`left_ran`), beside
+    what that host's `reading` finds of the inputs that are no code (`beside`)."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     assert site is not None and site["start"] is not None, row_name
@@ -524,7 +528,19 @@ def drawn_inputs(python: str, row_name: str, depends: list[str] | None) -> None:
             else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
     kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
     kept.parent.mkdir(parents=True, exist_ok=True)
-    kept.write_text(json.dumps(depends))
+    kept.write_text(json.dumps(depends if depends is None or reading is None else
+                               {"depends": depends, **beside(name, depends, reading)}))
+
+
+def drew_on(name: str, kept: Path, reading: Reading) -> list[str] | None:
+    """What a map task of test file `name` ran on, as it `kept` it (`drawn_inputs`): None where that is not
+    known, or where it ran on another host whose inputs beside its code are not those `reading` finds, which
+    no key of this one's would tell."""
+    found = json.loads(kept.read_text())
+    if not isinstance(found, dict):
+        return found
+    here = beside(name, found["depends"], reading)
+    return found["depends"] if all(found[kind] == here[kind] for kind in here) else None
 
 
 def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
@@ -545,17 +561,18 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     # made of its units (`cut_draws`).
     task, suffix = site_task(python, name, test), ".inputs.json"
     attempts: dict[tuple[Path, str, tuple[int, ...]], list[str] | None] = {}
+    reading = Reading()
     for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{task}-*{suffix}"):
         drawn = path.name[len(task) + 1:-len(suffix)]
         cell, _, span = drawn.removeprefix("cell-").partition("-draws-") if drawn.startswith("cell-") else (
             "", "", drawn.removeprefix("draws-"))
-        attempts[path.parent, cell, tuple(int(end) for end in span.split("-"))] = json.loads(path.read_text())
+        attempts[path.parent, cell, tuple(int(end) for end in span.split("-"))] = drew_on(name, path, reading)
     mark = sites(name).get(test)
     # A judge's waves past its first ran only where it asked for them (`site_entries`), each whole: one that
-    # judged without some judged over the waves before alone, its units drawn end to end from 0 to a look,
-    # or to its last unit, its weighed check's among them. A map task missing from those is not known.
+    # judged without some judged over the waves before alone, its units drawn end to end from 0 to a look
+    # of either of its checks. A map task missing from those is not known.
     spans = sorted({span for _, cell, span in attempts if not cell})
-    ends = {*(look for look in mark.looks if look < mark.units), mark.units + mark.weighed} if mark else set()
+    ends = mark.ends if mark else ()
     if (depends is None or not spans or not drawn_whole(spans, 0, spans[-1][1]) or spans[-1][1] not in ends
             or any(paths is None for paths in attempts.values())):
         return None
@@ -856,7 +873,9 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
     the cache's token records it (`keep`): each input its key would name, what this host finds of those no
     other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
     than that task's is no plan's to reuse: with every input's own, a train's 571 rows came to 65 MB. Its
-    peak is left out, as it is the runner's whole, other tasks' beside it."""
+    peak is left out, as it is the runner's whole, other tasks' beside it. A check-1 site's map task leaves
+    its judge the same (`drawn_inputs`): a verdict over draws that said nothing of what they read was kept
+    by no key, and its site drawn again in every train (93 of 212 sites' records, 2026-12-30)."""
     executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         read = {read for ran in executed.values() for read in ran["depends"] or ()}
@@ -865,21 +884,32 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
     for row_ in (each for each in rows if each["exitCode"] == 0):
         file = grading.owning(parsed_row(row_["name"])[1])
         run = run_of(python, row_, row_["name"], executed, opened, changed)
+        site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
+        if site is not None and site["start"] is not None:
+            drawn_inputs(python, row_["name"], run.ran["depends"], reading)
+            continue
         if run.ran["depends"] is None:
             continue
-        stated = {path: reading.part(path).hex() for path in run.ran["depends"] if path.startswith(HOSTS)}
         into.mkdir(parents=True, exist_ok=True)
         part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
         part.write_text(json.dumps(
             {"python": python, "common": common, "class": device_class(), "ran": run.ran,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
-             "stated": stated, "beside": beside_code(file, run.ran["depends"], stated, reading)}))
+             **beside(file, run.ran["depends"], reading)}))
         part.replace(part.with_suffix(".json"))
 
 
 HOSTS = ("limit:", followed.LINKER_CACHE, followed.PROBED)
 """The inputs whose answer is the host's own, whatever the commit and its locks: its limits, the libraries it
 links, and what stood where a run probed."""
+
+
+def beside(file: str, depends: list[str], reading: Reading) -> dict[str, dict[str, str]]:
+    """What `reading` finds of the inputs of test file `file`'s run, which executed or read `depends`, that
+    are no code of its commit's: `stated`, each that is its host's own (`HOSTS`), and `beside`, a digest of
+    each kind of the rest (`beside_code`)."""
+    stated = {path: reading.part(path).hex() for path in depends if path.startswith(HOSTS)}
+    return {"stated": stated, "beside": beside_code(file, depends, stated, reading)}
 
 
 def beside_code(file: str, depends: list[str], stated: Container[str], reading: Reading) -> dict[str, str]:

@@ -297,23 +297,27 @@ def later_file() -> Path:
 
 def stopped(site: re.Match | None) -> dict[str, object]:
     """A check-1 site judge's row's `STOPPED`: the look its judgements stopped at, the latest of those it
-    completed (its stages log, STAGES, each judgement's `look`), which the row's record keeps (`record`) and
-    the next plan's first wave draws to (`stopped_sites`); and where they judged two cells of its test or more
-    (each judgement's `site`, its test's node id, `test[id]`), each cell's latest (`CELL_STOPS`), which that
-    plan draws each to (`site_entries`). Nothing where it completed none (it asked, LATER) or for any other
-    row."""
+    completed (its stages log, STAGES: the units of the plan's that each had `drawn`, else its `look`), which
+    the row's record keeps (`record`) and the next plan's first wave draws to where it passed
+    (`stopped_sites`); and where they judged two cells of its test or more (each judgement's `site`, its
+    test's node id, `test[id]`), each cell's latest (`CELL_STOPS`), which that plan draws each to
+    (`site_entries`). Nothing where it completed none (it asked, LATER) or for any other row."""
     if not site or site["start"] is not None or site["inline"] or not ci.stages_file().is_file():
         return {}
     entries = [entry for line in ci.stages_file().read_text().splitlines() if line.strip()
                for entry in [json.loads(line)] if isinstance(entry.get("look"), int)]
     if not entries:
         return {}
+
+    def reached(entry: dict) -> int:
+        return entry.get("drawn") or entry["look"]
+
     cells: dict[str, int] = {}
     for entry in entries:
         _, bracket, cell = entry.get("site", "").partition("[")
         if bracket and cell.endswith("]"):
-            cells[cell[:-1]] = max(cells.get(cell[:-1], 0), entry["look"])
-    return {ci.STOPPED: max(entry["look"] for entry in entries),
+            cells[cell[:-1]] = max(cells.get(cell[:-1], 0), reached(entry))
+    return {ci.STOPPED: max(map(reached, entries)),
             **({ci.CELL_STOPS: cells} if len(cells) > 1 else {})}
 
 
