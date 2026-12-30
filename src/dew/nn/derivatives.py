@@ -50,9 +50,10 @@ from jax.core import ShapedArray, Tracer, eval_context
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
 
-from dew import _cache, _facts, _records
+from dew import _cache, _records
 from dew._facts import Held
 from dew.nn import programs, widening
+from dew.nn.qwix_rules import held_rules, interception_token, qwix_entry
 from dew.nn.derivative_kinds import (
     Algebra,
     KernelGlue,
@@ -978,8 +979,6 @@ class _Calling:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        from dew.nn.qwix_rules import held_rules
-
         # Qwix's rules at the call, for the parts of its rule JAX traces past it (`_cache.QWIX_RULES`).
         with _cache.QWIX_RULES(held_rules()):
             context = _Context(_cache.captured())
@@ -1024,8 +1023,6 @@ class _InContext:
     suspended: bool = False
 
     def __call__(self, context: _Context, *args):
-        from dew.nn.qwix_rules import interception_token
-
         function = _cache.unintercepted(self.function) if self.suspended else self.function
         if _CALLING.get() is context:
             # Traced within its call: in the context the call stands in, Qwix's rules read where they are.
@@ -1193,15 +1190,15 @@ class Recorded(NamedTuple):
 def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     """`make()`, a trace of Dew's, and what it reported (`Recorded`): the record-and-replay of a held marked
     span's reports (`_traced_span`), held through `_cache.holding`. It begins as every program's trace does
-    (`_facts.entered`, as `kernels.options._read_by`'s): where Qwix's dispatch intercepts a product of it no
-    fact of Dew's reads (a raw `jax.lax.dot_general`), the program holds under the providers and module it
-    began in (`dew.nn.qwix_rules.qwix_entry`), never taken by a sibling their rules dispatch otherwise."""
+    (`qwix_rules.qwix_entry`, as `kernels.options._read_by`'s): where Qwix's dispatch intercepts a product of
+    it no fact of Dew's reads (a raw `jax.lax.dot_general`), the program holds under the providers and module
+    it began in, never taken by a sibling their rules dispatch otherwise."""
     # Imported where used: the kernels' selectors import this module.
     from dew.nn.kernels import generation
     from dew.nn.kernels.tuning import seen as launched
 
     with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
-        _facts.entered()
+        qwix_entry()
         made = make()
     return made, Recorded(tuple(routes), seen, tuple(collected))
 

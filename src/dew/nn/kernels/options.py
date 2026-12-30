@@ -50,6 +50,7 @@ from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
 from dew.nn.programs import pruned, returning, traced_as
+from dew.nn.qwix_rules import qwix_entry
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, made, measured, spanned, spanning, tracing
 
@@ -2356,7 +2357,7 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
     with _records.scoped(_RAN, ran), _facts.recording() as reads:
-        _facts.entered()
+        qwix_entry()
         returned = call()
     return returned, reads if ran else None
 

@@ -301,8 +301,8 @@ def _raw_weight() -> jax.Array:
 def test_a_held_span_whose_raw_product_qwix_intercepts_holds_a_program_for_each_sibling(traces):
     """One marked span over a raw `jax.lax.dot_general` (no rule read of Dew's: Qwix's dispatch intercepts the
     product itself), called from two siblings of one shape a Qwix model's rule tells apart, the chosen one
-    first: its program begins where each sibling calls it, as every program's does (`dew._facts.entered`: the
-    providers and module it began at, `dew.nn.qwix_rules.qwix_entry`), so the plain sibling computes the whole
+    first: its program begins where each sibling calls it, as every program's does (the providers and module
+    it began at, `dew.nn.qwix_rules.qwix_entry`), so the plain sibling computes the whole
     product, never the chosen one's quantized one, and the whole is taken again with no trace."""
     qwix = pytest.importorskip("qwix")
     from dew.nn import derivatives

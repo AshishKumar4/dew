@@ -165,24 +165,6 @@ def reusable(reads: Facts) -> bool:
     return UNREUSED not in copied(reads)
 
 
-_ENTRY: list[Callable[[], Hashable]] = []
-"""The facts each program's trace reads where it begins (`entry_fact`, `entered`)."""
-
-
-def entry_fact[Answer](reader: Callable[[], Answer]) -> Callable[[], Answer]:
-    """Declare `reader`, a declared fact of no question (`traced_fact`, `scoped_fact`), one each program's
-    trace reads where it begins (`entered`): what its program holds on, though reads within it are another
-    scope's (a child module's, a provider's) and never reach its recording."""
-    _ENTRY.append(reader)
-    return reader
-
-
-def entered() -> None:
-    """Read each entry fact (`entry_fact`) where a program's trace begins (`dew.nn.kernels.options`)."""
-    for reader in _ENTRY:
-        reader()
-
-
 def _reaching(scope: Scope | None) -> tuple[_Open, ...]:
     """The open recordings a fact of `scope` read now reaches: every one for an unscoped fact, a scoped one's
     those opened within the scope it answers in now (its token as they opened as now), so an answer a
