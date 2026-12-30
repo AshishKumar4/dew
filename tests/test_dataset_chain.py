@@ -520,23 +520,34 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
             assert len(list(itertools.islice(stream, 9))) == 9
 
 
-@pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields"])
+@pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
+                                  "two_fields_carried", "overwritten", "overwritten_validity"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
     pack renamed to `text` with one packed along it, whose rows' work that main read along `text`; a join of
     layouts renamed apart and a pack of two fields, its first's layout renamed, both of whose fields survive,
-    each read along `text` by its size. Each reads on the batches that main read next, where the first was
-    refused as read by another rule, the second's plan as holding no field in common, and the third's as
-    offering no field in common (row 21342)."""
+    each read along `text` by its size where no rule was named (row 21342); that pack, and segment ids renamed
+    over others', which main 6d8bbaa51 read by the names it carried them under and named so
+    (`WorkBalance.ARRIVING`), one of them a rule's name this Dew names over another reading. Each reads on the
+    batches that main read next, whole where it recorded them (`WHOLE`), and a position it saves past the
+    first reads on the rest alike, naming the rule it was read by."""
     import saved_share_reads
 
     load, _ = saved_share_reads.SAVED[name]
     expected = saved_share_reads.NEXT[name]
     saved = (Path(__file__).parent / f"fixtures/positions/v20/{name}.position").read_bytes()
     with positioned(load().train, state=saved) as reader:
-        given = [saved_share_reads.seen(batch) for batch in itertools.islice(reader, len(expected))]
-    assert given == expected
+        given = [next(reader)]
+        again = reader.get_state()
+        given += list(itertools.islice(reader, len(expected) - 1))
+    with positioned(load().train, state=again) as reader:
+        resumed = list(itertools.islice(reader, len(expected) - 1))
+    assert [saved_share_reads.seen(batch) for batch in given] == expected
+    if (whole := saved_share_reads.WHOLE.get(name)) is not None:
+        assert [saved_share_reads.whole(batch) for batch in given] == whole
+    assert [saved_share_reads.whole(batch) for batch in resumed] == [
+        saved_share_reads.whole(batch) for batch in given[1:]]
 
 
 def test_a_mix_by_tokens_whose_members_state_no_counts_is_read_as_a_stream_as_it_compiles():
