@@ -472,32 +472,40 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning(order):
 
 def test_a_later_passs_step_outside_fp32_softmax_reads_both_sources_as_its_uncached_call():
     """A looped decoder whose softmax runs outside fp32 (`force_fp32_for_softmax=False`), which no paged
-    decode takes (`kv_cache.RIME_PAGED`'s requirements): each later pass's one-token step traced for an H100
-    reads its first pass's store of its layer and its own keys of its window, both live in the step's logits
-    (no dead code over them), and on a host its cached calls' logits a token at a time, past its ring's
-    three slots, are its uncached forward's, which reads both sources (check 1)."""
+    decode takes (`kv_cache.RIME_PAGED`'s requirements): a later pass's one-token step of its attention,
+    traced for an H100 over its first pass's store and its own ring given apart, reads both, each live in
+    its output (no dead code over either's keys); and on a host the model's cached calls a token at a time,
+    past its ring's three slots, are its uncached forward's, which reads both sources (check 1)."""
     from jax._src.interpreters import partial_eval
     from jax.sharding import Mesh
 
-    looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
-                  mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
-                  force_fp32_for_softmax=False)
-    variables, ids = model_draw(looped, (ROWS, PROMPT), VOCAB)(0)
-    cache = jax.eval_shape(lambda variables: allocated_cache(looped, variables, ROWS), variables)
-    given = (variables, cache, ids[:, :1])
+    rows, features = 2, 128
+    module = CausalSelfAttention(ctx=MixerContext(
+        emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64, max_seq_len=64, dtype=jnp.bfloat16,
+        force_fp32_for_softmax=False, pass_kv="first", pass_kv_window=2))
+    token = jnp.zeros((rows, 1, features), jnp.bfloat16)
+    params = jax.eval_shape(module.init, jax.random.key(0), token, MixerCall())
+    first, own = (jax.eval_shape(lambda later=later: materialized(module.cache_spec(rows, later=later)))
+                  for later in (False, True))
 
-    def step(variables, cache, ids):
-        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])[0]
+    def later_step(params, first, own, token):
+        with kv_rings.later_pass():
+            return module.apply({**params, "cache": {**own, kv_rings.FIRST_PASS: first}}, token,
+                                MixerCall(decode=True), mutable=["cache"])[0]
 
+    given = (params, first, own, token)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        traced = jax.make_jaxpr(step)(*given)
+        traced = jax.make_jaxpr(later_step)(*given)
     _, used = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True)
-    read = [jax.tree_util.keystr(path) for (path, _), live in
-            zip(jax.tree_util.tree_leaves_with_path(given), used, strict=True) if live]
-    for name in ("cached_key", "ring_key"):
-        assert any(name in path for path in read), (name, read)
+    live = [(path[0].idx, jax.tree_util.keystr(path)) for (path, _), kept in
+            zip(jax.tree_util.tree_leaves_with_path(given), used, strict=True) if kept]
+    assert any(source == 1 and "cached_key" in name for source, name in live), live
+    assert any(source == 2 and "ring_key" in name for source, name in live), live
 
+    looped = tiny(dtype="bfloat16", emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64,
+                  mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
+                  force_fp32_for_softmax=False)
     split = CALLS["a token at a time"]
     assert_as_exact(_calls(looped, split), dew_path(_uncached(looped, split)),
                     model_draw(looped, (ROWS, LENGTH), VOCAB), "a later pass's step outside fp32 softmax",

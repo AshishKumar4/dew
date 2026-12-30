@@ -445,20 +445,35 @@ def test_the_terms_trained_query_counts_its_rows_own_times_and_its_teachers_the_
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + 3 * own + 2 * shared
 
 
-def test_a_block_holding_its_keys_provider_queries_and_continues_over_an_empty_store():
-    """A whole two-layer stack looped by time whose second layer reads the first's keys and values
-    (`kv_shared_layers`): its block reads no publication from outside it, and its refined query enters an
-    empty store, as each of its passes does: from the point between the walk's ends it is the forward's own
-    estimate there, bit for bit, and a term continuing its teacher two passes past the walk trains on it
-    (each query was refused, asking for the store no layer outside the block leaves)."""
-    shared = decoder(LOOP).clone(kv_shared_layers=(1,))
+def test_a_refined_query_reads_the_publications_its_block_imports_from_its_walks_store_alone():
+    """A refined query from the point between a walk's ends is the forward's own estimate there, bit for bit,
+    reading what its block's later passes read from outside it as the walk sowed it: a whole two-layer stack
+    whose second layer reads the first's keys (`kv_shared_layers`) imports nothing, so its query enters an
+    empty store, as each of its passes does, and a term continuing its teacher two passes past the walk
+    trains on it (its query was refused, asking for the store no layer outside the block leaves); a block
+    whose later passes read their first pass's keys (`Loop.pass_kv_window`) imports them, its query
+    refused without the walk's store or with one missing them, where it read its layers as a first pass."""
     tokens = ids(length=6)
-    variables = moved_reads(jax.jit(shared.init)(jax.random.key(0), tokens), 5)
-    forward = shared.apply(variables, tokens, loop_refining=0.25, mutable=[REFINEMENT])[1][REFINEMENT]
-    walk = shared.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
-    at = point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
-    queried = shared.apply(variables, walk["anchor"][0], at, 0.25, tokens, method="refined")
-    np.testing.assert_array_equal(queried, forward["estimate"][0])
+
+    def estimated(model):
+        variables = moved_reads(jax.jit(model.init)(jax.random.key(0), tokens), 5)
+        forward = model.apply(variables, tokens, loop_refining=0.25, mutable=[REFINEMENT])[1][REFINEMENT]
+        walk = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+        at = point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
+
+        def query(store):
+            return model.apply(variables, walk["anchor"][0], at, 0.25, tokens, method="refined", store=store)
+
+        sown = walk["store"][0] if "store" in walk else None
+        np.testing.assert_array_equal(query(sown), forward["estimate"][0])
+        return query
+
+    shared = decoder(LOOP).clone(kv_shared_layers=(1,))
+    estimated(shared)
+    windowed = estimated(decoder(dataclasses.replace(LOOP, pass_kv_window=2)))
+    for store in (None, {}):
+        with pytest.raises(ValueError):
+            windowed(store)
 
     objective = LMObjective(shared, 12, pad_id=0, refinement=RefinementLoss(1.0, target_passes=4),
                             token_accuracy=False)
