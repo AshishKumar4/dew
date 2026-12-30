@@ -4,7 +4,8 @@ shuffled whole and filtered, a read cut per share whose share that main repeated
 (`dew.data.plan.PASSES`); two packed corpora joined and balanced, one packed along `ids` and renamed to
 `text`, whose rows' work that main read along `text` (`dew.data.balance.arriving_work`); two joined whose
 layouts were renamed apart, and a pack of two fields whose first's layout was renamed, each read along `text`
-by its size."""
+by its size; layouts renamed over others', read by the names a main carried them under, as it took a pack's
+columns to be (`inventoried`) and as it read a field's layout by its name (`masked_apart`)."""
 
 import hashlib
 
@@ -119,6 +120,41 @@ def overwritten_validity() -> Pipeline:
     return overwritten.batch(4, balance=WorkBalance(steps=2))
 
 
+def inventoried() -> Pipeline:
+    """Documents packed along `text` and `ids` into windows of 16 tokens, each beside an `extra` entry, `text`
+    and its layout removed, `ids` renamed to `tokens`, `extra` to `text` and its segment ids to `ids`', in
+    batches of four balanced by their windows' work: main 6d8bbaa51, which took the windows to hold segment
+    ids of `ids` too, read `ids` by those, `extra`'s, and named the carried names; `tokens` holds no segment
+    ids of its own, and is read by its size."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
+                             "ids": np.full(2 + index % 6, 400 + index, np.int32),
+                             "extra": np.full(1 + index % 3, 300 + index, np.int32)} for index in range(12)]))
+    packed = rows.pack(16, fields=("text", "ids"), along=(("extra", 16),))
+    moved = packed.remove_columns("text", "text_segment_ids", "text_positions").rename_columns(
+        {"ids": "tokens", "extra": "text", "extra_segment_ids": "ids_segment_ids"})
+    return moved.batch(4, balance=WorkBalance(steps=2))
+
+
+def masked_apart() -> Pipeline:
+    """Rows of one document each, unequal, held in memory with `text`'s segment ids and validity beside
+    another's validity: `text`'s segment ids renamed to `x_segment_ids`, its mask to `v_attention_mask` and
+    the other's to `x_attention_mask`, in batches of four balanced by their work. Main 117412657 read `x` by
+    the columns named after it, the other's mask among them, and named the projected names; `x`'s own are
+    `text`'s segment ids and mask."""
+    def row(index: int) -> dict:
+        length, other = 1 + index % 8, 1 + (index * 5) % 8
+        return {"index": np.asarray(index), "text": np.ones(8, np.int32),
+                "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32),
+                "text_attention_mask": np.asarray([True] * length + [False] * (8 - length)),
+                "other_attention_mask": np.asarray([True] * other + [False] * (8 - other))}
+
+    rows = Pipeline(Memory([row(index) for index in range(16)]))
+    moved = rows.rename_columns({"text_segment_ids": "x_segment_ids",
+                                 "text_attention_mask": "v_attention_mask",
+                                 "other_attention_mask": "x_attention_mask"})
+    return moved.batch(4, balance=WorkBalance(steps=2))
+
+
 def whole(batch) -> str:
     """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
     digest = hashlib.sha256()
@@ -146,7 +182,9 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
          "overwritten": (lambda: compile(overwritten(), seed=0, loading=READ), 2),
          "renamed_overwritten": (lambda: compile(renamed_overwritten(), seed=0, loading=READ), 2),
          "overwritten_validity": (
-             lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2)}
+             lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2),
+         "inventoried": (lambda: compile(inventoried(), seed=0, loading=READ), 2),
+         "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {
