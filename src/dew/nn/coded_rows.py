@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax.typing import Dtype, PrecisionLike
 from jax.sharding import PartitionSpec as P
 
@@ -31,14 +30,7 @@ from dew.nn.fake_quant import (
 )
 from dew.nn.kernels import bits
 from dew.nn.kernels.product import SCALE_DEPTH
-from dew.nn.precision import (
-    SumsNarrow,
-    SumsWide,
-    as_summed,
-    asks_bf16,
-    at_least_fp32,
-    float32_dot_general,
-)
+from dew.nn.precision import SumsNarrow, SumsWide, as_summed, asks_bf16, at_least_fp32, float32_dot_general
 
 if TYPE_CHECKING:
     from dew.nn.kernels.formats import Fp8Bank

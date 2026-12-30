@@ -281,7 +281,7 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form, fits)
             with (contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)),
                   contextlib.nullcontext() if fits else pytest.raises(ValueError)):
                 found = named.apply(held, *operands, method=method)
-                scored = found.logits(hidden) if isinstance(found, OutputTable) else found
+                scored = found.logits(hidden) if isinstance(found, OutputTable) else jnp.asarray(found)
                 rounded_once = bf16_logits(jnp.asarray(stated, jnp.float32).reshape(scored.shape))
                 assert_rows_near(np.asarray(scored).reshape(-1, 96), np.asarray(rounded_once).reshape(-1, 96),
                                  f'a bf16 head of {form} rows', scaled=2.0**-7)
