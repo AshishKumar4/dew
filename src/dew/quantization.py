@@ -333,7 +333,7 @@ def _keyed[**Arguments, Result](method: Callable[Arguments, Result],
                                  trace: QuantizedTrace) -> Callable[Arguments, Result]:
     """`method` run under `trace` in `QUANTIZED_TRACE`: a trace around the quantized model's call (a `dew.jit`
     step) keys on it and on what it reads itself, never on the rules its provider answers within the call
-    (`dew.nn.precision.qwix_rule`, a fact of Qwix's interception alone)."""
+    (`dew.nn.qwix_rules.qwix_rule`, a fact of Qwix's interception alone)."""
     @functools.wraps(method)
     def keyed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
         with QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):
@@ -1966,6 +1966,12 @@ def _serving_provider() -> type:
     class PtqProvider(_group_scaled_convolution(), _complex_in_float(), qwix.PtqProvider):
         keeps_out_sharding: ClassVar[bool] = True  # ptq.py:180 passes it on
 
+        def _dispatch_options(self) -> tuple:
+            """Its routines are its class's own, Qwix's scaled in float32 (`_scaled_in_float32`), and a
+            moving weight's products its training provider's over the moving rules (`_moved`), which it
+            states (`dispatch_key`): a program made under it is held as under Qwix's own."""
+            return (self._moving.dispatch_key(),)
+
         def __init__(self, rules: Sequence[object], moving: Sequence[object]) -> None:
             super().__init__(
                 rules, _dot_general_fn=_scaled_in_float32(qwix.dot_general),
@@ -2066,6 +2072,12 @@ def _providers() -> tuple[type, type]:
     (`_scaled_in_float32`)."""
 
     class QtProvider(_group_scaled_convolution(), _complex_in_float(), _grouped_convolution_gradient()):
+        def _dispatch_options(self) -> tuple:
+            """Its ops read its rules alone, its routines its class's own code (`dispatch_key`, whose kind
+            names the class): a program made under it is held as under Qwix's own, never traced afresh at
+            each call (`dew.nn.qwix_rules._stack`)."""
+            return ()
+
         def ragged_dot(self, lhs, rhs, group_sizes, precision=None, preferred_element_type=None,
                        group_offset=None, *, out_sharding=None):
             # Qwix 0.1.8's takes no output sharding (qwix/_src/providers/qt.py:201-208), which a ragged
