@@ -685,11 +685,12 @@ def primal_alone(kernel: str) -> tuple[str, str] | None:
 MEASURED_REFERENCES: dict[int, Kernel[AttentionCase]] = {8: FLASH, 9: FLASH, 10: CUDNN}
 """The one reference Rime's attention launches are measured behind on each CUDA generation (its compute
 capability's major), which a call there prefers where it takes it, the best reference staying the default
-where Rime's is slower: FlashAttention-2 on an A100 (bf16 forward and backward at five training shapes,
-Rime's 4.4 to 7.5 times its device time); FlashAttention-3 on an H100 (causal bf16, 32 heads over 8 at
-1 x 4096 and 2 x 8192, widths 64 to 256, against its recorded medians: Rime's 1.33 to 2.26 times its
-forward, 1.41 to 2.35 its training); cuDNN on a B200 and a B300 (the same calls, both on one B300: Rime's
-1.37 to 2.90 times its forward, 2.31 to 3.86 its training). Rime's takes every other generation,
+where Rime's is slower. FlashAttention-2 on an A100 and an A10: bf16 forward and backward at five training
+shapes on an A100, Rime's 4.4 to 7.5 times its device time; the calls below on an A10, Rime's 1.29 to 1.78
+times its forward and 2.16 to 2.47 its training. FlashAttention-3 on an H100: causal bf16, 32 heads over 8
+at 1 x 4096 and 2 x 8192, widths 64 to 256, against its recorded medians, Rime's 1.33 to 2.26 times its
+forward and 1.41 to 2.35 its training. cuDNN on a B200 and a B300: the same calls, both on one B300, Rime's
+1.37 to 2.90 times its forward and 2.31 to 3.86 its training. Rime's takes every other generation,
 unmeasured, and every call its reference refuses."""
 
 
@@ -728,13 +729,12 @@ def _held_to_one_gpu(kernel: str) -> str | None:
 
 def unlowered(kernel: str) -> str | None:
     """Reason this host cannot compile-only lower `kernel` for the GPU a call lowers for (an assumed one, or
-    a compile-only device it is placed on: `generation.lowering_capability`), or None."""
+    a compile-only device it is placed on: `generation.lowering_capability`), or None: a cuDNN plan in a
+    program for any GPU of the generation (`_held_to_one_gpu`), or one this host's cuDNN cannot plan with no
+    device (`dew._cache.deviceless_cudnn`)."""
     if gpu_placed() or kernel != 'cudnn' or generation.lowering_capability() is None:
         return None
-    if (held := _held_to_one_gpu(kernel)) is not None:
-        return held
-    loaded = dict(_cache.cuda_libraries()).get("cudnn") is not None
-    return None if loaded else "this host loads no cuDNN library"
+    return _held_to_one_gpu(kernel) or _cache.deviceless_cudnn()
 
 
 ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
