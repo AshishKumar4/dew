@@ -1047,7 +1047,12 @@ def test_a_packed_source_whose_earlier_fields_were_removed_resumes_on_the_field_
     with contextlib.closing(train(ONE)) as stream:
         read = [whole(batch) for batch in itertools.islice(stream, 6)]
     state = saved_at(train, 2)
-    rules = json.loads(state).get("dew_data_plan", {}).get("rules") or {}
+    # The plan the indexed read's position holds (`Global.plan`): its balance's dealing named, its fields'
+    # reading none.
+    plan = _position.read(state).plan
+    assert plan is not None, state
+    rules = plan["rules"]
+    assert isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING, plan
     assert "balance_fields" not in rules, rules
     with positioned(train, state=state) as stream:
         assert [whole(batch) for batch in itertools.islice(stream, 4)] == read[2:]
