@@ -95,6 +95,7 @@ from .expert_routes import (
     Gathered,
     RowPlacement,
     Variants,
+    WeighsHidden,
     _combined_routes,
     _combined_with,
     _inverted,
@@ -1823,7 +1824,9 @@ def _sorted_locally[Parameters](
         # projection's rows in the experts' order, summed at their slots below); else gathered ahead.
         table = inverse().reshape(-1, top_k)
         by, weights = weighed_by(project, input_weights.reshape(-1, top_k))
-        by = None if by is None else _permute(by.ravel(), order, inverse())
+        if by is not None:
+            assert isinstance(project, WeighsHidden)
+            by, gathered_project = _permute(by.ravel(), order, inverse()), project
         if gathered_project is not None and not dropped:
             # The down projection weighs and sums its rows into their tokens in its own call
             # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
@@ -1834,8 +1837,7 @@ def _sorted_locally[Parameters](
             return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
         rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table, weights=by)
         if gathered_project is None:
-            projected, observed = project(gathered(rows) if by is None else rows, sizes, ordered.ids,
-                                          parameters)
+            projected, observed = project(gathered(rows), sizes, ordered.ids, parameters)
         else:
             projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
         projected = kept(projected, ordered.ids)
@@ -2079,10 +2081,13 @@ def _exchange_combined[Parameters](
             assert isinstance(project, AcceptsMxFp8)
             slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
             computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
+        elif by is not None:
+            assert isinstance(project, WeighsHidden)
+            weighed = Gathered(rows, slot_index, None, by_token=within, weights=by)
+            computed, observed = project(weighed, landed.groups, expert_ids, cur_parameters)
         else:
-            slotted = (_routes(rows, slot_index, within) if by is None
-                       else Gathered(rows, slot_index, None, by_token=within, weights=by))
-            computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
+            computed, observed = project(_routes(rows, slot_index, within), landed.groups, expert_ids,
+                                         cur_parameters)
         # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
         # and a slot past the groups of no row.
         sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)), summing,
