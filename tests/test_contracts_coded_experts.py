@@ -201,8 +201,8 @@ def _experts(form: str, x, weights, indices, gate, up, down):
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as NVFP4
     words, on par with vLLM's arithmetic (check 1), its routing weights taken in the combine where vLLM
-    multiplies them in before the down product's rounding."""
-    experts, width, inner, tokens, chosen = 6, 64, 128, 48, 2
+    multiplies them in before the down product's rounding. An FP8 row has two blocks of a scale each."""
+    experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       dtype=jnp.bfloat16)
     choice = np.random.default_rng(3)
