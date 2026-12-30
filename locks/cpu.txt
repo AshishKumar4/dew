@@ -1,6 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post10/8d9a116828f7df17/simple/
---extra-index-url https://pypi.dewml.dev/staging/rime-0.2.23rc17/4511f6a34da695f6/simple/
+--extra-index-url https://pypi.dewml.dev/staging/qwix-0.1.8.post10/cbf35d6dab6f5624/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
