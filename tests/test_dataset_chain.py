@@ -594,7 +594,8 @@ def test_a_repeated_join_read_in_turn_reads_each_pass_of_its_shuffled_member_as_
             batches.append(batch)
     read = [_held(batch)[0] for batch in batches]
     passes = [[row for row in read[at:at + size] if row < 16] for at in range(0, rows, size)]
-    assert len(read) == rows and all(len(set(each)) == len(each) == len(passes[0]) > 0 for each in passes), read
+    assert len(read) == rows, read
+    assert all(len(set(each)) == len(each) == len(passes[0]) > 0 for each in passes), passes
     assert join == "mix" or all(sorted(each) == list(range(16)) for each in passes), passes
     assert passes[0] != passes[1] != passes[2] != passes[0], passes
     # Inside the second pass: past its shuffled member's third row.
