@@ -67,12 +67,15 @@ E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
 LARGEST = np.finfo(np.float32).max
 
 
-def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """vLLM's `_quantize_block` of fp32 `rows`: the codes, the block scales and the rows' own scales."""
-    codes, blocks, scales = [], [], []
+def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """vLLM's `_quantize_block` of fp32 `rows`: the codes, the block scales and the rows' own scales, and the
+    rows holding a block both of whose codings err alike, to fp32's rounding: the order their errors are
+    added in chooses between those."""
+    codes, blocks, scales, tied = [], [], [], []
     with np.errstate(divide="ignore", over="ignore", under="ignore"):
         for row in rows.astype(np.float32):
             peak = np.max(np.abs(row))
+            tied.append(False)
             encode = np.minimum(np.float32(1536) / peak, LARGEST)
             decode, outer = np.float32(1) / encode, peak * np.float32(1 / 1536)
             for block in row.reshape(-1, 16):
@@ -86,19 +89,23 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                     value = np.copysign(E2M1[code], taken)
                     tried.append((np.sum(np.abs(value * scale * outer - block)),
                                   code | (np.signbit(taken).astype(np.int64) << 3), scale))
+                tied[-1] |= bool(np.abs(tried[1][0] - tried[0][0]) <= 1e-5 * tried[0][0])
                 kept = tried[1] if tried[1][0] < tried[0][0] else tried[0]
                 codes.append(kept[1])
                 blocks.append(kept[2])
             scales.append(outer)
     return (np.array(codes).reshape(rows.shape), np.array(blocks, np.float32).reshape(len(rows), -1),
-            np.array(scales, np.float32))
+            np.array(scales, np.float32), np.array(tied))
 
 
-def _rounded_values(rows) -> np.ndarray:
-    """`rounded`'s values of `rows`, in fp32."""
-    codes, blocks, scales = rounded(np.asarray(rows.astype(jnp.float32)))
+def _rounded_values(rows, count: int) -> tuple[jax.Array, jax.Array]:
+    """The first `count` of `rows` holding no tied block (`rounded`), and their values, in fp32."""
+    codes, blocks, scales, tied = rounded(np.asarray(rows.astype(jnp.float32)))
     values = np.where(codes >> 3 != 0, -1.0, 1.0) * E2M1[codes & 7].astype(np.float64)
-    return (values * np.repeat(blocks, 16, axis=1) * scales[:, None]).astype(np.float32)
+    values = values * np.repeat(blocks, 16, axis=1) * scales[:, None]
+    kept = np.flatnonzero(~tied)[:count]
+    assert len(kept) == count, "too few rows hold no tied block"
+    return rows[kept], jnp.asarray(values[kept], jnp.float32)
 
 
 def test_a_rows_nvfp4_codes_are_vllms():
@@ -383,7 +390,8 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     choice = np.random.default_rng(3)
     indices = jnp.asarray(np.stack([choice.permutation(experts)[:chosen] for _ in range(tokens)]), jnp.int32)
     routed = jnp.asarray(choice.dirichlet(np.ones(chosen), tokens), jnp.float32)
-    drawn = normal_drawn(0xC0DE, (tokens, width), (experts, width, inner), (experts, width, inner),
+    # Eight tokens over, as a row in a hundred holds a tied block.
+    drawn = normal_drawn(0xC0DE, (tokens + 8, width), (experts, width, inner), (experts, width, inner),
                          (experts, inner, width), (tokens, width), dtype=jnp.bfloat16)
 
     def draw(seed):
@@ -391,7 +399,7 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
         pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}.get(form)
         banks = kernels if held == 'dense' else [pack(each) for each in kernels]
         values = kernels if held == 'dense' else [packed_values(bank) for bank in banks]
-        coded = jnp.asarray(_rounded_values(x)) if form == 'nvfp4' else None
+        x, coded = _rounded_values(x, tokens) if form == 'nvfp4' else (x[:tokens], None)
         return x, routed, banks, [*values, coded], moved
 
     def pulled(fn):
@@ -911,7 +919,7 @@ def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, laun
             jax.make_jaxpr(product)(x, bank)
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
     assert taken and {route.kernel for route in taken} == {'rime' if launched else 'xla'}, taken
-    assert launched or taken[0].refusal is not None and taken[0].refusal.code == 'placement', taken
+    assert launched or (taken[0].refusal is not None and taken[0].refusal.code == 'placement'), taken
 
 
 @pytest.mark.mesh(devices=2)

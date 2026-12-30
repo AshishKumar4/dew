@@ -231,10 +231,10 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
     splits the depth and the rows both hands each device every row's share of the depth and scatters their
     sums back to the rows it held. Where a split cuts a block (`expert_shares.block_shares`), the product is
     its selector's over the whole."""
-    from dew.mesh import mesh_axes, spec_partitions
+    from dew.mesh import mesh_axes, spec_axes, spec_partitions
     from dew.nn.expert_shares import block_shares, summed_shares
     from dew.nn.precision import widened
-    from dew.nn.sharding import manual_map, rows_on_mesh
+    from dew.nn.sharding import constrained, held_manual, manual_map, placed_for_map, rows_on_mesh
 
     compute = x.dtype
     bank = jax.tree.map(lambda plane: jnp.asarray(plane)[None], matrix)
@@ -264,10 +264,12 @@ def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str
         left = tuple(axis for axis in depth if not any(axis in over for over in scattered))
         return summed_shares(sums, left, out_dtype).astype(out_dtype)
 
-    specs = P(*(kept or None for kept in apart), depth or None), shares.placed(bank)
+    entered = P(*(kept or None for kept in apart), depth or None)
     landed = P(*(kept + over or None for kept, over in zip(apart, scattered, strict=True)), width or None)
-    # In at least fp32 from the map's edge to the product, whose parts of their gradient add there.
-    return manual_map(shared, specs, landed)(widened(x), bank)
+    # Placed in their own dtype, and widened where they lie: a split width leaves parts of their gradient,
+    # which the map adds in fp32.
+    x, = placed_for_map((entered,), (constrained(x, entered),), held_manual(spec_axes(entered)))
+    return manual_map(shared, (entered, shares.placed(bank)), landed)(widened(x) if width else x, bank)
 
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
