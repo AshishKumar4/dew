@@ -529,26 +529,53 @@ VERSIONS = ".v"
 WIDTH = 12
 """The digits a version's name holds, so a directory's names sort as their versions do."""
 DIGEST = ".sha256-"
-"""What stands between a version's name and its bytes' digest in the name of the empty file beside it."""
+"""What stands between a version's name and its file's digest in the name of the empty file that some earlier
+clients left beside it (`_unpacked`)."""
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
 PACKED = b"\x89dew-zlib\n"
-"""What a body kept compressed begins with (zlib's after it), which no other body does."""
+"""What a version's file begins with (`_packed`), which no body an earlier client kept as it was does."""
 PACKS_FROM = 1 << 12
-"""The least JSON body kept compressed: a filesystem's block, under which none takes less of the disk."""
+"""The least JSON body compressed: a filesystem's block, under which none takes less of the disk."""
 
 
 def _packed(body: bytes) -> bytes:
-    """`body` as the store keeps it: a JSON one of `PACKS_FROM` bytes or more compressed, a row's record
-    4.0 to 4.5 times smaller for 10 to 12 ms (100 real ones, 2026-12-25), as a reader waits on their bytes: a
-    plan's were 3.0 GB of a disk that gives 210 MB a second. Any other, a compiled program among them, as it
-    is."""
-    return PACKED + zlib.compress(body, 1) if len(body) >= PACKS_FROM and body[:1] in b"{[" else body
+    """`body` as a version's file holds it, all in the one file that a writer links: `PACKED`, the body as zlib
+    has it, and its SHA-256. A JSON one of `PACKS_FROM` bytes or more is compressed, a row's record 4.0 to 4.5
+    times smaller for 10 to 12 ms (100 real ones, 2026-12-25), as a reader waits on their bytes: a plan's
+    were 3.0 GB of a disk that gives 210 MB a second. Any other, a compiled program among them, is stored. A client
+    from before the digest reads it alike: what follows zlib's end is none of the body."""
+    level = 1 if len(body) >= PACKS_FROM and body[:1] in b"{[" else 0
+    return b"".join((PACKED, zlib.compress(body, level), hashlib.sha256(body).digest()))
 
 
-def _unpacked(data: bytes) -> bytes:
-    return zlib.decompress(data[len(PACKED):]) if data.startswith(PACKED) else data
+def _unpacked(path: Path, data: bytes) -> bytes:
+    """The body that a version's file `path`, read as `data`, holds; `Unavailable` where its bytes have not all
+    come: a mount can name a version before that, its size right and zeros for the rest, as a Modal Volume does
+    while hundreds of containers write (12 of 7,991 reads, 2026-12-30). A file that ends in its body's digest
+    (`_packed`) is proved by that alone. Any other is an earlier client's, its body compressed or as it was,
+    and has one of the digests named beside it (`DIGEST`). Where none is, its writer kept none: zlib's
+    checksum proves a compressed body, and one kept as it was is whole if it begins as no file with bytes to
+    come does."""
+    unread, body, packed = f"{path}: the bytes read are not those written", data, data.startswith(PACKED)
+    if packed:
+        stream = zlib.decompressobj()
+        try:
+            body = stream.decompress(data[len(PACKED):])
+        except zlib.error as error:
+            raise Unavailable(unread) from error
+        if stream.unused_data == hashlib.sha256(body).digest():
+            return body
+        if not stream.eof or stream.unused_data:
+            raise Unavailable(unread)
+    beside = f"{path.name}{DIGEST}"
+    named = {name.removeprefix(beside) for name in os.listdir(path.parent) if name.startswith(beside)}
+    whole = (hashlib.sha256(data).hexdigest() in named if named
+             else packed or not PACKED.startswith(data[:len(PACKED)].rstrip(b"\0")))
+    if not whole:
+        raise Unavailable(unread)
+    return body
 
 
 def _path_of_key(key: str) -> Path:
@@ -590,9 +617,8 @@ class FileStore:
         path=self.root/_path_of_key(key)
         return path.with_name(path.name+VERSIONS)
 
-    def newest(self, key: str) -> tuple[int, frozenset[str]]:
-        """The newest version of `key` and the digests its bytes may have (`linked`; none if written before
-        versions had any), 0 and none where it has none. A mount may answer so a while after another
+    def newest(self, key: str) -> int:
+        """The newest version of `key`, 0 where it has none. A mount may answer so for a while after another
         node wrote it (dew-ci, 2026-12-03: 15 s and more), which costs a read a miss; no write rests on it, as
         each links the version it makes (`linked`). A miss makes nothing: where it made the key a directory,
         to be read fresh, the store gave 732 misses a second for 10,350 (2026-12-25), and 5,300 of a cold
@@ -600,32 +626,29 @@ class FileStore:
         try:
             names = os.listdir(self.versions(key))
         except FileNotFoundError:
-            return 0, frozenset()
-        version = max((name for name in names if name.isdigit()), default="0")
-        return int(version), frozenset(name[len(version + DIGEST):] for name in names
-                                       if name.startswith(version + DIGEST))
+            return 0
+        return max((int(name) for name in names if name.isdigit()), default=0)
 
-    def current(self,key: str) -> tuple[int, Path, int, frozenset[str]]:
-        """The newest version of `key`, its file, its size, 0 where the key holds nothing, and its digests."""
+    def current(self,key: str) -> tuple[int, Path, int]:
         for _ in range(TRIES):
-            version,digests=self.newest(key)
+            version=self.newest(key)
             path=self.versions(key)/f'{version:0{WIDTH}d}'
             if not version:
-                return version, path, 0, digests
+                return version, path, 0
             try:
                 size = path.stat().st_size
             except FileNotFoundError:
                 continue
-            if size or self.newest(key)[0] == version:
-                return version, path, size, digests
+            if size or self.newest(key) == version:
+                return version, path, size
         raise Unavailable(f'{key}: its version changed during every read')
 
     def read(self,key:str,limit:int=MAX_BYTES) -> tuple[int,bytes|None]:
         for _ in range(TRIES):
-            version,path,size,digests=self.current(key)
+            version,path,size=self.current(key)
             if not size:
                 return version, None
-            if size > limit:
+            if size > limit + (limit >> 10) + 64:  # What `_packed` adds to a body at most.
                 raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
             try:
                 data = path.read_bytes()
@@ -633,21 +656,15 @@ class FileStore:
                 continue
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
-            # A mount can name a version before its bytes have come, its size right and zeros for the rest,
-            # as a Modal Volume does while hundreds of containers write (12 of 7,991 reads, 2026-12-30).
-            if digests and hashlib.sha256(data).hexdigest() not in digests:
-                raise Unavailable(f"{key}: the bytes read are not those written")
-            if len(body := _unpacked(data)) > limit:
+            if len(body := _unpacked(path, data)) > limit:
                 raise ValueError(f"GET {key}: {len(body)} bytes unpacked, past the {limit} read")
             return version, body
         raise Unavailable(f'{key}: its generations retired during every read')
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
-        another took it). Published generations remain immutable until the idle trim. Its digest is a file's
-        name beside it, there before it is: whoever finds the version reads its digest in the same listing,
-        whatever of its bytes has come. One that another took holds both writers' digests, and its bytes are
-        one of theirs."""
+        another took it). Published generations remain immutable until the idle trim. One that another took is
+        that writer's whole, its body and digest in the file it linked: this one leaves nothing beside it."""
         directory = self.versions(key)
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -666,10 +683,7 @@ class FileStore:
                 temporary.unlink()
             return True
 
-        name, kept = f"{version:0{WIDTH}d}", _packed(body)
-        if kept:
-            _link(directory / f"{name}{DIGEST}{hashlib.sha256(kept).hexdigest()}", b"")
-        if not _link(directory / name, kept):
+        if not _link(directory / f"{version:0{WIDTH}d}", _packed(body) if body else b""):
             return False
         if version > 1:
             # Written AFTER publication: this timestamp never predates supersession.
@@ -686,17 +700,17 @@ class FileStore:
         given = {name.lower(): value for name, value in headers.items()}
         if "if-match" in given:
             after = int(given["if-match"].strip('"'))
-            version,_,size,_=self.current(key)
+            version,_,size=self.current(key)
             if not size or version != after or not self.linked(key,after+1,body):
                 raise Conflict(f"{key}: not at version {after}")
             return after + 1
         if given.get("if-none-match") == "*":
-            version,_,size,_=self.current(key)
+            version,_,size=self.current(key)
             if size or not self.linked(key,version+1,body):
                 raise Conflict(f"{key}: written already")
             return version + 1
         for _ in range(TRIES):
-            version,_,size,_=self.current(key)
+            version,_,size=self.current(key)
             if not body and not size:
                 return version
             if self.linked(key,version+1,body):
@@ -762,7 +776,7 @@ class FileStore:
             elif method=='HEAD':
                 # Of a body kept compressed, its file's length, less than a GET states: what asks this asks
                 # whether one is held.
-                version,_,size,_=self.current(key)
+                version,_,size=self.current(key)
                 answer = (
                     Reply(200, {"ETag": f'"{version}"', "Content-Length": str(size)}, None)
                     if size
