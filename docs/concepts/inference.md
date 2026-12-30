@@ -167,7 +167,7 @@ from dew.interop import Pretrained
 source = Pretrained.load("Qwen/Qwen3-0.6B-FP8", dtype=jnp.bfloat16, unrounded_inputs=True)
 ```
 
-`save` writes a config that says what the model computes, so a source loaded this way saves without its activation scheme. A ModelOpt or compressed-tensors source that stores calibrated input scales loads without them too, and `save` refuses it, because its format has no way to say so. A run states the option as `--source.unrounded-inputs true`.
+`save` writes a config that says what the model computes, so a source loaded this way saves without its activation scheme. An NVFP4 source that stores calibrated input scales loads without them too, and saves as the same weights with no input scales: `W4A16_NVFP4` for ModelOpt, no `input_activations` for compressed-tensors. ModelOpt's `FP8` has no way to say so, and `save` refuses it. A run states the option as `--source.unrounded-inputs true`.
 
 ## Placement
 

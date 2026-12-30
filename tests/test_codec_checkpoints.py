@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import NVFP4_QDQ_CASES, assert_same_stored_tensors
+from interop_support import NVFP4_QDQ_CASES, assert_same_stored_tensors, nvfp4_qdq_case
 from model_support import attending
 from recorded_runs import assert_arms_as_recorded
 
@@ -224,6 +224,37 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
     np.testing.assert_array_equal(served(reread.variables, tokens), changed)
     with pytest.raises(ValueError):
         Pretrained.load(source, dtype="float32", packed_weights=True)
+
+
+@attending("reference")
+@pytest.mark.parametrize("stated", ["uniform", "table", "compressed-tensors"])
+def test_a_w4a4_source_loaded_on_its_weights_alone_saves_those(stated, tmp_path):
+    """A W4A4 source, ModelOpt's under one algorithm or a layer table, or compressed-tensors', loaded with
+    `unrounded_inputs` reads no input scale, and saves as the same weights with none stored, in its format's
+    words for them: a load of the release computes what it does, where the source's own load quantizes its
+    inputs."""
+    if stated == "compressed-tensors":
+        source, _ = nvfp4_qdq_case("unrounded")
+    else:
+        source = _w4a16_qwen3(tmp_path / "source", activations=True)
+    if stated == "table":
+        config = json.loads((source / "config.json").read_text())
+        config["quantization_config"].update(quant_algo="MIXED_PRECISION", quantized_layers={
+            "model.layers.0.mlp": {"quant_algo": "NVFP4", "group_size": 16}})
+        (source / "config.json").write_text(json.dumps(config))
+    alone = Pretrained.load(source, dtype="bfloat16", unrounded_inputs=True)
+    alone.save(tmp_path / "alone")
+    written, source_names = set(read_weights(tmp_path / "alone")), set(read_weights(source))
+    dropped = source_names - written
+    assert written < source_names and all(
+        name.endswith((".input_scale", ".input_global_scale")) for name in dropped), dropped
+    reread, rounding = (Pretrained.load(each, dtype="bfloat16") for each in (tmp_path / "alone", source))
+    vocab = json.loads((source / "config.json").read_text())["vocab_size"]
+    tokens = jax.random.randint(jax.random.key(0), (2, 8), 0, vocab)
+    logits, again, rounded = (np.asarray(each.model.apply(each.variables, tokens))
+                              for each in (alone, reread, rounding))
+    np.testing.assert_array_equal(again, logits)
+    assert not np.array_equal(rounded, logits)
 
 
 @attending("reference")

@@ -98,6 +98,7 @@ from dew.nn.fake_quant import (
     fp8_block_cast,
     fp8_blocks_on_host,
     fp8_codes,
+    fp8_rows_fit_bf16,
     mxfp8_on_host,
 )
 from dew.nn.host_memory import fetched
@@ -1189,7 +1190,9 @@ class InputQuantizer:
                   precision: jax.lax.PrecisionLike) -> jax.typing.DTypeLike | None:
         """The dtype a head of a model computing in `dtype` at `precision` computes in over the states it
         rounds: `dtype`, or for FP8 rows `precision.unrounded_head`'s."""
-        return unrounded_head(dtype, precision) if self.kind == "fp8_rows" else dtype
+        if self.kind != "fp8_rows":
+            return dtype
+        return unrounded_head(dtype, precision, narrow=fp8_rows_fit_bf16(self.rows))
 
     def qdq(self, x: jax.Array) -> jax.Array:
         """`x` quantized to the format and back, FP8 rows' in at least fp32, which holds their values, with

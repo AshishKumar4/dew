@@ -58,7 +58,7 @@ from dew.nn.moe import (
     inference_exchanges,
 )
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
-from dew.nn.precision import fp32_result_dot_general
+from dew.nn.precision import bf16_logits, fp32_result_dot_general
 from dew.nn.protocols import OutputTable
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
 from dew.training import MeshSpec
@@ -72,7 +72,7 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     rows holding a block both of whose codings err alike, to fp32's rounding: the order their errors are
     added in chooses between those."""
     codes, blocks, scales, tied = [], [], [], []
-    with np.errstate(divide="ignore", over="ignore", under="ignore"):
+    with np.errstate(divide="ignore", over="ignore", under="ignore", invalid="ignore"):
         for row in rows.astype(np.float32):
             peak = np.max(np.abs(row))
             tied.append(False)
@@ -89,7 +89,7 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
                     value = np.copysign(E2M1[code], taken)
                     tried.append((np.sum(np.abs(value * scale * outer - block)),
                                   code | (np.signbit(taken).astype(np.int64) << 3), scale))
-                tied[-1] |= bool(np.abs(tried[1][0] - tried[0][0]) <= 1e-5 * tried[0][0])
+                tied[-1] |= bool(np.round(tried[1][0] / tried[0][0], 5) == 1)
                 kept = tried[1] if tried[1][0] < tried[0][0] else tried[0]
                 codes.append(kept[1])
                 blocks.append(kept[2])
@@ -223,13 +223,28 @@ class _Linears(nn.Module):
                          24, axis=-1, batch_dims=(0,), name=f'{owner}_grouped', **held)(batches)))
 
 
+@dataclasses.dataclass(frozen=True)
+class _Summed:
+    """A product of a caller's own that states no more than `precision.SumsWide` asks."""
+
+    product: Callable
+    asked: None = None
+
+    def __call__(self, *operands, **options):
+        return self.product(*operands, **options)
+
+    def unrounded(self):
+        return self.product
+
+
 @pytest.mark.parametrize('form', ['fp8', 'fp8_128', 'fp8_128_ue8m0'])
 def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     """A bf16 Linear whose release declares its inputs FP8, and one in batches of its own (DeepSeek-V4's
     grouped output projection), Dew's or flax's, with their gradients, on par with each block's fp32 sum of
     the codes' products times its fp32 scale (check 1), as vLLM's FP8 products take it. Two terms that cancel
-    over the codes leave what those leave, where values rounded to bf16 first left 0.09. A layer whose
-    product is a quantizer's class, or a callable that states no sums to scale, is refused."""
+    over the codes leave what those leave, where values rounded to bf16 first left 0.09. A layer's own
+    product that states its sums (`SumsWide`) scales those, and one that is a quantizer's class, or a
+    callable that states none, is refused."""
     record = InputQuantization(sites=tuple((f'{owner}_{layer}', 'fp8_rows') for owner in ('dew', 'flax')
                                            for layer in ('grouped', 'plain')), rows=form)
 
@@ -250,6 +265,11 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
 
     assert_as_exact(jax.jit(with_gradients(dew)), jax.jit(with_gradients(stated)), draw,
                     f'a Linear of {form} rows', seeds=16)
+    operands, sums = draw(0)[:3], fp32_result_dot_general()
+    for one, other in zip(dew(*operands, owned=('dot_general', _Summed(sums))),
+                          dew(*operands, owned=('dot_general', sums)), strict=True):
+        assert one.dtype == jnp.float32
+        np.testing.assert_array_equal(one, other)
     for owned in (('dot_general_cls', lambda: jax.lax.dot_general),
                   ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
         with pytest.raises(ValueError):
@@ -264,12 +284,13 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
                          f'{form} terms that cancel, {dtype}', scaled=2.0**-10)
 
 
-@pytest.mark.parametrize('form', ['fp8', 'fp8_128'])
-def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
-    """A bf16 decoder's untied head whose input its source rounds computes its logits in fp32, unrounded,
-    whichever reads them: its own call, a sampler's, or its output table, a loss's. Neither holds the rounded
-    states in bf16, as the head of an unmarked decoder holds its own, and both refuse a precision that names
-    the bf16 algorithm."""
+@pytest.mark.parametrize('form, fits', [('fp8', False), ('fp8_128', False), ('fp8_128_ue8m0', True)])
+def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form, fits):
+    """A bf16 decoder's untied head whose input its source rounds computes the same logits whichever reads
+    them: its own call, a sampler's, or its output table, a loss's. Neither rounds the states or the fp32
+    logits to bf16, as the head of an unmarked decoder does its own, unless a precision names the bf16
+    algorithm: rows at powers of two are bf16 numbers, and both take it as an unmarked head does; rows at
+    fp32 scales are not, and both refuse it."""
     model = CausalTransformer(emb_features=256, num_heads=2, num_layers=1, vocab_size=96, max_seq_len=16,
                               tie_embeddings=False, dtype='bfloat16')
     record = InputQuantization(sites=(('lm_head', 'fp8_rows'),), rows=form)
@@ -288,8 +309,13 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
         named = record.apply(model.clone(precision=asked))
         for operands, method in (((hidden,), 'logits_from_hidden'), ((), 'output_table')):
             with (contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)),
-                  pytest.raises(ValueError)):
-                named.apply(held, *operands, method=method)
+                  contextlib.nullcontext() if fits else pytest.raises(ValueError)):
+                found = named.apply(held, *operands, method=method)
+                scored = found.logits(hidden) if isinstance(found, OutputTable) else found
+                rounded_once = bf16_logits(jnp.asarray(stated, jnp.float32).reshape(scored.shape))
+                assert_rows_near(np.asarray(scored).reshape(-1, 96), np.asarray(rounded_once).reshape(-1, 96),
+                                 f'a bf16 head of {form} rows', scaled=2.0**-7)
+                assert np.all(scored == scored.astype(jnp.bfloat16).astype(jnp.float32))
 
 
 def _coded_values(rows, form: str):
