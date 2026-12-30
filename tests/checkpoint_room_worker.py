@@ -333,7 +333,7 @@ def unclearable(args) -> dict:
     name, module = {"unclearable_projection": ("cleared", checkpointing),
                     "unclearable_save": ("cleared", _room),
                     "undeletable_projection": ("_rmtrees", checkpointing),
-                    "unstartable_projection": ("threading", checkpointing),
+                    "unstartable_projection": ("threading", _room),
                     "untransported_projection": ("rmtree", type(epath.Path(run))),
                     "unprunable_save": ("rmtree", type(epath.Path(run))),
                     "unlistable_save": ("reload", ocp.CheckpointManager)}[args.mode]
