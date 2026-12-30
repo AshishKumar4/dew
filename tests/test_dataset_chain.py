@@ -569,37 +569,41 @@ def test_a_runs_stream_repeated_before_its_batch_reads_each_pass_of_its_shuffle_
 
 @pytest.mark.parametrize("join", ["mix", "concat"])
 def test_a_repeated_join_read_in_turn_reads_each_pass_of_its_shuffled_member_as_its_own(join):
-    """A join of shuffled indexed rows and an expansion, which streams, read in turn (a seeded mix's members,
-    each opened as it is first drawn and opened again as it ends, a training mix holding its shares
-    throughout; a concatenation's members, each opened as the one before ends) and repeated: each pass of
-    the shuffled member opens it afresh at its own pass of those rows (`mixing.opened`), each row once in an
-    order of its own, and a read restored inside a later pass reads on alike (row 21235's review: a member a
-    pass opened afresh read the first pass's order)."""
+    """A join of shuffled indexed rows and an expansion, which streams, read in turn and repeated: a seeded
+    mix's members, each opened as it is first drawn, the mix cut where it has read the shuffled member's 16
+    rows once (a training mix reads its members on past their ends, which no repeat would rewind); a
+    concatenation's members, each opened as the one before ends. Each pass reads the shuffled member afresh
+    at its own pass of those rows (`mixing.opened`), each row once in an order of its own, the repeat's three
+    passes and no more, and a read restored inside the second pass reads on alike (row 21235's review: a
+    member a pass opened afresh read the first pass's order)."""
     from saved_share_reads import whole
 
     shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3)
     halved = Memory([{"i": np.int64(100 + index)} for index in range(32)]).flat_map(_halves,
                                                                                     identity="halves@1")
-    joined = mix([shuffled, halved], seed=5) if join == "mix" else concat([shuffled, halved])
+    if join == "mix":
+        whole_mix = compile(mix([shuffled, halved], seed=5).batch(1), read="indexed", seed=0, loading=READ)
+        with contextlib.closing(whole_mix.train(DataPartition())) as stream:
+            first = [_held(batch)[0] for batch in itertools.islice(stream, 64)]
+        size = [index for index, row in enumerate(first) if row < 16][15] + 1
+        joined = mix([shuffled, halved], seed=5).take(size)
+    else:
+        size, joined = 16 + 64, concat([shuffled, halved])
+    rows = 3 * size
     data = compile(joined.repeat(3).batch(1), read="indexed", seed=0, loading=READ)
-    # The concatenation's three passes whole, its members' rows each pass; as many of the mix's, which reads
-    # on, its shuffled member's half of them.
-    rows = 3 * (16 + 64)
     with contextlib.closing(data.train(DataPartition())) as stream:
         batches, states = [], []
-        for batch in itertools.islice(stream, rows):
+        for batch in itertools.islice(stream, rows + 1):
             states.append(stream.get_state())
             batches.append(batch)
     read = [_held(batch)[0] for batch in batches]
-    member = [row for row in read if row < 16]
-    passes = [member[at:at + 16] for at in range(0, 48, 16)]
-    assert len(read) == rows and len(member) >= 48, read
-    assert all(sorted(each) == list(range(16)) for each in passes), read
+    passes = [[row for row in read[at:at + size] if row < 16] for at in range(0, rows, size)]
+    assert len(read) == rows and all(sorted(each) == list(range(16)) for each in passes), read
     assert passes[0] != passes[1] != passes[2] != passes[0], passes
     # Inside the second pass: past the shuffled member's 20th row.
     at = [index for index, row in enumerate(read) if row < 16][19]
     with positioned(data.train, state=states[at]) as reader:
-        resumed = [whole(batch) for batch in itertools.islice(reader, rows - at - 1)]
+        resumed = [whole(batch) for batch in itertools.islice(reader, rows)]
     assert resumed == [whole(batch) for batch in batches[at + 1:]]
 
 
