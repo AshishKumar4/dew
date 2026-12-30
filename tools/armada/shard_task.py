@@ -813,20 +813,61 @@ def payload() -> dict[str, Any]:
     return json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"])))
 
 
+def listed(what: str, jq: str, *request: str) -> list[list[str]] | None:
+    """The rows `jq` makes of GitHub's answer to `request`, which lists `what`; None where it does not answer,
+    which is said."""
+    answer = subprocess.run(["gh", "api", *request, "--jq", f"{jq}|@tsv"], capture_output=True, text=True,
+                            check=False)
+    if answer.returncode:
+        print(f"::warning::{what} could not be listed: {answer.stderr.strip()}", file=sys.stderr)
+        return None
+    return [line.split("\t") for line in answer.stdout.splitlines()]
+
+
+def this_run() -> str:
+    """Where GitHub answers of the run this runner is of."""
+    return f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+
 def uploaded(prefix: str, *, name: str = "") -> list[tuple[str, int, int]] | None:
     """The artifacts this run holds so far whose name starts with `prefix`, or those of one `name`: each when
     it was made, its id and the number its name ends with, first the one made first; None where GitHub does not
     answer, which is said."""
-    of = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/artifacts"
-    listed = subprocess.run(
-        ["gh", "api", "--paginate", f"{of}?per_page=100{name and f'&name={name}'}",
-         "--jq", ".artifacts[]|[.created_at,.id,.name]|@tsv"], capture_output=True, text=True, check=False)
-    if listed.returncode:
-        print(f"::warning::the bundles taken could not be listed: {listed.stderr.strip()}", file=sys.stderr)
-        return None
-    rows = [line.split("\t") for line in listed.stdout.splitlines()]
-    return sorted((made, int(number), int(each.removeprefix(prefix)))
-                  for made, number, each in rows if each.startswith(prefix))
+    rows = listed("the bundles taken", ".artifacts[]|[.created_at,.id,.name]", "--paginate",
+                  f"{this_run()}/artifacts?per_page=100{name and f'&name={name}'}")
+    return None if rows is None else sorted((made, int(number), int(each.removeprefix(prefix)))
+                                            for made, number, each in rows if each.startswith(prefix))
+
+
+RELEASES = "repos/AshishKumar4/jax/actions"
+"""Where GitHub answers of Dew's JAX fork, whose releases (build-plugin.yml) build on runners of the same
+account's, which gives no more than 40 at once to all it runs."""
+
+
+def release_waits() -> bool:
+    """Whether a job of a JAX release waits for a runner (`RELEASES`), as far as GitHub answers."""
+    begun = listed("the JAX releases", '.workflow_runs[]|select(.status!="completed")|[.id]',
+                   f"{RELEASES}/workflows/build-plugin.yml/runs?per_page=10")
+    return any(listed("a JAX release's jobs", '.jobs[]|select(.status=="queued")|[.id]',
+                      f"{RELEASES}/runs/{run}/jobs?per_page=100") for [run] in begun or ())
+
+
+def left_to_owners(given: Mapping[str, Any], runners: int, claims: Sequence[int]) -> set[int]:
+    """The runners of this run at work that end every bundle cut for them in time, by the plan's seconds and
+    those claimed so far, first the one claimed first: those of its own that none claimed, after the last that
+    was, counted whole. One that none claimed any of has not begun, as far as this tells."""
+    job = os.environ["GITHUB_JOB"]
+    working = listed("this run's runners", '.jobs[]|select(.status=="in_progress")|[.name]',
+                     f"{this_run()}/jobs?per_page=100") or ()
+    seconds = {bundle["id"]: bundle.get("seconds", 0) for bundle in given["shards"]}
+
+    def ends(owner: int) -> float:
+        own = [bundle for bundle in seconds if bundle % runners == owner]
+        last = next((seconds[bundle] for bundle in reversed(claims) if bundle in own), math.inf)
+        return time.time() + last + sum(seconds[bundle] for bundle in own if bundle not in claims)
+
+    return {owner for owner in range(runners)
+            if [f"{job} ({owner})"] in working and ends(owner) <= given.get("ends", math.inf)}
 
 
 def pick(runner: int, asked: list[int], taken: Callable[[], Sequence[int]]) -> int | None:
@@ -834,16 +875,19 @@ def pick(runner: int, asked: list[int], taken: Callable[[], Sequence[int]]) -> i
     now, the longest first; None where there is none. First those cut for it, every `runners`th, which
     others ask for only once their own are done: runners that start together ask for different ones, and
     only one that is to run another's asks GitHub which are `taken`: its token answers a repository 1,000
-    requests an hour."""
+    requests an hour. While a JAX release waits for a runner (`release_waits`) it leaves another's to it where
+    that one ends it in time (`left_to_owners`), and its own machine to the release."""
     given = payload()
     left = [bundle["id"] for bundle in given["shards"] if bundle["id"] not in asked
             and time.time() + bundle.get("seconds", 0) <= given.get("ends", math.inf)]
     runners = given.get("runners") or len(given["shards"])
     if own := [bundle for bundle in left if bundle % runners == runner]:
         return own[0]
-    if left:
-        others = taken()
-        left = [bundle for bundle in left if bundle not in others]
+    claims = taken() if left else []
+    left = [bundle for bundle in left if bundle not in claims]
+    if left and release_waits():
+        owners = left_to_owners(given, runners, claims)
+        left = [bundle for bundle in left if bundle % runners not in owners]
     return left[runner % len(left)] if left else None
 
 
