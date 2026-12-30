@@ -984,7 +984,8 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
 
         return jax.value_and_grad(loss_fn)(p)
 
-    with generation.assumed("sm103"), refusals.scope():
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with generation.assumed("sm103"), refusals.scope(), generation.chosen(attention="rime"):
         lowered = lowered_for(obj_step, (params, batch, step_spec), "sm103")
         exe = lowered.compile()
         assert not refusals.misses()
@@ -1017,7 +1018,8 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
         assert isinstance(logits, jax.Array)  # no collection is mutable: the logits alone
         return jnp.sum(logits.astype(jnp.float32))
 
-    with generation.assumed("sm103"), refusals.scope():
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with generation.assumed("sm103"), refusals.scope(), generation.chosen(attention="rime"):
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
     walked = [call for call in kernel_calls(lowered, unrun=True) if call.name == "mixed_sources"]
     # Every later read's Rime's launch each way: its forward's, the departure its one output, and its
