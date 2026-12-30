@@ -38,6 +38,7 @@ from process_support import (
     terminate,
     worker_env as worker_env,
 )
+from room_support import relabelled
 from test_whole_validation import POOLED
 from token_support import Corpus, write_token_corpus
 
@@ -1476,9 +1477,10 @@ def persistent_bytes(checkpoints: Path) -> dict[str, bytes]:
 @pytest.mark.distributed
 @pytest.mark.shared_setup("whole_local_pool")
 def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, whole_local_pool):
-    """A pool run to the end: every process holds exactly the newest local
-    step under a directory of its own, the persistent directory holds the
-    persistent cadence and nothing of the local one. A run whose last step
+    """A pool run to the end: every process holds the newest local step and
+    the one before it, which stays until all hold the newest, under a
+    directory of its own, the persistent directory holds the persistent
+    cadence and nothing of the local one. A run whose last step
     no cadence saves, its processes killed inside its final evaluation (each
     ends at once, as a kill ends it, no cleanup run), wrote that step whole
     before the evaluation ran, and a fresh pool restores it."""
@@ -1487,8 +1489,8 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, w
     for index, report in enumerate(reports):
         assert report["step"] == STEPS
         assert report["local_path"] == str(directory / "local" / f"process{index}")
-        # Steps 2, 4, 6 and 8 were written; one is kept.
-        assert report["local_steps"] == [LAST_LOCAL_STEP]
+        # Steps 2, 4, 6 and 8 were written; two are kept.
+        assert report["local_steps"] == [LAST_LOCAL_STEP - LOCAL_EVERY, LAST_LOCAL_STEP]
         assert local_committed(directory, index, LAST_LOCAL_STEP).exists()
         assert report["written_steps"] == [SAVE_EVERY, 2 * SAVE_EVERY, STEPS]
     assert committed_steps(worker.checkpoint_dir(directory / "run", "local")) == [
@@ -1591,15 +1593,19 @@ def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_toget
 
 @pytest.mark.distributed
 @pytest.mark.shared_setup("whole_local_pool")
-@pytest.mark.parametrize("lost", [False, True], ids=["both-present", "lost-replica"])
+@pytest.mark.parametrize("copies", ["both-present", "lost-replica", "written-anew"])
 def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_local_pool, whole_local_pool,
-                                                               lost):
-    """Both local copies, or the surviving replica alone, restore the exact cursor and all parameters.
-    The final save must preserve the older persistent checkpoints byte for byte."""
-    directory = tmp_path / "killed"
+                                                               copies):
+    """Both local copies, the surviving replica alone, or the later of two saves of the step, a peer killed
+    with the earlier still on its disk, restore the exact cursor and all parameters. The final save must
+    preserve the older persistent checkpoints byte for byte."""
+    directory, lost = tmp_path / "killed", copies != "both-present"
     shutil.copytree(killed_local_pool, directory)
-    if lost:
+    if copies == "lost-replica":
         shutil.rmtree(directory / "local" / "process1")
+    elif copies == "written-anew":
+        for index, (save, later) in enumerate((("0" * 16, 1), ("f" * 16, 0))):
+            relabelled(directory / "local" / f"process{index}" / str(LAST_LOCAL_STEP), save=save, later=later)
     persistent = worker.checkpoint_dir(directory / "run", "local")
     assert committed_steps(persistent) == [SAVE_EVERY, 2 * SAVE_EVERY]
     before = persistent_bytes(persistent)
@@ -1624,23 +1630,30 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
 @pytest.mark.distributed
 def test_a_survivors_newer_local_step_gives_way_to_the_one_its_resumed_pool_writes(
         tmp_path, tmp_path_factory):
-    """A missing nonreplicated shard forces a persistent restart at six.
-    Local step eight must be replaced and the pool must reach the uninterrupted result."""
+    """A pool whose shards have no replica elsewhere, ended with one process short of local step eight. Where
+    its write alone was cut short, or it still holds an earlier save's step eight, killed before deleting it,
+    both resume from the local step before; where its disk is lost, from the persistent step six. Each way the
+    survivor's step eight is replaced and the pool reaches the uninterrupted result."""
     killed = killed_pool(tmp_path_factory.mktemp("killed-split"), fsdp_size=MESH_DEVICES)
-    directory = shutil.copytree(killed, tmp_path / "killed")
-    shutil.rmtree(directory / "local" / "process1")
-    flags = {"fsdp_size": MESH_DEVICES}
-    whole, resumed = run_pools(("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run", **flags)),
-                               ("fit", tmp_path / "resumed", 2, local_flags(directory, **flags)))
-
-    for index, report in enumerate(resumed):
-        assert report["split_between_processes"]
-        assert report["restored_step"] == 2 * SAVE_EVERY
-        assert report["step"] == STEPS
-        assert report["local_steps"] == [LAST_LOCAL_STEP]
-        assert report["dataset_state"] == whole[index]["dataset_state"]
-        assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
+    flags, before = {"fsdp_size": MESH_DEVICES}, LAST_LOCAL_STEP - LOCAL_EVERY
+    cut, mixed, lost = (shutil.copytree(killed, tmp_path / name) for name in ("cut", "mixed", "lost"))
+    shutil.rmtree(cut / "local" / "process1" / str(LAST_LOCAL_STEP))
+    relabelled(mixed / "local" / "process1" / str(LAST_LOCAL_STEP), save="0" * 16)
+    shutil.rmtree(lost / "local" / "process1")
+    runs = {"whole": tmp_path / "whole-run", **{f"{run.name}-resumed": run for run in (cut, mixed, lost)}}
+    whole, *resumed = run_pools(*(("fit", tmp_path / name, 2, local_flags(run, **flags))
+                                  for name, run in runs.items()))
+    for ended, reports in zip((cut, mixed, lost), resumed, strict=True):
+        for index, report in enumerate(reports):
+            source = (worker.checkpoint_dir(lost / "run", "local") if ended is lost
+                      else ended / "local" / f"process{index}")
+            assert report["split_between_processes"]
+            assert (report["restored_step"], report["restored_from"]) == (before, str(source))
+            assert (report["step"], report["local_steps"][-1]) == (STEPS, LAST_LOCAL_STEP)
+            assert report["dataset_state"] == whole[index]["dataset_state"]
+            assert_identical_parameters(
+                dumped_params(tmp_path / f"{ended.name}-resumed" / f"process{index}.json"),
+                dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
 # --------------------------------------------------------------------------
