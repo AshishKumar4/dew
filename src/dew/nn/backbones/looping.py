@@ -841,15 +841,18 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     """Evaluate the residual block at the given offsets and time. The offsets carry
     a leading block dimension. Times may be global, per row, or per packed document.
     A training query reads the same placement as the pass that produced its anchor, and the publications
-    its block's later passes read (`store`: the prelude's and its first pass's, as the walk sowed them,
-    `REFINEMENT`'s `store`), where its layers read any (`opens_store`)."""
+    its block's later passes read from outside it (`store`: the prelude's and its first pass's, as the walk
+    sowed them, `REFINEMENT`'s `store`), where its layers read any (`_block_imports`); a block whose layers
+    read only what they write themselves enters an empty store, as every pass of it does (`opens_store`)."""
     loop = model.loop
     refuse_refined(loop)
     reads = residual_reads(loop)
     assert reads is not None
     if model.opens_store and store is None:
-        raise ValueError("a refined query of a block whose layers read publications reads the ones its walk "
-                         "sowed (REFINEMENT's 'store'): pass them as store")
+        if _block_imports(model, loop.span(model.num_layers)):
+            raise ValueError("a refined query of a block whose layers read publications from outside it "
+                             "reads the ones its walk sowed (REFINEMENT's 'store'): pass them as store")
+        store = {}
     held = _block_reader(model, decode=False) if train else None
 
     def query(module, x, inputs, store, tau, segments):
@@ -965,12 +968,36 @@ def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
         return True
     written: dict[str, int] = {}
     for layer in range(first, model.num_layers):
-        mixer = specs[layer].kind.mixer or default_mixer
-        reads, writes = (frozenset(), frozenset()) if mixer is None else mixer.publications(
-            kv_shared=specs[layer].kv_shared)
+        reads, writes = _layer_publications(specs[layer], default_mixer)
         if layer >= end and any(first <= written.get(key, -1) < end for key in reads):
             return True
         written.update(dict.fromkeys(writes, layer))
+    return False
+
+
+def _layer_publications(spec, default_mixer) -> tuple[frozenset[str], frozenset[str]]:
+    """The store's keys a layer of `spec` reads and those it writes (`MixerBase.publications`), beside the
+    keys and values a sharing layer reads (`CausalTransformer.kv_sharing`): none for a layer of no mixer."""
+    mixer = spec.kind.mixer or default_mixer
+    return (frozenset(), frozenset()) if mixer is None else mixer.publications(kv_shared=spec.kv_shared)
+
+
+def _block_imports(model, span: tuple[int, int]) -> bool:
+    """Whether a pass of a looped block's layers `span` reads a publication from outside it, which a refined
+    query of the block reads from its walk's store (`refined`): a sharing layer whose provider (`kv_sharing`)
+    lies before the block, a layer reading a key no layer of the block before it writes
+    (`MixerBase.publications`), or a layer reading what its first pass publishes for its later ones
+    (`LayerSpec.pass_names`, `pass_selection`). A block whose layers read only what they write (a whole
+    stack's provider and the layer sharing its keys) imports none."""
+    first, end = span
+    providers, written = model.kv_sharing, set[str]()
+    for layer in range(first, end):
+        spec = model.specs[layer]
+        reads, writes = _layer_publications(spec, model.mixer)
+        if (providers.get(layer, first) < first or spec.pass_names or spec.pass_selection is not None
+                or reads - written):
+            return True
+        written |= writes
     return False
 
 

@@ -445,6 +445,34 @@ def test_the_terms_trained_query_counts_its_rows_own_times_and_its_teachers_the_
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + 3 * own + 2 * shared
 
 
+def test_a_block_holding_its_keys_provider_queries_and_continues_over_an_empty_store():
+    """A whole two-layer stack looped by time whose second layer reads the first's keys and values
+    (`kv_shared_layers`): its block reads no publication from outside it, and its refined query enters an
+    empty store, as each of its passes does: from the point between the walk's ends it is the forward's own
+    estimate there, bit for bit, and a term continuing its teacher two passes past the walk trains on it
+    (each query was refused, asking for the store no layer outside the block leaves)."""
+    shared = decoder(LOOP).clone(kv_shared_layers=(1,))
+    tokens = ids(length=6)
+    variables = moved_reads(jax.jit(shared.init)(jax.random.key(0), tokens), 5)
+    forward = shared.apply(variables, tokens, loop_refining=0.25, mutable=[REFINEMENT])[1][REFINEMENT]
+    walk = shared.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+    at = point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
+    queried = shared.apply(variables, walk["anchor"][0], at, 0.25, tokens, method="refined")
+    np.testing.assert_array_equal(queried, forward["estimate"][0])
+
+    objective = LMObjective(shared, 12, pad_id=0, refinement=RefinementLoss(1.0, target_passes=4),
+                            token_accuracy=False)
+    held = moved_reads(objective.init(jax.random.key(0)), 5)
+    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
+
+    def loss(params):
+        return objective.reduce_loss(objective.loss({**held, "params": params}, batch, step(2))[0])[0]
+
+    value, gradients = jax.value_and_grad(loss)(held["params"])
+    assert np.isfinite(float(value))
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(gradients))
+
+
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
     """Teacher continuations reuse block matrices. Frozen whole matrices never move. The reads' own tables
