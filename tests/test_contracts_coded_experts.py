@@ -348,7 +348,8 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     its rows' codes (`coded_launches.CODED`), here as those launches' own meaning, and its input's and routing
     weights' gradients are its products' over the rows' values, each token's routes summed wide and rounded
     once."""
-    experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
+    # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
+    experts, width, inner, tokens, chosen = 8, 256, 256, 48, 6
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       activation='swiglu' if form.startswith('fp8') else Situ(GATE_CAP, UP_CAP),
                       dtype=jnp.bfloat16, dispatch='exchange' if routed_by == 'exchange' else 'global',
