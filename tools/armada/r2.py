@@ -27,7 +27,7 @@ import time
 import urllib.parse
 import uuid
 import zlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -607,6 +607,27 @@ def _key_of_path(path: Path) -> str:
     return '/'.join(parts)
 
 
+@contextlib.contextmanager
+def _within(directory: Path) -> Iterator[int | None]:
+    """`directory`, opened, so that its entries are asked for by their names alone; None where there is none.
+    A mount walks every directory of a path each time it is asked one, a dozen to a key's version, and a
+    plan's lookups asked three a key (2026-12-30: its store's calls were most of a plan's 374 s)."""
+    try:
+        opened = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        yield None
+        return
+    try:
+        yield opened
+    finally:
+        os.close(opened)
+
+
+def _newest(names: Iterable[str]) -> int:
+    """The newest version among a key's directory's `names`, 0 where it holds none."""
+    return max((int(name) for name in names if name.isdigit()), default=0)
+
+
 @dataclass(frozen=True)
 class FileStore:
     """The store rooted at `root`, a directory every node shares. Immutable, so threads share one."""
@@ -624,10 +645,9 @@ class FileStore:
         to be read fresh, the store gave 732 misses a second for 10,350 (2026-12-25), and 5,300 of a cold
         plan's 12,800 reads are misses."""
         try:
-            names = os.listdir(self.versions(key))
+            return _newest(os.listdir(self.versions(key)))
         except FileNotFoundError:
             return 0
-        return max((int(name) for name in names if name.isdigit()), default=0)
 
     def current(self,key: str) -> tuple[int, Path, int]:
         for _ in range(TRIES):
@@ -644,21 +664,23 @@ class FileStore:
         raise Unavailable(f'{key}: its version changed during every read')
 
     def read(self,key:str,limit:int=MAX_BYTES) -> tuple[int,bytes|None]:
+        directory = self.versions(key)
         for _ in range(TRIES):
-            if not (version := self.newest(key)):
-                return version, None
-            path = self.versions(key)/f'{version:0{WIDTH}d}'
-            try:
-                # Its size as it is open: one more look by its path was a quarter of a plan's time.
-                with path.open("rb") as held:
-                    if (size := os.fstat(held.fileno()).st_size) > limit + (limit >> 10) + 64:  # `_packed`'s.
-                        raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
-                    data = held.read()
-            except FileNotFoundError:
-                continue
-            if not size:
-                if self.newest(key) != version:
+            with _within(directory) as versions:
+                if versions is None or not (version := _newest(os.listdir(versions))):
+                    return 0, None
+                path = directory/f'{version:0{WIDTH}d}'
+                try:
+                    with open(os.open(path.name, os.O_RDONLY, dir_fd=versions), "rb") as held:
+                        size = os.fstat(held.fileno()).st_size
+                        if size > limit + (limit >> 10) + 64:  # What `_packed` adds to a body at most.
+                            raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
+                        data = held.read()
+                except FileNotFoundError:
                     continue
+                if not size and _newest(os.listdir(versions)) != version:
+                    continue
+            if not size:
                 return version, None
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
@@ -748,9 +770,10 @@ class FileStore:
                             continue
                         key = _key_of_path(path.relative_to(self.root).with_name(entry.name[:-len(VERSIONS)]))
                         if key.startswith(prefix):
-                            latest = max((n for n in os.listdir(path) if n.isdigit()), default=None)
-                            if latest and (path / latest).stat().st_size:
-                                found.append(key[len(prefix):])
+                            with _within(path) as versions:
+                                latest = 0 if versions is None else _newest(os.listdir(versions))
+                                if latest and os.stat(f"{latest:0{WIDTH}d}", dir_fd=versions).st_size:
+                                    found.append(key[len(prefix):])
         except OSError as error:
             raise Unavailable(f"LIST {prefix}: {error}") from error
         return sorted(found)
