@@ -1084,7 +1084,7 @@ def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     query = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]), generation.routes() as taken:
         assert generation.device_generation() == generation.lowering_generation() == "sm90"
-        # An H100's reference (`attention_kernels.MEASURED_REFERENCES`): FlashAttention-3 takes a bf16 call.
+        # An H100's reference (`attention_kernels.REFERENCES`): FlashAttention-3 takes a bf16 call.
         assert attention.resolve_implementation("auto", query, query, published=False).kernel == "flash"
         assert attention_kernels.cudnn_max_head_dim() == 256
         jax.eval_shape(lambda q: attention.scaled_dot_product_attention(q, q, q), query)
@@ -1112,16 +1112,17 @@ def _routed(implementation: str, query, key, **facts) -> str:
     ("sm103", False, jnp.bfloat16, 2, 8192, "dense", "cudnn"),
     ("sm103", False, jnp.bfloat16, 2, 8192, "documents", "rime"),
 ], ids=["h100 bf16", "b200 bf16", "b300 bf16", "any b300 bf16", "a100 bf16", "a100 fp32", "b200 fp32",
-        "h100 decode", "unmeasured bf16", "b300 band bias", "b300 dense bias", "b300 aligned documents"])
+        "h100 decode", "sm12x bf16", "b300 band bias", "b300 dense bias", "b300 aligned documents"])
 def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call(
         target, portable, dtype, rows, queries, width, taken):
-    """An auto call's route on a GPU (`attention_kernels.MEASURED_REFERENCES`): the reference Rime's launch
+    """An auto call's route on a GPU (`attention_kernels.REFERENCES`): the reference Rime's launch
     is measured behind there where it takes the call, FlashAttention on an A100 and an H100 and cuDNN on a
     B200 and a B300 (bf16), a bias written out among them; Rime's where it refuses it (fp32), in a program
-    for any GPU of the generation, which holds no cuDNN plan (`portable`), on a generation no reference is
-    measured against, and for a compact bias (a band of 256 keys a query) or another sequence's documents
-    aligned to their last keys (`CrossDocuments`), which Rime's launch reads as stated and the reference
-    written out `[B, H, Q, K]`; cuDNN named takes those documents still, as that mask."""
+    for any GPU of the generation, which holds no cuDNN plan (`portable`), on a generation whose default
+    stays Rime's (sm12x, `attention_kernels.RIME_KEPT`), and for a compact bias (a band of 256 keys a query)
+    or another sequence's documents aligned to their last keys (`CrossDocuments`), which Rime's launch reads
+    as stated and the reference written out `[B, H, Q, K]`; cuDNN named takes those documents still, as that
+    mask."""
     from dew.nn.documents import CrossDocuments
 
     operand, width = (width, 128) if width in ("band", "dense", "documents") else (None, width)
@@ -1204,7 +1205,7 @@ def test_a_forward_derivative_of_attention_walks_rimes_key_blocks_where_its_refe
 
 
 def test_a_b300_calls_cudnn_default_lowers_where_this_hosts_cudnn_plans_and_refuses_elsewhere():
-    """A bf16 causal call on a compile-only B300, whose default is cuDNN's (`MEASURED_REFERENCES`): it lowers
+    """A bf16 causal call on a compile-only B300, whose default is cuDNN's (`REFERENCES`): it lowers
     on cuDNN where this host's cuDNN plans with no device (`dew._cache.deviceless_cudnn` None), and elsewhere
     refuses, naming cuDNN and why (`selection.Unlowerable`, row 4616): Rime's launch never lowers in its
     place."""
@@ -1362,7 +1363,7 @@ def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
     """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic: Rime's launches,
-    named where a reference is these GPUs' default (`attention_kernels.MEASURED_REFERENCES`)."""
+    named where a reference is these GPUs' default (`attention_kernels.REFERENCES`)."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common
     from dew.nn.numerics import Numerics
@@ -1437,7 +1438,7 @@ def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_
     key = jax.ShapeDtypeStruct((2, 256, 2, 128), jnp.bfloat16)
     small = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", shared_limit=4 * 1024, multiprocessors=132,
                       host_links={})
-    # A capped call, which the H100's reference (FlashAttention-3, `MEASURED_REFERENCES`) takes none of:
+    # A capped call, which the H100's reference (FlashAttention-3, `REFERENCES`) takes none of:
     # Rime's where its planner takes it.
     with generation.assumed("sm90"):
         assert _routed("auto", query, key, causal=True, softcap=30.0) == "rime"

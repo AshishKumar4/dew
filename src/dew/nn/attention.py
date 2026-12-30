@@ -135,7 +135,7 @@ calls splash's mask descriptor cannot carry.
 Rime's forms, a softcap, sinks and dropout, on Rime's native launch on a GPU and its meaning in XLA
 elsewhere, which walks the keys a block at a time. 'auto' takes the reference Rime's launches are measured
 behind on a GPU generation where it takes the call (FlashAttention on an A100 and an H100, cuDNN on a B200 and
-a B300: `attention_kernels.MEASURED_REFERENCES`), else Rime's where its plan admits the call's launches
+a B300: `attention_kernels.REFERENCES`), else Rime's where its plan admits the call's launches
 (`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
 'cudnn_inference' run FlashAttention's or cuDNN's forward for a call no derivative is taken of and Rime's
 for one differentiated (`attention_kernels.primal_alone`): every kernel the attention selector holds is
