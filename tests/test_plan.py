@@ -222,6 +222,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     fake.rung = lambda: remat_record(fake.current.modules[0].remat)
     fake.short = lambda rung: (1, rung)
     fake.gather = lambda value: [value]
+    fake.timed = False  # A compile-only search, which estimates: attached devices time the two instead.
 
     # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s exposed and 0.5 s
     # hideable, at fewest 0.2 s beside the longer of 0.8 s and 1 s.

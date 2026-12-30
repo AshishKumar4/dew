@@ -73,7 +73,8 @@ class Updated(NamedTuple):
         return split * self.exposed[0] + max(self.seconds, split * self.hideable[0])
 
     def most(self, split: int) -> float:
-        """The most seconds it updates in at `split` microbatches: its most gathers, none hidden."""
+        """An estimate of the seconds it updates in at `split` microbatches, its most gathers none hidden:
+        a compile-only search's (`faster`), no bound of its elapsed time."""
         return self.seconds + split * (self.exposed[1] + self.hideable[1])
 
 
@@ -156,10 +157,11 @@ def priced_gathers(crossed: Sequence[Crossing], mesh: Mesh, rates: Mapping[str, 
 
 
 def faster(search: FitSearch, split: int, priced: Priced) -> bool:
-    """Whether the step that fit at the place `search` stands on, at `split` microbatches, updates in fewer
-    seconds at most, its own compile's gathers each on its link (`FitSearch.update_priced`, `Updated.most`),
-    than the fit it is priced against at fewest (`Priced.fewest`), every process alike: bounds that overlap
-    tell no faster place, a compile-only search timing none, and the fit stands."""
+    """Whether the step that fit at the place `search` stands on, at `split` microbatches, is estimated to
+    update faster, its own compile's gathers each on its links (`FitSearch.update_priced`, `Updated.most`),
+    than the fit it is priced against (`Priced.fewest`), every process alike: the decision of a compile-only
+    search alone, which times nothing. Its figures are estimates at the device's rates, no bound of either's
+    elapsed time; attached GPUs time the two instead (`attempted`, `dew.training.contest`, row 21134)."""
     read = search.update_priced(split, priced.target)
     cost = None if read is None else read.most(split)
     if all(search.gather(cost is not None and cost < priced.fewest)):
@@ -171,10 +173,12 @@ def faster(search: FitSearch, split: int, priced: Priced) -> bool:
 
 class Tried(enum.Enum):
     """How a place a reprice asked fared (`attempted`): its roofline alone no faster than the fit's update
-    (`DEARER`), fit but not surely faster (`SLOWER`), or missed (`MISSED`)."""
+    (`DEARER`), fit but estimated no faster (`SLOWER`), fit on attached GPUs and held as the fit's
+    challenger (`CHALLENGED`), or missed (`MISSED`)."""
 
     DEARER = enum.auto()
     SLOWER = enum.auto()
+    CHALLENGED = enum.auto()
     MISSED = enum.auto()
 
 
@@ -201,6 +205,10 @@ def attempted(search: FitSearch, order: Order, named: list[str], priced: Priced)
                 named.append(search.rung())
             if not search.fits_here(split):
                 tried = Tried.MISSED
+            elif search.timed:
+                # Attached GPUs time the two (`dew.training.contest`): no count bounds either's elapsed time.
+                search.challenged(split)
+                tried = Tried.CHALLENGED
             elif faster(search, split, priced):
                 return split
             else:

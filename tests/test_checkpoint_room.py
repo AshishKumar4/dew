@@ -14,15 +14,35 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, Counting, Regression
-from process_support import run_pool
+from orbax.checkpoint._src.path import atomicity, atomicity_defaults
+from process_support import run_pool, run_pools
 from recording import RecordingTracker
-from room_support import Landing, Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
+from room_support import (
+    Landing,
+    LocalFull,
+    Quota,
+    Quoted,
+    Stated,
+    nospace,
+    quota,
+    scheduled,
+    uncommitted,
+    wrapped,
+)
+from test_multiprocess import (
+    LOCAL_EVERY,
+    STEPS,
+    assert_identical_parameters,
+    committed_steps,
+    dumped_params,
+    local_flags,
+)
 
-from dew.checkpoints import Checkpoints
+from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._room import MARGIN, need
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointSkipped
-from dew.training import Trainer
+from dew.training import Layout, Trainer, TrainerAdvanced
 
 ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
 
@@ -228,11 +248,18 @@ def test_a_save_short_of_room_is_sized_by_what_it_writes_not_by_a_stored_frozen_
     assert len(list((Path(directory) / "frozen").iterdir())) == 1
 
 
-def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write(tmp_path):
+@pytest.mark.parametrize("bucket", [False, True], ids=["renamed", "marked"])
+def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write(tmp_path, monkeypatch,
+                                                                                 bucket):
     """A run whose first save fails with no space as it stores its mebibyte frozen base, before its own
     arrays: the skip it reports (`CheckpointSkipped.needed`) is every byte that save had still to write, the
-    base and the step's arrays, which a retry writes, not the base's alone; its next save stores the base
-    and lands."""
+    base and the step's arrays, which a retry writes, not the base's alone, and the part of the base it wrote
+    takes no room past it; its next save stores the base and lands. A run whose process was killed as it
+    stored its base, or a step, leaves neither part behind a later run's saves, nor is a base cut short taken
+    for one stored: alike where a commit renames what it wrote and where, as on a bucket, it marks it."""
+    if bucket:
+        monkeypatch.setattr(atomicity_defaults, "get_default_temporary_path_class",
+                            lambda *_, **__: atomicity.CommitFileTemporaryPath)
     tracker = RecordingTracker()
     checkpoints = Quoted(str(tmp_path / "run"), scheduled({1: 1}), nospace, at="frozen",
                          room=Stated(1 << 60), keep=10)
@@ -243,6 +270,73 @@ def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write
     (skip,) = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
     assert (skip.step, checkpoints.refused, checkpoints.committed()) == (1, [1], [2])
     assert skip.needed > base, (skip.needed, base)
+
+    root = Path(checkpoints.directory)
+    (stored,) = (root / "frozen").iterdir()
+
+    def fitted(directory: Path, steps: int) -> list[str]:
+        """A later run in `directory` of `steps` steps: the steps and frozen collections it leaves there."""
+        later = Trainer(Based(), optax.sgd(0.01), key=jax.random.key(0),
+                        checkpoints=Checkpoints(str(directory), keep=10))
+        later.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=steps, checkpoint_every=1)
+        return sorted(path.name for path in (*directory.iterdir(), *(directory / "frozen").iterdir())
+                      if path.name[0].isdigit() or path.parent.name == "frozen")
+
+    for killed in (stored.with_name("0f"), root / "9"):
+        uncommitted(killed).mkdir()
+    assert fitted(root, 3) == sorted(["2", "3", stored.name])
+    cut = tmp_path / "cut"
+    uncommitted(cut / "frozen" / stored.name).mkdir(parents=True)
+    assert fitted(cut, 1) == sorted(["1", stored.name])
+    np.testing.assert_array_equal(Checkpoints(str(cut)).variables(on_host=True)["base"]["w"], 1.0)
+
+
+def test_a_run_whose_disk_fills_under_a_saves_write_makes_room_at_its_next_save(tmp_path):
+    """A disk that fills as a save's arrays are written, past its call, as a real one does, and stays short:
+    the save is skipped where the run next waits for it, and the save after it makes its own room, deleting
+    the oldest step and landing before the run goes on, so no later save is lost with older steps there to
+    give up. With none to give up (one step kept), each is skipped as it lands and the run trains on."""
+    def fitted(name: str, failing: set[int], **options) -> Landing:
+        checkpoints = Landing(str(tmp_path / name), failing, room=Stated(0), **options)
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=6, checkpoint_every=1)
+        return checkpoints
+
+    made = fitted("made", {4, 5}, keep=10)
+    assert (made.skipped, made.committed()) == ([4], [2, 3, 5, 6])
+    alone = fitted("alone", {2, 3}, keep=Keep(latest=1, ranked=False))
+    assert (alone.skipped, alone.committed()) == ([2, 3], [6])
+
+
+def test_a_local_step_its_hosts_disk_has_no_room_for_is_skipped_and_the_run_trains_on(tmp_path):
+    """A run copying every step to its host's own disk, which fills under one step's copy: that copy is
+    skipped and reported once the run waits for it, at the next step's, at the run's end where it was the
+    last, or as it is written where its state lies in the host's own memory; the one before it is kept until
+    the next lands. Under `faults="raise"` the run ends at it, the step before it still there to resume
+    from."""
+    def fitted(name: str, full: int, host: tuple[str, ...] = (), **options):
+        tracker = RecordingTracker()
+        checkpoints = LocalFull(str(tmp_path / name), full, local_directory=str(tmp_path / f"{name}-local"),
+                                local_every=1, **options)
+        trainer = Trainer(Regression(), optax.sgd(0.01, momentum=0.9), key=jax.random.key(0), tracker=tracker,
+                          checkpoints=checkpoints, advanced=TrainerAdvanced(layout=Layout(host=host)))
+        steps = Loader(lambda partition: Counting(), None, None, BATCH)
+        return checkpoints, tracker, lambda: trainer.fit(steps, steps=4, checkpoint_final=False)
+
+    for name, full, host, told, latest, beside in (
+            ("midway", 2, (), 3, 4, {1: [], 2: [1], 3: [1], 4: [3]}),
+            ("last", 4, (), 4, 3, {1: [], 2: [1], 3: [2], 4: [3]}),
+            ("pinned", 2, ("opt_state",), 2, 4, {1: [], 2: [1], 3: [1], 4: [3]})):
+        checkpoints, tracker, fit = fitted(name, full, host)
+        assert int(fit().step) == 4 and checkpoints.latest == latest, name
+        skips = [(at, record.directory, record.step) for at, record in tracker.artifacts
+                 if isinstance(record, CheckpointSkipped)]
+        assert skips == [(told, checkpoints.local_directory, full)] and checkpoints.skipped == [], name
+        assert checkpoints.held_beside == beside, name
+    raising, _, fit = fitted("raising", 2, faults="raise")
+    with pytest.raises(OSError):
+        fit()
+    assert raising.latest == 1
 
 
 @pytest.mark.parametrize("failure", [
@@ -307,6 +401,45 @@ def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
         assert (report["refused"], report["skipped"], report["committed"], report["steps"]) == (
             [3, 5, 5, 5], [5], [4, 6], 6), reports
     assert [report["reported"] for report in reports] == [[5], []]
+
+
+@pytest.mark.distributed
+def test_a_save_one_process_alone_finds_no_room_for_ends_on_every_process_at_once(tmp_path):
+    """Two processes on one directory that runs out for one of them alone, inside Orbax's save: as rank 1
+    writes the frozen base the first save stores, as it writes step 3's arrays, as it submits step 4's, as
+    process 0 commits step 5, as it makes step 6's directory and as it clears where step 7's goes. Each time
+    both skip the save alike once every write of it has ended and train on, neither held at a barrier the
+    other never reaches, and the next save lands, the base stored anew."""
+    reports = run_pool("one_process_full", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=240)
+    for report in reports:
+        assert (report["skipped"], report["committed"]) == ([1, 3, 4, 5, 6, 7], [2, 8]), reports
+        assert (report["steps"], report["left"]) == (8, 0), reports
+    assert [report["reported"] for report in reports] == [[1, 3, 4, 5, 6, 7], []]
+
+
+@pytest.mark.distributed
+def test_a_pool_keeps_the_newest_local_step_it_can_read_where_one_disk_skipped_its_copy(tmp_path):
+    """A pool whose data-parallel replicas each hold every shard, the last process's disk short of room for
+    local step four and every process killed as it writes the next, step six, with no persistent step yet: the
+    one copy of step four outlives the write of step six, step two giving way on both disks, and the pool
+    resumes from it, the process that skipped its copy reading the replica's, onto the result of a run
+    nothing stopped."""
+    full, killed = 2 * LOCAL_EVERY, 3 * LOCAL_EVERY
+    flags = local_flags(tmp_path / "run", save_every=STEPS)
+    with pytest.raises(AssertionError):
+        run_pool("fit", tmp_path / "killed", 2, full_local=full, killed_local=killed, **flags)
+    disks = [tmp_path / "run" / "local" / f"process{index}" for index in range(2)]
+    assert [committed_steps(disk) for disk in disks] == [[full], []]
+    assert any((disk / f"{killed}.orbax-checkpoint-tmp").exists() for disk in disks)
+    whole, resumed = run_pools(
+        ("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run", save_every=STEPS)),
+        ("fit", tmp_path / "resumed", 2, flags))
+    for index, report in enumerate(resumed):
+        assert report["restored_step"] == full
+        assert report["restored_from"] == str(disks[0]) + (" (a replica)" if index else "")
+        assert report["step"] == STEPS and report["dataset_state"] == whole[index]["dataset_state"]
+        assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
+                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
 @pytest.mark.distributed
