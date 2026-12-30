@@ -2,6 +2,7 @@
 a real update by one plan's step, handed on only at an update's boundary, the faster at its median taken
 and held as the signature's one step, a save settling the contest first and stating the plan taken."""
 
+import dataclasses
 import functools
 import gc
 import json
@@ -508,13 +509,18 @@ def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_ex
         search.at(taken.at)
         assert search.timed and search.fits_here(2)
         compiled, fits_here, told = [], search.fits_here, []
-        priced, record = Priced(None, 2, 0.0, Floor(1.0, 1.0, 0.0)), search.current()
+        priced = Priced(None, 2, 0.0, Floor(1.0, 1.0, 0.0))
         search.fits_here = lambda split: compiled.append(split) or fits_here(split)
-        # Where the fit admits a deferred contest, the order's first place is held uncompiled with its floor
-        # at its split (`Deferral`, four calls' reads of a second each), the plan's timed updates to tell
-        # whether it compiles at all, the search back at the fit.
+        # Where the fit admits a deferred contest, the order's first place, another than the fit's, is held
+        # uncompiled with its floor at its split (`Deferral`, four calls' reads of a second each) and its
+        # place's record, the plan's timed updates to tell whether it compiles at all, the search back at
+        # the fit.
+        deferred = dataclasses.replace(taken.at, xla_defaults=not taken.at.xla_defaults)
+        search.at(deferred)
+        record = search.current()
+        search.at(taken.at)
         contested, search.contests = search.contests, search.contests._replace(deferred=True)
-        assert attempted(search, (place for place in [(taken.at, 4), (taken.at, 8)]), [], priced) == 2
+        assert attempted(search, (place for place in [(deferred, 4), (taken.at, 8)]), [], priced) == 2
         assert (compiled, search.deferral) == ([], Deferral(4, record, 4.0)), (compiled, search.deferral)
         assert search.rung_now() == taken.at
         search.contests, search.deferral = contested, None
