@@ -686,7 +686,7 @@ def _rotary_taken(operands: tuple[jax.Array, ...], at: int, attributes: dict) ->
                   attributes.get("rope_span") or "leading"), at
 
 
-def _gated(out: jax.Array, gate: Gate) -> jax.Array:
+def gate_applied(out: jax.Array, gate: Gate) -> jax.Array:
     """The gated output `scale * act(gate) * out` in f32 (bshd)."""
     return jnp.float32(gate.scale) * GATES[gate.activation](gate.values.astype(jnp.float32)) * out
 
@@ -834,7 +834,7 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
                  key_scales=walked["key_scales"], rounds=rounds)
     if reverse is None:
         out, lse, tail = _surface_forward_f32(walk, sinks=sink, carried=carried)
-        found = _gated(out, gated) if gated is not None else out
+        found = gate_applied(out, gated) if gated is not None else out
         if output_dtype is not None:
             # A narrow output (`output_dtype`, the queries' 16-bit dtype): stored rounded once, as the launch
             # stores it, the kept ungated output alike.
@@ -1328,14 +1328,18 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
                    kv_scales: str | None = None,
                    codes: str | None = None, values: str | None = None, value_dim: int | None = None,
                    softcap: bool = False, softcap_val: float | None = None,
-                   requested_splits: int | None = None, **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
+                   requested_splits: int | None = None, gate: str | None = None,
+                   output_scale: float | None = None, **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
     """`rime.attention_decode_direct`'s and `_split_kv`'s arithmetic in XLA (`DecodeCache`): each query of
     each batch row over its row's first `kv_lens` keys, within its `spans` where given, as
     `rime.attention`'s walk takes them (`_surface_forward_f32`). Direct (`requested_splits` None) its output
     in the query's dtype `[B, T, H, Dv]` and base-2 log-sum-exp `[B, H, T]` from its sinks and carried
     state; split, its partials `[B * H, T, splits, Dv]` and their base-2 log-sum-exps (the walk's whole the
-    first split's), the sinks and carried state the merge's. Its products at the launch's `precision`
-    (`_at_its_precision`), so its declared tangent is the derivative of what the launch computes."""
+    first split's), the sinks and carried state the merge's. Direct, an output `gate` after the carried state
+    (`[B, T, H, Dv]` or a head's `[B, T, H, 1]`, `Gate`) gates its output in f32 before it is rounded once, as
+    the merge's epilogue does (`attention_decode_split`'s derivative). Its products at the launch's
+    `precision` (`_at_its_precision`), so its declared tangent is the derivative of what the launch
+    computes."""
     del unread
     q, k = operands[:2]
     in_key = values == "key"
@@ -1356,6 +1360,7 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     if initial is not None:
         acc = operands[at + 2] if initial == "carried_values" else None
         carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
+    (gate_values,), at = _take_optional(operands, at, gate is not None)
     del codes
     cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
     keys = cache.rows(k, k_scale)
@@ -1373,6 +1378,8 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     out, lse, _ = _surface_forward_f32(walk, sinks=None if split else sink,
                                        carried=None if split else carried)
     if not split:
+        if gate is not None:
+            out = gate_applied(out, Gate(gate_values, gate, 1.0 if output_scale is None else output_scale))
         return out.astype(q.dtype), lse
     batch, queries, heads, width = out.shape
     splits = max(1, requested_splits)
@@ -1439,10 +1446,12 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
                            splits: int, spans: Spans | None = None, bias: Bias | None = None,
                            sinks: jax.Array | None = None, carried: Carried | None = None,
                            softcap: float | None = None, accurate: bool | None = None,
-                           precision: str = "default", uses_pdl: bool = False) -> jax.Array:
+                           precision: str = "default", uses_pdl: bool = False,
+                           gate: Gate | None = None) -> jax.Array:
     """A decode step of `q` `[B, T, H, D]` over each batch row's first `kv_lens` keys of its `cache` in
-    `splits` launches (`attention_decode_split_kv`) and their merge folding the `sinks` and a `carried`
-    state (`attention_decode_merge`, `attention_decode_direct`'s layouts): `[B, T, H, Dv]` in `q`'s dtype.
+    `splits` launches (`attention_decode_split_kv`) and their merge folding the `sinks`, a `carried` state
+    and an output `gate` (`attention_decode_merge`, `attention_decode_direct`'s layouts): `[B, T, H, Dv]` in
+    `q`'s dtype, gated in f32 and rounded once.
     Its derivative is the direct walk's (`_decode_decomp` of every key at once), of the one function the
     launches compute: the merge weighs its partials at their base-2 log-sum-exps, each rounded once, which
     holds its value to the launches' accuracy but took a sink's tangent (`-out p_sink`, its weight's gap
@@ -1454,8 +1463,8 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
              "precision": precision, "uses_pdl": uses_pdl}
     split_attrs = _decode_attributes(cache, sinks=None, carried=None, **given)
     # The attributes the composite states, its unset ones left at the decomposition's defaults.
-    whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, carried=carried,
-                                                               **given).items()
+    whole = {name: value for name, value in {**_decode_attributes(cache, sinks=sinks, carried=carried,
+                                                                  **given), **_gate_attributes(gate)}.items()
              if value is not None}
     inputs = _decode_operands(q, kv_lens, cache, spans, bias, None, None)
     count = len(inputs)
@@ -1467,9 +1476,10 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
         partials, sums = _split_kv(operands[:count], splits, split_attrs)
         held = list(operands[count:])
         sink = held.pop(0) if sinks is not None else None
+        gating = None if gate is None else gate._replace(values=held.pop())
         merged, _ = attention_decode_merge(partials, sums, out_dtype=query.dtype, sinks=sink,
                                            carried=None if carried is None else type(carried)(*held),
-                                           accurate=accurate, uses_pdl=uses_pdl)
+                                           gate=gating, accurate=accurate, uses_pdl=uses_pdl)
         return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
 
     def walked(*operands: jax.Array) -> jax.Array:
@@ -1481,11 +1491,13 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
 
     declared = contracted("test_the_paged_decode_kernel_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
-    return declared(*inputs, *_present((sinks,)), *(() if carried is None else _present(carried)))
+    return declared(*inputs, *_present((sinks,)), *(() if carried is None else _present(carried)),
+                    *(() if gate is None else (gate.values,)))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,
                                    sinks: str | None = None, initial: str | None = None,
+                                   gate: str | None = None, output_scale: float | None = None,
                                    accurate: bool = False, uses_pdl: bool = False,
                                    _out_dtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
     """The partials `[B * H, T, splits, Dv]` merged as finished states (`means.merged_state`, the convex
@@ -1493,7 +1505,8 @@ def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array,
     value) and a carried state (its natural maximum, its total and its values' over it) as more, their
     anchors taken to base 2: `[B * H, T, Dv]` in `_out_dtype` and the merged base-2 log-sum-exp `[B * H,
     T]`. Base-2 anchors are a fold's (`means.Units`), each weighed by `exp2` of its gap, `ln 2 log2(e)`
-    one in f32."""
+    one in f32. An output `gate` last (`[B, T, H, Dv]` or a head's `[B, T, H, 1]` in `_out_dtype`, `Gate`)
+    gates the merged output in f32 before it is rounded once."""
     from dew.nn import means
 
     del accurate, uses_pdl
@@ -1514,11 +1527,17 @@ def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array,
         anchors.append(m * jnp.float32(LOG2E))
         outs.append(means.finished(acc, total))
         totals.append(total)
+        at += 2 if initial == "carried" else 3
+    (gate_values,), _ = _take_optional(rest, at, gate is not None)
     merged, total, anchor = means.merged_state(
         jnp.concatenate(outs, axis=2), jnp.concatenate(totals, axis=-1), jnp.concatenate(anchors, axis=-1),
         means.Units(math.log(2.0), compensated=False), axis=2)
     some = means.holding(total)
     lse = jnp.where(some, anchor + jnp.log2(jnp.where(some, total, 1.0)), -jnp.inf)
+    if gate is not None:
+        # The gate bshd, each head's rows laid as the merge's `[B * H, T]`.
+        laid = jnp.swapaxes(gate_values, 1, 2).reshape(rows, queries, gate_values.shape[-1])
+        merged = gate_applied(merged, Gate(laid, gate, 1.0 if output_scale is None else output_scale))
     return merged.astype(_out_dtype), lse
 
 
@@ -1531,14 +1550,17 @@ def _merge_of(out_dtype: jnp.dtype) -> Callable[..., tuple[jax.Array, jax.Array]
 
 def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *, out_dtype: jnp.dtype,
                            sinks: jax.Array | None = None, carried: Carried | None = None,
-                           accurate: bool | None = None,
+                           gate: Gate | None = None, accurate: bool | None = None,
                            uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_merge` of `attention_decode_split_kv`'s partials, folding the call's
     `sinks` (`[H]` or `[B, T, H]`) and `carried` state (`[B, H, T]` natural statistics, `[B, T, H, Dv]`
-    values) after them: `[B * H, T, Dv]` in `out_dtype` and the base-2 log-sum-exp `[B * H, T]`."""
+    values) after them, its output `gate` (`Gate`, its values `[B, T, H, Dv]` or a head's `[B, T, H, 1]` in
+    `out_dtype`) in its epilogue in f32: `[B * H, T, Dv]` in `out_dtype`, rounded once, and the base-2
+    log-sum-exp `[B * H, T]`."""
     # `out_dtype` is the bridge's from `results[0].dtype` (no attribute).
     decomp = _merge_of(jnp.dtype(out_dtype))
     return _emit("rime.attention_decode_merge", decomp, partial_o, partial_lse,
                  *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
+                 *(() if gate is None else (gate.values,)),
                  sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"),
-                 initial=_initial(carried), accurate=accurate, uses_pdl=uses_pdl)
+                 initial=_initial(carried), accurate=accurate, uses_pdl=uses_pdl, **_gate_attributes(gate))
