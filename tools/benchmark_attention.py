@@ -126,13 +126,15 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
                 raise NotImplementedError("jax_cudnn takes only a left window")
 
         def upstream(q, k, v):
-            padded = one_head_width(q, k, v)[2] if v.shape[-1] < q.shape[-1] else v
+            # Dew's one head width at the query's own scale, as its cuDNN call runs (`one_head_width`).
+            q, k, padded, scale = one_head_width(q, k, v)
             if implementation == "jax_cudnn":
-                y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
-                                                 implementation="cudnn")
+                y = jax.nn.dot_product_attention(q, k, padded, scale=scale, is_causal=causal,
+                                                 local_window_size=local, implementation="cudnn")
             else:
-                y = tokamax.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
-                                                  logits_soft_cap=softcap, implementation="triton")
+                y = tokamax.dot_product_attention(q, k, padded, scale=scale, is_causal=causal,
+                                                  local_window_size=local, logits_soft_cap=softcap,
+                                                  implementation="triton")
             return y[..., :v.shape[-1]]
 
         return upstream
@@ -148,11 +150,10 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
 
 
 def lowering_target(implementation: str, config: BenchmarkConfig, head_dim: int, value_dim: int):
-    """Select a trace device for one supported row before allocating its inputs."""
-    if value_dim > head_dim and implementation not in ("reference", "rime"):
-        raise NotImplementedError(f"{implementation} cannot pad a {head_dim}-wide query to "
-                                  f"{value_dim} value columns without changing the scale")
-    if implementation == "tokamax_triton" and head_dim < TRITON_NARROWEST:
+    """Select a trace device for one supported row before allocating its inputs: Dew's arms take the
+    production selector's route for any query and value widths, an upstream one runs at their one head width
+    (`one_head_width`)."""
+    if implementation == "tokamax_triton" and max(head_dim, value_dim) < TRITON_NARROWEST:
         raise NotImplementedError(f"tokamax_triton requires at least {TRITON_NARROWEST} query columns")
     if implementation not in ("triton", "tokamax_triton"):
         return contextlib.nullcontext()

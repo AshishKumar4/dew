@@ -340,35 +340,49 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
     return order.astype(jnp.int32), lo, hi
 
 
-def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
-    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries."""
+def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
+               *wanted: jax.Array) -> jax.Array:
+    """`here(keyed, *wanted)`: a key-side `keyed` `[B, K]` read at each query's `wanted` `[B, Q]` entries, all
+    laid where they lie (`placed_alike`: a whole-sequence call's runs, slots and cross documents' query side
+    on the queries it keeps, beside a self call's documents whole); where an Explicit axis splits them, each
+    device reads its own entries (`manual_map`), its rows of `keyed` (one every row shares, each row's) whole
+    over the keys: a gather of each query's entry at its index, whose placement JAX's Explicit types state
+    for no indices split past their rows."""
+    from .sharding import manual_map, placed_alike, typed_mesh
+
+    wanted = tuple(placed_alike(wanted))
+    placed = explicit_placement(jax.typeof(wanted[0]))
+    if placed is None or not any(spec_partitions(placed.spec, 2)):
+        return here(keyed, *wanted)
+    spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
+    rows = jax.sharding.PartitionSpec(spec[0], None)
+    shared = np.broadcast_shapes(keyed.shape[:1], wanted[0].shape[:1])
+    keyed = jnp.broadcast_to(keyed, shared + keyed.shape[1:])
+    keyed = jax.sharding.reshard(keyed, jax.sharding.NamedSharding(placed.mesh, rows))
+    with typed_mesh(wanted[0]):
+        return manual_map(here, (rows, *(spec,) * len(wanted)), spec)(keyed, *wanted)
+
+
+def _indexed(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:
+    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries, laid as `at` (`_per_query`)."""
+    return _per_query(lambda order, at: _indexed_here(order, at, fill), order, at)
+
+
+def _indexed_here(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:
+    """`_indexed` of operands placed alike: each device's own where a map runs it."""
     if order.shape[1] == 0:
-        return jnp.full(at.shape, fill, jnp.int32)
+        return jnp.full_like(at, fill, jnp.int32)
     return jnp.take_along_axis(order, jnp.clip(at, 0, order.shape[1] - 1), axis=1)
 
 
 def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
     """`jnp.searchsorted` of each query's `wanted` `[B, Q]` within its own run `[lo, hi)` of `values`
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
-    it (`'right'`), `hi` where none. Each query's bounds laid where its wanted entry lies (`placed_alike`:
-    a whole-sequence call's runs on the queries it keeps, beside a self call's documents whole); where an
-    Explicit axis splits them, each device searches its own entries (`manual_map`), its rows of `values`
-    whole over the keys: a search gathers each query's entry at its index, whose placement JAX's Explicit
-    types state for no indices split past their rows."""
-    from .sharding import manual_map, placed_alike, typed_mesh
-
-    lo, hi, wanted = placed_alike((lo, hi, wanted))
-    placed = explicit_placement(jax.typeof(wanted))
-    if placed is None or not any(spec_partitions(placed.spec, 2)):
-        return _searched_here(values, lo, hi, wanted, side)
-    spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
-    keyed = jax.sharding.PartitionSpec(spec[0], None)
-    values = jax.sharding.reshard(values, jax.sharding.NamedSharding(placed.mesh, keyed))
-    def searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array) -> jax.Array:
+    it (`'right'`), `hi` where none, laid as the queries' entries (`_per_query`)."""
+    def here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array) -> jax.Array:
         return _searched_here(values, lo, hi, wanted, side)
 
-    with typed_mesh(wanted):
-        return manual_map(searched, (keyed, spec, spec, spec), spec)(values, lo, hi, wanted)
+    return _per_query(here, values, lo, hi, wanted)
 
 
 def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array,
@@ -383,7 +397,7 @@ def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.
     def step(_, bounds):
         low, high = bounds
         middle = low + (high - low) // 2
-        value = _indexed(values, middle, 0)
+        value = _indexed_here(values, middle, 0)
         right = (value < wanted) if side == "left" else (value <= wanted)
         live = low < high
         return jnp.where(live & right, middle + 1, low), jnp.where(live & ~right, middle, high)
@@ -569,15 +583,14 @@ def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
         if groups is None:
             continue
         groups = jnp.asarray(groups)
-        at = jnp.clip(place, 0, groups.shape[1] - 1)
-        inside = own & (jnp.take_along_axis(groups, at, axis=1) >= 0)
-        ends = jnp.take_along_axis(block_ends(groups), at, axis=1)
+        inside = own & (_indexed(groups, place, -1) >= 0)
+        ends = _indexed(block_ends(groups), place, 0)
         if runs is not None:
             inside = (floor <= place[..., None]) & (place[..., None] < bound) & inside[..., None]
             ends = ends[..., None]
         end = jnp.where(inside, jnp.maximum(end, jnp.minimum(ends, bound)), end)
         if from_start:
-            begins = jnp.take_along_axis(block_starts(groups), at, axis=1)
+            begins = _indexed(block_starts(groups), place, 0)
             if runs is not None:
                 begins = begins[..., None]
             start = jnp.where(inside, jnp.minimum(start, jnp.maximum(begins, floor)), start)

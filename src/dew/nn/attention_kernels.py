@@ -331,11 +331,12 @@ CUDNN_SUPPORTS = (
     _Need('sinks', lambda case: not case.sinks, "the call has attention sinks", row=INHERENT),
     _Need('bidirectional_window', lambda case: case.window is None or case.causal or case.aligned,
                 "cuDNN keeps a window behind the query only", row=INHERENT),
-    _Need('documents', lambda case: case.documents is None or case.aligned or case.packed,
+    _Need('documents', lambda case: case.documents is None or case.packed,
                 "cuDNN takes packed documents as its packed sequences only where they are a call's own, "
                 "bounded, beside nothing else hiding keys, on sm90 or later (`cudnn_packs`); "
-                "otherwise only as their mask, a dense bias that costs more than the xla kernel's mask "
-                "(`_attention_kernel` builds it where cuDNN is named)",
+                "otherwise, another sequence's aligned to their last keys among them "
+                "(`cross_document_mask`), only as their mask, a dense bias that costs more than the xla "
+                "kernel's mask (`_attention_kernel` builds it where cuDNN is named)",
                 row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
     _Need('mask', lambda case: not case.mask,
                 "cuDNN takes an arbitrary mask as a dense bias, which costs more than the xla kernel's "

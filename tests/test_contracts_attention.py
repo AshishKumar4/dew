@@ -268,9 +268,11 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
     ids read at a query, its runs of keys `[B, Q, R, 2]`, its slots and its cross documents' query side, or
     its packed bits' words `[B, W, Q]` beside its own documents (`attention_parallel.query_axes`), never
-    gathered whole beside the queries each device keeps; the keys' documents come whole as the keys do; and
-    runs given split by their rows over that tensor axis come to their queries' split, the axis off their
-    rows, never on two dimensions. It computes what the call off any mesh does, forward and back."""
+    gathered whole beside the queries each device keeps: a call's documents as `segment_ids` beside the keys'
+    own `key_segment_ids` are its cross documents too, paired before either is placed (here the keys' given
+    whole, so a gather of documents is the queries'); and runs given split by their rows over that tensor
+    axis come to their queries' split, the axis off their rows, never on two dimensions. It computes what the
+    call off any mesh does, forward and back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.telemetry import hlo
@@ -307,7 +309,8 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     with jax.set_mesh(mesh):
         # Every operand's positions split as a step lays them: tokens, documents, runs or words, and slots.
         split = NamedSharding(mesh, PartitionSpec(None, positions))
-        held = tuple(jax.device_put(each, split) for each in (query, key, value, documents, documents))
+        held = (*(jax.device_put(each, split) for each in (query, key, value, documents)),
+                jax.device_put(documents, NamedSharding(mesh, PartitionSpec())))
         laid = {"runs beside cross documents": split, "runs a tensor axis splits by rows": NamedSharding(
             mesh, PartitionSpec("tensor")), "packed bits beside its own documents": NamedSharding(
             mesh, PartitionSpec(None, None, positions))}[read]
@@ -320,7 +323,8 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     assert found[0].sharding.spec[1] == "tensor", found[0].sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]
-    assert (words.shape if packed else runs.shape) not in gathered, gathered
+    queries_own = {words.shape} if packed else {runs.shape, documents.shape}
+    assert not queries_own & set(gathered), gathered
 
 
 @pytest.mark.mesh(devices=4)
@@ -972,29 +976,37 @@ def _routed(implementation: str, query, key, **facts) -> str:
     ("sm120", False, jnp.bfloat16, 4, 1024, 128, "rime"),
     ("sm103", False, jnp.bfloat16, 2, 8192, "band", "rime"),
     ("sm103", False, jnp.bfloat16, 2, 8192, "dense", "cudnn"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, "documents", "rime"),
 ], ids=["h100 bf16", "b200 bf16", "b300 bf16", "any b300 bf16", "a100 bf16", "a100 fp32", "b200 fp32",
-        "h100 decode", "unmeasured bf16", "b300 band bias", "b300 dense bias"])
+        "h100 decode", "unmeasured bf16", "b300 band bias", "b300 dense bias", "b300 aligned documents"])
 def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call(
         target, portable, dtype, rows, queries, width, taken):
     """An auto call's route on a GPU (`attention_kernels.MEASURED_REFERENCES`): the reference Rime's launch
     is measured behind there where it takes the call, FlashAttention on an A100 and an H100 and cuDNN on a
     B200 and a B300 (bf16), a bias written out among them; Rime's where it refuses it (fp32), in a program
     for any GPU of the generation, which holds no cuDNN plan (`portable`), on a generation no reference is
-    measured against, and for a compact bias (a band of 256 keys a query), which Rime's launch reads as
-    stated and the reference written out `[B, H, Q, K]`."""
-    bias, width = (width, 128) if width in ("band", "dense") else (None, width)
+    measured against, and for a compact bias (a band of 256 keys a query) or another sequence's documents
+    aligned to their last keys (`CrossDocuments`), which Rime's launch reads as stated and the reference
+    written out `[B, H, Q, K]`; cuDNN named takes those documents still, as that mask."""
+    from dew.nn.documents import CrossDocuments
+
+    operand, width = (width, 128) if width in ("band", "dense", "documents") else (None, width)
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
     facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
              else {"causal": True})
-    if bias == "band":
+    if operand == "band":
         facts["bias"] = attention.BandBias(jax.ShapeDtypeStruct((rows, 32, queries, 256), jnp.float32),
                                            jax.ShapeDtypeStruct((rows, queries), jnp.int32))
-    elif bias == "dense":
+    elif operand == "dense":
         facts["bias"] = jax.ShapeDtypeStruct((rows, 32, queries, keys), dtype)
+    elif operand == "documents":
+        facts["segment_ids"] = CrossDocuments(*(np.ones((rows, length), np.int32)
+                                                for length in (queries, keys)))
     with generation.assumed(target, portable=portable):
         assert _routed("auto", query, key, **facts) == taken
+        assert operand != "documents" or _routed("cudnn", query, key, **facts) == "cudnn"
 
 
 @pytest.mark.parametrize(("target", "scope"), [("sm90", "forward mode"), ("sm103", "forward mode"),
