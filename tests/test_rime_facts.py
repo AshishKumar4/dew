@@ -19,7 +19,7 @@ from process_support import fresh
 from reference_error import assert_computes_the_oracle
 
 from dew import _keys, _stated
-from dew._rime import cost as algebra_cost, facts, op_work
+from dew._rime import facts, op_work
 from dew.nn.kernels import generation, targets, tuning
 
 _ZERO_JAX_LOAD = """
@@ -314,13 +314,11 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     replaced = total.replace(span=3.0)
     assert replaced.span == 3.0 and total.span == 0.0
 
-    # Schedule pricing via dew._rime.cost (delegating to Rust Fused/Walk) and direct facts calls.
+    # Schedule pricing through Rust's Fused schedule and direct facts calls.
     h100_walk = facts.walked(total, h100)
     b200_walk = facts.walked(total, b200)
     assert h100_walk > 0.0 and b200_walk > 0.0
-    assert algebra_cost.Walk(h100)(total) == h100_walk
     assert facts.Fused(h100)(total) > 0.0
-    assert max(algebra_cost.Walk(v5e).pieces(w2)) == facts.walked(w2, v5e)
 
     # Modifying GpuTarget via its native replace method preserves unaffected provenance and updates facts.
     slower_h100 = h100.replace(multiprocessors=1)
@@ -906,14 +904,3 @@ def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
                        for share in (0.25, 0.5)]
             assert priced(target) < waiting[0] < waiting[1], (name, waiting)
             assert priced(target) < priced(target, exponentials=int(0.5 * computed * at.special)), name
-
-
-def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():
-    """An algebra walk's pieces on a TPU core (`dew._rime.cost.Walk.pieces`), whose longest the exact
-    extraction and its oracle minimize, are its tile's units as `facts.walked` prices them: its vector and
-    transcendental work one piece, which a softmax tile takes both of, so both extractions read the greedy
-    one's price."""
-    work = facts.Work(operations=1 << 24, exponentials=1 << 22)
-    for name in ("v5e", "v6e", "sm90"):
-        target = targets.TARGETS[name]
-        assert max(algebra_cost.Walk(target).pieces(work)) == facts.walked(work, target), name

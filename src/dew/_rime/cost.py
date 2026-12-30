@@ -1,8 +1,7 @@
 """The price of a form (docs/design/algebra.md §6.5): each term's work in the one cost vocabulary
 (`dew._rime.facts.Work`), turned into seconds by a schedule over a GPU target's facts (`GpuTarget`,
-their one owner): XLA's fusion for a program (`dew._rime.facts.Fused`), or a template's
-tile walk for a form a template's algebra takes (`Walk`). E-graph node pricing and product work
-execute natively in Rust (`rime_algebra::pricing`) over `rime-facts` with zero Python callbacks."""
+their one owner): XLA's fusion for a program (`dew._rime.facts.Fused`). E-graph node pricing and product
+work execute natively in Rust (`rime_algebra::pricing`) over `rime-facts` with zero Python callbacks."""
 
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ from typing import Protocol
 
 from dew._rime import algebra as _rime_algebra, facts as kernel_cost, op_work as operation_work, terms
 from dew._rime.algebra import LeafPricePayload, ParamPricePayload
-from dew._rime.facts import Fused, Work
+from dew._rime.facts import Work
 from dew._rime.terms import Region
 from dew.nn import programs
 from dew.nn.kernels.targets import GpuTarget
@@ -38,15 +37,6 @@ def region_contract(
 ) -> tuple[list[tuple[list[int], str]], list[tuple[list[int] | None, str | None]] | None]:
     """Freezes `region`'s literal and root `(shape, dtype)` contracts before saturation runs."""
     return _rime_algebra.build_region_contract(region, roots=roots)
-
-
-def schedule_name(schedule: object) -> str:
-    """Native Rust `PriceSchedule` name for `schedule` (`"walk"` or `"fused"`)."""
-    if isinstance(schedule, Walk):
-        return "walk"
-    if isinstance(schedule, Fused):
-        return "fused"
-    raise TypeError(f"unsupported algebra pricing schedule {type(schedule).__name__}: {schedule!r}")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -107,32 +97,3 @@ class Schedule(Protocol):
     def tiebreak(self, done: Work) -> float: ...
 
     def unpriced(self, done: Work) -> tuple[float, ...]: ...
-
-
-def cheaper(form: Seconds, than: Seconds) -> bool:
-    """Whether `form` is cheaper than `than` on every device its schedule's facts describe."""
-    return kernel_cost.cheaper_values(
-        form.value, form.schedule.unpriced(form.work), than.value, than.schedule.unpriced(than.work)
-    )
-
-
-@dataclasses.dataclass(frozen=True)
-class Walk:
-    """Template tile-walk schedule backed directly by Rust `rime-facts` (`WalkSchedule`)."""
-
-    facts: GpuTarget
-
-    def pieces(self, done: Work) -> tuple[float, ...]:
-        return kernel_cost.walk_pieces(done, self.facts)
-
-    def spanned(self, done: Work) -> float:
-        return kernel_cost.path(done, self.facts)
-
-    def __call__(self, done: Work) -> float:
-        return kernel_cost.walked(done, self.facts)
-
-    def tiebreak(self, done: Work) -> float:
-        return kernel_cost.walk_tiebreak(done, self.facts)
-
-    def unpriced(self, done: Work) -> tuple[float, ...]:
-        return kernel_cost.walk_unpriced(done, self.facts)

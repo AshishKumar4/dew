@@ -131,7 +131,7 @@ def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past
             seen.add(key)
             args = terms.args_of(term, terms.Term.binary)
             count += args is not None and terms.text(args[1]) == "div"
-            frontier.extend(terms.arguments(term))
+            frontier.extend(term.args if isinstance(term, terms.Term) else ())
         return count
 
     region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
