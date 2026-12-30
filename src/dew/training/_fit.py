@@ -1045,10 +1045,11 @@ class FitRun:
                 step.running.planned.split if isinstance(step, Contest) else self.splits.get(signature))
             if held is None or split is not None:
                 size = int(state.window_size)
-                if (held is None or split is None or size != split * accumulation) and (
-                        opened := bool(update_open(state, "a step's open update"))):
-                    if split is not None and size != split * accumulation:
-                        key = (signature, size // accumulation)
+                bound = split is not None and size != split * accumulation
+                # A step held at the window's split runs it whatever the update: the pool's read only past it.
+                if ((held is None or bound) and (opened := bool(update_open(state, "a step's open update")))
+                        and bound):
+                    key = (signature, size // accumulation)
         self.keyed_last = key
         return key, opened
 

@@ -28,9 +28,9 @@ from dew.data.compile import compile
 from dew.data.dataset import Loader
 from dew.state import TrainState
 from dew.training import Layout, Trainer, TrainerAdvanced, contest as contests
+from dew.training._fit import FitRun
 from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
-from dew.training._fit import FitRun
 from dew.training.contest import (
     ORDER,
     TIMED,
