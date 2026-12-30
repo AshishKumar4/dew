@@ -86,17 +86,19 @@ class _Planning:
     """An open planner (`planned`): the target it plans for and the planner's answer on each composite traced
     within it, its prices among them, replayed with the span that asked for them; `apart` where a marked span
     traces within it (`_planning_apart`), whose trace is taken again outside any planner, so each composite in
-    it is its decomposition's value, not a probe's placeholder."""
+    it is its decomposition's value, not a probe's placeholder; `launched` where a price traces within it
+    (`launch_prices`), each composite its launch, its verdict stated on its results."""
 
     target_sm: str
     verdicts: list[tuple[str, Quote]] = dataclasses.field(default_factory=list)
     apart: bool = False
+    launched: bool = False
 
 
 def _planning_apart(planning: _Planning) -> _Planning:
     """A fresh planner for the same target: what a trace collecting apart within one holds (`_PLANNING`), a
     marked span's, which `Recorded.replay` takes again as the program's own."""
-    return _Planning(planning.target_sm, apart=True)
+    return _Planning(planning.target_sm, apart=True, launched=planning.launched)
 
 
 _PLANNING: contextvars.ContextVar[_Planning | None] = _cache.collecting(
@@ -115,10 +117,45 @@ def planning_target() -> str | None:
     return None if planning is None else planning.target_sm
 
 
+@_facts.traced_fact
+def planning_launches() -> bool:
+    """Whether the open planner traces each composite as its launch (`launch_prices`), not as a probe's
+    placeholder: a fact a composite reads as it asks the planner of itself (`_emitted`), so a span held from
+    one's trace is taken for the other's only once traced again there."""
+    planning = _PLANNING.get()
+    return planning is not None and planning.launched
+
+
 @contextlib.contextmanager
-def plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
+def launch_prices(target_sm: str) -> Iterator[None]:
+    """Within the block, each Rime launch traced for one target as itself, its composite reading and making
+    the program's own values, its planner's verdict on it stated on its results (`PRICED`) where a probe's
+    placeholder (`_plans`) would stand: a price of the launches the program keeps live reads their verdicts
+    off them (`stated_quote`), a launch the planner declines traced all the same, its verdict why."""
+    planning = _Planning(target_sm, launched=True)
+    with _facts.answering(planning_target, planning_launches), scoped(_PLANNING, planning):
+        yield
+
+
+PRICED = "dew_rime_quote"
+"""The frontend attribute a launch traced for a price (`launch_prices`) states its planner's verdict by: its
+name, why the planner declines it (null where it takes it) and its seconds (null where it states none),
+JSON."""
+
+
+def stated_quote(tag: Mapping[str, str]) -> tuple[str, Quote] | None:
+    """The launch and the planner's verdict on it a value's tag states (`PRICED`), None where it states
+    none."""
+    if PRICED not in tag:
+        return None
+    name, reason, seconds = json.loads(tag[PRICED])
+    return name, Quote(reason, seconds)
+
+
+@contextlib.contextmanager
+def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
     """Collect the plans of the launches traced in the block for one target, keeping the target fact local
-    to it: what a probe quotes (`quoted`)."""
+    to it: what a probe quotes (`quoted`), each launch a placeholder of its results' types."""
     planning = _Planning(target_sm)
     with _facts.answering(planning_target), scoped(_PLANNING, planning):
         yield planning.verdicts
@@ -128,21 +165,22 @@ def plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
 def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
     """Report each composite's admission after tracing the block under the target's planner."""
     verdicts = []
-    with plans(target_sm) as calls:
+    with _plans(target_sm) as calls:
         yield verdicts
     verdicts.extend((name, plan.reason) for name, plan in calls)
 
 
 def _probe(target_sm: str, launch: Callable, *operands) -> Quote:
-    with plans(target_sm) as calls:
+    with _plans(target_sm) as calls:
         # A fresh wrapper keeps the probe separate from the caller's JIT trace.
         jax.eval_shape(lambda *ops: launch(*ops), *operands)
     return quoted(calls)
 
 
 def quoted(calls: list[tuple[str, Quote]]) -> Quote:
-    """The verdict and duration of the launches a trace planned (`plans`): none traced, the reasons any
-    refused, no price where any states none, else their seconds summed."""
+    """The verdict and duration of the launches a trace planned (`_plans`) or a price's program keeps live
+    (`stated_quote`): none traced, the reasons any refused, no price where any states none, else their
+    seconds summed."""
     if not calls:
         return Quote("no composite", None)
     refused = [f"{name}: {plan.reason}" for name, plan in calls if plan.reason is not None]
@@ -542,29 +580,36 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         if planning is not None:
             planning.verdicts.append((name, Quote(None, 0.0)))
         return decomposition(*args, **clean)
-    if planning is None and _MEANING.get():
+    # A price's launch within Rime's meaning (`meaning`) is its decomposition's work, as the program's is.
+    in_plan = planning is not None and not (planning.launched and _MEANING.get())
+    if not in_plan and _MEANING.get():
         return decomposition(*args, **clean)
     clean_entries: _AttrEntries = tuple((k, type(v), v) for k, v in sorted(clean.items()))
     rows_dispatch = _rows_dispatch()
-    sm = planning.target_sm if planning is not None else rows_dispatch.target_sm()
-    if planning is not None:
-        # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
+    sm = planning.target_sm if in_plan and planning is not None else rows_dispatch.target_sm()
+    if in_plan and planning is not None:
+        # Its target and its planner's kind read as the facts a span held with these verdicts keys on.
         planning_target()
+        planning_launches()
         jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
     operand_types = _types(args) if sm is not None else ()
     plan, dims = (
         (None, None) if sm is None
         else _plan_of(sm, rows_dispatch.target_facts(sm), name, decomposition, clean_entries, operand_types))
-    if planning is not None:
+    if in_plan and planning is not None:
         assert plan is not None
-        planning.verdicts.append((name, Quote(_verdict(plan), plan["seconds"])))
-        if planning.apart:
+        verdict = Quote(_verdict(plan), plan["seconds"])
+        planning.verdicts.append((name, verdict))
+        if planning.apart and not planning.launched:
             return decomposition(*args, **clean)
-        varying_like = _varying_like()
-        tree, typed = _results_of(decomposition, clean_entries, operand_types)
-        return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
-    if plan is None:
-        stated_entries: tuple[tuple[str, str], ...] = ()
+        if not planning.launched:
+            varying_like = _varying_like()
+            tree, typed = _results_of(decomposition, clean_entries, operand_types)
+            return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
+        stated_entries: tuple[tuple[str, str], ...] = (
+            (PRICED, json.dumps([name, verdict.reason, verdict.seconds])),)
+    elif plan is None:
+        stated_entries = ()
     else:
         if not plan["admitted"]:
             assert sm is not None

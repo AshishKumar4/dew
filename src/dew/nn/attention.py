@@ -133,8 +133,10 @@ pallas splash kernel, with the older pallas flash kernel behind it for the
 calls splash's mask descriptor cannot carry.
 'rime' is Rime's attention (`attention_rime.attend`): the call's visibility as spans, its bias in one of
 Rime's forms, a softcap, sinks and dropout, on Rime's native launch on a GPU and its meaning in XLA
-elsewhere, which walks the keys a block at a time. 'auto' takes it on every GPU where its plan admits the
-call's launches (`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
+elsewhere, which walks the keys a block at a time. 'auto' takes the reference Rime's launches are measured
+behind on a GPU generation where it takes the call (FlashAttention on an A100 and an H100, cuDNN on a B200 and
+a B300: `attention_kernels.MEASURED_REFERENCES`), else Rime's where its plan admits the call's launches
+(`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
 'cudnn_inference' run FlashAttention's or cuDNN's forward for a call no derivative is taken of and Rime's
 for one differentiated (`attention_kernels.primal_alone`): every kernel the attention selector holds is
 named here, so a run naming any of them (`dew.kernels.use(attention="flash_inference")`) traces.
@@ -1736,12 +1738,12 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
 def forward_mode_attention():
     """Trace the attention calls inside for `jax.jvp`.
 
-    Splash takes its own derivative at every order. TPU Flash and GPU
-    kernels with only a reverse-mode rule need a forward-mode tangent.
-    Inside this context each such call keeps the fused kernel for its value and
-    takes its tangent from the reference path's JVP, which materializes the
-    `[B, H, Q, K]` probabilities once. Consistency models (sCM, rCM) run their
-    JVP inside it and train outside it, on the fused backward.
+    Splash takes its own derivative at every order, and a GPU kernel with only a reverse-mode rule takes
+    its forward mode from Rime's meaning walked a block of keys at a time at every call (`_ran`). Inside
+    this context a GPU call prefers Rime's launch, its value and its tangent one walk
+    (`attention_kernels._reference_takes`), and TPU Flash keeps its fused kernel for its value and takes
+    its tangent from the reference path's JVP, which materializes the `[B, H, Q, K]` probabilities once.
+    Consistency models (sCM, rCM) run their JVP inside it and train outside it, on the fused backward.
     """
     with _cache.FORWARD_MODE_ATTENTION(1):
         yield
@@ -1964,9 +1966,16 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
                                       *arms.arrays, *arms.operands, primal_alone=True,
                                       parameters=arms.parameters)
     fused = on(kernel, fill, takes=arms.hooked and kernel == 'rime')
-    if not _cache.FORWARD_MODE_ATTENTION.value or not reverse_only(kernel):
+    if not reverse_only(kernel):
         return fused(*arms.arrays, *arms.operands)
-    return forward_differentiable(fused, on('reference', fill), *arms.arrays, *arms.operands,
+    walk = on('rime', fill)
+
+    def walked(*arrays):  # Rime's meaning walked a block of keys at a time (`BLOCKWISE`'s), no launch.
+        with composites.meaning():
+            return walk(*arrays)
+
+    # Its custom VJP its reverse mode, as measured; Rime's walk its forward mode (an ordinary jvp's).
+    return forward_differentiable(fused, walked, *arms.arrays, *arms.operands, own_reverse=True,
                                   parameters=arms.parameters)
 
 
@@ -2069,7 +2078,7 @@ def unlowered_launch[Tree](choice: str, kernel: str, why: str, like: Tree) -> Tr
 
 
 def forward_differentiable(value, tangent, *arrays, precision: str | None = None, primal_alone: bool = False,
-                           parameters: tuple[int, ...] = ()):
+                           own_reverse: bool = False, parameters: tuple[int, ...] = ()):
     """`value(*arrays)`, whose JVP is `tangent`'s: a kernel that defines only
     its reverse-mode derivative, or none, takes its derivatives from a
     reference computing the same function, reverse mode as the transposed JVP.
@@ -2082,7 +2091,8 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     of, and a differentiated call's output is `tangent`'s too: its forward and its derivatives one
     kernel's (a split route's FlashAttention or cuDNN forward beside Rime's training, `primal_alone`). The
     arrays at `parameters` are the call's parameters (a bias, the sinks), whose gradients reverse mode
-    forms with the others' cotangents (`derivatives.with_tangents_formed_at`)."""
+    forms with the others' cotangents (`derivatives.with_tangents_formed_at`). With `own_reverse`, `value`'s
+    own custom VJP is its first-order reverse, `tangent`'s every other derivative (`Realization.pulled`)."""
     def meaning(*arrays):
         with contextlib.nullcontext() if precision is None else _facts.at_matmul_precision(precision):
             return tangent(*arrays)
@@ -2092,8 +2102,14 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     def formed(*tangents):
         return with_tangents_formed_at(tuple(tangents), parameters)
 
+    def pulled(pullback, arrays, cotangent, live):
+        whole = jax.tree.leaves(pullback(cotangent))
+        return tuple(whole[index] for index in live)
+
+    stated = ({"forward": lambda *arrays: jax.vjp(value, *arrays), "pulled": pulled, "nested": False}
+              if own_reverse else {"schedule": formed, "differentiated_meaning": primal_alone})
     attend = bind(Statement("test_a_fused_attention_call_in_forward_mode_holds_every_order", meaning=meaning),
-                  Realization(value, kind=KernelGlue(), schedule=formed, differentiated_meaning=primal_alone))
+                  Realization(value, kind=KernelGlue(), **stated))
     return attend(*arrays)
 
 

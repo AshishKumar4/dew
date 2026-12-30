@@ -462,6 +462,41 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
             ("cudnn", loaded(cuda_versions.cudnn_get_version)))
 
 
+CUDNN_DEVICELESS_LEAST = (9, 8)
+"""The least cuDNN, by major and minor version, XLA plans a cuDNN call with where no device is
+(`dew.nn.kernels.compiling.CUDNN_DEVICELESS`): an older one refuses each such plan ("Deviceless cuDNN
+compilation requires cuDNN >= 9.8")."""
+
+CUDA_DRIVER = "libcuda.so.1"
+"""The CUDA driver's library, by the soname every driver installs: cuDNN's runtime-compiled engines link it,
+so a cuDNN plan compiled with no device loads it too."""
+
+
+@functools.cache
+def deviceless_cudnn() -> str | None:
+    """Why this host's cuDNN plans no call with no device (a compile-only GPU's, or a GPU assumed), None where
+    it does: a plan's compile loads cuDNN, of at least `CUDNN_DEVICELESS_LEAST`, the engines it compiles
+    plans from, which link the CUDA driver's library (`CUDA_DRIVER`; without it cuDNN fails to load them,
+    CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED), and cuBLAS's distribution, whose cuBLASLt XLA's compile loads
+    beside it (without it the compile aborts). Read once: a process installs none while it runs."""
+    import ctypes
+
+    libraries = dict(cuda_libraries())
+    cudnn = libraries.get("cudnn")
+    if cudnn is None:
+        return "this host loads no cuDNN library"
+    if divmod(cudnn, 100) < CUDNN_DEVICELESS_LEAST:
+        return (f"this host's cuDNN {cudnn // 100}.{cudnn % 100} plans nothing with no device, which "
+                f"{'.'.join(map(str, CUDNN_DEVICELESS_LEAST))} first does")
+    if libraries.get("cublas") is None:
+        return "this host loads no cuBLAS, whose cuBLASLt a cuDNN plan's compile loads"
+    try:
+        ctypes.CDLL(CUDA_DRIVER)
+    except OSError as missing:
+        return f"this host loads no CUDA driver library, which cuDNN's compiled engines link: {missing}"
+    return None
+
+
 def topology_digest(serialized: bytes) -> str:
     """The digest of a GPU topology as its client serializes it
     (`jax.experimental.topologies.get_attached_topology("cuda").serialize()`): a host's GPUs, its SKU's

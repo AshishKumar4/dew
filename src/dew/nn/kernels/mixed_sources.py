@@ -399,6 +399,47 @@ def knot_mix(weights: jax.Array, table: jax.Array) -> jax.Array:
     )
 
 
+def score_source_cotangent(
+    dv: jax.Array, v_c: jax.Array, q_rows: jax.Array, cd_c: jax.Array, cr_c: jax.Array,
+    slot: int, q_acc: jax.Array | None, *, need_q_acc: bool,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Add per-source scoring contribution `c_dot * q_rows + c_rms * v_c` to `dv` and accumulate
+    `q_acc += c_dot * v_c` before updating `dv` so `v_c` and `q_acc` do not stay live beside a separate
+    `dv_score` buffer; shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    c_dot = cd_c[:, slot:slot + 1]
+    if need_q_acc:
+        term = c_dot * v_c
+        q_acc = term if q_acc is None else q_acc + term
+    return dv + c_dot * q_rows + cr_c[:, slot:slot + 1] * v_c, q_acc
+
+
+def contract_query_cotangents(
+    q_acc: jax.Array | None, w_c: jax.Array, queries: jax.Array, *, wide,
+    need_q: bool, need_w: bool, per: int | None = None, grouped: bool = False,
+) -> tuple[jax.Array | None, jax.Array | None]:
+    """Contract accumulated scoring cotangent `q_acc` (`[tile, width]`) into `(q_bar, w_bar)` for grouped
+    (`sum(q_acc, axis=0)`), factored (`per` rows per weight row), or per-token (`w_c.T @ q_acc` and
+    `q_acc @ queries.T`) modes; shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    width = queries.shape[-1]
+    if grouped:
+        q_bar = (None if not need_q else
+                 jnp.zeros((width,), wide) if q_acc is None else jnp.sum(q_acc, axis=0))
+        return q_bar, None
+    if per is not None:
+        d_q_mix = (jnp.zeros((w_c.shape[0], width), wide) if q_acc is None
+                   else jnp.sum(q_acc.reshape(w_c.shape[0], per, width), axis=1))
+        q_bar = jnp.matmul(w_c.T, d_q_mix, preferred_element_type=wide) if need_q else None
+        w_bar = jnp.matmul(d_q_mix, queries.T, preferred_element_type=wide) if need_w else None
+        return q_bar, w_bar
+    q_bar = (None if not need_q else
+             jnp.zeros_like(queries) if q_acc is None
+             else jnp.matmul(w_c.T, q_acc, preferred_element_type=wide))
+    w_bar = (None if not need_w else
+             jnp.zeros_like(w_c) if q_acc is None
+             else jnp.matmul(q_acc, queries.T, preferred_element_type=wide))
+    return q_bar, w_bar
+
+
 def _adapted_tile_pullback(
     sources: Sequence, w_c: jax.Array, queries: jax.Array, starts: jax.Array,
     cd_c: jax.Array, cr_c: jax.Array, dn_c: jax.Array, sri_c: jax.Array, *,
@@ -406,6 +447,7 @@ def _adapted_tile_pullback(
 ) -> tuple[tuple, jax.Array, jax.Array | None, jax.Array]:
     """The RMSNorm and factored-query pullback of `_adapted_pulled` over `sources`' rows, every row at once
     or a trip's (`over_row_tiles`) (rows 18759, 18794, 18901)."""
+    del width
     dn_w = jnp.asarray(dn_c, wide)
     stream_c = _weighed([starts[0, pos] for pos in range(len(sources))],
                         (wide_source(src, wide) for src in sources))
@@ -420,23 +462,13 @@ def _adapted_tile_pullback(
         st_parts.append(jnp.sum(d_stream * v_c))
         dv = starts[0, pos] * d_stream
         if pos >= pre:
-            t_idx = pos - pre
-            c_dot = cd_c[:, t_idx:t_idx + 1]
-            term = c_dot * v_c
-            q_acc = term if q_acc is None else q_acc + term
-            dv = dv + c_dot * q_rows + cr_c[:, t_idx:t_idx + 1] * v_c
+            dv, q_acc = score_source_cotangent(
+                dv, v_c, q_rows, cd_c, cr_c, pos - pre, q_acc, need_q_acc=True)
         out_sources.append(cast_source_bar(src, dv))
-    if q_mix is not None:
-        d_q_mix = (jnp.zeros_like(q_mix) if q_acc is None
-                   else jnp.sum(q_acc.reshape(w_c.shape[0], per, width), axis=1))
-        q_bar = w_c.T @ d_q_mix
-        w_bar = d_q_mix @ queries.T if weighed else None
-    else:
-        q_bar = (jnp.zeros_like(queries) if q_acc is None
-                 else jnp.matmul(w_c.T, q_acc, preferred_element_type=wide))
-        w_bar = (None if not weighed else
-                 jnp.zeros_like(w_c) if q_acc is None
-                 else jnp.matmul(q_acc, queries.T, preferred_element_type=wide))
+    q_bar, w_bar = contract_query_cotangents(
+        q_acc, w_c, queries, wide=wide, need_q=True, need_w=weighed,
+        per=per if q_mix is not None else None)
+    assert q_bar is not None
     return tuple(out_sources), q_bar, w_bar, jnp.stack(st_parts)
 
 

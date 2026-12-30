@@ -31768,13 +31768,13 @@ null,
 1516572672,
 "task"
 ],
-"tests/test_loop_stopping.py::test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes[sm103, 2 rows of 32 documents]": [
+"tests/test_loop_stopping.py::test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes[sm103 rime, 2 rows of 32 documents]": [
 9.8,
 6.507,
 739053568,
 "task"
 ],
-"tests/test_loop_stopping.py::test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes[sm103, 32 rows of two documents right-padded]": [
+"tests/test_loop_stopping.py::test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes[sm103 rime, 32 rows of two documents right-padded]": [
 20.002,
 61.209,
 739053568,

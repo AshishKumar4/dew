@@ -443,12 +443,8 @@ def _shift_tile_pullback(
             if cfg.need_starts:
                 st_parts[pos] = st_parts[pos] + jnp.sum(d_stream_c * v_c)
         if pos >= cfg.pre:
-            t_idx = pos - cfg.pre
-            c_dot = cd_c[:, t_idx:t_idx + 1]
-            dv = dv + c_dot * q_rows_c + cr_c[:, t_idx:t_idx + 1] * v_c
-            if need_q_acc:
-                term = c_dot * v_c
-                q_acc = term if q_acc is None else q_acc + term
+            dv, q_acc = mixed_sources.score_source_cotangent(
+                dv, v_c, q_rows_c, cd_c, cr_c, pos - cfg.pre, q_acc, need_q_acc=need_q_acc)
         if cfg.shifted_partial and pos == n - 1:
             assert isinstance(src, mixed_sources.Partial)
             out_sources.append(mixed_sources.Partial((dv + d_out_w).astype(src.state.dtype),
@@ -456,15 +452,11 @@ def _shift_tile_pullback(
         else:
             out_sources.append(mixed_sources.cast_source_bar(src, dv))
 
-    if grouped:
-        q_part = (None if not need_q else
-                  jnp.zeros((cfg.width,), cfg.wide) if q_acc is None else jnp.sum(q_acc, axis=0))
-    else:
-        q_part = (None if not need_q else
-                  jnp.zeros_like(queries_w) if q_acc is None
-                  else jnp.matmul(w_c.T, q_acc, preferred_element_type=cfg.wide))
-        if w_part is not None and q_acc is not None:
-            w_part = w_part + jnp.matmul(q_acc, queries_w.T, preferred_element_type=cfg.wide)
+    q_part, w_q_part = mixed_sources.contract_query_cotangents(
+        q_acc, w_c, queries_w, wide=cfg.wide, need_q=need_q,
+        need_w=(not grouped and w_part is not None), grouped=grouped)
+    if w_part is not None and w_q_part is not None:
+        w_part = w_part + w_q_part
 
     b_out = jnp.stack(b_parts, axis=0 if grouped else 1) if b_parts else None
     st_out = jnp.stack(st_parts) if st_parts else None

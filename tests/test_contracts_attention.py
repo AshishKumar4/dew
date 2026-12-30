@@ -882,7 +882,8 @@ def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     query = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]), generation.routes() as taken:
         assert generation.device_generation() == generation.lowering_generation() == "sm90"
-        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "rime"
+        # An H100's reference (`attention_kernels.MEASURED_REFERENCES`): FlashAttention-3 takes a bf16 call.
+        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "flash"
         assert attention_kernels.cudnn_max_head_dim() == 256
         jax.eval_shape(lambda q: attention.scaled_dot_product_attention(q, q, q), query)
     assert taken and all(route.target == "sm90" for route in taken), taken
@@ -897,23 +898,126 @@ def _routed(implementation: str, query, key, **facts) -> str:
         return refused.kernel
 
 
-@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width", "taken"), [
-    ("sm90", jnp.bfloat16, 4, 1024, 128, "rime"), ("sm100", jnp.bfloat16, 8, 2048, 128, "rime"),
-    ("sm80", jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", jnp.float32, 4, 1024, 64, "rime"),
-    ("sm90", jnp.float32, 4, 1, 128, "rime"),
-], ids=["h100 bf16", "b200 bf16", "a100 bf16", "a100 fp32", "h100 decode"])
-def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(
-        target, dtype, rows, queries, width, taken):
-    """An auto call's route: Rime's launch, but before sm90 (an A100), where Rime's is measured behind
-    FlashAttention-2 (`attention_kernels._attention_preferred`), FlashAttention's where it takes the call
-    (bf16), Rime's where it refuses it (fp32)."""
+@pytest.mark.parametrize(("target", "portable", "dtype", "rows", "queries", "width", "taken"), [
+    ("sm90", False, jnp.bfloat16, 4, 1024, 128, "flash"),
+    ("sm100", False, jnp.bfloat16, 8, 2048, 128, "cudnn"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, 256, "cudnn"),
+    ("sm103", True, jnp.bfloat16, 2, 8192, 256, "rime"),
+    ("sm80", False, jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", False, jnp.float32, 4, 1024, 64, "rime"),
+    ("sm100", False, jnp.float32, 8, 2048, 128, "rime"), ("sm90", False, jnp.float32, 4, 1, 128, "rime"),
+    ("sm120", False, jnp.bfloat16, 4, 1024, 128, "rime"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, "band", "rime"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, "dense", "cudnn"),
+], ids=["h100 bf16", "b200 bf16", "b300 bf16", "any b300 bf16", "a100 bf16", "a100 fp32", "b200 fp32",
+        "h100 decode", "unmeasured bf16", "b300 band bias", "b300 dense bias"])
+def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call(
+        target, portable, dtype, rows, queries, width, taken):
+    """An auto call's route on a GPU (`attention_kernels.MEASURED_REFERENCES`): the reference Rime's launch
+    is measured behind there where it takes the call, FlashAttention on an A100 and an H100 and cuDNN on a
+    B200 and a B300 (bf16), a bias written out among them; Rime's where it refuses it (fp32), in a program
+    for any GPU of the generation, which holds no cuDNN plan (`portable`), on a generation no reference is
+    measured against, and for a compact bias (a band of 256 keys a query), which Rime's launch reads as
+    stated and the reference written out `[B, H, Q, K]`."""
+    bias, width = (width, 128) if width in ("band", "dense") else (None, width)
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
     facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
              else {"causal": True})
-    with generation.assumed(target):
+    if bias == "band":
+        facts["bias"] = attention.BandBias(jax.ShapeDtypeStruct((rows, 32, queries, 256), jnp.float32),
+                                           jax.ShapeDtypeStruct((rows, queries), jnp.int32))
+    elif bias == "dense":
+        facts["bias"] = jax.ShapeDtypeStruct((rows, 32, queries, keys), dtype)
+    with generation.assumed(target, portable=portable):
         assert _routed("auto", query, key, **facts) == taken
+
+
+@pytest.mark.parametrize(("target", "scope"), [("sm90", "forward mode"), ("sm103", "forward mode"),
+                                               ("sm90", "plain")],
+                         ids=["an H100 in forward mode", "a B300 in forward mode", "an H100's plain jvp"])
+def test_a_forward_derivative_of_attention_walks_rimes_key_blocks_where_its_reference_is_reverse_only(
+        target, scope):
+    """A bf16 causal call (one row of 8192 queries, 8 heads of 128) differentiated forward, compiled for an
+    H100 or a B300: within a forward derivative's block (`forward_mode_attention`, an sCM student's JVP)
+    Rime's, its launch walking its keys a block at a time for its value and its tangent, never the reference
+    the call takes outside it (FlashAttention-3, cuDNN); and a plain `jax.jvp` of the H100's FlashAttention,
+    a kernel of a reverse-only rule, its tangent Rime's meaning walked the same way
+    (`attention.forward_differentiable`'s `own_reverse`) where a custom VJP refused it: no compiled value
+    holds the call's `[B, H, Q, K]` scores. Its reverse mode stays FlashAttention's own, its forward and
+    backward launches, no walk of Rime's beside them."""
+    import math
+
+    from kernel_compile import lowered_for
+
+    from dew.telemetry import hlo
+
+    query = jax.ShapeDtypeStruct((1, 8192, 8, 128), jnp.bfloat16)
+    within = attention.forward_mode_attention if scope == "forward mode" else contextlib.nullcontext
+    with generation.assumed(target):
+        assert _routed("auto", query, query, causal=True) == {"sm90": "flash", "sm103": "cudnn"}[target]
+        with within():
+            assert _routed("auto", query, query, causal=True) == ("rime" if scope == "forward mode" else
+                                                                  "flash")
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    def tangent(q, k, v):
+        with within():
+            return jax.jvp(attended, (q, k, v), (q, k, v))[1]
+
+    compiled = lowered_for(tangent, (query, query, query), target).compile()
+    scores = 8 * 8192 * 8192
+    held = [tuple(op.proto.shape.dimensions) for module in hlo.compiled_modules(compiled)
+            for op in hlo.instructions(module) if math.prod(op.proto.shape.dimensions) >= scores]
+    assert not held, held
+    if scope == "plain":
+        from jax.extend.mlir import ir
+
+        from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+        def flash_call(operation):
+            if operation.name != "stablehlo.custom_call":
+                return None
+            target = ir.StringAttr(operation.attributes["call_target_name"]).value
+            return target if "flash" in target else None
+
+        def loss(q, k, v):
+            return jnp.sum(attended(q, k, v).astype(jnp.float32))
+
+        forward = lowered_for(attended, (query, query, query), target)
+        trained = lowered_for(jax.grad(loss, argnums=(0, 1, 2)), (query, query, query), target)
+        launched = reached_operations(forward, flash_call)
+        assert launched and len(reached_operations(trained, flash_call)) > len(launched), launched
+        assert not reached_operations(trained, rime_launch), reached_operations(trained, rime_launch)
+
+
+def test_a_b300_calls_cudnn_default_lowers_where_this_hosts_cudnn_plans_and_refuses_elsewhere():
+    """A bf16 causal call on a compile-only B300, whose default is cuDNN's (`MEASURED_REFERENCES`): it lowers
+    on cuDNN where this host's cuDNN plans with no device (`dew._cache.deviceless_cudnn` None), and elsewhere
+    refuses, naming cuDNN and why (`selection.Unlowerable`, row 4616): Rime's launch never lowers in its
+    place."""
+    from kernel_compile import lowered_for
+
+    from dew import _cache
+    from dew.nn.kernels.selection import Unlowerable
+
+    query = jax.ShapeDtypeStruct((2, 1024, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 1024, 8, 128), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    with generation.routes() as routes:
+        if (why := _cache.deviceless_cudnn()) is None:
+            lowered_for(attended, (query, key, key), "sm103")
+        else:
+            with pytest.raises(Unlowerable) as refused:
+                lowered_for(attended, (query, key, key), "sm103")
+            assert (refused.value.kernel, refused.value.why) == ("cudnn", why), refused.value
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken <= {"cudnn"}, routes
 
 
 def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
@@ -991,18 +1095,19 @@ def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
-    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic."""
+    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic: Rime's launches,
+    named where a reference is these GPUs' default (`attention_kernels.MEASURED_REFERENCES`)."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common
     from dew.nn.numerics import Numerics
 
     def packed(query, key, value, gate, qw, kw, cos, sin, segments, dout):
-        return _gated_attention("auto", cos, sin, segment_ids=segments, max_segments=17)(
+        return _gated_attention("rime", cos, sin, segment_ids=segments, max_segments=17)(
             query, key, value, gate, qw, kw, dout)
 
     def step(query, key, value):
-        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True),
-                            query, key, value)
+        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True,
+                                              implementation="rime"), query, key, value)
         return pull(out)
 
     shape = jax.ShapeDtypeStruct
@@ -1066,10 +1171,12 @@ def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_
     key = jax.ShapeDtypeStruct((2, 256, 2, 128), jnp.bfloat16)
     small = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", shared_limit=4 * 1024, multiprocessors=132,
                       host_links={})
+    # A capped call, which the H100's reference (FlashAttention-3, `MEASURED_REFERENCES`) takes none of:
+    # Rime's where its planner takes it.
     with generation.assumed("sm90"):
-        assert _routed("auto", query, key, causal=True) == "rime"
+        assert _routed("auto", query, key, causal=True, softcap=30.0) == "rime"
     with generation.assumed(small):
-        assert _routed("auto", query, key, causal=True) != "rime"
+        assert _routed("auto", query, key, causal=True, softcap=30.0) != "rime"
         with pytest.raises(KernelRefused) as refused:
             attention.resolve_implementation("rime", query, key, causal=True, published=False)
     assert refused.value.first.code == "plan", refused.value
