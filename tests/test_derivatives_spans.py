@@ -339,12 +339,12 @@ def test_a_held_span_whose_raw_product_qwix_intercepts_holds_a_program_for_each_
 
 
 def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_past_it():
-    """A declared derivative whose backward contracts its cotangent with a raw `jax.lax.dot_general`, in
-    models Qwix quantizes every product of: its backward runs with Qwix's dispatch suspended wherever JAX
+    """A declared derivative whose backward contracts its cotangent with a raw `jax.lax.dot_general`, in a
+    model Qwix quantizes every product of: its backward runs with Qwix's dispatch suspended wherever JAX
     traces it (`derivatives._InContext.suspended`), as Qwix's own quantized products take theirs from what
-    their forward decided, so its gradient pulled back within a model's call is the one pulled back past
-    another's, the rule's own off any model, never a contraction a provider quantizes, and numbers, within the
-    call alone."""
+    their forward decided, so its pullback applied within the model's call is the one applied once the call
+    returned, the rule's own off any model, never a contraction a provider quantizes, and numbers, within
+    the call alone."""
     qwix = pytest.importorskip("qwix")
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Protected
@@ -361,26 +361,23 @@ def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_pas
 
     declared = derivatives.declared_derivative(Protected(), product, lambda x: (product(x), None),
                                                backward)
+    pulled = []
 
-    class Within(nn.Module):
+    class Pulling(nn.Module):
         @nn.compact
         def __call__(self, x):
-            return jax.grad(lambda x: jnp.sum(declared(x)))(x)
-
-    class Past(nn.Module):
-        @nn.compact
-        def __call__(self, x):
-            return declared(x)
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return pull(jnp.ones_like(out))[0]
 
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    within, past = (qwix.quantize_model(model(), qwix.QtProvider([rule])) for model in (Within, Past))
     x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
-    inside = np.asarray(jax.jit(lambda x: within.apply({}, x))(x))
-    outside = np.asarray(jax.jit(jax.grad(lambda x: jnp.sum(past.apply({}, x))))(x))
-    np.testing.assert_array_equal(inside, outside)
-    # The rule's own gradient off any model, which no provider quantizes.
-    whole = jax.jit(jax.grad(lambda x: jnp.sum(declared(x))))(x)
-    np.testing.assert_array_equal(outside, np.asarray(whole))
+    cotangent = jnp.ones((2, 4), jnp.float32)
+    within = qwix.quantize_model(Pulling(), qwix.QtProvider([rule])).apply({}, x)
+    (past,) = pulled[-1](cotangent)
+    (whole,) = jax.vjp(declared, x)[1](cotangent)
+    np.testing.assert_array_equal(np.asarray(within), np.asarray(past))
+    np.testing.assert_array_equal(np.asarray(past), np.asarray(whole))
 
 
 def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():
