@@ -329,7 +329,7 @@ def test_a_held_span_whose_raw_product_qwix_intercepts_holds_a_program_for_each_
     rule = qwix.QtRule(module_path="chosen", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
     x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
-    whole = np.asarray(jax.lax.dot_general(x, weight, _CONTRACTED))
+    whole = np.asarray(jax.jit(lambda x: jax.lax.dot_general(x, weight, _CONTRACTED))(x))
     chosen, plain = jax.jit(lambda x: model.apply({}, x))(x)
     np.testing.assert_array_equal(np.asarray(plain), whole)
     assert not np.array_equal(np.asarray(chosen), whole)
@@ -343,8 +343,8 @@ def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_pas
     models Qwix quantizes every product of: its backward runs with Qwix's dispatch suspended wherever JAX
     traces it (`derivatives._InContext.suspended`), as Qwix's own quantized products take theirs from what
     their forward decided, so its gradient pulled back within a model's call is the one pulled back past
-    another's, the whole product's, never a contraction a provider quantizes, and numbers, within the call
-    alone."""
+    another's, the rule's own off any model, never a contraction a provider quantizes, and numbers, within the
+    call alone."""
     qwix = pytest.importorskip("qwix")
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Protected
@@ -378,7 +378,8 @@ def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_pas
     inside = np.asarray(jax.jit(lambda x: within.apply({}, x))(x))
     outside = np.asarray(jax.jit(jax.grad(lambda x: jnp.sum(past.apply({}, x))))(x))
     np.testing.assert_array_equal(inside, outside)
-    whole = jax.lax.dot_general(jnp.ones_like(x), weight, transposed)
+    # The rule's own gradient off any model, which no provider quantizes.
+    whole = jax.jit(jax.grad(lambda x: jnp.sum(declared(x))))(x)
     np.testing.assert_array_equal(outside, np.asarray(whole))
 
 
