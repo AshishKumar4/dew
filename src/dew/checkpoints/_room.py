@@ -182,12 +182,14 @@ def by_owner(phase: str, delete: Callable[[], None]) -> None:
 def deletion_settled(checkpoints: Checkpoints) -> None:
     """The last projection's deletion (`Checkpoints._project`) joined by its owner, every process at one
     meeting (`by_owner`), raising what it failed on on every one: process 0's own failure, a `PeerFailure`
-    on the others. Its worker is drained whole, an interrupt let into the first wait landing once it has
-    ended, under a firm hold that none stops it in; the cut is let go as the meeting's outcome, alike on
-    every process, and held on every one where the meeting was cancelled, for a later one, a close's or the
-    next projection's, to settle together (rows 21411: an interrupt left the deletion running unjoined;
-    Code-12's review: a second one left process 0's worker running, its peers past the cut). A step whose
-    deletion failed reads as cut, and its leftovers go at a later process's first projection."""
+    on the others. The whole settle runs held (`interrupts_held`), an interrupt let into the first wait for
+    the worker alone (`interrupts_let`): one landing there lands once the worker has ended, drained whole,
+    and the meeting is cancelled on every process, each holding the cut for a later settle together, a
+    close's or the next projection's; one landing anywhere else lands once the cut is let go or held as the
+    meeting's outcome, alike on every process (row 21411: an interrupt left the deletion running unjoined;
+    Code-12's review: a later one left process 0 holding a cut its peers let go, its next close meeting them
+    at that settle alone). A step whose deletion failed reads as cut, and its leftovers go at a later
+    process's first projection."""
     if (deleting := checkpoints._deleting) is None:
         return
     worker, failures, _ = deleting
@@ -197,18 +199,18 @@ def deletion_settled(checkpoints: Checkpoints) -> None:
             try:
                 interrupts_let(worker.join)
             finally:
-                with interrupts_held():
-                    worker.join()
+                worker.join()
         if failures:
             raise failures[0]
 
-    try:
-        by_owner("a projection's deletion settled", joined)
-    except BaseException as ended:
-        if isinstance(ended, Exception) and not isinstance(ended, PeerCancelled):
-            checkpoints._deleting = None
-        raise
-    checkpoints._deleting = None
+    with interrupts_held():
+        try:
+            by_owner("a projection's deletion settled", joined)
+        except BaseException as ended:
+            if isinstance(ended, Exception) and not isinstance(ended, PeerCancelled):
+                checkpoints._deleting = None
+            raise
+        checkpoints._deleting = None
 
 
 def cleared_by_owner(checkpoints: Checkpoints, failed: BaseException) -> None:

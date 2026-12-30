@@ -733,6 +733,10 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
     second interrupt)."""
     [report] = run_pool("interrupted_deletion", tmp_path, 1, script=ROOM_WORKER, devices=1, timeout=300)
     assert report == {"raised": "KeyboardInterrupt", "running": False}, report
+    # Two processes, an interrupt landing on process 0 as it waits at the deletion's settling meeting past
+    # its word: its close raises it, the deletion let go on both, and both close again together.
+    late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert late == [{"raised": "KeyboardInterrupt"}, {"raised": None}], late
 
 
 @pytest.mark.distributed

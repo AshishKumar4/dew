@@ -451,6 +451,52 @@ def interrupted_deletion(args) -> dict:
     return {"raised": raised, "running": running}
 
 
+def late_interrupt(args) -> dict:
+    """Two processes saving every step of a fit into one directory, keeping its older steps' weights alone,
+    then closing their checkpoints, process 1 three seconds late: an interrupt lands on process 0 as it waits
+    at the meeting that settles the projection's deletion (`_room.deletion_settled`), past its own word, and
+    its close raises it; both close again. Reports the failure each first close raised (Code-12's review:
+    process 0 kept the deletion it settled with its peers, and its second close met them at that settle
+    alone)."""
+    import os
+    import signal
+    import sys
+    import time
+
+    import jax
+    from affine_run import Regression
+
+    from dew.checkpoints import Checkpoints, Keep
+
+    checkpoints = Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True))
+    fitted(checkpoints, Regression(), steps=4)
+
+    def meeting() -> bool:
+        """Whether the run's thread waits at the deletion's settling meeting."""
+        frame, names = sys._current_frames().get(threading.main_thread().ident), set()
+        while frame is not None:
+            names.add(frame.f_code.co_name)
+            frame = frame.f_back
+        return {"deletion_settled", "_round"} <= names
+
+    def interrupting() -> None:
+        while not meeting():
+            time.sleep(0.005)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    if jax.process_index() == 0:
+        threading.Thread(target=interrupting, daemon=True).start()
+    else:
+        time.sleep(3)
+    raised = None
+    try:
+        checkpoints.close()
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    checkpoints.close()
+    return {"raised": raised}
+
+
 def replica_local(args) -> dict:
     """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
     disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
@@ -666,6 +712,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "untransported_projection": unclearable, "unlockable_local": unclearable,
          "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
+         "late_interrupt": late_interrupt,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
