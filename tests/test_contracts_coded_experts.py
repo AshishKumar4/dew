@@ -450,6 +450,7 @@ def _fp8_bank(rng, depth: int, width: int, count: int | None = None):
         weight = rng.standard_normal((width, depth), np.float32) * np.exp2(rng.integers(-15, 16, (width, 1)))
         codes, scales = codecs.quantize_fp8_blocks(weight.astype(np.float32))
         packed = codec.as_packed({'w.weight': codes, 'w.weight_scale_inv': scales}, 'w.weight')
+        assert isinstance(packed, codecs.PackedWeight)
         held.append(packed.bank())
         np.testing.assert_array_equal(np.asarray(held[-1].decoded()).T,
                                       codecs.dequantize_fp8_blocks(codes, scales))

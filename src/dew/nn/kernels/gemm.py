@@ -75,6 +75,7 @@ from dew.nn.kernels.formats import (
     MxFp8Bank,
     NvFp4,
     NvFp4Block,
+    PackedBank,
     TernaryWeights,
 )
 from dew.nn.kernels.gemm_xla import (
@@ -124,7 +125,7 @@ if TYPE_CHECKING:
     from dew._rime.composites import Quote
 
 
-def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | NvFp4 | TernaryWeights | Bf16Window | MxFp8Bank,
+def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | PackedBank | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
@@ -155,7 +156,6 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | NvFp4 | TernaryWeights | Bf
         transpose_rhs, paired, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, Fp8Bank):
-        # Rows no FP8 rounds read its values (`Fp8Bank`): a product of its codes is `blockwise_fp8_product`'s.
         rhs, layer, transpose_rhs = _decoded_for(rhs if layer is None else rhs.layer(layer), lhs), None, True
     if isinstance(rhs, MxFp8Bank):
         rhs, layer, mx_out = _mxfp8_served(

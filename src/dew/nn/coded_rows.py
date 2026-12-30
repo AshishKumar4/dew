@@ -134,7 +134,7 @@ class Fp8Rows(NamedTuple):
 def fp8_row_codes(x: jax.Array, form: str) -> Fp8Rows:
     """`x` `[rows, depth]` rounded to `form`, a format of FP8 rows (`fake_quant.FP8_ROWS`), as its codes and
     each 128-deep step's scale, its block's."""
-    rows, depth = x.shape
+    depth = x.shape[-1]
     steps = -(-depth // SCALE_DEPTH)
     block, power = fp8_row_blocks(form, steps * SCALE_DEPTH)
     codes, scales = fp8_rows(_to_steps(x), block, power_of_two=power)
@@ -182,7 +182,9 @@ def _fp8_bank_tangent(wide: bool, primals: tuple, tangents: tuple, value: jax.Ar
     x, _, planes, group_sizes, table, first = primals
     if first is not None:
         planes = tuple(jax.lax.dynamic_slice_in_dim(plane, first, group_sizes.shape[0]) for plane in planes)
-    matrices = Fp8Bank(*jax.lax.stop_gradient(planes)).decoded(at_least_fp32(x.dtype))
+    codes, scales = planes
+    held = Fp8Bank(jax.lax.stop_gradient(codes), jax.lax.stop_gradient(scales))
+    matrices = held.decoded(at_least_fp32(x.dtype))
     moved = tangents[0] if table is None else tangents[0][table]
     return xla_ragged_dot(moved.astype(matrices.dtype), matrices, group_sizes,
                           preferred_element_type=matrices.dtype).astype(value.dtype)

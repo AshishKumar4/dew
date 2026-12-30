@@ -24,14 +24,7 @@ from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels import formats
 from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.product import SCALE_DEPTH
-from dew.nn.moe import (
-    Adapters,
-    _computed,
-    _ExpertKernel,
-    _plain_rows,
-    adapted_rows,
-    expert_projection,
-)
+from dew.nn.moe import Adapters, _computed, _ExpertKernel, _plain_rows, adapted_rows, expert_projection
 from dew.nn.residuals import Residual
 
 
@@ -58,7 +51,7 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
 
 
-def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: formats.Fp8Bank | Layered,
+def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
                  axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
     matrix on. Where mesh axes split the bank into shares of whole steps of 128 inputs, each device codes and
@@ -68,6 +61,7 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: formats.F
 
     def product(rows: RoundedRows, held, table, sizes, wide: bool) -> jax.Array:
         bank, first = (held.stack, held.layer * sizes.shape[0]) if isinstance(held, Layered) else (held, None)
+        assert isinstance(bank, formats.Fp8Bank)
         flat = dataclasses.replace(bank, codes=bank.codes.reshape(-1, *bank.codes.shape[-2:]),
                                    scales=bank.scales.reshape(-1, *bank.scales.shape[-2:]))
         return fp8_bank_product(rows.x, rows.codes, flat, sizes, table=table, first=first, wide=wide)
