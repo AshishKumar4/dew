@@ -300,20 +300,6 @@ def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path,
         _judged_pooled("ruled past", dataclasses.replace(verdict, defers_to="ruled past, conditioned"))
 
 
-def test_a_judge_asks_for_the_weighed_draws_its_site_is_left_to_once_none_is_made(tmp_path, monkeypatch):
-    from check1_judge import Verdict, _judged_pooled
-    from check1_wire import LATER, POOL
-    from map_judge import LaterUnits
-
-    monkeypatch.setenv(POOL, str(tmp_path))
-    monkeypatch.setenv(LATER, str(tmp_path / "later.json"))
-    with pytest.raises(LaterUnits):
-        _judged_pooled("a site, conditioned", Verdict(256, ("a site, conditioned",), (1,), library=False,
-                                                      offset=1600))
-    asked = json.loads((tmp_path / "later.json").read_text())
-    assert (asked["from"], asked["to"]) == (0, 64)
-
-
 def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path, monkeypatch):
     """A sharded test's judge (POOL) judges the sites its map tasks' manifests name from their records,
     none of its body run (`judged_from_records`): a product on par passes and a bfloat16 one fails with the

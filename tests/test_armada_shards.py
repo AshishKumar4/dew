@@ -2,7 +2,6 @@
 seeds sharded across map tasks that record their draws and one judge that pools them, on small test files
 written here, each task run as armada starts it."""
 
-import dataclasses
 import json
 import os
 import re
@@ -261,17 +260,6 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
                          looks=looks(512))
     assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
-    # A weighed check's units after the last of the site's: its declared seeds, then the rest of its looks;
-    # in none of the first wave, where its judge last stopped among them.
-    weighed = dataclasses.replace(mark, weighed=staged_units(128), weighed_per_task=320, weighed_timed=128,
-                                  weighed_looks=looks(128))
-    assert ci.costs.waves_of(weighed) == [*ci.costs.waves_of(mark), (640, 768), (768, 1280)]
-    assert ci.costs.waves_of(weighed, 640)[1:] == ci.costs.waves_of(weighed)[4:]
-    assert ci.costs.waves_of(weighed, 704) == ci.costs.waves_of(weighed, 640)
-    assert ci.costs.draws_of(weighed)[-3:] == [(640, 768), (768, 1088), (1088, 1280)]
-    assert ci.costs.cut_draws(weighed, {False: None, True: None}, 30.0, stop=704)[-4:] == [
-        (576, 640), (640, 768), (768, 1088), (1088, 1280)]
-    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1088)] == [0, 1, 1, 2]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]
     assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),
@@ -1217,6 +1205,28 @@ def test_undecided():
 undecided (Inconclusive)."""
 
 
+WEIGHED = PRODUCT + UNDECIDED.partition("@pytest.mark")[0] + """@pytest.fixture
+def held():
+    def held(arm, label):
+        assert_as_exact(as_given(arm), as_given(rounded), draw, label, seeds=8, truth_fn=as_given(exact),
+                        conditioning=8,
+                        conditioning_scale=lambda inputs, seed: np.matmul(*map(np.abs, inputs)))
+    return held
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=8, conditioning_per_task=40)
+def test_on_par(held):
+    held(rounded, "a product on par")
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=8, conditioning_per_task=40)
+def test_undecided(held):
+    held(mixed, "a mixed product")
+"""
+"""Two sites whose undecided verdict a weighed check of 8 more seeds is to settle, each draws of its own: one
+on par, which its first look decides, and `UNDECIDED`'s."""
+
+
 INLINE_SITE = SITE.replace(
     '''    with Path("runs-judge").open("a") as runs:''',
     '''    if not os.environ.get("DEW_CHECK1_POOL"):
@@ -1375,6 +1385,51 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
             continue
         assert (row["name"], row["exitCode"], row.get("first_failure")) == (
             pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
+
+
+def test_a_weighed_check_is_drawn_once_its_site_is_left_undecided_and_not_where_it_passed(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """The plan's waves run as the train CI runs them, the next only while the judge asks for more: a site its
+    first look decides draws nothing else, and one undecided at its last look draws its weighed check's units,
+    which follow its own in the plan's numbers and begin at 0 in the ask, a look at a time, and is judged by
+    them. The next plan of such a site draws its own looks at once, and its weighed ones only once asked: a
+    judge passing at its last look never read the 17,352 CPU-seconds that one drew."""
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, WEIGHED)
+    whole = staged_units(8)
+
+    def drawn(entries: dict[str, dict], test: str) -> tuple[list[tuple[int, int]], dict, list[dict]]:
+        """The units `test`'s map tasks drew until its judge asked for none, its last row and its asks."""
+        maps = [entries[name] for name in entries[site_task(ci, test)]["after"]]
+        inputs, spans, asks, row = tmp_path / f".verdict/{test}", [], [], {"more": True}
+        for wave in sorted({entry.get("later", 0) for entry in maps}):
+            if not row.get("more"):
+                break
+            due = [entry for entry in maps if entry.get("later", 0) == wave]
+            kept = inputs / f"judge-{wave}"
+            row = judge_pool(ci, monkeypatch, out, entries[site_task(ci, test)], due, inputs=inputs / "pool",
+                             judge_artifacts=kept, start_index=len(spans))
+            for entry in due:
+                start, _, stop = entry["split"].rpartition(".draws-")[2].partition("-")
+                spans.append((int(start), int(stop)))
+            if row.get("more"):
+                asks.append(json.loads((kept / "check1-later.json").read_text()))
+        return spans, row, asks
+
+    entries = planned(ci)
+    spans, row, asks = drawn(entries, "test_on_par")
+    assert (spans, row["exitCode"], asks) == ([(0, 8)], 0, [])
+    spans, row, asks = drawn(entries, "test_undecided")
+    assert spans == [(0, 8), (8, whole), (whole, whole + 8), (whole + 8, 2 * whole)]
+    assert [(ask["from"], ask["to"]) for ask in asks] == [(8, whole), (0, 8), (8, whole)]
+    assert (row["exitCode"], failure(row), row.get(ci.STOPPED)) == (1, "Inconclusive", 2 * whole)
+    passed(cache_worker, ci.STOPPED, 2 * whole)
+    source = tmp_path / "tests/test_site.py"
+    source.write_text(source.read_text() + "\nCHANGED = 1\n")
+    again = planned(ci)
+    assert [(entry["split"], bool(entry.get("later")))
+            for entry in map(again.get, again[site_task(ci, "test_undecided")]["after"])] == [
+        (f"test_undecided.draws-0-{whole}", False), (f"test_undecided.draws-{whole}-{whole + 8}", True),
+        (f"test_undecided.draws-{whole + 8}-{2 * whole}", True)]
 
 
 CELLED = GATED.split("\n\n@pytest.mark.check1_shards")[0] + """

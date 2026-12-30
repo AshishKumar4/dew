@@ -11,6 +11,7 @@ import json
 import math
 import multiprocessing
 import os
+import resource
 import sys
 import threading
 import time
@@ -132,6 +133,9 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     if count <= 1:
         return [work(rows)]
     forked = multiprocessing.get_context("fork")
+    # Three descriptors a process: 341 of them are past the 1,024 that most shells give, and a machine has 360 CPUs.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
     def answered(some: list[tuple[str, str]], sends: Connection) -> None:
         sends.send(work(some))
