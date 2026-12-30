@@ -91,7 +91,8 @@ class Selected:
                 return cls(None, local, {})
         else:
             step = prepared.step
-            local = checkpoints._local_latest(pinned=step) if prepared.local == step else None
+            local = (checkpoints._local_latest(pinned=(step, prepared.custom.get("save")))
+                     if prepared.local == step else None)
             if step == prepared.local and step != local:
                 raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
