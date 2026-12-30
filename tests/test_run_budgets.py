@@ -168,7 +168,8 @@ def test_a_window_summed_otherwise_than_the_step_sums_is_relaid_empty_or_part_fi
     three, shortened = fitted(steps=3), fitted(examples=5 * BATCH)
     assert occupied(three.window) == 3 and int(shortened.microstep) == 5 and not occupied(shortened.window)
     for window in (shortened.window, three.window):
-        assert not kept_window(window, stacked(window), read=True) and relays(window, stacked(window))
+        assert not kept_window(window, stacked(window), read=True)
+        assert relays(window, stacked(window)) is not None
 
 
 class Signed(Pulled):

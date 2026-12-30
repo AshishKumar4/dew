@@ -49,7 +49,7 @@ A TPU fuses the cast into the matmul, so the copy there only adds writes.
 """
 
 import math
-from typing import NamedTuple, Self, cast
+from typing import NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
@@ -232,12 +232,13 @@ def handed_gradient_shardings(mesh: jax.sharding.Mesh, param_shardings, gradient
     )
 
 
-def _handed_over(paths: tuple[tuple[str, ...], ...], sharding: jax.sharding.NamedSharding) -> HandedCopies:
-    """`paths`' copies stacked as `sharding`, a stack's, lies: over its leading dimension's axes."""
-    parts = spec_partitions(sharding.spec)
+def _handed_over(paths: tuple[tuple[str, ...], ...], spec: jax.sharding.PartitionSpec,
+                 mesh: jax.sharding.Mesh) -> HandedCopies:
+    """`paths`' copies stacked as a stack placed by `spec` on `mesh` lies, over its leading dimension's
+    axes."""
+    parts = spec_partitions(spec)
     lead = parts[0] if parts else None
-    return HandedCopies(paths, (lead,) if isinstance(lead, str) else tuple(lead or ()),
-                        cast(jax.sharding.Mesh, sharding.mesh))
+    return HandedCopies(paths, (lead,) if isinstance(lead, str) else tuple(lead or ()), mesh)
 
 
 def stacked_in(gradient: Variables | None, params: Variables) -> HandedCopies | None:
@@ -250,7 +251,10 @@ def stacked_in(gradient: Variables | None, params: Variables) -> HandedCopies | 
     stacked = [(dict_keys(path), held) for (path, held), matrix in zip(
         jax.tree_util.tree_leaves_with_path(gradient), jax.tree.leaves(params), strict=True)
         if held.ndim == matrix.ndim + 1]
-    return _handed_over(tuple(path for path, _ in stacked), stacked[0][1].sharding) if stacked else None
+    if not stacked:
+        return None
+    sharding = stacked[0][1].sharding
+    return _handed_over(tuple(path for path, _ in stacked), sharding.spec, sharding.mesh)
 
 
 def handed_in(placement: Variables | None) -> HandedCopies | None:
@@ -262,7 +266,7 @@ def handed_in(placement: Variables | None) -> HandedCopies | None:
     leaves = jax.tree_util.tree_leaves_with_path(held)
     if not leaves:
         return None
-    return _handed_over(tuple(dict_keys(path) for path, _ in leaves), leaves[0][1])
+    return _handed_over(tuple(dict_keys(path) for path, _ in leaves), leaves[0][1].spec, leaves[0][1].mesh)
 
 
 def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype],

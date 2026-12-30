@@ -125,7 +125,7 @@ def allocated_window(pending: Accumulation, placement: Placement[Accumulation | 
     return program(donated)
 
 
-def relaid(window: Accumulation, params: Variables, pending: Accumulation,
+def relaid(window: Accumulation, sums: Variables, params: Variables, pending: Accumulation,
            placement: Placement[TrainState]) -> Accumulation:
     """`window`, a state's, its gradient sums laid out as `pending`'s, the window of a step placed as
     `placement` that replays its batches but sums otherwise (`dew.state.relays`): each looped block's copy's
@@ -134,12 +134,12 @@ def relaid(window: Accumulation, params: Variables, pending: Accumulation,
     (`handed_in`), each matrix's sum added into a stack of none as a backward adds a matrix's own gradient
     beside its copy's (`with_partials`). Exact: the sums are the same, laid out otherwise, and every other
     leaf is as the window holds it."""
-    held, wanted = stacked_in(window.gradient, params), handed_in(placement.compute)
+    held, wanted = stacked_in(sums, params), handed_in(placement.compute)
     placed, laid = placement.variables["params"], placement.window
     paths = frozenset(() if wanted is None else wanted.paths)
 
-    def summed(window: Accumulation) -> Accumulation:
-        own = window.gradient if held is None else folded_partials(window.gradient, held, placed)
+    def summed(window: Accumulation, sums: Variables) -> Accumulation:
+        own = sums if held is None else folded_partials(sums, held, placed)
         if wanted is not None:
             stacks = jax.tree_util.tree_map_with_path(
                 lambda path, leaf: jnp.zeros(leaf.shape, leaf.dtype) if dict_keys(path) in paths else None,
@@ -152,7 +152,7 @@ def relaid(window: Accumulation, params: Variables, pending: Accumulation,
            tuple(jax.tree.leaves(laid)))
     program = holding(_WINDOWS, key, lambda: owned_program(summed, out_shardings=laid), held=32)
     with jax.set_mesh(next(sharding.mesh for sharding in jax.tree.leaves(laid))):
-        return program(window)
+        return program(window, sums)
 
 
 def window_for(current: TrainState, pending: Accumulation, placement: Placement[TrainState],
@@ -162,8 +162,8 @@ def window_for(current: TrainState, pending: Accumulation, placement: Placement[
     batches and holds microbatches (`relays`, `relaid`; its occupancy read only on such a change of layout),
     else one built afresh over the window it replaces (`allocated_window`, over `donor` where given): an
     empty window's sum, which its next microbatch replaces unread, is laid out by no exchange."""
-    if relays(current.window, pending) and occupied(current.window, "a window laid out anew"):
-        return relaid(current.window, current.variables["params"], pending, placement)
+    if (relaying := relays(current.window, pending)) is not None and occupied(relaying[0], "a window relaid"):
+        return relaid(*relaying, current.variables["params"], pending, placement)
     return allocated_window(pending, placement.window, current.window if donor is None else donor)
 
 

@@ -6,7 +6,7 @@ import collections
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -322,13 +322,17 @@ def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) ->
     return False
 
 
-def relays(held: Accumulation | None, pending: Accumulation) -> TypeGuard[Accumulation]:
-    """Whether a state's window (`held`) replays the batches of a step compiled for `pending` but sums its
-    gradient laid out otherwise, so the step reads it once its sums are laid out as its own where it holds
-    microbatches (`dew.training._windows.window_for`; row 21391: two layouts at one split, one stacking its
-    looped block's copies across the window and the other not, and a part-filled window one opened was
-    refused by the other's step)."""
-    return held is not None and held.replays(pending) and not held.sums(pending)
+def relays(held: Accumulation | None, pending: Accumulation) -> tuple[Accumulation, Variables] | None:
+    """A state's window (`held`) that replays the batches of a step compiled for `pending` but sums its
+    gradient laid out otherwise, and those sums, which the step reads once they are laid out as its own where
+    the window holds microbatches (`dew.training._windows.window_for`); None where the step keeps the window
+    as it is or lays its own out. A window replaying the step's batches pools as the step does
+    (`kept_window`), so it sums a gradient exactly where the step does, a shared mean's (row 21391: two
+    layouts at one split, one stacking its looped block's copies across the window and the other not, and a
+    part-filled window one opened was refused by the other's step)."""
+    if held is None or held.gradient is None or not held.replays(pending) or held.sums(pending):
+        return None
+    return held, held.gradient
 
 
 REPLICA: Mapping[str, bool] = MappingProxyType({"replica": True})
