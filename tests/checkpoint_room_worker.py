@@ -393,9 +393,10 @@ def unclearable(args) -> dict:
 def interrupted_deletion(args) -> dict:
     """One process saving every step of a fit, its projection's first deletion of what a step kept for its
     weights alone no longer holds held up until 10 s after an interrupt lands as the run waits for that
-    deletion (`Checkpoints._deleted`): reports the failure the run raised, and whether the deletion still ran
-    as it did (row 21411: the interrupt left the run at once, the deletion running on unjoined, which no
-    close waited for)."""
+    deletion (`_room.deletion_settled`), a second landing 2 s after the first: reports the failure the run
+    raised, and whether the deletion still ran as it did (row 21411: the interrupt left the run at once, the
+    deletion running on unjoined, which no close waited for; Code-12's review: so did the second, landing as
+    the first's drain waited)."""
     import os
     import signal
     import sys
@@ -416,7 +417,7 @@ def interrupted_deletion(args) -> dict:
 
     def waiting() -> bool:
         frame = sys._current_frames().get(threading.main_thread().ident)
-        while frame is not None and frame.f_code.co_name != "_deleted":
+        while frame is not None and frame.f_code.co_name != "deletion_settled":
             frame = frame.f_back
         return frame is not None
 
@@ -425,7 +426,9 @@ def interrupted_deletion(args) -> dict:
         while not waiting():
             time.sleep(0.01)
         os.kill(os.getpid(), signal.SIGINT)
-        time.sleep(10)
+        time.sleep(2)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(8)
         release.set()
 
     checkpointing._rmtrees = slow

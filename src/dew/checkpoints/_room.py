@@ -34,6 +34,7 @@ import orbax.checkpoint as ocp
 from etils import epath
 
 from dew._coordination import (
+    PeerCancelled,
     PeerFailure,
     agreed,
     broadcast_from_process_zero,
@@ -41,7 +42,7 @@ from dew._coordination import (
     from_every_process,
     participants,
 )
-from dew._interrupts import HEARD
+from dew._interrupts import HEARD, interrupts_held, interrupts_let
 from dew.checkpoints._payloads import RESUME
 from dew.checkpoints._step_files import FROZEN_STORE
 from dew.checkpoints.submesh import unique_shards
@@ -173,9 +174,41 @@ def by_owner(phase: str, delete: Callable[[], None]) -> None:
     writes its steps' names, agreed (`phase`), so one that fails there ends every process alike, none left
     at a later meeting process 0 never comes to: process 0 raises its own failure, the others a
     `PeerFailure`. Every deletion there goes so: a failed save's leftovers (`cleared_by_owner`), a step
-    deleted for room (`pruned`), a projection's cut (`Checkpoints._deleted`); none by Orbax's own `delete`,
+    deleted for room (`pruned`), a projection's cut (`deletion_settled`); none by Orbax's own `delete`,
     whose peers wait at its barrier for a process 0 that failed before it."""
     agreed(phase, lambda: delete() if jax.process_index() == 0 else None)
+
+
+def deletion_settled(checkpoints: Checkpoints) -> None:
+    """The last projection's deletion (`Checkpoints._project`) joined by its owner, every process at one
+    meeting (`by_owner`), raising what it failed on on every one: process 0's own failure, a `PeerFailure`
+    on the others. Its worker is drained whole, an interrupt let into the first wait landing once it has
+    ended, under a firm hold that none stops it in; the cut is let go as the meeting's outcome, alike on
+    every process, and held on every one where the meeting was cancelled, for a later one, a close's or the
+    next projection's, to settle together (rows 21411: an interrupt left the deletion running unjoined;
+    Code-12's review: a second one left process 0's worker running, its peers past the cut). A step whose
+    deletion failed reads as cut, and its leftovers go at a later process's first projection."""
+    if (deleting := checkpoints._deleting) is None:
+        return
+    worker, failures, _ = deleting
+
+    def joined() -> None:
+        if worker is not None:
+            try:
+                interrupts_let(worker.join)
+            finally:
+                with interrupts_held():
+                    worker.join()
+        if failures:
+            raise failures[0]
+
+    try:
+        by_owner("a projection's deletion settled", joined)
+    except BaseException as ended:
+        if isinstance(ended, Exception) and not isinstance(ended, PeerCancelled):
+            checkpoints._deleting = None
+        raise
+    checkpoints._deleting = None
 
 
 def cleared_by_owner(checkpoints: Checkpoints, failed: BaseException) -> None:
@@ -306,7 +339,7 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     frozen store the steps share. Process 0 decides, and deletes each by its owner (`by_owner`); every
     process's writer then lists what stands, agreed, so a listing one process fails ends every process
     alike, none going on to a save its peer never meets."""
-    checkpoints._deleted()
+    deletion_settled(checkpoints)
     good = checkpoints._newest(RESUME, None)
     for step in older_steps(checkpoints):
         known = checkpoints.room.held(checkpoints.directory) is not None

@@ -140,7 +140,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Room, by_owner, cleared, landed, need, need_here, written
+from dew.checkpoints._room import Room, cleared, deletion_settled, landed, need, need_here, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -717,7 +717,8 @@ class _RankedSteps(preservation.PreservationPolicy):
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
     """Delete each of `paths`, keeping what fails in `failures`, of any kind (a bucket's transport error is no
-    `OSError`), which the agreement settling the deletion raises on every process (`Checkpoints._deleted`)."""
+    `OSError`), which the agreement settling the deletion raises on every process
+    (`_room.deletion_settled`)."""
     for path in paths:
         try:
             path.rmtree()
@@ -1440,8 +1441,9 @@ class Checkpoints:
         and its leftovers go at the first projection of a later process. It runs where every process of the
         pool does, in `save`, `wait` and `close`, before the store's collection reads the steps' references
         (`_frozen`). Process 0 deletes behind the pool, which waits on it for the cut alone: the next
-        projection and `close` join it, raising what it failed on (`_deleted`), and a save whose retention
-        drops a step the deletion is still in waits for it to end there (`_RankedSteps.should_preserve`)."""
+        projection and `close` join it, raising what it failed on (`deletion_settled`), and a save whose
+        retention drops a step the deletion is still in waits for it to end there
+        (`_RankedSteps.should_preserve`)."""
         persistent = self._manager
         if persistent is None:
             self._plan = None
@@ -1450,7 +1452,7 @@ class Checkpoints:
             return
         # One deletion at a time: a new cut waits for the last, whose failure is raised before this plan
         # is taken, so the run's next wait or close still cuts to it.
-        self._deleted()
+        deletion_settled(self)
         plan, self._plan = self._plan, None
         landed(self)
         newest, roles = plan
@@ -1497,7 +1499,7 @@ class Checkpoints:
         cuts = record(told[0], "a projection's cut")
         if cuts:
             # Every process holds the cut's deletion, process 0 its worker, which every one settles at one
-            # meeting (`_deleted`).
+            # meeting (`deletion_settled`).
             worker = workers[0] if workers else None
             self._deleting = worker, failures, frozenset(int(step) for step in cuts)
         self._swept = True
@@ -1508,29 +1510,6 @@ class Checkpoints:
                     cache[int(step)] = cache[int(step)]._replace(payloads=payloads)
         if cuts:
             self._metadata = None
-
-    def _deleted(self) -> None:
-        """Join the last projection's deletion (`_project`), every process at one meeting, raising what it
-        failed on on every one: process 0's own failure, a `PeerFailure` on the others. A step whose deletion
-        failed reads as cut, and its leftovers go at a later process's first projection."""
-        if (deleting := self._deleting) is None:
-            return
-        worker, failures, _ = deleting
-
-        def joined() -> None:
-            if worker is not None:
-                try:
-                    interrupts_let(worker.join)
-                finally:  # An interrupt let in waits for the deletion's end, which none can stop, to land.
-                    worker.join()
-            if failures:
-                raise failures[0]
-
-        try:
-            by_owner("a projection's deletion settled", joined)
-        finally:  # Held until its worker ends: a close, or the next projection, drains it first.
-            if worker is None or not worker.is_alive():
-                self._deleting = None
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES
@@ -2450,7 +2429,7 @@ class Checkpoints:
             self._staged.clear()
         # The projection reads the run's steps through its own manager (`_complete`), so it runs attached.
         cut = ([] if self._manager is None else [("Checkpoint projection", self._project)])
-        cut.append(("Checkpoint deletion", self._deleted))
+        cut.append(("Checkpoint deletion", lambda: deletion_settled(self)))
         return [*waits, ("Checkpoint compiles ahead", ahead_done), *cut,
                 ("Checkpoint detach", detached), *(("Checkpoint close", writer.close) for writer in opened)]
 
