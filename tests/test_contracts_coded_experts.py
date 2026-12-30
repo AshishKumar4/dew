@@ -31,9 +31,11 @@ from dew.interop.sources import load_shards
 from dew.mesh import DEFAULT_RULES
 from dew.nn.coded_rows import coded_rows, fp8_bank_product, fp8_row_codes, rows_dot_general
 from dew.nn.dense import Dense, DenseGeneral
+from dew.nn.expert_routes import Gathered
+from dew.nn.kept_slices import Kept, KeptSite
 from dew.nn.kernels import bits, formats, generation
 from dew.nn.kernels.generation import run_precision
-from dew.nn.moe import ExpertMLP, expert_projection, inference_exchanges
+from dew.nn.moe import ExpertMLP, ExpertProjection, expert_projection, inference_exchanges
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
 from dew.training import MeshSpec
@@ -283,6 +285,25 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
             DEFAULT_RULES):
         assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}, {routed_by}', seeds=16)
+
+
+def test_the_experts_an_adapter_trains_whole_weigh_their_mxfp8_rows_too():
+    """A draw's rows parted between the banks and the experts an adapter trains whole (`beside_kept`) carry
+    their routing weights into each run, whose hidden rows take them before MXFP8 rounds them: every row's
+    output is the one the banks holding those experts' matrices give it."""
+    rng = np.random.default_rng(0x6E97)
+    tokens, gate, up, down, own = (jnp.asarray(rng.standard_normal(shape), jnp.float32) for shape in (
+        (5, 64), (4, 64, 96), (4, 64, 96), (4, 96, 64), (2, 64, 96)))
+    sizes, ids = jnp.asarray([3, 2, 0, 4], jnp.int32), jnp.asarray([0] * 3 + [1] * 2 + [3] * 4, jnp.int32)
+    rows = Gathered(tokens, jnp.asarray(rng.integers(0, 5, 9), jnp.int32), None,
+                    weights=jnp.asarray(rng.uniform(0.05, 1, 9), jnp.float32))
+    plain = ExpertProjection('auto', None, jnp.float32, (False,) * 3, activation='swiglu', swiglu_limit=None,
+                             input_format='mxfp8')
+    site = KeptSite.of((Kept((0, 3), own), None, None), 4)
+    with inference_exchanges():
+        found, _ = dataclasses.replace(plain, kept=site)(rows, sizes, ids, (gate, up, down, own))
+    wanted, _ = plain(rows, sizes, ids, (gate.at[jnp.asarray([0, 3])].set(own), up, down))
+    assert_rows_near(np.asarray(found), np.asarray(wanted), 'kept experts of MXFP8 rows', scaled=1e-6)
 
 
 def test_a_rounded_row_passes_its_derivatives_through():
