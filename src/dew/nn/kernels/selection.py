@@ -417,16 +417,13 @@ def select_held[C](op: Op[C], case: C) -> str | KernelRefused:
     """The kernel `select` reports for `case`, or the refusal it raises held rather than raised: what a
     caller deferring a named kernel's refusal to the part of a call it concerns reads
     (`recurrence_chunk._per_product`'s reverse mode, whose forward runs the named kernel)."""
-    from . import generation
-
-    def held() -> str | KernelRefused:
-        if (insisted := _named(op, None)) is not None and not generation.draws():
-            named = op.kernel(insisted)
-            if (found := _named_refusal(op, named, case, named.refusing(case, forced=True))) is not None:
-                return found
+    try:
         return select(op, case).kernel
-
-    return one_call(held)()
+    except KernelRefused as refused:
+        # Its own named kernel's refusal alone; another op's, raised in its selection, is that op's.
+        if refused.choice != op.choice:
+            raise
+        return refused
 
 
 def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:
