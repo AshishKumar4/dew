@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.mesh import explicit_placement, mesh_axes
+from dew.mesh import explicit_placement, mesh_axes, spec_partitions
 
 from .documents import CrossDocuments, aligned_places, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
@@ -341,27 +341,42 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
 
 
 def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
-    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries: laid as `at` is, each query's
-    entry read where its index lies (a whole-sequence call's queries split beside its keys' order whole),
-    which a gather of indices split past its rows states no placement of unasked."""
+    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries."""
     if order.shape[1] == 0:
         return jnp.full(at.shape, fill, jnp.int32)
-    rows = jnp.arange(order.shape[0])[:, None]
-    return order.at[rows, at].get(mode="clip", out_sharding=explicit_placement(jax.typeof(at)))
+    return jnp.take_along_axis(order, jnp.clip(at, 0, order.shape[1] - 1), axis=1)
 
 
 def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
     """`jnp.searchsorted` of each query's `wanted` `[B, Q]` within its own run `[lo, hi)` of `values`
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
-    it (`'right'`), `hi` where none."""
+    it (`'right'`), `hi` where none. Each query's bounds laid where its wanted entry lies (`placed_alike`:
+    a whole-sequence call's runs on the queries it keeps, beside a self call's documents whole); where an
+    Explicit axis splits them, each device searches its own entries (`manual_map`), its rows of `values`
+    whole over the keys: a search gathers each query's entry at its index, whose placement JAX's Explicit
+    types state for no indices split past their rows."""
+    from .sharding import manual_map, placed_alike, typed_mesh
+
+    lo, hi, wanted = placed_alike((lo, hi, wanted))
+    placed = explicit_placement(jax.typeof(wanted))
+    if placed is None or not any(spec_partitions(placed.spec, 2)):
+        return _searched_here(values, lo, hi, wanted, side)
+    spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
+    keyed = jax.sharding.PartitionSpec(spec[0], None)
+    values = jax.sharding.reshard(values, jax.sharding.NamedSharding(placed.mesh, keyed))
+    with typed_mesh(wanted):
+        return manual_map(lambda *operands: _searched_here(*operands, side), (keyed, spec, spec, spec), spec)(
+            values, lo, hi, wanted)
+
+
+def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array,
+                   side: str) -> jax.Array:
+    """`_searched` of operands placed alike: each device's own where a map runs it."""
     from .kernels import generation
-    from .sharding import placed_alike, varied_alike
+    from .sharding import varied_alike
 
     # Replicated document boundaries can be narrowed by a different key limit on each shard.
     lo, hi, values, wanted = varied_alike((lo, hi, values, wanted))
-    # Each query's bounds laid where its wanted entry lies (its runs on the queries a call keeps, beside a
-    # self call's documents whole), which the search's selects read alike.
-    lo, hi, wanted = placed_alike((lo, hi, wanted))
 
     def step(_, bounds):
         low, high = bounds
@@ -898,7 +913,7 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
     split over it on both free dimensions would place the result on it twice, which no sharding holds. The
     attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
     where no Explicit axis splits the queries' sequence."""
-    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions, with_partitions
+    from dew.nn.sharding import explicit_spec, with_partitions
 
     placed = explicit_spec(query)
     if placed is None:
