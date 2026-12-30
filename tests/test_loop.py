@@ -2139,6 +2139,51 @@ def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(mo
     assert [path for path in handed if "in_proj" in path], handed
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("opened", ["handed", "own"])
+def test_an_update_one_layout_opened_commits_under_another_whose_sums_lie_otherwise(monkeypatch, opened):
+    """Two steps of one looped decoder at one split over FSDP of two, an update every two batches: one reading
+    its block gathered, which hands its matrices' copies across the window (`training.narrow.HandedCopies`),
+    its sums each device's stacked partial, the other reading the block where it lies, its sums each
+    matrix's own. An update either opens the other closes, the window laid out as its own sums
+    (`training._windows.relaid`), and commits what the opening step running both batches commits (row
+    21391: the part-filled window was refused, its sums laid out otherwise). It runs the library's CPU
+    arithmetic, as the window test above does."""
+    from dew.nn import precision
+
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    mesh = MeshSpec(fsdp=2)
+
+    def trainer(gathered: bool | str) -> Trainer:
+        model = tiny(num_layers=2, loop=Loop(2, layers=(0, 2), gathered=gathered))
+        made = Trainer(LMObjective(model, 16), optax.sgd(0.1), accumulation=2, key=jax.random.key(0),
+                       mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=1)), checkpoints=None,
+                       tracker=None)
+        made.device_mesh = mesh.build(jax.devices()[:2])
+        return made
+
+    handed, own = trainer(True), trainer("sharded")
+    first, second = (handed, own) if opened == "handed" else (own, handed)
+    batches = list(itertools.islice(repeated_token_batch(VOCAB, 8, 17), 2))
+
+    def stepped(steps: tuple[Trainer, Trainer]):
+        state, stacked = first.place()[0], []
+        for each, batch in zip(steps, batches, strict=True):
+            placed = shard_batch(each.device_mesh, batch)
+            state, *_ = each.compile(state, placed)(state, placed)
+            stacked.append(sum(held.ndim == matrix.ndim + 1 for held, matrix in zip(
+                jax.tree.leaves(state.window.gradient), jax.tree.leaves(state.variables["params"]),
+                strict=True)))
+        return state, stacked
+
+    (relaid, laid), (whole, _) = stepped((first, second)), stepped((first, first))
+    assert int(relaid.updates) == int(whole.updates) == 1
+    assert (laid[0] > 0, laid[1] > 0) == ((True, False) if opened == "handed" else (False, True)), laid
+    jax.tree.map(lambda one, other: np.testing.assert_allclose(np.asarray(one), np.asarray(other),
+                                                             rtol=1e-4, atol=1e-6),
+                 relaid.variables["params"], whole.variables["params"])
+
+
 MESSAGED = "passes coupled by messages, their memory, clock and core read, cut, routed by pass"
 
 ONE_PASS_WINDOW = "a window of one pass"

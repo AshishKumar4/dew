@@ -81,7 +81,7 @@ from dew.training._candidates import (
     split_preparation,
 )
 from dew.training._lowering import KernelReport, Lowered, routed
-from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_shapes
+from dew.training._windows import allocated_window, laid_out, resumed_stepping, window_for, window_shapes
 from dew.training.ahead import handed as handed_ahead, pretrace_key_for, reproducing, stepping_whole
 from dew.training.distributed import (
     link_axes,
@@ -289,11 +289,10 @@ def held_beside(candidate: Candidate, current: TrainState, window: int,
         copies = narrowing(candidate.copies, candidate.shardings.compute, handed)
         current = dataclasses.replace(current, compute=copies(current.variables))
     if (expected := candidate.new_window(current)) is not None:
-        # The window, and with it the split, is the state's from here on, built over the one it replaces (a
-        # window laid out for another split, or a ramp's stage's of other shapes), the moving state alone
-        # placed (the frozen tree stays the arrays the run holds).
-        pending = allocated_window(expected, candidate.shardings.window,
-                                   current.window if donor is None else donor)
+        # The window, and with it the split, is the state's from here on (`window_for`: its own relaid, or
+        # one built over a window laid out for another split, or a ramp's stage's of other shapes), the
+        # moving state alone placed (the frozen tree stays the arrays the run holds).
+        pending = window_for(current, expected, candidate.shardings, donor)
         made = dataclasses.replace(current.with_window(pending),
                                    window_size=jax.device_put(np.int32(window)))
         moving, frozen = apart(made)
@@ -538,7 +537,7 @@ class HostRun:
         if current.window is None and self.empty is not None:
             allocated, self.empty = self.empty, None
         else:
-            allocated = allocated_window(pending, self.placement.window, current.window)
+            allocated = window_for(current, pending, self.placement)
         return dataclasses.replace(current.with_window(allocated),
                                    window_size=jax.device_put(np.int32(self.window)))
 

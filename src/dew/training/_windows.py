@@ -11,19 +11,21 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew._cache import holding
-from dew.batch import TOKENS, Batch
+from dew.batch import TOKENS, Batch, Variables
 from dew.distributed.host import released
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import GATHERED_COPY
-from dew.state import Accumulation, TrainState, kept_window, occupied, paired, started_fields
-from dew.training.narrow import dict_keys
+from dew.state import Accumulation, TrainState, kept_window, occupied, paired, relays, started_fields
+from dew.training.narrow import dict_keys, handed_in, stacked_in
 from dew.training.transaction import (
     batch_statistics_shapes,
     cleared,
     compact_qk,
+    folded_partials,
     largest_recorded,
     pooled_by_mean,
+    with_partials,
 )
 
 if TYPE_CHECKING:
@@ -121,6 +123,47 @@ def allocated_window(pending: Accumulation, placement: Placement[Accumulation | 
     program = holding(_WINDOWS, key,
                       lambda: owned_program(built, out_shardings=placement, donate_argnums=0), held=32)
     return program(donated)
+
+
+def relaid(window: Accumulation, params: Variables, pending: Accumulation,
+           placement: Placement[TrainState]) -> Accumulation:
+    """`window`, a state's, its gradient sums laid out as `pending`'s, the window of a step placed as
+    `placement` that replays its batches but sums otherwise (`dew.state.relays`): each looped block's copy's
+    stacked partial sums it holds folded onto its matrix as a commit folds them (`folded_partials`), by the
+    copies the window itself stacks (`stacked_in`), not the step's; then, where the step stacks copies
+    (`handed_in`), each matrix's sum added into a stack of none as a backward adds a matrix's own gradient
+    beside its copy's (`with_partials`). Exact: the sums are the same, laid out otherwise, and every other
+    leaf is as the window holds it."""
+    held, wanted = stacked_in(window.gradient, params), handed_in(placement.compute)
+    placed, laid = placement.variables["params"], placement.window.gradient
+    paths = frozenset(() if wanted is None else wanted.paths)
+
+    def summed(gradient: Variables) -> Variables:
+        own = gradient if held is None else folded_partials(gradient, held, placed)
+        if wanted is None:
+            return own
+        stacks = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jnp.zeros(leaf.shape, leaf.dtype) if dict_keys(path) in paths else None,
+            pending.gradient)
+        return with_partials(own, stacks, wanted, placed)
+
+    given = tuple((leaf.shape, leaf.dtype, leaf.sharding) for leaf in jax.tree.leaves(window.gradient))
+    key = ("relaid", held, wanted, jax.tree.structure(window.gradient), given, jax.tree.structure(laid),
+           tuple(jax.tree.leaves(laid)))
+    program = holding(_WINDOWS, key, lambda: owned_program(summed, out_shardings=laid), held=32)
+    with jax.set_mesh(next(sharding.mesh for sharding in jax.tree.leaves(laid))):
+        return window.replace(gradient=program(window.gradient))
+
+
+def window_for(current: TrainState, pending: Accumulation, placement: Placement[TrainState],
+               donor: Accumulation | None = None) -> Accumulation:
+    """The window a step placed as `placement`, its window `pending`, reads in place of `current`'s, which
+    it does not keep (`kept_window`): `current`'s own, its sums laid out as the step's where it replays its
+    batches (`relays`, `relaid`), else one built afresh over the window it replaces (`allocated_window`,
+    over `donor` where given)."""
+    if relays(current.window, pending):
+        return relaid(current.window, current.variables["params"], pending, placement)
+    return allocated_window(pending, placement.window, current.window if donor is None else donor)
 
 
 def laid_out(state: TrainState, window: int) -> tuple[TrainState, Accumulation | None]:

@@ -893,14 +893,10 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     # does not identify a unique place for the accumulated gradient.
     if (root := stored_root(state.variables, variables)) is None:
         return None
-    if root:
-        # A replayed loss may call the same decoder with different exits. Its readers
-        # need different matrices. A saved ordinary sum must also keep its layout.
-        held = state.window
-        if not shared or (held is not None and held.gradient is not None and all(
-                g.ndim == p.ndim for g, p in zip(jax.tree.leaves(held.gradient),
-                                                jax.tree.leaves(state.variables["params"]), strict=True))):
-            return None
+    if root and not shared:
+        # A replayed loss may call the same decoder with different exits. Its readers need different
+        # matrices. A window holding sums laid out otherwise is relaid as the step's (`_windows.relaid`).
+        return None
     # Read where the decoder's parameters are stored (`stored_at`), retaining non-`axes` shards (row 17651).
     with stored_at(*root):
         paths = tuple(

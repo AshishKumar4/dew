@@ -232,6 +232,26 @@ def handed_gradient_shardings(mesh: jax.sharding.Mesh, param_shardings, gradient
     )
 
 
+def _handed_over(paths: tuple[tuple[str, ...], ...], sharding: jax.sharding.NamedSharding) -> HandedCopies:
+    """`paths`' copies stacked as `sharding`, a stack's, lies: over its leading dimension's axes."""
+    parts = spec_partitions(sharding.spec)
+    lead = parts[0] if parts else None
+    return HandedCopies(paths, (lead,) if isinstance(lead, str) else tuple(lead or ()), sharding.mesh)
+
+
+def stacked_in(gradient: Variables | None, params: Variables) -> HandedCopies | None:
+    """The copies a window's gradient sums stack (`HandedCopies`), read off its own sums: those of one more
+    dimension than their matrix, a device's partial sum each, over the axes that dimension lies on; None
+    where it stacks none. The copies the window was laid out for, whichever step's they were (a step's own
+    are `handed_in`'s)."""
+    if gradient is None:
+        return None
+    stacked = [(dict_keys(path), held) for (path, held), matrix in zip(
+        jax.tree_util.tree_leaves_with_path(gradient), jax.tree.leaves(params), strict=True)
+        if held.ndim == matrix.ndim + 1]
+    return _handed_over(tuple(path for path, _ in stacked), stacked[0][1].sharding) if stacked else None
+
+
 def handed_in(placement: Variables | None) -> HandedCopies | None:
     """The handed copies a state's compute holds (`forward_copies`' `GATHERED_COPY`), read off its placement
     (a step's `Placement.compute`, a `NamedSharding` a leaf, the traced arrays' types carrying none on Auto
@@ -241,11 +261,7 @@ def handed_in(placement: Variables | None) -> HandedCopies | None:
     leaves = jax.tree_util.tree_leaves_with_path(held)
     if not leaves:
         return None
-    sharding = leaves[0][1]
-    parts = spec_partitions(sharding.spec)
-    lead = parts[0] if parts else None
-    return HandedCopies(tuple(dict_keys(path) for path, _ in leaves),
-                        (lead,) if isinstance(lead, str) else tuple(lead or ()), sharding.mesh)
+    return _handed_over(tuple(dict_keys(path) for path, _ in leaves), leaves[0][1])
 
 
 def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype],

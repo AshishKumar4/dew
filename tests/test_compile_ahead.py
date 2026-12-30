@@ -1014,7 +1014,7 @@ def _check_prepare_code_pretrace_and_streaming(
     )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
-    from dew.training.repricing import compiled_seconds, scheduled, update_seconds
+    from dew.training.repricing import compiled_seconds, gated, scheduled, update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1045,6 +1045,10 @@ def _check_prepare_code_pretrace_and_streaming(
     assert step is not None and prep is not None and prep > 0
     assert update_seconds(scheduled(planned.executable, 2, 1, prepared), h100) == 2 * step + prep
     assert update_seconds(scheduled(planned.executable, 2, 1), h100) == 2 * step
+    # A commit the host counts (no admission its step states, `repricing.gated`) priced once an update, an
+    # eighth of a batch at eight batches an update (row 21392: once a batch), a compiled program its stand-in.
+    assert not gated(planned.executable, None)
+    assert update_seconds(scheduled(planned.executable, 2, 8, commit=prepared), h100) == 2 * step + prep / 8
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
