@@ -1830,7 +1830,8 @@ def _assert_sm103_dense_lora_backward_bf16(compiled, tokens: int, rank: int, wid
     """Compiled `sm103` backward for `k == 1` dense `Combined` LoRA keeps both `d_combined_mid`
     (`(tokens, width) x (rank, width) -> (tokens, rank)`) and `d_down_B`
     (`(tokens, rank)^T x (tokens, width) -> (rank, width)` / `(1, rank, width)`) on native `bf16`, by the
-    arithmetic Rime's plan of each launch states: one may read its fp32 rank sums and round them itself."""
+    arithmetic Rime's plan of each launch states (one may read its fp32 rank sums and round them itself):
+    each reads the cotangent as it lies in `bf16` and stores its sums in `f32`."""
     import rime
 
     from dew.telemetry import hlo
@@ -1840,31 +1841,21 @@ def _assert_sm103_dense_lora_backward_bf16(compiled, tokens: int, rank: int, wid
     by_comp: dict[str, dict[str, hlo.Instruction]] = {}
     for op in hlo.instructions(mod):
         by_comp.setdefault(op.computation, {})[op.name] = op
-    mid_ops, b_ops = [], []
+    beside = {(tokens, rank): (rank, width), (rank, width): (tokens, rank)}
+    found: dict[tuple, list] = {shape: [] for shape in beside}
     for ops in by_comp.values():
         for op in ops.values():
-            if op.custom_call_target != "__rime$kernel" and op.opcode != "dot":
+            launch = op.custom_call_target == "__rime$kernel"
+            if not (launch or op.opcode == "dot") or op.proto.shape.tuple_shapes or len(op.operands) < 2:
                 continue
-            if op.proto.shape.tuple_shapes or len(op.operands) < 2:
-                continue
-            sh = tuple(op.proto.shape.dimensions)
-            out_dt = element_type(op.proto.shape)
-            in_sh = tuple(tuple(ops[name].proto.shape.dimensions) for name in op.operands[:2])
-            in_dt = tuple(element_type(ops[name].proto.shape) for name in op.operands[:2])
-            if (tokens, width) not in in_sh:
-                continue
-            arithmetic = None
-            if op.custom_call_target == "__rime$kernel":
-                config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
-                arithmetic = rime.describe_custom_call_attributes(config["attributes"])["arithmetic"]
-            found = (op.opcode, arithmetic, in_dt[in_sh.index((tokens, width))], out_dt, sh, in_sh, in_dt)
-            if sh == (tokens, rank):
-                mid_ops.append(found)
-            elif sh in {(rank, width), (1, rank, width)} and set(in_sh) == {(tokens, rank), (tokens, width)}:
-                b_ops.append(found)
-    # Each is Rime's in `bf16`, reads the cotangent as it lies in `bf16`, and stores its sums in `f32`.
-    for ops_found in (mid_ops, b_ops):
-        assert ops_found and all(stated[1:4] == ("bf16", "bf16", "f32") for stated in ops_found), ops_found
+            shape = tuple(op.proto.shape.dimensions)[-2:]
+            read = {tuple(ops[name].proto.shape.dimensions): element_type(ops[name].proto.shape)
+                    for name in op.operands[:2]}
+            if shape in beside and read.keys() == {(tokens, width), beside[shape]}:
+                arithmetic = rime.describe_custom_call_attributes(json.loads(op.proto.backend_config)[
+                    "custom_call_backend_config"]["attributes"])["arithmetic"] if launch else None
+                found[shape].append((arithmetic, read[tokens, width], element_type(op.proto.shape)))
+    assert all(each and {*each} == {("bf16", "bf16", "f32")} for each in found.values()), found
 
 
 def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
