@@ -364,9 +364,11 @@ def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array
     spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
     keyed = jax.sharding.PartitionSpec(spec[0], None)
     values = jax.sharding.reshard(values, jax.sharding.NamedSharding(placed.mesh, keyed))
+    def searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array) -> jax.Array:
+        return _searched_here(values, lo, hi, wanted, side)
+
     with typed_mesh(wanted):
-        return manual_map(lambda *operands: _searched_here(*operands, side), (keyed, spec, spec, spec), spec)(
-            values, lo, hi, wanted)
+        return manual_map(searched, (keyed, spec, spec, spec), spec)(values, lo, hi, wanted)
 
 
 def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array,
