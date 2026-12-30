@@ -154,6 +154,11 @@ def _fp8_product(x, kernel, form: str):
     return moving + jax.lax.stop_gradient(summed - moving)
 
 
+BF16_ALGORITHM = ((jax.lax.DotAlgorithmPreset.BF16_BF16_F32, None), ('BF16_BF16_F32', None),
+                  (None, 'BF16_BF16_F32'))
+"""A bf16 product's algorithm as a layer states it, by its preset or its name, and as its run does."""
+
+
 class _Linears(nn.Module):
     """A Linear, and one of four batches of its own, of the same rows: Dew's, then flax's."""
 
@@ -202,11 +207,12 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
                   ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
         with pytest.raises(ValueError):
             dew(*draw(0)[:3], model=record.apply(_Linears(owned)))
-    # Multiplied in bf16 by the layer's dtype, and by a precision that names the algorithm.
-    for dtype, asked in ((jnp.bfloat16, None), (jnp.float32, jax.lax.DotAlgorithmPreset.BF16_BF16_F32)):
+    # Multiplied in bf16 by the layer's dtype, and by the algorithm a layer or its run names.
+    for dtype, asked, run in ((jnp.bfloat16, None, None), *((jnp.float32, *each) for each in BF16_ALGORITHM)):
         x = jnp.zeros((1, 256), dtype).at[0, :2].set(jnp.asarray([1, 220 / 2048], dtype))
         kernel = jnp.zeros((256, 1), dtype).at[:2, 0].set(jnp.asarray([-48, 448], dtype))
-        out = rows_dot_general(form, None, x, kernel, (((1,), (0,)), ((), ())), precision=asked)
+        with contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)):
+            out = rows_dot_general(form, None, x, kernel, (((1,), (0,)), ((), ())), precision=asked)
         assert_rows_near(np.asarray(out.astype(jnp.float32)), np.asarray(_fp8_product(x, kernel, form)),
                          f'{form} terms that cancel, {dtype}', scaled=2.0**-10)
 
@@ -230,10 +236,12 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
     for scored in (called, table.logits(hidden)):
         assert_rows_near(np.asarray(scored).reshape(-1, 96), np.asarray(stated).reshape(-1, 96),
                          f'a head of {form} rows', scaled=1e-5)
-    named = record.apply(model.clone(precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32))
-    for operands, method in (((hidden,), 'logits_from_hidden'), ((), 'output_table')):
-        with pytest.raises(ValueError):
-            named.apply(held, *operands, method=method)
+    for asked, run in BF16_ALGORITHM:
+        named = record.apply(model.clone(precision=asked))
+        for operands, method in (((hidden,), 'logits_from_hidden'), ((), 'output_table')):
+            with contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)):
+                with pytest.raises(ValueError):
+                    named.apply(held, *operands, method=method)
 
 
 def _coded_values(rows, form: str):

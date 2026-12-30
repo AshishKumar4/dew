@@ -84,6 +84,7 @@ __all__ = [
     "accumulated",
     "activation_and_slope",
     "added_to",
+    "asks_bf16",
     "asks_default_precision",
     "at_least_fp32",
     "at_precision",
@@ -1376,6 +1377,12 @@ def _bf16_algorithm(precision: jax.lax.PrecisionLike) -> bool:
     return precision_names(precision) == {jax.lax.DotAlgorithmPreset.BF16_BF16_F32.name}
 
 
+def asks_bf16(precision: jax.lax.PrecisionLike) -> bool:
+    """Whether a product at `precision` is asked to multiply at XLA's `BF16_BF16_F32` algorithm, by the call
+    or, where it states none, by the run's configured precision, in any spelling of it."""
+    return _bf16_algorithm(effective_precision(precision))
+
+
 def _held(product: jax.Array, preferred_element_type: DTypeLike | None, *operands) -> jax.Array:
     """A product the dot family formed in fp32 as the dtype it would have returned: the preferred
     one, else its operands' (`products_dtype`)."""
@@ -2141,8 +2148,9 @@ derivative (`dew.nn.derivatives.surrogate`): its tangent is `x`'s, never rounded
 
 def rounds_to_bf16(dtype: Dtype | None, precision: PrecisionLike = None) -> bool:
     """Whether an fp32-result product under this compute dtype and precision
-    multiplies bf16 operands (`operand_precision`)."""
-    return operand_precision(dtype, precision) is jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+    multiplies bf16 operands (`operand_precision`), however the precision
+    spells the algorithm."""
+    return _bf16_algorithm(operand_precision(dtype, precision))
 
 
 def bf16_logits(logits: jax.Array) -> jax.Array:
@@ -2163,14 +2171,13 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
 def unrounded_head(dtype: Dtype | None, precision: PrecisionLike) -> jnp.dtype:
     """The dtype a head computes in over states its source rounds to FP8: at least fp32, since they are no
     bf16 numbers, and so neither they nor their logits round to it, in the head's own call (`_HeadDotGeneral`)
-    as in the output table every other reader of the logits contracts. A `precision` that names the bf16
-    algorithm asks for operands those states are not, and is refused."""
-    wide = at_least_fp32(dtype)
-    if rounds_to_bf16(wide, precision):
+    as in the output table every other reader of the logits contracts. The bf16 algorithm, stated for the
+    model or for the run (`asks_bf16`), asks for operands those states are not, and is refused."""
+    if asks_bf16(precision):
         raise ValueError("the head's source rounds its states to FP8 at fp32 scales, which the "
-                         "BF16_BF16_F32 precision stated for the model would round again: state another, or "
-                         "load the source with unrounded_inputs")
-    return wide
+                         "BF16_BF16_F32 precision stated for the model or its run would round again: state "
+                         "another, or load the source with unrounded_inputs")
+    return at_least_fp32(dtype)
 
 
 @dataclasses.dataclass(frozen=True)
