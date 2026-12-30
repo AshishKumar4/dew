@@ -523,7 +523,8 @@ def _ported_case(hooks: recurrence.Hooks, shaped: tuple, options: dict, product:
     query, key, value, g, _, state, starts, reads = shaped
     return port_case(query, key, value, g, state, starts, product=product, delta=hooks.delta,
                      decayed=hooks.decay != 'none', turns=hooks.turns, reads=reads, erase=hooks.erase,
-                     state_read=_read_state(hooks), own=hooks.own_weight, skip=hooks.skip, **options)
+                     state_read=_read_state(hooks), own=hooks.own_weight, skip=hooks.skip,
+                     written=hooks.gated_write and not hooks.delta, **options)
 
 
 def _read_state(hooks: recurrence.Hooks) -> tuple[str, int]:
@@ -654,6 +655,7 @@ class PortCase:
     state_read: tuple[str, int] = ('after', 1)
     own: bool = False
     skip: bool = False
+    written: bool = False
     """A shard's rows and tokens (`tokens`), its packed rows' documents bound (`segments`; None, its rows'
     tokens in turn), whether its caller reads its output wider than the operands (`wide`), its erase
     (`erase`, `Hooks.erase`: a read's and an untied one's laid tokens correct their keys' writes along reads
@@ -661,9 +663,10 @@ class PortCase:
     of it (`slots`: its given memories, the held its documents leave, its documents and whether each adds its
     entry write; None unforked, or where a document enters more, an added slot or a turn), whether it returns
     the memories its documents leave (`leaves`, `Chunk.leaves`), what their first slots are multiples of
-    (`lane`, `Chunk.lane`), the readout (`state_read`), its token's own weight (`own`) and whether a skip
-    reads its values too (`skip`, `Hooks.skip`: Rime's rule takes them wide, `rime_delta.rule`): what Rime's
-    launches take and plan at (`RIME_DELTA`)."""
+    (`lane`, `Chunk.lane`), the readout (`state_read`), its token's own weight (`own`), whether a skip
+    reads its values too (`skip`, `Hooks.skip`: Rime's rule takes them wide, `rime_delta.rule`) and whether
+    the linear rule writes at a gate (`written`: `Hooks.gated_write` without the delta rule, a rated decay's
+    step among them): what Rime's launches take and plan at (`RIME_DELTA`)."""
 
     @property
     def cell(self) -> tuple[str | None, tuple]:
@@ -840,6 +843,38 @@ def _rime_forms[C: Typed]() -> Requirement[C]:
         "tokens' dtype, an fp32 call's TF32), the fast forms' numbers; the ports' whole forms and the "
         "portable math compute the accurate ones", row=INHERENT, kind='handoff')
 
+
+class Produced(Protocol):
+    @property
+    def product(self) -> str: ...
+
+
+_WRITTEN_GRADIENT = (
+    "a decay a head's gradient on Rime's linear rule at a write gate (Mamba2's rated scan, its step the "
+    "gate, in every form of it, and every linear write gate a head's decay scales: Mamba-3's, a gated linear "
+    "attention's): the rule's WY-key backward sums each step's from its chunk's cumulative exponents' "
+    "terms, which cancel to their products' rounding (its rate's error 2.8e12 times mamba_ssm's under decays "
+    "near zero on an A10G); its forward alone runs there, its training on another kernel, and a run naming "
+    "Rime for it is refused, until its launches give each step's own")
+"""Why Rime's linear rule takes no training call written at a gate under a decay a head (`_trains_written`,
+ledger 21335): a capability, so a run naming Rime gets a refusal, never the known-wrong gradient."""
+
+
+def _trains_written[C: Produced](written: Callable[[C], bool]) -> Requirement[C]:
+    """Rime's linear rule's training at a write gate under a decay a head (`written` of a case, its scan's
+    every call or the delta rule's selector's linear calls), which its launches compute wrong
+    (`_WRITTEN_GRADIENT`): its forward alone, a capability a forced choice cannot pass."""
+    return Requirement('gradient', lambda case: case.product != 'training' or not written(case),
+                       _WRITTEN_GRADIENT, row='ledger 21335')
+
+
+def _written_per_head(case: PortCase) -> bool:
+    """Whether the delta rule's selector's call is the linear rule written at a gate under a decay a head
+    (`PortCase.written`): a rated scan its scan's selector leaves it (a scale or norm of its own), Mamba-3's,
+    a gated linear attention's."""
+    return case.written and case.decayed and not case.per_key
+
+
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     # Asked before the varying map's need: a call of another transition (Oja's) is handed on, not refused.
     Requirement('transition',
@@ -856,10 +891,12 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "a forked call whose documents enter more than one slot of its table of memories (an added "
                 "slot): Rime's chunked launches walk documents each entering one slot, adding its "
                 "entry write where it gives one", row=INHERENT, kind='handoff'),
+    _trains_written(_written_per_head),
 )
 """What Rime's chunked delta rule needs of a call (`rime_delta.rule`): products at the run's declared
-precision under its fast forms and the form its launches compute; Rime's own planner admits the rest at
-the call's operands (`_rime_delta_declined`), its output fp32 where its caller reads it wide."""
+precision under its fast forms, the form its launches compute, and of the linear rule written at a gate under
+a decay a head its forward alone (`_trains_written`); Rime's own planner admits the rest at the call's
+operands (`_rime_delta_declined`), its output fp32 where its caller reads it wide."""
 
 
 def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries, own,
@@ -957,7 +994,8 @@ def port_case(query, key, value, g, state=None, starts=None, *, max_segments: in
               forked: Forked | None = None, readout: bool = True, apart: int = 0, turns: int = 0,
               transition: bool = False, reads=None, erase: str = 'tied',
               chunk_size: int = recurrence.CHUNK_SIZE, varying: bool | None = None,
-              state_read: tuple[str, int] = ('after', 1), own: bool = False, skip: bool = False) -> PortCase:
+              state_read: tuple[str, int] = ('after', 1), own: bool = False, skip: bool = False,
+              written: bool = False) -> PortCase:
     """The case `GATED_DELTA` reads of a call for `product` ('forward', 'training'), of form `delta` and
     `decayed`, its heads' shape a launch's shard's (`_shard_specs`) on the target (`generation`'s). Its
     operands its arrays or their shapes (`_shaped`), whose `varying` (the manual axes its values vary over)
@@ -984,6 +1022,7 @@ def port_case(query, key, value, g, state=None, starts=None, *, max_segments: in
                     tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size,
                     tokens=tuple(shard_value.shape[:2]), segments=segments, wide=wide, erase=erase,
                     slots=_slots_entered(forked, state), state_read=state_read, own=own, skip=skip,
+                    written=written,
                     leaves=forked is not None and forked.leaves, lane=0 if forked is None else forked.lane,
                     independent=forked is not None and forked.independent)
 
@@ -1701,17 +1740,13 @@ RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('form', lambda case: not case.forked or case.slots is not None,
                 "documents entering more than one slot each (an entry write, an added slot or a turn): "
                 "Rime's linear rule computes those each entering one", row=INHERENT, kind='handoff'),
-    Requirement('gradient', lambda case: case.product != 'training',
-                "its decay's gradient on Rime's linear rule sums the chunk's cumulative exponents' terms "
-                "back to a step's, which cancel to their products' rounding: never qualified against "
-                "mamba_ssm's", row='ledger 21335', kind='measured'),
+    _trains_written(lambda case: True),
 )
 """What Rime's linear rule needs of a rated scan (`RIME_SUPPORTS`' of the delta rule's call): products at the
-run's declared precision under its fast forms, a forked call's documents each entering one slot, and, chosen
-by the selector, a forward alone: its training's decay gradient unqualified until the rule's launch gives
-each step's own (ledger 21335), the portable math's where the selector chooses and Rime's where a run
-names it; Rime's own planner admits the rest at the scan's shard (`_rime_scan_declined`), its output fp32
-where its caller reads it wide."""
+run's declared precision under its fast forms, a forked call's documents each entering one slot, and a
+forward alone (`_trains_written`: its training's decay gradient wrong until the rule's launch gives each
+step's own, ledger 21335, refused where a run names Rime); Rime's own planner admits the rest at the scan's
+shard (`_rime_scan_declined`), its output fp32 where its caller reads it wide."""
 
 RIME_SCAN = rime_kernel(RIME_SCAN_SUPPORTS, _rime_scan_declined, "rated scan")
 """Rime's chunked launches of the linear rule for the rated scan (`rime_delta.rule` without the delta rule:

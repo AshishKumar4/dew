@@ -261,16 +261,17 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
                          looks=looks(512))
     assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
-    # A weighed check's units after the last of the site's: its declared seeds, then the rest of its looks.
+    # A weighed check's units after the last of the site's: its declared seeds, then the rest of its looks;
+    # in none of the first wave, where its judge last stopped among them.
     weighed = dataclasses.replace(mark, weighed=staged_units(128), weighed_per_task=320, weighed_timed=128,
                                   weighed_looks=looks(128))
     assert ci.costs.waves_of(weighed) == [*ci.costs.waves_of(mark), (640, 768), (768, 1280)]
     assert ci.costs.waves_of(weighed, 640)[1:] == ci.costs.waves_of(weighed)[4:]
-    assert ci.costs.waves_of(weighed, 704) == [(0, 704), (704, 768), (768, 1280)]
+    assert ci.costs.waves_of(weighed, 704) == ci.costs.waves_of(weighed, 640)
     assert ci.costs.draws_of(weighed)[-3:] == [(640, 768), (768, 1088), (1088, 1280)]
     assert ci.costs.cut_draws(weighed, {False: None, True: None}, 30.0, stop=704)[-4:] == [
-        (640, 704), (704, 768), (768, 1088), (1088, 1280)]
-    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1088)] == [0, 0, 1, 2]
+        (576, 640), (640, 768), (768, 1088), (1088, 1280)]
+    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1088)] == [0, 1, 1, 2]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]
     assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),
@@ -282,8 +283,9 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     """A site's map tasks hold as many units as two targets hold at its measured rate (`costs.SITE_TARGETS`),
     more or fewer than declared, every task paying the setup again (56 of 167 task-hours were setups); its
     setup and draws are told apart by tasks of two sizes or by their records, never task seconds over units
-    (a draw a task: 565 tasks became 1,344); a setup past two targets keeps the declared cut; no
-    task's estimate passes the wall cap's budget (`WALL_FILL`) and light files pack within the target; an
+    (a draw a task: 565 tasks became 1,344); a setup past two targets keeps the declared cut, and one past a
+    target alone cuts none finer; no task's estimate passes the wall cap's budget (`WALL_FILL`) and light
+    files pack within the target; an
     unmeasured map task weighs its units at the measured ones' rate, never the judge's seconds."""
     site_checkout(tmp_path)
     site, first = site_task(ci), site_task(ci, span=(0, 4))
@@ -321,6 +323,9 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     # 600 s of setup, past two targets alone: the declared cut stands.
     assert measured({(0, 4): 840.0, (4, 12): 1080.0}) == [
         ("test_site.draws-0-4", 840.0), ("test_site.draws-4-12", 1080.0), ("test_site.draws-12-20", 1080.0)]
+    # 50 s of setup and 2 s a draw, of two targets' 60 s: the declared 8 a task, not the 5 that fit.
+    assert draw_tasks(ci, 30.0, recorded(50.0, 2.0)) == [
+        ("test_site.draws-0-4", 58.0), ("test_site.draws-4-12", 66.0), ("test_site.draws-12-20", 66.0)]
     # Tasks of one size, told apart by their records: 280 s before the first draw and 5 s a draw.
     assert draw_tasks(ci, 256.0, recorded(280.0, 5.0, rows={first: 300.0})) == [
         ("test_site.draws-0-4", 300.0), ("test_site.draws-4-20", 360.0)]

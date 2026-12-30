@@ -1121,13 +1121,15 @@ def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None
 
 def lowered(plan: Mapping[str, object], noted: Mapping[str, str], unnamed: frozenset[str] = frozenset()
             ) -> Mapping[str, object]:
-    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`) and
-    none of those the position it was restored to names none of (`unnamed`)."""
+    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`), none
+    of those the position it was restored to names none of, and the earlier values it names (`unnamed`)."""
     if not (noted or unnamed):
         return plan
     rules = record(plan.get("rules", {}), "data plan rules")
-    held = {name: rule for name, rule in rules.items() if name not in unnamed}
-    return {**plan, "rules": {**held, **noted}}
+    named = {name: value for name, values in EARLIER.items() for value in values
+             if earlier(name, value) in unnamed}
+    held = {name: rule for name, rule in rules.items() if name not in unnamed and name not in named}
+    return {**plan, "rules": {**held, **named, **noted}}
 
 
 SINCE = ("balance_work", "balance_fields", "passes")
@@ -1140,12 +1142,26 @@ naming another way is refused as any rule's is. A plan is identified without the
 run's finished phases were before Dew recorded them."""
 
 
+EARLIER: Mapping[str, tuple[str, ...]] = {"balance_fields": ("arriving-names",)}
+"""Values a rule held under an earlier Dew whose reading this Dew still takes: a read restored to a position
+naming one reads on by it, as that Dew read, to its end, and names it in the positions it saves; this Dew's
+plan states its own value (`dew.data.pipeline.WorkBalance.ARRIVING` beside `CARRIED`)."""
+
+
+def earlier(name: str, value: str) -> str:
+    """How `unnamed` holds rule `name` a position names by `value`, an earlier one (`EARLIER`)."""
+    return f"{name}={value}"
+
+
 def unnamed(saved: Mapping[str, object] | None) -> frozenset[str]:
-    """The rules (`SINCE`) `saved`, a saved plan, names none of; none where a position holds no plan."""
+    """The rules (`SINCE`) `saved`, a saved plan, names none of, and each it names by an earlier value
+    (`EARLIER`, as `earlier` holds it); none where a position holds no plan."""
     if saved is None:
         return frozenset()
     held = record(saved.get("rules", {}), "saved data plan rules")
-    return frozenset(name for name in SINCE if name not in held)
+    return frozenset({*(name for name in SINCE if name not in held),
+                      *(earlier(name, value) for name, values in EARLIER.items()
+                        if isinstance(value := held.get(name), str) and value in values)})
 
 
 def _block_starts(lengths: Sequence[int | None], pinned: Sequence[int | None], end: int) -> list[int | None]:
@@ -1558,8 +1574,10 @@ class Plan:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
         compares itself (`dew.data.readers._PerShare.set_state`), those a reader's lowering takes
         (`LOWERED`, `lowered_alike`), which it compares once it is lowered, and those `saved` was written
-        before Dew recorded (`SINCE`), which the reader reads on without, are not compared here."""
-        apart = {"grain", *LOWERED, *(name for name in SINCE if name not in saved)}
+        before Dew recorded (`SINCE`), which the reader reads on without, or names by an earlier value it
+        reads on by (`EARLIER`), are not compared here."""
+        apart = {"grain", *LOWERED, *(name for name in SINCE if name not in saved),
+                 *(name for name, values in EARLIER.items() if saved.get(name) in values)}
         differ = [name for name in sorted((set(saved) | set(self.rules)) - apart)
                   if saved.get(name) != self.rules.get(name)]
         if differ:

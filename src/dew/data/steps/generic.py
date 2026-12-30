@@ -41,16 +41,11 @@ class Fields(grain.MapTransform):
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """The shapes of the fields kept, under their new names."""
-        return {**facts, "fields": self._project(record(facts.get("fields", {}), "fields"), known=True)}
+        return {**facts, "fields": self.projected(record(facts.get("fields", {}), "fields"), known=True)}
 
-    def moved(self, name: str) -> str | None:
-        """The name this step leaves a record's field `name` under, None where it drops it."""
-        if (self.names is not None and name not in self.names) or name in self.remove:
-            return None
-        return dict(self.rename).get(name, name)
-
-    def _project(self, row: Mapping, *, known: bool = False) -> dict:
-        # Facts may be partial; a real row must have every requested/renamed field.
+    def projected(self, row: Mapping, *, known: bool = False) -> dict:
+        """`row` as this step leaves it: its fields kept under their new names, a rename onto a field it
+        holds overwriting it. A real row must hold every field named; facts (`known`) may be partial."""
         names = row if self.names is None else self.names
         kept = {name: row[name] for name in names if name not in self.remove and (not known or name in row)}
         if not self.rename:
@@ -61,7 +56,7 @@ class Fields(grain.MapTransform):
         return projected
 
     def map(self, element: Batch) -> Batch:
-        projected = self._project(element)
+        projected = self.projected(element)
         if self.bookkeeping:
             from dew.data.steps.text import rebound
 

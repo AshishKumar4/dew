@@ -112,12 +112,16 @@ EACH_AT_ONCE = 4
 """The rows one process looks up at once, a thread each: a lookup waits on the store about four times as long
 as it computes (2026-12-22: a plan of 4,003 entries on one thread waited 307 s and computed 79), so four keep
 a process computing, and more only wait for its interpreter."""
+FILES_AT_ONCE = 16
+"""As many, where the store is files: a lookup on a mount waits a hundred times as long as it computes, and
+eight processes read 138 records a second at four each, 256 at 16 and 268 at 32 (2026-12-30, Modal's
+Volume, 135 KB a record)."""
 
 
 def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[tuple[str, str]],
                     most: float = math.inf) -> list[tuple]:
-    """`work` over `rows` dealt to as many processes as this one may use CPUs, `most` at most, each doing
-    `EACH_AT_ONCE` of them at once: a row's key is hashed in Python, a thread
+    """`work` over `rows` dealt to as many processes as this one may use CPUs, `most` at most, each given
+    `EACH_AT_ONCE` of them at least: a row's key is hashed in Python, a thread
     at a time however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy
     for 80 of its 115 s). Each is forked from this one as it stands, which runs no other thread then, and
     sends back what its share came to, in Python's own types: no import finds this module's, which `ci` loads
@@ -151,12 +155,13 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     return answers
 
 
-def looking(token: str) -> float:
-    """The processes that may look rows up at once with the store's `token`: what the Worker answers in time
-    (`LOOKED_AT_ONCE`), and as many as there are where the store is files, whose every call is a process's own
-    work (2026-12-30: eight took 415 s over a plan's reads, each a core's whole time)."""
+def looking(token: str) -> tuple[float, int]:
+    """The processes that may look rows up at once with the store's `token`, and how many each: what the
+    Worker answers in time (`LOOKED_AT_ONCE`), and as many as there are where the store is files, whose every
+    call is a process's own work (2026-12-30: eight took 415 s over a plan's reads, each a core's whole
+    time), `FILES_AT_ONCE` each."""
     files = isinstance(ci.run_keys.store(token), ci.records.r2.FileStore)
-    return math.inf if files else LOOKED_AT_ONCE // EACH_AT_ONCE
+    return (math.inf, FILES_AT_ONCE) if files else (LOOKED_AT_ONCE // EACH_AT_ONCE, EACH_AT_ONCE)
 
 
 def prepared() -> "Reading":
@@ -227,6 +232,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
     token, held = os.environ[ci.READ_TOKEN], ci.pinned_classes()
+    most, at_once = looking(token)
     mine: Reading = ci.run_keys.Reading() if reading is None else reading
     known = frozenset(mine.parts)
 
@@ -252,7 +258,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             greens[ci.row(python, name, group)] = hit_row(exact, each, None)
             return f"{each}:{exact['key']}"
 
-        with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
+        with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
             kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
         found = {path: part for path, part in mine.parts.items() if path not in known}
         return kept, misses, changes, probes, coverage.parts, coverage.rows, greens, found
@@ -263,7 +269,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     coverage = KeyCoverage()
     for each_kept, each_misses, each_changes, each_probes, parts, observed, greens, read in _over_processes(
-            looked, rows, looking(token)):
+            looked, rows, most):
         kept.update(each_kept)
         mine.parts.update(read)
         if proved is not None:
@@ -315,6 +321,7 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
     if not sites or not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
         return {}
+    most, at_once = looking(token)
 
     def looked(value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
@@ -330,10 +337,10 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
         return max((row[ci.STOPPED] for row in rows if looked(row.get(ci.STOPPED))), default=0), cells
 
     def stops(some: list[tuple[str, str]]) -> tuple:
-        with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
+        with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
             return tuple(zip(some, pool.map(stop, some), strict=True))
 
-    return {site: Stop(look, cells) for each in _over_processes(stops, list(sites), looking(token))
+    return {site: Stop(look, cells) for each in _over_processes(stops, list(sites), most)
             for site, (look, cells) in each if look}
 
 
@@ -827,7 +834,7 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
         for first, end in ci.costs.waves_of(mark, stopped)[1:]:
             if first >= min(look, mark.units):
                 break
-            spans = (share.cut(first, end, mark.per_task, most, 1, pace) if share is not None
+            spans = (share.cut(first, end, mark.per_task, most, 1, pace, ceiling or 0.0) if share is not None
                      else ci.costs.evenly(first, end, mark.per_task))
             for start, stop in spans:
                 group = f"{test}[{cell}].draws-{start}-{stop}"
