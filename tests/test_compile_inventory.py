@@ -6,6 +6,58 @@ from pathlib import Path
 
 INVENTORY = Path(__file__).resolve().parent / "compile_inventory.py"
 
+TARGETED = '''
+import pytest
+
+from dew.nn.kernels.generation import assumed
+
+
+@pytest.fixture(name="on_hopper")
+def _hopper():
+    with assumed("sm90"):
+        yield
+
+
+@pytest.fixture
+def plain():
+    return 1
+
+
+def interpreted(*, interpret_on_cpu):
+    return interpret_on_cpu
+
+
+@pytest.mark.usefixtures("on_hopper")
+def test_by_a_used_fixture():
+    pass
+
+
+class TestByMethod:
+    def test_by_its_fixture(self, on_hopper):
+        pass
+
+
+def test_by_an_interpreted_kernel():
+    interpreted(interpret_on_cpu=True)
+
+
+def test_by_a_device_name():
+    assert "NVIDIA H100 80GB HBM3"
+
+
+def test_by_a_word_of_a_name():
+    assert "sm90_fp8"
+
+
+def test_by_an_architecture():
+    assert "sm_90a"
+
+
+def test_on_the_host(plain):
+    """Rows of 128 keys, as a host reads them."""
+    assert plain + 1 == 2
+'''
+
 
 def _listed(*paths: Path) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(INVENTORY), *map(str, paths)], capture_output=True, text=True,
@@ -15,26 +67,25 @@ def _listed(*paths: Path) -> subprocess.CompletedProcess:
 def test_the_compile_inventory_lists_tests_whose_generations_the_roster_derives_and_fails_on_a_broken_file(
         tmp_path):
     """The gated stack's backward, whose generations `FAMILIES` derives from the roster (`targets.TARGETS`)
-    and whose code spells none, a projection's whose GPU target is its fixture's, and a quantized decode's
-    asking the planner of an `sm_90a` are listed, each once, by its function, its parameters apart; a decode
-    write on the host (`test_recurrence`) is not. A file that fails to collect fails the inventory and lists
-    nothing, where a shorter list would leave its tests out of a pin's check."""
-    tests = INVENTORY.parent
-    found = _listed(*(tests / f"test_{name}.py" for name in ("declared_cells_memory", "recurrence",
-                                                             "projection_shards", "rime_composites")))
+    and whose code spells none, is listed; so is each test that takes its GPU target from a fixture its mark
+    uses or a method's argument requests (one registered under another name), interprets a kernel on the
+    host as a GPU, or names one by its device's name in any case, a word of a name or its CUDA architecture;
+    a test on the host is not. Each once, by its function, its parameters apart, sorted. A file that fails
+    to collect fails the inventory and lists nothing, where a shorter list would leave its tests out of a
+    pin's check."""
+    targeted = tmp_path / "test_targeted.py"
+    targeted.write_text(TARGETED)
+    found = _listed(INVENTORY.parent / "test_declared_cells_memory.py", targeted)
     assert found.returncode == 0, found.stderr[-4000:]
     listed = found.stdout.splitlines()
-    assert listed == sorted(set(listed)), listed
-    stating = {
-        "tests/test_declared_cells_memory.py::"
-        "test_a_gated_stacks_backward_holds_no_layers_outputs_past_its_layer",
-        "tests/test_projection_shards.py::"
-        "test_a_projection_no_launch_takes_reduce_scatters_its_weight_gradient_to_its_placement",
-        "tests/test_rime_composites.py::test_a_quantized_decode_reads_both_cache_scales_before_its_sink"}
-    assert stating <= set(listed), stating - set(listed)
-    assert not [line for line in listed if line.startswith("tests/test_recurrence.py") or "[" in line], listed
+    assert listed == sorted(set(listed)) and not [line for line in listed if "[" in line], listed
+    assert ("tests/test_declared_cells_memory.py::"
+            "test_a_gated_stacks_backward_holds_no_layers_outputs_past_its_layer") in listed, listed
+    assert sorted(line.split("test_targeted.py::")[1] for line in listed if "test_targeted.py::" in line) == [
+        "TestByMethod::test_by_its_fixture", "test_by_a_device_name", "test_by_a_used_fixture",
+        "test_by_a_word_of_a_name", "test_by_an_architecture", "test_by_an_interpreted_kernel"], listed
 
     broken = tmp_path / "test_broken.py"
     broken.write_text("import dew.no_such_module\n\n\ndef test_nothing():\n    pass\n")
-    failed = _listed(tests / "test_recurrence.py", broken)
+    failed = _listed(targeted, broken)
     assert (failed.returncode, failed.stdout) == (1, ""), failed.stderr[-4000:]
