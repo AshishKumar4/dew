@@ -10,7 +10,7 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -603,6 +603,8 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
 
 
 def mode_fit(args) -> dict:
+    from room_support import local_commits, nospace
+
     from dew.checkpoints import PlaneCodec
 
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
@@ -612,6 +614,7 @@ def mode_fit(args) -> dict:
     assert checkpoints is not None
     # Where the checkpoint on disk left this run, read before fit trains past it.
     restored_step, restored = restored_state(trainer)
+    restored_from = None if restored_step is None else checkpoints.source(restored_step)
     rows = BATCH // args.processes
     if args.replicated:
         open_train = replicated_loader(args.records, args.workers)
@@ -658,11 +661,19 @@ def mode_fit(args) -> dict:
         # The source's last batch trains the step `block_after` past where the run restored.
         observe = Observe(1, blocked(checkpoints, loader, (restored_step or 0) + args.block_after,
                                      Path(args.notify)))
+    meets: dict[int, Callable[[], None]] = {}
+    if args.full_local is not None and args.process_id == args.processes - 1:
+        def full():
+            raise nospace(args.full_local)
+        meets[args.full_local] = full
+    if args.killed_local is not None:
+        meets[args.killed_local] = lambda: os._exit(9)
     try:
-        state = trainer.fit(Loader(open_train, val=open_validation if args.exit_in_evaluation else None,
-                                   batch=BATCH, records=args.records),
-                            steps=args.steps, log_every=1, checkpoint_every=args.save_every, observe=observe,
-                            metrics=(RowsRead(),) if args.exit_in_evaluation else ())
+        with local_commits(checkpoints.local_path, meets) if meets else contextlib.nullcontext():
+            state = trainer.fit(Loader(open_train, val=open_validation if args.exit_in_evaluation else None,
+                                       batch=BATCH, records=args.records),
+                                steps=args.steps, log_every=1, checkpoint_every=args.save_every,
+                                observe=observe, metrics=(RowsRead(),) if args.exit_in_evaluation else ())
     except ValueError as refusal:
         if not args.refusal:
             raise
@@ -680,7 +691,7 @@ def mode_fit(args) -> dict:
         "split_between_processes": any(not leaf.is_fully_addressable and not leaf.is_fully_replicated
                                        for leaf in jax.tree.leaves(state.variables)),
         "restored_dataset_state": restored,
-        "restored_from": None if restored_step is None else checkpoints.source(restored_step),
+        "restored_from": restored_from,
         "checkpoint_path": checkpoints.directory,
         "written_steps": sorted(int(step) for step in checkpoints._open().all_steps()),
         "local_path": None if args.local_dir is None else checkpoints.local_path,
@@ -727,7 +738,7 @@ def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) ->
     unfit = dataclasses.replace(template, step=jax.ShapeDtypeStruct(
         (2,), template.step.dtype, sharding=template.step.sharding))
     refused(checkpoints, unfit if rank == 1 else template, 1, 1, ValueError, "checkpoint restore")
-    refused(checkpoints, template, None, holder, OSError, "this process's local steps", "latest_step")
+    refused(checkpoints, template, None, holder, OSError, "this process's local steps", "all_steps")
     refused(checkpoints, template, 1, holder, OSError, "checkpoint restore", "restore")
     with Checkpoints(checkpoints.directory) as persistent:
         refused(persistent, template, 1, 1, OSError, "checkpoint restore", "metadata")
@@ -2445,6 +2456,10 @@ def parse_args(argv=None):
     parser.add_argument("--fail-local-save", type=int,
                         help="this process's local save at this step fails in the background, as "
                              "orbax's tmp directory creation once did (FileExistsError)")
+    parser.add_argument("--full-local", type=int,
+                        help="the last process's disk has no room for its local copy of this step")
+    parser.add_argument("--killed-local", type=int,
+                        help="every process is killed as it writes its local copy of this step")
     parser.add_argument("--tokens", help="the committed token store the run trains on")
     parser.add_argument("--held-tokens", help="the committed token store it validates on")
     parser.add_argument("--seq-len", type=int, default=8)

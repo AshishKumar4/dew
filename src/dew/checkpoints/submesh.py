@@ -321,7 +321,7 @@ async def _deserialize_with_planes(
     return restored
 
 
-def _unique_shards(value: jax.Array, *, replica_id: int | None
+def unique_shards(value: jax.Array, *, replica_id: int | None
                    ) -> tuple[tuple[tuple[slice, ...], jax.Array], ...]:
     """Unique local `(global_index, shard_data)` pairs this process owns under `replica_id`."""
     first: dict[tuple, tuple[tuple[slice, ...], jax.Array]] = {}
@@ -352,11 +352,11 @@ def _replica_plane_shards(
     shape = tuple(value.shape)
     shard_shape = tuple(value.sharding.shard_shape(shape))
     if not parallel or replica_id is None or pool_size() <= 1 or not shape:
-        return _unique_shards(value, replica_id=replica_id), shard_shape
+        return unique_shards(value, replica_id=replica_id), shard_shape
     itemsize = int(value.dtype.itemsize)
     slice_bytes = math.prod(shard_shape) * itemsize
     if slice_bytes < max(1, min_slice):
-        return _unique_shards(value, replica_id=replica_id), shard_shape
+        return unique_shards(value, replica_id=replica_id), shard_shape
     global_map = value.sharding.devices_indices_map(shape)
     hosts_by_slice: dict[tuple, list[int]] = {}
     slice_by_key: dict[tuple, tuple[slice, ...]] = {}
@@ -370,13 +370,13 @@ def _replica_plane_shards(
         if pid not in hosts:
             hosts.append(pid)
     if not hosts_by_slice:
-        return _unique_shards(value, replica_id=replica_id), shard_shape
+        return unique_shards(value, replica_id=replica_id), shard_shape
     for hosts in hosts_by_slice.values():
         hosts.sort()
     replicas = min(len(hosts) for hosts in hosts_by_slice.values())
     max_splits = min(replicas, max(1, slice_bytes // max(1, min_slice)))
     if max_splits < 2:
-        return _unique_shards(value, replica_id=replica_id), shard_shape
+        return unique_shards(value, replica_id=replica_id), shard_shape
     split_axis = -1
     splits = 1
     chunk_dim = 0
@@ -394,7 +394,7 @@ def _replica_plane_shards(
                     split_axis, splits, chunk_dim = axis, cand, dim // cand
                     break
     if splits < 2 or split_axis < 0:
-        return _unique_shards(value, replica_id=replica_id), shard_shape
+        return unique_shards(value, replica_id=replica_id), shard_shape
     chunk_shape = tuple(chunk_dim if ax == split_axis else dim for ax, dim in enumerate(shard_shape))
     me = jax.process_index()
     local_by_key: dict[tuple, jax.Array] = {}

@@ -113,15 +113,15 @@ as it computes (2026-12-22: a plan of 4,003 entries on one thread waited 307 s a
 a process computing, and more only wait for its interpreter."""
 
 
-def _over_processes(work: Callable[[list[tuple[str, str]]], tuple],
-                    rows: list[tuple[str, str]]) -> list[tuple]:
+def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[tuple[str, str]],
+                    most: int = LOOKED_AT_ONCE // EACH_AT_ONCE) -> list[tuple]:
     """`work` over `rows` dealt to the processes that together look `LOOKED_AT_ONCE` of them up at once, each
-    `EACH_AT_ONCE`, as far as this one may use CPUs: a row's key is hashed in Python, a thread at a time
-    however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy for 80 of its
-    115 s). Each is forked from this one as it stands, which runs no other thread then, and sends back what
-    its share came to. Rows enough for one process stay in this one."""
+    `EACH_AT_ONCE`, or to `most`, as far as this one may use CPUs: a row's key is hashed in Python, a thread
+    at a time however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy
+    for 80 of its 115 s). Each is forked from this one as it stands, which runs no other thread then, and
+    sends back what its share came to. Rows enough for one process stay in this one."""
     host = ci.digests.host()
-    count = min(host.cgroups().usable_cpus(root=host.cgroup_root()), LOOKED_AT_ONCE // EACH_AT_ONCE,
+    count = min(host.cgroups().usable_cpus(root=host.cgroup_root()), most,
                 math.ceil(len(rows) / EACH_AT_ONCE))
     if count <= 1:
         return [work(rows)]
@@ -147,6 +147,33 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple],
                                "error is above") from None
         child.join()
     return answers
+
+
+def digested_once() -> None:
+    """The units and the code of each Python file of the checkout's that digests.py's UNITS and CODES lack,
+    made once, over as many processes as this one may use CPUs: those the lookups are dealt to each digested
+    every module their rows read, most of the 880 s of processor time of a plan whose base had kept no table
+    (2026-12-30)."""
+    digests = ci.digests
+
+    def lacks(path: Path) -> bool:
+        text = hashlib.sha256(path.read_bytes()).digest()
+        return text not in digests.UNITS or text not in digests.CODES
+
+    lacked = [(str(path), "") for root in ("src", "tests", "tools") for path in Path(root).rglob("*.py")
+              if lacks(path)]
+
+    def made(some: list[tuple[str, str]]) -> tuple[dict, dict]:
+        units, codes = set(digests.UNITS), set(digests.CODES)
+        for path, _ in some:
+            digests.units(path)
+            digests.code_of(path)
+        return ({text: digests.UNITS[text] for text in digests.UNITS.keys() - units},
+                {text: digests.CODES[text] for text in digests.CODES.keys() - codes})
+
+    for units, codes in _over_processes(made, lacked, most=len(lacked)):
+        digests.UNITS.update(units)
+        digests.CODES.update(codes)
 
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
@@ -180,8 +207,13 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
     # The plan's one reading of the checkout, which every row's key reads its inputs from, its modules' units
-    # and code digests those its commit's tasks or its mainline's kept where they hold the same texts.
-    ci.run_keys.read_tables(token)
+    # and code digests those its commit's tasks or its mainline's kept where they hold the same texts, the
+    # others made here, and all of them kept for this commit's tasks.
+    writes = os.environ.get("DEW_XLA_CACHE_TOKEN")
+    keep = ci.run_keys.digest_table(writes or token)
+    digested_once()
+    if writes:
+        keep()
     reading = ci.run_keys.Reading()
 
     def looked(some: list[tuple[str, str]]) -> tuple:

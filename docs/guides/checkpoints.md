@@ -99,7 +99,7 @@ final step: 10 latest: 10
 |---|---|
 | `directory` | Where the persistent checkpoints go: a path on a filesystem every process shares, or a bucket (`gs://...`). One numbered subdirectory per step. |
 | `keep` | Latest full states to retain, unioned with best-K and post-hoc snapshots. An int is latest-N; `Keep` also adds periodic, wall-time-spaced and predicate-selected checkpoints. |
-| `local_directory`, `local_every` | A path on every host's own disk where `fit` writes one more checkpoint, the latest, every `local_every` steps. Both or neither. |
+| `local_directory`, `local_every` | A path on every host's own disk where `fit` also writes the latest checkpoint every `local_every` steps, keeping the one before it until the next is written. Both or neither. |
 
 | Member | Meaning |
 |---|---|

@@ -306,7 +306,7 @@ def check_pipeline(directory, streamed: bool = False):
     meta = json.loads((directory / "reference.json").read_text()) if (directory / "reference.json").exists() else {}
     key = jax.random.PRNGKey(17)
     calls = Calls(bundle(directory))
-    qualified(directory.name, calls, reference, meta, key)
+    qualified(directory.name, calls, reference, meta, key, decides=not streamed)
     if streamed:
         # The streamed load, the update's: the whole one released here, one pipeline held at a time.
         calls = streamed_parity(directory, calls.source, reference, meta, key)
@@ -357,12 +357,13 @@ def walk_leaves(name, calls, meta, key, start, wanted=None, bypassed=False, allo
     return {leaf: np.asarray(computed[leaf]) for leaf in wanted}
 
 
-def qualified(name, calls, reference, meta, key, label=""):
+def qualified(name, calls, reference, meta, key, label="", *, decides=True):
     """`source`'s walk through its public task call on par with its saved pipeline's own Diffusers
     pipeline over drawn prompts, noise and pixels (check 1, `walk_leaves` against the task's recording),
     each group of its leaves on its own seeds (`groups`, WALK_SEEDS), SDXL's image call from Dew's own
-    encoding as clean image latents on par at its start too, and its finish's decision through the public
-    call (`finished`). `label` prefixes each check's name, so two loads report apart. The task call is held
+    encoding as clean image latents on par at its start too, and, where this load `decides`, its finish's
+    decision through the public call (`finished`), which two loads of the same weights decide alike. `label`
+    prefixes each check's name, so two loads report apart. The task call is held
     to the source, not to the bits of another program walking the same steps, which XLA need not round
     alike (docs/design/testing.md; train 1492: a lowering's change regrouped a walk's contractions, 1 ulp
     apart on 83% of its images)."""
@@ -399,7 +400,8 @@ def qualified(name, calls, reference, meta, key, label=""):
                                                    leaves=("images",))
         assert_as_exact(dew(("images",), allowed=True), recorded, drawn,
                         f"{label}{name} images its finish allows", seeds=seeds, truth_fn=truth)
-        finished(calls, reference, meta, key)
+        if decides:
+            finished(calls, reference, meta, key)
 
 
 def finished(calls, reference, meta, key):
