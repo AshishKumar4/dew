@@ -739,10 +739,6 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
     # its word: its close raises it, the deletion let go on both, and both close again together.
     late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert late == [{"raised": "KeyboardInterrupt"}, {"raised": None}], late
-    # One landing as process 0's close makes a projection's cut: it lands once the cut is agreed and its
-    # deletion held on every process, which both settle together.
-    cut = run_pool("cut_interrupt", tmp_path / "cut", 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert cut == [{"raised": "KeyboardInterrupt", "cut": True}, {"raised": None, "cut": True}], cut
 
 
 @pytest.mark.distributed

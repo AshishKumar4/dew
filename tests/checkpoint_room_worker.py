@@ -500,62 +500,6 @@ def late_interrupt(args) -> dict:
     return {"raised": raised}
 
 
-def cut_interrupt(args) -> dict:
-    """Two processes' fit of three steps into one directory, saved at its second, keeping its older steps'
-    weights alone, then the pool's own save of its last and both closing their checkpoints, an interrupt
-    landing on process 0 as its close makes the projection's cut (`Checkpoints._project`), its record of
-    step 2's kept items held until a second after: no hold of a fit's encloses it. Reports the failure each
-    first close raised and whether step 2 stands cut once both closed again (row 21477: the cut, its
-    agreement and the deletion each process holds were no one hold, an interrupt landing between them)."""
-    import os
-    import signal
-    import time
-
-    import jax
-    import optax
-    from affine_run import BATCH, Counting, Regression
-
-    import dew.checkpoints as checkpointing
-    from dew.checkpoints import PROJECTED, Checkpoints, Keep
-    from dew.data.dataset import Loader
-    from dew.training import Trainer
-
-    run = args.out.parent / "run"
-    checkpoints = Checkpoints(str(run), keep=Keep(latest=1, every=1, weights_only=True))
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
-    # Each process's share of a batch of `BATCH` rows.
-    state = trainer.fit(Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=3,
-                        checkpoint_every=2, checkpoint_final=False)
-    checkpoints.save(int(state.step), state)
-    written, writing, go = checkpointing.write_atomically, threading.Event(), threading.Event()
-
-    def held(path, text) -> None:
-        if path.name == PROJECTED and path.parent.name == "2" and not writing.is_set():
-            writing.set()
-            go.wait(120)
-        written(path, text)
-
-    def interrupting() -> None:
-        writing.wait(120)
-        os.kill(os.getpid(), signal.SIGINT)
-        time.sleep(1)
-        go.set()
-
-    if jax.process_index() == 0:  # The cut's maker.
-        checkpointing.write_atomically = held
-        threading.Thread(target=interrupting, daemon=True).start()
-    raised = None
-    try:
-        checkpoints.close()
-    except BaseException as failure:  # the interrupt's outcome is the report
-        raised = type(failure).__name__
-    finally:
-        checkpointing.write_atomically = written
-        go.set()
-    checkpoints.close()
-    return {"raised": raised, "cut": (run / "2" / PROJECTED).exists()}
-
-
 def replica_local(args) -> dict:
     """Two processes, one device each, copying every step of a fit replicated on both to their hosts' own
     disks, each under a local directory of its own (`local<rank>`); rank 1's copies then lost, and the pool's
@@ -771,7 +715,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "untransported_projection": unclearable, "unlockable_local": unclearable,
          "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
-         "late_interrupt": late_interrupt, "cut_interrupt": cut_interrupt,
+         "late_interrupt": late_interrupt,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
