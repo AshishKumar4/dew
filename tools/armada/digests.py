@@ -15,7 +15,9 @@ import re
 import sys
 import tomllib
 import types
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 MISSING = b"missing"
 """An input's part of a key where the checkout has none: a file, a module or a unit of it (`contents`,
@@ -37,16 +39,8 @@ fetched = _loaded(Path(__file__).resolve().parents[1] / "fetched_fixtures.py", "
 
 
 def code_of(name: str) -> bytes:
-    """The hash of Python file `name`'s code (`code_digest`, kept in CODES by its text's digest), or
-    `MISSING`."""
-    path = Path(name)
-    if not path.is_file():
-        return MISSING
-    data = path.read_bytes()
-    text = hashlib.sha256(data).digest()
-    if text not in CODES:
-        CODES[text] = code_digest(data, name)
-    return CODES[text]
+    """The hash of Python file `name`'s code (`code_digest`), or `MISSING`."""
+    return of_file(name)[1].code if Path(name).is_file() else MISSING
 
 
 def _without_wording(tree: ast.Module) -> ast.Module:
@@ -73,10 +67,7 @@ def code_digest(data: bytes, name: str) -> bytes:
     comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
     (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
     compile."""
-    built = compiled(data, name)
-    if isinstance(built, str):
-        return hashlib.sha256(b"uncompiled\0" + data).digest()
-    return hashlib.sha256(ast.dump(_without_wording(built[0])).encode()).digest()
+    return digested(data, name).code
 
 
 SHARED_DISTRIBUTIONS = re.compile(r"pytest|pytest-.+|pluggy|jax|jaxlib|jax-.+|libtpu.*|nvidia-.+")
@@ -237,85 +228,70 @@ def unit(path: str, name: str) -> bytes:
     return found.get(name, MISSING) if isinstance(found, dict) else found
 
 
-UNITS: dict[bytes, dict[str, bytes] | None] = {}
-"""Each module text's units' digests (`digested`), by the text's digest: a plan keys a module's units for
-many files, and reads and hashes its text once a key (`cache_key`'s `read`)."""
+class Digested(NamedTuple):
+    """What one parse of a Python text tells (`digested`): the digest of its code whole (`code_digest`), and
+    each of its units' (`unit`), none where it does not compile."""
 
-CODES: dict[bytes, bytes] = {}
-"""Each Python text's code digest (`code_digest`, its file's whole: `code_of`), by the text's digest, as UNITS
-keeps its units."""
+    code: bytes
+    units: dict[str, bytes] | None
+
+
+DIGESTS: dict[bytes, Digested] = {}
+"""What each Python text read so far is digested to, by the text's own digest (`of_file`)."""
 
 VERSION = hashlib.sha256(Path(__file__).read_bytes()
                          + Path(__file__).resolve().with_name("followed.py").read_bytes()
                          + f"{sys.version_info[0]}.{sys.version_info[1]}".encode()).hexdigest()[:16]
 """The version of what `digested` makes of a text: this file's code, the followed.py it reads TOP from,
-and the interpreter's minor version, whose ast.dump it hashes. A table of units and code digests (`table`) is
-kept under it, so a change to any of them reads no table made before (run_keys.py's `digest_table`)."""
+and the interpreter's minor version, whose ast.dump it hashes. A table of digests (`table`) is kept under it,
+so a change to any of them reads no table made before (run_keys.py's `digest_table`)."""
 
 
-def table() -> dict[str, dict]:
-    """UNITS and CODES as a table a task keeps for its commit's other tasks and the plans of the commits made
-    on it (run_keys.py's `digest_table`, `read_tables`): under "units" each text's digest, hex, by its units'
-    digests, hex, or None where the text does not compile; under "codes" each text's digest by its code's."""
-    units = {text.hex(): None if found is None else {name: digest.hex() for name, digest in found.items()}
-             for text, found in UNITS.items()}
-    return {"units": units,
-            "codes": {text.hex(): digest.hex() for text, digest in CODES.items()}}
+def table() -> dict[str, list]:
+    """DIGESTS as a table a task keeps for its commit's other tasks and the plans of the commits made on it
+    (run_keys.py's `digest_table`, `read_tables`): by each text's digest, hex, its code's and its units',
+    hex, None where it does not compile."""
+    return {text.hex(): [held.code.hex(), None if held.units is None else
+                         {name: digest.hex() for name, digest in held.units.items()}]
+            for text, held in DIGESTS.items()}
 
 
-def texts(held: object) -> tuple[set[str], set[str]]:
-    """The texts' digests, hex, table `held` holds units and codes of (`table`'s form): none of a part not of
-    that form."""
-    units, codes = (held.get(part) if isinstance(held, dict) else None for part in ("units", "codes"))
-    return (set(units) if isinstance(units, dict) else set(),
-            set(codes) if isinstance(codes, dict) else set())
+def seeded(held: Mapping[str, Sequence]) -> int:
+    """DIGESTS given what table `held` (`table`) holds of the texts they lack, each kept by its text's own
+    digest, so an entry is read only for the very text it was made of: how many it added."""
+    lacked = {text: made for text, made in held.items() if bytes.fromhex(text) not in DIGESTS}
+    for text, (code, units) in lacked.items():
+        DIGESTS[bytes.fromhex(text)] = Digested(bytes.fromhex(code), None if units is None else {
+            name: bytes.fromhex(digest) for name, digest in units.items()})
+    return len(lacked)
 
 
-def seeded(held: object) -> int:
-    """UNITS and CODES given what table `held` holds (`table`'s form), for the texts they lack: each kept by
-    its text's own digest, so an entry is read only for the very text it was made of. Returns how many it
-    added; a table, or a part of one, not of that form adds none."""
-    units, codes = (held.get(part) if isinstance(held, dict) else None for part in ("units", "codes"))
-    added = 0
-    for text, found in units.items() if isinstance(units, dict) else ():
-        try:
-            key = bytes.fromhex(text)
-            value = None if found is None else {name: bytes.fromhex(digest) for name, digest in found.items()}
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if len(key) == 32 and key not in UNITS:
-            UNITS[key] = value
-            added += 1
-    for text, code in codes.items() if isinstance(codes, dict) else ():
-        try:
-            key, value = bytes.fromhex(text), bytes.fromhex(code)
-        except (TypeError, ValueError):
-            continue
-        if len(key) == 32 and len(value) == 32 and key not in CODES:
-            CODES[key] = value
-            added += 1
-    return added
+def of_file(path: str) -> tuple[bytes, Digested]:
+    """Python file `path`'s text's digest, and what that is digested to (`digested`), once a text."""
+    data = Path(path).read_bytes()
+    text = hashlib.sha256(data).digest()
+    if text not in DIGESTS:
+        DIGESTS[text] = digested(data, path)
+    return text, DIGESTS[text]
 
 
 def units(path: str) -> dict[str, bytes] | bytes:
     """Module `path`'s units' digests (`digested`): its text's digest where it does not compile."""
-    data = Path(path).read_bytes()
-    digest = hashlib.sha256(data).digest()
-    if digest not in UNITS:
-        UNITS[digest] = digested(data, path)
-    found = UNITS[digest]
-    return digest if found is None else found
+    text, held = of_file(path)
+    return text if held.units is None else held.units
 
 
-def digested(source: bytes, path: str) -> dict[str, bytes] | None:
-    """The digest of each unit of module text `source` (`unit`), or None where it does not compile
-    (`compiled`): a body left out would hide what fails it. The top level holds, beside its text with each
-    outermost function's body left out, what compiling a body makes of the code around it (`shapes`): whether
-    a function is a generator or a coroutine, and the cells a class body makes for its methods (super())."""
+def digested(source: bytes, path: str) -> Digested:
+    """The digests of Python text `source` from one parse of it: its code's whole (`code_digest`), and each
+    unit's (`unit`), none where it does not compile (`compiled`): a body left out would hide what fails it.
+    The top level holds, beside its text with each outermost function's body left out, what compiling a body
+    makes of the code around it (`shapes`): whether a function is a generator or a coroutine, and the cells a
+    class body makes for its methods (super())."""
     built = compiled(source, path)
     if isinstance(built, str):
-        return None
+        return Digested(hashlib.sha256(b"uncompiled\0" + source).digest(), None)
     tree, code = _without_wording(built[0]), built[1]
+    whole = hashlib.sha256(ast.dump(tree).encode()).digest()
     found: dict[str, list[str]] = collections.defaultdict(list)
 
     class Hollow(ast.NodeTransformer):
@@ -338,8 +314,8 @@ def digested(source: bytes, path: str) -> dict[str, bytes] | None:
         visit_AsyncFunctionDef = visit_FunctionDef
 
     top = ast.dump(Hollow().visit(tree)) + json.dumps(shapes(code))
-    digests = {name: hashlib.sha256("\n".join(dumps).encode()).digest() for name, dumps in found.items()}
-    return {**digests, followed.TOP: hashlib.sha256(top.encode()).digest()}
+    units = {name: hashlib.sha256("\n".join(dumps).encode()).digest() for name, dumps in found.items()}
+    return Digested(whole, {**units, followed.TOP: hashlib.sha256(top.encode()).digest()})
 
 
 def compiled(source: bytes, path: str) -> tuple[ast.Module, types.CodeType] | str:

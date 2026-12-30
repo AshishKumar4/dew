@@ -26,6 +26,7 @@ from dew.parity import (
     site_tails,
     staged_site,
 )
+from dew.parity_stages import looks
 
 SWITCHED: list[dict] = []
 """The sites decided onto YNNPACK's fusions (`_ynn_decided`) since the last test's report took them: each its
@@ -52,8 +53,9 @@ def stages_log() -> str | None:
 
 def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leaves: list[str],
             ynn: str | None = None, exact: bool | None = None, look: int | None = None,
-            looks: list[tuple[int, list[Finding]]] = ()) -> None:
-    """A judgement's line in the stages log at `path` (`stages_log`), none where None."""
+            looks: list[tuple[int, list[Finding]]] = (), drawn: int | None = None) -> None:
+    """A judgement's line in the stages log at `path` (`stages_log`), none where None: its `look`, and the
+    units of its site's plan it has `drawn` by then (`Verdict.offset`)."""
     if path:
         # Each look judged and what it left undecided (`staged_site`'s `looked`): a site's ratio and bound
         # look by look, which says why it stopped where it did.
@@ -61,7 +63,7 @@ def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leave
                                                 "message": each.message} for each in findings]}
                      for at, findings in looks]
         judged(path, label=label, stage=stage, look=look, verdict=verdict, narrow_leaves=narrow_leaves,
-               ynn=ynn, exact=exact, looks=undecided)
+               ynn=ynn, exact=exact, looks=undecided, drawn=drawn)
 
 
 def _with_mode(findings: list, refused: str | None) -> list:
@@ -89,6 +91,8 @@ class Verdict:
     powers: tuple[int, ...]
     library: bool
     defers_to: str | None = None
+    offset: int = 0
+    """Where its units start in the plan's, a weighed check's past its unweighted one's (`record_units`)."""
 
 
 def _narrow(draws: _Draws) -> list[str]:
@@ -122,7 +126,7 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
         if looked is not None:
             exact = None if verdict.library and not index else _exact(draws[index].theirs)
             _logged(path, named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
-                    [(at, findings[index]) for at, findings in looked])
+                    [(at, findings[index]) for at, findings in looked], drawn=verdict.offset + look)
         overs += over
         unresolveds += unresolved
     if overs:
@@ -187,6 +191,9 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     site's, never judged by class."""
     records = pool_records(label)
     assert records is not None, "a judge pools its map tasks' records (POOL)"
+    if verdict.offset and not records:
+        # A weighed check's draws, made once the site is left undecided at its last look (`costs.waves_of`).
+        ask_later(label, 0, looks(verdict.seeds)[0])
     pieces, past = pooled(label, records)
     drawn_for, refused = _pooled_draws(label, len(verdict.labels), pieces)
     try:

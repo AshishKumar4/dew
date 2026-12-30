@@ -9,7 +9,7 @@ import dataclasses
 import json
 import re
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -380,41 +380,66 @@ class Mark:
     looks: tuple[int, ...] = ()
     """A check-1 site's looks (src/dew/parity_stages.py's `looks` of its declared seeds): the counts its judge
     judges it at in turn, stopping at the first that decides, its last `units` (`waves_of`)."""
+    weighed_timed: int = 0
+    weighed_looks: tuple[int, ...] = ()
+    """Its weighed check's declared seeds and looks, as `timed` and `looks` are its unweighted check's, each
+    a count of the weighed check's own units."""
+
+    @property
+    def ends(self) -> tuple[int, ...]:
+        """Every count of the site's units, a weighed check's past its unweighted one's, that a judge may
+        judge it at: a pool holds the units from 0 to one of them."""
+        return (*(self.looks or (self.units,)), *(self.units + look for look in self.weighed_looks))
 
 
 LATER_ROUNDS = 3
-"""The most later waves a check-1 site's map tasks are cut into past its first (`waves_of`): each a round of
-map tasks and a judgement again that a train's longest chain waits for, so a site of more looks than that
-judges several of them in turn over one wave."""
+"""The most later waves a check-1 site's unweighted check is cut into past its first (`waves_of`): each a
+round of map tasks and a judgement again that a train's longest chain waits for, so a site of more looks than
+that judges several of them in turn over one wave."""
+WEIGHED_ROUNDS = 2
+"""The most its weighed check is: each of its tasks weighs for minutes before it draws a unit, so a wave of
+its first look alone takes near as long as one of its declared seeds (2026-12-30: one site's three waves took
+half an hour past every other's end, some 500 s of each task's 660 before its first draw)."""
 
 
 def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
-    """A site's unweighted units by wave, each wave's map tasks drawn only where its judge asks for them past
-    the waves before (armada's `later`, `wave_of`): a check-1 site's first to its first look, or to the look
-    its judge last stopped at (`stop`, planning.py's `stopped_sites`), then each later look a wave, at most
+    """A site's units by wave, each wave's map tasks drawn only where its judge asks for them past the waves
+    before (armada's `later`, `wave_of`): a check-1 site's first to its first look, or to the look its judge
+    last stopped at (`stop`, planning.py's `stopped_sites`), then each later look a wave, at most
     `LATER_ROUNDS` of them: past that, its declared seeds (`timed`) and its last look end waves, each wave
     else ending at its earliest looks, so a site never draws past its declared seeds before its judgement
     there asks it to, as check 1's two stages drew none (a 512-seed site undecided at 256 drew to 2,560 where
-    its declared 512 decided it, test_loop's saturated gate); a `shards` test's units one wave. A wave ends at
-    a look, so a judge's ask past its pool (`map_judge.ask_later`, to its next look) is the next wave's."""
+    its declared 512 decided it, test_loop's saturated gate); a `shards` test's units one wave. Its weighed
+    check's units come after, by waves of its own looks, `WEIGHED_ROUNDS` at most, as it weighs only a site
+    its last look leaves undecided (2026-12-30: test_cross_pass drew 1,280 of them where the first 64 decided
+    it, 5,000 CPU-seconds a train). A wave ends at a look, so a judge's ask past its pool
+    (`map_judge.ask_later`, to its next look) is the next wave's."""
     if not mark.looks:
         return [(0, mark.units)]
-    first = next((look for look in mark.looks if look >= stop), mark.units)
-    later = [look for look in mark.looks if look > first]
-    if len(later) > LATER_ROUNDS:
-        held = {look for look in (mark.timed, mark.units) if look in later}
-        free = [look for look in later if look not in held][:LATER_ROUNDS - len(held)]
-        later = sorted({*held, *free})
-    ends = [first, *later]
+    first = next((end for end in mark.ends if end >= stop), mark.ends[-1])
+
+    def rounds(looks: Iterable[int], declared: int, last: int, most: int) -> list[int]:
+        later = [look for look in looks if look > first]
+        held = {look for look in (declared, last) if look in later}
+        return sorted({*held, *[look for look in later if look not in held][:most - len(held)]})
+
+    ends = [first, *rounds(mark.looks, mark.timed, mark.units, LATER_ROUNDS),
+            *rounds((mark.units + look for look in mark.weighed_looks), mark.units + mark.weighed_timed,
+                    mark.units + mark.weighed, WEIGHED_ROUNDS)]
     return list(zip([0, *ends[:-1]], ends, strict=True))
 
 
 def wave_of(mark: Mark, start: int, stop: int = 0) -> int:
     """The wave (`waves_of`, `stop` its first's) of a map task drawing a site's units from `start`: 0 its
-    first, which the plan draws at once; a weighed check's units the last wave's, which they join, as the
-    check weighs only a site its last look leaves undecided."""
-    waves = waves_of(mark, stop)
-    return next((index for index, (first, end) in enumerate(waves) if first <= start < end), len(waves) - 1)
+    first, which the plan draws at once."""
+    return next(index for index, (first, end) in enumerate(waves_of(mark, stop)) if first <= start < end)
+
+
+def stages_of(mark: Mark, stop: int = 0) -> list[tuple[int, int, bool]]:
+    """Each wave's units (`waves_of`) of either check, and whether they are its weighed one's: a map task
+    draws one check's."""
+    return [(first, end, first >= mark.units) for start, last in waves_of(mark, stop)
+            for first, end in ((start, min(last, mark.units)), (max(start, mark.units), last)) if first < end]
 
 
 def inline_seconds(mark: Mark, rates: Mapping[bool, Cost | None], judged: float | None,
@@ -443,10 +468,9 @@ def draws_of(mark: Mark) -> list[tuple[int, int]]:
     units, every seed check 1's looks draw, or every unit of a `shards` test's work; each of a check-1
     site's waves (`waves_of`, its first to its first look, the finest) in tasks of its own, every one past
     the first `later` (`site_entries`); and its weighed check's units past them (`Mark.weighed`), at most
-    its weighed_per_task a task, its last wave's."""
-    spans = [span for first, stop in waves_of(mark) for span in evenly(first, stop, mark.per_task)]
-    return spans + (evenly(mark.units, mark.units + mark.weighed, mark.weighed_per_task) if mark.weighed
-                    else [])
+    its weighed_per_task a task."""
+    return [span for first, stop, weighed in stages_of(mark)
+            for span in evenly(first, stop, mark.weighed_per_task if weighed else mark.per_task)]
 
 
 def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace: float = 1.0,
@@ -465,8 +489,7 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
     two kinds' tasks together) keeps the finest within it, its tasks at least so many units each. No task
     fills more than `ceiling` seconds, where given (the wall cap's budget, planning.py's `wall_budget`)."""
     most = site_most(target, ceiling)
-    stages = [(start, end, False) for start, end in waves_of(mark, stop)]
-    stages += [(mark.units, mark.units + mark.weighed, True)] if mark.weighed else []
+    stages = stages_of(mark, stop)
 
     def spans(least: int) -> list[tuple[int, int]]:
         found = []

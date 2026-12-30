@@ -1507,7 +1507,7 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     labels = (label, *(f"{label}, against {name}" for name in also),
               *(f"{label}, against {name or 'its reference'} as written" for name, _ in written))
     powers = (1,) * (1 + len(also)) + (WRITTEN,) * len(written)
-    verdict = Verdict(seeds, labels, powers, library_fn is not None, defers_to)
+    verdict = Verdict(seeds, labels, powers, library_fn is not None, defers_to, offset)
     library_also = len(also) if library_fn is not None and written and written[0][0] is None else None
     if judging():
         _judged_pooled(label, verdict)
