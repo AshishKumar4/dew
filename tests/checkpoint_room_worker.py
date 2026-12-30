@@ -501,27 +501,36 @@ def late_interrupt(args) -> dict:
 
 
 def cut_interrupt(args) -> dict:
-    """Two processes saving every step of a fit into one directory, keeping its older steps' weights alone, an
-    interrupt landing on process 0 as it makes its fit's last projection's cut (`Checkpoints._project`), its
-    record of step 3's kept items held until a second after; then both close their checkpoints. Reports the
-    failure each fit raised and whether step 3 stands cut (row 21477: the cut, its agreement and the
-    deletion each process holds were no one hold, and an interrupt landing between them left process 0
-    holding no deletion its peers met it to settle)."""
+    """Two processes' fit of three steps into one directory, saved at its second, keeping its older steps'
+    weights alone, then the pool's own save of its last and both closing their checkpoints, an interrupt
+    landing on process 0 as its close makes the projection's cut (`Checkpoints._project`), its record of
+    step 2's kept items held until a second after: no hold of a fit's encloses it. Reports the failure each
+    first close raised and whether step 2 stands cut once both closed again (row 21477: the cut, its
+    agreement and the deletion each process holds were no one hold, an interrupt landing between them)."""
     import os
     import signal
     import time
 
     import jax
-    from affine_run import Regression
+    import optax
+    from affine_run import BATCH, Counting, Regression
 
     import dew.checkpoints as checkpointing
     from dew.checkpoints import PROJECTED, Checkpoints, Keep
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
 
     run = args.out.parent / "run"
+    checkpoints = Checkpoints(str(run), keep=Keep(latest=1, every=1, weights_only=True))
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    # Each process's share of a batch of `BATCH` rows.
+    state = trainer.fit(Loader(lambda partition: Counting(BATCH // 2), None, None, BATCH), steps=3,
+                        checkpoint_every=2, checkpoint_final=False)
+    checkpoints.save(int(state.step), state)
     written, writing, go = checkpointing.write_atomically, threading.Event(), threading.Event()
 
     def held(path, text) -> None:
-        if path.name == PROJECTED and path.parent.name == "3" and not writing.is_set():
+        if path.name == PROJECTED and path.parent.name == "2" and not writing.is_set():
             writing.set()
             go.wait(120)
         written(path, text)
@@ -535,16 +544,16 @@ def cut_interrupt(args) -> dict:
     if jax.process_index() == 0:  # The cut's maker.
         checkpointing.write_atomically = held
         threading.Thread(target=interrupting, daemon=True).start()
-    checkpoints, raised = Checkpoints(str(run), keep=Keep(latest=1, every=1, weights_only=True)), None
+    raised = None
     try:
-        fitted(checkpoints, Regression(), steps=4)
+        checkpoints.close()
     except BaseException as failure:  # the interrupt's outcome is the report
         raised = type(failure).__name__
     finally:
         checkpointing.write_atomically = written
         go.set()
     checkpoints.close()
-    return {"raised": raised, "cut": (run / "3" / PROJECTED).exists()}
+    return {"raised": raised, "cut": (run / "2" / PROJECTED).exists()}
 
 
 def replica_local(args) -> dict:
