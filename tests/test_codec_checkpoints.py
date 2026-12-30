@@ -682,14 +682,49 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
                 if part in stored}
         loaded = dict.fromkeys(codec.names(stored), "float32")
         export = codecs.source_quantization(config, grid=kept, loaded=loaded)
-        written = export.requantize({name: decoded[name] for name in shards}, tuple(shards),
+        written = export.requantize({name: decoded[name] for name in loaded}, tuple(loaded),
                                     {part: stored[part] for part in stored})
-        assert_same_stored_tensors(written, {name: stored[name] for name in written})
+        assert_same_stored_tensors(written, stored)
         if scale is not None and float(scale[0]) == 0:
             changed = {name: np.ones_like(decoded[name]) for name in shards}
             # The write-back encodes each tensor as it is read (`LazyTensors`): refused at the read.
             with pytest.raises(ValueError):
                 dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
+
+
+@pytest.mark.parametrize("loaded", ["bfloat16", "float32"])
+@pytest.mark.parametrize("powers", [False, True])
+def test_an_fp8_weights_unedited_blocks_are_written_back_as_their_source_stored_them(powers, loaded):
+    """One value edited in an FP8 weight of nine blocks is written back in a fresh block, and the other eight
+    are the source's bytes, whatever dtype the load kept them in: a block under a zero scale among them, whose
+    codes no decoded value states, or scales stored as E8M0 bytes. A load that read no values casts every
+    block, its scales in the source's dtype."""
+    from dew.interop import codecs
+    from dew.interop.unread import Unread
+
+    rng = np.random.default_rng(0xF8B0)
+    name, parts = "w.weight", ("w.weight", "w.weight_scale_inv")
+    codes, scales = codecs.quantize_fp8_blocks(rng.standard_normal((300, 260), np.float32), ue8m0=powers)
+    if powers:
+        scales = (scales.view(np.uint32) >> 23).astype(np.uint8)
+    else:
+        scales[0, 1] = 0
+    source = dict(zip(parts, (codes, scales), strict=True))
+    held = codecs.fp8_blocks(ue8m0=powers).decode(source, name).astype(np.dtype(loaded))
+    held[270, 150] = 9  # past every other value of its block, so its scale moves too
+    made = codecs.fp8_blocks(ue8m0=powers, grid=source, loaded={name: loaded}).encode(name, held)
+    written, stated = (made[part] for part in parts)
+    edited, block = (slice(256, 300), slice(128, 256)), (2, 1)
+    same, kept = written.view(np.uint8) == codes.view(np.uint8), stated == scales
+    assert not same[edited].all() and not kept[block]
+    same[edited], kept[block] = True, True
+    assert same.all() and kept.all() and stated.dtype == scales.dtype
+    fresh = codecs.quantize_fp8_blocks(held[edited], ue8m0=powers)
+    np.testing.assert_array_equal(written[edited].view(np.uint8), fresh[0].view(np.uint8))
+    unread = {part: Unread(tensor.shape, tensor.dtype) for part, tensor in source.items()}
+    recast = codecs.fp8_blocks(ue8m0=powers, grid=unread, loaded={name: loaded}).encode(name, held)
+    assert {part: (each.shape, each.dtype) for part, each in recast.items()} == {
+        part: (each.shape, each.dtype) for part, each in source.items()}
 
 
 @pytest.mark.mesh(devices=2)
