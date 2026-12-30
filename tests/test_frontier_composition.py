@@ -796,8 +796,11 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
     _check_adapted_dots_and_launches(
         lowered, launched_calls, calls, local_rows=local_rows, global_rows=global_rows,
         knots=knots, rank=rank, width=width)
-    assert adapted_kernel_gradients(compiled, rows=local_rows, depth=depth, width=width), sorted(calls)
-    insts = list(hlo_instructions(compiled).values())
+    # The compiled step's instructions decoded once: its adapters' kernel gradient, their rows' locality
+    # and its scatters read the one table.
+    found = hlo_instructions(compiled)
+    assert adapted_kernel_gradients(found, rows=local_rows, depth=depth, width=width), sorted(calls)
+    insts = list(found.values())
 
     def adapted(inst, rows: int) -> bool:
         # The adapted reads' own instructions (traced in a layer's read, `READ_SITES`) over `rows` rows, not a
