@@ -25,7 +25,7 @@ from jax.extend import core
 from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
-from dew import _cache, _facts
+from dew import _cache, _devices, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
@@ -1319,7 +1319,7 @@ def _jax_nn_algorithm(dtype, precision) -> jax.lax.DotAlgorithmPreset | None:
     if not asks_default_precision(precision, dtype=dtype):
         return None
     if (dtype == jnp.bfloat16 and bf16_dot_runs()) or (
-            dtype == jnp.float16 and generation.placed_platform() == 'gpu'):
+            dtype == jnp.float16 and _devices.is_gpu(generation.placed_platform())):
         return own_preset(dtype)
     return None
 

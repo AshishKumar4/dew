@@ -582,7 +582,7 @@ def _clock_reader(device, *, nvml=None,
     index counts every GPU); None where no NVML or driver loads here, or either places the GPU nowhere."""
     from dew import _devices
 
-    if device.platform != "gpu":
+    if not _devices.is_gpu(device.platform):
         return None
     nvml = _nvml() if nvml is None else nvml
     if nvml is None:

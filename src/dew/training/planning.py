@@ -1000,7 +1000,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if candidate is not first:
                 forget_unplanned([first.lowered])
                 early.clear()
-        if any(d.platform == "gpu" and not deviceless(d) for d in local_devices(self.mesh)):
+        if any(is_gpu(d.platform) and not deviceless(d) for d in local_devices(self.mesh)):
             self.beside.quiesce()
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable

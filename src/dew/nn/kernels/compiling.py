@@ -412,7 +412,7 @@ def args_target_gpu(leaves: Sequence, shardings: tuple = ()) -> bool:
         around = mesh_lib.get_concrete_mesh()
         if around is not None and not around.empty:
             return next(iter(around.devices.flat)).platform == "gpu"
-    return generation.backend() == "gpu"
+    return generation.backend() == "gpu" and generation.xla_lowers()
 
 
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:

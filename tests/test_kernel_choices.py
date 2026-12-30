@@ -372,13 +372,30 @@ def test_a_call_on_a_gpu_the_process_runs_on_reads_its_generation_whatever_the_d
 
 def test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_languages():
     """A step planned ahead for Rime's plugin (`assumed(..., rime=True)`) lowers for Rime's composites on its
-    generation's GPU, and none of XLA's kernel languages, which an assumption for XLA lowers."""
+    generation's GPU, and none of XLA's kernel languages, which an assumption for XLA lowers; `args_target_gpu`
+    keeps XLA-only flags off Rime PJRT and FP16 portable attention preserves `own_preset` on `rime_cuda`."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn import attention
+    from dew.nn.kernels import compiling
+    from dew.nn.programs import own_preset
+
     with generation.assumed("sm100"):
         assert generation.xla_lowers() and generation.lowering_platform() == "cuda"
         assert generation.lowering_capability() == (10, 0)
+        assert compiling.args_target_gpu(()) is True
     with generation.assumed("sm100", rime=True):
         assert not generation.xla_lowers() and generation.lowering_platform() == "rime_cuda"
         assert generation.lowering_capability() is None and generation.rime_capability() == (10, 0)
+        assert compiling.args_target_gpu(()) is False
+
+    class _RimeDev:
+        platform = "rime_cuda"
+        compute_capability = "10.0"
+
+    with jax.default_device(_RimeDev()):
+        assert attention._jax_nn_algorithm(jnp.float16, None) == own_preset(jnp.float16)
 
 
 def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
