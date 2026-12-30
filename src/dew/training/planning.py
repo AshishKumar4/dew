@@ -100,6 +100,7 @@ from dew.training.memory import (
     unlimited,
 )
 from dew.training.policy import Remat
+from dew.training.profiling import pgle_runs
 from dew.training.repricing import (
     Contests,
     Deferral,
@@ -114,7 +115,6 @@ from dew.training.repricing import (
     outpaced,
     staged,
 )
-from dew.training.profiling import pgle_runs
 from dew.training.rollout import rows_split
 from dew.training.stages import gathering_planned
 
@@ -675,7 +675,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the run's state window is laid out again for a step of another split at an update's end (none
     of DiLoCo's groups, whose split their first step binds): a challenger of another split hands the state on
     alike only where it is (`repricing.alike`)."""
-    contests: Contests = Contests()
+    contests: Contests = dataclasses.field(default_factory=Contests)
     """Which contests of its plans the fit admits (`dew.training.contest.admitted`), none outside a fit."""
     probes: list[Probe] = dataclasses.field(default_factory=list)
     refusals: list[Exception] = dataclasses.field(default_factory=list)

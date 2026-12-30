@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from jax.sharding import Mesh
 
     from dew._records import JSON
-
     from dew.nn.kernels.targets import GpuTarget
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch, Planned

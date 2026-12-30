@@ -102,7 +102,6 @@ from dew.training import _cooling as cooling, compiler as _compiler, restoring a
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
     Asked,
-    signature_digest,
     Emptied,
     FitArguments,
     FitPlan,
@@ -129,6 +128,7 @@ from dew.training._fit import (
     read_batch,
     restored,
     settled_heap,
+    signature_digest,
     source_opened,
     stage_reached,
     staged,

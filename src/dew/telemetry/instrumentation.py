@@ -2143,8 +2143,8 @@ def _rime_exchanged(compiled: jax.stages.Compiled) -> Exchanged:
 
     plan = rime.memory_plan(compiled)
     tensors = plan.tensors
-    others = [Exchange("exchange", sum(tensors[each].bytes for each in step.writes), (0.0, math.inf), False,
-                       None) for step in plan.steps if step.kind == "exchange"]
+    others = [Exchange("exchange", sum(tensors[each].bytes for each in step.writes), (0.0, math.inf),
+                       hidden=False, groups=None) for step in plan.steps if step.kind == "exchange"]
     return Exchanged([], others)
 
 

@@ -539,7 +539,7 @@ def challenged[L, E](trainer: Trainer[L, E], run: FitRun, state: TrainState, bat
     from dew.training.restoring import with_state_objective
 
     compiler = trainer._compiler
-    with (run.held(), host_admitted(), compiler.plan_kept(batch, True), with_state_objective(trainer, state),
-          trainer.phase_passes.scoped(trainer, compiler)):
+    with (run.held(), host_admitted(), compiler.plan_kept(batch, kept=True),
+          with_state_objective(trainer, state), trainer.phase_passes.scoped(trainer, compiler)):
         compiler.keep_plan(compiler.plan_key(batch), dict(deferral.rung), deferral.split, None)
         return compiler.compile(trainer._stepping(), state, batch)
