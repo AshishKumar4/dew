@@ -342,25 +342,30 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
 
 def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
                *wanted: jax.Array) -> jax.Array:
-    """`here(keyed, *wanted)`: a key-side `keyed` `[B, K]` read at each query's `wanted` `[B, Q]` entries, all
-    laid where they lie (`placed_alike`: a whole-sequence call's runs, slots and cross documents' query side
-    on the queries it keeps, beside a self call's documents whole); where an Explicit axis splits them, each
-    device reads its own entries (`manual_map`), its rows of `keyed` (one every row shares, each row's) whole
-    over the keys: a gather of each query's entry at its index, whose placement JAX's Explicit types state
-    for no indices split past their rows."""
-    from .sharding import manual_map, placed_alike, typed_mesh
+    """`here(keyed, *wanted)`: a key-side `keyed` `[B, K]` read at each query's `wanted` `[B, Q]` entries (one
+    every row shares broadcast to the rows), laid where both lie (`mesh.named_partitions`: the rows as
+    either splits them, a data-split group table beside slots every row shares; the queries as the entries
+    lie, a whole-sequence call's runs, slots and cross documents' query side on the queries it keeps); where
+    an Explicit axis splits them, each device reads its own rows' entries (`manual_map`) beside its rows of
+    `keyed` whole over the keys: a gather of each query's entry at its index, whose placement JAX's Explicit
+    types state for no indices split past their rows."""
+    from dew.mesh import named_partitions
 
-    wanted = tuple(placed_alike(wanted))
-    placed = explicit_placement(jax.typeof(wanted[0]))
-    if placed is None or not any(spec_partitions(placed.spec, 2)):
+    from .sharding import manual_map, typed_mesh
+
+    rows = np.broadcast_shapes(keyed.shape[:1], *(x.shape[:1] for x in wanted))
+    keyed = jnp.broadcast_to(keyed, rows + keyed.shape[1:])
+    wanted = tuple(jnp.broadcast_to(x, rows + x.shape[1:]) for x in wanted)
+    found = named_partitions(((keyed, ("rows", None)), *((x, ("rows", "queries")) for x in wanted)),
+                             ("rows", "queries"))
+    if found is None or not any(found[1]):
         return here(keyed, *wanted)
-    spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
-    rows = jax.sharding.PartitionSpec(spec[0], None)
-    shared = np.broadcast_shapes(keyed.shape[:1], wanted[0].shape[:1])
-    keyed = jnp.broadcast_to(keyed, shared + keyed.shape[1:])
-    keyed = jax.sharding.reshard(keyed, jax.sharding.NamedSharding(placed.mesh, rows))
+    mesh, (batch, queries) = found
+    spec, held = jax.sharding.PartitionSpec(batch, queries), jax.sharding.PartitionSpec(batch, None)
+    keyed = jax.sharding.reshard(keyed, jax.sharding.NamedSharding(mesh, held))
+    wanted = tuple(jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, spec)) for x in wanted)
     with typed_mesh(wanted[0]):
-        return manual_map(here, (rows, *(spec,) * len(wanted)), spec)(keyed, *wanted)
+        return manual_map(here, (held, *(spec,) * len(wanted)), spec)(keyed, *wanted)
 
 
 def _indexed(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:

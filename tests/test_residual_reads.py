@@ -1677,6 +1677,7 @@ def test_an_adapted_reads_kernel_gradient_is_rimes_launch_on_each_shards_rows_wh
     from dew.nn.kernels import generation
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec
 
     built = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
@@ -1702,7 +1703,8 @@ def test_an_adapted_reads_kernel_gradient_is_rimes_launch_on_each_shards_rows_wh
     with (compiling_for("sm103", built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1)), generation.chosen(grouped_matmul=grouped, attention="rime")):
         compiled = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], ids).lower().compile()
-    found = adapted_kernel_gradients(compiled, rows=batch // 2 * seq_len * 2, depth=2 * 32, width=width)
+    found = adapted_kernel_gradients(hlo_instructions(compiled), rows=batch // 2 * seq_len * 2, depth=2 * 32,
+                                     width=width)
     assert bool(found) == (grouped == "rime"), [(inst.target, inst.shapes) for inst in found]
 
 

@@ -328,6 +328,51 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
 
 
 @pytest.mark.mesh(devices=4)
+def test_a_group_table_split_along_data_beside_slots_every_row_shares_is_read_on_its_own_rows():
+    """An xla attention call on an Explicit mesh of a data axis of two and a tensor axis of two beside a
+    sequence axis of one, its rows split along data and its positions along tensor: its block groups `[B, K]`
+    with the rows, and the query slots every row shares `[1, Q]` with the queries. Each device reads its own
+    rows' groups at its own queries' slots (`attention_masks._per_query`: the rows as the groups lie, the
+    queries as the slots do), never the group table gathered across data, and the call computes what it
+    does off any mesh, forward and back."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(21368)
+    query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.float32) for _ in range(3))
+    run = np.arange(64) // 8
+    # Each row's blocks of eight, the odd ones in one row and the even ones in the other.
+    groups = jnp.asarray(np.stack([np.where(run % 2 == parity, run, -1) for parity in (1, 0)]), jnp.int32)
+    slots = jnp.arange(64, dtype=jnp.int32)[None]
+
+    def attended(query, key, value, groups, slots):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, block_groups=groups,
+                                                      query_slots=slots, implementation="xla")
+
+    def pulled(*arguments):
+        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
+        return out, *pull(out)
+
+    alone = jax.jit(pulled)(query, key, value, groups, slots)
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 1, 2), ("data", "sequence", "tensor"),
+                axis_types=(AxisType.Explicit,) * 3)
+    positions = ("sequence", "tensor")
+    with jax.set_mesh(mesh):
+        laid = NamedSharding(mesh, PartitionSpec("data", positions))
+        held = (*(jax.device_put(each, laid) for each in (query, key, value, groups)),
+                jax.device_put(slots, NamedSharding(mesh, PartitionSpec(None, positions))))
+        step = jax.jit(pulled)
+        found = step(*held)
+        (module,) = hlo.compiled_modules(step.lower(*held).compile())
+    for got, expected in zip(found, alone, strict=True):
+        assert_rows_near(got, expected, "groups along data beside slots every row shares", scaled=2e-6)
+    gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
+                if op.opcode.startswith("all-gather")]
+    assert groups.shape not in gathered, gathered
+
+
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("biased", ["[Q, K] over the data axis", "[K] replicated"])
 @pytest.mark.parametrize("values", ["placed as the keys", "on no mesh"])
 def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keeps_their_rows_on_it(
