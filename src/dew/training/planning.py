@@ -1983,10 +1983,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return deferred
 
     def release_covers(self, rung: str) -> bool:
-        """Whether releasing `rung`'s narrow copies could clear a miss of it, on every process: the most a
-        release could free there (`Probe.copies`) covers what it missed by."""
-        return all(self.gather(any(probe.rung_key == rung and not probe.fits and probe.headroom is not None
-                                   and 0 < -probe.headroom <= probe.copies for probe in self.probes)))
+        """Whether releasing `rung`'s narrow copies could clear a miss of it at one split on every process
+        alike: each assents to a split it missed (the pool's miss) by no more than a release could free there
+        (`Probe.copies`), or fit at already, which a release leaves fitting; one whose room is unread there
+        assents to none."""
+        assents = sorted({probe.split for probe in self.probes if probe.rung_key == rung and not probe.fits
+                          and probe.headroom is not None and -probe.headroom <= probe.copies})
+        return bool(set.intersection(*(set(each) for each in self.gather(assents))))
 
     def unproven_asked(self, ask: Ask, parted: Parted) -> int | None:
         """The split the first release deferred (`unproven`) fits at, each asked last, once (row 20352),
