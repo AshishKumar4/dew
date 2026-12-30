@@ -416,8 +416,9 @@ def test_a_quantize_launchs_kept_and_decoded_outputs_follow_its_scale_rule():
     gate, up = normal_drawn(0x4EE7, (8, 64), (8, 64), dtype=jnp.bfloat16)(0)
     pair = jnp.concatenate([gate, up], axis=1)
     formed = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(jnp.bfloat16)
-    program = coded_launches._hidden_program(gated_hook('swiglu'), None, (8, 64)).text
-    given = functools.partial(composites.block_quantize, pair, prologue=program, input_parts=2)
+    program = coded_launches._hidden_program(gated_hook('swiglu'), None, (8, 64))
+    assert not isinstance(program, str), program
+    given = functools.partial(composites.block_quantize, pair, prologue=program.text, input_parts=2)
     *coded, kept = given(format='nvfp4', per_row_46_mae=True, kept_dtype=jnp.bfloat16)
     alone = given(format='nvfp4', per_row_46_mae=True)
     np.testing.assert_array_equal(kept.astype(jnp.float32), formed.astype(jnp.float32))

@@ -125,8 +125,10 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
             return coded_experts(x, (gate, up, down), sizes, compute, implementation, precision, activation,
                                  limit, form, landed, adapted, partial=partial)
 
-        return _gated_on_shares(shares, plain, *kernels, group_sizes, compute, implementation, precision,
-                                activation, limit, scatter, adapted=None, partial=partial, run=own)
+        gate, up, down = kernels
+        return _gated_on_shares(shares, plain, gate, up, down, group_sizes, compute, implementation,
+                                precision, activation, limit, scatter, adapted=None, partial=partial,
+                                run=own)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
     table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
     source = source.astype(compute)
