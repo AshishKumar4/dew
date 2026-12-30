@@ -726,13 +726,15 @@ def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every
 @pytest.mark.distributed
 def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_the_run_once_it_has_ended(
         tmp_path):
-    """A run saving every step, keeping its older steps' weights alone, whose projection's first deletion is
-    held up until 10 s after an interrupt lands as the run waits for it, a second landing as it drains: the
-    interrupts end the run once that deletion has ended, none of it left running (row 21411: the run left at
+    """Two processes saving every step, keeping their older steps' weights alone, process 0's projection's
+    first deletion held up until 10 s after an interrupt lands on it as it waits for that deletion, a second
+    landing as it drains: the interrupts end process 0's run once that deletion has ended, none of it left
+    running, and process 1's on the cancellation (row 21411: the run left at
     once, the deletion running on, which its close no longer waited for; Code-12's review: so it did on the
     second interrupt)."""
-    [report] = run_pool("interrupted_deletion", tmp_path, 1, script=ROOM_WORKER, devices=1, timeout=300)
-    assert report == {"raised": "KeyboardInterrupt", "running": False}, report
+    reports = run_pool("interrupted_deletion", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert reports == [{"raised": "KeyboardInterrupt", "running": False},
+                       {"raised": "PeerCancelled", "running": False}], reports
     # Two processes, an interrupt landing on process 0 as it waits at the deletion's settling meeting past
     # its word: its close raises it, the deletion let go on both, and both close again together.
     late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)

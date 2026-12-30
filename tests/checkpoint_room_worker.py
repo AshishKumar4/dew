@@ -391,17 +391,18 @@ def unclearable(args) -> dict:
 
 
 def interrupted_deletion(args) -> dict:
-    """One process saving every step of a fit, its projection's first deletion of what a step kept for its
-    weights alone no longer holds held up until 10 s after an interrupt lands as the run waits for that
-    deletion (`_room.deletion_settled`), a second landing 2 s after the first: reports the failure the run
-    raised, and whether the deletion still ran as it did (row 21411: the interrupt left the run at once, the
-    deletion running on unjoined, which no close waited for; Code-12's review: so did the second, landing as
-    the first's drain waited)."""
+    """Two processes saving every step of a fit, process 0's projection's first deletion of what a step kept
+    for its weights alone no longer holds held up until 10 s after an interrupt lands on it as it waits for
+    that deletion (`_room.deletion_settled`), a second landing 2 s after the first: reports the failure each
+    process's run raised, and whether the deletion still ran as it did (row 21411: the interrupt left the run
+    at once, the deletion running on unjoined, which no close waited for; Code-12's review: so did the
+    second, landing as the first's drain waited)."""
     import os
     import signal
     import sys
     import time
 
+    import jax
     from affine_run import Regression
 
     import dew.checkpoints as checkpointing
@@ -436,7 +437,8 @@ def interrupted_deletion(args) -> dict:
         release.set()
 
     checkpointing._rmtrees = slow
-    threading.Thread(target=interrupting, daemon=True).start()
+    if jax.process_index() == 0:  # The deletion's owner, whose worker it joins.
+        threading.Thread(target=interrupting, daemon=True).start()
     raised = None
     try:
         fitted(Checkpoints(str(args.out.parent / "run"), keep=Keep(latest=1, every=1, weights_only=True)),
