@@ -247,9 +247,10 @@ def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tupl
     def agreed(peaks: jax.Array) -> jax.Array:
         # Every step's largest magnitude over the devices, then each block's over its steps.
         held = jnp.zeros((*peaks.shape[:-2], every + steps), peaks.dtype)
-        held = jax.lax.pmax(jax.lax.dynamic_update_slice_in_dim(held, peaks[..., 0], first, axis=-1), axes)
+        held = jax.lax.dynamic_update_slice_in_dim(held, peaks[..., 0], first, axis=-1)
+        held = jax.lax.pmax(held[..., :every], axes)
         if (spanned := block // SCALE_DEPTH) > 1:
-            of = jnp.pad(held[..., :every], [(0, 0)] * (held.ndim - 1) + [(0, -every % spanned)])
+            of = jnp.pad(held, [(0, 0)] * (held.ndim - 1) + [(0, -every % spanned)])
             largest = jnp.max(of.reshape(*of.shape[:-1], -1, spanned), axis=-1)
             held = jnp.repeat(largest, spanned, axis=-1)[..., :every]
         return _steps_from(held, first, steps, axis=-1)[..., None]
