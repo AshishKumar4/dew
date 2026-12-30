@@ -81,7 +81,8 @@ def _held(cells: tuple[types.CellType, ...]) -> Iterator:
 
 def _parts(value) -> Iterator:
     """What a GPU target held in `value` would be found in: a tests' function's names, closure and defaults, a
-    class's members, a table's entries."""
+    class's members, a table's entries, the function a decorator wrapped (`jax.jit`'s, `functools.cache`'s).
+    """
     if isinstance(value, types.MethodType | staticmethod | classmethod):
         yield value.__func__
     elif isinstance(value, functools.partial):
@@ -100,6 +101,8 @@ def _parts(value) -> Iterator:
         yield from value
     elif dataclasses.is_dataclass(value) and not isinstance(value, type) and _tests_own(value):
         yield from (getattr(value, field.name) for field in dataclasses.fields(value))
+    elif callable(value) and isinstance(wrapped := getattr(value, "__wrapped__", None), types.FunctionType):
+        yield wrapped
 
 
 def compiles(test, params: dict) -> bool:
@@ -107,7 +110,10 @@ def compiles(test, params: dict) -> bool:
     from dew.nn.kernels.targets import GpuTarget
 
     held, names = _entries()
-    pending, read = [test, *params.values()], set()
+    # A decorated test past its decorators' wrappers (functools.wraps', Hypothesis' `given`, whose closure
+    # holds it).
+    wrapper = _held(getattr(test, "__closure__", None) or ())
+    pending, read = [inspect.unwrap(test), *wrapper, *params.values()], set()
     while pending:
         value = pending.pop()
         if id(value) in read:
