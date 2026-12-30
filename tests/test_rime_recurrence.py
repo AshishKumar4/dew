@@ -93,7 +93,9 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
     decay's `dG` (a key dimension's cumulative log decay's, a head's each natural-log step's, the steps the
     launches take: `composites.chunked._exponents`), each within float64's rounding of the oracle's over a
     chunk's sums and the carry's; the second takes `dV_new` under the delta rule alone, as Rime's kernel
-    does."""
+    does. A decay per key dimension's delta rule walks its state and carries its adjoint over the keys and
+    queries its WY and output launches tape (`key_tape`, `query_tape`), the walk its entering states, `V_new`
+    and final state the recurrence's alike."""
     rng = np.random.default_rng(19610)
     length, key_heads, heads, dk, dv = 150, 1, 2, 5, 6
     with jax.enable_x64(new_val=True):
@@ -111,7 +113,7 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         scale = np.float32(dk ** -0.5 if decay == "per_head" else 1.0)
         qv, kv = (jnp.repeat(x, heads // key_heads, axis=2) for x in (q * scale, k))
         forward = functools.partial(_chunked_wy_forward, spans=spans, decay=decay, delta_rule=delta_rule)
-        _, v_new, entering, _ = forward(qv, kv, u, w, g, h0)
+        _, v_new, entering, last = forward(qv, kv, u, w, g, h0)
 
         def loss(*operands):
             out, _, _, final = forward(*operands)
@@ -125,19 +127,28 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         dg = (np.concatenate([np.flip(np.cumsum(np.flip(np.asarray(wanted[4])[:, first:first + n], 1), 1), 1)
                               for first, n, _ in spans], axis=1) / np.log(2.0)
               if decay == "per_head" else wanted[4])
-        scores = None
+        taped, walked = (), []
         if decay == "per_key_dim":
-            _, scores = composites.recurrence_chunk_o(
-                q, k, v_new, entering, decayed, table, decay=decay, score_tape=True)
+            _, *taped = composites.recurrence_chunk_o(
+                q, k, v_new, entering, decayed, table, decay=decay, score_tape=True, query_tape=delta_rule)
+        if delta_rule and decay == "per_key_dim":
+            keys = composites.recurrence_chunk_wu(k, u, jnp.ones(u.shape[:3], u.dtype), decayed, chunks=table,
+                                                  decay=decay, key_tape=True)[-1]
+            states, corrected, final = composites.recurrence_chunk_h(
+                keys, w, u, decayed, h0, table, decay=decay, has_state_out=True, key_tape=True)
+            chunks = len(spans)
+            walked = [(states[:, :, :chunks], entering[:, :, :chunks], "H_c"), (corrected, v_new, "V_new"),
+                      (final, last, "H_final")]
+            taped = (*taped, keys)
         exits, dh0, dv_new = composites.recurrence_chunk_bwd_dq_dh(
             q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule,
-            q_scale=scale, scores=scores)
+            q_scale=scale, taped=tuple(taped))
         found = composites.recurrence_chunk_bwd_wy_key(
             q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
             decay=decay, delta_rule=delta_rule)
     pairs = [(dv_new, wanted[2], "dV_new"), (dh0, wanted[5], "dH_0"), (found[0], wanted[0], "dQ"),
              (found[1], wanted[1], "dK"), *([(found[2], wanted[3], "dW")] if delta_rule else []),
-             *([(found[-1], dg, "dG")] if decay != "none" else [])]
+             *([(found[-1], dg, "dG")] if decay != "none" else []), *walked]
     for got, want, label in pairs:
         assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=4 * CHUNK)
 
@@ -356,7 +367,9 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     values, fp32 gates, decays and states, two value heads 64 wide reading one key head), lowered for an
     sm103: each of its launches (the delta rule's six, the linear rule's states, output and two backward
     walks) compiles to Rime's native kernel, none spilling, and each chunk's state and its adjoint pass
-    between the walks in the tokens' dtype, as fla's chunked rule tapes its `h` and `dh`."""
+    between the walks in the tokens' dtype, as fla's chunked rule tapes its `h` and `dh`; under a decay per
+    key dimension, the delta rule's state walk reads the WY launch's key tape and its adjoint that and the
+    readout's query tape, a value head's each, in the keys' and queries' place (`rime_delta._walk`)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import assembled, rime_delta
@@ -396,6 +409,12 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     # The per-chunk tapes `[B, Hv, NC, Dk, Dv]`, the only arrays of five axes a launch reads or returns here.
     tapes = {kind for call in calls for side in call.signature for shape, kind in side if len(shape) == 5}
     assert tapes == {"bf16"}, tapes
+    if delta and decay == "per_key_dim":
+        # Its keys read at the value heads (two of one key head's), as the tapes lay them, not the key head's.
+        read = {call.name: call.signature[0] for call in calls}
+        tape = ((1, length, heads, width), "bf16")
+        assert read["recurrence_chunk_h"][0] == tape, read
+        assert read["recurrence_chunk_bwd_dq_dh"][:2] == (tape, tape), read
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
