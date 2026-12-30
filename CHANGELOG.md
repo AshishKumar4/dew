@@ -12,7 +12,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   and MXFP8 expert banks (Inkling 2's). Each Linear and expert whose weight it stores quantized rounds its
   input rows at their own scales. An FP8 release loaded on its weights alone and said nothing, and
   compressed-tensors' was refused. `unrounded_inputs=True` keeps the weights alone, `Mixture.expert_inputs`
-  names the experts' format, and `save` writes the config of what the model computes.
+  names the experts' format, and `save` writes the config of what the model computes: an NVFP4 source's
+  calibrated input scales stay out of the release of its weights alone. Such a head's logits are fp32's where
+  its input scales are, and a bf16 decoder's as any head's where they are powers of two.
 - `Pretrained.load(packed_weights=True)` serves an FP8 release (DeepSeek V3's form, Qwen3's and MiniMax M2's) as
   its own codes: its experts and Linears hold the stored E4M3 blocks and their fp32 scales, and their products
   multiply codes by codes. Decoded, each weight of theirs rounds to bfloat16, and each input row is multiplied

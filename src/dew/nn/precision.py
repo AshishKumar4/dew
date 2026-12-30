@@ -1477,15 +1477,20 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
 @runtime_checkable
 class SumsWide(Protocol):
     """A Linear's `dot_general` with a policy of its own over its precision and its result, which states its
-    sums without the policy's last rounding: what a caller that scales the sums multiplies by."""
+    sums without the policy's last rounding, what a caller that scales the sums multiplies by, and that
+    rounding apart: of rows bf16 holds (`narrow`), as the policy takes its own, or of rows it does not."""
 
     @property
     def asked(self) -> PrecisionLike:
         """The precision the policy was given, in place of its layer's."""
         ...
 
-    def unrounded(self) -> Callable[..., jax.Array]:
+    def unrounded(self, *, narrow: bool) -> Callable[..., jax.Array]:
         """The same product, returning its sums in at least fp32 as they are."""
+        ...
+
+    def settled(self, sums: jax.Array, *, narrow: bool) -> jax.Array:
+        """`unrounded`'s `sums` as the policy returns them."""
         ...
 
 
@@ -1501,8 +1506,13 @@ class _Fp32Result:
                                    precision=operand_precision(lhs.dtype, self.asked),
                                    preferred_element_type=at_least_fp32(lhs.dtype))
 
-    def unrounded(self) -> _Fp32Result:
+    def unrounded(self, *, narrow: bool) -> _Fp32Result:
+        del narrow
         return self
+
+    def settled(self, sums: jax.Array, *, narrow: bool) -> jax.Array:
+        del narrow
+        return sums
 
 
 def fp32_result_dot_general(precision: PrecisionLike = None) -> _Fp32Result:
@@ -2169,10 +2179,11 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
 
 
 def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike) -> jnp.dtype:
-    """The dtype a head computes in over states its source rounds to FP8: at least fp32, since they are no
-    bf16 numbers, and so neither they nor their logits round to it, in the head's own call (`_HeadDotGeneral`)
-    as in the output table every other reader of the logits contracts. The bf16 algorithm, stated for the
-    model or for the run (`asks_bf16`), asks for operands those states are not, and is refused."""
+    """The dtype a head computes in over states its source rounds to FP8 at fp32 scales: at least fp32, since
+    they are no bf16 numbers, and so neither they nor their logits round to it, in the head's own call
+    (`_HeadDotGeneral`) as in the output table every other reader of the logits contracts. The bf16 algorithm,
+    stated for the model or for the run (`asks_bf16`), asks for operands those states are not, and is refused.
+    States rounded at powers of two are bf16 numbers (`fake_quant.fp8_rows_fit_bf16`), a head's as any."""
     if asks_bf16(precision):
         raise ValueError("the head's source rounds its states to FP8 at fp32 scales, which the "
                          "BF16_BF16_F32 precision stated for the model or its run would round again: state "
@@ -2197,9 +2208,15 @@ class _HeadDotGeneral:
             precision=exact_float32(operand_precision(self.dtype, self.asked))),
             lhs, rhs, preferred_element_type=at_least_fp32(lhs.dtype))
 
-    def unrounded(self) -> _HeadDotGeneral:
-        """The head over states its source rounds (`unrounded_head`)."""
-        return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked))
+    def unrounded(self, *, narrow: bool) -> Callable[..., jax.Array]:
+        """The head's sums: of bf16 states, its bf16 product's where it rounds to bf16, else over states
+        its source rounds (`unrounded_head`)."""
+        if not narrow:
+            return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked))
+        return bf16_dot_general if rounds_to_bf16(self.dtype, self.asked) else self
+
+    def settled(self, sums: jax.Array, *, narrow: bool) -> jax.Array:
+        return bf16_logits(sums) if narrow and rounds_to_bf16(self.dtype, self.asked) else sums
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:

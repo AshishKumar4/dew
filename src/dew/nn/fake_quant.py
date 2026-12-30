@@ -254,6 +254,13 @@ def fp8_row_blocks(form: str, depth: int) -> tuple[int, bool]:
     return depth if held[1] is None else min(int(held[1]), depth), held[2] is not None
 
 
+def fp8_rows_fit_bf16(form: str) -> bool:
+    """Whether rows rounded to `form` (`FP8_ROWS`) are bf16 numbers: E4M3's four significant bits under a
+    power of two are, and under an fp32 scale fill fp32's."""
+    _, power = fp8_row_blocks(form, 1)
+    return power
+
+
 def fp8_rows(x, block: int, *, power_of_two: bool, floor: float = AMAX_FLOOR):
     """`x` `[..., depth]` rounded to E4M3 at a scale for each `block` channels, a row's last block the
     channels left: its codes' values `[..., depth]` and the scales `[..., blocks]`, in at least fp32, whose

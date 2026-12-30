@@ -820,8 +820,7 @@ class Pretrained(decoders.ReleaseRecord):
         # Decode one row at a time under each layer's original name.
         held = deferred_packed(export_rows(self.model, unboxed(given)))
         values = model_tree(self.model, held, banks=True)
-        # A split tree is written whole: an adapter's factors merged, any other frozen weight (a partly frozen
-        # backbone's) beside the rest, read by its route under `params` (row 15718).
+        # A split tree is written whole: an adapter's factors merged, other frozen weights beside (row 15718).
         values = self.adapter.merge(values) if self.adapter is not None else thaw(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
@@ -829,8 +828,9 @@ class Pretrained(decoders.ReleaseRecord):
         if self.export_adapter is None and not self.weight_layouts:
             raise ValueError("this source has no reversible weight layout")
 
-        sent, specs = cast_as_read(values, self.export_dtype), self.quantized_specs
-        model = quantized_loads.exported_rounding(model, self.weight_layouts, quantization, specs)
+        sent = cast_as_read(values, self.export_dtype)
+        rounding = model, self.weight_layouts, quantization, self.quantized_specs
+        specs, model = quantized_loads.released_specs(*rounding), quantized_loads.exported_rounding(*rounding)
         tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
         if quantization is not None:

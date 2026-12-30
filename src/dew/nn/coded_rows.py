@@ -21,8 +21,14 @@ from flax.typing import Dtype, PrecisionLike
 from jax.sharding import PartitionSpec as P
 
 from dew.nn.derivatives import contracted, surrogate
-from dew.nn.fake_quant import AMAX_FLOOR, FP8_ROWS, fp8_row_blocks, fp8_row_format, fp8_rows
-from dew.nn.float_bits import largest_magnitude
+from dew.nn.fake_quant import (
+    AMAX_FLOOR,
+    FP8_ROWS,
+    fp8_row_blocks,
+    fp8_row_format,
+    fp8_rows,
+    fp8_rows_fit_bf16,
+)
 from dew.nn.kernels import bits
 from dew.nn.kernels.product import SCALE_DEPTH
 from dew.nn.precision import SumsWide, asks_bf16, at_least_fp32, float32_dot_general
@@ -72,23 +78,13 @@ def _coded(x: jax.Array, form: str, compute: jnp.dtype) -> CodedRows:
         return _fp8(x, fp8_row_format(32, power_of_two=True), compute, floor=_LEAST)
     if form.startswith("fp8"):
         return _fp8(x, form, compute)
-    # The codes decided in fp32, as the format is; their values and the rows' scales as wide as the rows.
-    codes, blocks, _ = bits.nvfp4_rows_coded(x.astype(jnp.float32))
-    wide = at_least_fp32(x.dtype)
-    scales = largest_magnitude(x, axis=-1).astype(wide) * np.float32(1 / bits.NVFP4_ROW_SPAN)
-    each = jnp.repeat(blocks.astype(wide), x.shape[-1] // blocks.shape[-1], axis=-1)
+    # The codec's own codes and scales, decided in fp32 as the format is: a code times its block's is exact.
+    codes, blocks, scales = bits.nvfp4_rows_coded(x.astype(jnp.float32))
+    each = jnp.repeat(blocks.astype(jnp.float32), x.shape[-1] // blocks.shape[-1], axis=-1)
     # A row the format scales to zero is one of zeros at a scale of one, whose derivative its product keeps.
     live = scales > 0
-    values = jnp.where(live[..., None], _e2m1(codes, wide) * each, 0)
-    return CodedRows(values.astype(compute), jnp.where(live, scales, 1))
-
-
-def _e2m1(codes: jax.Array, dtype) -> jax.Array:
-    """The values of E2M1 `codes` (uint32 a code) in `dtype`, each a whole count of halves."""
-    exponent, mantissa = codes >> 1 & 3, codes & 1
-    halves = jnp.where(exponent == 0, mantissa, (2 + mantissa) << (jnp.maximum(exponent, 1) - 1))
-    values = halves.astype(dtype) / 2
-    return jnp.where(codes & 8 != 0, -values, values)
+    values = jnp.where(live[..., None], bits.decoded(codes, bits.E2M1) * each, 0)
+    return CodedRows(values.astype(compute), jnp.where(live, scales, 1).astype(at_least_fp32(x.dtype)))
 
 
 _LEAST = 448 * 2.0**-120
@@ -124,13 +120,20 @@ _CODED = contracted("test_a_rounded_row_passes_its_derivatives_through")(
     surrogate(_coded, _straight, nondiff_argnums=(1, 2)))
 
 
+def _as_rounded(sums: jax.Array) -> jax.Array:
+    """A product's sums as they were rounded (`Sums.settled` of a layer with no policy of its own)."""
+    return sums
+
+
 class Sums(NamedTuple):
     """A Linear's product as rows rounded to a format take it (`sums_of`): the product `summed` in at least
-    fp32, the dtype it multiplies its operands in, and the one its sums round to once scaled."""
+    fp32, the dtype it multiplies its operands in, the one its sums round to once scaled, and what the
+    layer's own policy makes of them then (`SumsWide.settled`)."""
 
     summed: Callable[..., jax.Array]
     multiplied: jnp.dtype
     rounded_to: jnp.dtype
+    settled: Callable[[jax.Array], jax.Array] = _as_rounded
 
 
 def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtype,
@@ -141,7 +144,9 @@ def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtyp
     is its own, which no sums here stand in for, and is refused."""
     wide, narrow = at_least_fp32(dtype), jnp.dtype(jnp.bfloat16)
     if isinstance(product, SumsWide):
-        return Sums(product.unrounded(), narrow if asks_bf16(product.asked) else dtype, wide)
+        fits = form.startswith("fp8") and fp8_rows_fit_bf16(form)
+        return Sums(product.unrounded(narrow=fits), narrow if asks_bf16(product.asked) else dtype, wide,
+                    functools.partial(product.settled, narrow=fits))
     if product not in (None, jax.lax.dot_general, float32_dot_general):
         raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
                          f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")
@@ -157,7 +162,7 @@ def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: j
     """A Linear's `product` (`lhs` contracted along its last axis alone) of its input rows `lhs` rounded to
     `form`: its sums (`sums_of`) of values the dtype it multiplies in holds, each row's times its own scale or
     its values' two parts' added, then rounded once."""
-    summed, multiplied, rounded_to = sums_of(product, form, lhs.dtype, precision)
+    summed, multiplied, rounded_to, settled = sums_of(product, form, lhs.dtype, precision)
     (contracted, against), (batch, matched) = dimension_numbers
     coded = coded_rows(lhs, form, multiplied)
     if coded.rest is None:
@@ -172,7 +177,7 @@ def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: j
         kept = [axis for axis in range(coded.scales.ndim) if axis not in batch]
         by = jnp.transpose(coded.scales, (*batch, *kept))
         sums = sums * by.reshape(by.shape + (1,) * (sums.ndim - by.ndim))
-    return sums.astype(rounded_to)
+    return settled(sums.astype(rounded_to))
 
 
 class Fp8Rows(NamedTuple):

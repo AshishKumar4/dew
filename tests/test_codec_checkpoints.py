@@ -227,6 +227,32 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
 
 
 @attending("reference")
+@pytest.mark.parametrize("mixed", [False, True], ids=["uniform", "table"])
+def test_a_w4a4_source_loaded_on_its_weights_alone_saves_those(mixed, tmp_path):
+    """A ModelOpt W4A4 source, its algorithm the config's or a layer table's, loaded with `unrounded_inputs`
+    reads no input scale, and saves as the same weights under W4A16_NVFP4 with none stored: a load of the
+    release computes what it does, where the source's own load quantizes its inputs."""
+    source = _w4a16_qwen3(tmp_path / "source", activations=True)
+    if mixed:
+        config = json.loads((source / "config.json").read_text())
+        config["quantization_config"].update(quant_algo="MIXED_PRECISION", quantized_layers={
+            "model.layers.0.mlp": {"quant_algo": "NVFP4", "group_size": 16}})
+        (source / "config.json").write_text(json.dumps(config))
+    alone = Pretrained.load(source, dtype="bfloat16", unrounded_inputs=True)
+    alone.save(tmp_path / "alone")
+    assert not [name for name in read_weights(tmp_path / "alone") if name.endswith(".input_scale")]
+    stated = json.loads((tmp_path / "alone" / "config.json").read_text())["quantization_config"]
+    held = stated["quantized_layers"]["model.layers.0.mlp"] if mixed else stated
+    assert held["quant_algo"] == "W4A16_NVFP4"
+    reread, rounding = (Pretrained.load(each, dtype="bfloat16") for each in (tmp_path / "alone", source))
+    tokens = jax.random.randint(jax.random.key(0), (2, 8), 0, 96)
+    logits, again, rounded = (np.asarray(each.model.apply(each.variables, tokens))
+                              for each in (alone, reread, rounding))
+    np.testing.assert_array_equal(again, logits)
+    assert not np.array_equal(rounded, logits)
+
+
+@attending("reference")
 def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_decoded(tmp_path):
     """A ModelOpt source's W4A16_NVFP4 Linears loaded packed (`Pretrained.load`'s `packed_weights`, row
     8550): each kernel an NVFP4 matrix in the `QUANTIZATION` collection, no parameter beside it, holding

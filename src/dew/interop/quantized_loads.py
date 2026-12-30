@@ -186,26 +186,37 @@ def rounded_inputs(model: nn.Module, variables: Variables, layouts: tuple[Weight
 
 def _keeps_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
                     names: Collection[str]) -> bool:
-    """Whether `model` rounds the input rows its source declares, so its release states what the source's
-    config does; False where it rounds none of them. No config states another rounding: refused."""
+    """Whether `model` rounds the inputs its source declares, at scales formed as it runs and at stored ones
+    alike, so its release states what the source's does; False where it rounds none of them. No release states
+    another rounding: refused."""
     from dew.quantization import InputQuantization
     from dew.registry import wrapper_layers
 
     declared, decoder = declared_rounding(layouts, codec, names), decoder_of(model)
-    records = (layer._dew_wrapper() for layer in wrapper_layers(type(model))[1])
-    linears = {site: record.rows for record in records if isinstance(record, InputQuantization)
-               for site, kind in record.sites if kind == "fp8_rows"}
+    records = [record for layer in wrapper_layers(type(model))[1]
+               if isinstance(record := layer._dew_wrapper(), InputQuantization)]
+    linears = {site: record.rows for record in records for site, kind in record.sites if kind == "fp8_rows"}
+    scaled = {site: kind for record in records for site, kind in record.sites if kind != "fp8_rows"}
     experts = stated = None
     if isinstance(decoder, RoundsExperts):
         experts, stated = decoder.expert_inputs, decoder.with_expert_inputs(declared.experts).expert_inputs
-    if (experts, linears) == (stated, declared.linears):
+    if experts is None and not linears and not scaled:
+        return stated is None and not declared.linears and not _input_scales(codec, names)
+    held = {"/".join(site): kind for kind, sites in _input_bindings(layouts, codec, names).values()
+            for site in sites} if codec is not None and _input_scales(codec, names) else {}
+    if (experts, linears, scaled) == (stated, declared.linears, held):
         return True
-    if experts is None and not linears:
-        return False
     raise decoder_parts.ExportRefused(
-        f"this model rounds its experts' inputs to {experts} and those of {len(linears)} Linears, and a load "
-        f"of the release it writes rounds them to {stated} and those of {len(declared.linears)}, by its "
-        "quantization_config")
+        f"this model rounds its experts' inputs to {experts} and those of {len(linears) + len(scaled)} "
+        f"Linears, and a load of the release it writes rounds them to {stated} and those of "
+        f"{len(declared.linears) + len(held)}, by its quantization_config")
+
+
+def _input_scales(codec: SourceQuantization | None, names: Collection[str]) -> frozenset[str]:
+    """The input scales among a source's stored `names`; none of a codec that stores none."""
+    if codec is None or codec.input_scale_dtype is None:
+        return frozenset()
+    return frozenset(name for name in names if name.endswith(codec.input_suffix))
 
 
 def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
@@ -222,9 +233,9 @@ def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec
 def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tuple[WeightLayout, ...],
                     codec: SourceQuantization | None, names: Collection[str]) -> Mapping[str, object]:
     """The config a release of `model` publishes of its source's `config`: the source's, or, where that
-    declares input rows rounded and the model rounds none, the same weights over inputs left as they are,
-    so a load computes what the model does: ModelOpt's `W4A16_NVFP4`, compressed-tensors groups of no
-    `input_activations`, or an fp8 format of no `activation_scheme`."""
+    declares inputs rounded and the model rounds none, the same weights over inputs left as they are, so a
+    load computes what the model does: ModelOpt's `W4A16_NVFP4` (its FP8 states no such weights: refused),
+    compressed-tensors groups of no `input_activations`, or an fp8 format of no `activation_scheme`."""
     if _keeps_rounding(model, layouts, codec, names):
         return config
     held = config if config.get(QUANTIZATION_CONFIG) is not None else _records.record(
@@ -232,14 +243,37 @@ def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tup
     stated = dict(_records.record(held[QUANTIZATION_CONFIG], QUANTIZATION_CONFIG))
     if stated["quant_method"] == "fp8":
         del stated["activation_scheme"]
+    elif stated["quant_method"] == "modelopt" and stated["quant_algo"] == "MIXED_PRECISION":
+        layers = _records.record(stated["quantized_layers"], "quantized_layers")
+        stated["quantized_layers"] = {name: _weights_alone(_records.record(layer, name))
+                                      for name, layer in layers.items()}
     elif stated["quant_method"] == "modelopt":
-        stated["quant_algo"] = "W4A16_NVFP4"
+        stated = dict(_weights_alone(stated))
     else:
         groups = _records.record(stated["config_groups"], "config_groups")
         stated["config_groups"] = {name: {**_records.record(group, name), "input_activations": None}
                                    for name, group in groups.items()}
     held = {**held, QUANTIZATION_CONFIG: stated}
     return held if config.get(QUANTIZATION_CONFIG) is not None else {**config, "text_config": held}
+
+
+def _weights_alone(entry: Mapping[str, object]) -> Mapping[str, object]:
+    """A ModelOpt algorithm's `entry` (a config's, or one of its layers') over inputs left as they are."""
+    if entry["quant_algo"] not in ("NVFP4", "W4A16_NVFP4"):
+        raise decoder_parts.ExportRefused(
+            f"ModelOpt states no {entry['quant_algo']} weights over inputs left as they are, which this "
+            "model, loaded with unrounded_inputs, computes: save a load that rounds them")
+    return {**entry, "quant_algo": "W4A16_NVFP4"}
+
+
+def released_specs(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
+                   specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, jax.ShapeDtypeStruct]:
+    """The source's stored tensors, by their `specs`, a release of `model` holds: all of them, or, of a model
+    that rounds none of its inputs, all but the scales they were rounded at (`_keeps_rounding`)."""
+    if _keeps_rounding(model, layouts, codec, specs):
+        return specs
+    dropped = _input_scales(codec, specs)
+    return {name: spec for name, spec in specs.items() if name not in dropped}
 
 
 def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], codec: SourceQuantization,

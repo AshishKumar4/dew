@@ -234,12 +234,13 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
                          f'{form} terms that cancel, {dtype}', scaled=2.0**-10)
 
 
-@pytest.mark.parametrize('form', ['fp8', 'fp8_128'])
-def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
-    """A bf16 decoder's untied head whose input its source rounds computes its logits in fp32, unrounded,
-    whichever reads them: its own call, a sampler's, or its output table, a loss's. Neither holds the rounded
-    states in bf16, as the head of an unmarked decoder holds its own, and both refuse a precision that names
-    the bf16 algorithm."""
+@pytest.mark.parametrize('form, fits', [('fp8', False), ('fp8_128', False), ('fp8_128_ue8m0', True)])
+def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form, fits):
+    """A bf16 decoder's untied head whose input its source rounds computes the same logits whichever reads
+    them: its own call, a sampler's, or its output table, a loss's. Rows rounded at fp32 scales are no bf16
+    numbers: neither holds them in bf16 or rounds its fp32 logits to it, and both refuse a precision that
+    names the bf16 algorithm. Rows at powers of two are, and both score them as an unmarked decoder's head
+    does its own, under that precision too."""
     model = CausalTransformer(emb_features=256, num_heads=2, num_layers=1, vocab_size=96, max_seq_len=16,
                               tie_embeddings=False, dtype='bfloat16')
     record = InputQuantization(sites=(('lm_head', 'fp8_rows'),), rows=form)
@@ -249,8 +250,10 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
     called = jnp.asarray(marked.apply(held, hidden, method='logits_from_hidden'))
     table = marked.apply(held, method='output_table')
     assert isinstance(table, OutputTable)
-    assert called.dtype == jnp.float32 and np.any(called != called.astype(jnp.bfloat16).astype(jnp.float32))
+    assert called.dtype == jnp.float32
+    assert fits == bool(np.all(called == called.astype(jnp.bfloat16).astype(jnp.float32)))
     stated = _fp8_product(hidden, variables['params']['lm_head']['kernel'], form)
+    stated = stated.astype(jnp.bfloat16).astype(jnp.float32) if fits else stated
     for scored in (called, table.logits(hidden)):
         assert_rows_near(np.asarray(scored).reshape(-1, 96), np.asarray(stated).reshape(-1, 96),
                          f'a head of {form} rows', scaled=1e-5)
@@ -258,8 +261,10 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
         named = record.apply(model.clone(precision=asked))
         for operands, method in (((hidden,), 'logits_from_hidden'), ((), 'output_table')):
             with (contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)),
-                  pytest.raises(ValueError)):
-                named.apply(held, *operands, method=method)
+                  contextlib.nullcontext() if fits else pytest.raises(ValueError)):
+                found = named.apply(held, *operands, method=method)
+                scored = found.logits(hidden) if isinstance(found, OutputTable) else found
+                np.testing.assert_array_equal(np.asarray(scored), np.asarray(called))
 
 
 def _coded_values(rows, form: str):
