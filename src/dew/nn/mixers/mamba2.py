@@ -64,6 +64,7 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense, intercepting, observed
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
+from dew.nn.joined import projected_output
 from dew.nn.kernels import recurrence, recurrence_algebra
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
@@ -85,7 +86,7 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step, log_index
-from dew.nn.norms import OutputNorm, gated_rows, weighted_rows
+from dew.nn.norms import OutputNorm, RmsRead, gated_rows, weighted_rows
 from dew.nn.precision import (
     accurate_exp,
     at_least_fp32,
@@ -455,8 +456,13 @@ class Mamba2(nn.Module):
                                 conv_bias=bias, pieces=('value', 'key', 'query'), scaled=False, grouped=True)
         return built
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is Mamba2.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: RmsRead | None = None):
         decode = call.decode
         batch, length, _ = x.shape
         # A server's mixed call runs its rows' conv and scan apart, its projections and norm on its one row.
@@ -496,7 +502,7 @@ class Mamba2(nn.Module):
                                 heads=Heads(self.num_heads, self.n_groups, at))
             if valid is not None:
                 out = jnp.where(valid[:, :, None], out, 0)
-            return self.out_proj(self._gated(out, gate).astype(gate.dtype))
+            return projected_output(self.out_proj, self._gated(out, gate).astype(gate.dtype), None, _squares)
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
         # An initialization runs the general path, where the layer makes its parameters. Rime's staged step
@@ -530,7 +536,9 @@ class Mamba2(nn.Module):
                         named=normed is None)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
-        return self.out_proj((self._gated(out, gate) if normed is None else out).astype(gate.dtype))
+        return projected_output(self.out_proj,
+                                (self._gated(out, gate) if normed is None else out).astype(gate.dtype),
+                                None, _squares)
 
 
 

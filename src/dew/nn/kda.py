@@ -40,6 +40,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn import norms
 from dew.nn.activations import logistic
 from dew.nn.dense import Dense, watched_or_owned
+from dew.nn.joined import projected_output
 
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall
@@ -202,8 +203,13 @@ class KimiDeltaAttention(nn.Module):
         return scan_cache(rows, self.conv_kernel, 3 * self.qkv_features, 'recurrent_state',
                           (self.num_heads, self.head_dim, self.head_dim), wide, wide)
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is KimiDeltaAttention.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: norms.RmsRead | None = None):
         decode = call.decode
         B, S, _ = x.shape
         # The reference zeroes padded rows before projecting them (apply_mask_to_padding_states,
@@ -309,12 +315,12 @@ class KimiDeltaAttention(nn.Module):
                             named=not normed)
         if fused:
             # The fused step gated and normalized its output (`FUSED`), in its epilogue's dtype.
-            return self.o_proj(out.astype(projected.dtype))
+            return projected_output(self.o_proj, out.astype(projected.dtype), None, _squares)
         if not normed:
             # The scan read back in its projections' dtype, as Kimi's delta attention reads it, a token
             # kernel's a row's token whole (`SteppedToken`) by its heads.
             out = self.o_norm(out.reshape(gate.shape).astype(projected.dtype), gate)
-        return self.o_proj(out.reshape(B, S, self.qkv_features))
+        return projected_output(self.o_proj, out.reshape(B, S, self.qkv_features), None, _squares)
 
     def _chunk_hooks(self, operand, normed: bool) -> recurrence.Hooks:
         """The sequence's chunked op (`chunk`) on the decode token's form (`FUSED`), the conv and the l2 norm
