@@ -26,7 +26,6 @@ from dew.telemetry.instrumentation import CountedFlops, counting
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training._windows import laid_out
 from dew.training.memory import code_bytes, local_devices, memory_record
-from dew.training.planning import PlanRefused
 from dew.training.repricing import Contests, alike
 
 if TYPE_CHECKING:
@@ -341,6 +340,10 @@ class Contest:
         update of it was timed whole and the run's steps left hold a whole contest (`Deferred.room`), and
         contested from here (`ORDER`, the plan timed again beside it), else let go, the plan taken (row
         21183: a start on attached GPUs compiled the finer split first however fast its remat updated)."""
+        # The search's own refusal, read where a deferred challenger compiles: a configuration that holds
+        # none imports no planner (`tests/test_imports.py`).
+        from dew.training.planning import PlanRefused
+
         deferred, self.deferred, self.deciding = self.deferred, None, False
         assert deferred is not None, "a contest decides a challenger it holds deferred"
         if len(self.seconds[0]) < TIMED:
