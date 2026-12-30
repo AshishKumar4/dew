@@ -520,13 +520,15 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
             assert len(list(itertools.islice(stream, 9))) == 9
 
 
-@pytest.mark.parametrize("name", ["cut_share", "renamed_packs"])
+@pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
-    """Reads restored exactly to positions main 07214f13f70 saved (`saved_share_reads`): a read cut per share,
+    """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
-    pack renamed to `text` with one packed along it, whose rows' work that main read along `text`. Each reads
-    on the batches that main read next, where the first was refused as read by another rule and the second's
-    plan as holding no field in common."""
+    pack renamed to `text` with one packed along it, whose rows' work that main read along `text`; a join of
+    layouts renamed apart and a pack of two fields, its first's layout renamed, both of whose fields survive,
+    each read along `text` by its size. Each reads on the batches that main read next, where the first was
+    refused as read by another rule, the second's plan as holding no field in common, and the third's as
+    offering no field in common (row 21342)."""
     import saved_share_reads
 
     load, _ = saved_share_reads.SAVED[name]

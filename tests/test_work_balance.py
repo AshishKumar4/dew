@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import itertools
 import json
+import pickle
 from pathlib import Path
 from typing import ClassVar
 
@@ -911,9 +912,19 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
     whose `text` column was dropped and its layout kept still read along `text`. A field renamed away whose
     earlier name a second field took is read by the name it arrives under, the plan saying so, and by the
     earlier name where a position names no such rule, as the Dew that saved it read it."""
-    from saved_share_reads import renamed_join, renamed_packs, seen
+    from saved_share_reads import apart_join, renamed_join, renamed_packs, seen, two_fields
 
     assert balance.arriving_work(renamed_join()) == balance.RowWork("text")
+    # Joined chains whose layouts were renamed apart, `text` held by both, read along `text` as an earlier
+    # Dew read them, no rule stated (row 21342: each chain's renamed layout alone was offered, none common,
+    # and the plan refused); a pack whose first field's layout was renamed reads that layout, the plan saying
+    # so, and `text`, by its size, where a position names no such rule, the second field surviving beside it.
+    apart, both = apart_join(), two_fields()
+    assert balance.arriving_work(apart) == balance.RowWork("text")
+    assert "balance_fields" not in balance.balance_rules(apart)
+    assert balance.row_work_of(WorkBalance(steps=2), both) == balance.RowWork("x")
+    unnamed = frozenset({"balance_fields"})
+    assert balance.row_work_of(WorkBalance(steps=2), both, unnamed) == balance.RowWork("text")
     train = renamed_packs().train
     with positioned(train) as stream:
         given = [seen(batch) for batch in itertools.islice(stream, 5)]
@@ -945,6 +956,85 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
     assert balance.row_work_of(balanced_by, chain) == balance.RowWork("foo")
     assert balance.row_work_of(balanced_by, chain, frozenset({"balance_fields"})) == balance.RowWork("text")
     assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
+
+
+def unpickled(record: bytes) -> dict:
+    """A row from the bytes `pickle` made of it."""
+    return pickle.loads(record)
+
+
+@pytest.mark.parametrize("first", ["missing", "bytes"])
+def test_a_balanced_memory_read_whose_first_slot_states_no_columns_deals_its_rows(first):
+    """Rows of one document each, unequal, held in memory, the first slot missing, which an indexed read
+    leaves out, or every row bytes a step decodes: the first slot says nothing of the columns, so the balance
+    reads their work along `text` by its own name, dealing each window of steps by those lengths, and a read
+    restored to a position it saved reads on alike (row 21341: the first slot was read as the columns'
+    record, and the read refused)."""
+    lengths = drawn(32, 3)
+    held = rows(lengths)
+    chain = (Pipeline(Memory([None, *held])) if first == "missing"
+             else Pipeline(Memory([pickle.dumps(each) for each in held])).map(unpickled))
+    balanced = chain.batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork("text")
+    train = opened(balanced)
+    whole = steps_of(train, 8)
+    assert_dealt(whole, lengths, steps=2)
+    with positioned(train, state=saved_at(train, 2)) as stream:
+        assert indices(stream, 6) == whole[2:]
+
+
+@dataclasses.dataclass(frozen=True)
+class Masked(pygrain.MapTransform):
+    """Each window's loss mask over `text`, a step that states the field it adds."""
+
+    def declared(self, facts):
+        fields = dict(facts.get("fields", {}))
+        return {**facts, "fields": {**fields, "loss_mask": fields.get("text")}}
+
+    def map(self, element: dict) -> dict:
+        return {**element, "loss_mask": np.asarray(element["text"]) > 0}
+
+
+def documents_in(batch, field: str) -> list[list[int]]:
+    """Each row's documents along `field`, in order, each document's tokens one value of its own."""
+    return [[int(token) for token in dict.fromkeys(row.tolist()) if token]
+            for row in np.asarray(batch[field])]
+
+
+@pytest.mark.parametrize("case", ["overwritten", "declared"])
+def test_a_pack_whose_columns_moved_deals_as_the_read_naming_the_field_its_layout_survives_under(case):
+    """Two fields packed, `text`'s layout dropped and `ids` renamed onto `text`, overwriting it (row 21343:
+    the overwritten `text` was read, each window its padded width squared); one packed, a step stating the
+    loss mask it adds, then `text` and its layout renamed to `ids` (row 21344: past that step no rename was
+    followed, and the `text` the rows no longer held was read). Each deals its windows as the same pack
+    balanced along the field whose layout survives, by name, deals them, and a read restored to a position
+    it saved reads on alike."""
+    def documents(*fields: str) -> Pipeline:
+        return Pipeline(Memory([{field: np.full(1 + index % 7, origin + index, np.int32)
+                                 for field, origin in zip(fields, (100, 300), strict=False)}
+                                for index in range(32)]))
+
+    if case == "overwritten":
+        packed = documents("text", "ids").pack(16, fields=("text", "ids"))
+        moved = packed.remove_columns("text_segment_ids", "text_positions").rename_columns({"ids": "text"})
+        named, read = "ids", "text"
+    else:
+        packed = documents("text").pack(16, fields=("text",))
+        moved = packed.map(Masked()).rename_columns(
+            {f"text{part}": f"ids{part}" for part in ("", "_segment_ids", "_positions")})
+        named, read = "text", "ids"
+
+    def given(chain: Pipeline, field: str, state: bytes | None = None, count: int = 6) -> list:
+        loader = compile(chain, seed=0, loading=READ)
+        with positioned(loader.train, state=state) as stream:
+            return [documents_in(batch, field) for batch in itertools.islice(stream, count)]
+
+    balanced = moved.batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork(named)
+    expected = given(packed.batch(4, balance=WorkBalance(steps=2, field=named)), named)
+    assert given(balanced, read) == expected
+    held = saved_at(compile(balanced, seed=0, loading=READ).train, 2)
+    assert given(balanced, read, held, 4) == expected[2:]
 
 
 @pytest.mark.parametrize(("columns", "field"), [

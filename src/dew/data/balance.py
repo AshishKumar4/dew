@@ -27,7 +27,6 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import record
 from dew.batch import COORDINATES_FIELD, EXAMPLES_CONSUMED, SEGMENTS_FIELD, VALID_ROWS, VALIDITY_FIELD, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -76,14 +75,15 @@ def row_work_of(balance: WorkBalance, pipeline: Pipeline, unnamed: frozenset[str
     else what its rows arrive at the batch holding it in (`arriving_work`). Read on from a position that names
     no such rule (`unnamed`, `dew.data.plan.SINCE`), what the Dew that saved it read: of windows a step laid
     out itself, their first token field (`earlier_work`); of others, the field by the name a pack gave it
-    where the rows still hold one so named (`named_field`)."""
+    where the rows still hold one so named (`named_field`), read before what they arrive holding, which that
+    Dew never read."""
     if balance.field is not None:
         return RowWork(balance.field)
-    arriving = arriving_work(pipeline)
-    if arriving.laid:
-        return earlier_work(pipeline) if "balance_work" in unnamed else arriving
-    named = named_field(pipeline)
-    return RowWork(named) if "balance_fields" in unnamed and named is not None else arriving
+    if _arriving(pipeline).laid:
+        return earlier_work(pipeline) if "balance_work" in unnamed else RowWork(LAID_DOCUMENTS, laid=True)
+    if "balance_fields" in unnamed and (named := named_field(pipeline)) is not None:
+        return RowWork(named)
+    return arriving_work(pipeline)
 
 
 def earlier_work(pipeline: Pipeline) -> RowWork:
@@ -106,7 +106,7 @@ def named_field(pipeline: Pipeline) -> str | None:
     chains held in common so, past no column step; None where it is that field, or one the batch no longer
     holds, which no read of that Dew read on."""
     named, arrived = _arriving(pipeline, carry=False), _arriving(pipeline)
-    if named.laid or not named.fields or not arrived.fields or named.fields[0] == arrived.fields[0]:
+    if named.laid or arrived.laid or not named.fields or arrived.fields[:1] == named.fields[:1]:
         return None
     field = named.fields[0]
     return field if {field, *(f"{field}_{part}" for part in WORK)} & arrived.held else None
@@ -135,8 +135,8 @@ none of them is read by its own column's size."""
 
 class _Arrived(NamedTuple):
     """What the rows reach a balanced batch holding (`_arriving`): documents a step laid out (`laid`); else
-    their token fields, each by the name its work is read under there (`_carried`), the first a balance
-    reads, and the names of the columns of them the batch holds (`held`)."""
+    the names their token fields' work is read under there (`_carried`), the first a balance reads, and the
+    names of the columns the batch holds (`held`)."""
 
     laid: bool
     fields: tuple[str, ...] = ()
@@ -145,27 +145,29 @@ class _Arrived(NamedTuple):
 
 def _carried(fields: Sequence[str], columns: Sequence[str], stages: Sequence[Written]) -> _Arrived | None:
     """`fields`, token fields rows hold in `columns`, the columns their producer made (`Pack.columns`), as
-    the rows hold them past `stages`: each column under the name every column step among them gives it
-    (`rename_columns`, `select_columns`, `remove_columns`: `Fields.moved`), those dropped dropped; each field
-    read under the name a work column of it arrives under as `<name>_<part>` (`WORK`), else its own column's,
-    and one holding neither left out. None where a step among them changes the rows' fields without saying
-    how (`dew.data.facts.fields_past`), which leaves what they hold unknown."""
-    held = {name: name for name in columns}
+    the rows hold them past `stages`: each column's origin projected through every column step as the step
+    projects a record (`Fields.projected`: renamed, selected, removed, a rename onto a held name overwriting
+    it), a step declaring what it makes keeping the columns it leaves and adding its own, of no origin
+    (`dew.data.facts.fields_past`). Each field is read under the name its work columns arrive under as
+    `<name>_<part>` (`WORK`), then under its own column's name, either where the batch holds it, and a field
+    holding neither is left out. None where a step among them changes the rows' fields without saying how,
+    which leaves what they hold unknown."""
+    origins: dict[str, str | None] = {name: name for name in columns}
     for stage in stages:
         ran = runs(stage)
         if ran is not None and isinstance(ran.step, Fields):
-            step = ran.step
-            held = {made: moved for made, name in held.items() if (moved := step.moved(name)) is not None}
-        elif fields_past(stage, held.values()) != frozenset(held.values()):
+            origins = ran.step.projected(origins, known=True)
+        elif (after := fields_past(stage, origins)) is None:
             return None
+        else:
+            origins = {name: origins.get(name) for name in after}
+    held = {origin: name for name, origin in origins.items() if origin is not None}
     names = []
     for field in fields:
         work = [name.removesuffix(f"_{part}") for part in WORK
                 if (name := held.get(f"{field}_{part}")) is not None and name.endswith(f"_{part}")]
-        name = work[0] if work else held.get(field)
-        if name is not None:
-            names.append(name)
-    return _Arrived(laid=False, fields=tuple(names), held=frozenset(held.values()))
+        names.extend([*work[:1], *([held[field]] if field in held else [])])
+    return _Arrived(laid=False, fields=tuple(dict.fromkeys(names)), held=frozenset(origins))
 
 
 def _arriving(pipeline: Pipeline, *, carry: bool = True) -> _Arrived:
@@ -218,8 +220,12 @@ def _source_columns(source: Source | Combined) -> tuple[str, ...] | None:
         held = stated(under).get("fields")
         if isinstance(held, Mapping) and held:
             return tuple(held)
-        if isinstance(under, Memory) and len(records := under.records("indexed")):
-            return tuple(record(records[0], "a memory record"))
+        if isinstance(under, Memory):
+            # Its first slot alone, never a scan: one missing, which a read leaves out, or bytes a step
+            # of its chain decodes, says nothing of the columns (`dew.data.dataset.Records`).
+            records = under.records("indexed")
+            first = records[0] if len(records) else None
+            return tuple(first) if isinstance(first, Mapping) else None
     return None
 
 
@@ -231,7 +237,7 @@ def balance_rules(pipeline: Pipeline) -> dict[str, str]:
     they still hold (`named_field`); none where no batch balances."""
     balances = [(chain, stage.balance) for chain in chains(pipeline) for stage in chain.stages
                 if isinstance(stage, BatchStage) and stage.balance is not None]
-    laid = any(row_work_of(balance, chain).laid for chain, balance in balances)
+    laid = any(balance.field is None and _arriving(chain).laid for chain, balance in balances)
     carried = any(balance.field is None and named_field(chain) is not None for chain, balance in balances)
     return {**({"balance": WorkBalance.DEALING} if balances else {}),
             **({"balance_work": WorkBalance.LAID} if laid else {}),
