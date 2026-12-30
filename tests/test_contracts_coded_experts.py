@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import json
 import shutil
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -148,40 +149,51 @@ def _fp8_product(x, kernel, form: str):
 
 
 class _Linears(nn.Module):
-    """A Linear, and one of four batches of its own, of the same rows."""
+    """A Linear, and one of four batches of its own, of the same rows: Dew's, then flax's."""
+
+    product_class: Callable | None = None
 
     @nn.compact
     def __call__(self, x):
-        held = {'use_bias': False, 'dtype': jnp.bfloat16, 'param_dtype': jnp.bfloat16}
-        return (Dense(48, name='plain', **held)(x), DenseGeneral(
-            24, axis=-1, batch_dims=(0,), name='grouped', **held)(x.reshape(4, -1, x.shape[-1])))
+        held = {'use_bias': False, 'dtype': jnp.bfloat16, 'param_dtype': jnp.bfloat16,
+                'dot_general_cls': self.product_class}
+        batches = x.reshape(4, -1, x.shape[-1])
+        return tuple(out for plain, grouped, owner in ((Dense, DenseGeneral, 'dew'),
+                                                       (nn.Dense, nn.DenseGeneral, 'flax'))
+                     for out in (plain(48, name=f'{owner}_plain', **held)(x), grouped(
+                         24, axis=-1, batch_dims=(0,), name=f'{owner}_grouped', **held)(batches)))
 
 
 @pytest.mark.parametrize('form', ['fp8', 'fp8_128', 'fp8_128_ue8m0'])
 def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     """A bf16 Linear whose release declares its inputs FP8, and one in batches of its own (DeepSeek-V4's
-    grouped output projection), with their gradients, on par with each block's fp32 sum of the codes'
-    products times its fp32 scale (check 1), as vLLM's FP8 products take it. Two terms that cancel over the
-    codes leave what those leave, where values rounded to bf16 first left 0.09."""
-    record = InputQuantization(sites=(('grouped', 'fp8_rows'), ('plain', 'fp8_rows')), rows=form)
-    model = record.apply(_Linears())
+    grouped output projection), Dew's or flax's, with their gradients, on par with each block's fp32 sum of
+    the codes' products times its fp32 scale (check 1), as vLLM's FP8 products take it. Two terms that cancel
+    over the codes leave what those leave, where values rounded to bf16 first left 0.09. A layer whose
+    product is already a quantizer's class is refused."""
+    record = InputQuantization(sites=tuple((f'{owner}_{layer}', 'fp8_rows') for owner in ('dew', 'flax')
+                                           for layer in ('grouped', 'plain')), rows=form)
 
-    def dew(x, plain, grouped):
-        return model.apply({'params': {'plain': {'kernel': plain}, 'grouped': {'kernel': grouped}},
-                            QUANTIZATION: record.declared()}, x)
+    def dew(x, plain, grouped, model=record.apply(_Linears())):
+        kernels = {f'{owner}_{layer}': {'kernel': kernel} for owner in ('dew', 'flax')
+                   for layer, kernel in (('plain', plain), ('grouped', grouped))}
+        return model.apply({'params': kernels, QUANTIZATION: record.declared()}, x)
 
     def stated(x, plain, grouped):
-        return (_fp8_product(x, plain, form).astype(x.dtype),
-                _fp8_product(x.reshape(4, -1, x.shape[-1]), grouped, form).astype(x.dtype))
+        return 2 * (_fp8_product(x, plain, form).astype(x.dtype),
+                    _fp8_product(x.reshape(4, -1, x.shape[-1]), grouped, form).astype(x.dtype))
 
     drawn = normal_drawn(0xF8D, (12, 300), (300, 48), (4, 300, 24), (12, 48), (4, 3, 24), dtype=jnp.bfloat16)
 
     def draw(seed):
         *operands, first, second = drawn(seed)
-        return (*operands, (first, second))
+        return (*operands, 2 * (first, second))
 
     assert_as_exact(jax.jit(with_gradients(dew)), jax.jit(with_gradients(stated)), draw,
                     f'a Linear of {form} rows', seeds=16)
+    owned = record.apply(_Linears(product_class=lambda: jax.lax.dot_general))
+    with pytest.raises(ValueError):
+        dew(*draw(0)[:3], model=owned)
     x = jnp.zeros((1, 256), jnp.bfloat16).at[0, :2].set(jnp.asarray([1, 220 / 2048], jnp.bfloat16))
     kernel = jnp.zeros((256, 1), jnp.bfloat16).at[:2, 0].set(jnp.asarray([-48, 448], jnp.bfloat16))
     out = rows_dot_general(form, jax.lax.dot_general, x, kernel, (((1,), (0,)), ((), ())))

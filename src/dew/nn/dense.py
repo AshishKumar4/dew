@@ -19,6 +19,7 @@ flax's own calls broadcast the bias in its storage dtype, where its gradient
 then sums, and offer no step to widen it.
 """
 
+import contextlib
 import dataclasses
 import functools
 import importlib.util
@@ -26,7 +27,7 @@ import inspect
 import math
 import sys
 import types
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -871,6 +872,31 @@ def _contractions(module: nn.Dense | nn.DenseGeneral, ndim: int
     if isinstance(module, nn.DenseGeneral):
         return _axes(module.axis, ndim), _axes(module.batch_dims, ndim)
     return (ndim - 1,), ()
+
+
+@contextlib.contextmanager
+def rounding_rows(layer: nn.Dense | nn.DenseGeneral, form: str) -> Iterator[None]:
+    """Within the block the Linear `layer` multiplies its input's rows rounded to `form`
+    (`coded_rows.rows_dot_general`). Dew's read the format where they take their product (`_product`); flax's
+    take theirs from their `dot_general`, which holds it for the call, so flax's own arithmetic runs and
+    every other interceptor sees the call. A quantizer's product class beside it is two roundings of one
+    product, which no source states an order for, and is refused."""
+    from .coded_rows import rows_dot_general
+
+    if layer.dot_general_cls is not None:
+        raise ValueError(f"{layer.name} multiplies by a quantizer's product class, and its source rounds its "
+                         f"input rows to {form!r}: one of the two owns the product")
+    with INPUT_ROWS(form):
+        if isinstance(layer, (Dense, DenseGeneral)):
+            yield
+            return
+        held = layer.dot_general
+        product = functools.partial(rows_dot_general, form, jax.lax.dot_general if held is None else held)
+        object.__setattr__(layer, "dot_general", product)
+        try:
+            yield
+        finally:
+            object.__setattr__(layer, "dot_general", held)
 
 
 def _plain_dense(module: nn.Module) -> bool:
