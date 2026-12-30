@@ -19,6 +19,7 @@ from dew import _position
 from dew._records import boolean, integer, integers, listed, record
 
 from .dataset import LONG_RUN, DataPartition, Loading, logged_run, restore_parent
+from .mixing import PASS, opened
 from .sources.base import IndexedShards, Shard, ShardManifest, ShardOpener, ShardRows
 
 if TYPE_CHECKING:
@@ -311,6 +312,8 @@ class _SequentialIterator(grain.DatasetIterator):
         super().__init__()
         self.places, self.reader, self.loading = places, reader, loading
         self.place, self.rows = 0, None
+        # The pass of indexed rows each place opens at (`dew.data.mixing.opened`), a repeat's rewind's.
+        self._pass = 0
         # Each place's records by index, read as a window asks for them (`window`), by its place: none holds
         # its file open between reads (`ShardRows`).
         self._indexed: dict[Hashable, ShardRows | None] = {}
@@ -377,7 +380,7 @@ class _SequentialIterator(grain.DatasetIterator):
         # Each place read to its end, then the next opened, until the last ends.
         while self.place < len(self.places):
             if self.rows is None:
-                self.rows = iter(self.reader(self.places[self.place]))
+                self.rows = opened(iter(self.reader(self.places[self.place])), self._pass)
             row = next(self.rows, _ENDED)
             if row is not _ENDED:
                 return row
@@ -386,12 +389,14 @@ class _SequentialIterator(grain.DatasetIterator):
         raise StopIteration
 
     def get_state(self) -> Mapping[str, object]:
-        return {"place": self.place, "rows": None if self.rows is None else self.rows.get_state()}
+        return {"place": self.place, "rows": None if self.rows is None else self.rows.get_state(),
+                PASS: self._pass}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         self._close_rows()
         position = _sequential_position(state)
         self.place = integer(position["place"], "sequential shard pass's place")
+        self._pass = integer(position.get(PASS, 0), "sequential shard pass's pass")
         rows = position["rows"]
         if rows is not None:
             self.rows = iter(self.reader(self.places[self.place]))

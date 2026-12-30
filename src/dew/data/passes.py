@@ -5,7 +5,7 @@ no row refused where that is certain to repeat."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 
 import grain.python as pygrain
 
@@ -38,16 +38,19 @@ def varies(stage: Stage) -> bool:
             or _volatile(stage))
 
 
-def moving(stages: Sequence[Stage], *, advancing: bool) -> tuple[str, ...]:
+def moving(stages: Sequence[Stage], *, advancing: bool, reordered: Set[int] = frozenset()) -> tuple[str, ...]:
     """The steps of `stages`, those a stream's repeat reads each pass through, that may make another row on a
     later pass: a step that varies, and where each pass reads its own pass of the indexed rows (`advancing`),
-    a shuffle a cut follows, which keeps other rows each pass."""
+    a shuffle a cut follows that orders those rows, which keeps other rows each pass: one lowered over the
+    indexed rows (`reordered`, by its place in `stages`), whose order reads their pass. A shuffle of the
+    stream (a window of it, `dew.data.ordering.WindowShuffle`) draws each pass as it drew the first, so a cut
+    past it keeps the same rows."""
     named: list[str] = []
     shuffles: list[str] = []
-    for stage in stages:
+    for at, stage in enumerate(stages):
         if varies(stage):
             named.append(_identity(stage).name)
-        elif advancing and isinstance(stage, Shuffle):
+        elif advancing and isinstance(stage, Shuffle) and at in reordered:
             shuffles.append(_identity(stage).name)
         elif isinstance(stage, (Slice, Limit)):
             named.extend(shuffles)

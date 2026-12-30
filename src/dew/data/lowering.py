@@ -1108,6 +1108,11 @@ class _Build:
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
     tables: int = 0
     """Each reading process's bytes of decoded tables (`concurrent.TABLES`), as `made` shares them out."""
+    reordering: set[tuple[int, int]] = dataclasses.field(default_factory=set, compare=False, hash=False,
+                                                         repr=False)
+    """Each shuffle this build and its copies lowered over indexed rows, by its pipeline (`id`) and its place
+    in it: an order that reads the rows' pass, which a stream's repeat moves on where it advances
+    (`dew.data.passes.moving`)."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -1943,6 +1948,8 @@ class _Build:
         stream (`Shuffle.streaming`), whole where they are indexed, holding the counts of the examples its
         units carry where `held` says (an order of what the units are, `counted` False, holds none)."""
         if isinstance(stage, Shuffle):
+            if isinstance(rows, pygrain.MapDataset) and stage.block_shards is None:
+                self.reordering.add((id(pipeline), at))
             stage = self.ordered(stage if isinstance(rows, pygrain.MapDataset) else stage.streaming())
         if record_stage_of(stage):
             return self.record_stage(rows, (stage,), pipeline, partition, at)
@@ -1953,7 +1960,8 @@ class _Build:
             # under it where they advance: only a step that varies, or then a cut past a shuffle, may make
             # another row on a later pass.
             before = pipeline.stages[:at]
-            named = moving(before, advancing=self.advancing)
+            named = moving(before, advancing=self.advancing,
+                           reordered={place for owner, place in self.reordering if owner == id(pipeline)})
             certain = not any(_drops(written) for written in before) or not named
             varying = () if certain else named
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
