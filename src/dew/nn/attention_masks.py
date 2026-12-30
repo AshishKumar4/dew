@@ -344,9 +344,9 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array, *wanted: jax.Ar
     """`here(keyed, *wanted)`: a key-side `keyed` `[B, K]` read at each query's `wanted` `[B, Q]` entries, all
     laid where they lie (`placed_alike`: a whole-sequence call's runs, slots and cross documents' query side
     on the queries it keeps, beside a self call's documents whole); where an Explicit axis splits them, each
-    device reads its own entries (`manual_map`), its rows of `keyed` whole over the keys: a gather of each
-    query's entry at its index, whose placement JAX's Explicit types state for no indices split past their
-    rows."""
+    device reads its own entries (`manual_map`), its rows of `keyed` (one every row shares, each row's) whole
+    over the keys: a gather of each query's entry at its index, whose placement JAX's Explicit types state
+    for no indices split past their rows."""
     from .sharding import manual_map, placed_alike, typed_mesh
 
     wanted = tuple(placed_alike(wanted))
@@ -355,6 +355,8 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array, *wanted: jax.Ar
         return here(keyed, *wanted)
     spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
     rows = jax.sharding.PartitionSpec(spec[0], None)
+    shared = np.broadcast_shapes(keyed.shape[:1], wanted[0].shape[:1])
+    keyed = jnp.broadcast_to(keyed, shared + keyed.shape[1:])
     keyed = jax.sharding.reshard(keyed, jax.sharding.NamedSharding(placed.mesh, rows))
     with typed_mesh(wanted[0]):
         return manual_map(here, (rows, *(spec,) * len(wanted)), spec)(keyed, *wanted)
