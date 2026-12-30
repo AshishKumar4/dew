@@ -64,7 +64,7 @@ def test_a_programs_exchanges_are_each_of_its_collectives_once_each_priced_on_it
     is priced on the links its group crosses, a run what a device sends the others as its kind sends it, or
     the result its device writes, the longer (`repricing.priced_exchanges`, one range for the floor and the
     estimate, row 21333); one a plan states no kind or groups of unbounded at most."""
-    from jax.sharding import PartitionSpec as P
+    from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.telemetry.instrumentation import Exchange, entry_weights, exchanged
     from dew.training.repricing import crossings, priced_exchanges
@@ -76,8 +76,9 @@ def test_a_programs_exchanges_are_each_of_its_collectives_once_each_priced_on_it
         return jax.lax.psum(jax.lax.all_to_all(y, "x", 0, 0, tiled=True), "x")
 
     mapped = jax.jit(jax.shard_map(step, mesh=mesh, in_specs=(P("x"), P("x")), out_specs=P()))
-    compiled = mapped.lower(jax.ShapeDtypeStruct((8, 16), jnp.float32),
-                            jax.ShapeDtypeStruct((8, 8), jnp.float32)).compile()
+    rows = NamedSharding(mesh, P("x"))
+    compiled = mapped.lower(jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=rows),
+                            jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=rows)).compile()
     read = exchanged(compiled, entry_weights(compiled, [True, False]))
     assert read is not None and [each.bytes for each in read.gathers] == [8 * 16 * 4], read
     assert sorted((each.kind, each.bytes, each.groups) for each in read.others) == [

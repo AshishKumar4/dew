@@ -168,7 +168,7 @@ _PEERS: Mapping[str, Callable[[float, int], tuple[float, float]]] = {
     "reduce-scatter": lambda size, group: (size * (group - 1),) * 2,
     "all-reduce": lambda size, group: (2 * size * (group - 1) / group,) * 2,
     "all-to-all": lambda size, group: (size * (group - 1) / group,) * 2,
-    "ragged-all-to-all": lambda size, group: (0.0, size * (group - 1) / group),
+    "ragged-all-to-all": lambda size, group: (size * (group - 1) / group,) * 2,
     "collective-reduce": lambda size, group: (size * (group - 1) / group,) * 2,
     "collective-permute": lambda size, group: (float(size),) * 2,
     "collective-broadcast": lambda size, group: (float(size),) * 2,
@@ -178,8 +178,8 @@ _PEERS: Mapping[str, Callable[[float, int], tuple[float, float]]] = {
 """The fewest and most bytes a device sends its group's others in one run of each collective, by the bytes
 of its result a device holds (`Exchange.bytes`) and its group's devices, as a ring runs it: a gather the
 shards its others hold, a reduce-scatter its whole operand's others' shares, an all-reduce both halves, an
-all-to-all its others' rows, a ragged one's at most its whole buffer and at fewest none (each row may stay
-home), a permute, a broadcast, a send and a receive its buffer to one peer."""
+all-to-all its others' rows, a ragged one's as its buffer is sized (an estimate: its rows may fill less of
+it), a permute, a broadcast, a send and a receive its buffer to one peer."""
 
 
 def _link_range(each: WeightGather | Exchange, axes: tuple[str, ...], mesh: Mesh,
