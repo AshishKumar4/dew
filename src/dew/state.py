@@ -324,9 +324,9 @@ def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) ->
 
 def relays(held: Accumulation | None, pending: Accumulation) -> bool:
     """Whether a state's window (`held`) replays the batches of a step compiled for `pending` but sums its
-    gradient laid out otherwise, so the step reads it once its sums are laid out as its own
-    (`dew.training._windows.relaid`), whatever it holds (row 21391: two layouts at one split, one stacking
-    its looped block's copies across the window and the other not, and a part-filled window one opened was
+    gradient laid out otherwise, so the step reads it once its sums are laid out as its own where it holds
+    microbatches (`dew.training._windows.window_for`; row 21391: two layouts at one split, one stacking its
+    looped block's copies across the window and the other not, and a part-filled window one opened was
     refused by the other's step)."""
     return held is not None and held.replays(pending) and not held.sums(pending)
 

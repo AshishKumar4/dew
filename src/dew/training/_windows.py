@@ -159,9 +159,10 @@ def window_for(current: TrainState, pending: Accumulation, placement: Placement[
                donor: Accumulation | None = None) -> Accumulation:
     """The window a step placed as `placement`, its window `pending`, reads in place of `current`'s, which
     it does not keep (`kept_window`): `current`'s own, its sums laid out as the step's where it replays its
-    batches (`relays`, `relaid`), else one built afresh over the window it replaces (`allocated_window`,
-    over `donor` where given)."""
-    if relays(current.window, pending):
+    batches and holds microbatches (`relays`, `relaid`; its occupancy read only on such a change of layout),
+    else one built afresh over the window it replaces (`allocated_window`, over `donor` where given): an
+    empty window's sum, which its next microbatch replaces unread, is laid out by no exchange."""
+    if relays(current.window, pending) and occupied(current.window, "a window laid out anew"):
         return relaid(current.window, current.variables["params"], pending, placement)
     return allocated_window(pending, placement.window, current.window if donor is None else donor)
 

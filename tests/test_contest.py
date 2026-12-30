@@ -46,7 +46,7 @@ from dew.training.contest import (
 )
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
-from dew.training.repricing import Contests, Deferral, Floor, Priced, alike, attempted
+from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
 
 
 @pytest.fixture
@@ -490,11 +490,12 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
 
 def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_exactly(tmp_path, monkeypatch):
     """A fit whose search reprices on its devices, which time its updates (`FitSearch.timed`), the plan's
-    place at four microbatches and then at eight beside its two (`repricing.attempted`): it compiles the
-    first, which fits and hands the state on alike, holds it as the plan's challenger and compiles nothing
-    past it (row 21278: every order was walked on, a compile each). It runs the two in turn on its own
-    updates, each at its own split; a save inside the contest, after the challenger's update, settles it on
-    the run's plan,
+    place at four microbatches and then at eight beside its two (`repricing.attempted`): admitting a
+    deferred contest, it holds the first uncompiled with its floor; else it compiles the first, tells it
+    unlike where it hands the state on otherwise and asks the next, holds the first that fits and hands it on
+    alike as the plan's challenger and compiles nothing past it (row 21278: every order was walked on, a
+    compile each). It runs the two in turn on its own updates, each at its own split; a save inside the
+    contest, after the challenger's update, settles it on the run's plan,
     whose split the checkpoint states and every update after runs, the challenger's executables let go
     whole. A run paused at that save and resumed replays the plan at its split and runs the updates the
     run straight through runs after the save, loss for loss, to its weights."""
@@ -506,16 +507,28 @@ def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_ex
         # the state on alike: the same companions and placements, the window the one thing a split shapes.
         search.at(taken.at)
         assert search.timed and search.fits_here(2)
-        compiled, fits_here = [], search.fits_here
+        compiled, fits_here, told, priced = [], search.fits_here, [], Priced(None, 2, 0.0, None)
         search.fits_here = lambda split: compiled.append(split) or fits_here(split)
+        # Where the fit admits a deferred contest, the order's first place is held uncompiled with its floor
+        # (`Deferral`, none read here), the plan's timed updates to tell whether it compiles at all.
+        contested, search.contests = search.contests, search.contests._replace(deferred=True)
+        assert attempted(search, (place for place in [(taken.at, 4), (taken.at, 8)]), [], priced) == 2
+        assert compiled == [] and (search.deferral.split, search.deferral.floor) == (4, 0.0), compiled
+        search.contests, search.deferral = contested, None
 
         def order():
-            for split in (4, 8):
-                yield taken.at, split
+            # The place at four handing the state on otherwise, as where DiLoCo's groups bind their split
+            # (`FitSearch.relaid`): told so, and the next asked; then handing it on alike, held.
+            search.relaid = False
+            told.append((yield taken.at, 4))
+            search.relaid = True
+            told.append((yield taken.at, 4))
+            told.append((yield taken.at, 8))
 
-        assert attempted(search, order(), [], Priced(None, 2, 0.0, None)) == 2
+        assert attempted(search, order(), [], priced) == 2
         del search.fits_here
-        assert compiled == [4] and search.challenger.split == 4 and search.rung_now() == taken.at, compiled
+        assert (told, compiled) == ([Tried.UNLIKE], [4, 4]), (told, compiled)
+        assert search.challenger.split == 4 and search.rung_now() == taken.at
         assert search.fits_here(2)
         planned = search.found(2)
         assert alike(planned, planned.challenger)

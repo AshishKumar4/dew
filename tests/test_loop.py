@@ -2147,8 +2147,11 @@ def test_an_update_one_layout_opened_commits_under_another_whose_sums_lie_otherw
     its sums each device's stacked partial, the other reading the block where it lies, its sums each
     matrix's own. An update either opens the other closes, the window laid out as its own sums
     (`training._windows.relaid`), and commits what the opening step running both batches commits (row
-    21391: the part-filled window was refused, its sums laid out otherwise). It runs the library's CPU
-    arithmetic, as the window test above does."""
+    21391: the part-filled window was refused, its sums laid out otherwise); the first opens the next over
+    the closed window laid out afresh, no sum of it relaid (Code-12's review: an empty window's sum, which
+    its next microbatch replaces unread, was exchanged). It runs the library's CPU arithmetic, as the window
+    test above does."""
+    from dew.training import _windows
     from dew.nn import precision
 
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
@@ -2164,21 +2167,25 @@ def test_an_update_one_layout_opened_commits_under_another_whose_sums_lie_otherw
 
     handed, own = trainer(True), trainer("sharded")
     first, second = (handed, own) if opened == "handed" else (own, handed)
-    batches = list(itertools.islice(repeated_token_batch(VOCAB, 8, 17), 2))
+    batches = list(itertools.islice(repeated_token_batch(VOCAB, 8, 17), 3))
 
-    def stepped(steps: tuple[Trainer, Trainer]):
-        state, stacked = first.place()[0], []
+    def relayouts() -> int:
+        return sum(isinstance(key, tuple) and key[0] == "relaid" for key in _windows._WINDOWS)
+
+    def stepped(steps: tuple[Trainer, ...]):
+        state, stacked, made = first.place()[0], [], relayouts()
         for each, batch in zip(steps, batches, strict=True):
             placed = shard_batch(each.device_mesh, batch)
             state, *_ = each.compile(state, placed)(state, placed)
-            stacked.append(sum(held.ndim == matrix.ndim + 1 for held, matrix in zip(
+            stacked.append((sum(held.ndim == matrix.ndim + 1 for held, matrix in zip(
                 jax.tree.leaves(state.window.gradient), jax.tree.leaves(state.variables["params"]),
-                strict=True)))
+                strict=True)) > 0, relayouts() - made))
         return state, stacked
 
-    (relaid, laid), (whole, _) = stepped((first, second)), stepped((first, first))
+    (relaid, laid), (whole, _) = stepped((first, second, first)), stepped((first, first, first))
     assert int(relaid.updates) == int(whole.updates) == 1
-    assert (laid[0] > 0, laid[1] > 0) == ((True, False) if opened == "handed" else (False, True)), laid
+    handing = opened == "handed"
+    assert laid == [(handing, 0), (not handing, 1), (handing, 1)], laid
     jax.tree.map(lambda one, other: np.testing.assert_allclose(np.asarray(one), np.asarray(other),
                                                              rtol=1e-4, atol=1e-6),
                  relaid.variables["params"], whole.variables["params"])
