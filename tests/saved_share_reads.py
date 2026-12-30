@@ -176,7 +176,8 @@ def labels_left() -> Pipeline:
     117412657 named no rule and read `labels`, the columns its packs made (`Pack.columns`)."""
     rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
                              "ids": np.full(2 + index % 6, 400 + index, np.int32),
-                             "labels": np.full(2 + index % 6, 600 + index, np.int32)} for index in range(12)]))
+                             "labels": np.full(2 + index % 6, 600 + index, np.int32)}
+                            for index in range(12)]))
     packed = rows.pack(16, fields=("text", "ids", "labels"))
     left = packed.remove_columns("text", "text_segment_ids", "text_positions", "ids")
     return left.batch(4, balance=WorkBalance(steps=2))
