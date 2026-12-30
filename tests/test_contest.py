@@ -331,7 +331,8 @@ def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(fak
     ran, settled = [], []
 
     def refused(state, batch):
-        raise PlanRefused(())
+        # A search's refusal, its probes, which its message reads, beside the point here.
+        raise PlanRefused.__new__(PlanRefused)
 
     contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
                       Deferred(1.5, refused, lambda: True))
