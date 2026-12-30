@@ -509,8 +509,8 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
     with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
             DEFAULT_RULES):
         run = jax.jit(pulled(dew))
-        assert_as_exact(run, jax.jit(pulled(stated)), draw, f'{form} rows, banks of {width} and {inner}, {devices}',
-                        seeds=16)
+        assert_as_exact(run, jax.jit(pulled(stated)), draw,
+                        f'{form} rows, banks of {width} and {inner}, {devices} devices', seeds=16)
 
 
 @SIZES
