@@ -15,7 +15,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.batch import leaves_by_path
 from dew.mesh import LogicalAxes, kept_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
-from dew.nn.copies import compute_read, wide_read
+from dew.nn.copies import WideCopy, compute_read
 
 from .kernels import formats, projections
 from .numerics import projection_role
@@ -71,7 +71,7 @@ def expert_kernel(path: tuple[str, ...]) -> bool:
     return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in BANK_AXES and path[-3] == 'experts'
 
 
-def recipe_takes_experts(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool:
+def recipe_takes_experts(matrix: jax.Array | WideCopy | formats.NvFp4 | formats.MxFp8Bank) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
     experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
     bank's, its checkpoint's own codes, frozen, its product the packed one under any recipe."""
@@ -247,24 +247,27 @@ def _gathered(parameter: jax.Array, spec: P, held: tuple[jax.Array, int] | None,
     return gathered_whole(parameter, spec, dtype)
 
 
-def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False
+def _read_wide[Parameters](parameters: Parameters, *, deferred: bool = False,
+                           accepts_wide: bool = False
                            ) -> tuple[list, list, Callable[[list, list], Parameters]]:
     """`parameters` as each round of an exchange reads them (`_rounds`): their leaves, each 16-bit matrix's
     value widened once before the rounds (None for any other), and `read(leaves, wide)`, the parameters each
-    such matrix read through its widened value (`copies.wide_read` under `deferred` multi-round overflow,
-    else `copies.compute_read`): always a real `jax.Array` of the copy's own bits, whose kernel gradient in
-    `gemm.gemm` forms in fp32 over the widened value directly under `copies.wide_reads()` (no 16-bit
-    gradient widened after it) and rounds once to the matrix's dtype. A bank read in place (`Layered`), a
-    packed one and any other leaf are read as they are."""
+    such matrix read beside its widened value: `copies.WideCopy` when `deferred` and `accepts_wide` (callbacks
+    declaring `AcceptsWideCopy`), plain `jax.Array` without a narrow barrier (`compute_read(...,
+    barrier=False)`) when `deferred` for array-only callbacks, and `copies.compute_read` on single-round
+    exchanges. A bank read in place (`Layered`), a packed one and any other leaf are read as they are."""
     leaves, tree = jax.tree.flatten(
         parameters,
         is_leaf=lambda value: isinstance(value, Layered | formats.NvFp4 | formats.MxFp8Bank),
     )
     wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
             and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]
-    reader = wide_read if deferred else compute_read
 
     def read(leaves: list, wide: list) -> Parameters:
-        return jax.tree.unflatten(tree, [leaf if held is None else reader(held, leaf)
-                                         for leaf, held in zip(leaves, wide, strict=True)])
+        return jax.tree.unflatten(tree, [
+            leaf if held is None else (
+                WideCopy(held, leaf) if deferred and accepts_wide
+                else compute_read(held, leaf, barrier=not deferred))
+            for leaf, held in zip(leaves, wide, strict=True)
+        ])
     return leaves, wide, read

@@ -31,8 +31,8 @@ def stored(launches: list) -> list:
 
 
 def _step_launches() -> list:
-    """The launches a Mamba-2 scan step makes as it traces, each keyed as the tuner reads, measures and stores
-    it (`tuning.seen`, test_tuning's `step`)."""
+    """The launches a gated delta rule step makes as it traces, each keyed as the tuner reads, measures and
+    stores it (`tuning.seen`, test_tuning's `step`)."""
     from test_tuning import traced
 
     return [observed.keyed for observed in traced(64)]
@@ -76,7 +76,10 @@ def _timed(ms):
 
 
 def _choice():
-    ba = next(ba for ba in _step_launches() if len(ba.autotuning_configs) > 1)
+    """A launch of two configs (`_HookedKernel`'s), its derivation, the other, and timings in which the other
+    ran faster."""
+    op = _HookedKernel()
+    ba = op.keyed(op.bind(TILE, None))
     derived = ba.heuristics_config
     other = next(config for config in ba.autotuning_configs if config != derived)
     return ba, derived, other, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)})

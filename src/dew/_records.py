@@ -319,7 +319,7 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "nvfp4_quantize": frozenset({"pallas"}), "routed_sum": frozenset({"pallas"}),
     "router": frozenset({"fused"}), "selective_scan": frozenset({"mosaic_gpu"}),
     "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
-    "ssd": frozenset({"mosaic_gpu"}), "swiglu": frozenset({"pallas"}), "syrk": None,
+    "ssd": frozenset({"mosaic_gpu", "pallas"}), "swiglu": frozenset({"pallas"}), "syrk": None,
     "wkv4": frozenset({"mosaic_gpu"}), "gemm_prologue": None,
     "attention": frozenset({"template", "inference"}), "attention_mainloop": None,
     "decode": frozenset({"template"}), "merge": None, "paged_decode": frozenset({"template", "triton"}),
@@ -344,12 +344,13 @@ selection's keys, Rime's `top_k_mask`'s and `packed_bits`' since, the lightning 
 scores, Rime's `indexer_scores`' since, the Pallas collapsed norm, Rime's
 `mhc_collapsed_norm`'s since it reads a weight and an output of their own dtypes and an activation after it
 (row 20144), and the Pallas prologue pullback and MXFP8 and NVFP4 quantizations, Rime's `row_map`'s and
-`block_quantize`'s since (row 20142); and the unrolled layer loop a run named (`layer_scan='plain'`), whose
-trainer stores its runs stacked and scans them (`decoder_stages.trained`), which a live run's config refuses
-(`dew.config.Diagnostics`) and a caller's block names as a check's reference arm alone. A saved record's pin
-of a retired kernel reads as no pin (`DECODED_REMOVED`, a release's and a saved run's step's pins
-`retired_kernels`): its choice selects as an unpinned run's does, stating any refusal on its route; a live
-choice naming one is refused."""
+`block_quantize`'s since (row 20142), and the Pallas port of mamba_ssm's SSD kernels, Rime's linear rule's
+since it plans the rated scan in fp32 as in 16-bit (row 20998); and the unrolled layer loop a run named
+(`layer_scan='plain'`), whose trainer stores its runs stacked and scans them (`decoder_stages.trained`), which
+a live run's config refuses (`dew.config.Diagnostics`) and a caller's block names as a check's reference arm
+alone. A saved record's pin of a retired kernel reads as no pin (`DECODED_REMOVED`, a release's and a saved
+run's step's pins `retired_kernels`): its choice selects as an unpinned run's does, stating any refusal on its
+route; a live choice naming one is refused."""
 
 
 def retired[V](choice: str, kernel: V, retiring: Mapping[str, frozenset[str] | None] = RETIRED_KERNELS,

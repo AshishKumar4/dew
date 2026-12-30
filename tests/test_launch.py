@@ -228,10 +228,12 @@ def test_a_ranks_stall_records_ask_every_rank_once_a_rendezvous_and_no_line_of_o
     assert watch.readers == {0: 390, 1: 398} and not asked
 
     # At a path short enough for a socket's name.
-    sockets, ended = tempfile.mkdtemp(dir="/tmp"), threading.Event()
+    sockets, (watched, launch) = tempfile.mkdtemp(dir="/tmp"), socket.socketpair()
     listeners = {rank: _listening(os.path.join(sockets, f"{rank}.sock")) for rank in (0, 1)}
-    for rank, listener in listeners.items():
-        threading.Thread(target=_watch_stalls, args=(rank, listener, watch, ended), daemon=True).start()
+    watchers = [threading.Thread(target=_watch_stalls, args=(rank, listener, watch, watched), daemon=True)
+                for rank, listener in listeners.items()]
+    for watcher in watchers:
+        watcher.start()
 
     def said(rank: int, *records: dict) -> None:
         # `records` on a stall channel of rank `rank`'s, one connection of its listener's.
@@ -246,11 +248,14 @@ def test_a_ranks_stall_records_ask_every_rank_once_a_rendezvous_and_no_line_of_o
     said(0, {"id": 1, **first})
     assert made.wait(timeout=30)
     assert sorted(asked) == [(0, 390), (0, 390), (1, 398), (1, 398)], asked
-    ended.set()
+    launch.close()
+    for watcher in watchers:
+        watcher.join(timeout=30)
+        assert not watcher.is_alive()
     for rank, listener in listeners.items():
-        listener.shutdown(socket.SHUT_RDWR)
         listener.close()
         os.unlink(os.path.join(sockets, f"{rank}.sock"))
+    watched.close()
     os.rmdir(sockets)
 
 

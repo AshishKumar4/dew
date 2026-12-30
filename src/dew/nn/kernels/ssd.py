@@ -21,8 +21,8 @@ The backward is the hand-written reverse recurrence, `dS_n = exp(acs_C-1)
 dS_n+1 + dy^T (C exp(acs))`, since autodiff would keep every chunk's
 intermediates. The XLA path is the oracle and the scan for CPU and refused
 geometries; a GPU runs what the scan's selector routes it to
-(`recurrence_chunk.SCAN`: Rime's linear rule, or the port of mamba_ssm's
-kernels). tests/test_ssd_kernel.py holds the kernel to
+(`recurrence_chunk.SCAN`: Rime's linear rule). tests/test_ssd_kernel.py holds
+the kernel to
 `chunk_ssd` and its `jax.grad`.
 """
 

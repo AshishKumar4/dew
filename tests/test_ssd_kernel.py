@@ -1,8 +1,8 @@
 """The Pallas SSD kernel against the XLA scan in the reference's order.
 
 `dew.nn.kernels.ssd` computes what `xla_chunk_scan`, transformers' `mamba2_chunk_scan` in its order,
-computes. The kernel is written for TPU (a GPU runs mamba_ssm's own kernels,
-`dew.nn.kernels.mamba_ssd`); a host without one runs it through
+computes. The kernel is written for TPU (a GPU runs Rime's linear rule,
+`recurrence_chunk.SCAN`); a host without one runs it through
 `pallas_call(interpret=True)`, which checks shapes, dtypes, resets and state gradients. Check 1 holds
 every geometry's numbers on a TPU, compiled, and the host geometries' on the CPU lane too, interpreted.
 

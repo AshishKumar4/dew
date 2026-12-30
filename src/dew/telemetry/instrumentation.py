@@ -480,8 +480,8 @@ def _counted(source: _Source) -> tuple[dict[str, _Computation], str | None]:
     """`_read`'s computations for a count alone: of each computation, its matmuls, convolutions and custom
     calls (`_COUNTED_OPS`) and every instruction that calls a computation, each beside its operands' shapes
     and element types, and its root, which is all a count reads of it (`_inclusive`, `_launched`; `counted`),
-    read a computation at a time and the rest of its instructions let go. A count that looks past them (a
-    loop's counter its condition compares, `_counted_trips`) reads the computation whole first
+    read a computation at a time, no other instruction decoded (`hlo.working`). A count that looks past them
+    (a loop's counter its condition compares, `_counted_trips`) reads the computation whole first
     (`_Held`). A step's module is most of its instructions elementwise, which a count held each of, its
     walk a sort of them and their release seconds of a cold start (12 s of a 233,000-instruction step's)."""
     module = _native_held(source)
@@ -496,36 +496,34 @@ def _counted(source: _Source) -> tuple[dict[str, _Computation], str | None]:
         shapes, elements = _Held[tuple[int, ...]](whole), _Held[str](whole)
         computation.instructions, computation.shapes = _Held(whole), shapes
         computation.elements, computation.constants = elements, _Held(whole)
-        read = hlo.computation_held(native)
-        by_id = {proto.id: proto for proto in read.instructions}
+        root = native.root_instruction().name
         counted = []
-        for proto in read.instructions:
+        for proto, operands in hlo.working(native):
             if proto.opcode not in _COUNTED_OPS and not proto.called_computation_ids:
                 continue
-            operands = tuple(by_id[operand] for operand in proto.operand_ids)
-            _held(computation, _instruction(read, proto, tuple(each.name for each in operands), names), {},
-                  described=False)
+            _held(computation, _instruction(native.name, root, proto, tuple(name for name, _ in operands),
+                                            names), {}, described=False)
             # An operand's facts as an eager read holds them, where no kept instruction set them itself.
-            for each in operands:
-                if each.name not in shapes.held:
-                    shapes[each.name] = _first_dims(each.shape)
-                    elements[each.name] = element_type(each.shape)
+            for name, shape in operands:
+                if name not in shapes.held:
+                    shapes[name] = _first_dims(shape)
+                    elements[name] = element_type(shape)
             counted.append(proto.name)
-        computation.root = by_id[read.root_id].name
+        computation.root = root
         computation.counted = tuple(counted)
         computations[native.name] = computation
     return computations, module.entry_computation().name
 
 
-def _instruction(computation: hlo.Computation, proto, operands: tuple[str, ...],
-                 names: Mapping[int, str]) -> hlo.Instruction:
-    """`proto`, an instruction of `computation` (`hlo.computation_held`) over `operands`, as
-    `hlo.instructions` reads it: the computations it calls by their `names`."""
+def _instruction(computation: str, root: str, proto, operands: tuple[str, ...], names: Mapping[int, str]
+                 ) -> hlo.Instruction:
+    """`proto`, an instruction over `operands` of `computation`, whose root is `root`, as `hlo.instructions`
+    reads it: the computations it calls by their `names`."""
     return hlo.Instruction(
-        computation.name, proto.name, proto.opcode,
+        computation, proto.name, proto.opcode,
         proto.custom_call_target if proto.opcode == 'custom-call' else None, operands,
         tuple(names[called] for called in proto.called_computation_ids),
-        root=proto.id == computation.root_id, entry=False, proto=proto)
+        root=proto.name == root, entry=False, proto=proto)
 
 
 def _read_whole(held: weakref.ref[_Computation], native: hlo.NativeComputation, names: Mapping[int, str]
@@ -538,9 +536,10 @@ def _read_whole(held: weakref.ref[_Computation], native: hlo.NativeComputation, 
     computation.whole = True
     read = hlo.computation_held(native)
     by_id = {proto.id: proto for proto in read.instructions}
+    root = by_id[read.root_id].name
     for proto in read.instructions:
         operands = tuple(by_id[operand].name for operand in proto.operand_ids)
-        _held(computation, _instruction(read, proto, operands, names), {}, described=False)
+        _held(computation, _instruction(read.name, root, proto, operands, names), {}, described=False)
 
 
 class _Held[Value](MutableMapping[str, Value]):
@@ -804,20 +803,44 @@ class HloInstruction:
     """The hardware FLOPs are an upper bound, as for a group of rows of data-dependent size."""
 
 
-def _issue(op: _Instruction, elements: Mapping[str, str]) -> tuple[str | None, str | None]:
-    """Identify the product actually issued. A quantized weight can be decoded before multiplication."""
-    if op.target == _RIME_KERNEL:
-        import rime
+class _RimePlan(NamedTuple):
+    """What a launch of Rime's kernel says of its installed plan (`rime.describe_custom_call_attributes`)."""
 
-        try:
-            config = json.loads(op.config or "{}")
-        except json.JSONDecodeError:
-            # A truncated profile has no trustworthy plan. Keep the launch explicitly unpriced.
-            return "rime", None
-        call = config.get("custom_call_backend_config") if isinstance(config, dict) else None
-        attrs = call.get("attributes") if isinstance(call, dict) else None
-        plan = rime.describe_custom_call_attributes(attrs) if isinstance(attrs, str) else None
-        return ("rime", None) if plan is None else (plan["family"], plan["arithmetic"])
+    family: str
+    arithmetic: str | None
+    fused: bool | None
+    """Whether it computes more than its product; None where the plan states neither."""
+
+
+_UNPLANNED = _RimePlan("rime", None, None)
+"""A launch of Rime's kernel whose config states no plan: its family Rime's alone, its arithmetic and its
+fusion unread, the launch explicitly unpriced (`_issue`)."""
+
+
+def _rime_plan(op: _Instruction) -> _RimePlan | None:
+    """The installed kernel plan a launch of Rime's kernel states (`_RimePlan`), `_UNPLANNED` where its
+    config states none; None for any other instruction."""
+    if op.target != _RIME_KERNEL:
+        return None
+    import rime
+
+    try:
+        config = json.loads(op.config or "{}")
+    except json.JSONDecodeError:
+        # A truncated profile has no trustworthy plan. Keep the launch explicitly unpriced.
+        return _UNPLANNED
+    call = config.get("custom_call_backend_config") if isinstance(config, dict) else None
+    attrs = call.get("attributes") if isinstance(call, dict) else None
+    plan = rime.describe_custom_call_attributes(attrs) if isinstance(attrs, str) else None
+    return _UNPLANNED if plan is None else _RimePlan(plan["family"], plan["arithmetic"], plan["fused"])
+
+
+def _issue(op: _Instruction, elements: Mapping[str, str], plan: _RimePlan | None
+           ) -> tuple[str | None, str | None]:
+    """Identify the product actually issued, a Rime launch's by its `plan` (`_rime_plan`). A quantized weight
+    can be decoded before multiplication."""
+    if plan is not None:
+        return plan.family, plan.arithmetic
     if op.op not in ("dot", "convolution") and not (
             op.target and custom_call_kind(op.target) in ("gemm", "convolution", "attention")):
         return None, None
@@ -907,7 +930,7 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
             work = _instruction_flops(instruction, computation.shapes)
             flops = _summed([_hardware(work), *(body.flops for body in called)])
             bounded = (work is not None and work.bounded) or any(body.bounded for body in called)
-            family, arithmetic = _issue(instruction, computation.elements)
+            family, arithmetic = _issue(instruction, computation.elements, _rime_plan(instruction))
             model = None if work is None or work.bounded or called else (
                 0.0 if instruction.recomputed else work.model)
             found[name] = HloInstruction(instruction.op, instruction.target,
@@ -1154,6 +1177,17 @@ class Launched(NamedTuple):
     """The launch its frontend attributes name (`LAUNCH`)."""
     runs: float
     """The times one call of the module runs it: a loop's body its trips, a conditional's branches once."""
+    site: str | None = None
+    """Where JAX traced it, below the function compiled, whichever composite it was traced within
+    (`traced_site`); None where its traced name is unread."""
+    reads: tuple[str, ...] = ()
+    """The element type of each array it reads (`bf16`, `s32`), in the order it reads them: a launch's
+    operands are arrays, as JAX traces the composite or the product it runs, of arrays alone."""
+    writes: tuple[str, ...] = ()
+    """The element type of each array its custom call writes; none for XLA's own matmul."""
+    fused: bool | None = None
+    """Whether a Rime launch's installed plan says it computes more than its product (`_rime_plan`); None
+    for any other launch, or one whose plan states neither."""
 
 
 def launched_calls(source: _Source) -> list[Launched]:
@@ -1240,11 +1274,15 @@ def _launch(kind: str | None, target: str, launching: _Instruction,
     hardware = _summed(_hardware(flops) for flops, _ in counted)
     model = None if hardware is None else sum(
         0.0 if recomputed else flops.model for flops, recomputed in counted if flops is not None)
-    family, arithmetic = _issue(launching, elements)
+    plan = _rime_plan(launching)
+    family, arithmetic = _issue(launching, elements, plan)
     return Launched(kind, target, launching.config if launching.op == 'custom-call' else '', hardware, model,
                     any(flops is not None and flops.bounded for flops, _ in counted),
                     _planned((launching, *(each for each, _ in work))), family, arithmetic,
-                    launching.frontend.get(LAUNCH), runs)
+                    launching.frontend.get(LAUNCH), runs,
+                    traced_site(launching.traced[0].op_name).partition("/")[2] if launching.traced else None,
+                    tuple(elements[each] for each in launching.operands), launching.arrays,
+                    None if plan is None else plan.fused)
 
 
 def _planned(instructions: Iterable[_Instruction]) -> str | None:
@@ -1703,12 +1741,16 @@ def _waiting() -> None:
 
 def _count_into(compiled: jax.stages.Compiled, held: _Count) -> None:
     """`compiled`'s count (`hlo_flops`) and its launches (`launched_calls`), from one read of its module, into
-    `held`, or the error that ended it (`_failed`)."""
+    `held`, or the error that ended it (`_failed`): Rime's plan, of which no module is, its plugin's count
+    (`rime_flops`) and no launch read."""
     try:
-        module = _native_held(compiled)
-        read = ({}, None) if module is None else _read(module, described=False)
-        flops = None if module is None else _module_flops(module, *read)
-        launches = tuple(_module_launches(*read))
+        if hlo.rime_compiled(compiled):
+            flops, launches = rime_flops(compiled), ()
+        else:
+            module = _native_held(compiled)
+            read = ({}, None) if module is None else _read(module, described=False)
+            flops = None if module is None else _module_flops(module, *read)
+            launches = tuple(_module_launches(*read))
     except BaseException as failed:
         _failed(compiled, held, failed)
     else:
@@ -2100,6 +2142,26 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
     return tuple(found)
 
 
+RIME_FLOPS = ("hardware_flops", "bounded_flops", "unsized_launches")
+"""The FLOPs Rime's PJRT plugin states of every program it compiles, in its cost analysis (`rime_flops`)."""
+
+
+def rime_flops(compiled: jax.stages.Compiled) -> StepFlops:
+    """One call's FLOPs as Rime's PJRT plugin states them of its plan, which no HLO module is
+    (`cost_analysis`, `RIME_FLOPS`): every product its launches run (`hardware_flops`), those counted at a
+    stated bound (`bounded_flops`) and the launches whose work it could not size (`unsized_launches`), with
+    the model's share of them (`model_flops`) where the program states which products a remat recomputes.
+    Where it does not, the model's FLOPs are the hardware's at most: counted so and bounded, as the names
+    its utilizations are logged by say (`StepFlops.bound`), never guessed."""
+    cost = compiled.cost_analysis()
+    assert cost is not None, "Rime's plugin states the cost of every program it compiles"
+    hardware, bounded, unsized = (float(cost[key]) for key in RIME_FLOPS)
+    model = cost.get("model_flops")
+    if model is None:
+        return StepFlops(hardware, hardware, unsized, hardware)
+    return StepFlops(float(model), hardware, unsized, bounded)
+
+
 def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     """Matmul and convolution FLOPs of one call of an optimized HLO module (`hlo_module`: a compiled
     executable's, or one written as text), read and weighted once: the forward a remat recomputes counted
@@ -2179,8 +2241,8 @@ def model_flops_utilization(
 def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.0) -> float | None:
     """The seconds one device's call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak
     and its bytes over its memory's rate, as XLA's cost analysis counts them in its whole HLO before it
-    partitions it, and its custom calls, a GPU's kernels among them, by what they state and a Rime launch by
-    what it reads and writes (`_launched`):
+    partitions it, and its custom calls, a GPU's kernels among them, by what they state, a Rime launch by the
+    FLOPs it states and what it reads and writes (`_launched`), one that states none by its decomposition:
     `share` of each, the device's share of its rows. A device reading weights gathered whole
     reads more of them than its share, which their gather, priced apart over a slower link, outweighs. Read
     by this process's CPU client, which needs no device of
@@ -2192,45 +2254,46 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.
     peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
     if not (peak and rate) or client is None:
         return None
-    module, held = program.compiler_ir("hlo"), program.compiler_ir("stablehlo")
-    if module is None or held is None:
+    if (held := program.compiler_ir("stablehlo")) is None:
         return None
+    # XLA's analysis prices a Rime launch's composite by the decomposition its kernel replaces, its fp32
+    # product and each epilogue stage stored apart, so it reads the launches as the calls they are.
+    if (lowered := _rime_launched(held)) is None:
+        if (module := program.compiler_ir("hlo")) is None:
+            return None
+        lowered = module.as_hlo_module()
     # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
-    bindings = importlib.import_module("jaxlib._jax")
-    lowered = module.as_hlo_module()
-    counted = moving = bindings.hlo_module_cost_analysis(client, lowered)
+    counted = importlib.import_module("jaxlib._jax").hlo_module_cost_analysis(client, lowered)
     if not counted:
         return None
     launched, read = _launched(lowered)
-    # XLA's analysis prices a Rime launch's composite by the decomposition its kernel replaces, its fp32
-    # product and each epilogue stage stored apart: its bytes are its launch's (`_rime_launched`), its FLOPs
-    # its decomposition's products, which the launch runs.
-    if (apart := _rime_launched(held)) is not None:
-        moving, (_, read) = bindings.hlo_module_cost_analysis(client, apart), _launched(apart)
     flops = float(counted.get("flops", 0.0)) + launched
-    moved = float(moving.get("bytes accessed", 0.0)) + read
+    moved = float(counted.get("bytes accessed", 0.0)) + read
     return share * max(flops / peak, moved / rate)
 
 
 def _rime_launched(held: "ir.Module") -> hlo.NativeModule | None:
     """The HLO module of a lowered program's StableHLO module `held` with each Rime launch
-    (`lowered.rime_launch`) the custom call `librime_xla` lowers it to (`_RIME_KERNEL`), reading its operands
-    and writing its results, its decomposition never called; None where it makes no Rime launch. Rewritten
-    in a copy, converted by XLA's bindings as JAX converts a GPU lowering (`Lowering.hlo`: its arguments
-    apart)."""
+    (`lowered.rime_launch`) that states its work (`HARDWARE_FLOPS`, not `UNSIZED`) the custom call
+    `librime_xla` lowers it to (`_RIME_KERNEL`), stating that work, reading its operands and writing its
+    results, its decomposition never called; None where it makes none. Rewritten in a copy, converted by
+    XLA's bindings as JAX converts a GPU lowering (`Lowering.hlo`: its arguments apart)."""
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import stablehlo
     from jax.interpreters import mlir
 
     from dew.nn.kernels import lowered
 
+    stated = "mhlo.frontend_attributes"
     with held.context:
         module = ir.Module.parse(mlir.module_to_bytecode(held))
         launches: list[ir.Operation] = []
 
         def found(operation: ir.Operation) -> ir.WalkResult:
             if lowered.rime_launch(operation) is not None:
-                launches.append(operation)
+                attributes = lowered.frontend_attributes(operation)
+                if HARDWARE_FLOPS in attributes and attributes.get(UNSIZED) != "1":
+                    launches.append(operation)
             return ir.WalkResult.ADVANCE
 
         module.operation.walk(found)
@@ -2239,6 +2302,7 @@ def _rime_launched(held: "ir.Module") -> hlo.NativeModule | None:
         for launch in launches:
             call = stablehlo.CustomCallOp([value.type for value in launch.results], list(launch.operands),
                                           _RIME_KERNEL, loc=launch.location, ip=ir.InsertionPoint(launch))
+            call.operation.attributes[stated] = launch.attributes[stated]
             for composite, made in zip(launch.results, call.results, strict=True):
                 composite.replace_all_uses_with(made)
             launch.erase()
