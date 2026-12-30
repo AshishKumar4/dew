@@ -9284,7 +9284,7 @@ null,
 "tests/test_contracts_attention.py::test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call[b300 dense bias]": 0.006,
 "tests/test_contracts_attention.py::test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call[h100 bf16]": 0.051,
 "tests/test_contracts_attention.py::test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call[h100 decode]": 0.096,
-"tests/test_contracts_attention.py::test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call[unmeasured bf16]": 0.145,
+"tests/test_contracts_attention.py::test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call[sm12x bf16]": 0.145,
 "tests/test_contracts_attention.py::test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequence_exchange[all-to-all]": [
 1.275,
 8.232,

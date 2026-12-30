@@ -689,24 +689,54 @@ def primal_alone(kernel: str) -> tuple[str, str] | None:
     return None
 
 
-MEASURED_REFERENCES: dict[int, Kernel[AttentionCase]] = {8: FLASH, 9: FLASH, 10: CUDNN}
-"""The one reference Rime's attention launches are measured behind on each CUDA generation (its compute
-capability's major), which a call there prefers where it takes it, the best reference staying the default
-where Rime's is slower. FlashAttention-2 on an A100 and an A10: bf16 forward and backward at five training
-shapes on an A100, Rime's 4.4 to 7.5 times its device time; the calls below on an A10, Rime's 1.29 to 1.78
-times its forward and 2.16 to 2.47 its training. FlashAttention-3 on an H100: causal bf16, 32 heads over 8
-at 1 x 4096 and 2 x 8192, widths 64 to 256, against its recorded medians, Rime's 1.33 to 2.26 times its
-forward and 1.41 to 2.35 its training. cuDNN on a B200 and a B300: the same calls, both on one B300, Rime's
-1.37 to 2.90 times its forward and 2.31 to 3.86 its training. Rime's takes every other generation,
-unmeasured, and every call its reference refuses."""
+REFERENCES: dict[int, Kernel[AttentionCase]] = {8: FLASH, 9: FLASH, 10: CUDNN, 12: FLASH}
+"""The best reference of attention on each CUDA generation (its compute capability's major), measured on one
+card of it and stated for the whole generation (`reference_for`): FlashAttention-2 on sm8x (an A100 and an
+A10: bf16 forward and backward at five training shapes on an A100, Rime's launches 4.4 to 7.5 times its device
+time; on an A10, 1.29 to 1.78 times its forward and 2.16 to 2.47 its training), FlashAttention-3 on sm9x (an
+H100: causal bf16, 32 heads over 8 at 1 x 4096 and 2 x 8192, widths 64 to 256, Rime's 1.33 to 2.26 times its
+forward and 1.41 to 2.35 its training), cuDNN on sm10x (the same calls on a B300, Rime's 1.37 to 2.90 times
+its forward and 2.31 to 3.86 its training; the B200 its generation's), FlashAttention-2 on sm12x (an RTX PRO
+6000's prefill grid, beside cuDNN's slice, `REFERENCE_SLICES`). Each generation's default where it takes
+the call (`_attention_preferred`), on every shape and card of the generation, until Rime's launch beats it
+there (`RIME_KEPT`); the one reference a benchmark times Rime's against (`tools/benchmark_attention.py`)
+and a release's timings (dew-ops `queue/rime_times.py`)."""
+
+REFERENCE_SLICES: dict[tuple[int, str | None, int | None], Kernel[AttentionCase]] = {
+    (12, "forward", 128): CUDNN}
+"""The slices of a generation another reference leads, by `(major, phase, width)`: cuDNN on sm12x's forward of
+128-wide heads (an RTX PRO 6000's prefill grid, FlashAttention-2 ahead at 64 and 256)."""
+
+RIME_KEPT: frozenset[tuple[int, str | None, str | None, int | None]] = frozenset({(12, None, None, None)})
+"""The slices of a generation `(major, phase, dtype, width)` Rime's launch stays the default on, each None for
+every phase, dtype or width: where it beats the generation's reference, dropped back to it slice by slice
+(sm12x, whose default no measurement moved off Rime's)."""
+
+
+def reference_for(capability: tuple[int, int], case: AttentionCase | None = None, *,
+                  phase: str | None = None) -> Kernel[AttentionCase] | None:
+    """The reference of attention on a GPU of compute `capability` (`REFERENCES`, `REFERENCE_SLICES`), for a
+    call of `case`'s width in `phase` ('forward' or 'training', None either): None on a generation measured
+    against none."""
+    major = capability[0]
+    width = None if case is None else case.head_dim
+    return REFERENCE_SLICES.get((major, phase, width), REFERENCES.get(major))
+
+
+def rime_kept(capability: tuple[int, int], case: AttentionCase, *, phase: str | None = None) -> bool:
+    """Whether a call of `case` in `phase` on a GPU of compute `capability` stays on Rime's launch by default
+    (`RIME_KEPT`): a slice holding its generation, phase, dtype and width, each of the slice's None any."""
+    stated = (capability[0], phase, np.dtype(case.dtype).name, case.head_dim)
+    return any(all(want is None or want == have for want, have in zip(kept, stated, strict=True))
+               for kept in RIME_KEPT)
 
 
 def _attention_preferred(case: AttentionCase) -> str:
     """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU the
-    reference Rime's launches are measured behind there where it takes the call as Rime's reads it, the
-    program may hold it and a forward derivative runs no walk beside it (`MEASURED_REFERENCES`,
-    `_reference_takes`), else Rime's; on another host Rime's meaning where XLA's dense step would not fit,
-    else XLA's."""
+    generation's reference (`reference_for`) where Rime's launch stays no default there (`rime_kept`) and the
+    reference takes the call as Rime's reads it, the program may hold it and a forward derivative runs no walk
+    beside it (`_reference_takes`), else Rime's; on another host Rime's meaning where XLA's dense step would
+    not fit, else XLA's."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
@@ -714,8 +744,9 @@ def _attention_preferred(case: AttentionCase) -> str:
         return 'tpu'
     if backend == 'gpu':
         found = generation.lowering_capability()
-        reference = None if found is None else MEASURED_REFERENCES.get(found[0])
-        return reference.name if reference is not None and _reference_takes(reference, case) else RIME.name
+        reference = None if found is None or rime_kept(found, case) else reference_for(found, case)
+        taken = reference is not None and _reference_takes(reference, case)
+        return reference.name if taken else RIME.name
     if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
