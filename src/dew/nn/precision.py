@@ -1477,21 +1477,31 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
 @runtime_checkable
 class SumsWide(Protocol):
     """A Linear's `dot_general` with a policy of its own over its precision and its result, which states its
-    sums without the policy's last rounding, what a caller that scales the sums multiplies by, and that
-    rounding apart. `narrow` says whether bf16 holds the rows, which a bf16 algorithm asks."""
+    sums without the policy's last rounding: what a caller that scales the sums multiplies by."""
 
     @property
     def asked(self) -> PrecisionLike:
         """The precision the policy was given, in place of its layer's."""
         ...
 
-    def unrounded(self, *, narrow: bool) -> Callable[..., jax.Array]:
+    def unrounded(self) -> Callable[..., jax.Array]:
         """The same product, returning its sums in at least fp32 as they are."""
         ...
 
-    def settled(self, sums: jax.Array) -> jax.Array:
-        """`unrounded`'s `sums` as the policy returns them."""
+
+@runtime_checkable
+class SumsNarrow(SumsWide, Protocol):
+    """A `SumsWide` whose policy may multiply rows bf16 holds in bf16, and round their sums to it."""
+
+    def narrowed(self) -> tuple[Callable[..., jax.Array], Callable[[jax.Array], jax.Array]]:
+        """The product of such rows, returning its sums in at least fp32, and what the policy makes of them
+        once a caller has scaled them."""
         ...
+
+
+def as_summed(sums: jax.Array) -> jax.Array:
+    """A product's `sums` as they are (`SumsNarrow.narrowed`, of a policy that rounds none)."""
+    return sums
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1506,12 +1516,8 @@ class _Fp32Result:
                                    precision=operand_precision(lhs.dtype, self.asked),
                                    preferred_element_type=at_least_fp32(lhs.dtype))
 
-    def unrounded(self, *, narrow: bool) -> _Fp32Result:
-        del narrow
+    def unrounded(self) -> _Fp32Result:
         return self
-
-    def settled(self, sums: jax.Array) -> jax.Array:
-        return sums
 
 
 def fp32_result_dot_general(precision: PrecisionLike = None) -> _Fp32Result:
@@ -2209,17 +2215,17 @@ class _HeadDotGeneral:
             precision=exact_float32(operand_precision(self.dtype, self.asked))),
             lhs, rhs, preferred_element_type=at_least_fp32(lhs.dtype))
 
-    def unrounded(self, *, narrow: bool) -> Callable[..., jax.Array]:
-        """The head's sums over states its source rounds (`unrounded_head`)."""
-        held = dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked, narrow=narrow))
-        return bf16_dot_general if self._named_bf16() else held
+    def unrounded(self) -> _HeadDotGeneral:
+        """The head over states its source rounds (`unrounded_head`)."""
+        return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked, narrow=False))
 
-    def settled(self, sums: jax.Array) -> jax.Array:
-        return bf16_logits(sums) if self._named_bf16() else sums
-
-    def _named_bf16(self) -> bool:
-        """Whether a stated bf16 algorithm, no default, makes this head's product bf16's."""
-        return asks_bf16(self.asked) and rounds_to_bf16(self.dtype, self.asked)
+    def narrowed(self) -> tuple[Callable[..., jax.Array], Callable[[jax.Array], jax.Array]]:
+        """The head over states its source rounds to bf16 numbers: bf16's where a stated algorithm, no
+        default, makes it so."""
+        if asks_bf16(self.asked) and rounds_to_bf16(self.dtype, self.asked):
+            return bf16_dot_general, bf16_logits
+        wide = unrounded_head(self.dtype, self.asked, narrow=True)
+        return dataclasses.replace(self, dtype=wide), as_summed
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:

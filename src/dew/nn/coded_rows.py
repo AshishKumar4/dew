@@ -31,7 +31,14 @@ from dew.nn.fake_quant import (
 )
 from dew.nn.kernels import bits
 from dew.nn.kernels.product import SCALE_DEPTH
-from dew.nn.precision import SumsWide, asks_bf16, at_least_fp32, float32_dot_general
+from dew.nn.precision import (
+    SumsNarrow,
+    SumsWide,
+    as_summed,
+    asks_bf16,
+    at_least_fp32,
+    float32_dot_general,
+)
 
 if TYPE_CHECKING:
     from dew.nn.kernels.formats import Fp8Bank
@@ -120,20 +127,15 @@ _CODED = contracted("test_a_rounded_row_passes_its_derivatives_through")(
     surrogate(_coded, _straight, nondiff_argnums=(1, 2)))
 
 
-def _as_rounded(sums: jax.Array) -> jax.Array:
-    """A product's sums as they were rounded (`Sums.settled` of a layer with no policy of its own)."""
-    return sums
-
-
 class Sums(NamedTuple):
     """A Linear's product as rows rounded to a format take it (`sums_of`): the product `summed` in at least
     fp32, the dtype it multiplies its operands in, the one its sums round to once scaled, and what the
-    layer's own policy makes of them then (`SumsWide.settled`)."""
+    layer's own policy makes of them then (`SumsNarrow.narrowed`)."""
 
     summed: Callable[..., jax.Array]
     multiplied: jnp.dtype
     rounded_to: jnp.dtype
-    settled: Callable[[jax.Array], jax.Array] = _as_rounded
+    settled: Callable[[jax.Array], jax.Array] = as_summed
 
 
 def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtype,
@@ -145,8 +147,9 @@ def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtyp
     wide, narrow = at_least_fp32(dtype), jnp.dtype(jnp.bfloat16)
     if isinstance(product, SumsWide):
         fits = form.startswith("fp8") and fp8_rows_fit_bf16(form)
-        return Sums(product.unrounded(narrow=fits), narrow if asks_bf16(product.asked) else dtype, wide,
-                    product.settled)
+        summed, settled = (product.narrowed() if fits and isinstance(product, SumsNarrow)
+                           else (product.unrounded(), as_summed))
+        return Sums(summed, narrow if asks_bf16(product.asked) else dtype, wide, settled)
     if product not in (None, jax.lax.dot_general, float32_dot_general):
         raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
                          f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")

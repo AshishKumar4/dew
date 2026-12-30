@@ -193,13 +193,28 @@ class _Linears(nn.Module):
                          24, axis=-1, batch_dims=(0,), name=f'{owner}_grouped', **held)(batches)))
 
 
+@dataclasses.dataclass(frozen=True)
+class _Summed:
+    """A product of a caller's own that states no more than `precision.SumsWide` asks."""
+
+    product: Callable
+    asked: None = None
+
+    def __call__(self, *operands, **options):
+        return self.product(*operands, **options)
+
+    def unrounded(self):
+        return self.product
+
+
 @pytest.mark.parametrize('form', ['fp8', 'fp8_128', 'fp8_128_ue8m0'])
 def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     """A bf16 Linear whose release declares its inputs FP8, and one in batches of its own (DeepSeek-V4's
     grouped output projection), Dew's or flax's, with their gradients, on par with each block's fp32 sum of
     the codes' products times its fp32 scale (check 1), as vLLM's FP8 products take it. Two terms that cancel
-    over the codes leave what those leave, where values rounded to bf16 first left 0.09. A layer whose
-    product is a quantizer's class, or a callable that states no sums to scale, is refused."""
+    over the codes leave what those leave, where values rounded to bf16 first left 0.09. A layer's own
+    product that states its sums (`SumsWide`) scales those, and one that is a quantizer's class, or a
+    callable that states none, is refused."""
     record = InputQuantization(sites=tuple((f'{owner}_{layer}', 'fp8_rows') for owner in ('dew', 'flax')
                                            for layer in ('grouped', 'plain')), rows=form)
 
@@ -220,6 +235,11 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
 
     assert_as_exact(jax.jit(with_gradients(dew)), jax.jit(with_gradients(stated)), draw,
                     f'a Linear of {form} rows', seeds=16)
+    operands, sums = draw(0)[:3], fp32_result_dot_general()
+    for one, other in zip(dew(*operands, owned=('dot_general', _Summed(sums))),
+                          dew(*operands, owned=('dot_general', sums)), strict=True):
+        assert one.dtype == jnp.float32
+        np.testing.assert_array_equal(one, other)
     for owned in (('dot_general_cls', lambda: jax.lax.dot_general),
                   ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
         with pytest.raises(ValueError):
