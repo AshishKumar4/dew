@@ -272,7 +272,8 @@ def _pulled_back(attended):
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents",
-                                  "runs a tensor axis splits by rows"])
+                                  "runs a tensor axis splits by rows", "causal runs beside cross documents",
+                                  "windowed runs beside cross documents"])
 def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read):
     """An xla attention call whose queries' and keys' positions an Explicit mesh splits over a tensor axis of
     two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
@@ -281,7 +282,10 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     gathered whole beside the queries each device keeps: a call's documents as `segment_ids` beside the keys'
     own `key_segment_ids` are its cross documents too, paired before either is placed (here the keys' given
     whole, so a gather of documents is the queries'); and runs given split by their rows over that tensor
-    axis come to their queries' split, the axis off their rows, never on two dimensions. It computes what the
+    axis come to their queries' split, the axis off their rows, never on two dimensions. A causal or windowed
+    cross call of no slots places each query among its document's keys by its rank among the document's
+    queries (`documents.aligned_places`), which reads every query's document of its row: those come whole for
+    the ranks alone, laid back on the queries each device keeps, its runs never gathered. It computes what the
     call off any mesh does, forward and back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -301,11 +305,14 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     words = jnp.asarray(np.broadcast_to(bits.T.astype(np.uint32).view(np.int32), (2, 2, 64)))
     packed = read.startswith("packed")
 
+    ranked = read.startswith(("causal", "windowed"))
+
     def attended(query, key, value, documents, keyed, runs, slots):
         return attention.scaled_dot_product_attention(
             query, key, value, segment_ids=documents, key_segment_ids=None if packed else keyed,
-            key_runs=attention_masks.KeyBits(runs) if packed else runs, query_slots=None if packed else slots,
-            implementation="xla")
+            key_runs=attention_masks.KeyBits(runs) if packed else runs,
+            query_slots=None if packed or ranked else slots, causal=ranked,
+            sliding_window=8 if read.startswith("windowed") else None, implementation="xla")
 
     pulled = _pulled_back(attended)
 
@@ -319,9 +326,9 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
         split = NamedSharding(mesh, PartitionSpec(None, positions))
         held = (*(jax.device_put(each, split) for each in (query, key, value, documents)),
                 jax.device_put(documents, NamedSharding(mesh, PartitionSpec())))
-        laid = {"runs beside cross documents": split, "runs a tensor axis splits by rows": NamedSharding(
-            mesh, PartitionSpec("tensor")), "packed bits beside its own documents": NamedSharding(
-            mesh, PartitionSpec(None, None, positions))}[read]
+        laid = {"runs a tensor axis splits by rows": NamedSharding(mesh, PartitionSpec("tensor")),
+                "packed bits beside its own documents": NamedSharding(
+                    mesh, PartitionSpec(None, None, positions))}.get(read, split)
         held = (*held, jax.device_put(read_runs, laid), jax.device_put(slots, split))
         step = jax.jit(pulled)
         found = step(*held)
@@ -331,28 +338,37 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     assert found[0].sharding.spec[1] == "tensor", found[0].sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]
-    queries_own = {words.shape} if packed else {runs.shape, documents.shape}
+    queries_own = {words.shape} if packed else {runs.shape} if ranked else {runs.shape, documents.shape}
     assert not queries_own & set(gathered), gathered
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_group_table_split_along_data_beside_slots_every_row_shares_is_read_on_its_own_rows():
-    """An xla attention call on an Explicit mesh of a data axis of two and a tensor axis of two beside a
-    sequence axis of one, its rows split along data and its positions along tensor: its block groups `[B, K]`
-    with the rows, and the query slots every row shares `[1, Q]` with the queries. Each device reads its own
-    rows' groups at its own queries' slots (`attention_masks._per_query`: the rows as the groups lie, the
-    queries as the slots do), never the group table gathered across data, and the call computes what it
-    does off any mesh, forward and back."""
+@pytest.mark.parametrize("layout", ["groups along data, slots every row's",
+                                    "groups along data and tensor, slots every row's",
+                                    "groups along tensor, slots each row's along data"])
+def test_a_group_table_beside_slots_is_read_on_each_devices_own_rows_and_queries(layout):
+    """An xla attention call of 32 queries over 64 keys on an Explicit mesh of a data axis of two and a tensor
+    axis of two beside a sequence axis of one, its rows split along data and its positions along tensor, its
+    block groups `[B, K]` and query slots (each query's own key, `[1, Q]` every row's or `[B, Q]` each row's)
+    given split otherwise (along data, along data and tensor, along tensor; the slots on the queries or
+    along data). Every id is placed as the queries lie (`attention_parallel._id_placed`) and the call's
+    bounds at one placement of its rows and queries (`attention_masks._query_plan`), so each device reads
+    its own rows' groups at its own queries' slots (`_per_query`) and its own rows' and queries' mask and
+    reads (`_on_shards`): never the group table gathered across data, nor any query-side array gathered
+    across tensor. It computes what the call off any mesh does, forward and back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.telemetry import hlo
 
-    rng = np.random.default_rng(21368)
-    query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.float32) for _ in range(3))
+    rng = np.random.default_rng(21383)
+    query = jnp.asarray(rng.normal(size=(4, 32, 2, 16)), jnp.float32)
+    key, value = (jnp.asarray(rng.normal(size=(4, 64, 2, 16)), jnp.float32) for _ in range(2))
     run = np.arange(64) // 8
-    # Each row's blocks of eight, the odd ones in one row and the even ones in the other.
-    groups = jnp.asarray(np.stack([np.where(run % 2 == parity, run, -1) for parity in (1, 0)]), jnp.int32)
-    slots = jnp.arange(64, dtype=jnp.int32)[None]
+    # Each row's blocks of eight, the odd ones in alternate rows and the even ones in the others.
+    groups = jnp.asarray(np.stack([np.where(run % 2 == row % 2, run, -1) for row in range(4)]), jnp.int32)
+    slots = 32 + jnp.arange(32, dtype=jnp.int32)[None]
+    if layout.endswith("each row's along data"):
+        slots = jnp.broadcast_to(slots, (4, 32))
 
     def attended(query, key, value, groups, slots):
         return attention.scaled_dot_product_attention(query, key, value, causal=True, block_groups=groups,
@@ -364,18 +380,28 @@ def test_a_group_table_split_along_data_beside_slots_every_row_shares_is_read_on
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 1, 2), ("data", "sequence", "tensor"),
                 axis_types=(AxisType.Explicit,) * 3)
     positions = ("sequence", "tensor")
+    grouped, slotted = {
+        "groups along data, slots every row's": (PartitionSpec("data", positions),
+                                                 PartitionSpec(None, positions)),
+        "groups along data and tensor, slots every row's": (PartitionSpec(("data", "tensor")),
+                                                            PartitionSpec(None, positions)),
+        "groups along tensor, slots each row's along data": (PartitionSpec("tensor"), PartitionSpec("data")),
+    }[layout]
     with jax.set_mesh(mesh):
         laid = NamedSharding(mesh, PartitionSpec("data", positions))
-        held = (*(jax.device_put(each, laid) for each in (query, key, value, groups)),
-                jax.device_put(slots, NamedSharding(mesh, PartitionSpec(None, positions))))
+        held = (*(jax.device_put(each, laid) for each in (query, key, value)),
+                jax.device_put(groups, NamedSharding(mesh, grouped)),
+                jax.device_put(slots, NamedSharding(mesh, slotted)))
         step = jax.jit(pulled)
         found = step(*held)
         (module,) = hlo.compiled_modules(step.lower(*held).compile())
     for got, expected in zip(found, alone, strict=True):
-        assert_rows_near(got, expected, "groups along data beside slots every row shares", scaled=2e-6)
+        assert_rows_near(got, expected, layout, scaled=2e-6)
+    assert tuple(found[0].sharding.spec)[:2] == ("data", "tensor"), found[0].sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]
-    assert groups.shape not in gathered, gathered
+    # A query-side array gathered across tensor holds every one of the 32 queries beside its rows.
+    assert groups.shape not in gathered and not [shape for shape in gathered if shape[1:2] == (32,)], gathered
 
 
 @pytest.mark.mesh(devices=4)
