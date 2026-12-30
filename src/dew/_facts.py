@@ -90,7 +90,7 @@ def _stated_deps() -> tuple[type, type, type]:
 
 
 def _plain(members: tuple) -> bool:
-    return all(type(member) in _PLAIN for member in members)
+    return all(map(_PLAIN.__contains__, map(type, members)))
 
 
 _LAST_STATED_RULES: tuple[tuple, tuple] | None = None
@@ -106,8 +106,11 @@ def _is_plain_rules(rules) -> bool:
         axis = pair[1]
         if axis is None or type(axis) is str:
             continue
-        if type(axis) is not tuple or not all(type(axis_name) is str for axis_name in axis):
+        if type(axis) is not tuple:
             return False
+        for axis_name in axis:
+            if type(axis_name) is not str:
+                return False
     return True
 
 
@@ -245,7 +248,7 @@ def _reaching(scope: Scope | None) -> tuple[_Open, ...]:
     if scope is None or not recordings:
         return recordings
     now = scope()
-    return tuple(each for each in recordings if scope in each.opened and each.opened[scope] == now)
+    return tuple(filter(lambda each: scope in each.opened and each.opened[scope] == now, recordings))
 
 
 def _key(name: str, question: tuple, named: Mapping) -> tuple:
@@ -259,7 +262,13 @@ def _placed(held: Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]],
     """`held`, facts a recording read, as a recording opened as `opened` holds them: each fact whose question
     a recording holds as it was placed (`_LOCATED`) placed for this one, asked again as it places it;
     `held` itself where it holds none such."""
-    if not any(isinstance(key, tuple) and key[0] in _LOCATED for key in held):
+    has_located = False
+    if _LOCATED:
+        for key in held:
+            if isinstance(key, tuple) and isinstance(key[0], str) and key[0] in _LOCATED:
+                has_located = True
+                break
+    if not has_located:
         return held
     placed = {}
     for key, answered in held.items():
@@ -294,10 +303,14 @@ def is_recording() -> bool:
     return bool(_RECORDINGS.get())
 
 
+def _matches(entry: tuple[Callable[[], Hashable], Hashable]) -> bool:
+    return entry[0]() == entry[1]
+
+
 def still(reads: Facts) -> bool:
     """Whether each fact of `reads` (a `recording`'s) answers now as it did when it was read."""
     held = copied(reads)
-    return UNREUSED not in held and all(asked() == answer for asked, answer in held.values())
+    return UNREUSED not in held and all(map(_matches, held.values()))
 
 
 def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | None:
@@ -312,7 +325,8 @@ def still_or_answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]] | No
         if current != answer:
             out: list[tuple[Hashable, Hashable]] = [(q, a) for q, (_, a) in entries[:index]]
             out.append((question, current))
-            out.extend((q, fn()) for q, (fn, _) in entries[index + 1:])
+            for q, (fn, _) in entries[index + 1:]:
+                out.append((q, fn()))
             return frozenset(out)
     return None
 
@@ -347,8 +361,16 @@ def replay(reads: Facts) -> None:
     frozen = copied(reads)
     if not frozen:
         return
-    if not _SCOPED or not any(isinstance(k, tuple) and isinstance(k[0], str) and k[0] in _SCOPED
-                              for k in frozen):
+    # Avoid generator expressions (`any(...)`) here: short-circuiting closes the generator under GC, and an
+    # interrupt landing inside `gen.close()` is swallowed as an unraisable exception on Python 3.14.
+    special = False
+    if _SCOPED or _LOCATED:
+        for key in frozen:
+            if isinstance(key, tuple) and isinstance(key[0], str) and (
+                    key[0] in _SCOPED or key[0] in _LOCATED):
+                special = True
+                break
+    if not special:
         with interrupts_held(), _LOCK:
             for open_rec in recordings:
                 open_rec.reads.update(frozen)
