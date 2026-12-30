@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.mesh import mesh_axes
+from dew.mesh import explicit_placement, mesh_axes
 
 from .documents import CrossDocuments, aligned_places, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
@@ -341,10 +341,13 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
 
 
 def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
-    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries."""
+    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries: laid as `at` is, each query's
+    entry read where its index lies (a whole-sequence call's queries split beside its keys' order whole),
+    which a gather of indices split past its rows states no placement of unasked."""
     if order.shape[1] == 0:
         return jnp.full(at.shape, fill, jnp.int32)
-    return jnp.take_along_axis(order, jnp.clip(at, 0, order.shape[1] - 1), axis=1)
+    rows = jnp.arange(order.shape[0])[:, None]
+    return order.at[rows, at].get(mode="clip", out_sharding=explicit_placement(jax.typeof(at)))
 
 
 def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
