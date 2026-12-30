@@ -224,7 +224,7 @@ ONE_DTYPE = _one_dtype()
 
 def _value_width(kind: str = 'capability') -> _Need:
     """A fused kernel's need of values no wider than the query (`attention._fused_attention`, which pads a
-    narrower value out to the query's one head width, `widen_value_heads`): a wider value would have its
+    narrower value out to the query's one head width, `one_head_width`): a wider value would have its
     logits scaled by the padded width. A call of wider values takes a route keeping them (Rime's launch
     where its planner takes them, `BLOCKWISE`, the reference)."""
     return _Need('value_width', lambda case: case.value_dim <= case.head_dim,

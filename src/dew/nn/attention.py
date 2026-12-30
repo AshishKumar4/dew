@@ -273,32 +273,13 @@ def dense_bias(bias, keys: int | None = None):
     return bias.dense() if isinstance(bias, SeparableBias) else bias
 
 
-def widen_value_heads(query, value):
-    """Zero-pad `value`'s head axis out to the query's width.
-
-    `jax.nn.dot_product_attention` refuses a value narrower than the key, which
-    is DeepSeek's latent attention (`v_head_dim` 128 against a 192-wide query in
-    every released V2/V3 config). Each value column is its own sum, so a zero
-    column gives a zero output column the caller crops; transformers 5.16.1 pads
-    FlashAttention the same way (integrations/flash_attention.py:63). A wider
-    value raises: padding the query and key would move the kernel's 1/sqrt(d)
-    off the query's width.
-    """
-    width, v_width = query.shape[-1], value.shape[-1]
-    if v_width > width:
-        raise ValueError(
-            "fused attention runs one head width for the keys and the values, "
-            f"and a value head of {v_width} is wider than the query head of "
-            f"{width}: the kernel would scale the logits by the padded width. "
-            "Use the reference implementation (dew.kernels.use(attention='reference')).")
-    return jnp.pad(value, ((0, 0),) * (value.ndim - 1) + ((0, width - v_width),))
-
-
 def one_head_width(query, key, value) -> tuple[jax.Array, jax.Array, jax.Array, float]:
     """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the
     value's, and the logits' scale at the query's own width: a zero query and key column adds nothing to a
-    logit and a zero value column gives a zero output column the caller crops, so a kernel taking an
-    explicit scale (jax's cuDNN attention) computes the call of any widths at the one it runs."""
+    logit and a zero value column gives a zero output column the caller crops (DeepSeek's latent attention,
+    values of 128 beside queries of 192; transformers pads FlashAttention alike), so a kernel taking an
+    explicit scale (jax's cuDNN attention) computes the call of any widths at the one it runs, and one of
+    none a call of values no wider than its queries (`attention_kernels.VALUE_WIDTH`)."""
     width = max(query.shape[-1], value.shape[-1])
 
     def padded(x):
@@ -1360,7 +1341,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     `implementation` names the kernel (`AttentionImpl`, dispatched by `attention_kernel`, whose
     `route` and `deciding` these are); the parameter tree never depends on it. Keys and
     values may carry fewer heads (grouped-query attention) and the value a narrower head width
-    (DeepSeek's latent attention, `widen_value_heads`), so kernel selection reads the query alone.
+    (DeepSeek's latent attention, `one_head_width`), so kernel selection reads the query alone.
 
     `causal` restricts query i to keys 0..i, top-left aligned like jax's
     is_causal, and `sliding_window=w` to the w most recent of those, or
@@ -1692,7 +1673,7 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     # cuDNN takes the call at one head width and the query's own scale (`cudnn_attention`); a kernel of no
     # explicit scale its values no wider than its query (`attention_kernels.VALUE_WIDTH`), padded out.
     if v_head_dim != query.shape[-1] and implementation not in ('rime', 'cudnn'):
-        value = widen_value_heads(query, value)
+        query, key, value, _ = one_head_width(query, key, value)
 
     if implementation == 'cudnn':
         out = cudnn_attention(query, key, value, bias, mask, causal, sliding_window, key_value_seq_lengths,
