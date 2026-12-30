@@ -276,7 +276,7 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
             kept = valid[:, :, None]
             return chunk_gated_delta_rule(query, key, value, jnp.where(kept, gate, 0.0),
                                           jnp.where(kept, beta, 0.0), state, starts=starts,
-                                          max_segments=bound, write_bound=1.0, **table)
+                                          max_segments=bound, **table)
     elif layer == "Mamba-1":
         from functools import partial
 

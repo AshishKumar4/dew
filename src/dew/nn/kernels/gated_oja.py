@@ -22,8 +22,8 @@ def chunk_gated_oja_rule(query, key, value, gv, beta, state=None, starts=None, *
 
     The chunked op's own (`chunk` under `recurrence.Hooks.erase` 'values', row 9028): on the transposed
     memory `h^T` the delta rule of keys `v`, values `beta k` and a decay a key dimension `gv`, read along its
-    values, the chunk forms the delta rule's token update derives (`_delta_forms`' `values_read`), walked as
-    its portable math walks them, their derivative the token update replayed a chunk at a time."""
+    values, the delta rule's chunk forms read along their values (`recurrence_forms.Transition.values_read`),
+    walked as its portable math walks them, their derivative the token update replayed a chunk at a time."""
     width = key.shape[-1]
     hooks = recurrence.Hooks(decay='vector', erase='values', scale=width ** -0.5 if scale is None else scale)
     return chunk(hooks, Chunk(query, key, value, log_decay=gv, beta=beta, state=state, starts=starts),

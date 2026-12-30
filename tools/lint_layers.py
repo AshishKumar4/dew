@@ -47,11 +47,6 @@ LAYERS: Mapping[str, Contract] = {
     "telemetry imports nothing above the network layer": Contract(
         ("dew.telemetry",), (), tuple(name for name in FEATURES if name not in ("dew.nn", "dew.telemetry")),
         closure=True),
-    # The algebra derives and prices the network layer's programs and binds its operations, so the two are
-    # one layer, nothing above which either reaches (rows 5988, 5989).
-    "the algebra imports nothing above the network layer": Contract(
-        ("dew.algebra",), (), tuple(name for name in FEATURES if name not in ("dew.nn", "dew.telemetry")),
-        closure=True),
     "the network layer imports no trainer": Contract(("dew.nn",), (), ("dew.training",), closure=True),
     "kernels import nothing above the network layer": Contract(
         ("dew.nn.kernels",), (), tuple(name for name in FEATURES if name not in ("dew.nn", "dew.telemetry"))),
@@ -81,12 +76,12 @@ LAYERS: Mapping[str, Contract] = {
     # the data that read them. Each holds its own imports: `import dew` runs the package's device setup,
     # whose functions read the kernels' targets, so no module of the package has a closure without dew.nn.
     "the batch contract imports no feature package": Contract(
-        ("dew.batch",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
+        ("dew.batch",), (), (*FEATURES, "dew.distributed")),
     "the mesh imports no feature package": Contract(
-        ("dew.mesh",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
+        ("dew.mesh",), (), (*FEATURES, "dew.distributed")),
     # Process-group teardown is stdlib-only base infrastructure shared across kernels, distributed, and RL.
     "process cleanup imports no feature package": Contract(
-        ("dew._cleanup",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
+        ("dew._cleanup",), (), (*FEATURES, "dew.distributed")),
     "pool agreement imports no network or data module": Contract(
         ("dew._coordination",), (), ("dew.nn", "dew.data")),
 }

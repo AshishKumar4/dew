@@ -37,7 +37,6 @@ from dew.nn.kernels.options import compiler_options
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
-from dew.telemetry.derivations import Recorded, recording
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.room import placeable, placed_beside
 from dew.training import keeping
@@ -97,7 +96,6 @@ from dew.training.memory import (
     remat_stated,
     remat_topmost,
     remat_topped,
-    rewrite_record,
     step_fits_admitted,
     unlimited,
 )
@@ -775,7 +773,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
     """The keys of the executables it put among `executables`: each a plan may step on, until the search
     settles and drops every one but its plan's (`released_unplanned`)."""
-    initial: tuple[ProbeCosts, Recorded] | None = None
+    initial: ProbeCosts | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
     idle: tuple[Sequence[int], int] | None = None
     """The walk's splits and its start's index while its first ask compiles (`beside_start`)."""
@@ -786,8 +784,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused
-    (`refusals.refused_launches`) and each region the algebra rewrote (`records.rewrites`), none the registry
-    held before it searched."""
+    (`refusals.refused_launches`), none the registry held before it searched."""
 
     def __post_init__(self):
         if self.remat == "full":
@@ -843,8 +840,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
         refused: list[JSON] = [refusal_record(*refusal) for refusal in refusals.refused_launches()
                                if refusal not in held]
-        rewrites: list[JSON] = [rewrite_record(made) for made in recorded.rewritten]
-        self.kernels.update(spills=spills, refused=refused, rewrites=rewrites)
+        self.kernels.update(spills=spills, refused=refused)
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
             refusal = PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
@@ -1158,9 +1154,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     _log.info("split %d cannot hold even the queued inputs", split)
                     return False
         owed, idle, self.idle = self.beside.owed(key), self.idle, None
-        ledger, recorded = self.initial or owed or (ProbeCosts(), Recorded())
+        ledger = self.initial or owed or ProbeCosts()
         self.initial = None
-        with recording(recorded), ledger.measuring():
+        with ledger.measuring():
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
@@ -1176,7 +1172,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         refused_by = (None if probe.fits or (failure is None and judged is not None)
                       else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
         work: dict[str, JSON] = {
-            "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
             "cache_hits": ledger.hits, "cache_misses": ledger.misses, "backend": ledger.backend()}
         probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed)
         self.lowered[key] = candidate
@@ -1328,10 +1323,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return None
         split = candidates[0]
         ledger = ProbeCosts()
-        with recording(Recorded()) as algebra, ledger.measuring():
+        with ledger.measuring():
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
-        self.initial = ledger, algebra
+        self.initial = ledger
         limits = [device_memory(device).get("bytes_limit") for device in devices]
         named = ({} if candidate.traced is None or None in limits else
                  keeping.named_saves(candidate.traced, candidate.share))
@@ -1583,14 +1578,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         read_terms = [each for each in terms if each is not None]
         return Floor(*(max(each[at] for each in read_terms) for at in range(len(Floor._fields))))
 
-    def lowered_here(self, split: int) -> tuple[ProbeCosts, Recorded] | None:
+    def lowered_here(self, split: int) -> ProbeCosts | None:
         """The step here lowered at `split` microbatches once (`lowered`), its commit and prepare with it, and
-        what that took and recorded; where lowered before, what one beside a compile owes (`Beside.owed`)."""
+        what that took; where lowered before, what one beside a compile owes (`Beside.owed`)."""
         key = (split, self.rung())
         if key in self.lowered or key in self.beside.held:
             return self.beside.owed(key)
-        measured = ProbeCosts(), Recorded()
-        with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
+        measured = ProbeCosts()
+        with measured.measuring(), handed(self.ahead):
             lowered = self.lowering(split)
             if lowered.commit is not None:
                 commit = lowered.commit()
@@ -1613,7 +1608,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 self.lowered.pop(key, None)
             return
         if (measured := self.beside.held[key].result()) is not None:
-            self.kernels["lowered_beside"] = {"split": split, "seconds": dict(measured[0].elapsed)}
+            self.kernels["lowered_beside"] = {"split": split, "seconds": dict(measured.elapsed)}
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches, may update faster than

@@ -34,9 +34,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.algebra import scan
 from dew.nn.derivatives import Realization, Statement, bind, straight_through
 from dew.nn.kernels import generation, recurrence, selection
+from dew.nn.kernels.decays import scaled_exp, span_decays, spread, vanished
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import at_least_fp32
 from dew.nn.residuals import Residual, recomputed_levels
@@ -131,7 +131,7 @@ def _levels_above(query, key, value, g, weights, *, within):
     (`b_l * b_q`), the read decayed within its chunk after its product, the products the tensor cores' over
     fp32 sums, the scale the caller's at the output (`SCALE`); a row padded to whole top-level blocks with
     tokens no output keeps. Each chunk's decays are its own sums (`_half_decays`), applied as a
-    decay a value takes alone (`scan.scaled_exp`), a value through a vanished one zero and a read through
+    decay a value takes alone (`decays.scaled_exp`), a value through a vanished one zero and a read through
     one selected out. A level-8 write of `2^-60` under a key of `2^100`, decayed by `e^-80` across the next
     chunk, is kept as fla keeps it, where its whole decay on the value before its key rounded to zero."""
     length, groups, heads, columns = query.shape[1], query.shape[2], *value.shape[2:]
@@ -321,14 +321,14 @@ def _held_memory(memory, poisoned, before, emptied, prefix_spent, dtype):
     was NaN across a reset), the read's NaN set once after them. An overflowed memory
     alone (an infinity, or a NaN its products form from finite operands) is zeroed where its decay keeps no
     finite fp32 value (`prefix_spent`, `_dropped`), and an `emptied` chunk's (every read of it discarded); a
-    finite one decays as it is (`scan.scaled_exp`, its decay's derivative the cotangent times its decayed
+    finite one decays as it is (`decays.scaled_exp`, its decay's derivative the cotangent times its decayed
     value, as the plain formula's): four live decays of -80 took an overflowed read of 2^70 by 2^70 to
     NaN."""
     left = memory[:, :, 0::2, None]
     rows_nan = poisoned[0][:, :, 0::2, None]
     held_nan = (rows_nan | jnp.isnan(before)[..., None]) & ~emptied[..., 0]
     spent = emptied | held_nan[..., None] | (~jnp.isfinite(left) & prefix_spent[..., None, None])
-    held = scan.scaled_exp(jnp.where(spent, 0.0, left), jnp.where(spent, 0.0, before[..., None, None]))
+    held = scaled_exp(jnp.where(spent, 0.0, left), jnp.where(spent, 0.0, before[..., None, None]))
     return jnp.where(spent, 0.0, held).astype(dtype), held_nan
 
 
@@ -339,7 +339,7 @@ def _read_decayed(read, local, local_spent, reset, keyed, read_nan):
     times its emptied memory was NaN."""
     discarded = (reset[..., None] | keyed[..., None, None] | read_nan
                  | (local_spent[..., None] & ~jnp.isfinite(read)))
-    decayed = scan.scaled_exp(jnp.where(discarded, 0.0, read), jnp.where(discarded, 0.0, local[..., None]))
+    decayed = scaled_exp(jnp.where(discarded, 0.0, read), jnp.where(discarded, 0.0, local[..., None]))
     kept_nan = (((keyed[..., None, None] & ~(local_spent[..., None] & ~read_nan)) | read_nan)
                 & ~reset[..., None])
     return jnp.where(kept_nan, jnp.nan, jnp.where(discarded, 0.0, decayed))
@@ -362,9 +362,9 @@ def _chunk_memories(values, keys, to_end, past):
     for every value head). A non-finite memory or read the products form from finite operands (an overflowed
     write's `inf - inf`, a zero reader times an overflowed memory) is zeroed where its decay keeps no finite
     value, as an overflowed one is (`_dropped`), and a NaN input's kept through live spans, as the chunked
-    reference keeps it (`scan.spread`'s `_kept`). A live infinite key's head reads NaN where its prefix keeps
-    a finite value, and zero past a spent one as an overflow's, where main's product read a signed infinity:
-    an already non-finite input's output is outside the contract's envelope
+    reference keeps it (`decays.spread`'s `_kept`). A live infinite key's head reads NaN where its prefix
+    keeps a finite value, and zero past a spent one as an overflow's, where main's product read a signed
+    infinity: an already non-finite input's output is outside the contract's envelope
     (`tests/contract_support.assert_contract`; row 13991), so no value head's keys are formed apart for it."""
     wide = values.astype(to_end.dtype)
     live = ~past
@@ -374,7 +374,7 @@ def _chunk_memories(values, keys, to_end, past):
     # A live non-finite value or decay a NaN input's: its rows' NaN-ness carried apart and its numbers zero
     # in the product and the decay (a pullback's zero cotangent through a reset times it was NaN).
     unwritten = past[..., None] | ~jnp.isfinite(wide) | ~jnp.isfinite(to_end)[..., None]
-    written = jnp.where(unwritten, 0.0, scan.scaled_exp(jnp.where(unwritten, 0.0, wide),
+    written = jnp.where(unwritten, 0.0, scaled_exp(jnp.where(unwritten, 0.0, wide),
                                                        jnp.where(unwritten, 0.0, to_end[..., None])))
     written = written.astype(values.dtype)
     shared = jnp.where(jnp.isfinite(keys), keys, 0.0)
@@ -396,7 +396,7 @@ def _joined(memory, poisoned, across):
     across_spent = _dropped(across)
     # A NaN input's rows zero in the decay's product, their NaN-ness carried apart (`rows`).
     gone = jnp.isneginf(across) | left_nan | (~jnp.isfinite(memory[:, :, 0::2]) & across_spent)
-    joined = scan.scaled_exp(jnp.where(gone, 0.0, memory[:, :, 0::2]), jnp.where(gone, 0.0, across))
+    joined = scaled_exp(jnp.where(gone, 0.0, memory[:, :, 0::2]), jnp.where(gone, 0.0, across))
     kept, decayed_nan = ~jnp.isneginf(across[..., 0]), jnp.isnan(across[..., 0])
     rows = ((rows[:, :, 0::2] | decayed_nan) & kept) | rows[:, :, 1::2]
     nan_keyed = (nan_keyed[:, :, 0::2] & kept[..., 0]) | nan_keyed[:, :, 1::2]
@@ -407,21 +407,21 @@ def _joined(memory, poisoned, across):
 
 def _dropped(exponent):
     """Where a decay `exponent` (natural units, at most 0) keeps no finite fp32 value, the largest decayed by
-    it zero (`scan.scaled_exp`), -inf (a vanished token) among them: an overflowed read, reader
+    it zero (`decays.scaled_exp`), -inf (a vanished token) among them: an overflowed read, reader
     or memory through it (an infinity, or a NaN its products form from finite operands) is zero, as every
     finite one's value is, where its product with the zero decay was NaN; a finite one decays as it is, and
     a NaN input's stays NaN."""
     largest = jnp.full(exponent.shape, jnp.finfo(jnp.float32).max, jnp.float32)
-    return jax.lax.stop_gradient(scan.scaled_exp(largest, exponent)) == 0
+    return jax.lax.stop_gradient(scaled_exp(largest, exponent)) == 0
 
 
 def _half_decays(exponents, *, to_end: bool):
     """Each token's decay exponent within its half `exponents` `[B, blocks, half, H]` (natural units) and
-    whether its span reaches a vanished token (`scan.vanished`): from the half's first token through it, or
+    whether its span reaches a vanished token (`decays.vanished`): from the half's first token through it, or
     with `to_end` from after it through the half's last; fp32's plain sum of the half's live exponents, fla's
     chunked cumsum's (the fast forms', which alone take this arithmetic, `_fla_levels`), so no span's sum
     holds a vanished token's (a -2**70 rounds a later -1 away)."""
-    live, cut = scan.vanished(exponents)
+    live, cut = vanished(exponents)
     if to_end:
         summed = jnp.flip(jnp.cumsum(jnp.flip(live, 2), axis=2), 2)
         # From after each token: the next token's suffix, the last's empty.
@@ -464,7 +464,7 @@ def _rounded(name: str, left, right):
     """A within block's products as fla's chunked form issues them (fla/ops/log_linear_attn/chunk.py at
     413ad2c): the scores from the 16-bit queries and keys, the decayed weighted scores rounded to the 16-bit
     dtype before they apply to the values (fla's `b_s`, rounded once where fla rounds the decayed scores, then
-    their product with the level weights), each product's sums fp32 (`scan.spread`'s `issue`)."""
+    their product with the level weights), each product's sums fp32 (`decays.spread`'s `issue`)."""
     if name == "apply":
         left = left.astype(right.dtype)
     return jnp.dot(left, right, preferred_element_type=jnp.float32)
@@ -473,11 +473,11 @@ def _rounded(name: str, left, right):
 def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, packed: bool, issue=None):
     """The pairs within each `WITHIN`-aligned block of a document's `positions` `[B, T]`, levels zero to
     `log2 WITHIN`: each token laid at its block's slot (a row's blocks in order, at most `ceil(T / WITHIN)`
-    and its `documents` more), each block's reads the derived scan's (`scan.spread`, its decays
-    `scan.between`), each pair's read times its query's weight of the pair's level, its output read back at
-    each token's slot; where no document is `packed` the row's tokens are its slots, its blocks the row padded
-    to whole blocks (no scatter or gather of every operand and the output, each a pass over the row of its
-    own). `issue` the blocks' products (`scan.spread`'s; the portable math's where None)."""
+    and its `documents` more), each block's reads the chunk forms' (`decays.spread`, its decays
+    `decays.span_decays`), each pair's read times its query's weight of the pair's level, its output read
+    back at each token's slot; where no document is `packed` the row's tokens are its slots, its blocks the
+    row padded to whole blocks (no scatter or gather of every operand and the output, each a pass over the
+    row of its own). `issue` the blocks' products (`decays.spread`'s; the portable math's where None)."""
     rows, length, groups, _ = q.shape
     heads = v.shape[2]
     if packed:
@@ -520,7 +520,7 @@ def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, pac
     # pair's weight its query's at its level (`_level_pairs`).
     def head(query, key, value, decay, weight):
         pairs = _level_pairs(weight, weight.shape[-1])
-        return scan.spread(query, key, value, scan.between(decay[:, None]), weights=pairs, issue=issue)
+        return spread(query, key, value, span_decays(decay[:, None]), weights=pairs, issue=issue)
 
     # A key head's value heads, its queries and keys unmapped among them, so their scores are formed once a
     # key head (each value head repeating them formed log-linear-mamba2's 64 a block, an fp32 product each);
