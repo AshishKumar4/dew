@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A gated MLP or a mixture whose activation is a `Situ` (Kimi K3's, Inkling 2's) runs its gate and up products
+  and its activation in one launch wherever the cost model prices that below the three apart, as SwiGLU's and
+  GeGLU's do, and in an FP8 recipe's one chain. It ran them apart everywhere.
 - A release that declares its inputs quantized as the model runs computes so on every device: FP8 with dynamic
   activations (DeepSeek V3's, Qwen3's and MiniMax M2's), compressed-tensors' dynamic FP8 a token, and NVFP4
   and MXFP8 expert banks (Inkling 2's). Each Linear and expert whose weight it stores quantized rounds its

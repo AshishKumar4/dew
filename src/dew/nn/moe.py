@@ -52,7 +52,6 @@ from dew.nn.sharding import launched_whole
 
 from .activations import (
     GatedActivation,
-    Situ,
     gated_hook,
     gated_product,
     logistic,
@@ -954,8 +953,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     if paired is not None and bank_shares(gate, EXPERT_AXES['gate_proj']) is not None:
         paired = None
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
-    hook = (None if isinstance(activation, Situ) or separate_activation(activation)
-            else gated_hook(activation, limit))
+    hook = None if separate_activation(activation) else gated_hook(activation, limit)
     gate_stack = gate.stack if isinstance(gate, Layered) else gate
     packed = isinstance(gate_stack, _PACKED_EXPERTS)
     with _named(implementation):
@@ -971,14 +969,14 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
                                  None if isinstance(down_stack, _PACKED_EXPERTS) else
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
-            precision, None if isinstance(activation, Situ) else (activation, limit),
+            precision, (activation, limit),
             paired=paired is not None and down_layer is paired[-1],
             down_prologue=not recipe_takes_experts(down_stack),
             whole=whole, group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer,
             prologue=prologue.get('prologue'), adapted=adapted is not None and adapted.adapts(0, 1))
-    # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
-    # `hook` and `unadapted` requirements).
+    # The selector fuses a pair alone, of no activation asked for apart and no adapter's update (its `paired`,
+    # `activation` and `unadapted` requirements).
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):
         if (hook is not None and scales is None and noted is None and adapted is None
                 and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute)) is not None):

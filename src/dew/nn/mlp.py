@@ -262,7 +262,7 @@ class GatedMLP(nn.Module):
         # A packed MLP holds no gate_proj apart (`_fusable`): its projections are read past that.
         # A named gate/up plan owns the two projections. Let side_by_side resolve it before a
         # recipe chain or a fused MLP can absorb both and change how their input gradients sum.
-        if isinstance(activation, str) and self._fusable() and kernel_named(Choice.GATE_UP) is None:
+        if self._fusable() and kernel_named(Choice.GATE_UP) is None:
             projections = self.gate_proj, self.up_proj, self.down_proj
             if self.swiglu_limit is None and not separate_activation(activation):
                 chained = self._chained(x, projections, gated_hook(activation), train, _squares)
@@ -344,9 +344,9 @@ class GatedMLP(nn.Module):
         hidden width (the chain reads its matrices whole), the parameters' creation, or projections not plain
         `Dense` whose kernels they hold, their products owned by no wrapper or interceptor (a LoRA's, a
         served quantized kernel's) and observed by no inspection (`joined.projections_of`), take them apart;
-        so do an activation not named (an ungated MLP's one of `UNGATED`'s, a gated one's its gated
-        product's: the chain calls it on its rows flattened and padded, which only an elementwise function
-        keeping its dtype reads as the projections apart do), projections whose promoted operands are not of
+        so do an ungated MLP's activation not one of `UNGATED`'s (a gated one's is its gated product's: the
+        chain calls it on its rows flattened and padded, which only an elementwise function keeping its dtype
+        reads as the projections apart do), projections whose promoted operands are not of
         one dtype (the chain rounds once, in the rows'), nor float32 or narrower (its quantizing epilogue
         writes no float64), and projections promoting their operands otherwise than flax's `promote_dtype`
         (the chain promotes nothing). Tokens a sequence axis splits chain on each device as they lie
@@ -355,8 +355,8 @@ class GatedMLP(nn.Module):
         fused refused there, the chain run otherwise."""
         if not x.size:
             return None
-        named = isinstance(self.activation, str) and (len(projections_) == 3 or self.activation in UNGATED)
-        if not (named and plain_denses(projections_)
+        elementwise = self._gated() or (isinstance(self.activation, str) and self.activation in UNGATED)
+        if not (elementwise and plain_denses(projections_)
                 and all(projection.promote_dtype is promote_dtype for projection in projections_)):
             return None
         found = projections_of(projections_)
