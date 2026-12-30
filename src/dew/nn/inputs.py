@@ -753,7 +753,9 @@ def _stored_before(metadata: AttentionMetadata | None, batch: int, queries: int)
     valid = coordinates_of(metadata, batch, queries).valid
     # A call that states no validity holds real tokens alone.
     real = jnp.ones((batch, queries), bool) if valid is None else jnp.asarray(valid, bool)
-    return jnp.concatenate([jnp.zeros((batch, 1), jnp.int32), prefix_sum(real, dtype=jnp.int32)], axis=1)
+    # The count before each row's first slot, placed as its tokens are (an Explicit mesh's rows split).
+    counted = prefix_sum(real, dtype=jnp.int32)
+    return jnp.concatenate([jnp.zeros_like(counted[:, :1]), counted], axis=1)
 
 
 def fork_slots(metadata: AttentionMetadata | None, batch: int, queries: int, first) -> jax.Array:

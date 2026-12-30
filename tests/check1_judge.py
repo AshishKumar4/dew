@@ -304,6 +304,6 @@ def judged_from_records(test: str) -> bool:
         except Inconclusive as undecided:
             if verdict.defers_to is None:
                 raise
-            judged_weighed(undecided, label, verdict.defers_to,
+            judged_weighed(undecided, label,
                            functools.partial(_judged_pooled, verdict.defers_to, verdicts[verdict.defers_to]))
     return True
