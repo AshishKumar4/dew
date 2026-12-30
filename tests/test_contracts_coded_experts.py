@@ -72,7 +72,7 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     rows holding a block both of whose codings err alike, to fp32's rounding: the order their errors are
     added in chooses between those."""
     codes, blocks, scales, tied = [], [], [], []
-    with np.errstate(divide="ignore", over="ignore", under="ignore"):
+    with np.errstate(divide="ignore", over="ignore", under="ignore", invalid="ignore"):
         for row in rows.astype(np.float32):
             peak = np.max(np.abs(row))
             tied.append(False)
@@ -89,7 +89,7 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
                     value = np.copysign(E2M1[code], taken)
                     tried.append((np.sum(np.abs(value * scale * outer - block)),
                                   code | (np.signbit(taken).astype(np.int64) << 3), scale))
-                tied[-1] |= bool(np.abs(tried[1][0] - tried[0][0]) <= 1e-5 * tried[0][0])
+                tied[-1] |= bool(np.round(tried[1][0] / tried[0][0], 5) == 1)
                 kept = tried[1] if tried[1][0] < tried[0][0] else tried[0]
                 codes.append(kept[1])
                 blocks.append(kept[2])
