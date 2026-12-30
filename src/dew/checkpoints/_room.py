@@ -146,6 +146,9 @@ def cleared(directory: str) -> None:
     save stores beside them (`FROZEN_STORE`), whatever Orbax's commit protocol there left it as, a temporary
     name, or on a store that renames nothing (a bucket) its own name with no commit marker."""
     root = epath.Path(directory)
+    if not root.exists():
+        # A first local save that found no room to make its directory wrote nothing.
+        return
     store = root / FROZEN_STORE
     # A step is named by its number, a temporary one by its number and Orbax's suffix; no other entry is.
     steps = [entry for entry in root.iterdir() if entry.name.partition(".")[0].isdigit()]
