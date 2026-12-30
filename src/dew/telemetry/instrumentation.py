@@ -1614,7 +1614,7 @@ def counting(compiled: jax.stages.Compiled) -> Produced[StepFlops | None]:
     module walked again at each fit). A run's plan begins its step's as it takes the plan, and what reads the
     count waits for it there (a log's MFU, the plan's record, a package compiled ahead), so the first steps
     run beside it (a 40-layer hybrid MoE's step module: 21 s of its cold start)."""
-    return _count(compiled).flops
+    return _count(compiled)[0].flops
 
 
 def launching(compiled: jax.stages.Compiled) -> Produced[tuple[Launched, ...] | None]:
@@ -1622,108 +1622,128 @@ def launching(compiled: jax.stages.Compiled) -> Produced[tuple[Launched, ...] | 
     (`counting`), begun as that is: the one read of a step's module the count makes serves both, none on the
     thread that compiled it. None where no module states them, which leaves them unread, not none: Rime's
     plan (`hlo.rime_compiled`), or an executable holding no module (`hlo.compiled_modules`)."""
-    return _count(compiled).launches
+    return _count(compiled)[0].launches
 
 
 def traffic(compiled: jax.stages.Compiled) -> Produced[float | None]:
     """The bytes one call of `compiled` moves through its devices' memory, as its compiled module states
-    them (`_module_traffic`: each kernel's operands and results, a loop's body at its trips), read by its
-    FLOP count's own read of its module where asked before that began (`counting`), else by a read of its
-    own: asked by a reprice of the program alone (`dew.training.repricing.compiled_seconds`), so no count
-    of a step no reprice prices reads it. None where no module states them (Rime's plan, an executable
-    holding none) or a loop's trips are unread."""
-    counted = _count(compiled, moved=True).traffic
-    assert counted is not None, "a count asked for its traffic reads it"
-    return counted
+    them (`_module_traffic`: each kernel's operands and results, a loop's body at its trips) or Rime's plan
+    of it (`rime_traffic`), read by its FLOP count's own read of its module where asked before that began
+    (`counting`; ask this first to share it), else by a read of its own: asked by a reprice of the program
+    alone (`dew.training.repricing.compiled_seconds`), so no count of a step no reprice prices reads it.
+    Held apart from the count, each let go of alone where its read fails (`_failed`). None where neither
+    states them (an executable holding no module) or a loop's trips are unread."""
+    moved = _count(compiled, moved=True)[1]
+    assert moved is not None, "a count asked for its traffic reads it"
+    return moved
 
 
 class _Count(NamedTuple):
-    """What one read of a compiled module gives (`_count_into`): its FLOPs, its launches and, where an asker
-    asked for them as the read began (`traffic`), the bytes its kernels move; None where none did."""
+    """What one read of a compiled module gives of its count (`_count_into`): its FLOPs and its launches."""
 
     flops: Produced[StepFlops | None]
     launches: Produced[tuple[Launched, ...] | None]
-    traffic: Produced[float | None] | None
 
 
-def _count(compiled: jax.stages.Compiled, *, moved: bool = False) -> _Count:
-    """`compiled`'s count (`counting`, `launching`), begun at the first ask, on a thread of its own, its
-    traffic with it where `moved` asks it (`traffic`); a count begun without it reads it apart."""
+def _count(compiled: jax.stages.Compiled, *, moved: bool = False
+           ) -> tuple[_Count, Produced[float | None] | None]:
+    """`compiled`'s count (`counting`, `launching`) and, where `moved` asks it or another ask began it, its
+    traffic (`traffic`), each begun at its first ask on a thread of its own, one read of its module serving
+    both where both are begun at once; a traffic asked of a count already begun is read apart."""
     # Held, its count begun, or neither: an interrupt landing between would leave a held count nothing
     # ends, which every later ask waits on.
     with interrupts_held():
         with _COUNTING:
-            counted = _COUNTED.get(compiled)
-            if counted is not None and (not moved or counted.traffic is not None):
-                return counted
+            counted, carried = _COUNTED.get(compiled), _MOVED.get(compiled)
+            if counted is not None and (carried is not None or not moved):
+                return counted, carried
             # Running as its readers take it, so none cancels the count the others wait for.
-            held = _COUNTED[compiled] = (_Count(Produced(), Produced(), Produced() if moved else None)
-                                         if counted is None else counted._replace(traffic=Produced()))
-            ended = tuple(held) if counted is None else (held.traffic,)
-            for each in ended:
-                if each is not None:
-                    each.set_running_or_notify_cancel()
+            held = _COUNTED[compiled] = _Count(Produced(), Produced()) if counted is None else counted
+            owed = carried
+            if moved and carried is None:
+                owed = _MOVED[compiled] = Produced()
+            # What this read makes: the count where none was held, the traffic where none was.
+            reading = (None if counted is not None else held, None if owed is carried else owed)
+            for each in (*(reading[0] or ()), *(() if reading[1] is None else (reading[1],))):
+                each.set_running_or_notify_cancel()
         # In the asker's context, so a count asked within `hlo.modules_held` reads the modules its other
         # readers read; behind the asker as a compile is, which the process's end waits for, as it waits for
         # what the count's end writes (a plan's record of it).
         context = contextvars.copy_context()
 
         def count() -> None:
-            context.run(_count_into, compiled, held, counted is not None)
+            context.run(_count_into, compiled, *reading)
 
         try:
             begun_behind(count, name="dew-step-flops", waiting=_waiting)
         except BaseException as failed:
             # Held already, so an asker beside this one waits on it: failed, not left pending for ever.
-            _failed(compiled, held, failed, counted is not None)
+            _failed(compiled, *reading, failed)
             raise
-    return held
+    return held, owed
 
 
 def _waiting() -> None:
     logging.getLogger(__name__).info("the process's end waits for a step's FLOP count")
 
 
-def _count_into(compiled: jax.stages.Compiled, held: _Count, moved_alone: bool) -> None:
-    """`compiled`'s count (`hlo_flops`), its launches (`launched_calls`) and, where `held` asks them, the
-    bytes its kernels move (`_module_traffic`), from one read of its module, into `held`, or the error that
-    ended it (`_failed`); its traffic alone where `moved_alone`, a count begun before it was asked reading
-    the rest. Rime's plan, of which no module is, its plugin's count (`rime_flops`); an executable holding no
-    module, neither. Launches and traffic no module states are unread (None), which no reader takes for
-    none."""
+def _count_into(compiled: jax.stages.Compiled, held: _Count | None, owed: Produced[float | None] | None
+                ) -> None:
+    """Into `held`, where given, `compiled`'s count (`hlo_flops`) and its launches (`launched_calls`), and
+    into `owed`, where given, the bytes its kernels move (`_module_traffic`), from one read of its module,
+    or the error that ended it (`_failed`). Rime's plan, of which no module is: its plugin's count
+    (`rime_flops`) and its plan's traffic (`rime_traffic`); an executable holding no module, neither.
+    Launches and traffic no module states are unread (None), which no reader takes for none."""
     try:
-        launches: tuple[Launched, ...] | None
+        launches: tuple[Launched, ...] | None = None
+        flops: StepFlops | None = None
         moved: float | None = None
         if hlo.rime_compiled(compiled):
-            flops, launches = rime_flops(compiled), None
-        elif (module := _native_held(compiled)) is None:
-            flops, launches = None, None
-        else:
+            flops = None if held is None else rime_flops(compiled)
+            moved = None if owed is None else rime_traffic(compiled)
+        elif (module := _native_held(compiled)) is not None:
             read = _read(module, described=False)
-            flops, launches = ((None, None) if moved_alone
-                               else (_module_flops(module, *read), tuple(_module_launches(*read))))
-            moved = None if held.traffic is None else _module_traffic(*read)
+            if held is not None:
+                flops, launches = _module_flops(module, *read), tuple(_module_launches(*read))
+            moved = None if owed is None else _module_traffic(*read)
     except BaseException as failed:
-        _failed(compiled, held, failed, moved_alone)
+        _failed(compiled, held, owed, failed)
     else:
-        if not moved_alone:
+        if held is not None:
             held.flops.set_result(flops)
             held.launches.set_result(launches)
-        if held.traffic is not None:
-            held.traffic.set_result(moved)
+        if owed is not None:
+            owed.set_result(moved)
 
 
-def _failed(compiled: jax.stages.Compiled, held: _Count, failed: BaseException, moved_alone: bool) -> None:
-    """`held`, `compiled`'s count, ended by `failed`, and let go of, its traffic alone where its read was
-    that alone's (`moved_alone`): the error's traceback holds `compiled`, which its weak key would then
-    never free, and a later ask counts again. Ended past `_COUNTING`, as its count's are (`_count_into`): a
-    future runs its readers' callbacks as it ends, and one asking for a count takes `_COUNTING` again."""
+def _failed(compiled: jax.stages.Compiled, held: _Count | None, owed: Produced[float | None] | None,
+            failed: BaseException) -> None:
+    """`held`, `compiled`'s count, and `owed`, its traffic, each where its read was, ended by `failed`, and
+    each let go of where it is still the one held: the error's traceback holds `compiled`, which its weak
+    key would then never free, and a later ask reads again; a count or a traffic another read holds is
+    that read's, and stays. Ended past `_COUNTING`, as its count's are (`_count_into`): a future runs its
+    readers' callbacks as it ends, and one asking for a count takes `_COUNTING` again."""
     with _COUNTING:
-        if _COUNTED.get(compiled) is held:
+        if held is not None and _COUNTED.get(compiled) is held:
             del _COUNTED[compiled]
-    for each in (held.traffic,) if moved_alone else held:
-        if each is not None:
-            each.set_exception(failed)
+        if owed is not None and _MOVED.get(compiled) is owed:
+            del _MOVED[compiled]
+    for each in (*(() if held is None else held), *(() if owed is None else (owed,))):
+        each.set_exception(failed)
+
+
+def rime_traffic(compiled: jax.stages.Compiled) -> float | None:
+    """The bytes one call of a Rime compile moves through its devices' memory, as its plan states each
+    step's tensors (`rime.memory_plan`): every tensor a step reads and every result it writes, a library
+    call's scratch none; each loop's body once, its plan stating no loop's turns, as XLA's own estimate of
+    a program reads it: an estimate, which no bound takes. None for a plan of no step."""
+    import rime
+
+    plan = rime.memory_plan(compiled)
+    tensors = plan.tensors
+    moved = sum(tensors[each].bytes for step in plan.steps for each in (*step.reads, *step.writes)
+                if tensors[each].kind != "workspace")
+    return float(moved) if plan.steps else None
 
 
 def _module_traffic(computations: dict[str, _Computation], entry: str | None) -> float | None:
@@ -1770,6 +1790,7 @@ def _named_bytes(computation: _Computation, name: str) -> int:
 
 
 _COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, _Count] = weakref.WeakKeyDictionary()
+_MOVED: weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[float | None]] = weakref.WeakKeyDictionary()
 _COUNTING = threading.Lock()
 
 

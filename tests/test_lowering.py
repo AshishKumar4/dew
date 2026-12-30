@@ -55,6 +55,43 @@ def test_a_compiled_programs_seconds_take_its_kernels_at_their_work_and_each_loo
     assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
 
 
+def test_a_count_whose_read_failed_is_let_go_alone_and_a_traffic_asked_apart_lives_on():
+    """A program whose first read of its module fails, as a plugin's can, while its count reads it, and a
+    reprice asks its traffic meanwhile, read apart (`instrumentation.traffic`): the count fails and is let
+    go, so a later ask counts it again; the traffic, held apart, is read and kept (row 21183: the traffic
+    shared the count's entry, which its failure left holding the failed count for every later ask)."""
+    import itertools
+    import threading
+
+    compiled = jax.jit(lambda x: x @ x).lower(jax.ShapeDtypeStruct((64, 64), jnp.float32)).compile()
+    reading, asked = threading.Event(), threading.Event()
+
+    class Unready(type(compiled)):
+        """`compiled`, its first read of its placements, once `reading`, held till `asked` and then failed."""
+
+        def __init__(self):  # Not the stage's own: `compiled`'s, read as it is.
+            self.__dict__.update(compiled.__dict__)
+            self.reads = itertools.count()
+
+        @property
+        def input_shardings(self):
+            if next(self.reads) == 0:
+                reading.set()
+                asked.wait(60)
+                raise RuntimeError("the plugin has not stated its module yet")
+            return compiled.input_shardings
+
+    unready = Unready()
+    count = instrumentation.counting(unready)
+    assert reading.wait(60)
+    moved = instrumentation.traffic(unready)
+    asked.set()
+    assert isinstance(count.exception(timeout=60), RuntimeError)
+    assert moved.result(timeout=60) >= 2 * 64 * 64 * 4 and instrumentation.traffic(unready) is moved
+    again = instrumentation.counting(unready)
+    assert again is not count and again.result(timeout=60) == instrumentation.counting(compiled).result()
+
+
 def _stated_doubled():
     """A Pallas-Triton launch (`launches.pallas_call`) stating its cost, 7 FLOPs a call."""
     from jax.experimental import pallas as pl

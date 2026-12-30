@@ -40,7 +40,9 @@ def compiled_seconds(executable: jax.stages.Compiled, target: GpuTarget) -> floa
     peak, rate = target.bf16_peak, target.memory_rate
     if not (peak and rate):
         return None
-    counted, moved = counting(executable).result(), traffic(executable).result()
+    # Its traffic asked first, so a count not yet begun reads both from one read of its module.
+    moving = traffic(executable)
+    counted, moved = counting(executable).result(), moving.result()
     if counted is None or moved is None:
         return None
     return max(counted.hardware / peak, moved / rate)
