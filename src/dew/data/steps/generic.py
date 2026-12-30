@@ -43,6 +43,12 @@ class Fields(grain.MapTransform):
         """The shapes of the fields kept, under their new names."""
         return {**facts, "fields": self._project(record(facts.get("fields", {}), "fields"), known=True)}
 
+    def moved(self, name: str) -> str | None:
+        """The name this step leaves a record's field `name` under, None where it drops it."""
+        if (self.names is not None and name not in self.names) or name in self.remove:
+            return None
+        return dict(self.rename).get(name, name)
+
     def _project(self, row: Mapping, *, known: bool = False) -> dict:
         # Facts may be partial; a real row must have every requested/renamed field.
         names = row if self.names is None else self.names

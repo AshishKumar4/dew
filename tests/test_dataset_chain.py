@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import itertools
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -517,6 +518,23 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
         data = compile(streamed.shuffle(seed=1, streamed=4).filter(_kept).batch(4), read=read, loading=READ)
         with contextlib.closing(data.train(one)) as stream:
             assert len(list(itertools.islice(stream, 9))) == 9
+
+
+@pytest.mark.parametrize("name", ["cut_share", "renamed_packs"])
+def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
+    """Reads restored exactly to positions main 07214f13f70 saved (`saved_share_reads`): a read cut per share,
+    whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
+    pack renamed to `text` with one packed along it, whose rows' work that main read along `text`. Each reads
+    on the batches that main read next, where the first was refused as read by another rule and the second's
+    plan as holding no field in common."""
+    import saved_share_reads
+
+    load, _ = saved_share_reads.SAVED[name]
+    expected = saved_share_reads.NEXT[name]
+    saved = (Path(__file__).parent / f"fixtures/positions/v20/{name}.position").read_bytes()
+    with positioned(load().train, state=saved) as reader:
+        given = [saved_share_reads.seen(batch) for batch in itertools.islice(reader, len(expected))]
+    assert given == expected
 
 
 def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():
