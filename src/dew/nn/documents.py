@@ -153,10 +153,18 @@ def query_order(ids: jax.Array) -> jax.Array:
     return jnp.argsort(_padding_last(ids), axis=-1, stable=True)
 
 
+def searched_ids(segment_ids) -> tuple[jax.Array, jax.Array]:
+    """The query's and the key's ids (`document_ids`), the keys' whole over the keys where an Explicit axis
+    splits them (`mesh.whole_along`), which a search or a sort in their order reads along; the queries' as
+    they lie."""
+    queries, keys = document_ids(segment_ids)
+    return queries, whole_along(keys, 1)
+
+
 def held_keys(segment_ids: CrossDocuments) -> jax.Array:
     """How many keys each query's document holds in its row, `[B, Q]`, searched in the keys'
     ascending order (`CrossDocuments`), which needs no sort."""
-    queries, keys = document_ids(segment_ids)
+    queries, keys = searched_ids(segment_ids)
     ordered, wanted = _padding_last(keys), _padding_last(queries)
     return searched_rows(ordered, wanted, "right") - searched_rows(ordered, wanted, "left")
 
@@ -165,7 +173,7 @@ def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
     """Whether each query's document holds any key in its row, `[B, Q]`, whatever order the keys stand
     in: the keys sorted first (`held_keys` reads them in ascending order), a padding query (0) holding
     none."""
-    queries, keys = document_ids(segment_ids)
+    queries, keys = searched_ids(segment_ids)
     ordered, wanted = jnp.sort(_padding_last(keys), axis=-1), _padding_last(queries)
     found = searched_rows(ordered, wanted, "right") > searched_rows(ordered, wanted, "left")
     return (queries != 0) & found
@@ -198,7 +206,7 @@ def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
     document's first key, the keys running in ascending id order."""
     # Elementwise over the keys' ranks, not the spans' sorted search, which takes no batch-sharded ids
     # under explicit sharding (test_parallelism_matrix's data4_explicit).
-    _, keys = document_ids(segment_ids)
+    _, keys = searched_ids(segment_ids)
     ordered = _padding_last(keys)
     key_rank = jnp.arange(keys.shape[-1])[None, :] - searched_rows(ordered, ordered, "left")
     keep = document_mask(segment_ids) & visible(aligned_places(segment_ids)[:, :, None], key_rank[:, None, :],

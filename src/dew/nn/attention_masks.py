@@ -400,7 +400,7 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
 
     from .sharding import manual_map, typed_mesh
 
-    keyed, *wanted = _each_rows((keyed, *wanted))
+    keyed, wanted = _each_rows((jnp.asarray(keyed), wanted))
     found = named_partitions(((keyed, ("rows", None)), *((x, ("rows", "queries")) for x in wanted)),
                              ("rows", "queries"))
     if found is None:
@@ -545,10 +545,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if chunk is not None:
         # Without places a chunk counts a query by its own key's index (`slots`, a cross call's aligned
         # place, else its own index).
-        query_places, key_places = (
-            (place, _laid(plan, jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)),
-                          ("rows", None)))
-            if positions is None else positions)
+        query_places, key_places = positions or (place, _laid(plan, jnp.broadcast_to(
+            jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)), ("rows", None)))
         wanted = chunk_of(query_places, chunk)
         by_places.append((chunk_of(key_places, chunk), wanted, wanted))
         if runs is None:
