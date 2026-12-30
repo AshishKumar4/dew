@@ -2865,7 +2865,7 @@ null,
 ],
 "tests/test_bf16_reference.py::test_projection_biases_sum_their_gradients_over_the_batch_as_exactly_as_torch_does[llama-tiny]": [
 42.542,
-73.389,
+38.929,
 1571479552,
 "task"
 ],
@@ -2886,7 +2886,7 @@ null,
 ],
 "tests/test_bf16_reference.py::test_the_diffusion_denoisers_experts_are_as_exact_as_the_reference_in_bf16": [
 6.702,
-19.313,
+18.744,
 1571479552,
 "task"
 ],
@@ -3384,37 +3384,37 @@ null,
 ],
 "tests/test_capability_matrix.py::test_a_refused_cell_names_what_the_family_lacks[generation-diffusion_gemma]": [
 0.886,
-1.546,
+1.276,
 2105974784,
 "task"
 ],
 "tests/test_capability_matrix.py::test_a_supported_cell_trains_evaluates_and_reloads[distillation-causal_transformer]": [
 13.073,
-40.275,
+18.794,
 2105974784,
 "task"
 ],
 "tests/test_capability_matrix.py::test_a_supported_cell_trains_evaluates_and_reloads[distillation-multimodal_transformer+gemma4]": [
 22.795,
-66.319,
+38.888,
 2105974784,
 "task"
 ],
 "tests/test_capability_matrix.py::test_a_supported_cell_trains_evaluates_and_reloads[dpo-nnx+causal]": [
 2.988,
-7.967,
+4.878,
 2105974784,
 "task"
 ],
 "tests/test_capability_matrix.py::test_a_supported_cell_trains_evaluates_and_reloads[lm-diffusion_gemma]": [
 21.099,
-64.131,
+43.887,
 2105974784,
 "task"
 ],
 "tests/test_capability_matrix.py::test_a_supported_cell_trains_evaluates_and_reloads[lm-user+causal]": [
 3.06,
-10.182,
+5.435,
 2105974784,
 "task"
 ],
@@ -3498,79 +3498,79 @@ null,
 ],
 "tests/test_causal_transformer.py::test_a_cached_prompt_reads_its_cache_under_a_chosen_template[plain]": [
 1.599,
-5.484,
+5.376,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_cached_prompt_reads_its_cache_under_a_chosen_template[scanned]": [
 1.556,
-3.921,
+4.477,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_decoder_whose_kinds_name_every_layers_heads_runs_whatever_its_default_heads": [
 1.819,
-2.52,
+7.175,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_hybrid_stack_decodes_as_it_scores_in_parallel": [
 9.489,
-11.81,
+17.439,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_layer_forcing_a_kernel_that_does_not_take_its_call_raises_naming_what_it_fails": [
 2.297,
-1.663,
+2.973,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_mixer_no_layer_builds_refuses_no_generation": [
 1.418,
-7.825,
+8.568,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_residual_multiplier_scales_gpt_oss_experts_as_every_sublayer": [
 1.589,
-3.395,
+7.783,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_a_softcapped_call_is_the_capped_softmax_on_every_path_it_takes": [
 1.969,
-1.478,
+4.098,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_block_routing_choosing_for_each_token_alone_generates_and_forks[blocks of one token]": [
 4.199,
-6.094,
+15.48,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_block_routing_choosing_for_each_token_alone_generates_and_forks[every expert a block's]": [
 1.744,
-11.851,
+16.385,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_gpt_oss_experts_are_as_wide_as_their_expert_features": [
-0.454,
+0.587,
 1.477,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_learned_positions_continue_from_the_models_own_count_whatever_its_first_layer": [
 23.74,
-38.432,
+56.079,
 2518978560,
 "task"
 ],
 "tests/test_causal_transformer.py::test_old_decoder_record_keeps_zero_dropout_and_computes_its_export": [
 3.48,
-8.485,
+17.09,
 2518978560,
 "task"
 ],
@@ -16147,62 +16147,62 @@ null,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_a_block_decoder_subclasss_run_loads_as_its_native_release_and_exports_as_it": [
-4.484,
+2.556,
 null,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_a_model_the_published_config_cannot_carry_is_refused_by_field": [
-1.922,
+1.653,
 null,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_a_runs_export_is_its_bundles_published_layout_where_transformers_builds_it[diffusion-gemma-sft]": [
 2.205,
-2.389,
+2.834,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_a_runs_export_is_its_bundles_published_layout_where_transformers_builds_it[diffusion-gemma-workflow]": [
-1.123,
+0.921,
 6.185,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_block_generation_reads_its_ids_as_every_parser_of_ids_does": [
 7.425,
-5.891,
+10.331,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_public_generation_override_keeps_canvas_semantics": [
 3.621,
-7.858,
+10.707,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_public_pipeline_source_storage_and_saved_block_compute_are_independent": [
 32.181,
-18.987,
+41.912,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_public_pretrained_text_workflow_and_checkpoint_readback": [
 16.224,
-12.711,
+17.583,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_transformers_reads_a_trained_export_at_dews_logits_and_tokens": [
 11.73,
-11.102,
+46.119,
 2104782848,
 "task"
 ],
 "tests/test_diffusion_gemma_workflow.py::test_transformers_reads_a_trained_image_reading_runs_export": [
 9.452,
-12.736,
+23.161,
 2104782848,
 "task"
 ],
@@ -18464,85 +18464,85 @@ null,
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[hierarchical_mmdit/published]": [
 8.479,
-17.463,
+10.045,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[hierarchical_mmdit/variant]": [
 11.727,
-25.991,
+14.214,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[simple_dit/published]": [
 3.239,
-6.565,
+4.184,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[simple_dit/variant]": [
 3.429,
-8.144,
+3.924,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[simple_mmdit/published]": [
 4.264,
-10.107,
+5.565,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[simple_mmdit/variant]": [
 4.125,
-8.987,
+5.373,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[simple_udit/published]": [
 4.299,
-6.47,
+4.911,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[simple_udit/variant]": [
 3.464,
-7.261,
+4.004,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[unet/published]": [
 7.152,
-14.942,
+10.548,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[unet/variant]": [
 9.082,
-19.194,
+9.044,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[unet_3d/published]": [
 12.884,
-27.864,
+14.471,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[unet_3d/variant]": [
 15.778,
-24.858,
+16.246,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[video_dit/published]": [
 3.666,
-4.065,
+4.986,
 2103746560,
 "task"
 ],
 "tests/test_flaxdiff_family_source.py::test_the_output_and_every_gradient_are_as_exact_as_flaxdiffs[video_dit/variant]": [
 4.423,
-11.719,
+5.841,
 2103746560,
 "task"
 ],
@@ -27670,25 +27670,25 @@ null,
 ],
 "tests/test_jepa.py::test_a_jepa_run_keeping_its_target_on_the_host_trains_draws_and_scores_through_it": [
 17.259,
-11.773,
+21.078,
 1768370176,
 "task"
 ],
 "tests/test_jepa.py::test_a_video_objective_steps_on_an_explicit_data_axis": [
 10.828,
-27.673,
+29.639,
 1768370176,
 "task"
 ],
 "tests/test_jepa.py::test_an_adapted_pretrained_encoder_trains_its_factors_over_one_frozen_base": [
 18.85,
-13.506,
+57.145,
 1768370176,
 "task"
 ],
 "tests/test_jepa.py::test_representation_health_counts_no_row_filling_a_batch": [
 1.175,
-2.802,
+1.83,
 1768370176,
 "task"
 ],
@@ -47257,43 +47257,43 @@ null,
 ],
 "tests/test_resident_store.py::test_a_decode_step_holds_one_body_a_run_whatever_its_depth[looped]": [
 31.415,
-48.473,
+33.275,
 2046357504,
 "task"
 ],
 "tests/test_resident_store.py::test_a_decode_step_holds_one_body_a_run_whatever_its_depth[periodic]": [
 33.977,
-48.092,
+34.396,
 2046357504,
 "task"
 ],
 "tests/test_resident_store.py::test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them[beside a stack]": [
-2.392,
+2.012,
 null,
 2046357504,
 "task"
 ],
 "tests/test_resident_store.py::test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them[for a stack]": [
 3.301,
-3.51,
+1.64,
 2046357504,
 "task"
 ],
 "tests/test_resident_store.py::test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them[of the stacks' bytes]": [
-0.383,
+0.405,
 null,
 2046357504,
 "task"
 ],
 "tests/test_resident_store.py::test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them[once the layers left]": [
-0.435,
+0.411,
 null,
 2046357504,
 "task"
 ],
 "tests/test_resident_store.py::test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over": [
 57.644,
-97.404,
+46.724,
 2046357504,
 "task"
 ],
@@ -50157,19 +50157,19 @@ null,
 "task"
 ],
 "tests/test_saved_pool_exports.py::test_a_pool_exports_a_model_spanning_its_processes_a_shard_at_a_time[looped]": [
-152.69,
+60.231,
 null,
 7616466944,
 "task"
 ],
 "tests/test_saved_pool_exports.py::test_a_pool_exports_a_model_spanning_its_processes_a_shard_at_a_time[scanned]": [
-85.355,
+61.116,
 null,
 7762849792,
 "task"
 ],
 "tests/test_saved_pool_exports.py::test_a_pool_reads_a_saved_runs_release_through_one_publisher": [
-23.434,
+29.378,
 102.862,
 7762849792,
 "task"
