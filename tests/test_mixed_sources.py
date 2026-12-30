@@ -1204,6 +1204,18 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
                     dtype=vals[0].dtype, fixed_scores=fx)
                 return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm.astype(jnp.float32)))
 
+            def inputs_ref_loss(vals, at, q, st, _bi, kn, fx):
+                # Differentiate portable forward ops directly (no `_adapted_pulled` custom VJP) so dropped
+                # query/weight/start cotangents cannot cancel between head and reference.
+                wide = vals[0].dtype
+                at_w = jnp.asarray(at, wide)
+                sh = mixed_sources._portable_shares(
+                    list(vals), q, lambda t: jnp.tensordot(at_w, t.astype(wide), axes=1), anchored=True,
+                    known=kn, valid=jnp.asarray(valid_np, wide), norm_eps=1e-6, scaled=True,
+                    fixed_scores=fx)
+                nm, _ = mixed_sources._normalized_stream(vals, st, 1e-6, wide, dtype=wide)
+                return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm))
+
             with rime_routes("sm103"):
                 got = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
                     tuple(jnp.asarray(v) for v in vals_np), jnp.asarray(at_forms[mode]),
@@ -1211,7 +1223,7 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
                     jnp.asarray(kn_np), jnp.asarray(fx_np))
             with jax.enable_x64(new_val=True):
                 f64 = functools.partial(np.asarray, dtype=np.float64)
-                truth = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
+                truth = jax.value_and_grad(inputs_ref_loss, argnums=(0, 1, 2, 3, 5, 6))(
                     tuple(map(f64, vals_np)), f64(at_forms[mode]), f64(queries_np), f64(starts_np),
                     f64(bias_np), f64(kn_np), f64(fx_np))
             for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
@@ -1464,12 +1476,13 @@ def _check_adapted_shift_pullback_ir(loss_fn, specs, *, width: int, knots: int, 
     closed = jax.make_jaxpr(
         jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 5, 6, 7, 8)))(*specs)
     tile_bodies = []
+    shape = programs.shape_of
     for eqn in programs.equations(closed.jaxpr):
         if eqn.primitive.name != "scan":
             continue
         body = eqn.params["jaxpr"].jaxpr
         carry_n = len(eqn.params["ft_in"].update(eqn.invars).unpack()[1])
-        carry_shapes = [tuple(var.aval.shape) for var in body.outvars[:carry_n]]
+        carry_shapes = [shape(var) for var in body.outvars[:carry_n]]
         if (grouped and (width,) in carry_shapes) or (not grouped and (knots, width) in carry_shapes):
             tile_bodies.append(body)
     assert tile_bodies, ("missing reverse tile scan body in typed IR", grouped)
@@ -1493,36 +1506,34 @@ def _check_adapted_shift_pullback_ir(loss_fn, specs, *, width: int, knots: int, 
         return matched
 
     if grouped:
-        q_roots = [var for var in body.outvars if tuple(var.aval.shape) == (width,)]
+        q_roots = [var for var in body.outvars if shape(var) == (width,)]
         assert q_roots, "missing grouped query carry in reverse tile scan body"
         q_reduces = upstream_matching(
             q_roots,
             lambda eqn: (eqn.primitive.name == "reduce_sum" and tuple(eqn.params.get("axes", ())) == (0,)
-                         and len(eqn.invars[0].aval.shape) == 2 and eqn.invars[0].aval.shape[1] == width))
+                         and len(shape(eqn.invars[0])) == 2 and shape(eqn.invars[0])[1] == width))
         assert len(q_reduces) == 1, ("expected 1 collapsed q_acc column reduction in grouped pullback",
                                      len(q_reduces))
         knot_dots = [eqn for eqn in body.eqns if eqn.primitive.name == "dot_general"
-                     and (knots, width) in {tuple(v.aval.shape) for v in (*eqn.invars, *eqn.outvars)}]
+                     and (knots, width) in {shape(v) for v in (*eqn.invars, *eqn.outvars)}]
         assert not knot_dots, knot_dots
     else:
-        q_roots = [var for var in body.outvars if tuple(var.aval.shape) == (knots, width)]
+        q_roots = [var for var in body.outvars if shape(var) == (knots, width)]
         assert q_roots, "missing per-token query carry in reverse tile scan body"
         q_grad_dots = upstream_matching(
             q_roots,
             lambda eqn: (eqn.primitive.name == "dot_general"
-                         and tuple(eqn.outvars[0].aval.shape) == (knots, width)
+                         and shape(eqn.outvars[0]) == (knots, width)
                          and len(eqn.invars) == 2
-                         and any(len(v.aval.shape) == 2 and knots in v.aval.shape for v in eqn.invars)
-                         and any(len(v.aval.shape) == 2 and width in v.aval.shape for v in eqn.invars)))
+                         and any(len(shape(v)) == 2 and knots in shape(v) for v in eqn.invars)
+                         and any(len(shape(v)) == 2 and width in shape(v) for v in eqn.invars)))
         assert len(q_grad_dots) == 1, ("expected 1 collapsed query-gradient dot feeding queries carry",
                                        len(q_grad_dots))
-        w_roots = [var for var in body.outvars
-                   if len(var.aval.shape) == 2 and var.aval.shape[1] == knots]
+        w_roots = [var for var in body.outvars if len(shape(var)) == 2 and shape(var)[1] == knots]
         assert w_roots, "missing per-token w_part output in reverse tile scan body"
         # Distinguish `q_acc @ queries_w.T` from per-source `bias_w` dots by operand role: `queries_w`
         # enters `body` directly as `[knots, width]`, whereas `bias_w` slices `[knots, sources, width]`.
-        q_operand_vars = {var for var in (*body.constvars, *body.invars)
-                          if tuple(var.aval.shape) == (knots, width)}
+        q_operand_vars = {var for var in (*body.constvars, *body.invars) if shape(var) == (knots, width)}
         for eqn in body.eqns:
             if (eqn.primitive.name in ("transpose", "convert_element_type", "copy")
                     and any(v in q_operand_vars for v in eqn.invars)):
@@ -1530,11 +1541,10 @@ def _check_adapted_shift_pullback_ir(loss_fn, specs, *, width: int, knots: int, 
         w_grad_dots = upstream_matching(
             w_roots,
             lambda eqn: (eqn.primitive.name == "dot_general"
-                         and len(eqn.outvars[0].aval.shape) == 2 and eqn.outvars[0].aval.shape[1] == knots
+                         and len(shape(eqn.outvars[0])) == 2 and shape(eqn.outvars[0])[1] == knots
                          and len(eqn.invars) == 2
                          and any(v in q_operand_vars for v in eqn.invars)
-                         and any(tuple(v.aval.shape) == (eqn.outvars[0].aval.shape[0], width)
-                                 for v in eqn.invars)))
+                         and any(shape(v) == (shape(eqn.outvars[0])[0], width) for v in eqn.invars)))
         assert len(w_grad_dots) == 1, ("expected 1 collapsed knot-weight dot against queries_w",
                                        len(w_grad_dots))
 
@@ -1950,15 +1960,21 @@ def _check_span_reads_coalesces_sublayer_fixed_scores(rng) -> None:
     variables = jax.jit(model.init)(jax.random.key(20922), tokens)
 
     # Perturb zero-initialized loop queries and adapter_b so both `loop_reads` and `loop_mid_reads` fixed
-    # scores and their gradients are active.
+    # scores and their gradients are active and distinct.
+    activated: set[str] = set()
+
     def activate(path, leaf):
         names = tuple(getattr(key, "key", "") for key in path)
         if any(name.startswith("loop_read_") for name in names) and any(
                 name.startswith(("query_", "adapter_b")) for name in names):
+            activated.update(name for name in names if name.startswith("loop_read_"))
             return jnp.asarray(rng.normal(size=leaf.shape).astype(np.float32) * 0.25, leaf.dtype)
         return leaf
 
     params = jax.tree_util.tree_map_with_path(activate, variables["params"])
+    assert any(n.startswith("loop_read_mlp_") for n in activated), activated
+    assert any(n.startswith("loop_read_") and not n.startswith("loop_read_mlp_")
+               for n in activated), activated
     rest = {k: v for k, v in variables.items() if k != "params"}
 
     def step_loss(p):
@@ -1974,12 +1990,10 @@ def _check_span_reads_coalesces_sublayer_fixed_scores(rng) -> None:
     for eqn in dew_programs.equations(traced.jaxpr):
         if eqn.primitive is not jax.lax.dot_general_p:
             continue
-        out_aval = eqn.outvars[0].aval
-        if (isinstance(out_aval, jax.core.ShapedArray) and len(out_aval.shape) == 2
-                and 0 < out_aval.shape[0] <= flat_tokens and out_aval.shape[1] in (layers, 2 * layers)
-                and any(isinstance(v.aval, jax.core.ShapedArray)
-                        and tuple(v.aval.shape) == (out_aval.shape[0], width) for v in eqn.invars)):
-            fixed_dots.append((int(out_aval.shape[0]), int(out_aval.shape[1])))
+        out_sh = dew_programs.shape_of(eqn.outvars[0])
+        if (len(out_sh) == 2 and 0 < out_sh[0] <= flat_tokens and out_sh[1] in (layers, 2 * layers)
+                and any(dew_programs.shape_of(v) == (out_sh[0], width) for v in eqn.invars)):
+            fixed_dots.append((int(out_sh[0]), int(out_sh[1])))
     assert any(cols == 2 * layers for _, cols in fixed_dots), fixed_dots
     assert not any(cols == layers for _, cols in fixed_dots), fixed_dots
 
@@ -1992,7 +2006,10 @@ def _check_span_reads_coalesces_sublayer_fixed_scores(rng) -> None:
                            if jnp.issubdtype(x.dtype, jnp.floating) else x, rest)
 
         def step_loss_f64(p):
-            logits = model_f64.apply({"params": p, **r64}, tokens, train=True)
+            # Compare against the unspanned (`layer_scan="plain"`) route so `span_reads` coalescing/slicing
+            # is verified against an independent per-layer forward/reverse rather than itself.
+            with generation.chosen(layer_scan="plain"):
+                logits = model_f64.apply({"params": p, **r64}, tokens, train=True)
             assert isinstance(logits, jax.Array)
             return jnp.sum(jnp.sin(logits))
 
