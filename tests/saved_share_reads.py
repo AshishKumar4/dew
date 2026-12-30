@@ -216,11 +216,21 @@ NEXT = {
     "overwritten_validity": [
         {"index": [8, 13, 10, 15]},
         {"index": [12, 9, 14, 11]},
-        {"index": [0, 5, 2, 7]}]}
+        {"index": [0, 5, 2, 7]}],
+    "inventoried": [
+        {"text": [[311], [311], [308, 309, 310], [308, 309, 310]]},
+        {"text": [[300, 301, 302, 303, 306], [300, 301, 302, 303, 306], [304, 305, 307], [304, 305, 307]]},
+        {"text": [[311], [311], [308, 309, 310], [308, 309, 310]]}],
+    "masked_apart": [
+        {"index": [8, 9, 13, 10]},
+        {"index": [11, 15, 12, 14]},
+        {"index": [0, 1, 5, 2]}]}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
-6d8bbaa51 the two fields' and the overwritten layouts' windows and rows, dealt by the names it carried."""
+6d8bbaa51 the two fields' and the overwritten layouts' windows and rows, dealt by the names it carried, and
+the inventoried layout's by the segment ids it took to be `ids`'; main 117412657 the rows whose masks were
+renamed apart, dealt by the columns named after `x`."""
 
 WHOLE = {
     "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
@@ -228,5 +238,7 @@ WHOLE = {
     "two_fields_carried": ["6d51f9db7cbe9f07", "9fc45596a91db97b", "6d51f9db7cbe9f07"],
     "overwritten": ["dfa617aff9fcef51", "1a67790bbc7abac5", "dfa617aff9fcef51"],
     "renamed_overwritten": ["4a448cf9a201ef39", "55cb53ac1014abe6", "4a448cf9a201ef39"],
-    "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"]}
+    "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"],
+    "inventoried": ["80ab780965578257", "14d3b752eb56734d", "80ab780965578257"],
+    "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
