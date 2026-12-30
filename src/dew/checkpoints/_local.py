@@ -315,7 +315,7 @@ def lacks_room(checkpoints: Checkpoints, failed: Exception, size: int) -> bool:
     return checkpoints.faults != "raise" and short(failed, lambda: room.held(checkpoints.local_path), size)
 
 
-def _lacking(checkpoints: Checkpoints, part: Callable[[], object], size: int) -> Exception | None:
+def _lacking[T](checkpoints: Checkpoints, part: Callable[[], T], size: int) -> Exception | None:
     """`part` run: None where it ends, its failure where that is for want of room (`lacks_room`, `size` the
     bytes of a save it writes, 0 for its writer's opening or setting aside), any other raised."""
     try:

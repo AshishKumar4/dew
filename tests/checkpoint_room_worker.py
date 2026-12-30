@@ -347,7 +347,8 @@ def unclearable(args) -> dict:
         if name == "rmtree":
             if jax.process_index() == 0 and threading.current_thread().name == "checkpoint projection":
                 raise TransportError(f"the transport ended deleting {options[0]}")
-            return held(*options)
+            held(*options)
+            return
         if jax.process_index() == 0:
             if name == "_rmtrees":
                 options[1].append(PermissionError(13, f"Permission denied deleting {options[0][0]}"))
