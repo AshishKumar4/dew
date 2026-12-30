@@ -1396,6 +1396,14 @@ def positionwise(primitive: jcore.Primitive) -> bool:
     return entrywise(primitive) or _is("positionwise", primitive)
 
 
+def metadata_tag(equation: jcore.JaxprEqn) -> Mapping[str, str] | None:
+    """What `equation` tags its operand with where it is the identity `set_xla_metadata` tags a value by
+    (`_KINDS`' `xla_metadata_value_p`, its own frontend attributes), else None: the one reading of a tag the
+    analyses of a program take (`dew.training.keeping`)."""
+    tagging = vars(_XLA_METADATA).get("xla_metadata_value_p")
+    return dict(equation.params["xla_metadata_kvs"]) if equation.primitive is tagging else None
+
+
 def rearranges(primitive: jcore.Primitive) -> bool:
     """Whether `primitive` only moves entries, each output entry one operand's entry or a fill, with no
     arithmetic and no rounding (a reshape, a squeeze, a broadcast, a transpose, a reversal, a slice, a

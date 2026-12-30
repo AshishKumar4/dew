@@ -152,18 +152,32 @@ class Candidate:
     @property
     def freed(self) -> int:
         """What releasing its narrow copies frees beside its batch's preparation (`FitSearch.banked`): their
-        own bytes, less what a looped block's gathered copy, cast with them, grows by back at each matrix's
-        own master's dtype (`narrow.forward_variables`; none where it grows by more): no copies, none."""
+        own bytes, less what a looped block's gathered copy grows by (`_copied`; none where it grows by more):
+        no copies, none."""
+        own, growth = self._copied
+        return max(0, own - growth)
+
+    @property
+    def most_freed(self) -> int:
+        """The most releasing its narrow copies could free of its step: their own bytes and the casts its
+        update makes them by, no more bytes again, less the gathered copy's one growth."""
+        own, growth = self._copied
+        return max(0, 2 * own - growth)
+
+    @property
+    def _copied(self) -> tuple[int, int]:
+        """The bytes its narrow copies hold, and those a looped block's gathered copy, cast with them, grows
+        by back at each matrix's own master's dtype (`narrow.forward_variables`)."""
         compute = dict(self.prepared.compute or {}) if self.copies else {}
         gathered = compute.pop(GATHERED_COPY, None)
         if gathered is None:
-            return placed_bytes(compute, memory="device")
+            return placed_bytes(compute, memory="device"), 0
         masters = {dict_keys(path): leaf.dtype
                    for path, leaf in jax.tree_util.tree_leaves_with_path(self.prepared.variables["params"])}
         widened = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.ShapeDtypeStruct(
             leaf.shape, masters[dict_keys(path)], sharding=leaf.sharding), gathered)
-        growth = placed_bytes(widened, memory="device") - placed_bytes(gathered, memory="device")
-        return max(0, placed_bytes(compute, memory="device") - growth)
+        return (placed_bytes(compute, memory="device"),
+                placed_bytes(widened, memory="device") - placed_bytes(gathered, memory="device"))
 
     @property
     def lowered(self) -> jax.stages.Lowered:

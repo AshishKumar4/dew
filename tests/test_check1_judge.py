@@ -216,31 +216,34 @@ def test_a_weighed_check_decides_the_leaves_its_unweighted_check_left_undecided(
     (`Weighed.classed`), and leaves a leaf the unweighted check passed as passed, whatever the weighed check
     leaves of it (a hyper-connection's `fn`, which the unweighted check's terms size and the weighed check,
     which sizes no row by terms, left undecided over 1,280 seeds); a decided failure of the weighed check
-    fails the site on any leaf."""
-    from dew.parity import Finding, Inconclusive, judged_weighed
+    fails the site on any leaf, and a weighed finding no label places (one not under `parity.conditioned`'s
+    label) stays undecided, never dropped."""
+    from dew.parity import Finding, Inconclusive, conditioned, judged_weighed
 
     def undecided(label: str, *leaves: str) -> Inconclusive:
         return Inconclusive([Finding(f"{label}{leaf}", "inconclusive", 0.1, f"{label}{leaf}: undecided")
                              for leaf in leaves])
 
-    def weighed(*leaves: str):
+    def weighed(*leaves: str, label: str = conditioned("a site")):
         def judged():
-            raise undecided("a site, conditioned", *leaves)
+            raise undecided(label, *leaves)
         return judged
 
     left = undecided("a site", "['decay']")
-    judged_weighed(left, "a site", "a site, conditioned",
-                   weighed("['fn']['heavy'][32]", "['fn']['light'][36]"))
+    judged_weighed(left, "a site", weighed("['fn']['heavy'][32]", "['fn']['light'][36]"))
     for leaf in ("['decay']", "['decay']['light'][3]"):
         with pytest.raises(Inconclusive) as still:
-            judged_weighed(left, "a site", "a site, conditioned", weighed("['fn']['heavy'][32]", leaf))
-        assert [finding.leaf for finding in still.value.findings] == [f"a site, conditioned{leaf}"]
+            judged_weighed(left, "a site", weighed("['fn']['heavy'][32]", leaf))
+        assert [finding.leaf for finding in still.value.findings] == [f"{conditioned('a site')}{leaf}"]
+    with pytest.raises(Inconclusive) as unplaced:
+        judged_weighed(left, "a site", weighed("['fn']['heavy'][32]", label="a site"))
+    assert [finding.leaf for finding in unplaced.value.findings] == ["a site['fn']['heavy'][32]"]
 
     def failed():
-        raise GateFailure([Finding("a site, conditioned['fn']", "pooled", 1.0, "over")])
+        raise GateFailure([Finding(f"{conditioned('a site')}['fn']", "pooled", 1.0, "over")])
 
     with pytest.raises(GateFailure) as over:
-        judged_weighed(left, "a site", "a site, conditioned", failed)
+        judged_weighed(left, "a site", failed)
     assert not isinstance(over.value, Inconclusive)
 
 

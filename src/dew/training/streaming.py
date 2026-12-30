@@ -519,7 +519,7 @@ def _spilled_taken(trainer, run, known, given: Layout, active, rung: Rung, batch
             layout = dataclasses.replace(given, host=(*given.host, *names))
             relaid(trainer, run, layout)
             rung.put(active)
-            trainer._compiler = devices_compiler.anew()
+            trainer._compiler = devices_compiler.anew(moved(names))
             try:
                 laid = trainer._started(known=known)
                 trainer._start_compiling(run, laid)

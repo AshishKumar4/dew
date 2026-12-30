@@ -2168,36 +2168,35 @@ class Conditioning:
         return dict(zip(paths, summaries, strict=True)), dict(zip(paths, leaves, strict=True))
 
 
-def judged_weighed(undecided: Inconclusive, label: str, weighed_label: str,
-                   judged: Callable[[], None]) -> None:
+def conditioned(label: str) -> str:
+    """The label a site's weighed check judges under, its site's `label` (`assert_as_exact`'s
+    `conditioning`): its findings' leaves' prefix, which `still_undecided` reads them by."""
+    return f"{label}, conditioned"
+
+
+def judged_weighed(undecided: Inconclusive, label: str, judged: Callable[[], None]) -> None:
     """A weighed site's verdict once its unweighted check under `label` left it `undecided`: its weighed check
-    under `weighed_label` (`judged`) decides the leaves the unweighted check could not, each leaf's classes
-    among its findings (`CLASSES`), and a leaf the unweighted check decided stays decided, so a leaf its
-    terms size there is never left undecided by the weighed check, which sizes no row by terms (testing.md).
-    A decided failure of the weighed check fails the site on any leaf. `undecided` naming the site itself
-    (no leaf of it decided), every leaf is the weighed check's."""
+    (`judged`, under `conditioned(label)`) decides the leaves the unweighted check could not, each leaf's
+    classes among its findings (`CLASSES`), and a leaf the unweighted check decided stays decided, so a leaf
+    its terms size there is never left undecided by the weighed check, which sizes no row by terms
+    (testing.md). A decided failure of the weighed check fails the site on any leaf. `undecided` naming the
+    site itself (no leaf of it decided), every leaf is the weighed check's."""
     try:
         judged()
     except Inconclusive as found:
-        if kept := still_undecided(undecided.findings, label, found.findings, weighed_label):
+        if kept := still_undecided(undecided.findings, label, found.findings):
             raise Inconclusive(kept) from found
 
 
-def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding],
-                    weighed_label: str) -> list[Finding]:
-    """Of a weighed check's undecided findings (`weighed`, under `weighed_label`), those on leaves the
-    unweighted check under `label` left undecided too (`undecided`), or every one where it left the site
-    itself so (`judged_weighed`)."""
-    left = {finding.leaf.removeprefix(label) for finding in undecided}
-    return [finding for finding in weighed
-            if "" in left or _judged_as(finding.leaf.removeprefix(weighed_label), left)]
-
-
-def _judged_as(name: str, leaves: set[str]) -> bool:
-    """Whether the weighed leaf `name` is one of `leaves`, leaves of the unweighted tree, or a class of one
-    (`Weighed.classed`: the leaf's path, its class and the count of its values a row after it); a leaf of
-    a tree is no other leaf's prefix, so a class names its one leaf."""
-    return name in leaves or any(name.startswith(f"{leaf}['{kind}']") for leaf in leaves for kind in CLASSES)
+def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding]) -> list[Finding]:
+    """Of a weighed check's undecided findings (`weighed`), those on leaves the unweighted check under `label`
+    left undecided too (`undecided`), each whole or a class of one (`Weighed.classed`: its path, then its
+    class; no leaf of a tree is another's prefix), every one where either check left the site itself so,
+    and every one not under the weighed check's label (`conditioned`): one it cannot place stays undecided."""
+    left, weighed_label = {finding.leaf.removeprefix(label) for finding in undecided}, conditioned(label)
+    named = [(finding, finding.leaf.removeprefix(weighed_label)) for finding in weighed]
+    return [finding for finding, name in named if "" in left or not name or name == finding.leaf
+            or name in left or any(name.startswith(f"{leaf}['{kind}']") for leaf in left for kind in CLASSES)]
 
 
 def classed_paths(tree) -> list[str]:
