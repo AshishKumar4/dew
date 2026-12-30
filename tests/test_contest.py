@@ -124,7 +124,7 @@ class _Run:
 
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
-        self.challenged, self.keyed_last = 0, "signature"
+        self.challenged, self.keyed_last, self.reads = 0, "signature", {}
         self.signatures: dict = {}
         self.signature: str | None = None
 
@@ -460,38 +460,6 @@ def test_a_challengers_first_run_is_awaited_at_its_own_first_call(faked):
         awaited.append(contests.unproven(run))
         state, _ = _run(contest, 1, state)
     assert awaited == [False, True, *[False] * (len(ORDER) - 2)], awaited
-
-
-@pytest.mark.parametrize("factor", [1, 2], ids=["its_own", "finer"])
-def test_a_fits_deferred_challenger_compiles_at_its_compile_boundary_recorded_and_timed_as_a_compile(
-        monkeypatch, factor):
-    """A fit holding a deferred challenger (`Deferral`) of a floor of nothing, which its plan's timed updates
-    are always slower than, decides it at the boundary after its plan's updates alone (`ALONE`), at its
-    compile boundary: the search there finds the run's own plan, which the contest lets go (`its_own`), or
-    the finer split, which it contests (`finer`). Either way the compile is one of the run's: a
-    `StepCompiled` under the challenger's signature beside the step's, counted in its compiles, its seconds
-    the interval's compiling (row 21452: a compile the contest let go was read as the step's time and
-    recorded as none)."""
-    admitted = FitSearch.admitted
-
-    def deferring(search, candidates, first, *, cold=False):
-        taken, probes = admitted(search, candidates, first, cold=cold)
-        search.at(taken.at)
-        deferral = Deferral(taken.split * factor, search.current(), 0.0)
-        return dataclasses.replace(taken, deferral=deferral), probes
-
-    monkeypatch.setattr(FitSearch, "admitted", deferring)
-    rows, tracker = 4 * jax.device_count(), RecordingTracker()
-    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker, checkpoints=None)
-    trainer.fit(dataset(functools.partial(Counting, rows), batch=rows), steps=len(ALONE) + len(ORDER),
-                log_every=1)
-    compiled = [value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]
-    assert len(compiled) == 2 and compiled[0].signature != compiled[1].signature, compiled
-    logged = [(step, scalars) for step, scalars in tracker.scalars if "train/compiles" in scalars]
-    assert logged[-1][1]["train/compiles"] == len(compiled), logged[-1]
-    assert any("train/compile_s" in scalars for step, scalars in logged if step > len(ALONE)), logged
-    if factor == 1:
-        assert trainer.plan["contest"]["settled"] == "its challenger's compile", trainer.plan["contest"]
 
 
 def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(faked):

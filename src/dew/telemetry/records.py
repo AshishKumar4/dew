@@ -159,9 +159,19 @@ class AxisLink:
     spread: bool
 
     @classmethod
-    def of(cls, links: Mapping[str, typing.Any]) -> dict[str, AxisLink]:
+    def of(cls, links: Mapping[str, Linked]) -> dict[str, AxisLink]:
         """Each axis's link of a compile's `links` (`dew.nn.sharding.Link`, by axis name) as its record."""
         return {axis: cls(link.bytes_per_second, link.spread) for axis, link in links.items()}
+
+
+class Linked(typing.Protocol):
+    """A mesh axis's link as a compile states it (`dew.nn.sharding.Link`): what its record reads of it."""
+
+    @property
+    def bytes_per_second(self) -> float | None: ...
+
+    @property
+    def spread(self) -> bool: ...
 
 
 @dataclasses.dataclass(frozen=True)

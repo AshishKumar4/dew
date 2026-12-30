@@ -664,7 +664,7 @@ def placing[L, E](trainer: Trainer[L, E], run: FitRun, signature: Signature) -> 
     if isinstance(held, Contest) and held.deferred is not None:
         run.reads.pop(key, None)
     elif isinstance(held, Contest):
-        read = [_batch_reads(each.compiled.planned, signature) for each in held.contestants]
+        read = [_batch_reads(each.planned, signature) for each in held.contestants]
         run.reads[key] = tuple(map(any, zip(*read, strict=True)))
     else:
         assert trainer.executable is not None, "a step's reads are its executable's"
