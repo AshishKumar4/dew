@@ -1,5 +1,4 @@
 import contextlib
-import dataclasses
 import gc
 import hashlib
 import http.server
@@ -408,19 +407,6 @@ def compiled_ahead(request):
     from truths_ahead import prepared
 
     with prepared(store, stamp=model_flows.stamp(), target=model_flows.node_target()):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def exact_oracle(request):
-    """Each scan derivation's greedy extraction held to the exact optimum (`dew._cache.Passes.checked`): a
-    chunk greedy prices dearer is refused (`rime.GreedyDearerError`). A test marked `greedy_extraction`
-    extracts greedily, as a run does: one of fitting or memory, whose derivations their own tests hold exact,
-    and solved again took a cold case's seconds."""
-    from dew._cache import ALGEBRA
-
-    checked = request.node.get_closest_marker("greedy_extraction") is None
-    with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked)):
         yield
 
 

@@ -18,9 +18,8 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
-from dew.algebra import scan
 from dew.nn.documents import within_documents
-from dew.nn.kernels import generation
+from dew.nn.kernels import decays, generation
 from dew.nn.kernels.axes import whole
 from dew.nn.kernels.deltaformer import causal_masks, masked_softmax
 from dew.nn.precision import at_least_fp32, compensated_difference
@@ -41,13 +40,13 @@ def _attended(scores, value, gate, scale: float, starts):
     restarting at its first token: a whole row's sum after an earlier document's gates of `-2^30` would
     otherwise round every later prefix to `-2^30` and collapse its documents' differences to 0. In the fast
     forms (`generation.numerics`) fp32's plain sums (`within_documents`) and difference, fla's; in the
-    accurate forms compensated (`scan.compensated`), a pair's difference taken from both halves
+    accurate forms compensated (`decays.compensated`), a pair's difference taken from both halves
     (`compensated_difference`)."""
     if gate is not None and generation.numerics().accurate:
         gate = jnp.moveaxis(gate, 2, 1)
         restarts = (None if starts is None
                     else jnp.broadcast_to(jnp.asarray(starts, bool)[:, None], gate.shape))
-        high, low = scan.compensated(gate, axis=-1, restarts=restarts)
+        high, low = decays.compensated(gate, axis=-1, restarts=restarts)
         scores = scores + compensated_difference((high[..., :, None], low[..., :, None]),
                                                  (high[..., None, :], low[..., None, :]))
     elif gate is not None:

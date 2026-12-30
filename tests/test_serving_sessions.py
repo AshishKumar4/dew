@@ -169,12 +169,11 @@ def seated(pages: Pages, seed: int, session: str | None = None) -> tuple[int, Tr
     asked = np.asarray(prompt(seed), np.int32)
     reserved = pages.reserve(asked, 16, session=session)
     assert reserved is not None
-    taken, shared, _, writing = reserved
     owed = pages.drained()
-    pages.publish(asked, taken, session=session)
-    pages.written(writing)
-    pages.release(taken)
-    return shared, owed
+    pages.publish(asked, reserved.pages, session=session)
+    pages.written(reserved.writing)
+    pages.release(reserved.pages)
+    return reserved.held, owed
 
 
 def test_pages_go_to_the_host_a_call_at_a_time_and_a_hit_on_the_device_copies_none():

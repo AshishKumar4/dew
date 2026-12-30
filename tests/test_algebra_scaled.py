@@ -78,7 +78,7 @@ def test_a_float64_operations_lowering_holds_its_callers_x64_answer():
     (`_facts.x64`) around and within it holds on its caller's answer alone, taken again where x64 is off and
     never where it is on (the block's answer, recorded last, stood for its caller's)."""
     from dew import _facts
-    from dew.algebra import scaled
+    from dew.nn import scaled
 
     def computed(x):
         read.append(_facts.x64())

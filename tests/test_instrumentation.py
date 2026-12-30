@@ -1657,7 +1657,7 @@ def test_an_interrupt_at_each_point_of_the_tables_a_compile_reads_leaves_their_l
     `Resident`) leaves every lock free: another thread then takes them all (Python 3.14: one landing past a
     lock's taking, before its block armed its release, left it taken for ever)."""
     from dew._code import _Tree
-    from dew._rime.algebra import AlgebraNode, Token
+    from dew._rime.algebra import AlgebraNode, Term
     from dew.communicators import Resident
     from dew.nn.kernels import kept_lowerings
     from dew.telemetry.compiles import CACHE_EVENTS, CacheReads
@@ -1677,7 +1677,7 @@ def test_an_interrupt_at_each_point_of_the_tables_a_compile_reads_leaves_their_l
 
         body = jax.make_jaxpr(lambda x: x + key)(1.0).jaxpr
         kept_lowerings.hooked_program(body)
-        Token.value(1000 + key)
+        Term.leaf(1000 + key)
         resident.watch(key, body)
         resident.dispatched(key)
 

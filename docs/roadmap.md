@@ -11,7 +11,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 21283, 21304, 5284, 5285]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 21300]
-- Inference through the templates. [3424, 2031, 3602, 4044, 4045, 21152, 5385]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284, 21301]
 - The kernel challenge's lessons in the templates. [5271]
@@ -22,6 +21,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
+- Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 20983]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
@@ -50,7 +50,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 21305, 21307, 21323]
 - P0 findings. [16816, 16817]
-- Training & Data's tests on check 1. [21318]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
@@ -89,8 +88,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- dew-ops: the land queue, the GPU fleet and its tier. [19469, 21316, 21320, 21325]
 - Final post18 native wheels and Python correction. [19945]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [21317, 21319]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [21319]
+- dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]

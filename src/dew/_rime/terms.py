@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Literal, NamedTuple, overload
 
 import jax
@@ -37,12 +37,9 @@ from dew._rime.algebra_proofs import (
     _constant_apart,
     _declared,
     _declared_apart,
-    _deep_nonlang,
-    _deep_refine,
     _held_apart,
     _host_array,
     _magnitude,
-    _NormTrack,
     _SoftmaxTrack,
     is_opaque_dtype,
     merge_proven,
@@ -120,28 +117,7 @@ WRITTEN = {"binary": Written("binary", 2, "symbol"), "comparison": Written("comp
            "select": Written("select", 3, None), "clamp": Written("clamp", 3, None),
            "product": Written("dot", 2, None)}
 """Each kind of operation (`Operation.kind`) as its term, the one statement of the correspondence: an
-equation is written as a term by it (`_term`) and a term's operation read back by it
-(`operations_written`: a rule's left side's head, a stored term's parameters)."""
-
-
-def _written_index() -> dict[tuple[str, str | None], tuple[Operation, ...]]:
-    """Each operation of the language (`OPERATIONS`, every one declared above) under the term it is written
-    as (`WRITTEN`): by the term's constructor and the name it holds (the operation's symbol, its reduction's
-    monoid, or None where its kind's terms hold none), an operation two primitives declare (an add and JAX's
-    tangent sum) once."""
-    index: dict[tuple[str, str | None], dict[Operation, None]] = {}
-    for operation in OPERATIONS.values():
-        written = WRITTEN[operation.kind]
-        named = None if written.names is None else (
-            operation.symbol if written.names == "symbol" else operation.monoid)
-        index.setdefault((written.constructor, named), {})[operation] = None
-    return {key: tuple(held) for key, held in index.items()}
-
-
-_WRITTEN_BY = _written_index()
-"""The operations a term writes, by its constructor and the name it holds (`operations_written`)."""
-_HOLDS_NAME = {written.constructor: written.names is not None for written in WRITTEN.values()}
-"""Whether a term of each operation's constructor holds a name (its second argument)."""
+equation is written as a term by it (`_term`)."""
 
 
 @dataclasses.dataclass
@@ -253,25 +229,6 @@ def key(term: AlgebraNode | NodeArg) -> Hashable:
     return (type(term), term)
 
 
-def made_by(term: AlgebraNode | NodeArg) -> str | None:
-    """The constructor tag `term` is a call of, matching `ref(constructor)`, or None for a scalar value."""
-    if not isinstance(term, AlgebraNode):
-        return None
-    return term.op
-
-
-def ref(constructor: Callable | str) -> str:
-    """`constructor`'s canonical tag, matching `made_by(term)`."""
-    return _rime_algebra.ref_of(constructor)
-
-
-def arguments(term: AlgebraNode | NodeArg) -> tuple[NodeArg, ...]:
-    """`term`'s direct arguments (empty tuple for a scalar value)."""
-    if not isinstance(term, AlgebraNode):
-        return ()
-    return term.args
-
-
 @overload
 def args_of[Made: AlgebraNode, *Read](
     term: Made, constructor: Callable[[*Read], Made]
@@ -283,7 +240,7 @@ def args_of(term: AlgebraNode, constructor: frozenset[str] | str) -> tuple[NodeA
 
 
 def args_of(term: AlgebraNode, constructor: Callable | str | frozenset[str]) -> tuple | None:
-    """`term`'s arguments where it matches `constructor` (or a set of `ref` tags), else None."""
+    """`term`'s arguments where it matches `constructor` (or a set of its constructor tags), else None."""
     if not isinstance(term, AlgebraNode):
         return None
     return _rime_algebra.args_of(term, constructor)
@@ -360,7 +317,7 @@ def analyze(closed: jcore.Jaxpr, ranges: Ranges = None) -> Analysis:
             for index, var in enumerate(closed.invars) if isinstance(var.aval, ShapedArray)}
     constants = dict(zip(closed.constvars, closed.consts, strict=True))
     equations: list = []
-    held, apart = _proven_walk(closed.jaxpr, consts=constants, targets=None, deep=False, init=init,
+    held, apart = _proven_walk(closed.jaxpr, consts=constants, targets=None, init=init,
                                equations=equations, declared=given)
     return Analysis(closed, equations, held, apart)
 
@@ -495,7 +452,7 @@ def _cast_identities(closed: jcore.Jaxpr, env: Mapping[jcore.Var, Term],
     init = {var: (None, NOWHERE) for var in (*jaxpr.invars, *jaxpr.constvars)
             if isinstance(var.aval, ShapedArray) and jnp.issubdtype(var.aval.dtype, jnp.inexact)
             and (var not in constants or _host_array(constants[var]) is None)}
-    bounds, proved = _proven_walk(jaxpr, consts=constants, targets=targets, deep=False, init=init)
+    bounds, proved = _proven_walk(jaxpr, consts=constants, targets=targets, init=init)
     makers = {out: eq for eq in jaxpr.eqns for out in eq.outvars if out in proved}
 
     def literal_ok(value) -> bool:
@@ -633,16 +590,15 @@ def written_equations(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.JaxprEqn, Operatio
 
 
 def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None,
-                 targets: Sequence[jcore.Var] | None, deep: bool,
+                 targets: Sequence[jcore.Var] | None,
                  init: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
-                 track: _NormTrack | None = None,
-                 softmax: _SoftmaxTrack | None = None, equations: list | None = None,
-                 declared: Ranges = None,
-                 seen_jaxprs: frozenset[int] | None = None
+                 equations: list | None = None, declared: Ranges = None,
                  ) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
-    """Core walker for `proven`, shared between plain in-language proofs (`deep=False`) and deep slice
-    proofs (`deep=True`, peeling calls, `concatenate`/`slice`/`stop_gradient`, NaN guards, and L2 norms)."""
-    active_jaxprs = frozenset({id(jaxpr)}) if seen_jaxprs is None else seen_jaxprs | {id(jaxpr)}
+    """What `jaxpr` proves of each variable (`held` magnitudes and `apart`) its language's equations make,
+    over the slice `targets` read where given: each equation's proof (`_prove_equation`), a softmax's bound
+    (`_SoftmaxTrack`) and what `declared` states of it; a stopped gradient its operand's; every other
+    equation's outputs unbounded. The one walk `analyze` and `_cast_identities` share, writing each equation
+    as a region does into `equations` where given."""
     needed = programs.read_by(jaxpr.eqns, targets) if targets is not None else None
     held: dict[jcore.Var, Magnitude | None] = {}
     apart: dict[jcore.Var, Apart] = {}
@@ -667,14 +623,10 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
         return _apart_of(atom, apart)
 
     laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]] = {}
-    made_eq: dict[jcore.Var, jcore.JaxprEqn] = {}
-    norm_track = _NormTrack() if (deep and track is None) else track
-    softmax_track = _SoftmaxTrack() if softmax is None else softmax
+    softmax_track = _SoftmaxTrack()
     for index, equation in enumerate(jaxpr.eqns):
         if needed is not None and not any(var in needed for var in equation.outvars):
             continue
-        if deep and len(equation.outvars) == 1:
-            made_eq[equation.outvars[0]] = equation
         written, operation, composed = _written(equation, laid)
         if equations is not None:
             equations.append((written, operation))
@@ -683,9 +635,6 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
             facts = (_prove_equation(equation, operation.symbol, magnitude_of, apart_of)
                      if composed is None else (magnitude_of(composed[0]), apart_of(composed[0])))
             bound, proved = softmax_track.step(equation, *facts, apart_of)
-            if deep and norm_track is not None:
-                bound, proved = _deep_refine(equation, bound, proved, made_eq, magnitude_of, apart_of,
-                                             norm_track)
             if declared:
                 bound, proved = _merge_proven(out, bound, proved, declared.get(len(jaxpr.invars) + index))
             held[out], apart[out] = bound, proved
@@ -695,10 +644,6 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
             held[out], apart[out] = magnitude_of(equation.invars[0]), apart_of(equation.invars[0])
             if isinstance(equation.invars[0], jcore.Var):
                 softmax_track.passthrough(equation.invars[0], out)
-            continue
-        if deep and norm_track is not None and _deep_nonlang(
-                equation, held, apart, magnitude_of, apart_of, norm_track, softmax_track, active_jaxprs,
-                _proven_walk, programs.called):
             continue
         for var in equation.outvars:
             held[var] = None
@@ -710,18 +655,6 @@ def input_proof(value, dtype) -> tuple[Magnitude | None, Apart]:
     if is_opaque_dtype(dtype):
         return None, NOWHERE
     return _declared(value), _held_apart(_declared_apart(value), dtype)
-
-
-def proven(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None = None,
-           targets: Sequence[jcore.Var] | None = None,
-           deep: bool = False, given: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
-           ) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
-    """What `jaxpr` proves of each variable (`held` magnitudes and `apart`), without building terms or
-    interning parameters, sharing `_proven_walk` with `region` so both
-    produce identical facts when `deep=False`. With `deep=True` and optional `consts`/`targets`, walks only
-    the dependency slice of `targets` without touching tracers or device arrays, peeling called bodies and
-    tracking `concatenate`, slicing, NaN guards, and unit-norm denominators."""
-    return _proven_walk(jaxpr, consts=consts, targets=targets, deep=deep, init=given)
 
 
 def product_slack(region: Region, index: int) -> int | None:
@@ -796,27 +729,6 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
             symbol = "reciprocal"
         found.setdefault(symbol, (equation.primitive, dict(equation.params)))
     return found
-
-
-def operations_written(constructor: str, named: str | None = None) -> tuple[Operation, ...] | None:
-    """The operations a term of `constructor` (a `Term` method's name) holding the name `named` writes,
-    `_term`'s writing read back (`WRITTEN`), once for every reader (a rule's left side's head, `written_as`):
-    of its kind, the one whose symbol it holds where its
-    kind's terms hold their symbol, the reduction over the monoid it holds, each of its kind where its terms
-    hold no name (`named` read past); none where it holds a name no operation has (a variable's, None); None
-    for a constructor that writes no operation (a leaf, a literal, a state). Read from one index
-    (`_WRITTEN_BY`)."""
-    if constructor not in _HOLDS_NAME:
-        return None
-    return _WRITTEN_BY.get((constructor, named if _HOLDS_NAME[constructor] else None), ())
-
-
-def written_as(constructor: str, named: str | None = None) -> str | None:
-    """The symbol of the one operation a term of `constructor` holding `named` writes (`operations_written`);
-    None where it writes none (a leaf, a literal, a state, a name no operation has) or names none of
-    several."""
-    written = operations_written(constructor, named) or ()
-    return written[0].symbol if len(written) == 1 else None
 
 
 def _held(value: np.ndarray | complex) -> np.ndarray | complex:
@@ -901,42 +813,3 @@ def text(argument: object) -> str:
     if isinstance(argument, str):
         return argument
     raise TypeError(f"{argument!r} is no string literal")
-
-
-def real(argument: object) -> float:
-    """A floating literal argument of a term."""
-    if isinstance(argument, (int, float)) and not isinstance(argument, bool):
-        return float(argument)
-    raise TypeError(f"{argument!r} is no float literal")
-
-
-def integers(argument: object) -> tuple[int, ...]:
-    """A tuple of integer literals of a term (`Term.reduce`'s axes or a shape vector)."""
-    if isinstance(argument, tuple):
-        values: list[int] = []
-        for part in argument:
-            if not (isinstance(part, int) and not isinstance(part, bool)):
-                raise TypeError(f"{argument!r} is no integer vector literal")
-            values.append(part)
-        return tuple(values)
-    raise TypeError(f"{argument!r} is no integer vector literal")
-
-
-LANGUAGE = tuple(getattr(Term, written.constructor) for written in WRITTEN.values())
-"""The language's constructors that read terms (a leaf's and a literal's none: each kind's, `WRITTEN`): the
-one inventory every reader of the language walks (`subterms`)."""
-
-LANGUAGE_REFS = frozenset(map(ref, LANGUAGE))
-"""`LANGUAGE` by reference, as `args_of` matches a term's constructor among a set."""
-
-
-def subterms(form: Term) -> Iterator[Term]:
-    """Each distinct term `form` reads through the language, itself first."""
-    seen, pending = set(), [form]
-    while pending:
-        term = pending.pop()
-        if (named := key(term)) in seen:
-            continue
-        seen.add(named)
-        yield term
-        pending.extend(arg for arg in args_of(term, LANGUAGE_REFS) or () if isinstance(arg, Term))

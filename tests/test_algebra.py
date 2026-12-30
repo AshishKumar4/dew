@@ -1,5 +1,5 @@
-"""Dew's algebra (`dew.algebra`, docs/design/algebra.md): a jaxpr held as an e-graph, its rules applied, and
-the cheapest form under the cost model extracted, one output for one input in any process."""
+"""A traced program's portable description (`dew._keys.opaque` of its parameters' key), one for one program
+in any process, each body it shares stated once."""
 
 import jax
 import jax.numpy as jnp

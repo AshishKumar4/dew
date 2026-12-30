@@ -37,7 +37,7 @@ from dew._code import closure, code_digest, whole_digest
 APART = ("dew._apart_package",)
 print(json.dumps({name: code_digest(*roots) for name, roots in (
     ("certification", ("dew.nn.kernels.report",)), ("communicators", ("dew.communicators",)),
-    ("derivation", ("dew.algebra.extract",)), ("reader", ("dew._reader",)),
+    ("pricing", ("dew._rime.pricing",)), ("reader", ("dew._reader",)),
     ("computed", ("dew._computed",)))}
     | {"whole": whole_digest(),
        "logged": logged, "sites": closure("dew._computed")[1],
@@ -90,10 +90,10 @@ else:
         from dew import _spare
 
 
-def scan():
-    from dew.algebra import Scan
+def chunk_forms():
+    from dew.nn.kernels.recurrence_forms import forms
 
-    return Scan, gpu_target, _spare
+    return forms, gpu_target, _spare
 '''
 """A module whose imports are a lazy table's names (one a `dict.fromkeys` states, one read in a function)
 and a nested `if TYPE_CHECKING:`'s live `else`."""
@@ -127,8 +127,8 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     """An edit of Dew's code outside a store's (a trainer's), of a module only a `TYPE_CHECKING` block imports
     and of the release's version keeps every digest; one of a module imported by a lazy table's name, a
     function's own import or a nested guard's `else` changes the digest of the code importing it, one of a GPU
-    family's template (`mosaic_sm90`) the certification's, and one of the rules or the cost model an
-    extraction's, which a kernel's dispatch or a scan's derivation leaves (row 16118). An edit
+    family's template (`mosaic_sm90`) the certification's, and one of the cost model a region's pricing's,
+    which a kernel's dispatch or a recurrence's chunk forms leave (row 16118). An edit
     of certification's code (`report`, the binaries it reads, the workers only it runs) or of the opt-in
     tuner's measuring (`tuning_run`) keeps a launch's stored derivation, its kernel's stored count and the
     identity its kept lowerings key on, which read its verdicts only as the refused configs their keys hold
@@ -157,7 +157,7 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
 
     before = digests()
     assert before["computed"] == before["whole"]
-    assert before["whole"] not in (before["certification"], before["communicators"], before["derivation"],
+    assert before["whole"] not in (before["certification"], before["communicators"], before["pricing"],
                                    before["reader"])
     assert len(before["logged"]) == 1
     assert set(before["sites"]) == {"dew._computed:loaded:name", "dew._computed:cached:alias.modules"}
@@ -168,15 +168,15 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
                    package / "_apart_target.py", package / "_apart_package" / "__init__.py")
     assert ({name for name in before if kept[name] != before[name]} - {"whole", "logged"}
             == {"computed", "through"}), kept
-    for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
-                        ("nn", "kernels", "generation.py"): True, ("algebra", "extract.py"): False,
+    for parts, read in {("_spare.py",): True, ("nn", "kernels", "recurrence_forms.py"): True,
+                        ("nn", "kernels", "generation.py"): True, ("_rime", "pricing.py"): False,
                         ("_rime", "facts.py"): False}.items():
         now = digests(package.joinpath(*parts))
-        assert (now["derivation"] == kept["derivation"]) == read, parts
+        assert (now["pricing"] == kept["pricing"]) == read, parts
         assert not read or now["reader"] != kept["reader"], parts
         kept = now
     now = digests(package / "nn" / "kernels" / "assembled.py")
-    assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
+    assert now["certification"] != kept["certification"] and now["pricing"] == kept["pricing"]
     kernels = package / "nn" / "kernels"
     (kernels / "witnessed.py").write_text(WITNESSED)
     stores = _edited_run(STORES, tree, tmp_path, ())

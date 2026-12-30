@@ -29,7 +29,6 @@ from dew._interrupts import interrupts_held
 from dew.nn.kernels import generation, lowerings
 from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations
-from dew.telemetry.derivations import RECORDS_HELD
 from dew.telemetry.instrumentation import LAUNCH
 
 if TYPE_CHECKING:
@@ -70,6 +69,10 @@ _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
 _LAUNCHES: dict[str, Launch] = {}
 """Launches named by this process. A cached program may compile long after its trace ends."""
 
+RECORDS_HELD = 4096
+"""The misses a registry keeps (`_Registry.missed`), the latest; a reader of one search's own takes them in a
+`recording` scope."""
+
 
 Refused = tuple[str, tuple[str, ...] | None]
 """A kernel a compile refused, by its name, and the roles its spill stood in where the compile read them
@@ -97,8 +100,8 @@ class _Registry:
 
 @dataclasses.dataclass
 class Recorded(derivations.Recorded):
-    """The misses recorded within a `recording` scope beside the algebra's rewrites, pass timings and stored
-    lookups (`dew.telemetry.derivations.Recorded`), every one: one search's own, which its plan reports."""
+    """The misses recorded within a `recording` scope beside the marked spans that fell short of being shared
+    (`dew.telemetry.derivations.Recorded`), every one: one search's own, which its plan reports."""
     missed: list[Miss] = dataclasses.field(default_factory=list)
 
 
@@ -571,8 +574,8 @@ class _Settlement:
 
 def _reporting() -> tuple:
     """This context's `scope` registry (None: the process's) and open `recording`s: what deferred work
-    records (refusals and misses), not the algebra's records' scope (`dew.telemetry.derivations`), which no
-    deferred work records into; work that records a rewrite or a stored lookup carries that scope too."""
+    records (refusals and misses), not the marked spans' scope (`dew.telemetry.derivations`), which no
+    deferred work records into."""
     return _SCOPE.get(), _RECORDING.get()
 
 
@@ -735,9 +738,8 @@ def misses() -> tuple[Miss, ...]:
 
 @contextlib.contextmanager
 def recording() -> Iterator[Recorded]:
-    """Within the block, every miss this context records and the algebra's rewrites, pass timings and
-    stored lookups (`Recorded`, `dew.telemetry.derivations.recording`), as well as all its registry's, not
-    only a search's own; a replacement's are recorded once it is kept (`derivations.commit`)."""
+    """Within the block, every miss this context records and its marked spans (`Recorded`,
+    `dew.telemetry.derivations.recording`), as well as all its registry's, not only a search's own."""
     recorded = Recorded()
     with _records.scoped(_RECORDING, (*_RECORDING.get(), recorded)), derivations.recording(recorded):
         yield recorded
@@ -746,26 +748,23 @@ def recording() -> Iterator[Recorded]:
 @contextlib.contextmanager
 def scope() -> Iterator[None]:
     """Within the block, this context's compiles refuse and record apart from the process's: its refusals,
-    misses and the algebra's records (`dew.telemetry.derivations.scope`) start empty and go with it, other
+    misses and the marked spans' records (`dew.telemetry.derivations.scope`) start empty and go with it, other
     threads' and the process's left as they are."""
     with _records.scoped(_SCOPE, _Registry()), derivations.scope():
         yield
 
 
 @contextlib.contextmanager
-def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[Recorded]:
+def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[None]:
     """Refusals visible while deriving and compiling a replacement, each kernel with its roles (`Refused`),
-    without changing the kept program's registry or its file; every rewrite and pass the replacement's trace
-    records, which a successful replacement commits after this scope ends (`derivations.commit`)."""
+    without changing the kept program's registry or its file, nor any recording's misses."""
     registry = _registry()
     with guarded():
         proposed = dict(registry.refused)
     for identity, kernel in entries:
         proposed[identity] = _joined(proposed.get(identity, frozenset()) | {kernel})
-    # Record lookup work immediately, and the replacement's rewrites only once it is kept.
-    proposal = Recorded()
-    with _reported_in((_Registry(refused=proposed), (proposal,))), derivations.proposing(proposal):
-        yield proposal
+    with _reported_in((_Registry(refused=proposed), ())):
+        yield
 
 
 def _new_miss(miss: Miss) -> bool:

@@ -215,7 +215,7 @@ def test_a_symbolic_reverse_saves_only_the_factor_its_gradient_reads():
 
 def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
     """A marked span of a function no statement holds (one reading a lock) computes its value, traced at each
-    call, each counted where the algebra's records are read (`derivations.spans`)."""
+    call, each counted where the spans' records are read (`derivations.spans`)."""
     import threading
 
     from dew.nn import derivatives

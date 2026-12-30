@@ -72,7 +72,7 @@ def _intra_rows_kernel(chunk_ref, q_ref, k_ref, decay_refs, beta_ref, aqk_ref, a
     `safe_gate=False` path) takes the diagonal 16-token blocks so, and factors every block below them
     through its sub-chunk's first row (`(q exp2(g_i - g_n)) (k exp2(g_n - g_j))`, chunk_intra.py:43-391):
     two exponentials rounded and one more product a term, against one exponential here (Dew's portable
-    math's, `dew.algebra.scan`'s decays), not factored blocks moving decayed keys from sub-chunk to
+    math's, `dew.nn.kernels.decays`), not factored blocks moving decayed keys from sub-chunk to
     sub-chunk, which lose scores and the inverse the pairwise form's precision. A program per place of a
     chunk, where fla's searches the token's sequence; a place
     past the chunk's end does nothing. Each pair's decay is of the separated prefix (`algebra.between`):

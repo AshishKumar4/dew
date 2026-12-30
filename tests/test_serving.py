@@ -28,6 +28,7 @@ from serving_support import (
     Served,
     assert_drawn_alone,
     assert_flows,
+    assert_same_draws,
     assert_same_generation,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
@@ -51,6 +52,7 @@ from sharded import assert_sharded
 from dew.inference import TextGeneration
 from dew.inference.banks import HeldBanks
 from dew.inference.serving import DenseKV, PagedKV, Server
+from dew.inference.serving_kernel import joined
 from dew.mesh import BATCH_AXES
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
@@ -489,46 +491,18 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
 
 def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leave():
     """A server whose blocks feed four tokens to a row alone, two to each of two or three and one to each of
-    more (`Speculative.schedule`): a row draws alone, three join it, and it draws on alone once they end, each
-    decoding step as wide as that many rows are scheduled, and every request draws the greedy tokens the lone
-    call draws, whose one row takes the longest blocks. Pairs that name no order of counts, or a block past
-    the plan's, are refused."""
+    more (`Speculative.schedule`). In steps as wide as the plan's block, over weights whose every draft is
+    kept, each block feeds a row as many tokens as the schedule gives the rows that draw in it, one more drawn
+    as the row begins. Where narrower steps compile as rows come to them, a row draws alone, three join it,
+    and it draws on alone once they end, each decoding step as wide as that many rows are scheduled, and every
+    request draws the greedy tokens the lone call draws, whose one row takes the longest blocks. Pairs that
+    name no order of counts, or a block past the plan's, are refused."""
     from process_support import compiled_while
 
     lone = flow_task("depths")
     lone = dataclasses.replace(lone, sampling=dataclasses.replace(
         lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1), (8, 3)))))
-    requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
-    server = narrowing(Server.from_task(lone, slots=4, capacity=128, cache=DenseKV()))
-
-    def widths() -> set[int]:
-        return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
-
-    tickets = submitted(server, requests[:1])
-    for _ in range(3):
-        stepped(server)
-    assert widths() == {4}
-    tickets += submitted(server, requests[1:], first=1)
-    while server.busy:
-        stepped(server)
-    assert widths() == {4, 2, 1}
-    assert_drawn_alone(tickets, lone, requests)
-
-    # The same schedule in a pool that holds only two rows. Preparing it should compile no step
-    # for four or eight rows, nor a one-row decode narrowed for two.
-    small = Server.from_task(lone, slots=2, capacity=128, cache=unshared(64), repeatable=True)
-    small.prepare([3])
-    with compiled_while(Server, "step") as compiled:
-        tickets = served(small, requests[:2])
-    assert not compiled, compiled
-    assert_drawn_alone(tickets, lone, requests[:2])
-    programs = small.programs.over
-    assert {(h.rows, h.tokens) for h in programs.decodes | {small.sizes.whole}} == {(1, 4), (2, 2), (2, 4)}
-    assert {h.tokens for held in programs.admits.values() for h in held} == {2, 4}
-
-    # Steps as wide as the plan's block, over weights whose every draft is kept: each block feeds a row as
-    # many tokens as the schedule gives the rows that draw in it, one more drawn as the row begins.
-    server = Server.from_task(lone.bind(jax.tree.map(jnp.zeros_like, lone.variables)), slots=4, capacity=64,
+    server = Server.from_task(lone.bind(jax.tree.map(jnp.zeros_like, lone.variables)), slots=4, capacity=128,
                               cache=DenseKV())
     reads, budgets = list[dict[int, int]](), (8, 12, 20, 36)
     for key, budget in enumerate(budgets):
@@ -545,9 +519,66 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
             held[key] = drawn
     assert {len(read) for read in reads} >= {1, 2, 3, 4}, reads
     assert {call.placement.width for call in server.programs.calls.values()} == {None}
+
+    def widths() -> set[int]:
+        return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
+
+    requests = [((5, 6, 7), 60), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
+    server.reload(lone.variables)
+    narrowing(server)
+    tickets = submitted(server, requests[:1])
+    for _ in range(3):
+        stepped(server)
+    assert widths() == {4}
+    tickets += submitted(server, requests[1:], first=1)
+    while server.busy:
+        stepped(server)
+    assert widths() == {4, 2, 1}
+    assert_drawn_alone(tickets, lone, requests)
+
+    # The same schedule in a pool that holds only two rows. Preparing it should compile no step
+    # for four or eight rows, nor a one-row decode narrowed for two.
+    small = Server.from_task(lone, slots=2, capacity=64, cache=unshared(32), repeatable=True)
+    small.prepare([3])
+    pair = [requests[3], requests[1]]
+    with compiled_while(Server, "step") as compiled:
+        tickets = served(small, pair)
+    assert not compiled, compiled
+    assert_drawn_alone(tickets, lone, pair)
+    programs = small.programs.over
+    assert {(h.rows, h.tokens) for h in programs.decodes | {small.sizes.whole}} == {(1, 4), (2, 2), (2, 4)}
+    assert {h.tokens for held in programs.admits.values() for h in held} == {2, 4}
+
     for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
         with pytest.raises(ValueError):
             Speculative(block=4, schedule=schedule)
+
+
+def test_a_prompt_asked_again_drafts_from_the_places_its_first_did():
+    """A prompt of two lanes asked twice of a server whose policy reads no row's tokens, so that none are
+    written to its rows' histories: the second starts past the pages the first wrote, none of whose tokens is
+    in a piece of its own, and its row still counts every token it holds, which places its depths' drafts
+    after them, so its blocks propose and keep what the first's did (`Server.survival`)."""
+    lone = flow_task("wide depths")
+    lone = dataclasses.replace(lone, sampling=Sampling(temperature=0, pad_token_id=0,
+                                                       strategy=Speculative(block=3)))
+    ((prompt, budget),) = laned((104, 14))
+    told = []
+    with kernels_of("sm90"):
+        server = Server.from_task(lone, slots=2, cache=PagedKV(page_size=16, pages=20, prefix_cache=True),
+                                  **IN_LANES)
+        assert server.sizes.lane is not None and not server.programs.recalls
+        for _ in range(2):
+            (ticket,) = submitted(server, [(prompt, budget)])
+            server.run()
+            state = joined(server._resident, server._carried)
+            assert int(state.valid.sum(axis=1).max()) == len(prompt) + budget
+            told.append((server.survival, ticket.result()))
+    assert server.prefix_hits == 96
+    (first, asked), (both, again) = told
+    assert_same_draws(again, asked)
+    for field in dataclasses.fields(first):
+        np.testing.assert_array_equal(getattr(both, field.name), 2 * getattr(first, field.name), field.name)
 
 
 @pytest.mark.parametrize("decode_steps, read", [(4, [1, 5, 9, 10]), (1, list(range(1, 11)))],
@@ -742,15 +773,15 @@ def test_a_prompt_seated_behind_a_withdrawn_writer_of_its_page_computes_its_own_
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
     """A one-slot server of a hybrid decoder keeping prefix states: a request of one page and a budget of one
-    finishes, its slot held until its state at the page's end is kept; the step after keeps it and seats the
-    request behind, which draws in that step's call (row 17726)."""
+    is sure to finish in the call that admits it, its slot held until its state at the page's end is kept; the
+    step after reads that call before it makes another, keeps the state and seats the request behind, which
+    draws in that step's call (row 17726)."""
     server = Server.from_task(hybrid_task(), slots=1, capacity=64, cache=held(8, prefix_states=4))
     first, second = submitted(server, [((1, 2, 3, 4), 1), ((5, 6, 7), 4)])
     server.step()
+    assert not first.done()
     server.step()
-    assert first.done() and not second.running()
-    server.step()
-    assert second.running() and server.occupancy == 1
+    assert first.done() and second.running() and server.occupancy == 1
     server.run()
     assert second.result() is not None
 
