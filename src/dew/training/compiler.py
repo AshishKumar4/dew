@@ -7,8 +7,10 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import gc
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -91,8 +93,9 @@ from dew.training.distributed import (
 )
 from dew.training.guided import Trials, guided_compile
 from dew.training.memory import (
+    LiveSet,
+    MemoryMiss,
     admitted_or_missed,
-    ceiling_headroom,
     climb_to,
     code_bytes,
     layer_gathers,
@@ -122,12 +125,12 @@ from dew.training.planning import (
     Restoring,
     Room,
     Rung,
-    held_objects,
     settled,
     splits,
 )
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
+from dew.training.refused import beyond, carried, keep_refusal, measured_whole, past_refusal
 from dew.training.rungs import (
     fingerprint,
     kept_counted,
@@ -150,6 +153,44 @@ if TYPE_CHECKING:
     from dew.training.execution import HostExecution, HostPlan
     from dew.training.interval import Interval
     from dew.training.transaction import Committed
+
+
+TRACING_COLLECTIONS = 50_000
+"""The allocations between collections of Python's youngest generation while a plan search runs
+(`held_objects`), past CPython's 700: its traces allocate millions of short-lived objects."""
+
+_HELD = 0
+"""The blocks of `held_objects` open, across nesting and threads."""
+
+_HELD_GUARD = threading.Lock()
+
+_THRESHOLDS: list[int] = []
+"""Python's collection thresholds as the first open block of `held_objects` found them."""
+
+
+@contextlib.contextmanager
+def held_objects() -> Iterator[None]:
+    """Within the block, the youngest generation of Python's collector collects every `TRACING_COLLECTIONS`
+    allocations: a plan search's traces, compiles and bookkeeping make millions of short-lived objects, and
+    each full collection their collections led to walked the long-lived ones beside them (row 2440). The
+    process's permanent generation is no part of it: a freeze is the process's own to make and undo (one made
+    before Dew was imported reads as CPython 3.12's own immortal objects do, which each collection returns to
+    it), so the block never freezes nor unfreezes. Nested and concurrent blocks share one threshold; the last
+    to leave restores the process's."""
+    global _HELD
+    with _HELD_GUARD:
+        if not _HELD:
+            _THRESHOLDS[:] = gc.get_threshold()
+            gc.set_threshold(TRACING_COLLECTIONS, *_THRESHOLDS[1:])
+        _HELD += 1
+    try:
+        yield
+    finally:
+        with _HELD_GUARD:
+            _HELD -= 1
+            if not _HELD:
+                gc.set_threshold(*_THRESHOLDS)
+
 
 _log = logging.getLogger(__name__)
 
@@ -946,6 +987,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         # A pre-placement search retains its plan or refusal until the first placed compile.
         self._unplaced: Unplaced | None = None
         self._refused: tuple[Hashable, PlanRefused] | None = None
+        # The misses of another layout's search (`anew`), which this compiler's first reads.
+        self._known: Mapping[tuple[str, int], tuple[Probe, MemoryMiss, LiveSet]] = {}
         # Transfer each provisional release to the compile that selects the winning executable.
         self._settle: Callable[[Planned | None], None] | None = None
         self._settles: list[Callable[[Planned | None], None]] = []
@@ -1294,10 +1337,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         """Settle this background search when the next compile chooses a step."""
         self._settles.append(release)
 
-    def anew(self) -> StepCompiler[L, E]:
-        """Reuse the trace settings under another layout without carrying over its plan."""
-        return StepCompiler(self.objective, self.stated_links, self.ahead, self.phase_passes, self.remat,
-                            remat_stated=self.remat_stated, run=self.run, keeps=self._keeps)
+    def anew(self, freed: int | None = None) -> StepCompiler[L, E]:
+        """Reuse the trace settings under another layout without carrying over its plan. One that differs by
+        holding up to `freed` fewer bytes on each device reads, in its first search, what this one's refusal
+        measured to miss by more (`carried`)."""
+        other = StepCompiler(self.objective, self.stated_links, self.ahead, self.phase_passes, self.remat,
+                             remat_stated=self.remat_stated, run=self.run, keeps=self._keeps)
+        if freed is not None and self._refused is not None:
+            other._known = carried(self._refused[1], freed)
+        return other
 
     @property
     def unplaced(self) -> Planned | None:
@@ -1446,14 +1494,14 @@ class StepCompiler[L, E](Ladder[L, E]):
         there. Refused only where the search measured every candidate a search on the placed devices could
         reach: each rung it asked at every split (`PlanRefused.candidates`), none passed over, each lighter
         form of them measured or measured to free nothing (`PlanRefused.variants`,
-        `FitSearch.unmeasured_lighter`), its search begun at the base rung (no record
-        or checkpoint naming one, which a placed search of other shardings may not read,
-        `PlanRefused.recorded_start`), what the start frees known (none where an aliased held array leaves it
-        unknown, `Start.freed`), every miss measured and each beyond that room on some process (a
-        candidate's room is its tightest device's; row 11712: a 4B step on two H100s at its one split, short
-        by 70 GiB of 72.71 free at each of four rungs, searched them all again once its state was placed,
-        1.5 h). Else the placed devices are searched again (`compile`). Every process decides together, each
-        reading its own devices within one agreement (`agreed`)."""
+        `FitSearch.unmeasured_lighter`) or bound to free too little (`PlanRefused.releasable`), its search
+        begun at the base rung (no record or checkpoint naming one, which a placed search of other shardings
+        may not read, `PlanRefused.recorded_start`), what the start frees known (none where an aliased held
+        array leaves it unknown, `Start.freed`), every miss measured and each beyond that room on some
+        process (a candidate's room is its tightest device's; row 11712: a 4B step on two H100s at its one
+        split, short by 70 GiB of 72.71 free at each of four rungs, searched them all again once its state
+        was placed, 1.5 h). Else the placed devices are searched again (`compile`). Every process decides
+        together, each reading its own devices within one agreement (`agreed`)."""
         kept, self._refused = self._refused, None
         # The search's outcome is every process's (`FitSearch.gather`), and so is the batch it was over.
         if kept is None or kept[0] != signature:
@@ -1461,19 +1509,12 @@ class StepCompiler[L, E](Ladder[L, E]):
         refusal = kept[1]
         probes = refusal.probes
 
-        def rungs(split: int | None = None) -> set[str]:
-            return {probe.rung_key for probe in probes
-                    if split is None or probe.split == split}
-
         def report() -> tuple[bool, list[bool], int | None]:
             """This process's answer: whether its search measured every candidate a placed search could
-            reach, whether each candidate misses by more than placing frees here, and what it frees; read
-            within one agreement, so a process whose read fails ends every process's with its error."""
-            whole = (bool(probes) and bool(refusal.candidates) and not refusal.variants
-                     and not refusal.recorded_start
-                     and all(probe.fits or isinstance(probe.headroom, int) for probe in probes)
-                     and all(rungs(split) == rungs() for split in refusal.candidates))
-            room = freed() if whole else None
+            reach (`refused.measured_whole`), whether each candidate misses by more than placing frees
+            here (`refused.beyond`), and what it frees; read within one agreement, so a process whose read
+            fails ends every process's with its error."""
+            room = freed() if measured_whole(refusal) else None
             if room is None:
                 # Searched again on the placed devices: the start's compile keeps its overlap.
                 return False, [False] * len(probes), None
@@ -1482,20 +1523,10 @@ class StepCompiler[L, E](Ladder[L, E]):
             if begun is not None:
                 begun.attempt.ended()
             devices = local_devices(mesh)
+            return True, [beyond(refusal, probe, devices, room) for probe in probes], room
 
-            def beyond(probe: Probe) -> bool:
-                # Its miss read again at each allocator's ceiling, no GPU's free bytes capping a growing
-                # pool, which another process may give back by the time the state is placed
-                # (`ceiling_headroom`), by the terms its executable was admitted by (row 11712's review).
-                if probe.fits or probe.admitted is None:
-                    return False
-                margin = ceiling_headroom(devices, *probe.admitted)
-                return margin is not None and -margin > room
-
-            return True, [beyond(probe) for probe in probes], room
-
-        whole, beyond, room = agreed("a step's refusal before its state is placed", report)
-        every = from_every_process([whole, beyond])
+        whole, misses, room = agreed("a step's refusal before its state is placed", report)
+        every = from_every_process([whole, misses])
         if len({len(each[1]) for each in every}) != 1:
             return
         blocked = [any(column) for column in zip(*(each[1] for each in every), strict=True)]
@@ -1869,14 +1900,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         self._plans[(layout, passes)] = Plan(rung, split, self._plan_policy(policy))
 
     def _search_start(self, state: TrainState, batch: Batch, candidates: Sequence[int], mesh: Mesh,
-                      settings: StepSettings, *, examples: int | None = None
+                      settings: StepSettings, *, examples: int | None = None, unplaced: bool = False
                       ) -> tuple[Path | None, dict[str, JSON], JSON, Path | str | None, tuple]:
         """Where the step's search starts: the plan compiled ahead, else this process's own search of the
         step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
         measured split reused only under the policy that measured it (`search_policy`); with where that record
         is kept and its key, which the search's rung is kept under (`keep_rung`), the start's source and the
         policy, the run's stated FSDP link among it, which prices a lighter remat's microbatches
-        (`FitSearch.lighter`)."""
+        (`FitSearch.lighter`). A record of a search that found no plan is that refusal, raised where this one
+        is made before its state is placed too (`unplaced`) and it holds here still (`past_refusal`)."""
         policy = search_policy()
         plan_policy = self._plan_policy(policy)
         ahead = None if self.ahead is None else self.ahead.plan
@@ -1888,6 +1920,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                                                    gather_rate=self.gather_rate,
                                                    consult=ahead is None and not own,
                                                    examples=examples)
+        recorded = past_refusal(recorded, mesh, record_path, unplaced=unplaced)
         source: Path | str | None = record_path
         if ahead is not None:
             recorded, source = ahead, "the ahead step"
@@ -1920,7 +1953,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                                  plan=self._plan_traces)
 
         record_path, key, recorded, source, policy = self._search_start(
-            state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
+            state, batch, candidates, mesh, settings, examples=stepping.shape.examples,
+            unplaced=unplaced is not None and resumed is None)
         # The effort its devices compile its options at (`memory.pipelines`), which its records state as run.
         self.pipelined = self.pipelined and pipelines(mesh.devices.size)
         before = self.current()
@@ -1962,18 +1996,21 @@ class StepCompiler[L, E](Ladder[L, E]):
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
-            pipelined=self.pipelined,
+            pipelined=self.pipelined, tuned=settings.tune_kernels,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh))
+            frontier=frontier, link_rate=functools.partial(self.link_rate, mesh), known=self._known)
+        self._known = {}
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
             self._settle = functools.partial(search.released_unplanned, settled=True)
         try:
             planned, probes = search.admitted(candidates, index, cold=cold)
-        except PlanRefused as refused:
+        except PlanRefused as refusal:
             # Begun where a record or a checkpoint named, which a search of other shardings may not read.
-            refused.recorded_start = recorded is not None or resumed is not None
+            refusal.recorded_start = recorded is not None or resumed is not None
+            if unplaced is not None:
+                keep_refusal(record_path, key, refusal)
             if not search.provisional:
                 # A placed search that took no plan keeps none of what it compiled; a provisional one's
                 # is released by its owner (`_provisional`).

@@ -385,9 +385,9 @@ def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked
     fake = SimpleNamespace(rung_now=lambda: start, remat_set=True, loop_gathered=False, asked=[],
                            rung=lambda: "start", ruled_out=lambda split: False, said=lambda named: None)
 
-    def start_walked(candidates, first):
+    def start_walked(candidates, first, named):
         fake.folded[2] = gathered  # Asked gathered at two, which missed, as did the block where it lies.
-        return None, None
+        return None, None, False
 
     def climbed(candidates, rung, resumed, named):
         seen.append((list(fake.asked), list(named)))
@@ -1754,7 +1754,8 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     template (a CPU's) starts whole. A search compiled ahead for a GPU, whose forecast lowers its start first
     (`FitSearch.prospective`), starts there alike: a bf16 model's plain head, whose tiled gradients the GPU's
     own selector puts on the template (`linear_ce.takes_head_gradients`), at its tile, an fp32 one's whole.
-    Each step it lowers is a probe's: none lowered to be let go."""
+    Each step it lowers is a probe's, or the one lowered beside its start's compile while it ran
+    (`FitSearch.beside_start`, `lowered_beside`): none other lowered to be let go."""
     from dew.objectives.lm import chunked
     from dew.telemetry.compiles import Ledger
 
@@ -1780,7 +1781,7 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
     assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
     lowered = [program.where for program in steps.programs if program.kind == "lowered"]
-    assert len(lowered) == len(heads), (lowered, heads)
+    assert len(lowered) == len(heads) + ("lowered_beside" in trainer.plan), (lowered, heads)
 
 
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,
