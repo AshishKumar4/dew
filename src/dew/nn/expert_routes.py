@@ -356,12 +356,15 @@ class Gathered(NamedTuple):
 
 
 @runtime_checkable
-class WeighsHidden(Protocol):
+class WeighsHidden[Parameters](Protocol):
     """An expert projection that multiplies each row's routing weight (`Gathered.weights`) into its hidden
     row, where `weighs_hidden`: one that rounds the hidden rows after, at scales no weight passes through."""
 
     @property
     def weighs_hidden(self) -> bool: ...
+
+    def __call__(self, tokens: jax.Array | Gathered, sizes: jax.Array, expert_ids: jax.Array,
+                 parameters: Parameters) -> tuple[jax.Array, tuple[jax.Array, ...]]: ...
 
 
 def weighed_by(project: Callable, weights: jax.Array) -> tuple[jax.Array | None, jax.Array]:
