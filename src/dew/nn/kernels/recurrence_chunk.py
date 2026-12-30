@@ -852,13 +852,13 @@ class Produced(Protocol):
 
 _DECAY_GRADIENT = (
     "a decay a head's gradient on Rime's linear rule (Mamba2's rated scan in every form of it, a linear "
-    "write gate's, Mamba-3's, a log-linear attention's levels): the rule's WY-key backward sums each "
-    "step's from its chunk's cumulative exponents' terms, which cancel to their products' rounding (its "
-    "rate's error 2.8e12 times mamba_ssm's under decays near zero on an A10G); its forward and a gradient "
-    "leaving its decay alone run there, its decay's training on another kernel, and a run naming Rime for "
-    "it is refused that gradient, until its launches give each step's own")
+    "write gate's, Mamba-3's, a log-linear attention's levels): each step's own on its launches, held to "
+    "its release's on a GPU before Rime trains it (mamba_ssm's rated scan, fla's simple GLA), a write "
+    "gate's with its intermediates whole under either policy (docs/design/kernel-templates.md), which the "
+    "launches round to the tokens' dtype; its forward and a gradient leaving its decay alone run there, its "
+    "decay's training on another kernel, and a run naming Rime for it is refused that gradient")
 """Why Rime's linear rule takes no training of a head's decay (`_trains_decay`, ledger 21335): a capability,
-so a run naming Rime gets a refusal, never the known-wrong gradient."""
+so a run naming Rime gets a refusal, never a gradient unqualified or rounded past its form's contract."""
 
 
 def _trains_decay[C: Produced](unsafe: Callable[[C], bool]) -> Requirement[C]:
