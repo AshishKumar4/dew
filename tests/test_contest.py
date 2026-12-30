@@ -507,13 +507,16 @@ def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_ex
         # the state on alike: the same companions and placements, the window the one thing a split shapes.
         search.at(taken.at)
         assert search.timed and search.fits_here(2)
-        compiled, fits_here, told, priced = [], search.fits_here, [], Priced(None, 2, 0.0, None)
+        compiled, fits_here, told = [], search.fits_here, []
+        priced, record = Priced(None, 2, 0.0, Floor(1.0, 1.0, 0.0)), search.current()
         search.fits_here = lambda split: compiled.append(split) or fits_here(split)
         # Where the fit admits a deferred contest, the order's first place is held uncompiled with its floor
-        # (`Deferral`, none read here), the plan's timed updates to tell whether it compiles at all.
+        # at its split (`Deferral`, four calls' reads of a second each), the plan's timed updates to tell
+        # whether it compiles at all, the search back at the fit.
         contested, search.contests = search.contests, search.contests._replace(deferred=True)
         assert attempted(search, (place for place in [(taken.at, 4), (taken.at, 8)]), [], priced) == 2
-        assert compiled == [] and (search.deferral.split, search.deferral.floor) == (4, 0.0), compiled
+        assert (compiled, search.deferral) == ([], Deferral(4, record, 4.0)), (compiled, search.deferral)
+        assert search.rung_now() == taken.at
         search.contests, search.deferral = contested, None
 
         def order():
