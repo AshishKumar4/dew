@@ -69,7 +69,7 @@ from .attention_masks import repeat_kv_heads
 from .blocks import normal_kernel
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
-from .joined import joined_dense, joins, projected_output
+from .joined import joined_dense, joins, projected_output, side_by_side
 from .kernels import generation, recurrence_algebra
 from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
@@ -2020,6 +2020,10 @@ class GatedDeltaNet(nn.Module):
                 b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_PROJ), -1, 0)
             else:
                 b, a = (projected(dense, HEADS[:3]) for dense in gates)
+            if (plan := side_by_side((self.in_proj_qkv, self.in_proj_z), x)) is not None:
+                mixed, z = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_PROJ)
+                            for part in plan())
+                return mixed, z, b, a
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
         else:
             qkvz, ba = projected(self.in_proj_qkvz), projected(self.in_proj_ba)
