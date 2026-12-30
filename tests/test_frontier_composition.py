@@ -735,22 +735,24 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
 
     def _is_a_grad(ops: Sequence[tuple[tuple[int, ...], str]],
                    res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
-        """Unambiguous 3D `dA` `dot_general` (`normed [T, width]` x `d_low [T, knots, rank]` -> 3D
-        permutation of `(knots, width, rank)`), mathematically disjoint from 2D `dB` `grouped_tgmm`."""
-        a_shapes = ((knots, width, rank), (width, knots, rank), (knots, rank, width))
+        """Unambiguous `dA` `dot_general` (`normed [T, width]` x `d_low [T, depth]` -> `(width, depth)` or
+        3D `(knots, width, rank)` permutation), mathematically disjoint from `dB` `grouped_tgmm`."""
+        a_shapes = ((width, depth), (knots, width, rank), (width, knots, rank), (knots, rank, width))
         if not any(sh in a_shapes for sh, _ in res):
             return False
         x_rows = {math.prod(sh[:-1]) for sh, dt in ops
                   if dt == "bf16" and len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows
                   and sh[-1] == width}
-        low_rows = {math.prod(sh[:-2]) for sh, dt in ops
-                    if dt == "bf16" and len(sh) >= 3 and sh[-2:] == (knots, rank)}
+        low_rows = ({math.prod(sh[:-1]) for sh, dt in ops
+                     if dt == "bf16" and len(sh) >= 2 and sh[-1] == depth}
+                    | {math.prod(sh[:-2]) for sh, dt in ops
+                       if dt == "bf16" and len(sh) >= 3 and sh[-2:] == (knots, rank)})
         return bool(x_rows & low_rows)
 
     def _is_b_grad(ops: Sequence[tuple[tuple[int, ...], str]],
                    res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
         """Unambiguous 2D `dB` contraction (`low [local_rows, depth]` x `d_out [local_rows, width]` ->
-        `[(1,) depth, width]`), mathematically disjoint from 3D `dA`."""
+        `[(1,) depth, width]`), mathematically disjoint from `dA`."""
         return (any(sh[-2:] in ((depth, width), (width, depth)) for sh, _ in res)
                 and any(dt == "bf16" and len(sh) >= 2 and sh[-1] == depth
                         and math.prod(sh[:-1]) in valid_rows for sh, dt in ops)
@@ -759,9 +761,13 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
 
     gmm = [c for c in launched_calls if c.kind == "rime" and c.name in ("gemm", "grouped_gmm")]
     tgmm = [c for c in launched_calls if c.kind == "rime" and c.name == "grouped_tgmm"]
-    fwd_a = any(any(sh == (knots, width, rank) and dt == "bf16" for sh, dt in ops)
+    fwd_a = any(any(sh in ((width, depth), (knots, width, rank)) and dt == "bf16" for sh, dt in ops)
                 and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
-                        for sh, dt in ops) for ops, _ in dots)
+                        for sh, dt in ops)
+                and any((len(sh) >= 2 and sh[-1] == depth and math.prod(sh[:-1]) in valid_rows)
+                        or (len(sh) >= 3 and sh[-2:] == (knots, rank) and math.prod(sh[:-2]) in valid_rows)
+                        for sh, _ in res)
+                for ops, res in dots)
     fwd_b = (any(any(_is_b(sh) and dt == "bf16" for sh, dt in ops)
                  and any(_is_low(sh, dt) for sh, dt in ops) for ops, _ in dots)
              or any(any(_is_low(sh, dt) for sh, dt in c.signature[0])
@@ -770,7 +776,8 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
     b_tgmm = [c for c in tgmm if _is_b_grad(c.signature[0], c.signature[1])]
     assert fwd_a and fwd_b and rev_a and b_tgmm, (
         fwd_a, fwd_b, rev_a, [(c.name, c.signature) for c in tgmm],
-        [(ops, res) for ops, res in dots if any(width in sh and rank in sh for sh, _ in (*ops, *res))][:8],
+        [(ops, res) for ops, res in dots
+         if any(width in sh and (rank in sh or depth in sh) for sh, _ in (*ops, *res))][:8],
     )
     for b_call in b_tgmm:
         low_ops = [sh for sh, dt in b_call.signature[0]

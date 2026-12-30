@@ -946,9 +946,14 @@ class _Lowering:
     records_unending: bool
     onward: bool
     rooted: bool
+    indexed: bool
+    """Whether its rows are read by index past its stages (`_checked`), as a global shuffle of them needs."""
     one_to_one: bool
     """Whether the cache holds one record for each input (`_indexed_cache`), so a memory or indexed
     read reads it by index, in the order the uncached stages would make (`dew.data.lowering._Inputs`)."""
+    passes_at: int
+    """Where a training read cut per share repeats this order where it repeats nowhere
+    (`dew.data.lowering._Build.shared`), as the index of the stage it comes before (`_checked`)."""
     stages: tuple[Stage, ...]
     draws: tuple[float, ...] = ()
     """A mixture's draw weights as its read draws its members (`priced`): its weights, or by tokens of
@@ -1054,12 +1059,14 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
         if not held:
             break
         eager += held
-    per_share = _checked(pipeline, read, ancestry, eager, validation=validation, promotion=promotion,
-                         sealing=sealing)
-    if read != "streamed":
-        _regrouped(pipeline, read, eager)
     by_tokens = isinstance(source, Mixture) and source.tokens is not None
     stated = by_tokens and all(_states_its_targets(child) for child in nested)
+    # A mixture or a concatenation is read by index only where each member is.
+    indexed = read != "streamed" and all(child.indexed for child in lowered)
+    per_share, indexed, passes_at = _checked(pipeline, read, ancestry, eager, indexed=indexed,
+                                             validation=validation, promotion=promotion, sealing=sealing)
+    if read != "streamed":
+        _regrouped(pipeline, read, eager)
     per_share = per_share or (by_tokens and not stated)
     per_share = per_share or any(child.per_share for child in lowered)
     lowered = tuple(_cut(child, per_share, validation) for child in lowered)
@@ -1105,7 +1112,9 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
         records_unending,
         onward,
         not repeats and not any(ends(stage) for stage in steps),
+        indexed,
         cache is not None and _indexed_cache(stages[:cache], read),
+        passes_at,
         tuple(stages),
     )
     configured = any(isinstance(stage, Configured) for stage in steps)
@@ -1265,17 +1274,22 @@ def _checked(
     ancestry: tuple[Stage, ...],
     eager: int,
     *,
+    indexed: bool,
     validation: bool,
     promotion: bool,
     sealing: bool = False,
-) -> bool:
-    """Walk the stages once, refusing what no lowering takes where it stands,
-    and say whether the order must be cut per share. A `sealing` pass (a snapshot's) is a scored one whose
-    draws stand as its records do in the one order it seals: no draw of its is held to the canonical index
-    (row 10567)."""
+) -> tuple[bool, bool, int]:
+    """Walk the stages once, from rows read by index where `indexed`, refusing what no lowering takes where
+    it stands, and say whether the order must be cut per share, whether it is still read by index past
+    them, and where a read cut per share that repeats it nowhere repeats it: past the last whole shuffle
+    its rows reach by index, each kept in its place before it, so each pass draws each of the share's
+    rows once in an order of its own, as `shuffle(seed).repeat()` reads them, where a shuffle of the
+    endless repeat would draw them with replacement; else at its root (0).
+    A `sealing` pass (a snapshot's) is a scored one whose draws stand as its records do in the one order
+    it seals: no draw of its is held to the canonical index (row 10567)."""
     from dew.data.handoff import pooled
     random = next((_identity(stage).name for stage in ancestry if isinstance(stage, RandomMap)), None)
-    indexed, batched, workers, host = read != "streamed", False, False, False
+    batched, workers, host = False, False, False
     canonical = True
     finite = not any(isinstance(stage, Repeat) for stage in ancestry)
     source = pipeline.source
@@ -1285,7 +1299,7 @@ def _checked(
     # Where a memory read's share lays the examples a bound counts across windows (`_drawn_cut`), it holds
     # them all to draw them in any order (`dew.data.completion.released`).
     ran = _written(source, ())
-    laid = False
+    laid, keeping, passes_at = False, True, 0
     for index, stage in enumerate(pipeline.stages):
         if not isinstance(stage, _STAGES):
             raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} is not a pipeline stage "
@@ -1330,6 +1344,14 @@ def _checked(
         # A stage on a pool of its own hands its records on as its pool makes them: a stream, cut per
         # share.
         on_pool = pooled(stage) and index >= eager
+        # Each row kept in its place before a whole shuffle its rows reach by index: a map, a cache of
+        # one record an input, on no pool of its own.
+        whole = isinstance(stage, Shuffle) and stage.window is None and stage.block_shards is None
+        if keeping and indexed and whole:
+            passes_at = index + 1
+        kept = isinstance(stage, (Map, RandomMap, MapWithIndex)) or (
+            isinstance(stage, Artifact) and _indexed_cache(prefix, read))
+        keeping = keeping and (whole or (kept and not drops and not on_pool))
         streams = isinstance(stage, (Interleave, Workers, BatchStage, TokenBudget)) or (
             drops and index >= eager
         ) or on_pool
@@ -1354,7 +1376,7 @@ def _checked(
         elif host and not isinstance(stage, (Workers, Prefetch)):
             raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} follows a host batch step")
         prefix.append(stage)
-    return per_share
+    return per_share, indexed, passes_at
 
 
 def _capabilities(pipelines: Sequence[Pipeline], read: Read, provision: bool,

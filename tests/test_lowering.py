@@ -137,6 +137,68 @@ def test_a_compiled_gemm_reports_the_kernel_that_ran_its_rime_candidate(explicit
     assert ran_rime == explicit, launches
 
 
+class _Moduleless(jax.stages.Compiled):
+    """A compiled program no module of which a count can read, placed on `platform`: Rime's plan (its
+    plugin's, `dew.telemetry.hlo.rime_compiled`), its cost stated; or a compile-only executable holding no
+    runtime one (`dew.telemetry.hlo.compiled_modules`)."""
+
+    def __init__(self, platform: str):
+        self.placed = (SimpleNamespace(device_set=[SimpleNamespace(platform=platform)]),)
+
+    @property
+    def input_shardings(self):
+        return self.placed
+
+    @property
+    def output_shardings(self):
+        return ()
+
+    def cost_analysis(self):
+        return {"hardware_flops": 64.0, "bounded_flops": 0.0, "unsized_launches": 0.0}
+
+    def runtime_executable(self):
+        return None
+
+
+@pytest.mark.parametrize("platform", ["rime_cuda", "cpu"], ids=["rime plan", "compile-only"])
+def test_a_program_no_module_states_leaves_its_launches_unread_and_its_candidates_standing(platform):
+    """A program whose launches no module states, Rime's plan or an executable holding no module, has them
+    unread (None), not none launched (row 21189: read as an empty tuple, a run's report said it launched
+    nothing in place of its lowering's candidates): a step of it reports none (`LaunchedStep.report`), and
+    a lowering's report of it stays its candidates (`realized`)."""
+    from dew.training._lowering import LaunchedStep, realized
+
+    program = _Moduleless(platform)
+    assert instrumentation.launching(program).result() is None
+    assert LaunchedStep((), (("step", instrumentation.launching(program)),)).report() is None
+    candidates = kernel_report(())
+    assert realized(candidates, program) is candidates and not candidates.launched
+
+
+def test_a_steps_report_holds_the_launches_of_every_program_its_plan_dispatches():
+    """A step's report holds the launches of each program its plan holds by its role (`Planned.inventory`:
+    the step, its prepare, its sampled step, its commit), here one matmul of its own shape each (row 21195:
+    the step's program alone was read, its companions' launches left out of what the run records); a host
+    step's, which plans none, its one program's."""
+    from dew.training._lowering import launched_step
+
+    shapes = {"step": (16, 32, 8), "prepare": (24, 16, 40), "commit": (8, 48, 24)}
+    programs = {role: jax.jit(jnp.matmul).lower(jax.ShapeDtypeStruct((m, k), jnp.float32),
+                                                jax.ShapeDtypeStruct((k, n), jnp.float32)).compile()
+                for role, (m, k, n) in shapes.items()}
+    planned = SimpleNamespace(candidate=SimpleNamespace(kernels=SimpleNamespace(routes=())),
+                              inventory=lambda: tuple(programs.items()))
+
+    def launched(report) -> tuple[int, float]:
+        """The calls and FLOPs a report's launches hold."""
+        launches = report.record()["launches"]
+        return sum(each["calls"] for each in launches), sum(each["flops"] for each in launches)
+
+    assert launched(launched_step(planned, programs["step"]).report()) == (
+        len(shapes), sum(2.0 * m * k * n for m, k, n in shapes.values()))
+    assert launched(launched_step(None, programs["step"]).report()) == (1, 2.0 * 16 * 32 * 8)
+
+
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""

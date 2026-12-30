@@ -234,7 +234,7 @@ HANDED_SPLITS = {(1, 2): 1, (2, 2): 2, ("auto", 2): 2, ("auto", 1): 4}
 def test_a_run_at_its_cap_rolls_back_a_handed_update_whatever_it_accumulates(tmp_path, grouped, split,
                                                                              accumulation, taken):
     """A state a run of two steps an update returned one step into one, handed to a run at its cap already:
-    the run reads its window as a resume reads a checkpoint's (`compiler.resumed_stepping`), before anything
+    the run reads its window as a resume reads a checkpoint's (`_windows.resumed_stepping`), before anything
     is written. Where it reads it (`HANDED_SPLITS`: the handed split inherited where the run's is "auto"), it
     rolls back to the weights the handed update's start left, admitted by the state's own window
     (`FitRun.window_handed`), its count of accepted microbatches kept (one where the update before closed
@@ -392,3 +392,24 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
     assert int(resumed.step) == after.latest == 5 and "window_from" not in after.control(5)
     if held == "the update's start":
         jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
+
+
+def test_a_data_position_its_own_process_reads_crosses_no_wire(tmp_path):
+    """A resume's data position each process reads of its own step, no copy lost, is the cursor saved, read
+    by its own table reader (`position_table`) as host arrays, no wire crossed (`Checkpoints._resumed`; row
+    21193: every resume encoded and decoded its table as for a holder's transfer): only a holder's read
+    for a process that lost its local copy crosses one."""
+    from dew.checkpoints._replicas import _Wire
+    from dew.checkpoints._step_records import position_table, read_position
+
+    def crossed(_):
+        pytest.fail("a read of its own process crossed the wire")
+
+    state = make_trainer().fit(dataset(), steps=2, log_every=100)
+    writer = Checkpoints(str(tmp_path / "run"))
+    writer.save(2, state, b"cursor at 2", share=DataPartition())
+    writer.wait()
+    resumed = Checkpoints(str(tmp_path / "run"))
+    table, where = resumed._resumed(2, "data position", position_table, _Wire(crossed, crossed))
+    assert read_position(table, where, DataPartition()) == b"cursor at 2"
+    assert resumed.position(2, DataPartition()) == b"cursor at 2"

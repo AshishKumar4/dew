@@ -24,11 +24,11 @@ from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
 
 from .copies import WideCopy
 from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
-from .expert_routes import Gathered
+from .expert_routes import Gathered, input_operands, with_row_axes
 from .kernels import formats
 from .kernels.combined import Combined
 from .precision import rounded_to, widened
-from .sharding import automatic_axes, manual_map
+from .sharding import _newly_manual_axes, automatic_axes, checked, manual_map, varying
 
 type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | WideCopy | Layered
 
@@ -136,6 +136,19 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
         """`value` whole on every device: each of its arrays unsplit, its absent fields absent."""
         return jax.tree.map(lambda _: P(), value)
 
+    mesh = jax.sharding.get_abstract_mesh()
+    newly = _newly_manual_axes(mesh)
+    outer = frozenset(mesh.manual_axes)
+    outer_var = (varying(*input_operands(x)) & outer) if (outer and checked()) else frozenset()
+    outer_rep = (outer - outer_var) if (outer and checked()) else frozenset()
+    depth_axes = frozenset(shares[0].depth)
+    entry_var = outer_var | depth_axes
+    entry_rep = outer_rep | (newly - depth_axes)
+
+    def scoped_product(*args):
+        with with_row_axes(entry_var, replicated=entry_rep):
+            return product(*args)
+
     x, banks = _laid_depth(x, banks, shares[0])
     tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
     landed = (dataclasses.replace(whole(scatter), initial=None if scatter.initial is None else columns)
@@ -143,7 +156,7 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
     extra_vals, extra_specs = extra
     placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
               None if bias is None else columns, *extra_specs)
-    return manual_map(product, placed, columns)(
+    return manual_map(scoped_product, placed, columns)(
         _widened(x), banks, jnp.asarray(group_sizes), scatter, bias, *extra_vals)
 
 

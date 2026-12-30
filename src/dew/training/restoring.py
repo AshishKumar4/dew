@@ -169,7 +169,7 @@ def restoring[L, E](trainer: Trainer[L, E], run: FitRun, start: Start,
 
 def resume_shape[L, E](trainer: Trainer[L, E], start: Start) -> None:
     """Plan a resume at the split its checkpoint was laid out at, also for compile-ahead."""
-    from dew.training.compiler import resumed_stepping
+    from dew.training._windows import resumed_stepping
 
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
