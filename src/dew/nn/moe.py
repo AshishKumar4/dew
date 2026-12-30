@@ -106,6 +106,7 @@ from .expert_routes import (
     _sums_after,
     _whole_rows,
     capacity_positions,
+    entered_rows,
     exchange_axes,
     exchanges,
     expert_axes,
@@ -113,7 +114,6 @@ from .expert_routes import (
     expert_sizes,
     gathered,
     input_operands,
-    row_placement,
     slot_tokens,
     weighed_by,
     weighs_hidden,
@@ -140,7 +140,6 @@ from .precision import (
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
-    checked,
     constrained,
     declared,
     explicit_placement,
@@ -149,7 +148,6 @@ from .sharding import (
     pipeline_stages,
     placed_for_map,
     typed_mesh,
-    varying,
     whole_along,
 )
 
@@ -1032,13 +1030,12 @@ def _gated_on_shares(
         compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
         limit: float | None, scatter: jax.Array | Combined | None, *,
         adapted: Adapters | None, partial: tuple[str, ...]) -> jax.Array:
-    """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors
-    and propagating only input-varying manual axes (`checked` outer input axes plus `hidden_axes`, never
-    output-column `width_axes` or landing metadata) into `with_row_axes`."""
+    """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors:
+    the map's rows placed as it enters them (`on_shares`); its hidden rows, the down projection's, vary too
+    along the enclosing axes its gate, up and group sizes vary along (`entered_rows`), and along the hidden
+    axes its sums add over (`partial`, which its adapter's rows read as their placement, `adapted_rows`)."""
     hidden_axes, width_axes = shares[-1].depth, shares[-1].width
-    outer = frozenset(jax.sharding.get_abstract_mesh().manual_axes)
-    checked_axes = (tuple(sorted(varying(*input_operands(x), gate, up, group_sizes) & outer))
-                    if (outer and checked()) else ())
+    hidden_rows = entered_rows((gate, up, group_sizes), jax.sharding.get_abstract_mesh()).varying
     if adapted is not None:
         assert adapted.updates[2] is not None
         down_u = adapted.updates[2]
@@ -1059,7 +1056,7 @@ def _gated_on_shares(
             a_s, b_s, k_s, ad_sizes = rest
             local_ad = Adapters((None, None, LowRank(down_u.site, a_s, b_s, k_s)), ad_sizes,
                                 adapted.dtype, adapted.implementation, adapted.precision)
-        with with_row_axes((*checked_axes, *hidden_axes)):
+        with with_row_axes(hidden_rows):
             return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
                                  activation, limit, landed, adapted=local_ad,
                                  partial=(*partial, *hidden_axes))
@@ -1439,7 +1436,7 @@ def expert_dispatch[Parameters](
                                   output_dtype=output_dtype, combined=combined, initial=initial)
         # The slots and their counts where given, as one argument the dispatch's rule holds undifferentiated.
         routing = indices if sizes is None else (indices, sizes)
-        outer_rows = _outer_row_placement(x, jax.sharding.get_abstract_mesh())
+        outer_rows = entered_rows(input_operands(x), jax.sharding.get_abstract_mesh())
         run = functools.partial(
             _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts, variants=each,
             axes=axes, dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
@@ -1579,18 +1576,6 @@ def expert_bank(axes: LogicalAxes | None) -> bool:
     return axes is not None and len(axes) == 3 and axes[0] == 'exp'
 
 
-def _outer_row_placement(x: jax.Array, mesh: jax.sharding.AbstractMesh) -> RowPlacement:
-    """Outer manual-axis placement for an expert dispatch: exact from `sharding.varying` when checked,
-    otherwise inheriting any already-classified placement without guessing on unchecked external axes."""
-    outer = frozenset(mesh.manual_axes)
-    if not outer:
-        return RowPlacement()
-    if checked():
-        outer_var = varying(*input_operands(x)) & outer
-        return RowPlacement(tuple(sorted(outer_var)), tuple(sorted(outer - outer_var)))
-    return row_placement()
-
-
 def _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, *,
                     groups: int, gathered_project, combined: bool, dropped: bool, mesh,
                     outer_rows: RowPlacement) -> Projected:
@@ -1632,7 +1617,7 @@ def _dispatched[Parameters](
     groups = num_experts * variants
     mesh = jax.sharding.get_abstract_mesh()
     if outer_rows is None:
-        outer_rows = _outer_row_placement(x, mesh)
+        outer_rows = entered_rows(input_operands(x), mesh)
     shards = math.prod(mesh.shape[axis] for axis in axes)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)

@@ -1,0 +1,10 @@
+{
+ "bytes": 1394777,
+ "license": "Apache-2.0",
+ "origin": "github",
+ "path": "25e760da86e2d5d9ed7f7aeea250d20614d935cf5ec6a1a444e6706745d0998c.npz",
+ "reference": "transformers Gemma4 Unified",
+ "repo": "AshishKumar4/dew-fixtures",
+ "revision": "store-1",
+ "sha256": "25e760da86e2d5d9ed7f7aeea250d20614d935cf5ec6a1a444e6706745d0998c"
+}

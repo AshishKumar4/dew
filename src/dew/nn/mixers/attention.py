@@ -68,7 +68,7 @@ from dew.nn.inputs import (
     intersected_runs,
 )
 from dew.nn.inspection import QK
-from dew.nn.joined import members_apart, projected_output, side_by_side
+from dew.nn.joined import members_apart, projected_output, side_by_side_group
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.hooks import Hook, Side
@@ -282,7 +282,9 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
         pairwise = jnp.asarray(pairwise)
         if pairwise.shape != (batch, queries, keys) or pairwise.dtype != jnp.bool_:
             raise ValueError("attention_pairwise_mask must be boolean [B, queries, keys]")
-        mask = pairwise[:, None] if valid is None else (pairwise & valid[:, None, :])[:, None]
+        # The caller's visibility, its key validity beside it: a later pass counts its window over what the
+        # query's ancestry reaches before the validity hides a key (`pass_keys.windowed`), as over runs.
+        mask = pairwise[:, None]
         if forked is not None:
             mask = mask & visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=runs)
         if sliding_window is not None and (key_positions is not None or (forked is not None and not cached)):
@@ -292,7 +294,7 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
             mask = mask & windowed(query_positions[:, :, None], places[:, None, :], sliding_window,
                                    causal=False)[:, None]
         return CallVisibility(mask, None, None, key_places if key_positions is None else key_positions,
-                              query_places)
+                              query_places, valid)
     window = sliding_window if key_positions is not None or (forked is not None and not cached) else None
     key_places = key_places if key_positions is None else key_positions
     return CallVisibility(None, runs, window, key_places, query_places, valid)
@@ -1010,45 +1012,44 @@ class CausalSelfAttention(nn.Module):
         return (type(self).__call__ is CausalSelfAttention.__call__
                 and type(self)._output is CausalSelfAttention._output)
 
+    def _joins_indexer(self, kv_store, sites, decode: bool, length: int) -> bool:
+        """Whether QSA's `index_qk_proj` can join Q/K/V side by side on this call."""
+        return (self.qsa is not None and sites is None and type(self.indexer).__call__ is QSAIndexer.__call__
+                and not watched_or_owned(self.indexer)
+                and (not self.ctx.pass_selection or not kv_store
+                     or self.ctx.pass_selection not in kv_store)
+                and (decode or length // self.qsa.indexer_compress_ratio > self.qsa.blocks
+                     or self._norm_traced))
+
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False, *,
                  _squares: RmsRead | None = None):
         decode, kv_store, attention_metadata = call.decode, call.kv_store, call.metadata
         if self.qsa is not None and (unread := call.given(QSA_UNREAD)):
-            # A QSA layer reads no pairwise mask or key runs (`QSA_UNREAD`), refused however it is built or
-            # called (alone, or by its block, which refuses what `QSASelfAttention.reads` leaves out), where
-            # called alone it ran a pairwise mask as its keys' validity within its documents.
             raise ValueError(f"{self.name}: {type(self).__name__} does not read the call's "
                              f"{', '.join(unread)}, and would run it as if unset")
-        # Wide logits are the reference attention's (`MixerContext.wide_logits`), which a cached call's and a
-        # local layer's kernels are not.
         self.ctx.refuse("attention", {"wide_logits": self.ctx.wide_logits and (
             decode or self._runs_local(attention_metadata, decode))},
             "a cached call's and a local layer's kernels form their logits in the inputs' dtype")
-        # The run's progress, the call's declared input (`dew.nn.progress`), None at its end.
         progress = None if attention_metadata is None else attention_metadata.progress
         B, S, _ = x.shape
-        # The tokens' places and documents: the caller's or a packed batch's, else none given
-        # (`Coordinates`).
         tokens = coordinates_of(attention_metadata, B, S)
-        # Each token's logical place (`Coordinates.places`); a cached call's default is its slot.
         positions, segment_ids = tokens.positions if decode else tokens.places(), tokens.segments
         logical_positions = positions
-        # An uncached call through the general kernel leaves its heads' norm and rotation to the attention
-        # call's prologues (`_defers`, `_prologues`), which the template takes where it loads them.
-        # The call's route: local attention, which takes no prologues, but under training dropout.
         local = (self._runs_local(attention_metadata, decode)
                  and not (self.ctx.attention_dropout_rate and train))
         deferred = self._defers(decode, kv_store, local)
-        together = decode and S == 1 and self._norms_together()  # a decoding token's heads (`_step_normed`)
+        together = decode and S == 1 and self._norms_together()
         normed = not (deferred or together)
-        query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=normed)
+        query, gate, projected_kv, indexed_raw = self._query(
+            x, sites=call.site_inputs, normed=normed,
+            index=self._joins_indexer(kv_store, call.site_inputs, decode, S))
         reference = call.reference
         if reference is not None:
             # The reference's queries, through the same projection, norms (`_step_normed`'s too) and rotation,
             # each beside the call's own head, so one attention reads both (`ReadsReference`).
             self._refuse_reference(attention_metadata, decode)
-            referenced, _, _ = self._query(reference.x, keys=False, normed=normed)
+            referenced, _, _, _ = self._query(reference.x, keys=False, normed=normed, need_gate=False)
             query = constrain(paired_heads(query, referenced), HEADS)
         held = None
         if self.ctx.kv_shared:
@@ -1086,7 +1087,8 @@ class CausalSelfAttention(nn.Module):
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
-                                             key_input=(call.site_inputs or {}).get('k'), kv_store=kv_store)
+                                             key_input=(call.site_inputs or {}).get('k'), kv_store=kv_store,
+                                             indexed_raw=indexed_raw)
             return project(attention, gate, B, S, own_value, progress)
         sinks = self._call_sinks(x, paired=reference is not None)
         if local and shared is None:
@@ -1114,7 +1116,8 @@ class CausalSelfAttention(nn.Module):
             kept_keys = self._pass_kept(kv_store, lambda: self._selected(
                 masking, x, rotary_positions, counted, append, decode,
                 key_input=(call.site_inputs or {}).get('k'), gathers=gathers,
-                reach=self._phase_reach(rotary_positions, None if decode else tokens, places)))
+                reach=self._phase_reach(rotary_positions, None if decode else tokens, places),
+                indexed_raw=indexed_raw))
             masking = self._reads_kept(masking, kept_keys, append, decode)
         masking = masking._replace(listed=append is not None and prologues is None and reference is None
                                    and shared is None and not (self.ctx.attention_dropout_rate and train)
@@ -1226,35 +1229,38 @@ class CausalSelfAttention(nn.Module):
         return ('q', 'k') if self.ctx.k_eq_v else ('q', 'k', 'v')
 
     def _query(self, x, keys: bool = True, sites: Mapping[str, jax.Array] | None = None,
-               normed: bool = True):
+               normed: bool = True, *, index: bool = False, need_gate: bool = True):
         """Project and norm query heads, optional output gate, and optional packed/fused `(key, value)`."""
         B, S, _ = x.shape
-        projected_kv = None
+        own_gate = need_gate and self.ctx.output_gate and self.gate_projection != 'query'
+        extras = ((self.gate_proj,) if own_gate else ()) + ((self.indexer.index_qk_proj,) if index else ())
+        projected_kv = joined = None
         group = self._group()
         if group is not None and self._packed():
             if not keys:
-                # The query's columns alone (`column_product`), where no keys or values are read of `x` (a
-                # reference's, `ReadsReference`, a context's query): the packed call's whole product where
-                # those are no call's.
                 query = column_product(self.qkv_proj, x, [(0, group.widths[0])])
                 projected = group.split(self.qkv_proj(x))[0] if query is None else query
-            else:
-                if sites is None:
-                    projected, key, value = group.split(self.qkv_proj(x))
-                else:
-                    # The query's input, then the keys' and values' sites in the group's member order.
-                    projected, key, value = members_apart(self.qkv_proj, group,
-                                                          (x, *(sites[site] for site in ('k', 'v'))))
+            elif sites is not None:
+                projected, key, value = members_apart(self.qkv_proj, group,
+                                                      (x, *(sites[site] for site in ('k', 'v'))))
                 projected_kv = (key, value)
-        elif sites is not None:
-            # The keys and values project their own sites' inputs in `_projected_kv`.
-            projected = self.q_proj(x)
-        elif keys and group is not None and (
-                plan := side_by_side((self.q_proj, self.k_proj, self.v_proj), x)) is not None:
-            projected, key, value = plan()
-            projected_kv = (key, value)
+            else:
+                joined = side_by_side_group((self.qkv_proj,), extras, x)
+                raw = self.qkv_proj(x) if joined is None else joined[id(self.qkv_proj)]
+                projected, key, value = group.split(raw)
+                projected_kv = (key, value)
         else:
-            projected = self.q_proj(x)
+            same = sites is None and keys
+            base = ((self.q_proj, self.k_proj, self.v_proj) if same and group is not None
+                    else (self.q_proj, self.k_proj) if same and not self.ctx.kv_shared and self.ctx.k_eq_v
+                    else (self.q_proj,))
+            joined = side_by_side_group(base, extras, x)
+            projected = self.q_proj(x) if joined is None else joined[id(self.q_proj)]
+            if joined is not None and len(base) > 1:
+                second = self.v_proj if len(base) == 3 else self.k_proj
+                projected_kv = (joined[id(self.k_proj)], joined[id(second)])
+        gate_raw = None if joined is None or not own_gate else joined.get(id(self.gate_proj))
+        indexed_raw = None if joined is None or not index else joined.get(id(self.indexer.index_qk_proj))
         projected = checkpoint_name(projected, Residual.Q_PROJ)
         if self._whole_norm:
             projected = self.q_norm(projected)
@@ -1266,8 +1272,8 @@ class CausalSelfAttention(nn.Module):
                 projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim), 2, axis=-1)
         else:
             query = projected.reshape(B, S, self.ctx.num_heads, self.ctx.head_dim)
-        if self.ctx.output_gate and self.gate_projection != 'query':
-            gate = checkpoint_name(self.gate_proj(x), Residual.OUTPUT_GATE)
+        if own_gate:
+            gate = checkpoint_name(self.gate_proj(x) if gate_raw is None else gate_raw, Residual.OUTPUT_GATE)
             gate = gate.reshape(B, S, self.ctx.num_heads, -1)
         if self.ctx.qk_norm and not self._whole_norm and not self.qk_norm_after_rotary and normed:
             query = self.q_norm(query, axes=HEADS)
@@ -1275,7 +1281,7 @@ class CausalSelfAttention(nn.Module):
             query = clipped(query, self.qk_clip.threshold, self.qk_clip.eps,
                             self.q_clip_scale if self.qk_clip.query_scale else None)
         # o_proj's sum returns to the residual placement in the block.
-        return constrain(query, HEADS), gate, projected_kv
+        return constrain(query, HEADS), gate, projected_kv, indexed_raw
 
     @property
     def reads_context(self) -> bool:
@@ -1287,7 +1293,7 @@ class CausalSelfAttention(nn.Module):
 
     def context_query(self, x):
         """Project, norm, and scale unrotated query heads and gate for `attend_context`."""
-        query, gate, _ = self._query(x, keys=False)
+        query, gate, _, _ = self._query(x, keys=False)
         if self.qk_norm_after_rotary:
             query = self.q_norm(query, axes=HEADS)
         if self.ctx.attention_scale is not None:
@@ -1579,7 +1585,8 @@ class CausalSelfAttention(nn.Module):
                                 query_places=None, implementation=implementation)
 
     def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool, *,
-                  key_input: jax.Array | None = None, gathers: bool = False, reach=None) -> Kept:
+                  key_input: jax.Array | None = None, gathers: bool = False, reach=None,
+                  indexed_raw: jax.Array | None = None) -> Kept:
         """The keys QSA's indexer chooses for a call's queries (`Kept`, read by `_reads_kept`): its selected
         windows as its keys' bits on causal training calls (`qsa_bits`). A cache keeps raw keys and their
         rotary places beside its keys (its slot leaves, `_indexed`) and selects among its visible slots, and
@@ -1593,7 +1600,7 @@ class CausalSelfAttention(nn.Module):
         queries `x`.
         """
         B, S = x.shape[:2]
-        query, raw = self.indexer(x, key_input)
+        query, raw = self.indexer(x, key_input) if indexed_raw is None else self.indexer.heads(indexed_raw)
         # A token's rotary place, or under M-RoPE its place on each axis `[B, S, 3]`.
         rotary = jnp.asarray(rotary_positions, jnp.int32)
         rotary = jnp.broadcast_to(rotary, (B, S, *rotary.shape[2:]) if rotary.ndim == 3 else (B, S))
@@ -2033,7 +2040,8 @@ class CausalSelfAttention(nn.Module):
                                    reads, starts, sinks, route=route, gate=gate, carried=carried)
 
     def _mixed_attended(self, query, key, value, positions, metadata: AttentionMetadata, *, x,
-                        rotary_positions, key_input=None, kv_store: dict | None = None):
+                        rotary_positions, key_input=None, kv_store: dict | None = None,
+                        indexed_raw: jax.Array | None = None):
         """Write mixed serving tokens into the cache, then decode active rows and prefill prompt pieces (a
         QSA layer's each over the keys it keeps, `_mixed_kept`)."""
         carried = self._unhonoured(metadata, "mixed")
@@ -2073,7 +2081,8 @@ class CausalSelfAttention(nn.Module):
         if self.qsa is not None:
             chosen = self._pass_kept(kv_store, lambda: self._mixed_kept(
                 store, self._indexed_written(store, x, key_input, rotary_positions, flat(positions),
-                                             token_rows), live, prompt, index.value, layout))
+                                             token_rows, indexed_raw=indexed_raw),
+                live, prompt, index.value, layout))
             if chosen is not None:
                 return self._mixed_read(store, query, chosen, live, prompt, index.value, layout)
         queries, prompted = layout.apart(query)
@@ -2144,11 +2153,12 @@ class CausalSelfAttention(nn.Module):
         keep = keep | ((slots < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
         return attention(implementation=self._mask_kernel(queries, keys, values, decode=True), mask=keep)
 
-    def _indexed_written(self, store: KVStore, x, key_input, rotary_positions, positions, token_rows):
+    def _indexed_written(self, store: KVStore, x, key_input, rotary_positions, positions, token_rows, *,
+                         indexed_raw: jax.Array | None = None):
         """A QSA layer's mixed call's indexer queries `[groups, T, heads, width]`, turned by their places, its
         keys and places kept at each token's row `token_rows` and slot `positions`, `[groups * T]`
         (`_mixed_attended`)."""
-        indexed, raw = self.indexer(x, key_input)
+        indexed, raw = self.indexer(x, key_input) if indexed_raw is None else self.indexer.heads(indexed_raw)
         cos, sin = self._rotary_angles(rotary_positions, indexed)
         rotary = jnp.asarray(rotary_positions, jnp.int32).reshape(-1, *jnp.shape(rotary_positions)[2:])
         axes = dict(store.slot_leaves)[INDEX_PLACES].shape

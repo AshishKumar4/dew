@@ -18,7 +18,7 @@ import rime
 from process_support import fresh
 from reference_error import assert_computes_the_oracle
 
-from dew import _keys, _stated
+from dew import _stated
 from dew._rime import facts, op_work
 from dew.nn.kernels import generation, targets, tuning
 
@@ -290,7 +290,7 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     """Native Rust `Work`/`Chain`/`Rates`/`UnitSeconds`/`Serial`/`Multiprocessor` values preserve
     pricing semantics, handle modified `GpuTarget` copies cleanly, and round-trip through pickle,
-    `tuning.encoded`/`decoded`, `_keys.plain_key`, and `_stated.stated`."""
+    `tuning.encoded`/`decoded`, `_stated.config_key`, and `_stated.stated`."""
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     b200 = generation.gpu_target("NVIDIA B200")
     v5e = targets.TARGETS["v5e"]
@@ -355,7 +355,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert op_work.product_mode(jax.lax.Precision.HIGH, jnp.float32, jnp.float32, h100) == ("tf32_flops", 1)
     assert op_work.product_mode(jax.lax.Precision.HIGHEST, jnp.float32, jnp.float32, v5e) == ("flops", 6)
 
-    # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
+    # Persistence & canonicalization across pickle, tuning JSON, `_stated.config_key`, and `_stated.stated`.
     control = h100.architecture.control
     assert control is not None
     h100_part = h100.part
@@ -379,7 +379,9 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     for sample in samples:
         assert pickle.loads(pickle.dumps(sample)) == sample
         assert tuning.decoded(tuning.encoded(sample)) == sample
-        assert _keys.plain_key(sample) is not None
+        assert _stated.config_key("dew.test.facts.v1", sample, "rime_facts") == _stated.config_key(
+            "dew.test.facts.v1", pickle.loads(pickle.dumps(sample)), "rime_facts"
+        )
         assert _stated.stated(sample, "rime_facts") == _stated.stated(
             pickle.loads(pickle.dumps(sample)), "rime_facts"
         )

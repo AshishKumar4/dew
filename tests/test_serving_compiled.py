@@ -220,7 +220,9 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
     server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
                               cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
                                             prefix_cache=False))
-    step = step_compiled(server, "sm103", admitting=admitting)
+    # Rime's launch is the contract: a B300's prefill default is cuDNN's (`REFERENCES`).
+    with generation.chosen(attention="rime"):
+        step = step_compiled(server, "sm103", admitting=admitting)
     assert _table_reads(step, 1024 // 64, codes="f8e4m3fn")
 
 

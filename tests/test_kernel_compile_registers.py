@@ -9,10 +9,10 @@ import jax
 import jax.numpy as jnp
 import kernel_compile as kc
 import pytest
+import rime as _rime
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
-from dew import _keys
 from dew.nn.kernels import assembled, compiling, kernel_names, report, sass
 
 
@@ -291,7 +291,8 @@ def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_pr
 
     alone, within = traced(kernel), traced(mapped)
     # Keyed apart where their values' placements are stated, as every other structural key states them.
-    assert _keys.parameter_key(alone) != _keys.parameter_key(within)
+    assert (_rime.canonical_parameter_key(alone, domain="dew.test.placed.v1")[0]
+            != _rime.canonical_parameter_key(within, domain="dew.test.placed.v1")[0])
     (first, portable), (second, also) = map(kept_lowerings.hooked_program, (alone, within))
     assert portable and also and first == second, (first, second)
 

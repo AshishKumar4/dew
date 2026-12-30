@@ -719,6 +719,11 @@ def cublas_version() -> int | None:
     return None
 
 
+@functools.lru_cache(maxsize=64)
+def _deterministic_ops_inline(raw: str) -> bool:
+    return (_xla_flags.flag(raw, 'xla_gpu_deterministic_ops') or '').lower() in ('true', '1')
+
+
 def deterministic_ops_requested() -> bool:
     """Whether the run asked XLA for deterministic ops.
 
@@ -728,7 +733,12 @@ def deterministic_ops_requested() -> bool:
     `dew.nn.attention` keeps cudnn's fused attention away from a run that set
     it, and `dew._cache.enable_compilation_cache` gives it no stored picks.
     """
-    return (xla_flag('xla_gpu_deterministic_ops') or '').lower() in ('true', '1')
+    raw = os.environ.get('XLA_FLAGS', '')
+    if not raw:
+        return False
+    if _xla_flags.names_file(raw):
+        return (_xla_flags.flag(raw, 'xla_gpu_deterministic_ops') or '').lower() in ('true', '1')
+    return _deterministic_ops_inline(raw)
 
 
 def primary_context(ordinal: int) -> tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_int]:

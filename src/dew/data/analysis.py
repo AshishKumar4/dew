@@ -959,6 +959,9 @@ class _Lowering:
     """A mixture's draw weights as its read draws its members (`priced`): its weights, or by tokens of
     stated counts, the shares those counts make; empty for any other source. Recorded nowhere: what a
     mixture's members share its loading workers by (`dew.data.lowering._Build.child`)."""
+    needs_index: str | None = None
+    """The first of its stages that took its rows by index (`_checked`): a whole shuffle, a slice or a token
+    split, refused where its draws, once priced, stream them (`priced`)."""
 
     @property
     def split(self) -> bool:
@@ -1061,10 +1064,14 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
         eager += held
     by_tokens = isinstance(source, Mixture) and source.tokens is not None
     stated = by_tokens and all(_states_its_targets(child) for child in nested)
-    # A mixture or a concatenation is read by index only where each member is.
-    indexed = read != "streamed" and all(child.indexed for child in lowered)
-    per_share, indexed, passes_at = _checked(pipeline, read, ancestry, eager, indexed=indexed,
-                                             validation=validation, promotion=promotion, sealing=sealing)
+    # A mixture or a concatenation is read by index only where each member is; a mixture by tokens only where
+    # its draws are a fixed schedule, its members' targets stated or a memory read's to measure: one drawing
+    # by its deficit as its members stream (`dew.data.lowering._Build.combined`, `TokenDeficit`) spans none.
+    indexed = (read != "streamed" and all(child.indexed for child in lowered)
+               and not (by_tokens and not stated and read != "memory"))
+    per_share, indexed, passes_at, needs_index = _checked(
+        pipeline, read, ancestry, eager, indexed=indexed, validation=validation, promotion=promotion,
+        sealing=sealing)
     if read != "streamed":
         _regrouped(pipeline, read, eager)
     per_share = per_share or (by_tokens and not stated)
@@ -1116,6 +1123,7 @@ def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool,
         cache is not None and _indexed_cache(stages[:cache], read),
         passes_at,
         tuple(stages),
+        needs_index=needs_index,
     )
     configured = any(isinstance(stage, Configured) for stage in steps)
     if per_share and lowering.split and not validation and not configured:
@@ -1144,7 +1152,19 @@ def priced(pipeline: Pipeline, lowering: _Lowering, *, training: bool) -> _Lower
             stated, draws = target_draws(source, accepted=lowering.per_share, training=training)
             if not stated:
                 order["shares"] = "tokens"
-    return dataclasses.replace(lowering, children=nested, order=order, draws=tuple(draws))
+    # Its rows reach its stages by index only where its draws are a fixed schedule: a mixture by tokens
+    # whose stated counts price none draws by its deficit as its members stream
+    # (`dew.data.lowering._Build.combined`), as does a chain over a member read by index that now streams,
+    # so a stage its analysis took by their index (`_Lowering.needs_index`) is refused as its draws are
+    # priced.
+    deficit = isinstance(source, Mixture) and source.tokens is not None and order["shares"] != STATED_SHARES
+    streams = deficit or any(held.indexed and not child.indexed
+                             for held, child in zip(lowering.children, nested, strict=True))
+    if streams and lowering.needs_index is not None:
+        raise ValueError(f"{lowering.needs_index} needs an indexed pipeline, and its mixture by tokens draws "
+                         "by its deficit, its stated counts pricing no draw: give window= or streamed=")
+    return dataclasses.replace(lowering, children=nested, order=order, draws=tuple(draws),
+                               indexed=lowering.indexed and not streams)
 
 
 STATED_SHARES = "tokens, by stated counts"
@@ -1278,13 +1298,14 @@ def _checked(
     validation: bool,
     promotion: bool,
     sealing: bool = False,
-) -> tuple[bool, bool, int]:
+) -> tuple[bool, bool, int, str | None]:
     """Walk the stages once, from rows read by index where `indexed`, refusing what no lowering takes where
     it stands, and say whether the order must be cut per share, whether it is still read by index past
     them, and where a read cut per share that repeats it nowhere repeats it: past the last whole shuffle
     its rows reach by index, each kept in its place before it, so each pass draws each of the share's
     rows once in an order of its own, as `shuffle(seed).repeat()` reads them, where a shuffle of the
-    endless repeat would draw them with replacement; else at its root (0).
+    endless repeat would draw them with replacement; else at its root (0); and the first stage that took its
+    rows by index (`_Lowering.needs_index`).
     A `sealing` pass (a snapshot's) is a scored one whose draws stand as its records do in the one order
     it seals: no draw of its is held to the canonical index (row 10567)."""
     from dew.data.handoff import pooled
@@ -1300,6 +1321,7 @@ def _checked(
     # them all to draw them in any order (`dew.data.completion.released`).
     ran = _written(source, ())
     laid, keeping, passes_at = False, True, 0
+    needs_index: str | None = None
     for index, stage in enumerate(pipeline.stages):
         if not isinstance(stage, _STAGES):
             raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} is not a pipeline stage "
@@ -1309,6 +1331,8 @@ def _checked(
                 f"token split in {_name(pipeline)} needs a finite indexed order: read='memory' or 'indexed', "
                 "before repeat and any streaming stage"
             )
+        if isinstance(stage, TokenSplit):
+            needs_index = needs_index or f"token split in {_name(pipeline)}"
         if isinstance(stage, MapWithIndex) and combined is not None:
             raise ValueError(
                 f"map_with_index in {_name(pipeline)} follows {combined}, whose rows have no single "
@@ -1335,12 +1359,16 @@ def _checked(
         if isinstance(stage, Artifact):
             _cache_constraints(pipeline, read, index, prefix, random)
         laid = laid or (read == "memory" and cuts((stage,)) and examples_bound((*ran, *prefix)) is not None)
-        if (isinstance(stage, Shuffle) and stage.window is None and stage.streamed is None and not indexed
-                and not promotion and not laid):
-            raise ValueError(f"global shuffle in {_name(pipeline)} needs an indexed pipeline; "
-                             "give window= or streamed=")
-        if isinstance(stage, Slice) and not indexed and not promotion:
-            raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} needs an indexed pipeline")
+        if (isinstance(stage, Shuffle) and stage.window is None and stage.streamed is None and not promotion
+                and not laid):
+            if not indexed:
+                raise ValueError(f"global shuffle in {_name(pipeline)} needs an indexed pipeline; "
+                                 "give window= or streamed=")
+            needs_index = needs_index or f"global shuffle in {_name(pipeline)}"
+        if isinstance(stage, Slice) and not promotion:
+            if not indexed:
+                raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} needs an indexed pipeline")
+            needs_index = needs_index or f"{type(stage).__name__} in {_name(pipeline)}"
         # A stage on a pool of its own hands its records on as its pool makes them: a stream, cut per
         # share.
         on_pool = pooled(stage) and index >= eager
@@ -1376,7 +1404,7 @@ def _checked(
         elif host and not isinstance(stage, (Workers, Prefetch)):
             raise ValueError(f"{type(stage).__name__} in {_name(pipeline)} follows a host batch step")
         prefix.append(stage)
-    return per_share, indexed, passes_at
+    return per_share, indexed, passes_at, needs_index
 
 
 def _capabilities(pipelines: Sequence[Pipeline], read: Read, provision: bool,

@@ -8,8 +8,9 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import logging
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, overload, runtime_checkable
 
 import jax
@@ -83,10 +84,9 @@ from ..norms import (
     OffsetLayerNorm,
     RMSNorm,
     Squared,
-    residual_rmsnorm,
 )
 from ..numerics import projection_role, recipe_role
-from ..precision import at_least_fp32, float32_dot_general, scaled
+from ..precision import at_least_fp32, float32_dot_general, float32_matmul, rms_statistics, scaled
 from ..protocols import (
     RUNG_SCOPE,
     InputSites,
@@ -104,6 +104,7 @@ from ..residuals import (
     QKV_RESIDUALS,
     RESIDUALS,
     Residual,
+    forward_policy_decisions,
     recomputing,
     with_gathered,
 )
@@ -1384,8 +1385,9 @@ class DecoderBlock(nn.Module):
             return None
         stream = passed.stream(read)
         wide = at_least_fp32(stream.dtype)
-        normed = residual_rmsnorm(stream.astype(wide), self._stated_eps('a differential attention'))
-        logits = (jnp.einsum('...d,dh->...h', normed, self.differential_strength.astype(wide))
+        stream_wide = stream.astype(wide)
+        inverse = rms_statistics(stream_wide, self._stated_eps('a differential attention'))[1]
+        logits = (float32_matmul(stream_wide, self.differential_strength.astype(wide)) * inverse
                   + self.differential_bias.astype(wide))
         start = logistic(jnp.asarray(_STRENGTH_START, wide)) - jnp.asarray(REFERENCE_START, wide)
         return Reference(self._attention_input(stream), logistic(logits) - start)
@@ -2263,3 +2265,42 @@ def feedforward_factories(model: "CausalTransformer"):
     # A branch beside the dense feed-forward rides every sparse layer's; one in its place replaces it.
     routed, parallel = (None, built) if mixture.beside_dense else (built, None)
     return dense, routed, parallel
+
+
+_log = logging.getLogger(__name__)
+
+
+def forward_remat_signature(policy: RematPolicy) -> Hashable:
+    """Forward-affecting aspects of a block's `RematPolicy` (`DecoderBlock.__call__`, `gated_mlp`,
+    `projections`, `residuals`, `decoder_stack`): two policies with the same signature trace identical
+    forward equations and parameter reads."""
+    offloaded = frozenset(policy.offload)
+    retained = frozenset(policy.save) | offloaded
+    return (
+        tuple(recomputed_inside(policy)),
+        *forward_policy_decisions(retained, offloaded),
+        bool(policy.offload),
+        bool(policy.recompute),
+        policy.spanned_local,
+        policy.spanned_chunk,
+        policy.spanned_offload,
+    )
+
+
+def forward_module_key(module) -> Hashable | None:
+    """Canonical forward-program identity of `module` (`dew._stated.stated`), collapsing only backward-only
+    `RematPolicy` distinctions while preserving `repr=False` and forward-affecting remat fields; `None` when
+    `module` has no stated form (`Unestablished`)."""
+    from dew._stated import Unestablished, stated
+
+    if isinstance(module, Rematted) and isinstance(module.remat, RematPolicy):
+        target = module.clone(remat=None)
+        remat_sig: Hashable = forward_remat_signature(module.remat)
+    else:
+        target = module
+        remat_sig = ()
+    try:
+        return (stated(target, "a forward loss module"), remat_sig)
+    except Unestablished as unstated:
+        _log.debug("forward loss module has no stated form: %s", str(unstated))
+        return None

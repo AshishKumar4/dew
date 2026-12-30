@@ -7,13 +7,14 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
-from armada_support import TASK, cached, graded_exit, interpreter, loaded, task_argv, written
+from armada_support import TASK, cached, dealt, graded_exit, interpreter, loaded, task_argv, written
 from tool_support import load
 
 from dew.parity_stages import looks, staged_units
@@ -270,9 +271,10 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     """A site's map tasks hold as many units as two targets hold at its measured rate (`costs.SITE_TARGETS`),
     more or fewer than declared, every task paying the setup again (56 of 167 task-hours were setups); its
     setup and draws are told apart by tasks of two sizes or by their records, never task seconds over units
-    (a draw a task: 565 tasks became 1,344); a setup past two targets keeps the declared cut; no
-    task's estimate passes the wall cap's budget (`WALL_FILL`) and light files pack within the target; an
-    unmeasured map task weighs its units at the measured ones' rate, never the judge's seconds."""
+    (a draw a task: 565 tasks became 1,344); a setup past a target alone cuts none finer than declared, but
+    where the wall cap's budget (`WALL_FILL`) asks it, which no task's estimate passes; light files pack
+    within the target; an unmeasured map task weighs its units at the measured ones' rate, never the judge's
+    seconds."""
     site_checkout(tmp_path)
     site, first = site_task(ci), site_task(ci, span=(0, 4))
 
@@ -306,9 +308,12 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     # 480 s of setup, told either way: the 16 fill two targets.
     assert measured({(0, 4): 488.0, (4, 12): 496.0}) == draw_tasks(ci, 256.0, recorded(480.0, 2.0)) == [
         ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
-    # 600 s of setup, past two targets alone: the declared cut stands.
+    # 600 s of setup, past two targets alone, and 60 s a draw: the declared 8 pass the wall cap, one is held.
     assert measured({(0, 4): 840.0, (4, 12): 1080.0}) == [
-        ("test_site.draws-0-4", 840.0), ("test_site.draws-4-12", 1080.0), ("test_site.draws-12-20", 1080.0)]
+        (f"test_site.draws-{unit}-{unit + 1}", 660.0) for unit in range(20)]
+    # 50 s of setup and 2 s a draw, of two targets' 60 s: the declared 8 a task, not the 5 that fit.
+    assert draw_tasks(ci, 30.0, recorded(50.0, 2.0)) == [
+        ("test_site.draws-0-4", 58.0), ("test_site.draws-4-12", 66.0), ("test_site.draws-12-20", 66.0)]
     # Tasks of one size, told apart by their records: 280 s before the first draw and 5 s a draw.
     assert draw_tasks(ci, 256.0, recorded(280.0, 5.0, rows={first: 300.0})) == [
         ("test_site.draws-0-4", 300.0), ("test_site.draws-4-20", 360.0)]
@@ -780,6 +785,27 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     assert weighed is not None and weighed.spans == ()
 
 
+def test_no_task_passes_the_wall_caps_budget_on_the_slowest_class_that_a_cut_can_hold_to_it(ci):
+    """A setup over half of what a task's targets hold is paid by as few tasks as the wall cap's budget allows
+    on the slowest class: the declared 128 draws each, though two of them pass the targets beside it, and
+    fewer where that class would take such a task past the budget; a light setup's declared count too."""
+    evenly, budget = ci.costs.evenly, ci.session.WALL_CAP * ci.session.WALL_FILL
+    mostly_setup = ci.costs.Cost(setup=372.0, unit=2.0, spans=((0, 1280, 2.0),))
+    # The setup past the targets, at them, and between their half and the whole.
+    for most in (240.0, 372.0, 374.0, 480.0):
+        assert mostly_setup.cut(0, 1280, 128, most, ceiling=budget) == evenly(0, 1280, 128)
+        slower = mostly_setup.cut(0, 1280, 128, most, pace=1.5, ceiling=budget)
+        assert 1.5 * max(mostly_setup.seconds(*span) for span in slower) <= budget
+        assert {stop - start for start, stop in slower[:-1]} == {39}
+    light = ci.costs.Cost(setup=100.0, unit=2.5)
+    assert light.cut(0, 1280, 128, 480.0, ceiling=budget)[0] == (0, 152)
+    assert light.cut(0, 1280, 128, 480.0, pace=1.5, ceiling=budget)[0] == (0, 128)
+    assert light.cut(0, 1280, 128, 480.0, pace=2.0, ceiling=budget)[0] == (0, 95)
+    # A setup that passes the budget there alone, which no cut holds.
+    assert ci.costs.Cost(setup=460.0, unit=2.0).cut(0, 1280, 128, 480.0, pace=1.5, ceiling=budget) == evenly(
+        0, 1280, 128)
+
+
 def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares(ci):
     """A site no task of two units or more measured keeps its declared cut (`Cost.told`): a one-unit task's
     first draw holds what it paid once, and a cut of one never measures a later draw again (128 one-seed tasks
@@ -800,8 +826,8 @@ def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_decla
     mark = ci.costs.Mark(units=128, per_task=8, line=1, timed=128)
     assert cut(tasks(1, 27.0, 466.0, 466.0, 37.0)) == {8}
     assert cut(tasks(8, 27.0, 488.0, 466.0, 37.0)) == {8}
-    assert max(cut(tasks(8, 10.0, 244.0, 223.0, 37.0))) == 3
-    assert max(cut(tasks(3, 10.0, 229.0, 223.0, 37.0))) == 3
+    # 230 s of setup and 3 s a draw, whichever width measured them: none finer than declared.
+    assert cut(tasks(8, 10.0, 244.0, 223.0, 37.0)) == cut(tasks(3, 10.0, 229.0, 223.0, 37.0)) == {8}
     assert cut(tasks(8, 10.0, 460.0, 40.0, 30.0)) == {4}
     assert cut(ci.costs.fitted([(1, 493.0)] * 16)) == {8}
     assert max(cut({"site.setup": 10.0, "site.unit": 60.0})) == 3
@@ -809,8 +835,8 @@ def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_decla
 
 def test_a_told_sites_tasks_draw_past_their_declared_count_what_the_slowest_class_fits(ci):
     """A told site draws past its declared count what fits two targets on the slowest class serving it,
-    `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone,
-    never finer for a slower class."""
+    `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone, where
+    no budget is given."""
     mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
     light, most = ci.costs.Cost(10.0, 5.0), 120.0 * ci.costs.SITE_TARGETS
     for pace in (1.0, 2.0):
@@ -1179,6 +1205,28 @@ def test_undecided():
 undecided (Inconclusive)."""
 
 
+WEIGHED = PRODUCT + UNDECIDED.partition("@pytest.mark")[0] + """@pytest.fixture
+def held():
+    def held(arm, label):
+        assert_as_exact(as_given(arm), as_given(rounded), draw, label, seeds=8, truth_fn=as_given(exact),
+                        conditioning=8,
+                        conditioning_scale=lambda inputs, seed: np.matmul(*map(np.abs, inputs)))
+    return held
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=8, conditioning_per_task=40)
+def test_on_par(held):
+    held(rounded, "a product on par")
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=8, conditioning_per_task=40)
+def test_undecided(held):
+    held(mixed, "a mixed product")
+"""
+"""Two sites whose undecided verdict a weighed check of 8 more seeds is to settle, each draws of its own: one
+on par, which its first look decides, and `UNDECIDED`'s."""
+
+
 INLINE_SITE = SITE.replace(
     '''    with Path("runs-judge").open("a") as runs:''',
     '''    if not os.environ.get("DEW_CHECK1_POOL"):
@@ -1277,8 +1325,9 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
     """Check 1 as armada runs it with the test cache on: a judge over its first stage passes where it decides
     (`check1_stop` its first look), and where it finds something asks for the later draws (`ask_later`, seeds
     16 to 80) and is red asking (armada's `more`); the judge over every seed fails as one that drew them all.
-    The next plan of its changed file draws the asked site's later draws in its first wave (`stopped_sites`),
-    whose judge asks nothing and judges alike; a site its first look decided keeps its later ones later. Each
+    The next plan of its changed file draws the later draws of a site that passed over them in its first wave
+    (`stopped_sites`), whose judge asks nothing and judges alike; a site its first look decided, or one red at
+    its last, keeps its later ones later. Each
     site run inline, under a supervisor whose environment names draws, records, a pool, an ask and a stages
     log (`running.site_child`), judges as pooled: on par passes, halved fails (GateFailure), and a product
     about PARITY spread by draw is undecided (Inconclusive)."""
@@ -1310,7 +1359,13 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
+    assert waves(again, "test_on_par") == waves(again, "test_halved") == [False, True]
+    passed(cache_worker, ci.STOPPED, staged_units(16))
+    again = planned(ci)
     assert waves(again, "test_on_par") == [False, True] and not any(waves(again, "test_halved"))
+    with monkeypatch.context() as asked:
+        dealt(ci, asked)
+        assert planned(ci) == again
     eager = pool(again, "test_halved", maps(again, "test_halved"), "again")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED), failure(eager)) == (
         1, None, staged_units(16), "GateFailure")
@@ -1330,6 +1385,51 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
             continue
         assert (row["name"], row["exitCode"], row.get("first_failure")) == (
             pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
+
+
+def test_a_weighed_check_is_drawn_once_its_site_is_left_undecided_and_not_where_it_passed(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """The plan's waves run as the train CI runs them, the next only while the judge asks for more: a site its
+    first look decides draws nothing else, and one undecided at its last look draws its weighed check's units,
+    which follow its own in the plan's numbers and begin at 0 in the ask, a look at a time, and is judged by
+    them. The next plan of such a site draws its own looks at once, and its weighed ones only once asked: a
+    judge passing at its last look never read the 17,352 CPU-seconds that one drew."""
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, WEIGHED)
+    whole = staged_units(8)
+
+    def drawn(entries: dict[str, dict], test: str) -> tuple[list[tuple[int, int]], dict, list[dict]]:
+        """The units `test`'s map tasks drew until its judge asked for none, its last row and its asks."""
+        maps = [entries[name] for name in entries[site_task(ci, test)]["after"]]
+        inputs, spans, asks, row = tmp_path / f".verdict/{test}", [], [], {"more": True}
+        for wave in sorted({entry.get("later", 0) for entry in maps}):
+            if not row.get("more"):
+                break
+            due = [entry for entry in maps if entry.get("later", 0) == wave]
+            kept = inputs / f"judge-{wave}"
+            row = judge_pool(ci, monkeypatch, out, entries[site_task(ci, test)], due, inputs=inputs / "pool",
+                             judge_artifacts=kept, start_index=len(spans))
+            for entry in due:
+                start, _, stop = entry["split"].rpartition(".draws-")[2].partition("-")
+                spans.append((int(start), int(stop)))
+            if row.get("more"):
+                asks.append(json.loads((kept / "check1-later.json").read_text()))
+        return spans, row, asks
+
+    entries = planned(ci)
+    spans, row, asks = drawn(entries, "test_on_par")
+    assert (spans, row["exitCode"], asks) == ([(0, 8)], 0, [])
+    spans, row, asks = drawn(entries, "test_undecided")
+    assert spans == [(0, 8), (8, whole), (whole, whole + 8), (whole + 8, 2 * whole)]
+    assert [(ask["from"], ask["to"]) for ask in asks] == [(8, whole), (0, 8), (8, whole)]
+    assert (row["exitCode"], failure(row), row.get(ci.STOPPED)) == (1, "Inconclusive", 2 * whole)
+    passed(cache_worker, ci.STOPPED, 2 * whole)
+    source = tmp_path / "tests/test_site.py"
+    source.write_text(source.read_text() + "\nCHANGED = 1\n")
+    again = planned(ci)
+    assert [(entry["split"], bool(entry.get("later")))
+            for entry in map(again.get, again[site_task(ci, "test_undecided")]["after"])] == [
+        (f"test_undecided.draws-0-{whole}", False), (f"test_undecided.draws-{whole}-{whole + 8}", True),
+        (f"test_undecided.draws-{whole + 8}-{2 * whole}", True)]
 
 
 CELLED = GATED.split("\n\n@pytest.mark.check1_shards")[0] + """
@@ -1364,6 +1464,7 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     whole = judged([entries[each] for each in entries[judge]["after"]], entries, "first")
     assert (whole["exitCode"], whole.get(ci.STOPPED), whole.get(ci.CELL_STOPS)) == (
         1, staged_units(16), {"par": 16, SLOW: staged_units(16)})
+    passed(cache_worker, ci.CELL_STOPS, {"par": 16, SLOW: staged_units(16)})
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
@@ -1379,11 +1480,21 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     assert alone and {(record["cell"], f"[{SLOW}]" in record["site"]) for record in alone} == {(SLOW, True)}
     monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-2"))
     assert {record["task_start"] for record in ci.run_keys.site_records("3.12", name, "test_cells")} == {0}
+    passed(cache_worker, ci.CELL_STOPS, {"par": 16, SLOW: staged_units(16)})
     source.write_text(source.read_text().replace(f'ids=["par", "{SLOW}"]', 'ids=["par", "matmul+half.2"]'))
     renamed = planned(ci)
     [stale, *_] = [renamed[each] for each in renamed[judge]["after"] if f"[{SLOW}]" in renamed[each]["split"]]
     assert entry_task(ci, monkeypatch, stale, out, artifacts=tmp_path / ".verdict/stale") == 0
     assert not list((tmp_path / ".verdict/stale").rglob("*.pkl"))
+
+
+def passed(cache_worker, word: str, stop: object) -> None:
+    """The records of the red judge whose row says it stopped at `stop` (`word`), as had it passed there."""
+    _, stored, _ = cache_worker
+    for at, body in stored.items():
+        found = json.loads(body)
+        if isinstance(found, dict) and (row := found.get("row") or {}).get(word) == stop:
+            stored[at] = json.dumps({**found, "row": {**row, "exitCode": 0}}).encode()
 
 
 def cached_checkout(ci, tmp_path: Path, monkeypatch, cache_worker, site: str) -> Path:
@@ -1400,9 +1511,11 @@ def cached_checkout(ci, tmp_path: Path, monkeypatch, cache_worker, site: str) ->
     return out
 
 
-def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str = SITE) -> None:
+def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str = SITE,
+               drawn_by: Callable[[], object] = lambda: None) -> Path:
     """Site `site`'s whole run with the test cache on, each task recording its rows: its map tasks (4 seeds in
-    35 s, so the later ones apart at a 30 s target), its judge over them and the file's own row."""
+    35 s, so the later ones apart at a 30 s target), its judge over them, once every one was `drawn_by` its
+    host, and the file's own row; where its verdicts are written."""
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, site)
     entries = list(planned(ci, 30, {"rows": {site_task(ci, span=(0, 4)): 35.0}}).values())
     [judge] = [entry for entry in entries if "after" in entry]
@@ -1410,9 +1523,11 @@ def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str = SITE) 
     drawn = [entry for name in judge["after"] for entry in entries if entry["name"] == name]
     for index, entry in enumerate(drawn):
         assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
+    drawn_by()
     for entry in entries:
         if not entry["split"] or entry is judge:
             assert entry_task(ci, monkeypatch, entry, out, inputs=inputs) == 0
+    return out
 
 
 def kept_rows(ci) -> set[tuple[str, str]]:
@@ -1492,6 +1607,75 @@ def test_a_sites_green_on_these_inputs_is_kept_whole_where_its_draws_ran_and_nev
     assert entry_task(ci, monkeypatch, judge, out, inputs=empty) == 0
     failed = row_of(out)
     assert failed["exitCode"] != 0 and not failed.get("cached")
+
+
+@pytest.mark.parametrize("judged", ["with the cache's token", "without it"])
+def test_a_site_is_kept_where_its_draws_limit_is_the_one_they_ran_under_and_not_where_only_its_judges_is(
+        ci, tmp_path, monkeypatch, cache_worker, judged):
+    """A site whose draws read their memory limit, drawn under 4 GiB and judged on a host that has none: its
+    green stands where a task has their 4 GiB, and not where it has the judge's own, whether the judge's task
+    records it or, on a host without the cache's token, leaves it for one that does (`left_ran`, `keep`)."""
+    cgroup = tmp_path / ".cgroup"
+    cgroup.mkdir()
+    memory = cgroup / "memory.max"
+    memory.write_text("4294967296\n")
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(cgroup))
+    monkeypatch.setenv("DEW_UNIFORM_LIMITS", "limit:memory")
+    imported = "        from draws import drawn\n"
+    limited = SITE.replace(imported, f"{imported}        assert (Path(os.environ['DEW_CGROUP_ROOT']) / "
+                                     "'memory.max').read_text()\n")
+    planned_at, left = time.time(), tmp_path / ".verdict/ran"
+
+    def drawn_by() -> None:
+        memory.write_text("max\n")
+        if judged == "without it":
+            monkeypatch.delenv("DEW_XLA_CACHE_TOKEN")
+            monkeypatch.setenv(ci.run_keys.RAN, str(left))
+
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, limited, drawn_by)
+    if judged == "without it":
+        cached(monkeypatch, cache_worker[0])
+        assert not kept_rows(ci)
+        ran = [json.loads(path.read_text()) for path in left.iterdir()]
+        assert ci.run_keys.keep(ran, ci.shared, ci.reused_classes(), planned_at) == ([], {"kept": 2})
+    assert SITE_ROW not in kept_rows(ci)
+    memory.write_text("4294967296\n")
+    assert SITE_ROW in kept_rows(ci)
+
+
+@pytest.mark.parametrize("pool", ["of one class", "of two"])
+def test_a_pool_drawn_on_one_class_keeps_its_verdict_there_whichever_host_judged_it(
+        ci, tmp_path, monkeypatch, cache_worker, pool):
+    """Where verdicts are isolated by class, a site drawn on one class and judged on another's host is kept
+    for the class that drew it and for no other, its judge's class said beside; one drawn on two is kept for
+    neither."""
+    drew, judge = ci.run_keys.cpu_class(), "AuthenticAMD-1-1"
+    monkeypatch.setenv("DEW_CPU_CLASSES", f"{drew},{judge}")
+    product = PRODUCT + """
+
+def test_light():
+    pass
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+def test_site():
+    assert_as_exact(as_given(rounded), as_given(rounded), draw, "a product drawn on another host",
+                    seeds=16, truth_fn=as_given(exact))
+"""
+
+    def drawn_by() -> None:
+        monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: judge)
+        if pool == "of two":
+            record = max((tmp_path / ".verdict/inputs").rglob("*.seconds.json"))
+            record.write_text(json.dumps({**json.loads(record.read_text()), "host": judge}))
+
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, product, drawn_by)
+    row = next(json.loads(body)["row"] for body in cache_worker[1].values() if b'"draw_classes"' in body)
+    assert (row["draw_classes"], row["judge_class"]) == (
+        [drew] if pool == "of one class" else sorted([drew, judge]), judge)
+    for held in (drew, judge):
+        monkeypatch.setenv("DEW_CPU_CLASSES", held)
+        assert (SITE_ROW in kept_rows(ci)) == (pool == "of one class" and held == drew), held
 
 
 FLAKY = SITE.replace('.split(":"))\n',
@@ -1584,13 +1768,15 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
         ci, tmp_path, monkeypatch):
     """A site's judge keys on what each map task whose draws its pool holds ran, a cell drawn alone and each
     attempt again among them (`cell_entries`); a pooled draw whose own task's inputs are missing (a cell's
-    only task lost, a later wave's, an attempt's) or unknown keys none."""
+    only task lost, a later wave's, an attempt's) or unknown keys none. What a draw found of its own host (a
+    limit) keys as that draw found it, whatever the judge's finds of the same: two draws that found it
+    otherwise key none, and no lookup takes its own for theirs."""
     site_checkout(tmp_path, CELLED)
     name, drawn = "tests/test_site.py", tmp_path / ".verdict/drawn"
 
     def draw(where: Path, group: str, cell: str | None, depends: list[str]) -> None:
         monkeypatch.setenv("ARMADA_ARTIFACTS", str(where))
-        ci.run_keys.drawn_inputs("3.12", ci.row("3.12", name, group), depends)
+        ci.run_keys.drawn_inputs("3.12", ci.row("3.12", name, group), depends, ci.run_keys.Reading())
         start, stop = (int(end) for end in group.rpartition(".draws-")[2].split("-"))
         record = {"site": f"3.12::{name}::test_cells[{cell or 'par'}]::a product", "task_start": start,
                   "task_stop": stop, **({"cell": cell} if cell else {})}
@@ -1601,8 +1787,8 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
     draw(drawn, f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/halved.py"])
     monkeypatch.setenv("ARMADA_INPUTS", str(drawn))
     judge = ci.row("3.12", name, "test_cells")
-    assert ci.run_keys.site_inputs("3.12", judge, [name]) == sorted(
-        [name, "src/draws.py", "src/later.py", "src/halved.py"])
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) == (sorted(
+        [name, "src/draws.py", "src/later.py", "src/halved.py"]), {})
     cell = f"{ci.run_keys.cell_task('3.12', name, 'test_cells', SLOW)}-draws-16-80"
     for lost in (cell, site_task(ci, "test_cells", (16, 80))):
         sidecar = drawn / f"{lost}.inputs.json"
@@ -1613,10 +1799,40 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
         assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
         sidecar.write_text(held)
     draw(drawn / "again", f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/retried.py"])
-    assert ci.run_keys.site_inputs("3.12", judge, [name]) == sorted(
-        [name, "src/draws.py", "src/later.py", "src/halved.py", "src/retried.py"])
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) == (sorted(
+        [name, "src/draws.py", "src/later.py", "src/halved.py", "src/retried.py"]), {})
     first = drawn / f"{cell}.inputs.json"
     first.write_text("null")
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+    host, limits = ci.digests.host(), {"limit:memory": "max"}
+    monkeypatch.setattr(host, "limit", lambda which: limits[which])
+
+    def drawn_under(memory: str) -> None:
+        limits["limit:memory"] = memory
+        draw(drawn, f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/halved.py", "limit:memory"])
+        draw(drawn, "test_cells.draws-0-16", None, ["src/draws.py", "limit:memory"])
+        limits["limit:memory"] = "max"
+
+    def key(own: list[str]) -> str:
+        depends, drew = ci.run_keys.site_inputs("3.12", judge, own)
+        return ci.run_keys.hashed("", ci.run_keys.key_parts(name, "test_cells", depends, drew=drew))
+
+    drawn_under("4294967296")
+    held = ci.run_keys.site_inputs("3.12", judge, [name, "limit:memory"])
+    small, record = key([name]), {"depends": held[0], "drew": held[1]}
+    assert key([name, "limit:memory"]) != small and "limit:memory" in held[0]
+    assert ci.run_keys.kept_key("", name, "test_cells", record, ci.run_keys.Reading()) != key(
+        [name, "limit:memory"])
+    monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
+    assert not ci.planning.usable_record({**record, "depends": [name]}, placed=True, inline=False)
+    draw(drawn, "test_cells.draws-0-16", None, ["src/draws.py", "limit:memory"])
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+    drawn_under("max")
+    assert key([name]) != small
+    # The files it read beside its code are this checkout's, or its draws are no key's.
+    draw(drawn, "test_cells.draws-0-16", None, ["src/draws.py", "tests/data.txt"])
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is not None
+    (tmp_path / "tests/data.txt").write_text("")
     assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
     first.unlink()
     assert ci.run_keys.site_inputs("3.12", judge, [name]) is None

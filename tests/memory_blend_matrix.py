@@ -37,8 +37,9 @@ def _entry(op: str, kernel: str, axes=None):
 
     def call(lanes, mixing, rate, total):
         with generation.chosen(memory_blend=kernel):
-            if norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total, axes=axes) == "rime":
-                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable, axes=axes)
+            chosen, plan = norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total, axes=axes)
+            if chosen == "rime":
+                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable, plan=plan)
             return portable(lanes, mixing, rate, total)
     return call
 

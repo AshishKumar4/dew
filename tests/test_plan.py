@@ -32,6 +32,7 @@ from reference_error import as_given, assert_as_exact
 from token_support import write_token_corpus
 
 from dew import _cache
+from dew._records import record
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
@@ -276,7 +277,7 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     are those its devices' places vary along, no table of every axes' groups built."""
     from dew.mesh import FSDP_AXIS, TENSOR_AXIS
     from dew.telemetry.instrumentation import WeightGather
-    from dew.training.repricing import crossings, priced_gathers
+    from dew.training.repricing import crossings, priced_exchanges
 
     mesh = jax.make_mesh((4, 2), (FSDP_AXIS, TENSOR_AXIS), devices=jax.devices()[:8])
     fsdp = [(0, 2, 4, 6), (1, 3, 5, 7)]
@@ -288,6 +289,7 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     def spans(*groups: tuple[int, ...]) -> tuple[str, ...]:
         return crossings([gather((1.0, 1.0), groups)], mesh)[0][1]
 
+    priced_gathers = functools.partial(priced_exchanges, memory=math.inf)  # Links alone: memory unbounded.
     # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
     gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
     rates = {FSDP_AXIS: 256.0, TENSOR_AXIS: 1024.0}
@@ -1450,26 +1452,30 @@ def test_a_temporary_lack_of_free_space_rules_out_no_split(monkeypatch):
 def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them():
     """A step's lowering records its kernel launches as it traces them (`tune`), with its plan,
     so each run lowers its step once: the first again only where settling the launches changed
-    a config its trace read, and a later run, which settles them from the record first, never."""
+    a config its trace read, and a later run, which settles them from the record first, never.
+    A cold start lowers its next split beside its compile, as its plan states (`lowered_beside`,
+    row 21339: the cell counted that lowering, another split's, as the step's again)."""
     lowered = []
 
     def lowering(event, seconds, *, fun_name=None, **_):
         if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" and fun_name == "jit(step)":
             lowered.append(seconds)
 
-    counts = []
+    counts, besides = [], []
     settled = _cache.KERNEL_TUNES.get_global()
     jax.monitoring.register_event_duration_secs_listener(lowering)
     try:
         for _ in range(2):
-            trained(lm(), steps=0)
+            trained(trainer := lm(), steps=0)
             counts.append(len(lowered))
             lowered.clear()
             changed, settled = _cache.KERNEL_TUNES.get_global() != settled, _cache.KERNEL_TUNES.get_global()
-            assert counts[-1] == 1 + changed
+            besides.append(beside := (plan := record(trainer.plan, "plan")).get("lowered_beside"))
+            assert beside is None or record(beside, "beside")["split"] != plan["split"], (beside, plan)
+            assert counts[-1] == 1 + changed + (beside is not None), (counts, changed, beside)
     finally:
         jax.monitoring.unregister_event_duration_listener(lowering)
-    assert counts[1] == 1
+    assert counts[1] == 1 and besides[1] is None, (counts, besides)
 
 
 @contextlib.contextmanager

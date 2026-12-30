@@ -59,6 +59,7 @@ from dew.training.ladder import (
     Ladder,
     Lower,
     Parted,
+    Parting,
     Quotes,
     Rung,
     Tiled,
@@ -100,16 +101,19 @@ from dew.training.memory import (
     unlimited,
 )
 from dew.training.policy import Remat
+from dew.training.profiling import pgle_runs
 from dew.training.repricing import (
+    Contests,
+    Deferral,
     Floor,
     Priced,
     Updated,
     attempted,
     coarsened,
     defaulted,
-    faster,
     floor,
     lightened,
+    outpaced,
     staged,
 )
 from dew.training.rollout import rows_split
@@ -382,6 +386,8 @@ class Planned:
     """The plan at another place a reprice on attached GPUs fit at and its screen kept
     (`FitSearch.challenger`), held beside this one till the two's updates tell them apart
     (`dew.training.contest`, row 21134)."""
+    deferral: Deferral | None = None
+    """The place its search held uncompiled beside it on attached GPUs (`repricing.Deferral`)."""
 
     @property
     def judged(self) -> jax.stages.Compiled:
@@ -546,73 +552,6 @@ class _NoneFits(Exception):
     (`FitSearch.ruled_out`): no rung or split fits."""
 
 
-@dataclasses.dataclass
-class Parting:
-    """Try parting the Newton-Schulz stacks early only if it could cover the miss on every rank.
-    A measured pair replaces the joined-byte estimate. A spectral update can need SVD workspace
-    beyond that estimate, so keep every deferred variant available before refusing a run."""
-    estimate: int
-    gather: Callable[[object], list]
-    deferred: list[Rung] = dataclasses.field(default_factory=list)
-    futile: bool = False
-    sets: tuple[newton_schulz.JoinedSet, ...] = ()
-    """The stacks the step joins (`FitSearch.stacks_agreed`), which say what joining fewer at a time frees."""
-
-    def frees(self, group: int, current: int | None = None) -> int:
-        """What joining `group` stacks at a time frees, where the step joins `current` at a time (all where
-        None, a resumed plan's partial group else), of what the joined stacks hold (`estimate`, a count or a
-        parted rung's measure): the share of the joins' copies a join of `current` holds and one of `group`
-        no more (`JoinedSet.held`), none where it holds as much."""
-        whole = sum(joined.held(None) for joined in self.sets)
-        if not whole:
-            return self.estimate
-        held = [sum(joined.held(at) for joined in self.sets) for at in (current, group)]
-        return max(0, self.estimate * (held[0] - held[1]) // whole)
-
-    def group(self, shortfall: int | None, below: int | None = None) -> int:
-        """The most stacks joined at a time, fewer than `below` (all where None), whose release covers
-        `shortfall`, the most any process fell short by (`gather`), so every process parts alike: the fewest,
-        longest batched products that fit (row 19914: a step parted one stack at a time ran each of its
-        thousands of small products apart); one where none covers it or a process measured no shortfall."""
-        shortfalls = self.gather(shortfall)
-        if any(short is None for short in shortfalls):
-            return 1
-        short = max(shortfalls)
-        most = max((joined.stacks for joined in self.sets), default=1) if below is None else below
-        return next((group for group in range(most - 1, 1, -1) if self.frees(group, below) >= short), 1)
-
-    def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
-        """Only the update's buffers at the peak can shrink when the optimizer parts its stacks: `rung` with
-        them joined as many at a time as cover `shortfall`, fewer than it joins (`group`), deferred where
-        none covers it; none where it joins one at a time, or its run states its group (no joined sets)."""
-        if not self.estimate or rung.ns_group == 1:
-            return None
-        group = self.group(shortfall, rung.ns_group)
-        parted = dataclasses.replace(rung, ns_group=group)
-        frees = self.frees(group, rung.ns_group)
-        frees = frees if updating is None else min(frees, updating)
-        if self.futile or any(self.gather(shortfall is None or shortfall > frees)):
-            self.deferred.append(dataclasses.replace(rung, ns_group=1))
-            return None
-        return parted
-
-    def measured(self, joined: int | None, parted: int | None, current: int | None = None) -> None:
-        """A rung's variant parted one at a time missed by `parted` where the rung, joining `current` stacks
-        at a time (all where None, a resumed plan's partial group else), missed by `joined` at the same split
-        (None where either measured nothing there): what parting freed, the least any process measured, stands
-        in for the count, as all joined would have freed it, by the share of the joins' copies a join of
-        `current` holds (`JoinedSet.held`); none freed on some process makes parting futile; a process that
-        measured nothing leaves both as they were, every process alike."""
-        freed = self.gather(None if joined is None or parted is None else joined - parted)
-        if any(value is None for value in freed):
-            return
-        if any(value <= 0 for value in freed):
-            self.futile = True
-            return
-        whole, held = (sum(joined.held(at) for joined in self.sets) for at in (None, current))
-        self.estimate = min(freed) * whole // held if held else min(freed)
-
-
 class Shortfall(NamedTuple):
     """A miss's read of the remats it may climb (`FitSearch.by_shortfall`): them in the order to ask them,
     the lightest read as fitting first (None where none is), and whether every process priced them
@@ -670,6 +609,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the run's state window is laid out again for a step of another split at an update's end (none
     of DiLoCo's groups, whose split their first step binds): a challenger of another split hands the state on
     alike only where it is (`repricing.alike`)."""
+    contests: Contests = dataclasses.field(default_factory=Contests)
+    """Which contests of its plans the fit admits (`dew.training.contest.admitted`), none outside a fit."""
     probes: list[Probe] = dataclasses.field(default_factory=list)
     refusals: list[Exception] = dataclasses.field(default_factory=list)
     lowered: dict[tuple[int, str], Candidate] = dataclasses.field(default_factory=dict)
@@ -709,6 +650,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The first place a reprice on attached GPUs fit at whose screen kept it and that hands the state on as
     the fit does (`repricing.attempted`): its plan, which only its updates against the fit's tell apart
     (`dew.training.contest`, row 21134)."""
+    deferral: Deferral | None = None
+    """The place a search on attached GPUs held uncompiled beside the plan it took (`repricing.outpaced`,
+    `repricing.attempted`): compiled where the run's updates read slower than its floor."""
     sampled: Companion | None = None
     commit: Companion | None = None
     prepare: Companion | None = None
@@ -778,7 +722,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     idle: tuple[Sequence[int], int] | None = None
     """The walk's splits and its start's index while its first ask compiles (`beside_start`)."""
     beside: Beside = dataclasses.field(default_factory=Beside)
-    """The steps lowered beside a compile, each owed to the first ask of it (`beside_start`)."""
+    """The steps lowered and prefetched beside a compile (`beside_start`, frontier waves)."""
     tuned: bool = False
     """Whether it tunes launches on the devices (`TrainerAdvanced.tune_kernels`): none lowered beside one."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
@@ -834,8 +778,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         each candidate compiled and judged by XLA's memory analysis of it on the devices' allocators
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
+        from dew.nn.kernels import admission
+
         held = set(refusals.refused_launches())
-        with refusals.recording() as recorded:
+        with (refusals.recording() as recorded,
+              self.beside.compiling(min(self.gather(admission.compile_slots().slot_limit())))):
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
         refused: list[JSON] = [refusal_record(*refusal) for refusal in refusals.refused_launches()
@@ -986,20 +933,53 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         it."""
         return compiled_key(lowered, unlimited(options), local_devices(self.mesh))
 
+    def _uncached_companions(self, candidate: Candidate, options: jax.stages.CompilerOptions | None,
+                             roles: Sequence[Literal["sampled", "prepare", "commit"]]
+                             ) -> list[tuple[Literal["sampled", "prepare", "commit"], jax.stages.Lowered]]:
+        builders = {"sampled": candidate.sampled, "prepare": candidate.prepare, "commit": candidate.commit}
+        present: list[tuple[Literal["sampled", "prepare", "commit"], jax.stages.Lowered]] = [
+            (role, build()) for role in roles if (build := builders[role]) is not None
+        ]
+        if not present:
+            return []
+        votes = self.gather([
+            self.executables.get(self.compiled_key(low, options)) is not None for _, low in present
+        ])
+        return [(role, low) for index, (role, low) in enumerate(present)
+                if not all(rank[index] for rank in votes)]
+
+    def _admit_companion(
+        self, split: int, candidate: Candidate, options: jax.stages.CompilerOptions | None,
+        role: Literal["sampled", "prepare", "commit"], assignment: tuple, ahead: AheadOfTime | None,
+        early: Mapping[str, tuple[jax.stages.Lowered, compiling.Attempt]],
+    ) -> tuple[Companion | None, tuple[bool, int | None, tuple[int, int, int] | None]]:
+        builder = (candidate.sampled if role == "sampled"
+                   else candidate.prepare if role == "prepare" else candidate.commit)
+        assert builder is not None
+        ahead_comp = (None if ahead is None else ahead.sampled if role == "sampled"
+                      else ahead.prepare if role == "prepare" else None)
+        if ahead_comp is not None:
+            with handed(ahead):
+                low = builder()
+                loaded = admitted_or_missed(lambda: ahead_comp.taken(low, assignment, options), self.refusals)
+            return (None if loaded is None else Companion(low, loaded)), self.fitting(
+                loaded, candidate, options, role="step" if role == "sampled" else role)
+        beside = early.get(role)
+        return self._companion(split, candidate, builder() if beside is None else beside[0], options,
+                               sampled=role == "sampled", kind=role,
+                               first=None if beside is None else beside[1])
+
     def measured(self, split: int, candidate: Candidate, idle: compiling.Meanwhile | None = None) -> tuple[
             jax.stages.CompilerOptions | None, Candidate, jax.stages.Compiled | None, Probe,
             jax.stages.Compiled | None]:
-        """Compile or load a candidate, this thread doing `idle` as it compiles, its sampled step and commit
-        admitted with it: the lowering and executable past spills, and the measured program."""
+        """Compile or load a candidate, this thread doing `idle` as it compiles, its sampled step, prepare
+        and commit admitted with it: the lowering and executable past spills, and the measured program."""
         from dew.training._candidates import forget_unplanned, keeping_last
 
-        options = self.compiled_options(candidate)
-        taken, ahead = self.ahead is not None, self.ahead
-        began = time.perf_counter()
-        early, firsts, relowered = None, [], None
+        options, began, relowered = self.compiled_options(candidate), time.perf_counter(), None
+        taken, ahead, workers = self.ahead is not None, self.ahead, self.beside.workers
+        early: dict[str, tuple[jax.stages.Lowered, compiling.Attempt]] = {}
         looked = self.compiled_key(candidate.lowered, options)
-        # Taken where every process holds it alone: each holds its own by its own code's bytes, and one
-        # compiling while a peer takes its own would wait on XLA's compile as the peer steps on.
         kept = self._taken(looked)
         assignment = tuple(self.mesh.devices.flat) if ahead is not None else ()
         if ahead is not None:
@@ -1008,85 +988,72 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         elif kept is not None:
             executable, taken = kept, True
         else:
-            # Start the sampled compile alongside the first step. After a miss, admit the step first.
-            missed = any(not probe.fits for probe in self.probes)
-            early = None if candidate.sampled is None or missed else candidate.sampled()
-            programs = [(candidate.lowered, options)] + ([] if early is None else [(early, options)])
-            firsts = compiling.attempts(programs, meanwhile=idle)
+            step_first = self.beside.take((split, self.rung()), candidate.lowered, options)
+            if not all(self.gather(step_first is not None)):
+                # `Prefetch.take` already awaited its settled `Attempt` (no compile remains in flight);
+                # drop rank-local hits so every rank enters collective `compiling.attempts` with one plan.
+                step_first = None
+            if step_first is None:
+                missed = any(not probe.fits for probe in self.probes)
+                roles: tuple[Literal["sampled", "prepare", "commit"], ...] = (
+                    () if missed else ("sampled", "prepare", "commit") if workers >= 2 else ("sampled",))
+                companions = self._uncached_companions(candidate, options, roles)
+                programs = [(candidate.lowered, options), *((low, options) for _, low in companions)]
+                firsts = compiling.attempts(programs, meanwhile=idle, max_workers=workers)
+                step_first = firsts[0]
+                early = {role: (low, att) for (role, low), att in zip(companions, firsts[1:], strict=True)}
             relower, first = Relowered(lambda: self.relowering(split)), candidate
-            # Each step a spill relowered but the last let go (`keeping_last`), every one where it raises.
             executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
-                                                                  relower=relower, first=firsts[0]),
+                                                                  relower=relower, first=step_first),
                                       lambda _: relower.candidate(first).program)
             relowered, candidate = relower, relower.candidate(first)
-            if candidate is not first:  # Its first lowering let go too.
+            if candidate is not first:
                 forget_unplanned([first.lowered])
+                early.clear()
+        if any(is_gpu(d.platform) and not deviceless(d) for d in local_devices(self.mesh)):
+            self.beside.quiesce()
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable
-        # Its lowering's own key, derived again only where a spill relowered it.
         key = looked if relowered is None or relowered.last is None else self.compiled_key(
             candidate.lowered, options)
         if ahead is None:
             self._retain(key, executable, fit=fit, cached=kept is not None)
-        self.sampled = None
+        if fit and ahead is None and workers >= 2:
+            left: tuple[Literal["sampled", "prepare", "commit"], ...] = tuple(
+                r for r in ("sampled", "prepare", "commit") if r not in early)
+            if len(pending := self._uncached_companions(candidate, options, left)) >= 2:
+                done = compiling.attempts([(low, options) for _, low in pending], max_workers=workers)
+                early.update({role: (low, att) for (role, low), att in zip(pending, done, strict=True)})
+        self.sampled = self.prepare = self.commit = None
+        prep_room = commit_room = None
         if fit and candidate.sampled is not None:
-            if ahead is not None and ahead.sampled is not None:
-                # The sampled step compiled ahead with the step, lowered and loaded as its compile lowered it
-                # (`handed`, its runtime probes held), which its target compiles none of.
-                with handed(ahead):
-                    sampled = candidate.sampled()
-                    sampled_ahead = ahead.sampled
-                    loaded = admitted_or_missed(
-                        lambda: sampled_ahead.taken(sampled, assignment, options), self.refusals)
-                self.sampled = None if loaded is None else Companion(sampled, loaded)
-                fit, headroom, admitted = self.fitting(loaded, candidate, options)
-            else:
-                beside = early if relowered is not None and relowered.last is None else None
-                self.sampled, (fit, headroom, admitted) = self._companion(
-                    split, candidate, candidate.sampled() if beside is None else beside, options,
-                    sampled=True, first=None if beside is None else firsts[1])
+            self.sampled, (fit, headroom, admitted) = self._admit_companion(
+                split, candidate, options, "sampled", assignment, ahead, early)
             judged = None if self.sampled is None else self.sampled.executable
             if not fit:
                 self.sampled = None
-        self.prepare, prep_room = None, None
         if fit and candidate.prepare is not None:
-            if ahead is not None and ahead.prepare is not None:
-                with handed(ahead):
-                    prep_lowered = candidate.prepare()
-                    prep_ahead = ahead.prepare
-                    loaded_prep = admitted_or_missed(
-                        lambda: prep_ahead.taken(prep_lowered, assignment, options), self.refusals)
-                self.prepare = None if loaded_prep is None else Companion(prep_lowered, loaded_prep)
-                prep_fit, prep_room, prep_admitted = self.fitting(
-                    loaded_prep, candidate, options, role="prepare")
-            else:
-                self.prepare, (prep_fit, prep_room, prep_admitted) = self._companion(
-                    split, candidate, candidate.prepare(), options, kind="prepare")
+            self.prepare, (prep_fit, prep_room, prep_admitted) = self._admit_companion(
+                split, candidate, options, "prepare", assignment, ahead, early)
             if not prep_fit:
-                # Its preparation's miss, judged by its own memory, admission and room (none where refused).
                 judged = None if self.prepare is None else self.prepare.executable
                 fit, self.prepare, admitted, headroom = False, None, prep_admitted, prep_room
                 self.banked[(self.rung(), split)] = candidate.freed
-        self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
-            self.commit, (committed, commit_room, _) = self._companion(
-                split, candidate, candidate.commit(), options, kind="commit")
+            self.commit, (committed, commit_room, _) = self._admit_companion(
+                split, candidate, options, "commit", assignment, ahead, early)
             if not committed:
-                # Commit apart does not fit: fall back to committing inside the step (`stepping_whole`).
                 self.whole.add((split, self.rung()))
                 self.commit = None
-                forget_unplanned([candidate.lowered])  # Its step whole another program, this let go.
+                forget_unplanned([candidate.lowered])
                 retry = self.measured(split, self.lowering(split))
                 retried = dataclasses.replace(retry[3], compile_seconds=time.perf_counter() - began)
                 return *retry[:3], retried, retry[4]
-        seconds = time.perf_counter() - began
-        # Its memory the executable's whose fit it states, the sampled step's where it stood for the step: one
-        # measurement its refusal, its diagnostics and its splits' forecast all read.
         probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
                            gathers=self.gathers(executable))
-        probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds,
-                                    admitted=admitted, commit=commit_room, prepare=prep_room)
-        return options, candidate, executable, probe, judged
+        return options, candidate, executable, dataclasses.replace(
+            probe, ahead=taken, compile_seconds=time.perf_counter() - began,
+            admitted=admitted, commit=commit_room, prepare=prep_room), judged
 
     def _taken(self, key: ExecutableKey | None) -> jax.stages.Compiled | None:
         """The executable the run's searches hold at `key`, where every process holds its own; None where a
@@ -1392,7 +1359,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.asked, named = [start], [self.rung()]
             split, resumed, priced = self.start_walked(candidates, first, named)
         if split is not None:
-            split = split if priced else self.repriced(candidates, start, split, named)
+            # A checkpoint's plan that fits is replayed, as its run stepped it (`resumed`), none repriced.
+            replayed = priced or self.resumed is not None
+            split = split if replayed else self.repriced(candidates, start, split, named)
             return self.gathered_beside(self.rung_now(), split)
         try:
             if self.ruled_out(1):
@@ -1516,7 +1485,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit) is below the fit's update at fewest (`Priced`, `cheaper`), every process alike, the first that
         fits taken only where its own update at most is below the fit's at fewest (`repricing.faster`). A
         GPU's step alone, its compiled programs priced as their modules state their work, its weight gathers
-        read and each on the links it crosses (`repricing.priced_gathers`); after fits."""
+        read and each on the links it crosses (`repricing.priced_exchanges`); after fits."""
 
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
         coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
@@ -1596,26 +1565,47 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.lowered[key] = lowered
         return measured
 
-    def beside_start(self, candidates: Sequence[int], first: int, compiling: Callable[[], bool]) -> None:
-        """While a cold GPU start compiles at `candidates[first]`, its next split here, which a miss asks
-        next, held for that ask by every process or none (`Beside`; row 20727: 80 s of XLA, then 47 s)."""
-        if first + 1 >= len(candidates) or not all(self.gather(compiling())):
+    def _hold_lowered(self, key: tuple[int, str], split: int) -> bool:
+        """Speculatively lower `(split, rung)` into `self.beside` via `Beside.hold`, clearing any rank-local
+        lowering on peer failure so a later `fits_here` raises the agreed outcome everywhere."""
+        if self.beside.hold(key, functools.partial(self.lowered_here, split),
+                            phase=f"beside lowering {split}"):
+            return True
+        self.lowered.pop(key, None)
+        return False
+
+    def beside_start(self, candidates: Sequence[int], first: int, is_compiling: Callable[[], bool]) -> None:
+        """While a cold GPU start compiles at `candidates[first]`, lower its next split here and, where
+        multiple compile workers exist, start compiling it concurrently (`Prefetch`)."""
+        if first + 1 >= len(candidates) or not all(self.gather(is_compiling())):
             return
         key = (split := candidates[first + 1], self.rung())
-        if not all(self.gather(lowered := self.beside.hold(key, lambda: self.lowered_here(split)))):
-            if lowered:  # Another's raised: this process asks the step afresh, as no lowering beside had it.
-                self.beside.held.pop(key)
-                self.lowered.pop(key, None)
+        if not self._hold_lowered(key, split):
             return
         if (measured := self.beside.held[key].result()) is not None:
             self.kernels["lowered_beside"] = {"split": split, "seconds": dict(measured.elapsed)}
+        candidate = self.lowered.get(key)
+        options = None if candidate is None else self.compiled_options(candidate)
+        exec_key = (None if candidate is None or candidate.program is None
+                    else self.compiled_key(candidate.lowered, options))
+        ready = (self.beside.prefetch is not None and self.ahead is None and self.beside.workers >= 2
+                 and is_compiling() and candidate is not None and candidate.program is not None)
+        cached_here = exec_key is not None and self.executables.get(exec_key) is not None
+        votes = self.gather([ready, cached_here])
+        can_compile = all(pair[0] for pair in votes) and not all(pair[1] for pair in votes)
+        if can_compile and candidate is not None and self.beside.submit(key, candidate.lowered, options):
+            self.kernels["compiled_beside"] = {"split": split}
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches, may update faster than
         the fit `priced` reads at fewest (`Priced`): its floor (`Priced.floor`, no place of the step updates
         in less; once a call where its split folds its gathers) below it, every process alike; a place of a
         step no floor is read of may (row 21183: screened by its uncompiled roofline, an estimate, a faster
-        place was never compiled)."""
+        place was never compiled). On attached GPUs every place may: the fit's figure is an estimate, no
+        bound of its update, and only its timed updates rule a place out (row 21331,
+        `dew.training.contest`)."""
+        if self.timed:
+            return True
         bound = None if priced.floor is None else priced.floor.seconds(split, folded=split in self.folded)
         if not all(self.gather(bound is None or bound < priced.fewest)):
             return False
@@ -1623,36 +1613,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   "less than %s s", priced.split, priced.fewest, self.rung(), split,
                   "unread" if bound is None else f"{bound:.3g}")
         return True
-
-    def outpaced(self, coarse: int, split: int, named: list[str]) -> int | None:
-        """`coarse`, the split the start missed at, where the step fits there at the heavier remat its miss
-        reads as fitting (`repricing.coarsened`'s first alone) and its update at most is estimated below the
-        floor of the start's own over `split` microbatches, the walk's next (`repricing.Floor`, read off that
-        compile: no place of the step updates in less): priced before the finer compiles, as `repriced` would
-        once it fit, one compile fewer (row 20727: 98 s of a two-GPU start's 540), a compile-only search's
-        estimate against a bound (row 21183: against the finer's uncompiled roofline, an estimate). None off
-        a GPU, on attached GPUs, which time the two on the run's updates (`repriced`,
-        `dew.training.contest`, row 21134), where the remat misses, or where the walk goes on to the finer."""
-        device, start = self.mesh.devices.flat[0], self.rung_now()
-        if not is_gpu(device.platform) or self.timed:
-            return None
-        asking = next(coarsened(self, coarse, self.recomputing(start, start.narrow, start.ns_group),
-                                first=True), None)
-        if asking is None:
-            return None
-        place, at = asking
-        self.at(place)
-        if place not in self.asked:
-            self.asked.append(place)
-            named.append(self.rung())
-        if self.fits_here(at):
-            target = device_target(device)
-            bound = self.floored(target)
-            fewest = None if bound is None else bound.seconds(split, folded=False)
-            if fewest is not None and faster(self, at, Priced(target, split, fewest, bound)):
-                return at
-        self.at(start)
-        return None
 
     def jumps(self, start: Rung, narrow: bool, group: int | None,
               candidates: Sequence[int], named: list[str], ask: Ask,
@@ -1720,6 +1680,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 split := self.asked_jump(jump._replace(rung=release), candidates, named, ask)) is not None:
             return split
         twins: list[JSON] = []
+        if len(jump.defaults) > 1 and len({int(d.process_index) for d in self.mesh.devices.flat}) <= 1:
+            self._precompile_wave([(place, candidates[jump.first]) for place in jump.defaults])
         for place in jump.defaults:
             self.at(place)
             twins.append(self.current())
@@ -1926,7 +1888,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 self.fold_gathered(candidates[index], candidates[following])
             # A split the walk asks folded first is asked so, its fit `repriced`'s to price.
             if following is not None and candidates[following] not in self.folded and (
-                    found := self.outpaced(candidates[index], candidates[following], named)) is not None:
+                    found := outpaced(self, candidates[index], candidates[following], named)) is not None:
                 return None
             return following
 
@@ -2069,51 +2031,82 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return next((split for rung in deferred if rung not in self.asked
                      if (split := tried(rung)) is not None), None)
 
+    def _precompile_wave(self, targets: Sequence[tuple[Rung, int]]) -> None:
+        """Trace/lower uncached `targets` single-threadedly, then compile local (non-collective) XLA binaries
+        concurrently (skipping collective lowers that `_ordered_attempts` would only serialize)."""
+        if (self.beside.prefetch is None or self.ahead is not None or self.beside.workers < 2
+                or len(targets) < 2):
+            return
+        saved, seen, staged = self.rung_now(), set(), []
+        try:
+            for rung, split in targets:
+                if self.ruled_out(split):
+                    continue
+                self.at(rung)
+                key = (split, self.rung())
+                if key in seen or (key[1], split) in self.known or (key in self.lowered and any(
+                        p.split == split and p.rung == self.current() and not p.fits for p in self.probes)):
+                    continue
+                seen.add(key)
+                if key not in self.lowered and not self._hold_lowered(key, split):
+                    continue
+                cand = self.lowered.get(key)
+                if cand is not None and cand.program is not None:
+                    opts = self.compiled_options(cand)
+                    cached_here = self.executables.get(self.compiled_key(cand.lowered, opts)) is not None
+                    staged.append((key, cand.lowered, opts, True, cached_here))
+                else:
+                    staged.append((key, None, None, False, False))
+        finally:
+            self.at(saved)
+        if not staged:
+            return
+        votes = self.gather([(ready, cached_here) for _, _, _, ready, cached_here in staged])
+        batch = [(key, low, opt) for index, (key, low, opt, _, _) in enumerate(staged)
+                 if low is not None and not compiling.is_collective(low)
+                 and all(rank[index][0] for rank in votes)
+                 and not all(rank[index][1] for rank in votes)]
+        if len(batch) >= 2:
+            for (key, low, opt), att in zip(
+                batch, compiling.attempts([(low, opt) for _, low, opt in batch],
+                                          max_workers=self.beside.workers), strict=True,
+            ):
+                self.beside.seed(key, low, opt, att)
+
     def below(self, candidates: Sequence[int], origin: Rung, plan: Rung) -> tuple[Probe, ...]:
-        """Each rung the ladder reads before the plan's from `origin`, the rung the run was configured at,
-        cheapest first, that no search asked (`asked`), at the coarsest of `candidates` it fits at, compiled:
-        the copies' drop at `origin`'s rung, then each rung the one climb visits (`ladder`) before the plan's,
-        for a plan made offline to tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the
-        admitted rung (`above`). Every rung's twin under XLA's defaults is read. None where the plan is no
-        rung of that climb. Where the step joins Newton-Schulz stacks its run states no group for, each place
-        is read joined and parted (`Parting`, row 12463). The objective is left at the last rung read."""
+        """Unasked rungs below `plan` from `origin` at the coarsest split each fits, compiled in parallel
+        waves (`_precompile_wave`), leaving the objective at the last rung read."""
         self.at(origin)
-        # The climb as the configured run reads it: one that set its own remat climbs its head alone, whatever
-        # remat a record then moved it to (`stated_remat`, the configured run's where its compiler states it).
         explicit = remat_stated(self.objective) if self.stated_remat is None else self.stated_remat
-        # Every process reads the same places: the count gathered, as the search gathers it.
-        # Joined, at the plan's own group where it parted them partly, and one at a time.
-        joined = origin.ns_group is None and self.stacks_count()
-        groups = tuple(dict.fromkeys((None, plan.ns_group, 1))) if joined else (plan.ns_group,)
+        groups = (tuple(dict.fromkeys((None, plan.ns_group, 1)))
+                  if origin.ns_group is None and self.stacks_count() else (plan.ns_group,))
         start = dataclasses.replace(origin, ns_group=groups[0])
         ladder = self.ladder(start, start.narrow, start.ns_group, remat_set=explicit,
                              defaults=((False, True), (False, False), (True, False)))
-        places = placed(start, [rung for places in ladder for rung in places])
-        order = [*(dataclasses.replace(start, ns_group=group) for group in groups[1:]),
-                 *(dataclasses.replace(place, ns_group=group) for place in places for group in groups)]
-        # A plan read gathered stands at its sharded place of the ladder (`Rung.loop_gathered`).
-        sharded = dataclasses.replace(plan, loop_gathered=False)
-        if sharded not in order:
+        order = [*(dataclasses.replace(start, ns_group=g) for g in groups[1:]),
+                 *(dataclasses.replace(p, ns_group=g) for p in placed(start, [r for rs in ladder for r in rs])
+                   for g in groups)]
+        if (sharded := dataclasses.replace(plan, loop_gathered=False)) not in order:
             return ()
-        # A rung read here that misses is no checkpoint's rung missing (`fits_here`).
-        self.resumed = None
-        found = []
-        # Where no step copies, a rung and its copy-free form are one program: each read once, by its
-        # copy-free form, none the search asked in either form, and none past the plan's first form, a warm
-        # plan's own among them (row 14072). Compared by equality: a rung's modules need not hash.
-        same = (lambda rung: rung) if self.copies else (lambda rung: dataclasses.replace(rung, narrow=False))
-        read = [same(rung) for rung in self.asked]
-        end = next(index for index, rung in enumerate(order) if same(rung) == same(sharded))
-        for rung in order[:end]:
-            if same(rung) in read:
-                continue
-            read.append(same(rung))
-            self.at(rung)
-            # Every split in turn, coarsest first, to the first that fits: no forecast passes one over
-            # (`walked` may, its miss's figures no bound on what the compiler allocates), as this report
-            # states the coarsest split each fits at.
-            if next((split for split in sorted(candidates) if self.fits_here(split)), None) is not None:
-                found.append(self.probes[-1])
+        self.resumed, found = None, []
+        same = (lambda r: r) if self.copies else (lambda r: dataclasses.replace(r, narrow=False))
+        read, todo = [same(r) for r in self.asked], []
+        for rung in order[:next(i for i, r in enumerate(order) if same(r) == same(sharded))]:
+            if same(rung) not in read:
+                read.append(same(rung))
+                todo.append(rung)
+        ordered_splits = sorted(candidates)
+        from dew.nn.kernels import admission
+
+        with self.beside.compiling(min(self.gather(admission.compile_slots().slot_limit()))) as workers:
+            for start_at in range(0, len(todo), workers):
+                chunk = todo[start_at:start_at + workers]
+                if ordered_splits:
+                    self._precompile_wave([(rung, ordered_splits[0]) for rung in chunk])
+                for rung in chunk:
+                    self.at(rung)
+                    if any(self.fits_here(split) for split in ordered_splits):
+                        found.append(self.probes[-1])
         return tuple(found)
 
     def unmeasured_lighter(self) -> bool:
@@ -2478,8 +2471,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     @property
     def timed(self) -> bool:
-        """Whether its devices run steps to time (`dew.training.contest`), none a compile-only GPU's."""
-        return not deviceless(self.mesh.devices.flat[0])
+        """Whether its devices run steps to time against each other (`dew.training.contest`): none a
+        compile-only GPU's, nor any under JAX's AutoPGLE, which guides the one plan a search admits
+        (`Planned.guided`), no challenger beside it (row 21307: it guided the plan, and a contest could take
+        the challenger it never guided for the rest of the run), nor any the fit holds no contest of
+        (`contests`), which a search prices by its estimates as a compile-only one does."""
+        return self.contests.challenged and not deviceless(self.mesh.devices.flat[0]) and not pgle_runs()
 
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""
@@ -2487,4 +2484,4 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fitted, (candidate, executable, options), sampled, commit, prepare = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
         return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
-                       commit=commit, prepare=prepare, challenger=self.challenger)
+                       commit=commit, prepare=prepare, challenger=self.challenger, deferral=self.deferral)

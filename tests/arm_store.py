@@ -32,7 +32,7 @@ from arm_forms import (
 from check1_wire import QUALIFY
 from float64_terms import POWER, evaluated, evaluated_on, static, traced
 from jax.extend import core as jcore
-from reference_error import _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
+from reference_error import SizedTruth, _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
 from store_wire import AT_RUN_CELL, COMPILED
 from truths_ahead import AT_RUN, CompiledTruths, arm_role, library_call, named
 
@@ -455,9 +455,10 @@ def _ahead(programs: dict, held: dict, label: str, truth, terms_fn, *, terms, wi
     """Into `programs` and `held` (`truths_ahead.CompiledTruths.compile_site`), the programs a site's draw of
     widened inputs `wide` takes: its truth's (`truth`; a window loop's on one window, its every window's
     shapes), unless the gate runs it as given or replays it (`_given`); its own terms program's
-    (`_SiteTerms`), or the float64 walk of its truth its rows may be sized by (`terms`, unless False: the walk
-    a site's first draw decides on, `_cancelling_terms`), where the walk is static: one that takes a branch
-    or loop its values pick is read as it runs, so its run walks it on its GPU where it needs it, named
+    (`_SiteTerms`), a truth that sizes its own rows' (`SizedTruth`: its program whole, that program's walk and
+    its terms of them), or the float64 walk of its truth its rows may be sized by (`terms`, unless False: the
+    walk a site's first draw decides on, `_cancelling_terms`), where the walk is static: one that takes a
+    branch or loop its values pick is read as it runs, so its run walks it on its GPU where it needs it, named
     (`float64_terms._termed`). Each traced as written, its constants arguments held beside it."""
     if isinstance(truth, _Windowed):
         # Its truth window by window; its terms on the whole draw, as its run reads them: a site's own
@@ -468,6 +469,13 @@ def _ahead(programs: dict, held: dict, label: str, truth, terms_fn, *, terms, wi
             _held_program(programs, held, "site terms", terms_fn.fn, wide)
         elif terms is True and not _given(truth):
             _held_walk(programs, held, truth.fn, wide)
+        return
+    if isinstance(terms_fn, SizedTruth):
+        _ahead(programs, held, label, terms_fn.program, None, terms=True, wide=wide)
+        closed, tree = traced(terms_fn.program, wide)
+        walked, beside = tree.unflatten([jax.ShapeDtypeStruct(out.shape, out.dtype)
+                                         for out in closed.out_avals])
+        _held_program(programs, held, "site terms", terms_fn.sized, (walked, beside, *wide))
         return
     if not _given(truth):
         _held_program(programs, held, "truth", truth, wide)

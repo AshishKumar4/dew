@@ -1886,7 +1886,7 @@ def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
         return jax.tree.map(lambda a: s(a.shape, a.dtype), tree)
 
     tok_shape = s((batch, seq), jnp.int32)
-    with generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default"):
+    with generation.chosen(grouped_matmul="rime", attention="rime"), jax.default_matmul_precision("default"):
         # 1. Down-only adapter keeps fused gate+up SwiGLU paired call + Combined.
         down_ad = LoRA(rank=rank, modules=("experts.down_proj",), expert_groups=4).apply(
             model, variables, key=1)
@@ -2232,7 +2232,7 @@ def test_expert_lora_preserves_input_scale_wide_combine_and_routed_sum():
     s = jax.ShapeDtypeStruct
     down_ad, tok_s = _down_only_moe_model_adapter()
     abs_v = jax.tree.map(lambda a: s(a.shape, a.dtype), down_ad.variables)
-    with (generation.chosen(grouped_matmul="rime", routed_sum="rime"),
+    with (generation.chosen(grouped_matmul="rime", routed_sum="rime", attention="rime"),
           jax.default_matmul_precision("default")):
         mg_low = lowered_for(lambda v, t: down_ad.model.apply(v, t), (abs_v, tok_s), "sm103")
         gather_ops = reached_operations(
@@ -2265,7 +2265,8 @@ def test_down_only_lora_preserves_tensor_parallel_gated_fusion_and_vjp():
         tp_placed = layout.shardings(tp_gpu, tp_vars)
     sharded_tp = jax.tree.map(lambda a, sh: s(a.shape, a.dtype, sharding=sh), tp_vars, tp_placed)
     with (jax.set_mesh(tp_gpu), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(tp_axes),
-          generation.assumed("sm103"), generation.chosen(grouped_matmul="rime", routed_sum="rime"),
+          generation.assumed("sm103"), generation.chosen(grouped_matmul="rime", routed_sum="rime",
+                                                          attention="rime"),
           jax.default_matmul_precision("default")):
         tp_low = jax.jit(lambda v, t: down_ad.model.apply(v, t)).lower(sharded_tp, tp_toks)
         tp_rime, _, _, _ = _lowered_rime_and_shapes(tp_low)

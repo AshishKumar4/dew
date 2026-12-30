@@ -263,8 +263,9 @@ def mix_streams(post, comb, output, streams, *, axes=None):
         return post.astype(dtype)[..., None] * output[..., None, :] + mixed
 
     read_axes = residual_axes(output) if axes is None else axes
-    if norm_swiglu.stream_mix_kernel('auto', streams, comb, post, output, axes=read_axes) == 'rime':
-        return norm_swiglu.mhc_stream_mix(streams, comb, post, output, portable, axes=read_axes)
+    chosen, plan = norm_swiglu.stream_mix_kernel('auto', streams, comb, post, output, axes=read_axes)
+    if chosen == 'rime':
+        return norm_swiglu.mhc_stream_mix(streams, comb, post, output, portable, plan=plan)
     return portable(streams, comb, post, output)
 
 

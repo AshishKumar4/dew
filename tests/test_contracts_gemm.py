@@ -2187,8 +2187,10 @@ def test_explicit_sequence_mesh_launches_projections_and_row_kernels():
             )
             return jnp.sum((s + p).astype(jnp.float32))
 
+        # Rime's attention named: the projections and row kernels are this witness's, and a B300's default
+        # attention is cuDNN's, which a host whose cuDNN plans with no device alone lowers.
         with (jax.set_mesh(mesh), generation.assumed(sm),
-              generation.chosen(grouped_matmul="rime")):
+              generation.chosen(grouped_matmul="rime", attention="rime")):
             lowered = jax.jit(
                 lambda ap, bp, x, gu: jax.value_and_grad(step, argnums=(0, 1, 2, 3))(ap, bp, x, gu)
             ).lower(params, bias_params, x_spec, g_spec)
@@ -2294,8 +2296,9 @@ def _assert_explicit_blend_row_splits():
     lanes_spec = PartitionSpec(None, None, "sequence", None)
 
     def blend_fn(ln, mx, rt, tot):
-        assert norm_swiglu.blend_kernel("rime", ln, mx, rt, tot) == "rime"
-        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_)
+        chosen_b, plan_b = norm_swiglu.blend_kernel("rime", ln, mx, rt, tot)
+        assert chosen_b == "rime", chosen_b
+        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_, plan=plan_b)
         return jnp.sum(out.astype(jnp.float32)), out
 
     for count in (1, 2):

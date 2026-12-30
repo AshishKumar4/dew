@@ -221,10 +221,13 @@ class Open:
     (`without_window`), and a run's end rolls it back (`last_commit`). `held`: whether the optimizer holds an
     input it took (`dew.held_updates.input_held`), which its own state holds, so a save holds it whole. A
     DiLoCo group's held input is its own saved state and moves no weight the run's work reads, which the
-    groups' meetings alone move: none counts."""
+    groups' meetings alone move: none counts. `update`: the updates the state has committed
+    (`TrainState.updates`), which name the update it stands in, read in the same round: two updates in turn
+    whose windows hold alike told apart (row 21329, `dew.training.contest.Contest.met`)."""
 
     attempts: int = 0
     held: bool = False
+    update: int = 0
 
     def __bool__(self) -> bool:
         return self.attempts > 0 or self.held
@@ -241,8 +244,10 @@ def update_open(state, phase: str = "update open") -> Open:
         return Open()
     from dew.collective import collective_host
 
-    spanned, clocks = collective_host((None if window is None else window.spanned, clocks), phase=phase)
-    return Open(0 if spanned is None else int(np.max(spanned)), any(int(np.max(clock)) for clock in clocks))
+    spanned, clocks, updates = collective_host(
+        (None if window is None else window.spanned, clocks, state.updates), phase=phase)
+    return Open(0 if spanned is None else int(np.max(spanned)), any(int(np.max(clock)) for clock in clocks),
+                int(np.max(updates)))
 
 
 def local_count(value: jax.Array) -> int:

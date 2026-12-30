@@ -298,12 +298,32 @@ def _asked_here(asks: Callable[[], Iterator[Refusal]]) -> Callable[[], list[Refu
     return lambda: context.copy().run(interrupts_let_within, here(), lambda: list(asks()))
 
 
+_GENERATION_MOD = None
+_TUNING_MOD = None
+
+
+def _generation_mod():
+    global _GENERATION_MOD
+    if _GENERATION_MOD is None:
+        from . import generation
+
+        _GENERATION_MOD = generation
+    return _GENERATION_MOD
+
+
+def _tuning_mod():
+    global _TUNING_MOD
+    if _TUNING_MOD is None:
+        from . import tuning
+
+        _TUNING_MOD = tuning
+    return _TUNING_MOD
+
+
 def forced(choice: Choice) -> str | None:
     """The kernel `generation.chosen` names for `choice` within its block, or None (`generation.kernel_named`,
     a fact a trace reads)."""
-    from . import generation
-
-    return generation.kernel_named(choice)
+    return _generation_mod().kernel_named(choice)
 
 
 def _named(op: Op, named: str | None) -> str | None:
@@ -324,21 +344,17 @@ def select[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple
     named kernel does, with its refusal reported. `Op.named_from` declares a named dependency where
     neither the call nor this op names its own kernel. `Route.forced` states what forced the route; a kernel
     this host cannot lower for the target raises `Unlowerable`."""
-    from . import generation
-
     # A draw's dispatch is none of the run's (`generation.drawing`): reported nowhere (`published`).
-    return generation.published(decided(op, case, named, preference=preference))
+    return _generation_mod().published(decided(op, case, named, preference=preference))
 
 
 def decided[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple[str, ...] = ()) -> Route:
     """`select`'s route for `case`, reported nowhere (`generation.routed`): what a caller asking which kernel
     a call would run holds, publishing it where that dispatch runs (`generation.published`), raising as
     `select` does."""
-    from . import generation
-
     kernel, preferred, refusal, insisted = _decided(op, case, named, preference)
-    return generation.routed(op.choice, kernel=_lowered(op, kernel).name, preferred=preferred,
-                             refusal=refusal, forced=insisted)
+    return _generation_mod().routed(op.choice, kernel=_lowered(op, kernel).name, preferred=preferred,
+                                    refusal=refusal, forced=insisted)
 
 
 def selected[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple[str, ...] = ()
@@ -362,17 +378,13 @@ def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ..
     of them ask, where a question outside a kernel's own call (a route a backward keeps, a fused region's
     analysis, a test's) built them again at each config its derivation weighed: a GH200 dense product's
     route described its launch 119,000 times, 39 s of a cold trace."""
-    from . import tuning
-
-    return tuning.one_call(_resolved)(op, case, named, preference)
+    return _tuning_mod().one_call(_resolved)(op, case, named, preference)
 
 
 def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
                  ) -> tuple[Kernel[C], str, Refusal | None, str | None]:
     """`_decided`'s resolution. Only the first rejection is needed unless the caller asks for more."""
-    from . import generation
-
-    if generation.draws():
+    if _generation_mod().draws():
         # A draw derives no launch (`generation.drawing`): JAX's own program first, which plans nothing, where
         # the op has one; a generic kernel that plans its launch to answer (Rime's GEMMs) only where none.
         for kernel in sorted((kernel for kernel in op.kernels if kernel.generic),
@@ -390,14 +402,41 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
     for kernel in candidates:
         if (found := kernel.refusing(case, forced=kernel is first)) is None:
             return kernel, first.name, refusal, insisted
-        failed, after = found
         if kernel is first:
-            refusal = failed
-            if insisted is not None and failed.kind != "handoff":
-                follow = any(each.asked(forced=True) for each in kernel.requirements[after:])
-                raise KernelRefused(op.choice, kernel.name, failed, functools.partial(
-                    kernel.refusals, case, forced=True, after=after) if follow else None)
+            refusal = found[0]
+            if insisted is not None and (held := _named_refusal(op, kernel, case, found)) is not None:
+                raise held
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
+
+
+def _named_refusal[C](op: Op[C], named: Kernel[C], case: C,
+                      found: tuple[Refusal, int] | None) -> KernelRefused | None:
+    """What `select` raises where the run names `named` for `case`, whose first refusal of it, its measured
+    requirements unasked, is `found` (`Kernel.refusing`'s): that refusal where it hands the call to no other
+    kernel, the requirements past it that a named kernel is asked read on demand; None where it raises
+    none."""
+    if found is None or found[0].kind == "handoff":
+        return None
+    failed, after = found
+    follow = any(each.asked(forced=True) for each in named.requirements[after:])
+    return KernelRefused(op.choice, named.name, failed, functools.partial(
+        named.refusals, case, forced=True, after=after) if follow else None)
+
+
+def select_held[C](op: Op[C], case: C) -> str | KernelRefused:
+    """The kernel `select` reports for `case`, or the refusal it raises held rather than raised: what a
+    caller deferring a named kernel's refusal to the part of a call it concerns reads
+    (`recurrence_chunk._per_product`'s reverse mode, whose forward runs the named kernel)."""
+    from . import generation, tuning
+
+    def held() -> str | KernelRefused:
+        if (insisted := _named(op, None)) is not None and not generation.draws():
+            named = op.kernel(insisted)
+            if (found := _named_refusal(op, named, case, named.refusing(case, forced=True))) is not None:
+                return found
+        return select(op, case).kernel
+
+    return tuning.one_call(held)()
 
 
 def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:
@@ -411,8 +450,6 @@ def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:
 def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, None]:
     """Try a measured winner first. If it refuses the call, its answer is still valid when
     the preference rule or the default order reaches it. Never derive an unneeded plan."""
-    from . import generation
-
     rejected: dict[str, Refusal] = {}
     if op.declared and isinstance(case, Celled) and (record := op.declared.get(cell := case.cell)):
         winner, receipt = record
@@ -436,7 +473,7 @@ def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, N
     else:
         first = op.kernel(preferred)
         candidates = [first, *(k for k in op.kernels if k is not first)]
-    if not (candidates[0].portable or candidates[0].rime or generation.xla_lowers()):
+    if not (candidates[0].portable or candidates[0].rime or _generation_mod().xla_lowers()):
         # Where Rime compiles the program, its composites stand in for the kernel languages of the target's
         # kernel: a Rime kernel goes before the portable ones.
         candidates = [candidates[0], *sorted(candidates[1:], key=lambda k: not k.rime)]

@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew import _keys
+from dew import _cache, _keys
 from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew._records import scoped
 from dew.nn.kernels.targets import (
@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
+@_cache.cached_hash
 @dataclasses.dataclass(frozen=True)
 class Assumption:
     """The device `assumed` stands in for the default device's: its generation, its facts (`target`)
