@@ -78,12 +78,18 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
         return None
     explicit = automatic <= set(jax.sharding.get_abstract_mesh().explicit_axes)
     if isinstance(stack, formats.PACKED_BANKS):
-        leaves = stack.leaf_axes(((None,) if isinstance(bank, Layered) else ()) + tuple(axes))
-        codes, scales = (_split(getattr(stack, name), leaves[name], automatic, explicit)
-                         for name in list(leaves)[:2])
-        experts, width, depth = codes
+        above = (None,) if isinstance(bank, Layered) else ()
+        leaves, sides = (stack.leaf_axes((*above, *each)) for each in (axes, ("experts", "depth", "width")))
+
+        def split(name: str) -> dict:
+            # By the matrix's own dimensions, which a format's scales may hold the other way round.
+            return dict(zip(sides[name][-3:], _split(getattr(stack, name), leaves[name], automatic, explicit),
+                            strict=True))
+
+        codes, scales = map(split, list(leaves)[:2])
         if codes != scales:
             return None
+        experts, depth, width = (codes[each] for each in ("experts", "depth", "width"))
     else:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
                                        explicit)

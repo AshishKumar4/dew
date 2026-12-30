@@ -19,6 +19,7 @@ flax's own calls broadcast the bias in its storage dtype, where its gradient
 then sums, and offer no step to widen it.
 """
 
+import contextlib
 import dataclasses
 import functools
 import importlib.util
@@ -26,7 +27,7 @@ import inspect
 import math
 import sys
 import types
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -287,7 +288,7 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         if INPUT_ROWS.value is not None:
             from .coded_rows import rows_dot_general
 
-            product = functools.partial(rows_dot_general, INPUT_ROWS.value, product)
+            product = functools.partial(rows_dot_general, INPUT_ROWS.value, layer.dot_general)
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
@@ -660,12 +661,15 @@ class Dense(_LinearEnvelope, nn.Dense):
     @nn.nowrap
     def _coded(self, inputs: Array, matrix: Fp8Bank, form: str, bias: Array | None) -> jax.Array:
         """The layer over an FP8 release's own codes, its input's rows rounded to `form` as the release
-        declares (`coded_rows.fp8_bank_product`), its bias added to the rounded product, as vLLM adds it."""
-        from .coded_rows import fp8_bank_product, fp8_row_codes
+        declares (`coded_rows.fp8_bank_product`), rounded as the layer's product rounds (`sums_of`), its bias
+        added to the rounded product, as vLLM adds it."""
+        from .coded_rows import fp8_bank_product, fp8_row_codes, sums_of
 
         rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16).reshape(-1, inputs.shape[-1])
         whole = dataclasses.replace(matrix, codes=matrix.codes[None], scales=matrix.scales[None])
-        out = fp8_bank_product(rows, fp8_row_codes(rows, form), whole, jnp.full((1,), len(rows), jnp.int32))
+        rounded_to = sums_of(self.dot_general, form, rows.dtype, self.precision).rounded_to
+        out = fp8_bank_product(rows, fp8_row_codes(rows, form), whole, jnp.full((1,), len(rows), jnp.int32),
+                               wide=rounded_to != rows.dtype)
         out = out.reshape(*inputs.shape[:-1], self.features)
         return out if bias is None else biased(out, jnp.asarray(bias, out.dtype))
 
@@ -886,6 +890,30 @@ def _contractions(module: nn.Dense | nn.DenseGeneral, ndim: int
     if isinstance(module, nn.DenseGeneral):
         return _axes(module.axis, ndim), _axes(module.batch_dims, ndim)
     return (ndim - 1,), ()
+
+
+@contextlib.contextmanager
+def rounding_rows(layer: nn.Dense | nn.DenseGeneral, form: str) -> Iterator[None]:
+    """Within the block the Linear `layer` multiplies its input's rows rounded to `form`
+    (`coded_rows.rows_dot_general`). Dew's read the format where they take their product (`_product`); flax's
+    take theirs from their `dot_general`, which holds it for the call, so flax's own arithmetic runs and
+    every other interceptor sees the call. A quantizer's product class beside it is two roundings of one
+    product, which no source states an order for, and is refused."""
+    from .coded_rows import rows_dot_general
+
+    if layer.dot_general_cls is not None:
+        raise ValueError(f"{layer.name} multiplies by a quantizer's product class, and its source rounds its "
+                         f"input rows to {form!r}: one of the two owns the product")
+    with INPUT_ROWS(form):
+        if isinstance(layer, (Dense, DenseGeneral)):
+            yield
+            return
+        held = layer.dot_general
+        object.__setattr__(layer, "dot_general", functools.partial(rows_dot_general, form, held))
+        try:
+            yield
+        finally:
+            object.__setattr__(layer, "dot_general", held)
 
 
 def _plain_dense(module: nn.Module) -> bool:

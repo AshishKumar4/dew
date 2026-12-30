@@ -24,7 +24,7 @@ from dew.nn.fake_quant import AMAX_FLOOR, FP8_ROWS, fp8_row_blocks, fp8_row_form
 from dew.nn.float_bits import largest_magnitude
 from dew.nn.kernels import bits
 from dew.nn.kernels.product import SCALE_DEPTH
-from dew.nn.precision import at_least_fp32, float32_dot_general
+from dew.nn.precision import SumsWide, asks_bf16, at_least_fp32, float32_dot_general
 
 if TYPE_CHECKING:
     from dew.nn.kernels.formats import Fp8Bank
@@ -53,16 +53,23 @@ class CodedRows(NamedTuple):
 
 
 def coded_rows(x: jax.Array, form: str, compute: Dtype) -> CodedRows:
-    """`x` `[..., depth]`, read in `compute`, rounded to `form` (`row_format`), its values in `compute`. A
-    derivative passes the rounding straight through: the rows' own, over their scales."""
-    return _CODED(x.astype(compute), form)
+    """`x` `[..., depth]` rounded to `form` (`row_format`) from the dtype it comes in, its values in
+    `compute`. A derivative passes the rounding straight through: the rows' own, over their scales."""
+    return _CODED(x, form, jnp.dtype(compute))
 
 
-def _coded(x: jax.Array, form: str) -> CodedRows:
+def coded_from(form: str, compute: Dtype) -> Dtype:
+    """The dtype an expert layer's hidden rows are coded to `form` from: `compute`, as an FP8 release's Linear
+    takes them, or at least fp32, as vLLM forms Inkling 2's and codes them in one kernel (`ops/activation.py`
+    at 627372b04), rounded once."""
+    return compute if form.startswith("fp8") else at_least_fp32(compute)
+
+
+def _coded(x: jax.Array, form: str, compute: jnp.dtype) -> CodedRows:
     if form == "mxfp8":
-        return _fp8(x, fp8_row_format(32, power_of_two=True), floor=_LEAST)
+        return _fp8(x, fp8_row_format(32, power_of_two=True), compute, floor=_LEAST)
     if form.startswith("fp8"):
-        return _fp8(x, form)
+        return _fp8(x, form, compute)
     # The codes decided in fp32, as the format is; their values and the rows' scales as wide as the rows.
     codes, blocks, _ = bits.nvfp4_rows_coded(x.astype(jnp.float32))
     wide = at_least_fp32(x.dtype)
@@ -71,7 +78,7 @@ def _coded(x: jax.Array, form: str) -> CodedRows:
     # A row the format scales to zero is one of zeros at a scale of one, whose derivative its product keeps.
     live = scales > 0
     values = jnp.where(live[..., None], _e2m1(codes, wide) * each, 0)
-    return CodedRows(values.astype(x.dtype), jnp.where(live, scales, 1))
+    return CodedRows(values.astype(compute), jnp.where(live, scales, 1))
 
 
 def _e2m1(codes: jax.Array, dtype) -> jax.Array:
@@ -87,45 +94,70 @@ _LEAST = 448 * 2.0**-120
 block of zeros divides by a scale."""
 
 
-def _fp8(x: jax.Array, form: str, floor: float = AMAX_FLOOR) -> CodedRows:
+def _fp8(x: jax.Array, form: str, compute: jnp.dtype, floor: float = AMAX_FLOOR) -> CodedRows:
     depth = x.shape[-1]
     block, power = fp8_row_blocks(form, depth)
     codes, scales = fp8_rows(x, block, power_of_two=power, floor=floor)
     if block == depth and not power:
-        return CodedRows(codes.astype(x.dtype), scales[..., 0])
+        return CodedRows(codes.astype(compute), scales[..., 0])
     wide = codes * jnp.repeat(scales, block, axis=-1)[..., :depth]
-    if power or wide.dtype == x.dtype:
-        return CodedRows(wide.astype(x.dtype))
+    if power or wide.dtype == compute:
+        return CodedRows(wide.astype(compute))
     # The part rounded off, which excess precision would find nothing of but for the barrier.
-    values = jax.lax.optimization_barrier(wide.astype(x.dtype))
-    return CodedRows(values, rest=(wide - values.astype(wide.dtype)).astype(x.dtype))
+    values = jax.lax.optimization_barrier(wide.astype(compute))
+    return CodedRows(values, rest=(wide - values.astype(wide.dtype)).astype(compute))
 
 
-def _straight(form: str, primals: tuple, tangents: tuple, value: CodedRows) -> CodedRows:
+def _straight(form: str, compute: jnp.dtype, primals: tuple, tangents: tuple, value: CodedRows) -> CodedRows:
     del form, primals
     (moved,) = tangents
     rest = None if value.rest is None else jnp.zeros_like(value.rest)
     if value.scales is None:
-        return CodedRows(moved, None, rest)
+        return CodedRows(moved.astype(compute), None, rest)
     over = moved.astype(value.scales.dtype) / value.scales[..., None]
-    return CodedRows(over.astype(moved.dtype), jnp.zeros_like(value.scales), rest)
+    return CodedRows(over.astype(compute), jnp.zeros_like(value.scales), rest)
 
 
 _CODED = contracted("test_a_rounded_row_passes_its_derivatives_through")(
-    surrogate(_coded, _straight, nondiff_argnums=(1,)))
+    surrogate(_coded, _straight, nondiff_argnums=(1, 2)))
 
 
-def rows_dot_general(form: str, product: Callable[..., jax.Array], lhs: jax.Array, rhs: jax.Array,
+class Sums(NamedTuple):
+    """A Linear's product as rows rounded to a format take it (`sums_of`): the product `summed` in at least
+    fp32, the dtype it multiplies its operands in, and the one its sums round to once scaled."""
+
+    summed: Callable[..., jax.Array]
+    multiplied: jnp.dtype
+    rounded_to: jnp.dtype
+
+
+def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtype,
+            precision: PrecisionLike = None) -> Sums:
+    """The `Sums` of a Linear's `product` (its `dot_general`, None for the layer's plain one) of operands in
+    `dtype`, its rows rounded to `form`: rounded to `dtype`, or left as they are of a product that states them
+    unrounded (`SumsWide`: a head's, an fp32 result's), at its own precision. Any other callable's arithmetic
+    is its own, which no sums here stand in for, and is refused."""
+    wide, narrow = at_least_fp32(dtype), jnp.dtype(jnp.bfloat16)
+    if isinstance(product, SumsWide):
+        return Sums(product.unrounded(), narrow if asks_bf16(product.asked) else dtype, wide)
+    if product not in (None, jax.lax.dot_general, float32_dot_general):
+        raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
+                         f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")
+    summed = functools.partial(float32_dot_general, preferred_element_type=wide)
+    if asks_bf16(precision):
+        algorithm = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+        return Sums(functools.partial(summed, precision=algorithm), narrow, dtype)
+    return Sums(functools.partial(summed, precision=precision), dtype, dtype)
+
+
+def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: jax.Array, rhs: jax.Array,
                      dimension_numbers, precision: PrecisionLike = None) -> jax.Array:
-    """A Linear's `product` (`dot_general`'s arguments, `lhs` contracted along its last axis alone) of its
-    input rows `lhs` rounded to `form`: summed in at least fp32, each row's sums times its own scale or its
-    values' two parts' sums added, then rounded once to the dtype `product` returns."""
-    rounded_to = jax.eval_shape(functools.partial(product, dimension_numbers=dimension_numbers,
-                                                  precision=precision), lhs, rhs).dtype
+    """A Linear's `product` (`lhs` contracted along its last axis alone) of its input rows `lhs` rounded to
+    `form`: its sums (`sums_of`) of values the dtype it multiplies in holds, each row's times its own scale or
+    its values' two parts' added, then rounded once."""
+    summed, multiplied, rounded_to = sums_of(product, form, lhs.dtype, precision)
     (contracted, against), (batch, matched) = dimension_numbers
-    coded = coded_rows(lhs, form, lhs.dtype)
-    summed = functools.partial(float32_dot_general, precision=precision,
-                               preferred_element_type=at_least_fp32(lhs.dtype))
+    coded = coded_rows(lhs, form, multiplied)
     if coded.rest is None:
         sums = summed(coded.values, rhs, dimension_numbers)
     else:
@@ -214,15 +246,15 @@ _FP8_BANK_PRODUCT = contracted("test_an_fp8_banks_product_holds_every_order")(
 
 class RoundedRows:
     """Rows `x` `[tokens, depth]` rounded to `form`, in the form each product of them reads, each made once:
-    their `values` (`coded_rows`), or their `codes` where a bank holds an FP8 release's own
+    their `values` in `compute` (`coded_rows`), or their `codes` where a bank holds an FP8 release's own
     (`fp8_row_codes`)."""
 
-    def __init__(self, x: jax.Array, form: str):
-        self.x, self.form = x, form
+    def __init__(self, x: jax.Array, form: str, compute: Dtype):
+        self.x, self.form, self.compute = x, form, compute
 
     @functools.cached_property
     def values(self) -> CodedRows:
-        return coded_rows(self.x, self.form, self.x.dtype)
+        return coded_rows(self.x, self.form, self.compute)
 
     @functools.cached_property
     def codes(self) -> Fp8Rows:

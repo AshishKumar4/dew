@@ -75,7 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INPUT_ROWS, INTERCEPTED, QUANTIZED_TRACE, outside_pricing
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew._records import scoped
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
@@ -87,6 +87,7 @@ from dew.nn.dense import (
     dense_entry,
     packed_matrix,
     packed_ternary,
+    rounding_rows,
 )
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import (
@@ -103,7 +104,14 @@ from dew.nn.host_memory import fetched
 from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
+from dew.nn.precision import (
+    at_least_fp32,
+    exact_float32,
+    float32_einsum,
+    twice_scaled,
+    uncontracted,
+    unrounded_head,
+)
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
@@ -1177,14 +1185,15 @@ class InputQuantizer:
         scheme = InputQuantization(e4m3_scale, format)
         return cls(jnp.asarray(global_scale, jnp.float32), "nvfp4", scheme.e4m3_scale, scheme.format)
 
-    def reads(self, dtype: jax.typing.DTypeLike | None) -> jax.typing.DTypeLike | None:
-        """The dtype whose product holds the values an input of `dtype` rounds to: its own, or at least fp32
-        for FP8 rows, whose blocks' scales are fp32 numbers."""
-        return at_least_fp32(dtype) if self.kind == "fp8_rows" else dtype
+    def scored_in(self, dtype: jax.typing.DTypeLike | None,
+                  precision: jax.lax.PrecisionLike) -> jax.typing.DTypeLike | None:
+        """The dtype a head of a model computing in `dtype` at `precision` computes in over the states it
+        rounds: `dtype`, or for FP8 rows `precision.unrounded_head`'s."""
+        return unrounded_head(dtype, precision) if self.kind == "fp8_rows" else dtype
 
     def qdq(self, x: jax.Array) -> jax.Array:
-        """`x` quantized to the format and back, in the dtype that holds its values (`reads`), with the
-        straight-through gradient."""
+        """`x` quantized to the format and back, FP8 rows' in at least fp32, which holds their values, with
+        the straight-through gradient."""
         if self.kind == "fp8_rows":
             from dew.nn.coded_rows import coded_rows
 
@@ -1401,7 +1410,9 @@ class InputQuantization:
         kernel, under an interceptor `apply` installs, so every entry method
         of the model runs them, inside an adapter's branch. An input's dot
         is otherwise unchanged, so its dtype, accumulation precision, output
-        sharding and the bias placement stay as the model defines them.
+        sharding and the bias placement stay as the model defines them, but a
+        bf16 head's of rounded rows, which are no bf16 numbers: its logits stay
+        in fp32, in its own call and in its output table (`precision.SumsWide`).
         """
         from dew.registry import rebuilt
 
@@ -1446,7 +1457,7 @@ class InputQuantization:
                                  "which a Linear contracting its input's trailing axis alone reads, a frozen "
                                  "kernel's in no batches of its own")
             if quantizer is not None and quantizer.kind == "fp8_rows" and not frozen:
-                with INPUT_ROWS(quantizer.rows):
+                with rounding_rows(module, quantizer.rows):
                     return next_fun(*args, **kwargs)
             if quantizer is not None:
                 inputs = quantizer.qdq(inputs).astype(inputs.dtype)

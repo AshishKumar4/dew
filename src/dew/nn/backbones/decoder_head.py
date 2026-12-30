@@ -287,7 +287,8 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
     return OutputTable(matrix, decoder.tie_embeddings,
                        _scored(decoder.head_bias_value if decoder.head_bias else None, width),
                        decoder.final_logit_softcap, decoder.precision,
-                       compute=decoder.dtype if rounds is None else rounds.reads(decoder.dtype),
+                       compute=(decoder.dtype if rounds is None
+                                else rounds.scored_in(decoder.dtype, decoder.precision)),
                        input_quantizer=rounds,
                        scale=_scored(token_gains(decoder), width), projection=projection,
                        scored=None if width == stored else width, copy=copy,

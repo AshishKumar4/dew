@@ -44,10 +44,10 @@ WEIGHED = (('rows',),)
 
 
 def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tuple[int, int]) -> Program:
-    """The element program of `shape`'s hidden rows in bfloat16: the gated `activation` of a joined product's
-    halves, or, of rows that take their routing `weights` before they are coded, the activation in fp32 times
-    its row's, rounded once. Raises `hooks.Untranslatable` where Rime's programs state none."""
-    dtype = jnp.dtype(jnp.bfloat16)
+    """The element program of `shape`'s hidden rows in fp32, which they are coded from (`coded_rows.coded_from`):
+    the gated `activation` of a joined product's halves, times its row's routing weight where `weights` are
+    given. Raises `hooks.Untranslatable` where Rime's programs state none."""
+    dtype = jnp.dtype(jnp.float32)
     if weights is None:
         text = mx_quantize.gated_program(activation, dtype, shape)
         if isinstance(text, hooks.Untranslatable):
