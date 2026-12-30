@@ -266,14 +266,18 @@ def _weights_alone(entry: Mapping[str, object]) -> Mapping[str, object]:
     return {**entry, "quant_algo": "W4A16_NVFP4"}
 
 
-def released_specs(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
-                   specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, jax.ShapeDtypeStruct]:
-    """The source's stored tensors, by their `specs`, a release of `model` holds: all of them, or, of a model
-    that rounds none of its inputs, all but the scales they were rounded at (`_keeps_rounding`)."""
-    if _keeps_rounding(model, layouts, codec, specs):
-        return specs
-    dropped = _input_scales(codec, specs)
-    return {name: spec for name, spec in specs.items() if name not in dropped}
+def requantized(codec: SourceQuantization | None, tensors: Mapping[str, np.ndarray], values: Variables,
+                layouts: tuple[WeightLayout, ...], names: Collection[str],
+                specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, np.ndarray]:
+    """`tensors` with the weights the source stored quantized, by their `names` and its stored tensors'
+    `specs`, encoded in `codec`, the format the release's own config states (`released_inputs`), beside the
+    input scales `values` hold: a tensor of the source's that format has none of (the scale of an input the
+    release leaves as it is) is no part of it. Each weight is encoded as its stored tensors are read, a group
+    at a time, from the values held."""
+    assert codec is not None, "a quantized source's release states its format"
+    written = {part for name in names for part in (name, *codec.partners(name))}
+    stored = {part: spec for part, spec in specs.items() if part in written}
+    return codec.requantize(tensors, names, stored, inputs=exported_inputs(values, layouts, codec, stored))
 
 
 def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], codec: SourceQuantization,

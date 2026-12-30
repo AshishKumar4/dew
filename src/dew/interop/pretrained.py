@@ -827,22 +827,22 @@ class Pretrained(decoders.ReleaseRecord):
         values, own = loops.loop_split(self.model, values, self.config)
         if self.export_adapter is None and not self.weight_layouts:
             raise ValueError("this source has no reversible weight layout")
-
         sent = cast_as_read(values, self.export_dtype)
         rounding = model, self.weight_layouts, quantization, self.quantized_specs
-        specs, model = quantized_loads.released_specs(*rounding), quantized_loads.exported_rounding(*rounding)
+        released = quantized_loads.released_inputs(self.config, *rounding)
+        model = quantized_loads.exported_rounding(*rounding)
         tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
         if quantization is not None:
-            # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
-            inputs = quantized_loads.exported_inputs(values, self.weight_layouts, quantization, specs)
-            tensors = quantization.requantize(tensors, self.quantized_tensors, specs, inputs=inputs)
+            tensors = quantized_loads.requantized(
+                self._quantization(released), tensors, values, self.weight_layouts, self.quantized_tensors,
+                self.quantized_specs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
-    def _quantization(self) -> SourceQuantization | None:
-        """The config's quantization format, refused when the loader
-        recorded no tensors to write back in it."""
-        quantization = source_quantization(self.config, scale_dtype=self.quantized_scale_dtype,
+    def _quantization(self, config: Mapping[str, object] | None = None) -> SourceQuantization | None:
+        """The quantization format the source's config declares, or a release's own `config` of it, refused
+        when the loader recorded no tensors to write back in it."""
+        quantization = source_quantization(config or self.config, scale_dtype=self.quantized_scale_dtype,
                                            grid=self.quantization_grid, loaded=self.quantized_dtypes)
         if quantization is not None and not self.quantized:
             raise ValueError(
