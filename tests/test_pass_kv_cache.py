@@ -484,7 +484,7 @@ def test_a_later_passs_step_outside_fp32_softmax_reads_both_sources_as_its_uncac
         emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64, max_seq_len=64, dtype=jnp.bfloat16,
         force_fp32_for_softmax=False, pass_kv="first", pass_kv_window=2))
     token = jnp.zeros((rows, 1, features), jnp.bfloat16)
-    params = jax.eval_shape(module.init, jax.random.key(0), token, MixerCall())
+    params = jax.eval_shape(lambda: module.init(jax.random.key(0), token, MixerCall()))
     first, own = (jax.eval_shape(lambda later=later: materialized(module.cache_spec(rows, later=later)))
                   for later in (False, True))
 
