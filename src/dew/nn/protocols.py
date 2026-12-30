@@ -197,15 +197,17 @@ class Projection:
 
     def __call__(self, hidden: jax.Array) -> jax.Array:
         """`hidden` `[..., features]` projected to `[..., width]`."""
+        from dew.nn.coded_rows import rows_dot_general
         from dew.nn.dense import plain_product
 
+        product, rounds = plain_product(self.path), self.input_quantizer
+        if rounds is not None and rounds.kind == "fp8_rows":
+            product = functools.partial(rows_dot_general, rounds.rows, None)
+        elif rounds is not None:
+            hidden = rounds.qdq(hidden)
         dtype = jnp.result_type(hidden, self.kernel) if self.compute is None else self.compute
-        read = dtype
-        if self.input_quantizer is not None:
-            hidden, read = self.input_quantizer.qdq(hidden), self.input_quantizer.reads(dtype)
-        return plain_product(self.path)(hidden.astype(read), self.kernel.astype(read),
-                                        (((jnp.ndim(hidden) - 1,), (0,)), ((), ())),
-                                        precision=self.precision).astype(dtype)
+        return product(hidden.astype(dtype), self.kernel.astype(dtype),
+                       (((jnp.ndim(hidden) - 1,), (0,)), ((), ())), precision=self.precision)
 
 
 @struct.dataclass

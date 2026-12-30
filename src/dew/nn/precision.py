@@ -78,9 +78,9 @@ __all__ = [
     "EXACT_FLOAT32",
     "FP32_SUMS",
     "L2NORM_EPS",
-    "SumsWide",
     "ROUNDING_STREAM",
     "WIDE_CPU_ARITHMETIC",
+    "SumsWide",
     "accumulated",
     "activation_and_slope",
     "added_to",
@@ -143,6 +143,7 @@ __all__ = [
     "two_product",
     "two_sum",
     "uncontracted",
+    "unrounded_head",
     "weighted_total",
     "wide_cpu_arithmetic",
     "widened_reduction",
@@ -1471,6 +1472,11 @@ class SumsWide(Protocol):
     """A Linear's `dot_general` with a policy of its own over its precision and its result, which states its
     sums without the policy's last rounding: what a caller that scales the sums multiplies by."""
 
+    @property
+    def asked(self) -> PrecisionLike:
+        """The precision the policy was given, in place of its layer's."""
+        ...
+
     def unrounded(self) -> Callable[..., jax.Array]:
         """The same product, returning its sums in at least fp32 as they are."""
         ...
@@ -2154,6 +2160,19 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
+def unrounded_head(dtype: Dtype | None, precision: PrecisionLike) -> jnp.dtype:
+    """The dtype a head computes in over states its source rounds to FP8: at least fp32, since they are no
+    bf16 numbers, and so neither they nor their logits round to it, in the head's own call (`_HeadDotGeneral`)
+    as in the output table every other reader of the logits contracts. A `precision` that names the bf16
+    algorithm asks for operands those states are not, and is refused."""
+    wide = at_least_fp32(dtype)
+    if rounds_to_bf16(wide, precision):
+        raise ValueError("the head's source rounds its states to FP8 at fp32 scales, which the "
+                         "BF16_BF16_F32 precision stated for the model would round again: state another, or "
+                         "load the source with unrounded_inputs")
+    return wide
+
+
 @dataclasses.dataclass(frozen=True)
 class _HeadDotGeneral:
     """`head_dot_general`'s product of a model computing in `dtype`, at the precision `asked`."""
@@ -2172,10 +2191,8 @@ class _HeadDotGeneral:
             lhs, rhs, preferred_element_type=at_least_fp32(lhs.dtype))
 
     def unrounded(self) -> _HeadDotGeneral:
-        """The head of a model computing in at least fp32: states a source rounds are no bf16 numbers, so
-        neither they nor their logits round to it, in this call as in the output table every other reader
-        of the logits contracts (`InputQuantizer.reads`)."""
-        return dataclasses.replace(self, dtype=at_least_fp32(self.dtype))
+        """The head over states its source rounds (`unrounded_head`)."""
+        return dataclasses.replace(self, dtype=unrounded_head(self.dtype, self.asked))
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:

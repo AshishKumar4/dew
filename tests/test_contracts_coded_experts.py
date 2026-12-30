@@ -41,6 +41,7 @@ from dew.nn.kernels import bits, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
 from dew.nn.moe import ExpertMLP, ExpertProjection, expert_dispatch, expert_projection, inference_exchanges
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
+from dew.nn.precision import fp32_result_dot_general
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
 from dew.training import MeshSpec
 
@@ -201,18 +202,21 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
                   ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
         with pytest.raises(ValueError):
             dew(*draw(0)[:3], model=record.apply(_Linears(owned)))
-    x = jnp.zeros((1, 256), jnp.bfloat16).at[0, :2].set(jnp.asarray([1, 220 / 2048], jnp.bfloat16))
-    kernel = jnp.zeros((256, 1), jnp.bfloat16).at[:2, 0].set(jnp.asarray([-48, 448], jnp.bfloat16))
-    out = rows_dot_general(form, jax.lax.dot_general, x, kernel, (((1,), (0,)), ((), ())))
-    assert_rows_near(np.asarray(out.astype(jnp.float32)), np.asarray(_fp8_product(x, kernel, form)),
-                     f'{form} terms that cancel', scaled=2.0**-10)
+    # Multiplied in bf16 by the layer's dtype, and by a precision that names the algorithm.
+    for dtype, asked in ((jnp.bfloat16, None), (jnp.float32, jax.lax.DotAlgorithmPreset.BF16_BF16_F32)):
+        x = jnp.zeros((1, 256), dtype).at[0, :2].set(jnp.asarray([1, 220 / 2048], dtype))
+        kernel = jnp.zeros((256, 1), dtype).at[:2, 0].set(jnp.asarray([-48, 448], dtype))
+        out = rows_dot_general(form, None, x, kernel, (((1,), (0,)), ((), ())), precision=asked)
+        assert_rows_near(np.asarray(out.astype(jnp.float32)), np.asarray(_fp8_product(x, kernel, form)),
+                         f'{form} terms that cancel, {dtype}', scaled=2.0**-10)
 
 
 @pytest.mark.parametrize('form', ['fp8', 'fp8_128'])
 def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
     """A bf16 decoder's untied head whose input its source rounds computes its logits in fp32, unrounded,
     whichever reads them: its own call, a sampler's, or its output table, a loss's. Neither holds the rounded
-    states in bf16, as the head of an unmarked decoder holds its own."""
+    states in bf16, as the head of an unmarked decoder holds its own, and both refuse a precision that names
+    the bf16 algorithm."""
     model = CausalTransformer(emb_features=256, num_heads=2, num_layers=1, vocab_size=96, max_seq_len=16,
                               tie_embeddings=False, dtype='bfloat16')
     record = InputQuantization(sites=(('lm_head', 'fp8_rows'),), rows=form)
@@ -226,6 +230,10 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
     for scored in (called, table.logits(hidden)):
         assert_rows_near(np.asarray(scored).reshape(-1, 96), np.asarray(stated).reshape(-1, 96),
                          f'a head of {form} rows', scaled=1e-5)
+    named = record.apply(model.clone(precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32))
+    for operands, method in (((hidden,), 'logits_from_hidden'), ((), 'output_table')):
+        with pytest.raises(ValueError):
+            named.apply(held, *operands, method=method)
 
 
 def _coded_values(rows, form: str):
@@ -635,13 +643,16 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
 def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows):
     """A biased bf16 Linear over an FP8 release's own codes, a decode's odd count of rows, and its input's
     gradient, on par with each block's fp32 sum of the codes' products times its row's scale and its
-    column's, rounded before the bias (check 1)."""
+    column's, rounded before the bias (check 1). A layer whose product leaves its sums in fp32 leaves these."""
     record = InputQuantization(sites=(('plain', 'fp8_rows'),), rows='fp8_128')
 
     class Plain(nn.Module):
+        product: Callable | None = None
+
         @nn.compact
         def __call__(self, x):
-            return Dense(inner, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name='plain')(x)
+            return Dense(inner, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, dot_general=self.product,
+                         name='plain')(x)
 
     model = record.apply(Plain())
 
@@ -664,6 +675,11 @@ def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows
 
     assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'an FP8 Linear of {width} and {inner}, {rows} rows',
                     seeds=16)
+    x, bank, _, _ = draw(0)
+    held = {'params': {'plain': {'bias': jnp.zeros((inner,), jnp.bfloat16)}},
+            QUANTIZATION: {'plain': {**record.declared()['plain'], 'kernel': bank}}}
+    whole = record.apply(Plain(fp32_result_dot_general())).apply(held, x)
+    assert whole.dtype == jnp.float32 and np.any(whole != whole.astype(jnp.bfloat16))
 
 
 def test_an_fp8_banks_product_holds_every_order():
