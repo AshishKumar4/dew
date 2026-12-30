@@ -923,6 +923,33 @@ def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_wher
         assert _routed("auto", query, key, **facts) == taken
 
 
+def test_a_b300_calls_cudnn_default_lowers_where_this_hosts_cudnn_plans_and_refuses_elsewhere():
+    """A bf16 causal call on a compile-only B300, whose default is cuDNN's (`MEASURED_REFERENCES`): it lowers
+    on cuDNN where this host's cuDNN plans with no device (`dew._cache.deviceless_cudnn` None), and elsewhere
+    refuses, naming cuDNN and why (`selection.Unlowerable`, row 4616): Rime's launch never lowers in its
+    place."""
+    from kernel_compile import lowered_for
+
+    from dew import _cache
+    from dew.nn.kernels.selection import Unlowerable
+
+    query = jax.ShapeDtypeStruct((2, 1024, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 1024, 8, 128), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    with generation.routes() as routes:
+        if (why := _cache.deviceless_cudnn()) is None:
+            lowered_for(attended, (query, key, key), "sm103")
+        else:
+            with pytest.raises(Unlowerable) as refused:
+                lowered_for(attended, (query, key, key), "sm103")
+            assert (refused.value.kernel, refused.value.why) == ("cudnn", why), refused.value
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken <= {"cudnn"}, routes
+
+
 def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
     """A bf16 call on an A100 whose values (128 wide) are wider than its queries and keys (64), as a model
     of a wider `value_head_dim` makes: no fused kernel takes it, each refusing by its values' width
