@@ -1284,10 +1284,10 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
         assert nv_modes == [("nvfp4_w", "ui8", False, "gathered_rows")], (sm, nv_modes)
         assert mx_modes == [("mxfp8_w", "f8E4M3FN", False, "gathered_rows")], (sm, mx_modes)
     # At 128 rows per matrix the native weight-only tiles win; charging only the weight-only alternative
-    # would decode the entire bank. At 65,536 a 4-bit bank is decoded to bfloat16 once, and an 8-bit one
-    # still in place, by the launch's own prologue.
-    for each, depth, packed in ((128, 512, True), (65536, 256, False)):
-        large, large_values = nvfp4_bank(19, 4, depth, 128)
+    # would decode the entire bank. At 65,536 of a wide matrix a 4-bit bank is decoded to bfloat16 once, and
+    # an 8-bit one still in place, by the launch's own prologue: of 128 by 256 both reads price within 1%.
+    for each, depth, width, packed in ((128, 512, 128, True), (65536, 4096, 1024, False)):
+        large, large_values = nvfp4_bank(19, 4, depth, width)
         large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
         tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
         with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
