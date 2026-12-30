@@ -1483,19 +1483,18 @@ class Trainer(Generic[Loss, Effects]):
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
                 # The step's pass count and device steps, its batch's phase's, which it trains in (`took`).
                 self.phase_passes.took(batch)
-                known, tried = compiled.made, run.challenged
+                known, compiles = compiled.made, run.compiles
                 began, before = time.perf_counter(), interval.compiling
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
-                if ((compiled.made > known or run.challenged > tried) and self.executable is not None
-                        and not self.host_master):
+                if run.compiles > compiles and self.executable is not None and not self.host_master:
                     placing(self, run, batch_signature(device))
-                interval.compiles = compiled.made + run.challenged
+                interval.compiles = run.compiles
                 if not known:
                     # Rebound once the step is compiled, so the first tick measures steps, not the compile.
                     interval.last_log_time = time.time()
                     interval.waited, interval.compiling = 0.0, before
-                elif compiled.made > known or run.challenged > tried:
+                elif compiled.made > known:
                     # A shape met later compiles inside the interval, which reports that time apart from
                     # its steps', its first draw's admissions (`DrawingStep.drawn`) among it.
                     interval.compiling = before + time.perf_counter() - began
@@ -2471,6 +2470,7 @@ class Trainer(Generic[Loss, Effects]):
                          int(trials.state.step) if reported is None else reported)
             self._unproven = True
         elif (decided := challenger_compiled(self, run, key, state, batch)) is not None:
+            interval.compiling += decided.seconds  # A compile's, none of the step's.
             self._report(decided, int(trials.state.step) if reported is None else reported)
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
         # The step admitted on the devices as its reads left them, its stream places batches ahead of it.

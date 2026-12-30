@@ -75,7 +75,7 @@ class _Compiled:
 
     def __init__(self, name: str):
         self.counted, self.planned = name, name
-        self.memory = self.plan = None
+        self.memory, self.plan, self.links = None, None, {}
 
 
 def _contestant(faked: SimpleNamespace, seconds: float, name: str, ran: list[str], code: int, window: int,
@@ -444,6 +444,41 @@ def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compil
     assert run.compiled.made == made and settled[0][2].by == "its challenger's compile", settled
     assert contests.challenger_compiled(trainer, run, "signature", state, None) is None
     assert not contests.unproven(run)
+
+
+def test_a_fits_compile_boundary_decides_a_due_challenger_as_one_of_its_compiles(faked):
+    """A fit's compile boundary (`Trainer._compiled_for`) over the step its run holds for a batch, a contest
+    whose plan's updates alone have run and whose challenger it decides there (`Contest.due`): its compile,
+    which finds a plan the contest lets go, is one of the run's compiles (`FitRun.compiles`), its seconds the
+    interval's compiling, its record a `StepCompiled` under the challenger's signature (row 21452: compiled
+    inside the step's call, its seconds read as the step's, no compile recorded nor counted)."""
+    from dew.telemetry.records import StepCompiled
+    from dew.training.interval import Interval
+    from dew.training.startup import Startup
+
+    ran, settled, tracker = [], [], RecordingTracker()
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker, checkpoints=None)
+    state = trainer.place()[0]
+    x = np.zeros((8 * jax.device_count(), FEATURES), np.float32)
+    batch = shard_batch(trainer.device_mesh, {"x": x, "y": x[:, :2]})
+    run, interval = FitRun(0.0, Startup()), Interval(0.0, None)
+    key = trainer.phase_passes.key(batch_signature(batch))
+
+    def compile_finer(state, batch):
+        faked.now += 5.0
+        return Attempted(_Compiled("finer"), None)
+
+    contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
+                      Deferred(1.5, compile_finer, lambda: True))
+    contest.held(run, key)
+    run.compiled.hold(key, (contest, contest.counted), 1)
+    _run(contest, len(ALONE))
+    compiles = run.compiles
+    trainer._compiled_for(run.compiled, state, batch, run, interval)
+    reported = [value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]
+    assert run.compiles == compiles + 1 and interval.compiling == 5.0, (run.compiles, interval.compiling)
+    assert [(each.seconds, each.signature) for each in reported] == [(5.0, signature_digest((key, 1)))]
+    assert settled[0][2].by == "its challenger's compile", settled
 
 
 def test_a_challengers_first_run_is_awaited_at_its_own_first_call(faked):

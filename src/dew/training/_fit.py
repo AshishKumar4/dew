@@ -1007,6 +1007,12 @@ class FitRun:
         """Whether it resumed a checkpoint's step (`resumed`; a fresh run's states none)."""
         return self.resumed is not None and self.resumed.step is not None
 
+    @property
+    def compiles(self) -> int:
+        """The compiles the fit made, each a `StepCompiled` record: each step its store held anew
+        (`compiled.made`) and each challenger's its contests attempted (`challenged`)."""
+        return self.compiled.made + self.challenged
+
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
         """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
