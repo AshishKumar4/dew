@@ -1533,7 +1533,7 @@ def _check_mhc_stream_mix_explicit(rng) -> None:
         (P("data", None, None), P("data", None, None, None), P(), P("data", None, None, None)),
         (P(None, None, "data"), P(), P(), P(None, None, None, "data")),
         # `H == D == 4` coefficient-only split on `comb`'s `to`-axis must NOT invent a feature split.
-        (P(), P(), P(None, None, None, "data"), P()),
+        (P(), P(), P(None, None, None, "data"), P(None, None, None, None)),
     ):
         with jax.set_mesh(mesh), rime_routes("sm103"):
             placed_args = (
@@ -1574,7 +1574,8 @@ def _check_mhc_stream_mix_explicit(rng) -> None:
             jax.device_put(args_e[2], NamedSharding(mesh, P())),
         )
         (_, yb_sh), _ = sharded_b
-        assert isinstance(yb_sh.sharding, NamedSharding) and yb_sh.sharding.spec == P(), yb_sh.sharding
+        assert isinstance(yb_sh.sharding, NamedSharding)
+        assert yb_sh.sharding.spec == P(None, None, None, None), yb_sh.sharding
     for g, p in zip(jax.tree.leaves(sharded_b), jax.tree.leaves(plain_b), strict=True):
         ga, pa = np.asarray(g, np.float64), np.asarray(p, np.float64)
         assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
