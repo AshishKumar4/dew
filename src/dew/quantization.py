@@ -75,7 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INPUT_ROWS, INTERCEPTED, QUANTIZED_TRACE, outside_pricing
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew._records import scoped
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
@@ -87,6 +87,7 @@ from dew.nn.dense import (
     dense_entry,
     packed_matrix,
     packed_ternary,
+    rounding_rows,
 )
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import (
@@ -1446,7 +1447,7 @@ class InputQuantization:
                                  "which a Linear contracting its input's trailing axis alone reads, a frozen "
                                  "kernel's in no batches of its own")
             if quantizer is not None and quantizer.kind == "fp8_rows" and not frozen:
-                with INPUT_ROWS(quantizer.rows):
+                with rounding_rows(module, quantizer.rows):
                     return next_fun(*args, **kwargs)
             if quantizer is not None:
                 inputs = quantizer.qdq(inputs).astype(inputs.dtype)
