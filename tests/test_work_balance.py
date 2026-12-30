@@ -22,7 +22,7 @@ from resumed_support import positioned, resumed_pass
 
 from dew import _position
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
-from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, ordering, phases
+from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat, ordering, phases
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
@@ -900,6 +900,73 @@ def test_a_position_read_by_another_rule_is_refused_by_the_rules_name(case):
         assert any(name in differs for differs in refusal(running, restated(state, field, name, value)))
         assert running.get_state() == stood
         assert [value_of(batch) for batch in itertools.islice(running, 4)] == whole[1:]
+
+
+def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_holding():
+    """A balance naming no field reads its rows' work along the token field by the name the batch holds it,
+    or its layout, under, past every column step: two corpora joined, one packed along `ids` and renamed to
+    `text` with its layout, the other packed along `text`, read along `text`, where the join was refused as
+    holding no field in common, and a read restored to a position it saved reads on the batches it would have
+    given; a join renamed to `ids` read along `ids`, where it read the `text` its rows no longer hold; a pack
+    whose `text` column was dropped and its layout kept still read along `text`. A field renamed away whose
+    earlier name a second field took is read by the name it arrives under, the plan saying so, and by the
+    earlier name where a position names no such rule, as the Dew that saved it read it."""
+    from saved_share_reads import renamed_join, renamed_packs, seen
+
+    assert balance.arriving_work(renamed_join()) == balance.RowWork("text")
+    train = renamed_packs().train
+    with positioned(train) as stream:
+        given = [seen(batch) for batch in itertools.islice(stream, 5)]
+    held = saved_at(train, 2)
+    with positioned(train, state=held) as stream:
+        assert [seen(batch) for batch in itertools.islice(stream, 3)] == given[2:]
+
+    def documents(field: str, origin: int) -> Pipeline:
+        return Pipeline(Memory([{field: np.full(3 + index % 5, origin + index, np.int32)}
+                                for index in range(12)]))
+
+    layout = ("segment_ids", "positions")
+    renamed = concat([documents("text", 100).pack(16, fields=("text",)),
+                      documents("text", 200).pack(16, fields=("text",))]).rename_columns(
+        {f"text{part}": f"ids{part}" for part in ("", *(f"_{name}" for name in layout))})
+    balanced = renamed.batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork("ids")
+    with positioned(compile(balanced, seed=0, loading=READ).train) as stream:
+        assert len(list(itertools.islice(stream, 2))) == 2
+    unlaid = (Pipeline(Memory([{"text": np.full(4, 1, np.int32), "labels": np.full(4, 2, np.int32)}] * 6))
+              .pack(16, fields=("text", "labels")).remove_columns("text")
+              .remove_columns(*(f"labels_{name}" for name in layout)))
+    assert balance.arriving_work(unlaid.batch(4, balance=WorkBalance())) == balance.RowWork("text")
+    swapped = (Pipeline(Memory([{"text": np.full(4, 1, np.int32), "ids": np.full(4, 2, np.int32)}] * 6))
+               .pack(16, fields=("text", "ids")).rename_columns(
+                   {f"{old}{part}": f"{new}{part}" for old, new in (("text", "foo"), ("ids", "text"))
+                    for part in ("", *(f"_{name}" for name in layout))}))
+    chain, balanced_by = swapped.batch(4, balance=WorkBalance()), WorkBalance()
+    assert balance.row_work_of(balanced_by, chain) == balance.RowWork("foo")
+    assert balance.row_work_of(balanced_by, chain, frozenset({"balance_fields"})) == balance.RowWork("text")
+    assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
+
+
+@pytest.mark.parametrize(("columns", "field"), [
+    ({"rename_columns": {"text": "ids"}}, "text"), ({"remove_columns": ("text",)}, "text"),
+    ({"rename_columns": {"text": "ids", "text_segment_ids": "ids_segment_ids"}}, "ids")],
+    ids=["renamed", "removed", "moved"])
+def test_an_unpacked_corpus_whose_columns_moved_is_dealt_by_the_layout_it_holds(columns, field):
+    """Rows of one document each, unequal, held in memory, their token column renamed or dropped and their
+    segment ids kept, or both renamed: the balance reads their work from the segment ids they hold, under the
+    name they hold them by, dealing each window of steps by those lengths, and a read restored to a position
+    it saved reads on alike."""
+    (step, argument), = columns.items()
+    lengths = drawn(32, 2)
+    held = corpus(lengths)
+    chain = (held.rename_columns(argument) if step == "rename_columns" else held.remove_columns(*argument))
+    balanced = chain.batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork(field)
+    train = opened(balanced)
+    whole = steps_of(train, 8)
+    assert_dealt(whole, lengths, steps=2)
+    with positioned(train, state=saved_at(train, 2)) as stream:
+        assert indices(stream, 6) == whole[2:]
 
 
 @pytest.mark.parametrize("name", saved_balances.SAVED)
