@@ -16,10 +16,9 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from float64_terms import float64_terms
 from map_judge import marked_seeds
 from model_support import assert_forwards_alike, float64_twin, refined_estimate, refined_query
-from reference_error import FEWEST_SEEDS, TruthAndTerms, as_given, assert_as_exact, dew_path, with_gradients
+from reference_error import FEWEST_SEEDS, SizedTruth, as_given, assert_as_exact, dew_path, with_gradients
 from rounding_bound import rounding_scale
 from selection_margins import MARGIN, clearing, routing_margin
 
@@ -286,7 +285,7 @@ def _outside_the_loop(path: tuple[str, ...]) -> bool:
 @functools.cache
 def _probed(model: CausalTransformer):
     """`model`'s training call of every pass with its gradients (`_trained`, uncounted) as `run(variables,
-    ids, cotangent)`, and beside them what the terms of its hyper-connections' mappings read
+    ids, cotangent)`, and beside the two what the terms of its hyper-connections' mappings read
     (`_mapped_terms`): the cotangents of a probe beside each prelude hyper-connection read's streams
     (`CollapsingNorm.collapsed`) and of one on each comb of a site outside the loop (`HyperConnection.comb`),
     and each such site's streams, pre weights and epsilon, each by its layer, site and call."""
@@ -329,8 +328,9 @@ def _probed(model: CausalTransformer):
                      if key[0] in PRELUDE},
                   **{(*key, "comb"): jnp.zeros((*streams.shape[:3], streams.shape[2]), pre.dtype)
                      for key, (streams, pre, _) in shapes.items()}}
-        return with_gradients(lambda variables, probes: called(variables, probes, ids), has_aux=True)(
-            variables, probes, cotangent)
+        trained = with_gradients(lambda variables, probes: called(variables, probes, ids), has_aux=True)
+        logits, gradients, pulled, read = trained(variables, probes, cotangent)
+        return (logits, gradients), (pulled, read)
     return run
 
 
@@ -388,24 +388,24 @@ def _comb_terms(spec: HyperConnections, logits, cotangent):
     return terms.reshape(logits.shape)
 
 
-def _trained_terms(reference: CausalTransformer) -> TruthAndTerms:
-    """The float64 truth of `reference`'s training call at a draw and its terms, its hyper-connections'
-    mapping rows at least their terms through the cancellations inside them (`_mapped_terms`), both by one
-    walk of the call (`_probed`): a walk, a truth and those terms by a program each traced and compiled the
-    model's float64 gradient three times a task."""
+def _trained_truth(reference: CausalTransformer) -> SizedTruth:
+    """The float64 truth of `reference`'s training call, each hyper-connection site's mapping rows sized by at
+    least their terms through the cancellations inside them (`_mapped_terms`), which it reads beside its
+    logits and gradients (`_probed`): a truth, a walk of its terms and those cancelled terms by a program each
+    traced and compiled the model's float64 gradient three times a task."""
     model = float64_twin(reference)
-    mapped = jax.jit(functools.partial(_mapped_terms, model.hyper_connections))
 
-    def walked(variables, ids, cotangent):
-        (*truth, pulled, read), (*terms, _, _) = float64_terms(_probed(model), variables, ids, cotangent)
-        logits, gradients = jax.tree.map(np.array, terms)
-        for (layer, site), held in mapped(variables["params"], pulled, read).items():
-            weights = functools.reduce(lambda tree, name: tree[name], layer, gradients["params"])[site]
-            for name, floor in zip(("fn", "base", "scale"), held, strict=True):
-                if name in weights:
-                    weights[name] = np.maximum(weights[name], np.sqrt(np.asarray(floor)))
-        return tuple(truth), (logits, gradients)
-    return TruthAndTerms(walked)
+    @jax.jit
+    def sized(terms, beside, variables, ids, cotangent):
+        logits, gradients = terms
+        params = flatten_dict(gradients["params"])
+        for (layer, site), floors in _mapped_terms(model.hyper_connections, variables["params"],
+                                                   *beside).items():
+            for name, floor in zip(("fn", "base", "scale"), floors, strict=True):
+                if (path := (*layer, site, name)) in params:
+                    params[path] = jnp.maximum(params[path], jnp.sqrt(floor))
+        return logits, {**gradients, "params": unflatten_dict(params)}
+    return SizedTruth(_probed(model), sized)
 
 
 # Each path declares 320 seeds, its looks from 64 to 1,600 draws (`parity_stages.looks`), which its draws
@@ -447,8 +447,7 @@ def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     # (`_mapped_terms`; seed 1137's float64 noise sized them as rows on one host, every program 1e8 past).
     assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
                     _routed_draw(_looping(), 0x7E0), label, seeds=marked_seeds(request),
-                    truth_fn=_trained(float64_twin(reference), "plain", counted=False),
-                    terms=_trained_terms(reference), conditioning_scale=_rounded(reference),
+                    truth_fn=_trained_truth(reference), conditioning_scale=_rounded(reference),
                     conditioning=request.node.get_closest_marker("check1_shards").kwargs["conditioning"])
 
 

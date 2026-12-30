@@ -1817,7 +1817,8 @@ later look, as check 1's second stage judged them, final at the last."""
 
 
 def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, power: int = 1, deferring: bool = False,
-            evaluated: int | None = None) -> tuple[list[Finding], list[Finding], int]:
+            evaluated: int | None = None, asked: Callable[[Sequence[Finding]], list[Finding]] = list
+            ) -> tuple[list[Finding], list[Finding], int]:
     """Check 1 over `drawn(start, stop)`, the draws of seeds start to stop, judged at its looks
     (`staged_site`, one reference): its findings, the leaves left inconclusive and the stage reached, 1
     where it stopped within its declared `seeds`, else 2. With `two_stage` false, the procedure before
@@ -1825,7 +1826,7 @@ def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, power: int
     only where a leaf's ratio is over PARITY, REDRAW times as many further ones."""
     if two_stage:
         (found,), look, _ = staged_site([drawn], seeds, [label], [power], deferring=deferring,
-                                        evaluated=evaluated)
+                                        evaluated=evaluated, asked=asked)
         return (*found, 2 if look > seeds else 1)
     draws = drawn(0, seeds)
     further = any(not _exact(draws.theirs[:, index])
@@ -1833,8 +1834,9 @@ def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, power: int
                   for index in range(len(draws.names)))
     if further:
         draws = draws.joined(drawn(seeds, staged_units(seeds)))
-    return (*_judgement(draws, label, PREVIOUS_TAILS, contained=False, power=power, deferring=deferring),
-            2 if further else 1)
+    over, unresolved = _judgement(draws, label, PREVIOUS_TAILS, contained=False, power=power,
+                                  deferring=deferring)
+    return over, asked(unresolved), 2 if further else 1
 
 
 def site_tails(seeds: int, at: Sequence[int] | None = None) -> tuple[float, float]:
@@ -1850,7 +1852,8 @@ def site_tails(seeds: int, at: Sequence[int] | None = None) -> tuple[float, floa
 def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int, labels: Sequence[str],
                 powers: Sequence[int], *, deferring: bool = False,
                 evaluated: int | None = None, at: Sequence[int] | None = None,
-                looked: list[tuple[int, list[list[Finding]]]] | None = None
+                looked: list[tuple[int, list[list[Finding]]]] | None = None,
+                asked: Callable[[Sequence[Finding]], list[Finding]] = list
                 ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
     """Check 1 over a site's references, `drawn_for[index](start, stop)` reference `index`'s draws of seeds
     start to stop, judged under `labels[index]` with every factor to `powers[index]`, at the site's looks
@@ -1873,7 +1876,10 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     class judged alone on every draw it holds, check1_judge's `_passes_alone`), its last no final verdict's:
     no typical draw passes a leaf there, as no first stage's did. `looked`, where given, gains each look the
     site judges and each reference's findings there, over and unresolved, its own seeds' and the pool's
-    once each: what each look left undecided, a stages log's (check1_judge's `_logged`).
+    once each: what each look left undecided, a stages log's (check1_judge's `_logged`). `asked`, a look's
+    unresolved findings the site is still to decide, every one by default: a weighed check's are those of the
+    leaves its unweighted check left undecided (`still_undecided`), so it stops at the first look that settles
+    those and holds no leaf over by any rule, and draws no more for a leaf already passed.
 
     A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
     (`two_stages`): at their tails, a resolved interval deciding at either, an over decided at its last look
@@ -1918,6 +1924,7 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
             looked.append((look, [list({(each.leaf, each.rule, each.message): each
                                         for each in (*pooled[0], *pooled[1], *alone[0], *alone[1])}.values())
                                   for pooled, alone in zip(found, own, strict=True)]))
+        found, own = ([(over, asked(unresolved)) for over, unresolved in each] for each in (found, own))
         deciding = {"not finite"} if two_stages else DECIDING
         if any(finding.rule in deciding for each in (own, found) for over, _ in each for finding in over):
             return ([(over if last else [finding for finding in over if finding.rule in deciding],
@@ -2162,25 +2169,14 @@ def conditioned(label: str) -> str:
     return f"{label}, conditioned"
 
 
-def judged_weighed(undecided: Inconclusive, label: str, judged: Callable[[], None]) -> None:
-    """A weighed site's verdict once its unweighted check under `label` left it `undecided`: its weighed check
-    (`judged`, under `conditioned(label)`) decides the leaves the unweighted check could not, each leaf's
-    classes among its findings (`CLASSES`), and a leaf the unweighted check decided stays decided, so a leaf
-    its terms size there is never left undecided by the weighed check, which sizes no row by terms
-    (testing.md). A decided failure of the weighed check fails the site on any leaf. `undecided` naming the
-    site itself (no leaf of it decided), every leaf is the weighed check's."""
-    try:
-        judged()
-    except Inconclusive as found:
-        if kept := still_undecided(undecided.findings, label, found.findings):
-            raise Inconclusive(kept) from found
-
-
 def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding]) -> list[Finding]:
-    """Of a weighed check's undecided findings (`weighed`), those on leaves the unweighted check under `label`
-    left undecided too (`undecided`), each whole or a class of one (`Weighed.classed`: its path, then its
-    class; no leaf of a tree is another's prefix), every one where either check left the site itself so,
-    and every one not under the weighed check's label (`conditioned`): one it cannot place stays undecided."""
+    """Of a weighed check's undecided findings (`weighed`), those it is asked to decide (`staged_site`'s
+    `asked`): on leaves the unweighted check under `label` left undecided too (`undecided`), each whole or a
+    class of one (`Weighed.classed`: its path, then its class; no leaf of a tree is another's prefix), every
+    one where either check left the site itself so, and every one not under the weighed check's label
+    (`conditioned`): one it cannot place stays undecided. A leaf the unweighted check decided stays decided,
+    so a leaf its terms size there is never left undecided by the weighed check, which sizes no row by terms
+    (testing.md); a leaf the weighed check finds over fails the site whichever it is."""
     left, weighed_label = {finding.leaf.removeprefix(label) for finding in undecided}, conditioned(label)
     named = [(finding, finding.leaf.removeprefix(weighed_label)) for finding in weighed]
     return [finding for finding, name in named if "" in left or not name or name == finding.leaf

@@ -1,6 +1,7 @@
 """The float64 accuracy rule (tests/reference_error.py) on comparisons whose answer is known: what it
 must refuse, and the rounding it must admit."""
 
+import functools
 import json
 import weakref
 
@@ -15,7 +16,8 @@ from reference_error import (
     FACTOR,
     PARITY,
     GateFailure,
-    TruthAndTerms,
+    NarrowTruth,
+    SizedTruth,
     _read_again,
     as_given,
     assert_as_exact,
@@ -335,25 +337,47 @@ def test_check_1_sizes_a_row_that_cancels_behind_its_final_sum_by_the_sites_own_
     """A site's own terms program (`assert_as_exact`'s `terms`): the traced terms are a leaf's final
     sums' alone, so rows that cancel before a further product (`mixed`, as an attention query that keeps
     one key cancels its logit gradient before dQ sums it) have none and fail as rows of float64 zero; the
-    site's own terms, carried through the cancellation, size them, given alone or beside the truth by one
-    program (`TruthAndTerms`), and nothing else is admitted: a dropped term there is refused, a residue on
-    rows whose terms are zero too is refused, and terms of another tree are refused at the site."""
+    site's own terms, carried through the cancellation, size them, given as a program of their own or by the
+    truth, which reads what they take beside itself (`SizedTruth`), and nothing else is admitted: a dropped
+    term there is refused, a residue on rows whose terms are zero too is refused, and terms of another tree,
+    or of another shape of as many entries, are refused at the site."""
     reference = mixed(cancelling(split=False))
     with pytest.raises(GateFailure):
         assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "traced terms", seeds=16,
                         terms=True)
-    for terms in (mixed_terms, TruthAndTerms(lambda x, w: (reference(x, w), mixed_terms(x, w)))):
-        assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "the site's terms",
-                        seeds=16, terms=terms)
-        with pytest.raises(GateFailure):
-            assert_as_exact(mixed(cancelling(split=True, leak=True)), reference, cancelling_draw,
-                            "a leaked term", seeds=16, terms=terms)
-        with pytest.raises(GateFailure):
-            assert_as_exact(mixed(cancelling(split=True, residue=1e-20)), reference, cancelling_draw,
-                            "a residue on rows of no terms", seeds=16, terms=terms)
-    with pytest.raises(ValueError):
-        assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "another tree", seeds=16,
-                        terms=lambda x, w: mixed_terms(x, w)["rows"])
+
+    def by_themselves(terms):
+        return {"terms": terms}
+
+    def beside_the_truth(terms):
+        return {"truth_fn": SizedTruth(lambda x, w: (reference(x, w), x),
+                                       lambda walked, beside, x, w: terms(beside, w))}
+
+    for given in (by_themselves, beside_the_truth):
+        site = functools.partial(assert_as_exact, reference_fn=reference, draw=cancelling_draw, seeds=16)
+        site(mixed(cancelling(split=True)), label="the site's terms", **given(mixed_terms))
+        for fault in ({"leak": True}, {"residue": 1e-20}):
+            with pytest.raises(GateFailure):
+                site(mixed(cancelling(split=True, **fault)), label=f"{fault}", **given(mixed_terms))
+        for other in (lambda x, w: mixed_terms(x, w)["rows"],
+                      lambda x, w: {"rows": mixed_terms(x, w)["rows"].T}):
+            with pytest.raises(ValueError):
+                site(mixed(cancelling(split=True)), label="another tree or shape", **given(other))
+
+
+def test_a_truth_that_sizes_its_own_rows_is_held_to_float64_by_the_program_they_come_of():
+    """A `SizedTruth` whose program computes in float32 behind a float64 answer is refused at the site's first
+    draw, as any truth is (`_of_float64`): the program held is the one its values and terms are walked of."""
+    reference = mixed(cancelling(split=False))
+
+    def narrowed(x, w):
+        rows = reference(x.astype(jnp.float32), w.astype(jnp.float32))["rows"]
+        return {"rows": rows.astype(jnp.float64)}, x
+
+    with pytest.raises(NarrowTruth):
+        assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "a narrowed truth",
+                        seeds=16,
+                        truth_fn=SizedTruth(narrowed, lambda walked, beside, x, w: mixed_terms(beside, w)))
 
 
 long_dot_draw = product_draws(1698, 4096)
