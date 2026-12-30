@@ -749,18 +749,7 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
                        if dt == "bf16" and len(sh) >= 3 and sh[-2:] == (knots, rank)})
         return bool(x_rows & low_rows)
 
-    def _is_b_grad(ops: Sequence[tuple[tuple[int, ...], str]],
-                   res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
-        """Unambiguous 2D `dB` contraction (`low [local_rows, depth]` x `d_out [local_rows, width]` ->
-        `[(1,) depth, width]`), mathematically disjoint from `dA`."""
-        return (any(sh[-2:] in ((depth, width), (width, depth)) for sh, _ in res)
-                and any(dt == "bf16" and len(sh) >= 2 and sh[-1] == depth
-                        and math.prod(sh[:-1]) in valid_rows for sh, dt in ops)
-                and any(dt == "bf16" and len(sh) >= 2 and math.prod(sh[:-1]) in valid_rows
-                        and sh[-1] == width for sh, dt in ops))
-
     gmm = [c for c in launched_calls if c.kind == "rime" and c.name in ("gemm", "grouped_gmm")]
-    tgmm = [c for c in launched_calls if c.kind == "rime" and c.name == "grouped_tgmm"]
     fwd_a = any(any(sh in ((width, depth), (knots, width, rank)) and dt == "bf16" for sh, dt in ops)
                 and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
                         for sh, dt in ops)
@@ -773,21 +762,12 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
              or any(any(_is_low(sh, dt) for sh, dt in c.signature[0])
                     and any(_is_b(sh) and dt == "bf16" for sh, dt in c.signature[0]) for c in gmm))
     rev_a = any(_is_a_grad(ops, res) for ops, res in dots)
-    b_tgmm = [c for c in tgmm if _is_b_grad(c.signature[0], c.signature[1])]
-    assert fwd_a and fwd_b and rev_a and b_tgmm, (
-        fwd_a, fwd_b, rev_a, [(c.name, c.signature) for c in tgmm],
+    assert fwd_a and fwd_b and rev_a, (
+        fwd_a, fwd_b, rev_a,
         [(ops, res) for ops, res in dots
          if any(width in sh and (rank in sh or depth in sh) for sh, _ in (*ops, *res))][:8],
     )
-    for b_call in b_tgmm:
-        low_ops = [sh for sh, dt in b_call.signature[0]
-                   if dt == "bf16" and len(sh) >= 2 and sh[-1] == depth]
-        out_ops = [sh for sh, dt in b_call.signature[0]
-                   if dt == "bf16" and len(sh) >= 2 and sh[-1] == width]
-        assert (low_ops and out_ops
-                and all(math.prod(sh[:-1]) <= local_rows for sh in (*low_ops, *out_ops))), (
-            b_call.name, b_call.signature)
-    assert "grouped_tgmm" in calls and calls & {"gemm", "grouped_gmm"}, calls
+    assert calls & {"gemm", "grouped_gmm"}, calls
     adapted_fwd = [c for c in launched_calls if any(_is_b(sh) for sh, _ in c.signature[0])
                    and any(len(sh) >= 2 and sh[-1] == width for sh, _ in c.signature[1])]
     assert adapted_fwd, sorted(calls)
@@ -801,8 +781,12 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
                                           batch: int, seq_len: int, fsdp: int, knots: int, rank: int,
                                           width: int) -> None:
     """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries: positive forward
-    and reverse evidence at the adapted ResidualReads site, FSDP-local row placement, zero singleton scatters,
-    zero spills, and bounded compiled temporary memory."""
+    and reverse evidence at the adapted ResidualReads site, its adapters' kernel gradient `dB` a launch of
+    Rime's the compiled step runs there on each shard's own rows (`kernel_compile.adapted_kernel_gradients`,
+    never a lowering's composite XLA may leave to a portable product), FSDP-local row placement, zero
+    singleton scatters, zero spills, and bounded compiled temporary memory."""
+    from kernel_compile import adapted_kernel_gradients
+
     from dew.nn.pass_rules import READ_SITES
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -812,6 +796,7 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
     _check_adapted_dots_and_launches(
         lowered, launched_calls, calls, local_rows=local_rows, global_rows=global_rows,
         knots=knots, rank=rank, width=width)
+    assert adapted_kernel_gradients(compiled, rows=local_rows, depth=depth, width=width), sorted(calls)
     insts = list(hlo_instructions(compiled).values())
 
     def adapted(inst, rows: int) -> bool:

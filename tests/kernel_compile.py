@@ -145,6 +145,31 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     return found
 
 
+def adapted_kernel_gradients(program: jax.stages.Compiled, *, rows: int, depth: int, width: int) -> list:
+    """The launches of Rime's kernel a compiled `program` runs (its custom call reached: `runs`) at a loop's
+    adapted reads (`pass_rules.READ_SITES`, the site JAX traced it at) that form their adapters' up
+    projection's kernel gradient `dB`: a result `[(1,) depth, width]` (or its transpose) of operands the
+    shard's own low-rank rows `[rows', depth]` and output cotangent `[rows', width]`, `rows'` within `rows`.
+    What a compiled step runs, where its lowering's composites state only what it may: a portable product
+    left at the site is XLA's, none of these."""
+    import math
+
+    from dew.nn.pass_rules import READ_SITES
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    found = hlo_instructions(program)
+
+    def local(inst, last: int) -> bool:
+        return len(inst.dims) >= 2 and inst.dims[-1] == last and 0 < math.prod(inst.dims[:-1]) <= rows
+
+    return [inst for inst in found.values()
+            if inst.target == "__rime$kernel" and inst.runs > 0
+            and any(READ_SITES in traced.op_name for traced in inst.traced)
+            and any(shape[-2:] in ((depth, width), (width, depth)) for shape in inst.shapes)
+            and any(local(found[name], depth) for name in inst.operands)
+            and any(local(found[name], width) for name in inst.operands)]
+
+
 def _short(stated: Mapping[str, int], launched: Mapping[str, int]) -> bool:
     """Whether a site's `launched` (`fused_products`) lack one of its `stated`: each of those is met by a
     launch of its own that writes the same and reads all it reads, or more, as one that does more has lost
