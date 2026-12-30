@@ -1596,13 +1596,74 @@ class MxFp8Bank(_Packed):
         )
 
 
-type PackedBank = NvFp4 | MxFp8Bank
-PACKED_BANKS = (NvFp4, MxFp8Bank)
+FP8_BANK_FORM = hashlib.sha256(b"dew:fp8-bank:v1:e4m3fn:fp32:k-major:128").digest()[:8]
+"""The 8-byte form digest of an `Fp8Bank`."""
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Fp8Bank(_Packed):
+    """An FP8 release's weight as it stores it (DeepSeek V3's form: E4M3 codes in blocks 128 inputs deep, each
+    under an fp32 scale), `[..., depth, width]` held K-major: `codes` `[..., width, depth]` float8_e4m3fn, the
+    stored tensor, and `scales` `[..., ceil(depth / 128), width]` fp32, a block's at each of its columns, as
+    the blockwise FP8 product reads them (`gemm.blockwise_fp8_product`). Its products read rows rounded to
+    FP8 (`coded_rows.fp8_bank_product`), each 128-deep step's fp32 sum scaled apart; one of rows left as they
+    are decodes it."""
+
+    codes: jax.Array | np.ndarray
+    scales: jax.Array | np.ndarray
+    form: bytes = _form_field(FP8_BANK_FORM)
+    FORM_OF: ClassVar[bytes] = FP8_BANK_FORM
+    FACTORY: ClassVar[str] = "a source's FP8 blocks"
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        *leading, width, depth = self.codes.shape
+        return (*leading, depth, width)
+
+    def checked(self) -> "Fp8Bank":
+        super().checked()
+        *leading, width, depth = jnp.shape(self.codes)
+        steps = -(-depth // formats_of.SCALE_DEPTH)
+        if (jnp.dtype(self.codes.dtype), jnp.dtype(self.scales.dtype), tuple(jnp.shape(self.scales))) != (
+                jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32), (*leading, steps, width)):
+            raise ValueError(f"an Fp8Bank holds float8_e4m3fn codes under float32 scales "
+                             f"{(*leading, steps, width)}, got {self.codes.dtype} and {self.scales.dtype} "
+                             f"{jnp.shape(self.scales)}")
+        return self
+
+    def decoded(self, dtype=jnp.float32) -> jax.Array:
+        """Its values `[..., depth, width]` in `dtype`: each code times its block's scale, rounded once."""
+        return jnp.swapaxes(self._values(dtype), -1, -2)
+
+    def stage_values(self) -> jax.Array:
+        """Its values in bfloat16 as its codes lie (`[..., width, depth]`, K-major), rounded, which a product
+        of rows no FP8 rounds reads transposed (`gemm.decoded_matrix`)."""
+        return self._values(jnp.bfloat16)
+
+    def _values(self, dtype) -> jax.Array:
+        wide = jnp.promote_types(dtype, jnp.float32)
+        steps = jnp.repeat(jnp.asarray(self.scales), formats_of.SCALE_DEPTH, axis=-2)
+        by = jnp.swapaxes(steps, -1, -2)[..., :self.codes.shape[-1]]
+        return (jnp.asarray(self.codes).astype(wide) * by.astype(wide)).astype(dtype)
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        *leading, depth, width = axes
+        return {"codes": (*leading, width, depth), "scales": (*leading, depth, width)}
+
+    def layer(self, index: jax.Array, groups: int | None = None) -> "Fp8Bank":
+        codes, scales = (jax.lax.dynamic_index_in_dim(jnp.asarray(plane), index, keepdims=False)[:groups]
+                         for plane in (self.codes, self.scales))
+        return dataclasses.replace(self, codes=codes, scales=scales)
+
+
+type PackedBank = NvFp4 | MxFp8Bank | Fp8Bank
+PACKED_BANKS = (NvFp4, MxFp8Bank, Fp8Bank)
 """The packed matrices an expert bank is served as (`[experts, depth, width]`): a checkpoint's codes under
 their blocks' scales, each stating its planes' axes by its matrix's (`leaf_axes`)."""
 WORD_PACKED_FORMATS = (NvFp4, TernaryWeights, Bf16Window)
 """Word-packed matrix formats handled by `Dense._packed` and `gemm._packed_gemm`."""
-PACKED_FORMATS = (*WORD_PACKED_FORMATS, MxFp8Bank)
+PACKED_FORMATS = (*WORD_PACKED_FORMATS, MxFp8Bank, Fp8Bank)
 """The packed matrices a variables tree holds in its `QUANTIZATION` collection, a layer's served as its
 codes (`dense.packed_matrix`), each stating its encoder's `form`, which its products check (`checked`), and
 a checkpoint holding it as its record (`stored`), the digest beside its words that a restore checks

@@ -61,7 +61,7 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
-from .coded_rows import CodedRows, by_row, coded_rows
+from .coded_rows import by_row
 from .expert_exchange import (
     WIRES,
     MxFp8Only,
@@ -696,8 +696,8 @@ class AcceptsWideCopy(Protocol):
     accepts_wide_copy: ClassVar[bool]
 
 
-_PACKED_EXPERTS = (formats.NvFp4, formats.MxFp8Bank)
-type _ExpertKernel = jax.Array | formats.NvFp4 | formats.MxFp8Bank
+_PACKED_EXPERTS = formats.PACKED_BANKS
+type _ExpertKernel = jax.Array | formats.PackedBank
 
 
 def _projection_dtype(x, *matrices, dtype):
@@ -1059,58 +1059,6 @@ def _gated_on_shares(
 
     return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
                      extra=extra)
-
-
-def _coded_projection(coded: CodedRows, table: Gathered | None, kernel: _ExpertKernel | Layered, name: str,
-                      *, group_sizes: jax.Array, compute: Dtype, implementation: str,
-                      precision: PrecisionLike, scatter: jax.Array | Combined | None = None) -> jax.Array:
-    """`expert_projection` `name`'s of the `coded` rows, those `table` reads where given: each row's sums
-    times its own scale, or the sums of its values' two parts added (`CodedRows.rest`), which its expert
-    reads as two rows of its own, before their one rounding."""
-    project = functools.partial(expert_projection, kernel=kernel, dtype=compute, precision=precision,
-                                implementation=implementation, weight_axes=EXPERT_AXES[name])
-    if coded.rest is None:
-        by = coded.scales if coded.scales is None or table is None else coded.scales[table.rows]
-        return project(coded.values if table is None else table._replace(tokens=coded.values),
-                       group_sizes=group_sizes, scatter=scatter, row_scales=by)
-    both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
-    parts = project(both if table is None else Gathered(
-        both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
-        group_sizes=2 * group_sizes, wide=True)
-    return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
-
-
-def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
-                  compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
-                  limit: float | None, form: str, scatter: jax.Array | Combined | None = None,
-                  adapted: Adapters | None = None) -> jax.Array:
-    """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
-    (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
-    and the hidden activation for the down projection, each product's sums taking its rows' scales before
-    their one rounding. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
-    `kernels` a gated MLP's three or a `relu2` one's two."""
-    *opening, down = kernels
-    plain = _plain_rows(x, compute)
-    rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
-    table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
-    tokens = coded_rows(source, form, compute)
-    project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
-                                implementation=implementation, precision=precision)
-    names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)
-    axes = ('up_proj',) if len(opening) == 1 else ('gate_proj', 'up_proj')
-    made = tuple(_computed(project(tokens, table, kernel, name), compute)
-                 for name, kernel in zip(axes, opening, strict=True))
-    if adapted is not None:
-        made = adapted.paired(x, (made[0], made[1])) if len(made) == 2 else (adapted.added(0, x, made[0]),)
-    made = tuple(checkpoint_name(each, name) for each, name in zip(made, names, strict=True))
-    hidden = (relu2(made[0]) if len(made) == 1 else named_gated_product(
-        gated_product(activation)(*swiglu_clamped(made[0], made[1], limit))))
-
-    def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
-        return project(coded_rows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
-
-    out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter), compute)
-    return checkpoint_name(out, Residual.DOWN_PROJ)
 
 
 def adapted_rows(adapted: Adapters | None, index: int, rows, product: Callable[..., jax.Array],
@@ -2135,6 +2083,8 @@ class ExpertProjection(BankProjection):
             if recipe_takes_experts(stack):
                 with projection_role("experts"):
                     refuse_recipe(f"the mixture's expert_inputs ({self.input_format})", *stack.shape[-2:])
+            from .coded_experts import coded_experts
+
             return coded_experts(tokens, kernels, sizes, self.dtype, self.implementation, self.precision,
                                  self.activation, self.swiglu_limit, self.input_format, slots, adapted), ()
 

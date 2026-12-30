@@ -866,9 +866,9 @@ def packed_values(matrix: PackedBank) -> jax.Array:
     11740) and an export's (`decoded_packed`)."""
     from dew.nn.float_bits import owed_product
     from dew.nn.kernels.bits import NVFP4_OWED
-    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.nn.kernels.formats import NvFp4
 
-    if isinstance(matrix, MxFp8Bank):
+    if not isinstance(matrix, NvFp4):
         return matrix.admitted().decoded(jnp.float32)
     # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
     # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,

@@ -582,12 +582,12 @@ class Pretrained(decoders.ReleaseRecord):
         (`AttentionMixer.bidirectional_blocks`, a call's `block_groups`) on any decoder or wrapper this loads
         natively, and "causal" turns a release's back off. A saved model states it in its own config. `dex`
         attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's weights as
-        their codes, frozen NVFP4 matrices and MXFP8 banks (`quantized_loads.packed_banks`, exactly its
-        values) in `QUANTIZATION` the layers use (`gemm.nvfp4_product`, `gemm.PackedCase.packed`) and an
-        export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts and a ModelOpt source's
-        W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log. A source
-        that declares its inputs rounded, at scales it stores or forms (`quantized_loads.input_quantization`),
-        computes so; `unrounded_inputs=True` quantizes its weights alone.
+        their codes (`quantized_loads.packed_banks`, exactly its values) in `QUANTIZATION`, which the layers
+        multiply and an export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts, a ModelOpt source's
+        W4A16_NVFP4 Linears, and an FP8 one's experts and Linears whose inputs it rounds; one its format
+        packs none of stays dense, named in the log. A source that declares its inputs rounded, at scales it
+        stores or forms (`quantized_loads.input_quantization`), computes so; `unrounded_inputs=True` quantizes
+        its weights alone.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
         name_or_dir, trust_remote_code = released_source(
@@ -1330,14 +1330,14 @@ class _Options:
         if self.packed_weights:
             codec = source_quantization(routed.config)
             if codec is None:
-                raise ValueError("packed_weights serves a quantized source's weights as their codes; "
-                                 "this source states no quantization")
+                raise ValueError("packed_weights serves a quantized source's codes; this one holds none")
             def slots(held):
                 binding = decoder_binding(routed.config, routed.route, held, codec, headers=True)
                 return decoders.expert_slots(binding)
 
             if not isinstance(self.packed_weights, PackedLayout):
-                quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
+                quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots,
+                                                 rounded=not self.unrounded_inputs)
 
 
 class RecordedBundle(NamedTuple):
@@ -2255,7 +2255,7 @@ def _translated(config: Mapping[str, object],
         from dew.interop.quantized_weights import source_aliases
 
         packing, banks, compared = quantized_loads.packed_banks(
-            tensors, codec, slots=decoders.expert_slots(binding),
+            tensors, codec, slots=decoders.expert_slots(binding), rounded=not options.unrounded_inputs,
             dtype=options.dtype if resume is None else None)
         aliases = source_aliases(tensors, config, codec, binding=binding, packed=compared)
         # On resume translate every decoded shape first. Only the bindings

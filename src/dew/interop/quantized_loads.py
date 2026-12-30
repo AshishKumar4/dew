@@ -256,7 +256,7 @@ def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], cod
 
 
 def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
-                     quantization: SourceQuantization, dtype: DTypeLike, *,
+                     quantization: SourceQuantization, dtype: DTypeLike, *, rounded: bool = True,
                      slots: Callable[[Mapping[str, unread.Stored]], hf_decoders.ExpertSlots | None]) -> None:
     """Refuse a load serving any of its `tensors()`' weights packed (`packed_banks`: those its format
     reads as packed banks, `SourceQuantization.as_packed`) that computes in another `dtype` than bfloat16:
@@ -270,15 +270,16 @@ def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
         return
     # Only a definite bank can refuse a full read before its values
     # arrive. One unresolved scale decides its entire routed projection.
-    _packing(held, quantization, slots(held), dtype, headers=True)
+    _packing(held, quantization, slots(held), dtype, headers=True, rounded=rounded)
 
 
 def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
              slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None, *,
-             headers: bool = False) -> dict[str, PackedWeight | str]:
+             headers: bool = False, rounded: bool = True) -> dict[str, PackedWeight | str]:
     """A routed projection packs all its members together. Include ordinary
     matrices and aliases beside the quantized names, since either can make
     a partial stack ineligible. A layer's other projections are independent.
+    A load that is not `rounded` leaves its products' inputs as they are.
     """
     names = codec.names(source)
     encoded = set(names)
@@ -292,7 +293,9 @@ def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
             continue
         packed = codec.as_packed(source, name)
         if isinstance(packed, PackedWeight):
-            if slot is None and packed.requires_stack:
+            if packed.rounded_rows and not rounded:
+                packed = "its product multiplies FP8 rows, and this load leaves its inputs as they are"
+            elif slot is None and packed.requires_stack:
                 packed = "its layer multiplies a decoded matrix outside a routed expert bank"
             elif headers and packed.unread_scales:
                 packed = "packing depends on the stored scales"
@@ -350,24 +353,26 @@ def resumed_banks(model: nn.Module, stored: Variables, layouts: tuple[WeightLayo
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization, *,
-                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None = jnp.bfloat16
+                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None = jnp.bfloat16,
+                 rounded: bool = True
                  ) -> tuple[dict[str, unread.Stored], dict[str, PackedBank], dict[str, unread.Compared]]:
     """`tensors` with each weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken out of the
     source's decoding, and those weights by their source names as packed banks built on the host, exactly the
     values the source's codes state, each as its format reads it (`SourceQuantization.as_packed`): a 4-bit
     one's words (`dew.nn.kernels.formats.NvFp4`: an MXFP4 or NVFP4 source's expert banks, ModelOpt's
-    W4A16_NVFP4 Linears), of any depth (`NvFp4.of`), and an MXFP8 one's planes (`MxFp8Bank`), its stored
-    tensors as they are. In each one's place an unread leaf of its decoded shape and dtype, which the
-    decoder's translation binds as it binds a load without weights (`unread.Unread`), and `with_banks`
-    replaces. A weight its format packs none of (its reason: a 2-D MXFP4 weight, its experts' powers past one
-    tensor scale's reach, a ModelOpt FP8 product, an MXFP8 layer's own Linear) is decoded as the source states
-    it, its values exactly, and named in the load's log with why, once a load. `quantization` is the source's
-    (`source_quantization`), which `Pretrained.load` refuses a source of none for. Beside them, each packed
-    weight as an alias check compares it before the unread leaf takes its place
-    (`quantized_weights.source_aliases`): its stored tensors and decoded rows (`unread.Sliced`, never decoded
-    whole), or of a load reading no values its unread leaf."""
+    W4A16_NVFP4 Linears), of any depth (`NvFp4.of`), an MXFP8 one's planes (`MxFp8Bank`), its stored
+    tensors as they are, and an FP8 one's of 128-deep blocks (`Fp8Bank`), where the load is `rounded`: its
+    products read their input rows rounded as its config declares. In each one's place an unread leaf of its
+    decoded shape and dtype, which the decoder's translation binds as it binds a load without weights
+    (`unread.Unread`), and `with_banks` replaces. A weight its format packs none of (its reason: a 2-D MXFP4
+    weight, its experts' powers past one tensor scale's reach, a ModelOpt FP8 product, an MXFP8 layer's own
+    Linear) is decoded as the source states it, its values exactly, and named in the load's log with why,
+    once a load. `quantization` is the source's (`source_quantization`), which `Pretrained.load` refuses a
+    source of none for. Beside them, each packed weight as an alias check compares it before the unread leaf
+    takes its place (`quantized_weights.source_aliases`): its stored tensors and decoded rows
+    (`unread.Sliced`, never decoded whole), or of a load reading no values its unread leaf."""
     source, tensors, banks, compared = tensors, dict(tensors), {}, {}
-    for name, packed in _packing(source, quantization, slots, dtype).items():
+    for name, packed in _packing(source, quantization, slots, dtype, rounded=rounded).items():
         if isinstance(packed, str):
             _log.warning("packed_weights: %s stays dense: %s", name, packed)
             continue

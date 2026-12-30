@@ -57,7 +57,7 @@ class StackedLeaf(Protocol):
     on one shard's rows where one), which an optimizer steps and a gathered region reads as a lookup's table
     (`dew.optim`, `sharding.looked_up`). None where the leaf declares no axes."""
 
-    def stacked(self) -> jax.Array | formats.NvFp4 | formats.MxFp8Bank | Layered: ...
+    def stacked(self) -> jax.Array | formats.PackedBank | Layered: ...
 
     def slice_axes(self, count: int) -> LogicalAxes | None: ...
 
@@ -314,7 +314,7 @@ def stated_updates(sites: tuple[LowRankSite | None, ...]) -> tuple[LowRankSite |
     return sites if any(site is not None for site in sites) else ()
 
 
-def _scaled_whole(matrix: Factor | formats.NvFp4 | formats.MxFp8Bank) -> bool:
+def _scaled_whole(matrix: Factor | formats.PackedBank) -> bool:
     """Whether the run's recipe takes experts of `matrix`'s widths under one scale a tensor
     (`projections.Recipe.tensor_scaled`: NVFP4's), which every expert's values and every row's share."""
     held = recipe_role()

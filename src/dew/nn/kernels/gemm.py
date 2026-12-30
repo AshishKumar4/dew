@@ -70,6 +70,7 @@ from dew.nn.kernels.formats import (
     PACKED_FORMATS,
     WORD_PACKED_FORMATS,
     Bf16Window,
+    Fp8Bank,
     MxFp8,
     MxFp8Bank,
     NvFp4,
@@ -153,6 +154,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | WideCopy | NvFp4 | TernaryWeights | Bf
     lhs, prologue, applied, refused = _packed_call(rhs, lhs, prologue, (applied, applied_name), group_sizes, (
         transpose_rhs, paired, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
+    if isinstance(rhs, Fp8Bank):
+        # Rows no FP8 rounds read its values (`Fp8Bank`): a product of its codes is `blockwise_fp8_product`'s.
+        rhs, layer, transpose_rhs = _decoded_for(rhs if layer is None else rhs.layer(layer), lhs), None, True
     if isinstance(rhs, MxFp8Bank):
         rhs, layer, mx_out = _mxfp8_served(
             lhs, rhs, group_sizes, refused, compute=compute, precision=precision, epilogue=epilogue,
@@ -1400,7 +1404,8 @@ def _scaled_outputs(made, sides: tuple, epilogue: Callable | None, program: str 
 
 
 def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
-                          column_scales: jax.Array, *, out_dtype) -> jax.Array:
+                          column_scales: jax.Array, *, out_dtype, gather: jax.Array | None = None,
+                          first: jax.Array | None = None) -> jax.Array:
     """Each group's rows of `lhs` (FP8 codes, `[rows, depth]`) times its matrix of `kernel` (FP8 codes,
     K-major `[groups, width, depth]`, as Hopper's FP8 tensor cores read it), each 128-deep block's partial,
     summed exactly in fp32, times its rows' scales (`row_scales`, `[depth / 128, rows]`) and its group's
@@ -1408,9 +1413,11 @@ def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Ar
     weight block's, 1 a column's) before it is added, rounded once to `out_dtype`: DeepSeek-V3's
     blockwise FP8 product (1 x 128 activation tiles, 128 x 128 weight blocks; row 4518). Its forward alone:
     a recipe's gradients are their own FP8 products of requantized operands (row 2513). Its selector
-    (`BLOCKWISE_FP8`) runs Rime's step-scaled grouped GEMM where their planner takes it, else XLA's."""
+    (`BLOCKWISE_FP8`) runs Rime's step-scaled grouped GEMM where their planner takes it, else XLA's. `gather`
+    `[rows]` names the row of `lhs`, and of its scales, each of the product's reads where it lies; `first`,
+    the matrix of a bank `kernel` `[bank, width, depth]`, and its scales, the first group multiplies."""
     (out,) = _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales,
-                            dtypes=(jnp.dtype(out_dtype),))
+                            dtypes=(jnp.dtype(out_dtype),), gather=gather, first=first)
     return out
 
 
@@ -1432,40 +1439,48 @@ def blockwise_fp8_finished(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.A
 
 
 def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtypes: tuple,
-                   epilogue: Callable | None = None, sides: tuple = (),
-                   out_forms: tuple | None = None) -> tuple[jax.Array, ...]:
+                   epilogue: Callable | None = None, sides: tuple = (), out_forms: tuple | None = None,
+                   gather: jax.Array | None = None, first: jax.Array | None = None) -> tuple[jax.Array, ...]:
     """The blockwise FP8 product's outputs (`blockwise_fp8_product`'s, `blockwise_fp8_finished`'s), each a
     tuple's: Rime's step-scaled grouped GEMM where its selector names it, else XLA's."""
     # Its outputs' forms, refused as every route's where no several outputs state them (`forms_of`).
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    shape = (lhs.shape[0], kernel.shape[1])
+    shape = ((lhs if gather is None else gather).shape[0], kernel.shape[1])
     program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms, shape)
     per = kernel.shape[1] // column_scales.shape[-1]
 
     def launched(program, read):
-        def launch(lhs, kernel, sizes, row_scales, column_scales, *sides):
+        def launch(lhs, kernel, sizes, row_scales, column_scales, gather, first, *sides):
             from dew._rime import composites as rime
 
             # Rime reads 128×128 weight block scales directly (`input_tiled_scales = true`) when the last
             # axis holds `ceil(N / 128) != N`; only repeat for non-128 block widths or single-column N.
             columns = (column_scales if per == 1 or (per == 128 and kernel.shape[1] > 1)
                        else jnp.repeat(column_scales, per, axis=-1))
+            table = () if gather is None else (gather.astype(jnp.int32),)
             made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
-                                    columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
-                                    output_dtype=_scaled_stored(program, epilogue, dtypes), hook=program)
+                                    columns.astype(jnp.float32), *table, *read(sides), first=first,
+                                    gather_mode='gathered_rows' if table else 'none',
+                                    scale_mode='step_scales_1x128', hook=program,
+                                    output_dtype=_scaled_stored(program, epilogue, dtypes))
             return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
 
         return launch
 
-    def portable(lhs, kernel, sizes, row_scales, column_scales, *sides):
+    def portable(lhs, kernel, sizes, row_scales, column_scales, gather, first, *sides):
+        if gather is not None:
+            lhs, row_scales = lhs[gather], row_scales[:, gather]
+        if first is not None:
+            kernel, column_scales = (jax.lax.dynamic_slice_in_dim(each, first, sizes.shape[0])
+                                     for each in (kernel, column_scales))
         # Each product of two FP8 values is exact in bfloat16's range and in fp32.
         matrices = jnp.swapaxes(kernel, 1, 2).astype(jnp.bfloat16)
         summed = xla_products.step_scaled(lhs.astype(jnp.bfloat16), matrices, sizes, row_scales,
                                           column_scales, precision=jax.lax.Precision.DEFAULT)
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
-    operands = (lhs, kernel, group_sizes, row_scales, column_scales, *sides)
+    operands = (lhs, kernel, group_sizes, row_scales, column_scales, gather, first, *sides)
     abstract = _abstract(*operands)
     case = ScaledCase(_rime_declined(launched(program, read), *abstract), untranslated,
                       None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract))

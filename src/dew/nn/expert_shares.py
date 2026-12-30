@@ -30,10 +30,7 @@ from .kernels.combined import Combined
 from .precision import rounded_to, widened
 from .sharding import _newly_manual_axes, automatic_axes, checked, manual_map, varying
 
-type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | WideCopy | Layered
-
-PACKED_BANKS = (formats.NvFp4, formats.MxFp8Bank)
-"""The packed banks a map hands each device its share of, each leaf as its matrix lies (`leaf_axes`)."""
+type Bank = jax.Array | formats.PackedBank | WideCopy | Layered
 
 
 class Shares(NamedTuple):
@@ -43,7 +40,7 @@ class Shares(NamedTuple):
     depth: tuple[str, ...]
     width: tuple[str, ...]
 
-    def placed(self, bank: Bank) -> P | Layered | formats.NvFp4 | formats.MxFp8Bank | WideCopy:
+    def placed(self, bank: Bank) -> P | Layered | formats.PackedBank | WideCopy:
         """`bank` as the map takes it, a stack's at its layer where it is one: a packed bank's each leaf split
         as its matrix's depth and width lie in it (`leaf_axes`: its codes' and block scales' `[..., width,
         depth / n]`, a tensor scale a column's width)."""
@@ -52,7 +49,7 @@ class Shares(NamedTuple):
             # A copy beside its master (`copies.WideCopy`): both split alike, as the copy's matrix lies.
             spec = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
             placed = jax.tree.map(lambda _: spec, stack)
-        elif isinstance(stack, PACKED_BANKS):
+        elif isinstance(stack, formats.PACKED_BANKS):
             # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names.
             mesh = {None: None, "depth": self.depth or None, "width": self.width or None}
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
@@ -76,10 +73,11 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
     stack = bank.stack if isinstance(bank, Layered) else bank
     # A copy read beside its master (`copies.WideCopy`) lies as its copy, both of one shape and placement.
     stack = stack.copy if isinstance(stack, WideCopy) else stack
-    if not automatic or not isinstance(stack, (jax.Array, *PACKED_BANKS)) or recipe_takes_experts(stack):
+    if (not automatic or not isinstance(stack, (jax.Array, *formats.PACKED_BANKS))
+            or recipe_takes_experts(stack)):
         return None
     explicit = automatic <= set(jax.sharding.get_abstract_mesh().explicit_axes)
-    if isinstance(stack, PACKED_BANKS):
+    if isinstance(stack, formats.PACKED_BANKS):
         leaves = stack.leaf_axes(((None,) if isinstance(bank, Layered) else ()) + tuple(axes))
         codes, scales = (_split(getattr(stack, name), leaves[name], automatic, explicit)
                          for name in list(leaves)[:2])

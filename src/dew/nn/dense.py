@@ -51,6 +51,7 @@ from .kernels.formats import (
     WORD_PACKED_FORMATS,
     Bf16Window,
     CodedRows,
+    Fp8Bank,
     MxFp8Bank,
     NvFp4,
     TernaryWeights,
@@ -638,9 +639,11 @@ class Dense(_LinearEnvelope, nn.Dense):
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
-        # A product of FP8 rows scales its blocks' sums over a matrix (`coded_rows.rows_dot_general`).
+        if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
+            return self._coded(inputs, kernel, INPUT_ROWS.value, fetched(bias))
+        # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
-        if rounds or isinstance(kernel, MxFp8Bank):
+        if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._packed(inputs, kernel, fetched(bias))
@@ -653,6 +656,18 @@ class Dense(_LinearEnvelope, nn.Dense):
             recorded(self, 'amax_history', inputs)
         return _biased(self, inputs, kernel, dimensions, bias, lambda bias: bias, stored, tensor_scale=scale)
 
+
+    @nn.nowrap
+    def _coded(self, inputs: Array, matrix: Fp8Bank, form: str, bias: Array | None) -> jax.Array:
+        """The layer over an FP8 release's own codes, its input's rows rounded to `form` as the release
+        declares (`coded_rows.fp8_bank_product`), its bias added to the rounded product, as vLLM adds it."""
+        from .coded_rows import fp8_bank_product, fp8_row_codes
+
+        rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16).reshape(-1, inputs.shape[-1])
+        whole = dataclasses.replace(matrix, codes=matrix.codes[None], scales=matrix.scales[None])
+        out = fp8_bank_product(rows, fp8_row_codes(rows, form), whole, jnp.full((1,), len(rows), jnp.int32))
+        out = out.reshape(*inputs.shape[:-1], self.features)
+        return out if bias is None else biased(out, jnp.asarray(bias, out.dtype))
 
     @nn.nowrap
     def _packed(self, inputs: Array, matrix: NvFp4 | TernaryWeights | Bf16Window,
@@ -741,7 +756,7 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
                 or layer.ruled()):
             return None
         matrix = fetched(matrix)
-        if isinstance(matrix, MxFp8Bank):
+        if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(matrix, inputs, layer.dtype or jnp.bfloat16)
         elif not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
             # The packed product of the columns' codes and scales (`columns`), each column's its own.

@@ -9,9 +9,10 @@ block's sums apart would write an output for each 128 channels."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,7 +21,11 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.fake_quant import FP8_ROWS, fp8_row_blocks, fp8_rows
 from dew.nn.kernels import bits, mx_quantize
+from dew.nn.kernels.product import SCALE_DEPTH
 from dew.nn.precision import at_least_fp32, float32_dot_general
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.formats import Fp8Bank
 
 
 def row_format(name: str) -> str:
@@ -116,6 +121,92 @@ def rows_dot_general(form: str, product: Callable[..., jax.Array], lhs: jax.Arra
         by = jnp.transpose(coded.scales, (*batch, *kept))
         sums = sums * by.reshape(by.shape + (1,) * (sums.ndim - by.ndim))
     return sums.astype(rounded_to)
+
+
+class Fp8Rows(NamedTuple):
+    """Rows as a launch over FP8 codes reads them: `codes` `[rows, K]` float8_e4m3fn, zeros past the rows'
+    depth to `K`, whole steps of 128, and `scales` `[K / 128, rows]`, fp32."""
+
+    codes: jax.Array
+    scales: jax.Array
+
+
+def fp8_row_codes(x: jax.Array, form: str) -> Fp8Rows:
+    """`x` `[rows, depth]` rounded to `form`, a format of FP8 rows (`fake_quant.FP8_ROWS`), as its codes and
+    each 128-deep step's scale, its block's."""
+    rows, depth = x.shape
+    steps = -(-depth // SCALE_DEPTH)
+    block, power = fp8_row_blocks(form, steps * SCALE_DEPTH)
+    codes, scales = fp8_rows(_to_steps(x), block, power_of_two=power)
+    each = jnp.repeat(scales, block // SCALE_DEPTH, axis=-1)[:, :steps]
+    return Fp8Rows(codes.astype(jnp.float8_e4m3fn), each.astype(jnp.float32).T)
+
+
+def _to_steps(x: jax.Array) -> jax.Array:
+    """`x` with zeros past its last axis to whole steps of 128."""
+    short = -x.shape[-1] % SCALE_DEPTH
+    return jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, short)]) if short else x
+
+
+def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: jax.Array, *,
+                     table: jax.Array | None = None, first: jax.Array | None = None,
+                     wide: bool = False) -> jax.Array:
+    """Each group's rows of `x` `[tokens, depth]`, rounded to `rows` (`fp8_row_codes`), those `table` names
+    where given, times its matrix of `bank` `[bank, depth, width]` from the matrix `first` on: codes by codes,
+    each 128-deep step's fp32 sum times its row's and its column's scale, rounded once to `x`'s dtype or left
+    `wide` (`gemm.blockwise_fp8_product`), as vLLM multiplies an FP8 release. Its derivative passes the
+    rows' rounding straight through, `x`'s own product, and the bank, a checkpoint's codes, has none."""
+    held = bank.admitted()
+    return _FP8_BANK_PRODUCT(x, rows, (held.codes, held.scales), group_sizes, table, first, wide)
+
+
+def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
+                    table: jax.Array | None, first: jax.Array | None, wide: bool) -> jax.Array:
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.sharding import launched_whole
+
+    codes, scales = planes
+    # A launch reads its operands whole: over ones a mesh splits, XLA's product of each step, which it splits.
+    whole = launched_whole(rows, planes, group_sizes, table)
+    with contextlib.nullcontext() if whole else generation.chosen(blockwise_fp8="xla"):
+        return gemm.blockwise_fp8_product(rows.codes, _to_steps(codes), group_sizes, rows.scales, scales,
+                                          out_dtype=at_least_fp32(x.dtype) if wide else x.dtype,
+                                          gather=table, first=first)
+
+
+def _fp8_bank_tangent(wide: bool, primals: tuple, tangents: tuple, value: jax.Array) -> jax.Array:
+    del wide
+    from dew.nn.kernels.formats import Fp8Bank
+    from dew.nn.kernels.xla_products import xla_ragged_dot
+
+    x, _, planes, group_sizes, table, first = primals
+    if first is not None:
+        planes = tuple(jax.lax.dynamic_slice_in_dim(plane, first, group_sizes.shape[0]) for plane in planes)
+    matrices = Fp8Bank(*jax.lax.stop_gradient(planes)).decoded(at_least_fp32(x.dtype))
+    moved = tangents[0] if table is None else tangents[0][table]
+    return xla_ragged_dot(moved.astype(matrices.dtype), matrices, group_sizes,
+                          preferred_element_type=matrices.dtype).astype(value.dtype)
+
+
+_FP8_BANK_PRODUCT = contracted("test_an_fp8_banks_product_holds_every_order")(
+    surrogate(_fp8_bank_value, _fp8_bank_tangent, nondiff_argnums=(6,)))
+
+
+class RoundedRows:
+    """Rows `x` `[tokens, depth]` rounded to `form`, in the form each product of them reads, each made once:
+    their `values` (`coded_rows`), or their `codes` where a bank holds an FP8 release's own
+    (`fp8_row_codes`)."""
+
+    def __init__(self, x: jax.Array, form: str):
+        self.x, self.form = x, form
+
+    @functools.cached_property
+    def values(self) -> CodedRows:
+        return coded_rows(self.x, self.form, self.x.dtype)
+
+    @functools.cached_property
+    def codes(self) -> Fp8Rows:
+        return fp8_row_codes(self.x, self.form)
 
 
 def by_row(sums: jax.Array, scales: jax.Array) -> jax.Array:
