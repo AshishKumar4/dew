@@ -702,9 +702,10 @@ unmeasured, and every call its reference refuses."""
 
 def _attention_preferred(case: AttentionCase) -> str:
     """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU the
-    reference Rime's launches are measured behind there where it takes the call and the program may hold it
-    (`MEASURED_REFERENCES`; a program for any GPU of the generation holds no cuDNN plan, `_held_to_one_gpu`),
-    else Rime's; on another host Rime's meaning where XLA's dense step would not fit, else XLA's."""
+    reference Rime's launches are measured behind there where it takes the call, the program may hold it
+    (`MEASURED_REFERENCES`; a program for any GPU of the generation holds no cuDNN plan, `_held_to_one_gpu`)
+    and its derivative is the one asked (`_tangent_dense`), else Rime's; on another host Rime's meaning where
+    XLA's dense step would not fit, else XLA's."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
@@ -713,12 +714,22 @@ def _attention_preferred(case: AttentionCase) -> str:
     if backend == 'gpu':
         found = generation.lowering_capability()
         reference = None if found is None else MEASURED_REFERENCES.get(found[0])
-        if reference is None or reference.refused(case) is not None or _held_to_one_gpu(reference.name):
+        if (reference is None or reference.refused(case) is not None or _held_to_one_gpu(reference.name)
+                or _tangent_dense(reference)):
             return RIME.name
         return reference.name
     if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
+
+
+def _tangent_dense(kernel: Kernel[AttentionCase]) -> bool:
+    """Whether a call traced for its forward derivative (`attention.forward_mode_attention`: a consistency
+    model's JVP, sCM's) would take `kernel`'s tangent from the reference's dense `[B, H, Q, K]` probabilities:
+    a reverse-only kernel's (`Kernel.reverse_only`: FlashAttention's, cuDNN's), where Rime's launch walks its
+    keys a block at a time for its value and its tangent alike. Their measurements are of calls and their
+    reverse (`MEASURED_REFERENCES`), none of a forward derivative."""
+    return bool(_cache.FORWARD_MODE_ATTENTION.value) and kernel.reverse_only
 
 
 def _held_to_one_gpu(kernel: str) -> str | None:
