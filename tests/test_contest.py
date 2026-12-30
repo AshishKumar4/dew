@@ -545,8 +545,8 @@ def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
     # Every update sampled, each timed as the one dispatch it is; every second one, the others alone timed,
     # half the steps left (row 21447: no sampled update was timed, and a contest never ended).
     assert contests.admitted(inspected(1), run(len(ORDER))) == Contests(challenged=True)
-    assert contests.admitted(inspected(2), run(2 * len(ORDER) - 1)) == Contests()
-    assert contests.admitted(inspected(2), run(2 * len(ORDER))) == Contests(challenged=True)
+    assert contests.admitted(inspected(2), run(2 * len(ORDER) - 2)) == Contests()
+    assert contests.admitted(inspected(2), run(2 * len(ORDER) - 1)) == Contests(challenged=True)
     # Two batches an update: from the run's start, every second update sampled; from its second batch,
     # past a short window, every update straddles a sampled window of the inspection's, none timed.
     updates = 2 * 2 * len(ORDER)
