@@ -7,7 +7,6 @@ import contextlib
 import dataclasses
 import functools
 import json
-import re
 import shutil
 from collections.abc import Callable
 
@@ -21,6 +20,7 @@ from contract_support import normal_drawn
 from flax import linen as nn
 from interop_support import token_draw
 from model_support import attending, encoded_form, float64_twin
+from moe_support import exchange_read
 from reference_error import assert_as_exact, assert_rows_near, equations, with_gradients
 from safetensors.numpy import load_file, save_file
 from test_inkling2 import FIXTURES, SHAPE, decoded
@@ -49,6 +49,7 @@ from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
 from dew.nn.kernels import bits, coded_launches, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
+from dew.nn.kernels.lowered import read_operations
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.moe import (
     EXPERT_PRODUCTS,
@@ -457,9 +458,11 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
         if held != 'dense' and routed_by == 'global':
             # Read through each token's own rows, its routes' cotangents land by no scatter: read off the
             # lowered program, which holds the bodies a trace's primitives keep to themselves.
-            text = jax.jit(pulled(dew)).lower(*draw(0)).as_text()
-            landed = re.findall(r'"stablehlo\.scatter"\(.*?\}\) : \((tensor<[^>]*>)', text, re.DOTALL)
-            assert landed and not [each for each in landed if f'<{tokens}x{width}x' in each], landed
+            read = read_operations(jax.jit(pulled(dew)).lower(*draw(0)), exchange_read)
+            shapes = {(name, tuple(shape)) for name, shape, *_ in (each for each in read if len(each) > 1)
+                      if name in ('float scatter', 'rows gathered')}
+            assert ('rows gathered', (tokens * chosen, width)) in shapes, shapes
+            assert ('float scatter', (tokens, width)) not in shapes, shapes
         assert_as_exact(jax.jit(pulled(dew)), jax.jit(pulled(stated)), draw,
                         f'{form} experts, {held}, {routed_by}', seeds=16)
 
