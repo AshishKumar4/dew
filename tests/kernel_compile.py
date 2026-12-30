@@ -166,6 +166,7 @@ def adapted_kernel_gradients(program: jax.stages.Compiled, *, rows: int, depth: 
 
     return [inst for inst in found.values()
             if inst.target == "__rime$kernel" and inst.runs > 0
+            and inst.family == "grouped_tgmm"
             and any(READ_SITES in traced.op_name for traced in inst.traced)
             and any(shape[-2:] == (depth, width) for shape in inst.shapes)
             and any(local(found[name], depth) for name in inst.operands)
