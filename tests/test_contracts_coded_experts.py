@@ -391,8 +391,8 @@ def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
                'up_proj': bank.at[0, 0, :2].set(jnp.asarray([1, 256], jnp.bfloat16))}
     x = jnp.zeros((2, 32), jnp.bfloat16).at[:, 0].set(1)
     weights = jnp.full((2, 1), 0.004633) / jax.nn.silu(1.0)
-    out = jnp.asarray(layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}},
-                                  x, weights, jnp.zeros((2, 1), jnp.int32)))
+    variables = {'params': {name: {'kernel': each} for name, each in kernels.items()}}
+    out = jax.jit(layer.apply)(variables, x, weights, jnp.zeros((2, 1), jnp.int32))
     np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32))[:, 0], 1.25 * 2.0**-8)
 
 
