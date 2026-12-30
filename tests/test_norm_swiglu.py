@@ -1500,6 +1500,153 @@ def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
     assert fp32 and all(p != (jax.lax.Precision.HIGHEST,) * 2 for p in fp32), fp32
 
 
+def _mhc_mix_loss(post, comb, output, streams):
+    from dew.nn.hyper_connections import mix_streams
+
+    y = mix_streams(post, comb, output, streams)
+    return jnp.sum(jnp.sin(y.astype(jnp.float32))), y
+
+
+def _check_mhc_stream_mix_explicit(rng) -> None:
+    """2-device Explicit placement: row-split AND `H == D == 4` where only `output` carries a feature
+    split."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    post_e = rng.uniform(0.1, 1.9, size=(2, 4, 4)).astype(np.float32)
+    comb_e = np.asarray(jax.nn.softmax(rng.normal(size=(2, 4, 4, 4)).astype(np.float32), axis=-1))
+    out_e = rng.normal(size=(2, 4, 4)).astype(np.float32) * 0.4
+    st_e = rng.normal(size=(2, 4, 4, 4)).astype(np.float32) * 0.4
+    args_e = (jnp.asarray(post_e), jnp.asarray(comb_e),
+              jnp.asarray(out_e, jnp.bfloat16), jnp.asarray(st_e, jnp.bfloat16))
+
+    with rime_routes("sm103"):
+        plain = jax.jit(jax.value_and_grad(_mhc_mix_loss, argnums=(0, 1, 2, 3), has_aux=True))(*args_e)
+    for out_spec, st_spec, want_spec in (
+        (P("data", None, None), P("data", None, None, None), P("data", None, None, None)),
+        (P(None, None, "data"), P(), P(None, None, None, "data")),
+    ):
+        with jax.set_mesh(mesh), rime_routes("sm103"):
+            placed_args = (
+                jax.device_put(args_e[0], NamedSharding(mesh, P())),
+                jax.device_put(args_e[1], NamedSharding(mesh, P())),
+                jax.device_put(args_e[2], NamedSharding(mesh, out_spec)),
+                jax.device_put(args_e[3], NamedSharding(mesh, st_spec)),
+            )
+            sharded = jax.jit(jax.value_and_grad(_mhc_mix_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+                *placed_args)
+            (_, y_sh), _ = sharded
+            assert isinstance(y_sh.sharding, NamedSharding) and y_sh.sharding.spec == want_spec, y_sh.sharding
+        for g, p in zip(jax.tree.leaves(sharded), jax.tree.leaves(plain), strict=True):
+            ga, pa = np.asarray(g, np.float64), np.asarray(p, np.float64)
+            assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
+                             pa.reshape(-1, pa.shape[-1] if pa.ndim else 1),
+                             f"mhc_stream_mix explicit {want_spec}", scaled=1e-5)
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_mhc_stream_mix_compiles_fused_with_squares_and_holds_explicit_and_float64_truth():
+    """`hyper_connections.mix_streams` lowers to native `rime.mhc_stream_mix` (`kind='mhc_residual_mix'`)
+    forward and backward on `sm103`, activates Stage 5 `emit_squares` fusion with a following `stream_mixes`
+    call with zero register spills, matches float64 truth in forward and backward, and preserves Explicit
+    placements including `H == D` when only `output` carries a feature split."""
+    from kernel_compile import lowered_for
+    from reference_error import dot_precisions
+
+    from dew.nn.hyper_connections import mix_streams, stream_mixes
+    from dew.nn.kernels import assembled, refusals
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import declined_launches, hlo_module
+
+    b, s, hc, width = 2, 1024, 4, 2048
+    specs = (
+        jax.ShapeDtypeStruct((b, s, hc), jnp.float32),
+        jax.ShapeDtypeStruct((b, s, hc, hc), jnp.float32),
+        jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, hc, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((24, hc * width), jnp.float32),
+    )
+
+    def chain_loss(post, comb, output, streams, fn):
+        mixed = mix_streams(post, comb, output, streams)
+        mixes = stream_mixes(mixed, fn, 1e-6)
+        return jnp.sum(jnp.sin(mixed.astype(jnp.float32))) + jnp.sum(mixes)
+
+    with generation.assumed("sm103"), generation.routes() as taken, refusals.scope():
+        lowered = lowered_for(jax.value_and_grad(chain_loss, argnums=(0, 1, 2, 3, 4)), specs, "sm103")
+        compiled = lowered.compile()
+        bins = assembled.binaries(compiled)
+        fp32 = [p for p, dtype, _ in dot_precisions(
+            jax.value_and_grad(chain_loss, argnums=(0, 1, 2, 3)), *specs[:4], specs[4])
+            if dtype == jnp.float32]
+    assert not declined_launches(compiled), declined_launches(compiled)
+    assert any(r.choice is generation.Choice.STREAM_MIX and r.kernel == "rime" for r in taken), taken
+    assert not any(r.choice is generation.Choice.MEMORY_BLEND for r in taken), taken
+    calls = [(call.kind, call.name) for call in kernel_calls(lowered, unrun=True)]
+    assert calls.count(("rime", "mhc_stream_mix")) == 2, calls
+    rime_bins = [bin_info for bin_info in bins if bin_info.kind == "rime"]
+    names = [bin_info.kernel for bin_info in rime_bins]
+    assert any("_mhcmix_fwd_" in name for name in names), names
+    assert any("_mhcmix_bwd_" in name for name in names), names
+    assert all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in rime_bins), rime_bins
+    # Verify Stage 5 `try_fuse_mhc_stream_mix_squares` fused `stream_mixes`'s per-row sum-of-squares into
+    # the forward `rime.mhc_stream_mix` launch (2-tuple output: `(bf16[R, H*D], f32[R])`).
+    walked = hlo.walk(hlo_module(compiled))
+    fused_squares = [
+        tuple(tuple(s.dimensions) for s in op.proto.shape.tuple_shapes)
+        for op in hlo.instructions(walked)
+        if op.opcode == "custom-call" and op.custom_call_target == "__rime$kernel"
+        and len(op.proto.shape.tuple_shapes) == 2
+        and tuple(op.proto.shape.tuple_shapes[0].dimensions) == (b * s, hc * width)
+        and tuple(op.proto.shape.tuple_shapes[1].dimensions) == (b * s,)
+    ]
+    assert fused_squares, [
+        (op.name, tuple(tuple(s.dimensions) for s in (op.proto.shape.tuple_shapes or (op.proto.shape,))))
+        for op in hlo.instructions(walked)
+        if op.opcode == "custom-call" and op.custom_call_target == "__rime$kernel"
+    ]
+    assert fp32 and all(p != (jax.lax.Precision.HIGHEST,) * 2 for p in fp32), fp32
+
+    # Check 1 (`assert_as_exact`) against portable XLA from float64 truth at aligned (`64`) and unaligned
+    # (`31`) widths, plus mixed-dtype promotion (`bf16` streams + `fp32` output -> `fp32`).
+    rng = np.random.default_rng(20922)
+
+    def mix_arm(kernel: str):
+        def run(post, comb, output, streams):
+            with rime_routes("sm103"), generation.chosen(stream_mix=kernel):
+                return mix_streams(post, comb, output, streams)
+        return jax.jit(with_gradients(run))
+
+    for d in (64, 31):
+        def draw(seed, width_d=d):
+            r = np.random.default_rng(seed)
+            post_np = r.uniform(0.1, 1.9, size=(2, 7, 4)).astype(np.float32)
+            comb_np = np.asarray(jax.nn.softmax(r.normal(size=(2, 7, 4, 4)).astype(np.float32), axis=-1))
+            out_np = r.normal(size=(2, 7, width_d)).astype(np.float32) * 0.4
+            st_np = r.normal(size=(2, 7, 4, width_d)).astype(np.float32) * 0.4
+            cot_np = r.normal(size=(2, 7, 4, width_d)).astype(np.float32) * 0.4
+            return (jnp.asarray(post_np), jnp.asarray(comb_np), jnp.asarray(out_np, jnp.bfloat16),
+                    jnp.asarray(st_np, jnp.bfloat16), jnp.asarray(cot_np, jnp.bfloat16))
+
+        assert_as_exact(mix_arm("rime"), mix_arm("xla"), draw, f"mhc_stream_mix d={d}", seeds=32)
+
+    # Forcing `memory_blend="rime"` leaves mixed-dtype mHC promotion alone; forcing `stream_mix="rime"`
+    # refuses the narrowing combination explicitly (`KernelRefused`).
+    from dew.nn.kernels.selection import KernelRefused
+
+    mixed_args = (jnp.ones((2, 4, 4), jnp.float32),
+                  jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), (2, 4, 4, 4)),
+                  jnp.ones((2, 4, 16), jnp.float32), jnp.ones((2, 4, 4, 16), jnp.bfloat16))
+    with rime_routes("sm103"), generation.chosen(memory_blend="rime"):
+        mixed_f32 = mix_streams(*mixed_args)
+    assert mixed_f32.dtype == jnp.float32, mixed_f32.dtype
+    with pytest.raises(KernelRefused), rime_routes("sm103"), generation.chosen(stream_mix="rime"):
+        mix_streams(*mixed_args)
+    _check_mhc_stream_mix_explicit(rng)
+
+
 def _ref_weighted_norm(inp, scale, e, *, epilogue=None, g_in=None):
     xf = inp.astype(jnp.float32)
     inv = jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + e)

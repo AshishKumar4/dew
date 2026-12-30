@@ -1031,3 +1031,134 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
     target_spec = jax.sharding.PartitionSpec(stream_axis, *joint_parts, reduced=specs[0].reduced)
     return blended if target_spec == specs[0] else jax.sharding.reshard(
         blended, jax.sharding.NamedSharding(mesh, target_spec))
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamMixCase:
+    """An mHC residual stream write as its selector reads it (`STREAM_MIX`): the `dtypes` it reads, whether
+    its operands fit the launch without narrowing `output`'s promotion (`shape_fits`), whether their mesh
+    placement fits (`placed`), its stream count (`size`), and its planned launches (`launch`)."""
+
+    dtypes: tuple[np.dtype, ...]
+    shape_fits: bool
+    placed: bool
+    size: int = 0
+    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
+
+
+STREAM_MIX_SUPPORTS: tuple[Requirement[StreamMixCase], ...] = (
+    *_dtype_requirements('the stream mix', StreamMixCase),
+    Requirement('shape', lambda case: case.shape_fits,
+                "the stream mix takes nonempty streams [..., H, D], comb [..., H, H], post [..., H] and "
+                "output [..., D] whose result dtype matches streams", row=INHERENT),
+    Requirement('placement', lambda case: case.placed,
+                "a mesh splits the stream mix's operands by automatic axes the caller does not name",
+                row=INHERENT),
+)
+
+RIME_STREAM_MIX = _rime_rows.rime_kernel(STREAM_MIX_SUPPORTS, _rime_rows.launch_declined, "stream mix")
+STREAM_MIX: Op[StreamMixCase] = Op(
+    Choice.STREAM_MIX, (RIME_STREAM_MIX, Kernel('xla', (), generic=True, portable=True)),
+    lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
+"""The mHC residual stream write selector: Rime's launch (`rime.mhc_stream_mix`, `kind='mhc_residual_mix'`)
+on a GPU, else XLA's arithmetic."""
+
+
+def _stream_mix_launches(streams, comb, post, output):
+    """An mHC residual stream mix's launches as its dispatch makes them (`mhc_stream_mix`), forward then
+    reverse."""
+    size, width = streams.shape[-2], streams.shape[-1]
+    out = _rime_rows.rime_mhc_stream_mix_fwd(streams, comb, post, output)
+    flat_mix = jnp.swapaxes(comb, -1, -2).reshape(-1, size * size)
+    return _rime_rows.rime_mhc_stream_mix_bwd(
+        flat_mix, post.reshape(-1, size), out.reshape(-1, size, width), size, streams.dtype, output.dtype)
+
+
+def _stream_mix_output_peer(output):
+    """Abstract `[..., 1, D]` Explicit-sharding peer for `output` `[..., D]` beside `streams` `[..., H, D]`
+    so `_joint_explicit` aligns `output`'s feature axis with `streams`'s feature axis even when `H == D`."""
+    placed = explicit_spec(output)
+    if placed is None:
+        return None
+    parts = spec_partitions(placed.spec, output.ndim)
+    spec = jax.sharding.PartitionSpec(*parts[:-1], None, parts[-1],
+                                      reduced=placed.spec.reduced, unreduced=placed.spec.unreduced)
+    return jax.ShapeDtypeStruct(
+        (*output.shape[:-1], 1, output.shape[-1]), output.dtype,
+        sharding=jax.sharding.NamedSharding(placed.mesh, spec))
+
+
+def stream_mix_kernel(implementation: str, streams, comb, post, output, *, axes=None) -> str:
+    """Resolve mHC residual stream mix (`rime` or `xla`) through `STREAM_MIX`: declines when `output`
+    promotes past `streams`' dtype so mixed-dtype promotion stays portable."""
+    size, rows = (streams.shape[-2], streams.shape[:-2]) if streams.ndim >= 2 else (0, ())
+    promotes_to_streams = jnp.result_type(streams.dtype, output.dtype) == jnp.dtype(streams.dtype)
+    shape_fits = (size > 0 and streams.size > 0 and promotes_to_streams
+                  and comb.shape == (*rows, size, size) and post.shape == (*rows, size)
+                  and output.shape == (*rows, streams.shape[-1]))
+    parted = _parted_axes(axes)
+    out_peer = _stream_mix_output_peer(output) if shape_fits else None
+    case = StreamMixCase(
+        dtypes=tuple(jnp.dtype(each.dtype) for each in (streams, comb, post, output)),
+        shape_fits=shape_fits,
+        placed=rows_placed((streams, comb, post, output),
+                           shard_spec(parted, streams, comb, post, output,
+                                      peers=((comb, 0), (post, 0), (out_peer, 0)))),
+        size=size,
+        launch=(composites.launch(_stream_mix_launches, streams, comb, post, output)
+                if shape_fits else None))
+    return _selected(STREAM_MIX, case, implementation)
+
+
+def mhc_stream_mix(streams, comb, post, output, portable, *, axes=None):
+    """mHC residual stream write (`hyper_connections.mix_streams`), Rime's launches (`rime.mhc_stream_mix`,
+    `kind='mhc_residual_mix'`), reading and writing `streams` `[..., H, D]` in place: accumulates `comb^T @
+    streams + post * output` in fp32 with one final cast to `streams.dtype` (and fp32 intermediate gradients
+    in backward under Liger's contract), qualified against portable arithmetic from float64 truth."""
+    size = streams.shape[-2]
+
+    def forward(streams, comb, post, output):
+        return _rime_rows.rime_mhc_stream_mix_fwd(streams, comb, post, output), ()
+
+    def backward(saved, operands, cotangent):
+        del saved
+        streams, comb, post, output = operands
+        if (cotangent := _cotangent(cotangent)) is None:
+            return tuple(jnp.zeros_like(each) for each in operands)
+        width = output.shape[-1]
+        flat_streams = streams.reshape(-1, size, width)
+        flat_mix = jnp.swapaxes(comb, -1, -2).reshape(-1, size * size)
+        flat_post = post.reshape(-1, size)
+        flat_output = output.reshape(-1, width)
+        flat_cot = cotangent.reshape(-1, size, width)
+        dstreams, doutput = _rime_rows.rime_mhc_stream_mix_bwd(
+            flat_mix, flat_post, flat_cot, size, streams.dtype, output.dtype)
+        precision = exact_float32(None)
+        wide = functools.partial(jnp.einsum, precision=precision, preferred_element_type=jnp.float32)
+        if declares_fp32_products(precision):
+            flat_cot = flat_cot.astype(jnp.float32)
+            flat_streams = flat_streams.astype(jnp.float32)
+            flat_output = flat_output.astype(jnp.float32)
+        dcomb = wide('rjd,rkd->rjk', flat_streams, flat_cot).astype(comb.dtype)
+        dpost = wide('rd,rkd->rk', flat_output, flat_cot).astype(post.dtype)
+        return (dstreams.reshape(streams.shape), dcomb.reshape(comb.shape), dpost.reshape(post.shape),
+                doutput.reshape(output.shape))
+
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
+                 _realized(forward, _typed(backward)))
+    with typed_mesh(mesh_anchor(streams, comb, post, output)):
+        if not split_axes(streams, comb, post, output):
+            return local(streams, comb, post, output)
+        parted = _parted_axes(axes)
+        out_peer = _stream_mix_output_peer(output)
+        first, entries, placed = whole_rows(streams, parted, 2, comb, post, output,
+                                            peers=((comb, 0), (post, 0), (out_peer, 0)))
+        reduced = reduced_by(streams, comb, post, output)
+        in_spec = jax.sharding.PartitionSpec(*entries, None, None, reduced=reduced)
+        mixed = on_shards(local, in_spec, (first, comb, post, output), out_specs=in_spec)
+        if placed is None:
+            return mixed
+        given = spec_partitions(placed.spec, first.ndim)
+        target = jax.sharding.NamedSharding(
+            placed.mesh, jax.sharding.PartitionSpec(*given, reduced=reduced))
+        return jax.sharding.reshard(mixed, target)

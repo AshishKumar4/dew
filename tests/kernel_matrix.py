@@ -82,6 +82,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "memory_blend": {
         "generation": ("sm90", "sm80"),
+        "op": ("memory_blend", "stream_mix"),
         "dtype": ("bfloat16", "float32"),
         "width": ("64", "2048"),
     },

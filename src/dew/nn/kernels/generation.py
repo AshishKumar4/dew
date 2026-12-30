@@ -213,6 +213,9 @@ class Choice(enum.StrEnum):
     alternating sums (`dew.nn.kernels.norm_swiglu.softmax_sinkhorn`)."""
     SPARSE_ATTENTION = 'sparse_attention'
     SSD = 'ssd'
+    STREAM_MIX = 'stream_mix'
+    """An mHC residual stream write (`dew.nn.hyper_connections.mix_streams`) via `rime.mhc_stream_mix`
+    (`dew.nn.kernels.norm_swiglu.mhc_stream_mix`)."""
     SWIGLU = 'swiglu'
     TOP_K = 'top_k'
     WKV4 = 'wkv4'

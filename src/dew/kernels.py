@@ -76,6 +76,7 @@ class Kernels:
     sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     ssd: Literal['pallas', 'rime', 'tpu', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    stream_mix: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     swiglu: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     top_k: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
