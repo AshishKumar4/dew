@@ -609,22 +609,23 @@ def test_an_interrupt_while_a_publication_waits_for_anothers_lock_ends_it_unpubl
     there, ends at once, publishing nothing, its staging and its lock's descriptor given back, while the other
     still holds the lock (the review of row 20874's head: the wait held interrupts, so Ctrl-C waited for the
     other's release, and the publication went on)."""
-    import platform
-
     destination = tmp_path / "release"
     other = os.open(_lock_path(destination), os.O_CREAT | os.O_WRONLY, 0o666)
     locked(other)
     opened = set(os.listdir("/proc/self/fd"))
-    waiting = Path(f"/proc/self/task/{threading.get_native_id()}/syscall")
-    flock = {"x86_64": 73, "aarch64": 32}[platform.machine()]
     give_up, released = threading.Event(), threading.Event()
 
     def interrupt() -> None:
-        # Sent once the main thread waits in the lock's `flock`, as Linux states the call it is blocked in.
-        while not give_up.wait(0.01):
-            if waiting.read_text().split()[0] == str(flock):
-                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        # Sent once the main thread waits in the lock's `flock`: at one instruction of `locked`, look after
+        # look. (Linux states the call a thread is blocked in, under /proc, and gVisor does not.)
+        main, before = threading.main_thread().ident, None
+        while not give_up.wait(0.05):
+            frame = sys._current_frames()[main]
+            at = (frame.f_code, frame.f_lasti)
+            if at == before and frame.f_code is locked.__code__:
+                signal.pthread_kill(main, signal.SIGINT)
                 return
+            before = at
 
     def release() -> None:
         # Bounds a failure alone: a publication the interrupt does not end publishes once it is let go.
