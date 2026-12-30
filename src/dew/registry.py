@@ -1510,9 +1510,10 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
             return value
         return _rebuilt(declared, configured(value), dtypes=dtypes, name=name)
     dtype = dtypes and name == "dtype"
-    if not dtype and isinstance(value, str | int | float) and not isinstance(value, bool | Enum):
-        # A scalar is kept as given but where its parameter reads it as another member, as a field's own
-        # annotation reads it (`_rebuilt`): an enum's member by its value, a duration by its text (row 21204).
+    if not dtype and isinstance(value, str | int | float) and not isinstance(value, Enum):
+        # A scalar, a flag among them, is kept as given but where its parameter reads it as another member, as
+        # a field's own annotation reads it (`_rebuilt`): an enum's member by its value, a flag's a boolean
+        # enum's (row 21220), a duration by its text (row 21204).
         return _spelled(parameters(member)[0], name, value, dtypes=dtypes)
     if not (isinstance(value, (Mapping, list)) or dtype):
         return value
@@ -1524,11 +1525,11 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
 def _spelled(named: Mapping[str, tuple], name: str, value: str | int | float, *, dtypes: bool) -> Configured:
     """The scalar `value` of parameter `name` of `named` (`parameters`) as it reads, read against its
     annotation (`_rebuilt`) where that reads a scalar a record holds as a member other than the text or
-    number it is: an enum's member, by its value, or a duration, by its text (`_records.recorded_duration`),
-    declared alone, optional or beside data (`_sole_valued`: `Mapping[str, JSON] | Mode` reads `"fast"` as
-    `Mode.FAST`). Any other is the argument as written: a scalar's own parameter, one undeclared,
-    `str | Mode`, which either spells, or one whose annotation names what its module does not import at
-    runtime."""
+    number it is: an enum's member, by its value (`True` a boolean enum's), or a duration, by its text
+    (`_records.recorded_duration`), declared alone, optional or beside data (`_sole_valued`:
+    `Mapping[str, JSON] | Mode` reads `"fast"` as `Mode.FAST`). Any other is the argument as written: a
+    scalar's own parameter (`bool`'s `True`), one undeclared, `str | Mode` or `bool | Switch`, which either
+    spells, or one whose annotation names what its module does not import at runtime."""
     if name not in named:
         return value
     try:

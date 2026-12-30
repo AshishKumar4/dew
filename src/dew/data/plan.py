@@ -1091,11 +1091,18 @@ WINDOWS = "pass-remainder"
 (`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder. Taken only
 where the window does not divide the order, which Grain's window shuffle draws alike."""
 
-LOWERED = ("windows", "completion")
+PASSES = "after-shuffle"
+"""How a training read cut per share repeats an order that repeats nowhere where it begins with a whole
+shuffle (`dew.data.analysis._Lowering.passes_at`): past that shuffle, each pass drawing each of the share's
+rows once in an order of its own. A Dew before it repeated the share under the shuffle, which drew its rows
+with replacement. Taken only where such a shuffle stands."""
+
+LOWERED = ("windows", "completion", "passes")
 """The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
-shuffle by index windows each pass (`WINDOWS`), and how a reorder holds the counts of its examples where it
-holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A reader names them in the
-positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
+shuffle by index windows each pass (`WINDOWS`), how a reorder holds the counts of its examples where it
+holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`), and where a read cut per share
+repeats past its whole shuffle (`PASSES`). A reader names them in the positions it saves and compares them as
+it restores one (`lowered_alike`), on the read it makes there."""
 
 
 def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:

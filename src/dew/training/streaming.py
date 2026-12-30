@@ -202,7 +202,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     mesh, abstract = trainer.device_mesh, start.abstract
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
     # parameters again (`StepCompiler._compile_host`).
-    split = trainer._shape.split or 1
+    split = trainer._shape.windowed or 1
     whole_batch, batch = batch, microbatch_shapes(batch, split)
     # Pricing needs only the CPU topology. Admission runs when placing the state.
     companion = companion_mesh(mesh)

@@ -4,12 +4,24 @@ they write, the save's failure an `OSError` of no space or a store's error that 
 
 from __future__ import annotations
 
+import contextlib
 import errno
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Iterator
 from pathlib import Path
+
+import orbax.checkpoint as ocp
+from etils import epath
 
 from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, Room
+
+
+def uncommitted(path: Path) -> Path:
+    """Where Orbax writes `path`, a step or a frozen collection, until it commits: a temporary name beside it,
+    or on a store that renames nothing its own."""
+    with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as checkpointer:
+        return Path(checkpointer.get_temporary_path(epath.Path(path)).get())
 
 
 def steps_in(directory: str) -> int:
@@ -101,12 +113,44 @@ class Landing(Checkpoints):
         return manager
 
 
+class LocalFull(Checkpoints):
+    """Checkpoints whose local copy of step `full` finds its host's disk full as it lands, once: the write its
+    manager began ends with no step committed and its wait raises no space. `held_beside` holds, for each
+    local step, the committed steps on the disk as it was written."""
+
+    def __init__(self, directory: str, full: int, **options):
+        super().__init__(directory, **options)
+        self.full, self._patched, self.held_beside = full, None, {}
+
+    def _open_local(self):
+        manager = super()._open_local()
+        if manager is not self._patched:
+            save, waited, filled = manager.save, manager.wait_until_finished, []
+
+            def written(step, *args, **kwargs):
+                self.held_beside[step] = sorted(manager.all_steps())
+                if step == self.full:
+                    self.full = -1
+                    filled.append(step)
+                    return True
+                return save(step, *args, **kwargs)
+
+            def wait_until_finished() -> None:
+                waited()
+                if filled:
+                    raise nospace(filled.pop())
+
+            manager.save, manager.wait_until_finished, self._patched = written, wait_until_finished, manager
+        return manager
+
+
 class Quoted(Checkpoints):
     """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`, `size` the bytes the save
     still writes, `Checkpoints._writing`) where it would refuse a write, at the save's storage boundary
     (`Checkpoints._storage`): the step's arrays as they are handed to Orbax (`at="payload"`, `_submit`), past
     the frozen collections it stores anew, or the first frozen collection it stores anew (`at="frozen"`,
-    `_store`). Each refusal raises `failure(step)` and keeps its step in `refused`, in order."""
+    `_store`), part of it written where Orbax writes it until it commits (`uncommitted`). Each refusal raises
+    `failure(step)` and keeps its step in `refused`, in order."""
 
     def __init__(self, directory: str, refuses: Callable[[int, int], bool],
                  failure: Callable[[int], BaseException], *, at: str = "payload", **options):
@@ -119,15 +163,46 @@ class Quoted(Checkpoints):
         self._saving = step
         super().save(step, state, *args, **kwargs)
 
-    def _refused(self, at: str) -> None:
-        if self.at == at and self.refuses(self._saving, self._writing):
+    def _store(self, path, value, held_apart):
+        if self.at == "frozen" and self.refuses(self._saving, self._writing):
+            partial = uncommitted(path)
+            partial.mkdir(parents=True, exist_ok=True)
+            (partial / "d").write_bytes(b"cut short")
             self.refused.append(self._saving)
             raise self.failure(self._saving)
-
-    def _store(self, path, value, held_apart):
-        self._refused("frozen")
         super()._store(path, value, held_apart)
 
     def _submit(self, persistent, step, payloads, scores, custom, held_apart):
-        self._refused("payload")
+        if self.at == "payload" and self.refuses(self._saving, self._writing):
+            self.refused.append(self._saving)
+            raise self.failure(self._saving)
         super()._submit(persistent, step, payloads, scores, custom, held_apart)
+
+
+@contextlib.contextmanager
+def local_commits(root: str, meets: dict[int, Callable[[], None]]) -> Iterator[None]:
+    """A process's local save under `root` of each step in `meets` calls what it names there with its arrays
+    written and its commit not: a disk that has no room left for the step raises, a kill ends the process."""
+    finalize = ocp.PyTreeCheckpointHandler.finalize
+
+    def met(self: ocp.PyTreeCheckpointHandler, directory: epath.Path) -> None:
+        for step, meet in meets.items():
+            if str(directory).startswith(f"{root}/{step}."):
+                meet()
+        finalize(self, directory)
+
+    ocp.PyTreeCheckpointHandler.finalize = met
+    try:
+        yield
+    finally:
+        ocp.PyTreeCheckpointHandler.finalize = finalize
+
+
+def relabelled(step: Path, *, save: str, later: int = 0) -> None:
+    """The local step at `step` as another save's, `save` its id, `later` places past its own among the
+    pool's local saves."""
+    header = step / "_CHECKPOINT_METADATA"
+    written = json.loads(header.read_text())
+    custom = written["custom_metadata"]
+    custom.update(save=save, order=custom.get("order", 0) + later)
+    header.write_text(json.dumps(written))

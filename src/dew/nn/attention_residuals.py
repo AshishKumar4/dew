@@ -1234,7 +1234,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     batch_rows = _batch_rows(at, leaf)
     gpu_packed = mixed_sources.launches(values)
     use_shifted = not xla_epilogue and (
-        (batch_rows is not None and tables.bias is not None and (batch_rows > 1 or not gpu_packed))
+        (batch_rows is not None and tables.bias is not None and not gpu_packed)
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
     return adapted_read.adapted_shift_bound(

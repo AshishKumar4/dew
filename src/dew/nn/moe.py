@@ -92,6 +92,7 @@ from .expert_parameters import (
 from .expert_routes import (
     EXPERT_DISPATCHES,
     Gathered,
+    RowPlacement,
     Variants,
     _combined_routes,
     _combined_with,
@@ -109,6 +110,8 @@ from .expert_routes import (
     expert_order,
     expert_sizes,
     gathered,
+    input_operands,
+    row_placement,
     slot_tokens,
     with_row_axes,
 )
@@ -1104,10 +1107,12 @@ def _gated_on_shares(
         limit: float | None, scatter: jax.Array | Combined | None, *,
         adapted: Adapters | None, partial: tuple[str, ...]) -> jax.Array:
     """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors
-    and propagating only input-varying manual axes (`checked` outer axes plus `hidden_axes`, never
-    output-column `width_axes`) into `with_row_axes`."""
+    and propagating only input-varying manual axes (`checked` outer input axes plus `hidden_axes`, never
+    output-column `width_axes` or landing metadata) into `with_row_axes`."""
     hidden_axes, width_axes = shares[-1].depth, shares[-1].width
-    checked_axes = tuple(sorted(varying(x, gate, up))) if checked() else ()
+    outer = frozenset(jax.sharding.get_abstract_mesh().manual_axes)
+    checked_axes = (tuple(sorted(varying(*input_operands(x), gate, up, group_sizes) & outer))
+                    if (outer and checked()) else ())
     if adapted is not None:
         assert adapted.updates[2] is not None
         down_u = adapted.updates[2]
@@ -1145,10 +1150,11 @@ def adapted_rows(adapted: Adapters | None, index: int, rows, product: Callable[.
     one wide token sum with `initial` added once before one final round to the compute dtype (row 19312)."""
     if adapted is None or not adapted.adapts(index):
         return product(scatter)
-    if isinstance(scatter, Combined):
-        held = _wide_combine(scatter, adapted.dtype)
-        return _computed(adapted.added(index, rows, product(held), held, partial=partial), adapted.dtype)
-    return adapted.added(index, rows, product(scatter), scatter, partial=partial)
+    with with_row_axes(partial):
+        if isinstance(scatter, Combined):
+            held = _wide_combine(scatter, adapted.dtype)
+            return _computed(adapted.added(index, rows, product(held), held, partial=partial), adapted.dtype)
+        return adapted.added(index, rows, product(scatter), scatter, partial=partial)
 
 
 def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
@@ -1506,11 +1512,12 @@ def expert_dispatch[Parameters](
                                   output_dtype=output_dtype, combined=combined, initial=initial)
         # The slots and their counts where given, as one argument the dispatch's rule holds undifferentiated.
         routing = indices if sizes is None else (indices, sizes)
+        outer_rows = _outer_row_placement(x, jax.sharding.get_abstract_mesh())
         run = functools.partial(
             _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts, variants=each,
             axes=axes, dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
             capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
-            wire_dtype=wire_dtype)
+            wire_dtype=wire_dtype, outer_rows=outer_rows)
         if pipeline_stages() > 1:
             # A pipeline's stages trace the dispatch inside their own manual
             # axes, which a jvp rule traced outside them cannot hold.
@@ -1645,25 +1652,39 @@ def expert_bank(axes: LogicalAxes | None) -> bool:
     return axes is not None and len(axes) == 3 and axes[0] == 'exp'
 
 
+def _outer_row_placement(x: jax.Array, mesh: jax.sharding.AbstractMesh) -> RowPlacement:
+    """Outer manual-axis placement for an expert dispatch: exact from `sharding.varying` when checked,
+    otherwise inheriting any already-classified placement without guessing on unchecked external axes."""
+    outer = frozenset(mesh.manual_axes)
+    if not outer:
+        return RowPlacement()
+    if checked():
+        outer_var = varying(*input_operands(x)) & outer
+        return RowPlacement(tuple(sorted(outer_var)), tuple(sorted(outer - outer_var)))
+    return row_placement()
+
+
 def _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes, *,
-                    groups: int, gathered_project, combined: bool, dropped: bool, mesh) -> Projected:
-    placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
-    if placed is not None:
-        lead = (*placed.spec.partitions, *(None,) * x.ndim)[:x.ndim - 1]
-        out_spec = P(*lead, None) if combined else P(*lead, None, None)
+                    groups: int, gathered_project, combined: bool, dropped: bool, mesh,
+                    outer_rows: RowPlacement) -> Projected:
+    with with_row_axes(outer_rows.varying, replicated=outer_rows.replicated):
+        placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
+        if placed is not None:
+            lead = (*placed.spec.partitions, *(None,) * x.ndim)[:x.ndim - 1]
+            out_spec = P(*lead, None) if combined else P(*lead, None, None)
 
-        def init_local(rows_in, routed_indices, params_in, weights_in, initial_in, sizes_in):
-            return _sorted_locally(
-                project, rows_in, routed_indices, params_in, weights_in, num_experts=groups,
-                gathered_project=gathered_project, sizes=sizes_in, combined=combined,
-                dropped=dropped, initial=initial_in)
+            def init_local(rows_in, routed_indices, params_in, weights_in, initial_in, sizes_in):
+                return _sorted_locally(
+                    project, rows_in, routed_indices, params_in, weights_in, num_experts=groups,
+                    gathered_project=gathered_project, sizes=sizes_in, combined=combined,
+                    dropped=dropped, initial=initial_in)
 
-        return jax.sharding.auto_axes(
-            axes=mesh.explicit_axes, out_sharding=(out_spec, P()),
-        )(init_local)(x, indices, parameters, input_weights, initial, sizes)
-    return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=groups,
-                           gathered_project=gathered_project, sizes=sizes, combined=combined,
-                           dropped=dropped, initial=initial)
+            return jax.sharding.auto_axes(
+                axes=mesh.explicit_axes, out_sharding=(out_spec, P()),
+            )(init_local)(x, indices, parameters, input_weights, initial, sizes)
+        return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=groups,
+                               gathered_project=gathered_project, sizes=sizes, combined=combined,
+                               dropped=dropped, initial=initial)
 
 
 def _dispatched[Parameters](
@@ -1674,7 +1695,8 @@ def _dispatched[Parameters](
         num_experts: int, variants: int, axes: tuple[str, ...], dispatch: str, output_dtype: Dtype,
         initializing: bool, capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        combined: bool = False, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
+        combined: bool = False, wire: str | None = None, wire_dtype: Dtype | None = None,
+        outer_rows: RowPlacement | None = None) -> Projected:
     """Dispatch the checked routes, their counts where supplied, and the selected local or exchange map, the
     routes each a group's: an expert's, or one of its `variants`' (`expert_dispatch`); an exchange over the
     `axes` the experts split over (`expert_axes`), each device's experts the run its linear index over them
@@ -1682,13 +1704,15 @@ def _dispatched[Parameters](
     indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
     groups = num_experts * variants
     mesh = jax.sharding.get_abstract_mesh()
+    if outer_rows is None:
+        outer_rows = _outer_row_placement(x, mesh)
     shards = math.prod(mesh.shape[axis] for axis in axes)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)
     if not exchanging and (initializing or mesh.empty or all_manual):
         return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
                                groups=groups, gathered_project=gathered_project, combined=combined,
-                               dropped=capacity is not None, mesh=mesh)
+                               dropped=capacity is not None, mesh=mesh, outer_rows=outer_rows)
     positions = ('activation_batch', 'activation_length')[:x.ndim - 1]
     held_rows = exchanged_rows((x, indices, input_weights, initial), positions,
                                axes if exchanging else None, groups)
@@ -1701,7 +1725,7 @@ def _dispatched[Parameters](
     if not split and mesh.size > 1:
         return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
                                groups=groups, gathered_project=gathered_project, combined=combined,
-                               dropped=capacity is not None, mesh=mesh)
+                               dropped=capacity is not None, mesh=mesh, outer_rows=outer_rows)
     manual = held_manual(split)  # The one set the parameters' specs, operands' placement and map read.
     # Where every axis the map holds is Explicit, a parameter's spec is its type's (`_parameter_specs`).
     explicit = manual <= set(mesh.explicit_axes)
@@ -1734,8 +1758,10 @@ def _dispatched[Parameters](
 
     # The axes splitting the routed rows, a pipeline's stage none of them (its stages run other layers).
     rows_axes = tuple(sorted(split - {STAGE_AXIS}))
-    outer_checked = tuple(sorted(varying(x))) if checked() else ()
-    dispatch_row_axes = (*outer_checked, *sorted(split | (set(axes) if exchanging else set())))
+    map_var = frozenset(split) | (frozenset(axes) if exchanging else frozenset())
+    map_rep = frozenset(manual) - map_var
+    dispatch_var = (*outer_rows.varying, *sorted(map_var))
+    dispatch_rep = (*outer_rows.replicated, *sorted(map_rep))
 
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
@@ -1743,7 +1769,8 @@ def _dispatched[Parameters](
         # Each product's current scales its own rows' as this device sees them (`expert_dispatch`): no
         # collective inside `project`, whose branches each device takes by its own rows. An adapter's groups
         # read where they lie at this device's index over the exchange's axes (`expert_routes.Groups.first`).
-        with _cache.EXCHANGED(new_value=axes if exchanging else ()), with_row_axes(dispatch_row_axes):
+        with (_cache.EXCHANGED(new_value=axes if exchanging else ()),
+              with_row_axes(dispatch_var, replicated=dispatch_rep)):
             projected, observed = inner(
                 x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
                                                [_read_parameter(*leaf, axes) for leaf in

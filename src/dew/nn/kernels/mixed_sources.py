@@ -306,6 +306,14 @@ def cast_source_bar(source, dv: jax.Array):
     return dv.astype(source.dtype)
 
 
+def knot_mix(weights: jax.Array, table: jax.Array) -> jax.Array:
+    """Mix `table`'s few knot rows (`[knots, D]`) by per-row `weights` (`[rows, knots]`) elementwise so XLA
+    fuses the sum into its consumer instead of launching a tiny-K `[rows, knots] @ [knots, D]` GEMM and
+    materializing a wide `[rows, D]` panel."""
+    return functools.reduce(jnp.add, (weights[:, knot:knot + 1] * table[knot][None, :]
+                                      for knot in range(table.shape[0])))
+
+
 def _adapted_tile_pullback(
     sources: Sequence, w_c: jax.Array, queries: jax.Array, starts: jax.Array,
     cd_c: jax.Array, cr_c: jax.Array, dn_c: jax.Array, sri_c: jax.Array, *,
@@ -314,43 +322,36 @@ def _adapted_tile_pullback(
     """The RMSNorm and factored-query pullback of `_adapted_pulled` over `sources`' rows, every row at once
     or a trip's (`over_row_tiles`) (rows 18759, 18794, 18901)."""
     dn_w = jnp.asarray(dn_c, wide)
-    vals = [wide_source(src, wide) for src in sources]
-    stream_c = _weighed([starts[0, pos] for pos in range(len(sources))], vals)
+    stream_c = _weighed([starts[0, pos] for pos in range(len(sources))],
+                        (wide_source(src, wide) for src in sources))
     d_stream = _stream_pullback(dn_w, stream_c, sri_c)
+    q_mix = w_c @ queries if factored_q else None
+    q_rows = _expanded_rows(per, q_mix) if q_mix is not None else knot_mix(w_c, queries)
     out_sources = []
     st_parts: list[jax.Array] = []
-    if factored_q:
-        q_mix = w_c @ queries
-        q_rows = _expanded_rows(per, q_mix)
-        d_q_mix = jnp.zeros_like(q_mix)
-        for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
-            st_parts.append(jnp.sum(d_stream * v_c))
-            dv = starts[0, pos] * d_stream
-            if pos >= pre:
-                t_idx = pos - pre
-                c_dot = cd_c[:, t_idx]
-                d_q_mix = d_q_mix + jnp.einsum(
-                    "bpd,bp->bd", v_c.reshape(w_c.shape[0], per, width),
-                    c_dot.reshape(w_c.shape[0], per), preferred_element_type=wide)
-                dv = dv + c_dot[:, None] * q_rows + cr_c[:, t_idx:t_idx + 1] * v_c
-            out_sources.append(cast_source_bar(src, dv))
+    q_acc: jax.Array | None = None
+    for pos, src in enumerate(sources):
+        v_c = wide_source(src, wide)
+        st_parts.append(jnp.sum(d_stream * v_c))
+        dv = starts[0, pos] * d_stream
+        if pos >= pre:
+            t_idx = pos - pre
+            c_dot = cd_c[:, t_idx:t_idx + 1]
+            term = c_dot * v_c
+            q_acc = term if q_acc is None else q_acc + term
+            dv = dv + c_dot * q_rows + cr_c[:, t_idx:t_idx + 1] * v_c
+        out_sources.append(cast_source_bar(src, dv))
+    if q_mix is not None:
+        d_q_mix = (jnp.zeros_like(q_mix) if q_acc is None
+                   else jnp.sum(q_acc.reshape(w_c.shape[0], per, width), axis=1))
         q_bar = w_c.T @ d_q_mix
         w_bar = d_q_mix @ queries.T if weighed else None
     else:
-        q_c = jnp.einsum("tr,rd->td", w_c, queries, preferred_element_type=wide)
-        q_bar = jnp.zeros_like(queries)
-        w_bar = jnp.zeros_like(w_c) if weighed else None
-        for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
-            st_parts.append(jnp.sum(d_stream * v_c))
-            dv = starts[0, pos] * d_stream
-            if pos >= pre:
-                t_idx = pos - pre
-                c_dot = cd_c[:, t_idx:t_idx + 1]
-                q_bar = q_bar + jnp.einsum("tr,td->rd", c_dot * w_c, v_c, preferred_element_type=wide)
-                if w_bar is not None:
-                    w_bar = w_bar + c_dot * jnp.einsum("td,rd->tr", v_c, queries, preferred_element_type=wide)
-                dv = dv + c_dot * q_c + cr_c[:, t_idx:t_idx + 1] * v_c
-            out_sources.append(cast_source_bar(src, dv))
+        q_bar = (jnp.zeros_like(queries) if q_acc is None
+                 else jnp.matmul(w_c.T, q_acc, preferred_element_type=wide))
+        w_bar = (None if not weighed else
+                 jnp.zeros_like(w_c) if q_acc is None
+                 else jnp.matmul(q_acc, queries.T, preferred_element_type=wide))
     return tuple(out_sources), q_bar, w_bar, jnp.stack(st_parts)
 
 
@@ -637,6 +638,15 @@ def _expanded(read: _Read, values: jax.Array) -> jax.Array:
     return _expanded_rows(read.per, values)
 
 
+def _weighed_normed(values: Sequence[jax.Array], starts, inverse: jax.Array, wide,
+                    dtype=None) -> jax.Array:
+    """Apply inverse RMS `inverse` through each source's start weight `start * inverse` and sum in `wide`,
+    optionally rounding once to `dtype`: the one canonical evaluation shared by forward `_normalized_stream`
+    and pullback recomputation (`adapted_read._shift_tile_pullback`)."""
+    normed = _weighed([jnp.asarray(start, wide) * inverse for start in starts], values)
+    return normed if dtype is None else normed.astype(dtype)
+
+
 def _normalized_stream(values: Sequence[jax.Array], starts, eps: float, wide, dtype=None
                        ) -> tuple[jax.Array, jax.Array]:
     """The stream `Σ_s ω_s v_s`, its starts `ω_s` in `wide` and each term promoted as its source's dtype
@@ -646,8 +656,7 @@ def _normalized_stream(values: Sequence[jax.Array], starts, eps: float, wide, dt
     (`portable_departure`), rows 17781 and 18792."""
     stream = _weighed([jnp.asarray(start, wide) for start in starts], values)
     inverse = rms_statistics(stream, eps)[1]
-    normed = _weighed([jnp.asarray(start, wide) * inverse for start in starts], values)
-    return (normed if dtype is None else normed.astype(dtype)), inverse[..., 0]
+    return _weighed_normed(values, starts, inverse, wide, dtype=dtype), inverse[..., 0]
 
 
 def _shares_from_scores(scores: jax.Array, *, anchored: bool, valid: jax.Array | None, wide) -> jax.Array:
@@ -727,17 +736,20 @@ def _factored_read(
     w_wide, q_wide = weights.astype(wide), queries.astype(wide)
     inv_sqrt_d = jnp.asarray(width ** -0.5, wide) if scaled else jnp.asarray(1.0, wide)
     pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
+    whole_sources = [_whole(s) for s in sources] if (per > 1 or rows_a <= knots) else None
     rest = sources[pre:]
     if rest:
-        if per > 1 or rows_a <= knots:
+        if whole_sources is not None:
+            rest_whole = whole_sources[pre:]
             q_mix = _knots_mixed(w_wide, q_wide, device_rows)
             dots_list = [
-                jnp.sum(_whole(s).reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
-                for s in rest
+                jnp.sum(v.reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
+                for v in rest_whole
             ]
+            rms_list = [rms_statistics(v, norm_eps)[1][..., 0] for v in rest_whole]
         else:
             dots_list = [_chunked_source_dot(s, q_wide, w_wide, wide) for s in rest]
-        rms_list = [rms_statistics(_whole(s), norm_eps)[1][..., 0] for s in rest]
+            rms_list = [rms_statistics(_whole(s), norm_eps)[1][..., 0] for s in rest]
         dots, rms_inv = jnp.stack(dots_list, axis=-1), jnp.stack(rms_list, axis=-1)
         tail_scores = dots * rms_inv * inv_sqrt_d
         scores = (tail_scores if fixed_scores is None
@@ -754,8 +766,9 @@ def _factored_read(
     shares = _shares_from_scores(scores, anchored=anchored, valid=valid, wide=wide)
     if starts is None:
         return shares, None, dots, rms_inv, None
-    normed, stream_rms_inv = _normalized_stream([_whole(s) for s in sources], starts, norm_eps, wide,
-                                                dtype=dtype)
+    normed, stream_rms_inv = _normalized_stream(
+        whole_sources if whole_sources is not None else [_whole(s) for s in sources],
+        starts, norm_eps, wide, dtype=dtype)
     return shares, normed, dots, rms_inv, stream_rms_inv
 
 
@@ -878,8 +891,10 @@ def _reference(read: _Read, sources, weights, queries, starts, bias, known, vali
 
 def _weighed(weights_row, tiles) -> jax.Array:
     """A row's weights' sum of `tiles`, a tile a weight."""
-    total = weights_row[0] * tiles[0]
-    for weight, tile in zip(weights_row[1:], tiles[1:], strict=True):
+    pairs = zip(weights_row, tiles, strict=True)
+    first_weight, first_tile = next(pairs)
+    total = first_weight * first_tile
+    for weight, tile in pairs:
         total = total + weight * tile
     return total
 
