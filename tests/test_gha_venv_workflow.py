@@ -265,35 +265,41 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
 
 
 @pytest.mark.parametrize(("release", "owner", "claimed", "seconds", "takes"), [
-    ("9", (100, "true", [150]), {1: 151}, {}, None),
-    ("", (100, "true", [150]), {1: 151}, {}, 3),
+    ("9", (100, 1), {1: 151}, {}, None),
+    ("", (100, 1), {1: 151}, {}, 3),
     ("9", None, {1: 151}, {}, 3),
-    ("9", (100, "false", []), {1: 151}, {}, 3),
-    ("9", (100, "true", [190]), {5: 191}, {5: 650, 1: 100, 3: 100}, 1),
-    ("9", (100, "true", [198]), {1: 101}, {1: 650, 3: 100}, None),
-    ("9", (-1800, "true", [150]), {1: 151}, {}, 3),
+    ("9", (100, 0), {1: 151}, {}, 3),
+    ("9", (100, 1), {5: 191}, {5: 650, 1: 100, 3: 100}, 1),
+    ("9", (100, 1), {1: 101}, {1: 650, 3: 100}, None),
+    ("9", (100, 1), {1: 101, 3: 199}, {1: 702, 3: 600, 5: 150}, 5),
+    ("9", (100, 1), {}, {1: 702, 3: 100}, 3),
+    ("9", (100, 2), {1: 151}, {}, 3),
+    ("9", (-1800, 1), {1: 151}, {}, 3),
 ], ids=["waits", "none waits", "its owner ended", "its owner is starting, one of its own taken",
-        "its owner is late", "its owner's turn was at one another took", "its owner's job ends first"])
+        "its owner is late", "its owner's turn was at one another took",
+        "its owner is at its second, the first another's and too long as it picked",
+        "its owner may be at one that nobody else could end now", "its owner's claim on it failed",
+        "its owner's job ends first"])
 def test_a_runner_done_with_its_own_leaves_another_its_bundle_and_a_waiting_release_the_machine(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], release: str,
-        owner: tuple[float, str, list[float]] | None, claimed: dict[int, float], seconds: dict[int, float],
+        owner: tuple[float, int] | None, claimed: dict[int, float], seconds: dict[int, float],
         takes: int | None) -> None:
     """While a job of a JAX release waits for a runner, one that has run its own bundles takes no other's that
-    the runner it was cut for is at work to end in time, by that one's own turns: whoever claimed its
-    bundles, it may still be starting; it takes one that nobody would, and any where no release waits. Runner
-    1's are 1 and 3, of 100 s each where not said; it is 200 s, and the train's time ends at 900."""
+    the runner it was cut for is certain to take and to end in time, by the turns that one has begun: whoever
+    claimed its bundles, it may still be starting, or at the longest of them; it takes one that nobody would,
+    and any where no release waits. Runner 1's are 1 and 3, of 100 s each where not said; it is 200 s, and the
+    train's time ends at 900."""
     shard_task = load("shard_task", "tools/armada")
     bundles = {0: 100, **(seconds or {1: 100, 3: 100})}
     given = {"ends": 900, "runners": 2,
              "shards": [{"id": number, "seconds": took, "tasks": []} for number, took in bundles.items()]}
-    working = {0: (100, "true", [120]), **({1: owner} if owner else {})}
+    working = {0: (100, 2), **({1: owner} if owner else {})}
     laid(tmp_path / "said", {
         "artifacts": "".join(f"{said_at(at)}\t{number}\ttaken-n-{number}\n"
                              for number, at in {0: 121, **claimed}.items()),
         "releases": "7\n", "waiting": release and f"{release}\n",
-        "runners": "".join(f"shards-run ({number})\t{said_at(began)}\t10\t{running}\t"
-                           f"{' '.join(map(said_at, turns))}\n"
-                           for number, (began, running, turns) in working.items())})
+        "runners": "".join(f"shards-run ({number})\t{said_at(began)}\t10\t{begun}\n"
+                           for number, (began, begun) in working.items())})
     laid(tmp_path, {"gh": f"""#!/bin/sh
 cd "{tmp_path / 'said'}"
 case "$*" in

@@ -860,42 +860,36 @@ def moment(said: str) -> float:
 
 TURNS = """.jobs[]|select(.status=="in_progress")
 |[.steps[]|select(.name|endswith("/actions/bundle"))] as $turns
-|[.name,.started_at,($turns|length),($turns|any(.status=="in_progress"))
-,([$turns[]|select(.started_at)|.started_at]|join(" "))]"""
+|[.name,.started_at,($turns|length),([$turns[]|select(.started_at)]|length)]"""
 """Of each runner at work: its name, when its job started, how many turns at a bundle that has (the steps of
-.github/actions/bundle), whether one is under way, and when each that it has come to began."""
+.github/actions/bundle) and how many of them it has begun."""
 
 
 def left_to_owners(given: Mapping[str, Any], runners: int, claims: Mapping[int, float]) -> set[int]:
-    """The bundles that the runner each was cut for is at work to take and to end in time, by the plan's
-    seconds and as far as it has come by its own turns (`TURNS`): one that has begun none is starting, though
-    another took a bundle of its own. What it is at is read off when its turns began, as it `pick`ed by then,
-    and `claims`, when each bundle was first claimed: one claimed before its turn was another's, which costs
-    it that turn and no time. Its turns that are left, the train's time and its job's own (`JOB_MINUTES`)
-    bound the rest."""
+    """The bundles that the runner each was cut for is certain to ask for yet and to end in time, by the
+    plan's seconds: of a runner that has begun a turn (`TURNS`), as one that has begun none may be long in
+    starting. It asks for its own in their order, each once and at a turn of its own, past those that no
+    longer end in time (`pick`): so of its own that still would, it has asked for no more than as many of the
+    first as it has begun turns. No claim says whose it is, so a runner is taken to be at whichever of its own
+    was claimed (`claims`, when each last was) and ends last, and to run every one before that nobody has. The
+    train's time and its job's own (`JOB_MINUTES`) bound the rest."""
     now, ends, job = time.time(), given.get("ends", math.inf), os.environ["GITHUB_JOB"]
     seconds = {bundle["id"]: bundle.get("seconds", 0) for bundle in given["shards"]}
     working = {name: rest for name, *rest in listed("this run's runners", TURNS,
                                                     f"{this_run()}/jobs?per_page=100") or ()}
     left: set[int] = set()
     for owner in range(runners):
-        begun, turns, running, came = working.get(f"{job} ({owner})", ("", "0", "false", ""))
-        starts = [moment(start) for start in came.split()]
-        if not starts:
+        began, turns, begun = working.get(f"{job} ({owner})", ("", "0", "0"))
+        if begun == "0":
             continue
-        own, asked = [each for each in seconds if each % runners == owner], list[int]()
-        for start in starts:
-            asked += [each for each in own if each not in asked and start + seconds[each] <= ends][:1]
-        free, more = now, int(turns) - len(starts)
-        if running == "true" and len(asked) == len(starts) and claims.get(asked[-1], math.inf) >= starts[-1]:
-            free = max(now, starts[-1] + seconds[asked[-1]])
+        own = [each for each in seconds if each % runners == owner][:int(turns)]
+        yet = [each for each in own if now + seconds[each] <= ends][int(begun):]
+        by = min(ends, moment(began) + 60 * float(os.environ["JOB_MINUTES"]))
+        free = max([now, *(claims[each] + seconds[each] for each in own if each in claims)])
         for each in own:
-            if each in asked or not more or free + seconds[each] > ends:
-                continue
-            more -= 1
             if each not in claims:
                 free += seconds[each]
-                if free <= moment(begun) + 60 * float(os.environ["JOB_MINUTES"]):
+                if each in yet and free <= by:
                     left.add(each)
     return left
 
@@ -904,8 +898,8 @@ def pick(runner: int, asked: list[int], taken: Callable[[], Mapping[int, float]]
     """The bundle runner `runner` asks for next, of those it has not `asked` for that end in time if begun
     now, the longest first; None where there is none. First those cut for it, every `runners`th, which
     others ask for only once their own are done: runners that start together ask for different ones, and
-    only one that is to run another's asks GitHub which are `taken`, and when each was: its token answers a
-    repository 1,000 requests an hour. While a JAX release waits for a runner (`release_waits`) it leaves to
+    only one that is to run another's asks GitHub which are `taken`, and when each last was: its token answers
+    a repository 1,000 requests an hour. While a JAX release waits for a runner (`release_waits`) it leaves to
     another what that one is at work to end in time (`left_to_owners`), and its own machine to the release."""
     given = payload()
     left = [bundle["id"] for bundle in given["shards"] if bundle["id"] not in asked
@@ -939,9 +933,8 @@ def main(argv: Sequence[str]) -> None:
             print(*sorted({str(task["python"]) for task in tasks}))
         case ["pick", runner, prefix]:
             asked = json.loads(state.read_text()) if state.is_file() else []
-            # Of two claims on one, the first made is its runner's (`claim`).
             bundle = None if asked is None else pick(int(runner), asked, lambda: {
-                number: moment(made) for made, _, number in reversed(uploaded(prefix) or [])})
+                number: moment(made) for made, _, number in uploaded(prefix) or []})
             state.write_text(json.dumps(None if bundle is None else [*asked, bundle]))
             print(f"bundle={'' if bundle is None else bundle}")
         case ["claim", prefix, number, claim]:
