@@ -308,7 +308,9 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
     gated activation rounded again, and the down rows summed in fp32. Inkling 2's, SiTU's, take the routing
     weight in fp32, round to the rows' dtype and are coded from that (activation.py's `_situ`, line 79:
-    `(((gate * sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's are SwiGLU's, weighed after."""
+    `(((gate * sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's are SwiGLU's, weighed after. An
+    NVFP4 row's values follow its weight, their scale its own largest's, so the weight's derivative is their
+    product; MXFP8's do not, and it passes through their rounding."""
     wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(x.dtype, jnp.float32))
 
     def product(rows, kernels):
@@ -322,12 +324,17 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     rows = jnp.repeat(wide(x), indices.shape[1], axis=0)
     chosen, weight = indices.reshape(-1), wide(weights).reshape(-1, 1)
     gates, ups = product(rows, gate[chosen]), product(rows, up[chosen])
-    gates, ups, landed = wide(gates), wide(ups), jnp.ones_like(weight)
+    gates, ups = wide(gates), wide(ups)
     if form.startswith('fp8'):
         hidden, landed = jax.nn.silu(gates) * ups, weight
     else:
         gated = GATE_CAP * jnp.tanh(gates / GATE_CAP) * jax.nn.sigmoid(gates)
-        hidden = gated * (UP_CAP * jnp.tanh(ups / UP_CAP)) * weight
+        hidden = gated * (UP_CAP * jnp.tanh(ups / UP_CAP))
+        if form == 'mxfp8':
+            hidden, landed = hidden * weight, jnp.ones_like(weight)
+        else:
+            taken = jax.lax.stop_gradient(weight)
+            hidden, landed = hidden * taken, weight / taken
     hidden = hidden.astype(x.dtype)
     out = (wide(product(hidden, down[chosen])) * landed).reshape(*indices.shape, -1)
     return jnp.sum(out, axis=1).astype(x.dtype)
@@ -338,17 +345,19 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     ('fp8_128', 'dense', 'global'), ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
     ('mxfp8', 'launched', 'global'), *(
         pytest.param(form, held, 'exchange', marks=pytest.mark.mesh(devices=2))
-        for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched')))])
+        for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched'))),
+    pytest.param('mxfp8', 'launched', 'tensor', marks=pytest.mark.mesh(devices=2))])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
     stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
     weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
-    rounding, whether the rows stay on their device, under a capacity or none, or are exchanged between two.
+    rounding: the rows on their device, under a capacity or none, exchanged between two, or the hidden
+    features split by a tensor axis into shares of whole blocks, whose down sums are added before they round.
     An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
-    its rows' codes (`coded_launches.CODED`), here as those launches' own meaning, and its input's and routing
-    weights' gradients are its products' over the rows' values, each token's routes summed wide and rounded
-    once."""
-    experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
+    its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
+    routing weights take their gradients either way, each token's routes summed wide and rounded once."""
+    # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
+    experts, width, inner, tokens, chosen = 8, 256, 256, 48, 6
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       activation='swiglu' if form.startswith('fp8') else Situ(GATE_CAP, UP_CAP),
                       dtype=jnp.bfloat16, dispatch='exchange' if routed_by == 'exchange' else 'global',
@@ -368,7 +377,7 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
 
     def pulled(fn):
         def run(x, routed, banks, values, moved):
-            if held != 'launched':
+            if held == 'dense':
                 return fn(x, routed, banks, values)
             out, pull = jax.vjp(lambda x, routed: fn(x, routed, banks, values), x, routed)
             return out, *pull(moved)
@@ -384,12 +393,18 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
         del banks
         return _experts(form, x, routed, indices, *values)
 
-    devices = 2 if routed_by == 'exchange' else 1
-    mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
+    devices = 2 if routed_by in ('exchange', 'tensor') else 1
+    mesh = (MeshSpec(tensor=devices) if routed_by == 'tensor' else MeshSpec(expert=devices)).build(
+        jax.devices()[:devices])
     with (jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(),
           nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
         assert _rows_coded(jax.make_jaxpr(dew)(*draw(0)[:-1])) == (2 if held == 'launched' else 0)
+        if held != 'dense' and routed_by == 'global':
+            # Read through each token's own rows, its routes' cotangents land by no scatter.
+            landed = [each.outvars[0].aval.shape for each in equations(jax.make_jaxpr(pulled(dew))(*draw(0)))
+                      if each.primitive.name == 'scatter-add']
+            assert (tokens, width) not in landed, landed
         assert_as_exact(jax.jit(pulled(dew)), jax.jit(pulled(stated)), draw,
                         f'{form} experts, {held}, {routed_by}', seeds=16)
 

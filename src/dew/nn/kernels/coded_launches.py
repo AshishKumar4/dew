@@ -73,7 +73,7 @@ def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tupl
             Hooks(epilogue=_Weighed(activation) if sides else activation, epilogue_axes=WEIGHED[:len(sides)],
                   out_dtypes=(stored.name,)), sides, stored, shape, lanes=2)
     except hooks.Untranslatable as untranslatable:
-        return str(untranslatable)
+        return f"no element program forms the hidden rows: {untranslatable}"
     assert made is not None, "an epilogue has a program"
     return made
 
@@ -129,9 +129,9 @@ def _halves_scaled(sums: jax.Array, row: jax.Array, first: jax.Array, second: ja
 
 
 def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.Array | None,
-             table: jax.Array | None) -> jax.Array:
+             table: jax.Array | None, stored: str = 'bfloat16') -> jax.Array:
     """Each group's `rows` (`table`'s of them where given) times its matrix of each of `banks`, side by side
-    `[rows, banks * width]`, in bfloat16."""
+    `[rows, banks * width]`, `stored` in bfloat16 or, a sum another adds to, float32."""
     codes, scales, by = _held(rows, banks[0])
     count = codes.shape[0] if table is None else table.shape[0]
     width = banks[0].shape[-1]
@@ -143,53 +143,59 @@ def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.A
             sides.append((jnp.arange(2 * width) >= width).astype(jnp.float32))
             axes, epilogue = (*axes, ('groups',), ('columns',)), _halves_scaled
     program = grouped_matmul.epilogue_program(
-        Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=('bfloat16',)), tuple(sides),
-        jnp.dtype(jnp.bfloat16), (count, len(banks) * width))
+        Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=(stored,)), tuple(sides),
+        jnp.dtype(stored), (count, len(banks) * width))
     made = composites.grouped_gmm(
         codes, _codes(banks[0]), group_offsets(sizes), scales,
         *(as_groups(jnp.asarray(bank.scales)) for bank in banks), *(() if table is None else (table,)),
         *(() if program is None else program.operands(tuple(sides), axes_of=axes)),
         w1=_codes(banks[1]) if len(banks) == 2 else None,
         scale_mode='block_scaled_nvfp4' if by is not None else 'block_scaled_mxfp8',
-        gather_mode='none' if table is None else 'gathered_rows', output_dtype=jnp.dtype(jnp.bfloat16),
+        gather_mode='none' if table is None else 'gathered_rows', output_dtype=jnp.dtype(stored),
         hook=None if program is None else program.text, first=first)
     assert isinstance(made, jax.Array), "a product of one output"
     return made
 
 
 def _served(tokens: jax.Array, routes: Routes | None, weights: jax.Array | None, sizes: jax.Array,
-            first: jax.Array | None, banks: tuple[Bank, Bank, Bank], *, layer: Layer) -> jax.Array:
+            first: jax.Array | None, banks: tuple[Bank, Bank, Bank], *, layer: Layer,
+            summed: Callable[[jax.Array], jax.Array] | None = None) -> jax.Array:
     """The down product's rows of the expert-sorted rows `routes` read of `tokens`, whose hidden rows take
     their `weights` where given: four of Rime's launches, beside which XLA gathers NVFP4's row scales where
-    `routes` read the tokens, as no side of a launch is read through a table."""
+    `routes` read the tokens, as no side of a launch is read through a table. Where a device computes its
+    share of the hidden rows, their down product is float32, which `summed` adds over the devices and
+    rounds."""
     gate, up, down = jax.lax.stop_gradient(banks)
     table = None if routes is None else routes.rows
     pair = _product(_coded(tokens, layer.form), (gate, up), sizes, first, table)
     sides = () if weights is None else layer.hidden.operands((weights,), axes_of=WEIGHED)
     hidden = _coded(pair, layer.form, *sides, prologue=layer.hidden.text, input_parts=2)
-    return _product(hidden, (down,), sizes, first, None)
+    if summed is None:
+        return _product(hidden, (down,), sizes, first, None)
+    return summed(_product(hidden, (down,), sizes, first, None, 'float32'))
 
 
 @dataclasses.dataclass(frozen=True)
 class Case:
     """A layer's launches as their selector reads them: Rime's planner's answer on all of them together, at
-    their operands' shapes, or why no element program forms its hidden rows (`asked`), and whether each
-    operand is whole where it runs."""
+    their operands' shapes, or why no launch states the layer (`asked`), and whether each operand is whole
+    where it runs."""
 
     asked: composites.Launch | str
     whole: bool
 
     def refused(self) -> selection.Refusal | None:
         if isinstance(self.asked, str):
-            return selection.Refusal('program', f"no element program forms the hidden rows: {self.asked}",
-                                     generation.INHERENT)
+            return selection.Refusal('stated', self.asked, generation.INHERENT)
         return rows_dispatch.plan_refused(self.asked.declined, "GEMM")
 
 
 CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
     selection.Kernel[Case]('rime', (
-        selection.Requirement('placement', lambda case: case.whole, "a mesh axis splits the layer's "
-                              "operands, and its launches read whole ones", 'ledger 1306', kind='handoff'),
+        selection.Requirement('placement', lambda case: case.whole, "a mesh axis splits the layer where no "
+                              "device's share codes its rows as the whole does: an NVFP4 row's scale is its "
+                              "whole hidden row's largest, which no launch is given, and MXFP8's shares hold "
+                              "whole blocks of the hidden features alone", 'ledger 1306', kind='handoff'),
         selection.analysed('rime', lambda case: case.refused(), generation.INHERENT, 'handoff')), rime=True),
     selection.Kernel('xla', (), generic=True, portable=True)))
 """An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
@@ -199,7 +205,8 @@ rows' values by its own selector (`coded_experts.coded_experts`)."""
 
 def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
              weights: jax.Array | None, sizes: jax.Array, layer: jax.Array | None, banks: tuple,
-             meaning: Callable[..., jax.Array]) -> Callable[[], jax.Array] | None:
+             meaning: Callable[..., jax.Array], *, summed: Callable[[jax.Array], jax.Array] | None = None
+             ) -> Callable[[], jax.Array] | None:
     """The layer's launches bound to its operands where the selector runs them, None where it hands the layer
     to its products apart: `tokens` in bfloat16 through three packed `banks` of the rows' own `form` (a gate,
     an up and a down, read at a stack's `layer` where given), the gated `activation`'s hidden rows taking
@@ -207,16 +214,18 @@ def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes 
     layer over the rows' values, of the same operands."""
     if (tokens.dtype != jnp.bfloat16
             or not all(isinstance(bank, STORED.get(form, ())) and bank.shape[-3] == sizes.shape[0]
-                       and not (isinstance(bank, formats.NvFp4) and bank.columned) for bank in banks)):
+                       for bank in banks)):
         return None
     rows = tokens.shape[0] if routes is None else routes.rows.shape[0]
     hidden = _hidden_program(activation, weights, (rows, banks[0].shape[-1]))
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * banks[0].shape[1]
     operands = (tokens, routes, weights, sizes, first, banks)
+    if any(isinstance(bank, formats.NvFp4) and bank.columned for bank in banks):
+        hidden = "a bank holds a factor a column, and the launches take one a matrix"
     if isinstance(hidden, str):
         selection.select(CODED, Case(hidden, launched_whole(operands)))
         return None
-    served = functools.partial(_served, layer=Layer(form, hidden))
+    served = functools.partial(_served, layer=Layer(form, hidden), summed=summed)
     if selection.select(CODED, Case(composites.launch(served, *operands),
                                     launched_whole(operands))).kernel != 'rime':
         return None
