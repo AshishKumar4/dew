@@ -308,6 +308,10 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
         raise ValueError(
             f"the mixture's hash_layers {sorted(hashed - set(sparse))} are not "
             "among its sparse layers, which are the ones with experts to route")
+    inputs = None if model.mixture is None else model.mixture.expert_inputs
+    if isinstance(inputs, tuple) and len(inputs) != model.num_layers:
+        raise ValueError(f"the mixture's expert_inputs name {len(inputs)} layers of this model's "
+                         f"{model.num_layers}")
     sharing = model.kv_sharing
     if model.use_double_wide_mlp and not sharing:
         raise ValueError(

@@ -283,11 +283,12 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
         path=projections.kernel_path(decoder.project_out))
     held = _narrowed(decoder)
     copy = None if held is None or decoder.dtype is None else copied(*held, matrix, decoder.dtype)
+    rounds = None if decoder.tie_embeddings else quantizer(decoder, decoder.lm_head)
     return OutputTable(matrix, decoder.tie_embeddings,
                        _scored(decoder.head_bias_value if decoder.head_bias else None, width),
-                       decoder.final_logit_softcap, decoder.precision, compute=decoder.dtype,
-                       input_quantizer=(None if decoder.tie_embeddings
-                                        else quantizer(decoder, decoder.lm_head)),
+                       decoder.final_logit_softcap, decoder.precision,
+                       compute=decoder.dtype if rounds is None else rounds.reads(decoder.dtype),
+                       input_quantizer=rounds,
                        scale=_scored(token_gains(decoder), width), projection=projection,
                        scored=None if width == stored else width, copy=copy,
                        stored=held is not None and is_stored(*held, matrix))

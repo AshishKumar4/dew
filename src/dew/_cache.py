@@ -1327,6 +1327,10 @@ INTERCEPTED = _context(default_value=False)
 """Whether Dew installed a layer interceptor in this trace: adapters, input QDQ and Qwix retain
 their individual projection calls. This is independent of Qwix's arithmetic trace key above."""
 
+INPUT_ROWS = _context(default_value=None)
+"""The format of FP8 rows the Linear being called rounds its input to in its product
+(`dew.nn.coded_rows.rows_dot_general`), None for none (`dew.quantization.InputQuantization`)."""
+
 
 def _tokamax_contexts() -> None:
     """tokamax's own JAX user contexts, its config options' and its autotuning cache overlay's

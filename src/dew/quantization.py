@@ -75,13 +75,15 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
+from dew._cache import INPUT_ROWS, INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew._records import scoped
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
 from dew.nn.dense import (
     QUANTIZATION,
     STORED_COLUMNS,
+    Dense,
+    DenseGeneral,
     _contractions,
     _linear_site,
     dense_entry,
@@ -92,6 +94,7 @@ from dew.nn.derivatives import contracted, straight_through, surrogate, with_tan
 from dew.nn.fake_quant import (
     E2M1_MAX,
     E4M3_MAX,
+    FP8_ROWS,
     fp4_codes,
     fp8_block_cast,
     fp8_blocks_on_host,
@@ -559,15 +562,18 @@ def _qwix(module: str = "qwix") -> ModuleType:
 
 
 
-InputKind = Literal["fp8", "nvfp4"]
-"""A checkpoint input quantizer's format: ModelOpt's static FP8, or NVFP4."""
+InputKind = Literal["fp8", "nvfp4", "fp8_rows"]
+"""A checkpoint input quantizer's format: ModelOpt's static FP8, NVFP4, or FP8 at scales formed of each row as
+the model runs (`InputQuantization.rows`)."""
 
 InputFormat = Literal["compressed-tensors", "modelopt"]
 """Whose NVFP4 local-scale arithmetic a checkpoint's inputs follow."""
 
-INPUT_SCALES: dict[InputKind, str] = {"fp8": "fp8_input_scale", "nvfp4": "nvfp4_input_global_scale"}
+INPUT_SCALES: dict[InputKind, str] = {"fp8": "fp8_input_scale", "nvfp4": "nvfp4_input_global_scale",
+                                      "fp8_rows": "fp8_input_rows"}
 """Each input format's leaf in `QUANTIZATION`: ModelOpt's static FP8
-multiplier (amax/448) or the NVFP4 global scale, one float32 scalar a site."""
+multiplier (amax/448) or the NVFP4 global scale, one float32 scalar a site,
+or the mark of a site whose rows form their own scales, a one nothing reads."""
 
 
 FROZEN_FP8 = ("fp8_forward", "fp8_forward_scale", "fp8_dgrad", "fp8_dgrad_scale")
@@ -1153,6 +1159,8 @@ class InputQuantizer:
     """Whether NVFP4 rounds its local scales to E4M3."""
     format: InputFormat = dataclasses.field(default="compressed-tensors", metadata={"static": True})
     """Whose NVFP4 local-scale arithmetic the input follows."""
+    rows: str = dataclasses.field(default="fp8", metadata={"static": True})
+    """The format `fp8_rows` rounds each row to (`InputQuantization.rows`)."""
 
     @classmethod
     def fp8(cls, scale: float) -> InputQuantizer:
@@ -1171,8 +1179,19 @@ class InputQuantizer:
         scheme = InputQuantization(e4m3_scale, format)
         return cls(jnp.asarray(global_scale, jnp.float32), "nvfp4", scheme.e4m3_scale, scheme.format)
 
+    def reads(self, dtype: jax.typing.DTypeLike | None) -> jax.typing.DTypeLike | None:
+        """The dtype whose product holds the values an input of `dtype` rounds to: its own, or at least fp32
+        for FP8 rows, whose blocks' scales are fp32 numbers."""
+        return at_least_fp32(dtype) if self.kind == "fp8_rows" else dtype
+
     def qdq(self, x: jax.Array) -> jax.Array:
-        """`x` quantized to the format and back, with the straight-through gradient."""
+        """`x` quantized to the format and back, in the dtype that holds its values (`reads`), with the
+        straight-through gradient."""
+        if self.kind == "fp8_rows":
+            from dew.nn.coded_rows import coded_rows
+
+            coded = coded_rows(x, self.rows, at_least_fp32(x.dtype))
+            return coded.values if coded.scales is None else coded.values * coded.scales[..., None]
         return fp8_input_qdq(x, self) if self.kind == "fp8" else nvfp4_input_qdq(x, self)
 
 
@@ -1282,16 +1301,17 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
 @dataclasses.dataclass(frozen=True)
 class InputQuantization:
     """The quantization at a model's Linear sites: a checkpoint's input
-    quantization, which a model loaded from a ModelOpt or compressed-tensors
-    FP8 or NVFP4 checkpoint computes under (`dew.interop.Pretrained`), and a
-    LoRA run's frozen FP8 base (`dew.lora.LoRA.fp8_base`); a run records it.
+    quantization, which a model loaded from an FP8 or NVFP4 checkpoint
+    computes under (`dew.interop.Pretrained`), and a LoRA run's frozen FP8
+    base (`dew.lora.LoRA.fp8_base`); a run records it.
 
-    Each quantized Linear holds its scale, or its frozen FP8 kernel
-    (`FROZEN_FP8`), in its own `QUANTIZATION` variables, so a scanned,
-    staged or packed view of the layers keeps it, and a site without one
-    computes as it is. This record holds what the files declare (NVFP4's
-    local-scale rounding and arithmetic, and which sites take their input
-    in which format) and which frozen sites multiply in FP8, as measured on
+    Each quantized Linear holds its scale, the mark of one that forms its
+    scales of its rows, or its frozen FP8 kernel (`FROZEN_FP8`), in its own
+    `QUANTIZATION` variables, so a scanned, staged or packed view of the
+    layers keeps it, and a site without one computes as it is. This record
+    holds what the files declare (NVFP4's local-scale rounding and
+    arithmetic, the rows' format, and which sites take their input in which
+    format) and which frozen sites multiply in FP8, as measured on
     `measured_on`. It is not a `Quantization`: nothing trains quantized, and
     the weights already hold the values the source reader decoded.
     """
@@ -1305,6 +1325,8 @@ class InputQuantization:
     and its format: what `init` declares, so a model rebuilt from this record
     initializes the scales a checkpoint restores. The values live in the
     variables alone."""
+    rows: str = "fp8"
+    """The FP8 format the `fp8_rows` sites round each input row to (`fake_quant.FP8_ROWS`)."""
     frozen_fp8: tuple[str, ...] = ()
     """The frozen Dense sites whose products run in FP8 (`frozen_fp8_dense`),
     by their scope in the stored variables tree, `/`-joined: those whose FP8
@@ -1321,6 +1343,9 @@ class InputQuantization:
     def __post_init__(self) -> None:
         if self.format == "modelopt" and not self.e4m3_scale:
             raise ValueError("ModelOpt NVFP4 always rounds its local scales to E4M3")
+        if not FP8_ROWS.fullmatch(self.rows):
+            raise ValueError("rows is a format of FP8 rows ('fp8', 'fp8_128', 'fp8_128_ue8m0'), "
+                             f"not {self.rows!r}")
         object.__setattr__(self, "frozen_fp8", tuple(self.frozen_fp8))
         if self.frozen_fp8 and self.measured_on is None:
             raise ValueError("frozen FP8 sites name the GPU generation they were measured on (measured_on)")
@@ -1341,7 +1366,7 @@ class InputQuantization:
         if len(held) > 1:
             raise ValueError(f"{'/'.join(module.path)} holds {held} input scales; a Linear reads one")
         scale = module.get_variable(QUANTIZATION, INPUT_SCALES[held[0]])
-        return InputQuantizer(fetched(scale), held[0], self.e4m3_scale, self.format)
+        return InputQuantizer(fetched(scale), held[0], self.e4m3_scale, self.format, self.rows)
 
     def joined(self, model: nn.Module) -> nn.Module:
         """`model` computing under this record's frozen FP8 sites, and under
@@ -1418,11 +1443,16 @@ class InputQuantization:
             # A Linear's input arrives first or by its parameter's name.
             inputs = args[0] if args else kwargs["inputs"]
             contracted, batch_dims = _contractions(module, inputs.ndim)
-            if batch_dims or contracted != (inputs.ndim - 1,):
+            if contracted != (inputs.ndim - 1,) or (frozen and batch_dims):
                 raise ValueError(f"{'/'.join(module.path)} holds an input scale or a frozen FP8 kernel, "
-                                 "which a Linear contracting its input's trailing axis alone reads")
+                                 "which a Linear contracting its input's trailing axis alone reads, a frozen "
+                                 "kernel's in no batches of its own")
+            if quantizer is not None and quantizer.kind == "fp8_rows" and not frozen:
+                assert isinstance(module, (Dense, DenseGeneral)), "a load marks Dew's own Linears"
+                with INPUT_ROWS(quantizer.rows):
+                    return next_fun(*args, **kwargs)
             if quantizer is not None:
-                inputs = quantizer.qdq(inputs)
+                inputs = quantizer.qdq(inputs).astype(inputs.dtype)
             if frozen:
                 return frozen_fp8_dense(module, inputs)
             if args:

@@ -37,7 +37,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
-from dew._cache import INTERCEPTED
+from dew._cache import INPUT_ROWS, INTERCEPTED
 from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
@@ -283,6 +283,10 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         product = layer.dot_general_cls()
     elif intercepted():
         refuse_recipe("a wrapper's product (an adapter's, a quantizer's)", *extents)
+        if INPUT_ROWS.value is not None:
+            from .coded_rows import rows_dot_general
+
+            product = functools.partial(rows_dot_general, INPUT_ROWS.value, product)
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
@@ -634,7 +638,9 @@ class Dense(_LinearEnvelope, nn.Dense):
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
-        if isinstance(kernel, MxFp8Bank):
+        # A product of FP8 rows scales its blocks' sums over a matrix (`coded_rows.rows_dot_general`).
+        rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
+        if rounds or isinstance(kernel, MxFp8Bank):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._packed(inputs, kernel, fetched(bias))

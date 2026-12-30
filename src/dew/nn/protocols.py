@@ -199,10 +199,13 @@ class Projection:
         """`hidden` `[..., features]` projected to `[..., width]`."""
         from dew.nn.dense import plain_product
 
-        hidden = hidden if self.input_quantizer is None else self.input_quantizer.qdq(hidden)
         dtype = jnp.result_type(hidden, self.kernel) if self.compute is None else self.compute
-        return plain_product(self.path)(hidden.astype(dtype), self.kernel.astype(dtype),
-                               (((jnp.ndim(hidden) - 1,), (0,)), ((), ())), precision=self.precision)
+        read = dtype
+        if self.input_quantizer is not None:
+            hidden, read = self.input_quantizer.qdq(hidden), self.input_quantizer.reads(dtype)
+        return plain_product(self.path)(hidden.astype(read), self.kernel.astype(read),
+                                        (((jnp.ndim(hidden) - 1,), (0,)), ((), ())),
+                                        precision=self.precision).astype(dtype)
 
 
 @struct.dataclass
@@ -1664,6 +1667,17 @@ class Layered(Protocol):
     def kv_cache(self) -> KVCache: ...
 
     def with_kv_cache(self, layout: KVCache) -> Self: ...
+
+
+@runtime_checkable
+class RoundsExperts(Protocol):
+    """A decoder whose routed experts can round their input rows to a narrow format, as `CausalTransformer`
+    does: a quantized release's load states each layer's."""
+
+    @property
+    def expert_inputs(self) -> str | tuple[str | None, ...] | None: ...
+
+    def with_expert_inputs(self, forms: Mapping[int, str]) -> Self: ...
 
 
 class HookedDecoder(Bounded, CacheCapacity, Layered, Protocol):

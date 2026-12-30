@@ -244,7 +244,7 @@ def decoder_root(model: nn.Module) -> tuple[str, ...]:
     return ("params", model.wraps) if isinstance(model, WrapsDecoder) else ("params",)
 
 
-def _with_decoder(model: nn.Module, decoder: nn.Module) -> nn.Module:
+def with_decoder(model: nn.Module, decoder: nn.Module) -> nn.Module:
     """`model` running `decoder` (`decoder_of`'s inverse)."""
     return model.clone(language_model=decoder) if isinstance(model, MediaWrapper) else decoder
 
@@ -291,7 +291,7 @@ def unlooped(model: nn.Module, config: Mapping[str, object]) -> tuple[nn.Module,
         return model, config
     decoder = decoder_of(model)
     section(decoder)
-    return _with_decoder(model, decoder.clone(loop=None)), without_section(config)
+    return with_decoder(model, decoder.clone(loop=None)), without_section(config)
 
 
 def held_apart(model, variables: Variables) -> tuple[Variables, Mapping[tuple[str, ...], object]]:
@@ -406,5 +406,5 @@ def loaded(model: nn.Module, variables: Variables, stated: Mapping[str, object],
         held[path] = (jax.ShapeDtypeStruct(value.shape, dtype) if isinstance(value, Unread)
                       else np.asarray(value, dtype=dtype))
     params = unflatten_dict({**flatten_dict(dict(_decoder_params(model, variables))), **held})
-    return (_with_decoder(model, decoder.clone(loop=looped(stated, decoder))),
+    return (with_decoder(model, decoder.clone(loop=looped(stated, decoder))),
             _with_decoder_params(model, variables, params))

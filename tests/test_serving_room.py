@@ -1552,6 +1552,25 @@ def test_a_server_that_has_served_prepares_a_step_of_one_row_and_of_every_one():
 
 
 @pytest.mark.usefixtures("unshared")
+def test_the_bursts_a_server_prepares_for_compile_together(monkeypatch):
+    """`Server.prepare` for a short prompt and a long one, on a device that states its memory: the steps a
+    full burst takes at the two widths compile side by side, neither waiting out the other's compile."""
+    compiled, ran = jax.stages.Lowered.compile, {}
+
+    def timed(lowered, *args, **options):
+        began = time.monotonic()
+        executable = compiled(lowered, *args, **options)
+        ran.update({width: (began, time.monotonic()) for width in (64, 128) if admits(lowered, 4, width)})
+        return executable
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", timed)
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+        Server.from_task(task(GREEDY, capacity=192), slots=4, capacity=192).prepare([40, 100])
+    (short, shorts_end), (long, longs_end) = ran[64], ran[128]
+    assert max(short, long) < min(shorts_end, longs_end), ran
+
+
+@pytest.mark.usefixtures("unshared")
 @pytest.mark.parametrize("stated", [True, False], ids=["memory-stated", "none-stated"])
 def test_lone_prompts_after_a_burst_run_in_its_step_while_their_own_compiles(stated, monkeypatch):
     """Two prompts together, then two one after the other, each alone on the server: both run at once in the

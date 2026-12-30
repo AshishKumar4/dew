@@ -7,6 +7,19 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A release that declares its inputs quantized as the model runs computes so on every device: FP8 with dynamic
+  activations (DeepSeek V3's, Qwen3's and MiniMax M2's), compressed-tensors' dynamic FP8 a token, and NVFP4
+  and MXFP8 expert banks (Inkling 2's). Each Linear and expert whose weight it stores quantized rounds its
+  input rows at their own scales. An FP8 release loaded on its weights alone and said nothing, and
+  compressed-tensors' was refused. `unrounded_inputs=True` keeps the weights alone, `Mixture.expert_inputs`
+  names the experts' format, and `save` writes the config of what the model computes.
+- A decoder with short convolutions over its keys, values and outputs (Inkling 2's) keeps each site's decode
+  history as a ring in the cache. A step writes its own token's entry and convolves in one pass over the ring.
+  It copied each history out of the cache, shifted it and wrote it back, four times a layer.
+- `Server.prepare` compiles the steps a full burst takes at each prompt width together, where one width's
+  waited out the compile of the width before it.
+- A router whose kernel and states are both stored in bf16 multiplies them as they lie, in place of widening
+  both to fp32 first. Its logits are summed in fp32 as before.
 - A server whose prompts prefill in a forward of their own reads them together by width. A step takes the
   waiting prompts padded to the oldest one's width and weighs each forward's seconds once for every row that
   waits it out, where it padded unlike prompts to the widest and judged a step by its prompts' own wait. A

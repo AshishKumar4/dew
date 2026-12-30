@@ -141,6 +141,10 @@ SLOT_LEAVES = frozenset({INDEX_KEYS, INDEX_PLACES, INDEX_STARTS, INDEX_WINDOWS, 
 its pages through admission, a prefix's pages, regrouping, a bank and a host tier."""
 POOLED = frozenset({"cached_key", "cached_value", *SCALES, PLACES, DOCUMENTS, *GROUPS.values(), *SLOT_LEAVES})
 """The leaves a paged cache keeps in its shared pool rather than per row."""
+RING = "history_ring"
+"""A convolution's decode history, each row's own (`dew.nn.history_ring`)."""
+BANKED = POOLED | {RING}
+"""The leaves a scanned run's layer reads and writes where the run's bank holds them (`cache_at_layer`)."""
 ROUNDING_KEYS = "rounding_keys"
 """A per-row cache leaf, each row's key data of its stochastic-rounding stream `[rows, words]`, which a
 decoding layer that rounds stochastically (a quantized memory's moving weights) folds with each token's
@@ -608,14 +612,12 @@ def write_cache(buffer: jax.Array, values: jax.Array, positions: jax.Array,
     Mapping over rows makes each row local to the devices holding it. The
     cache owns the slot layout even when the call splits its query tokens."""
     slots = jnp.where(positions >= 0, positions, DROPPED)
-    current = buffer if layer is None else jax.lax.dynamic_index_in_dim(buffer, layer, 0, keepdims=False)
-    if values.shape[1] >= current.shape[1]:
-        # A write as wide as the buffer (a prefill into a cache at the
-        # prompt's width) gathers each slot's token instead: XLA lays such a
-        # buffer out with its slots minor for the attention that reads it,
-        # and a scatter of whole tokens into that layout ran at 28 GB/s, 8 ms
-        # of a 40 ms admission step on an RTX 4080 (docs/performance.md).
-        # Only the [rows, slots] map of which token lands where is scattered.
+    if values.shape[1] >= buffer.shape[1 if layer is None else 2]:
+        current = buffer if layer is None else jax.lax.dynamic_index_in_dim(buffer, layer, 0, keepdims=False)
+        # A write as wide as the buffer (a prefill into a cache at the prompt's width) gathers each slot's
+        # token instead: XLA lays such a buffer out with its slots minor for the attention that reads it, and
+        # a scatter of whole tokens into that layout ran at 28 GB/s, 8 ms of a 40 ms admission step on an RTX
+        # 4080 (docs/performance.md). Only the [rows, slots] map of which token lands where is scattered.
         slots = whole_along(slots, 1)
         tokens = jnp.broadcast_to(jnp.arange(values.shape[1], dtype=jnp.int32), slots.shape)
         tokens = rows_like(tokens, slots)
@@ -714,10 +716,10 @@ class Banked(struct.PyTreeNode):
 
 def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None, *,
                    entering: Mapping | None = None, hosted: jax.Array | None = None) -> dict:
-    """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
-    storage leaf (`POOLED`), and a page table, written as a prompt is admitted alone, the run's bank with the
-    layer (`Banked`), read and written in place, one in host memory at the layer as `hosted` counts it where a
-    loop counts its layers twice (`decoder_stack._scanned_run`); every other leaf (a cursor) that layer's.
+    """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each leaf of `BANKED`,
+    and a page table, written as a prompt is admitted alone, the run's bank with the layer (`Banked`), one in
+    host memory at the layer as `hosted` counts it where a loop counts its layers twice
+    (`decoder_stack._scanned_run`); any other leaf (a cursor) its own.
     With `rows` (a call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows
     `rows` names of its own: a bank's layer slice gathered and written back where it lies, a layer's slice
     gathered, a paged store's leaves as they are (regrouped by page before the call, `deferred_runs`).
@@ -730,7 +732,7 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
         bank, place = (entered, 0) if entering is not None and name in LAYERS_ALIKE else (leaf, layer)
         if name == TABLE:
             return Banked(bank, place)
-        held = None if name in POOLED else jax.lax.dynamic_index_in_dim(bank, place, 0, keepdims=False)
+        held = None if name in BANKED else jax.lax.dynamic_index_in_dim(bank, place, 0, keepdims=False)
         if rows is not None and path[:-1] not in paged:
             if held is not None:
                 return jnp.take(held, rows, axis=0)
@@ -2482,10 +2484,9 @@ def open_kv_cache(module: nn.Module, spec: KVSpec, key: jax.Array | jax.ShapeDty
 
     Returns [B, S] compact slot positions of `key` `[B, S, ...]`'s tokens and a writer. Invalid tokens
     have position -1 and do not advance the cursor; a call that opens the cache writes nothing to it
-    (`Opening`). The writer returns full cache arrays, including
-    unused slots which the caller excludes with `cached_validity`. `spec.layout` chooses the storage
-    behind the slots, dense or paged, full or quantized (`dew.nn.kv_cache`); the slots and the cursor are
-    the same for all.
+    (`Opening`). The writer returns full cache arrays, whose unused slots the caller excludes with
+    `cached_validity`. `spec.layout` chooses the storage behind the slots, dense or paged, full or quantized
+    (`dew.nn.kv_cache`); the slots and the cursor are the same for all.
     """
     batch, length = key.shape[:2]
     if valid is None and spec.capacity is not None and length > spec.capacity:

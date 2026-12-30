@@ -33,13 +33,15 @@ from dew.nn.moe import (
     ROUTER_RAN,
     ROUTER_SCORES,
     FixedRouters,
-    RouterMoments,
     balancing,
+)
+from dew.nn.precision import at_least_fp32
+from dew.nn.router_losses import (
+    RouterMoments,
     global_router_loss,
     load_balance_update,
     sequence_router_moments,
 )
-from dew.nn.precision import at_least_fp32
 from dew.nn.scatter import slice_sequence, sum_sequence
 from dew.objectives.base import Objective, Pooled, Ratio, Weighted
 
@@ -82,8 +84,8 @@ class ExpertBalance:
     None leaves the bias where it is.
 
     `aux_loss_alpha` scales DeepSeek V2's expert-level balance loss
-    (`dew.nn.moe.global_router_loss`), summed over the routers. `seq_aux`
-    chooses its per-sequence form (`dew.nn.moe.sequence_router_moments`): a
+    (`dew.nn.router_losses.global_router_loss`), summed over the routers. `seq_aux`
+    chooses its per-sequence form (`dew.nn.router_losses.sequence_router_moments`): a
     packed row's sequences are its documents, each balanced alone, and their
     losses are averaged, as DeepSeek defines it. Megatron-LM and MaxText
     balance a packed row as one sequence, so their packed loss differs. None
@@ -235,7 +237,8 @@ class ExpertBalance:
         return _with_terms(value, active, (*stats.prediction_terms, *stats.router_z, *stats.auxiliary))
 
     def apply(self, variables: Variables, effects: Variables) -> Variables:
-        """`variables` with each counted router's bias moved by its counts (`dew.nn.moe.load_balance_update`).
+        """`variables` with each counted router's bias moved by its counts
+        (`dew.nn.router_losses.load_balance_update`).
 
         Only the `moe` collection is returned, which is the one a balancing step rewrites.
         """

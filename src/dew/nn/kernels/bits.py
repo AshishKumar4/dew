@@ -317,6 +317,43 @@ def nvfp4_fast(dtype) -> bool:
     return jnp.dtype(dtype) == jnp.float32 and not numerics().accurate
 
 
+NVFP4_ROW_SPAN = 1536.0
+"""The steps of a row's own scale its largest magnitude spans (`nvfp4_rows_coded`): six, E2M1's largest value,
+times a block scale of 256, so a row's largest block takes a scale E4M3 holds with room above it."""
+
+
+def nvfp4_rows_coded(rows: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """fp32 `rows` `[..., depth]` in NVFP4, each row at a scale of its own: the codes (uint32 a code), the
+    E4M3 scale of each sixteen `[..., depth / 16]` and the rows' fp32 scales `[...]`, whose product with a
+    code's value and its block's scale is the rounded value. As vLLM rounds a quantized expert's inputs
+    (`models/inkling2/nvidia/ops/nvfp4.py` `_quantize_block` at 627372b04): a row's scale is its largest
+    magnitude over `NVFP4_ROW_SPAN`; each sixteen are coded twice, their largest taken to six and to four, and
+    keep the second where its absolute error sums to less. A row of zeros has a scale of zero."""
+    largest = np.float32(np.finfo(np.float32).max)
+    peak = jnp.max(jnp.abs(rows), axis=-1, keepdims=True)
+    encode = jnp.minimum(correctly_rounded_divide(np.float32(NVFP4_ROW_SPAN), peak), largest)
+    decode = correctly_rounded_divide(np.float32(1), encode)
+    outer = peak * np.float32(1 / NVFP4_ROW_SPAN)
+    blocks = rows.reshape(*rows.shape[:-1], -1, NVFP4.depth)
+    tallest = jnp.max(jnp.abs(blocks), axis=-1)
+
+    def taken_to(value: float) -> tuple[jax.Array, jax.Array, jax.Array]:
+        ratio = jnp.minimum(tallest * (encode * np.float32(1 / value)), np.float32(E4M3_MAX))
+        stored = fp8_codes(ratio, stored=True)
+        scale = stored.astype(jnp.float32)
+        inverse = jnp.minimum(correctly_rounded_divide(np.float32(1), scale * decode), largest)
+        codes = e2m1_codes(blocks * inverse[..., None])
+        restored = decoded(codes, E2M1) * scale[..., None] * outer[..., None]
+        return codes, jax.lax.bitcast_convert_type(stored, jnp.uint8), jnp.sum(
+            jnp.abs(restored - blocks), axis=-1)
+
+    (codes, scales, error), (lower, lower_scales, lower_error) = taken_to(E2M1_MAX), taken_to(4.0)
+    kept = lower_error < error
+    codes = jnp.where(kept[..., None], lower, codes).reshape(rows.shape)
+    scales = jax.lax.bitcast_convert_type(jnp.where(kept, lower_scales, scales), jnp.float8_e4m3fn)
+    return codes, scales, outer[..., 0]
+
+
 def nvfp4_encode_scale(tensor: jax.Array) -> jax.Array:
     """NVFP4's encode scale at the fp32 `tensor` scale (Transformer Engine's `S_enc`, `nvfp4_fast_scaled`'s):
     its IEEE reciprocal, which a launch's caller takes in XLA and hands its program (`nvfp4_quantize`)."""

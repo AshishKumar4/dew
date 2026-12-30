@@ -516,7 +516,7 @@ class Pretrained(decoders.ReleaseRecord):
              prediction_depths: int | None = None, dex: DifferentialExtension | None = None,
              precision: Numerics | str | None = None,
              step: int | str | None = None, ema: bool | None = None,
-             packed_weights: bool | PackedLayout = False) -> Self:
+             packed_weights: bool | PackedLayout = False, unrounded_inputs: bool = False) -> Self:
         """Load a source as a native Flax model with explicit parameter trees, as the kind of source it is.
 
         `name_or_dir` is a local HF directory or a Hub model ID. Decoder, tower and projector weights keep
@@ -559,8 +559,7 @@ class Pretrained(decoders.ReleaseRecord):
         also grants the source trust on subsequent loads in this process. None, the default, follows the
         process's grants (`trust=(name,)` or `--trust name`). False never runs it.
 
-        Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of another kind and names
-        that kind.
+        Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of another, naming its kind.
 
         `text_only=True` loads a multimodal wrapper's language model alone, as its text family's own
         checkpoint states it (Qwen3.5's `Qwen3_5ForCausalLM`; DeepSeek-V4.1's bundle as its own text
@@ -572,8 +571,7 @@ class Pretrained(decoders.ReleaseRecord):
         V3's, GLM's and Qwen3.5's `mtp` blocks): None the ones the checkpoint holds, 0 none, `n` the first
         `n`; a DSpark drafter, whose stages draft as one, is kept whole or at 0 not at all. The load reads
         the source as a checkpoint of those alone (`routes._kept_depths`): the others are neither built nor
-        their tensors read, and it saves as that checkpoint. A source that holds fewer keeps what it holds;
-        one with none holds none.
+        their tensors read, and it saves as that checkpoint. A source that holds fewer keeps what it holds.
 
         Without `weights`, read shapes and dtypes (`jax.ShapeDtypeStruct`) from the source's headers.
         On resume the selected step's collections decide which banks stayed packed.
@@ -587,7 +585,9 @@ class Pretrained(decoders.ReleaseRecord):
         their codes, frozen NVFP4 matrices and MXFP8 banks (`quantized_loads.packed_banks`, exactly its
         values) in `QUANTIZATION` the layers use (`gemm.nvfp4_product`, `gemm.PackedCase.packed`) and an
         export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts and a ModelOpt source's
-        W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log.
+        W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log. A source
+        that declares its inputs rounded, at scales it stores or forms (`quantized_loads.input_quantization`),
+        computes so; `unrounded_inputs=True` quantizes its weights alone.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
         name_or_dir, trust_remote_code = released_source(
@@ -601,7 +601,7 @@ class Pretrained(decoders.ReleaseRecord):
                 "single_file": single_file, "dduf_file": dduf_file, "fallback": fallback,
                 "text_only": text_only, "modeling_overrides": modeling_overrides or None,
                 "prediction_depths": prediction_depths, "dex": dex, "precision": precision,
-                "packed_weights": packed_weights})
+                "packed_weights": packed_weights, "unrounded_inputs": unrounded_inputs})
         selected = _selected_payload(fallback, gguf_file=gguf_file, single_file=single_file,
                                      dduf_file=dduf_file)
         streaming, placed = _placement(mesh, layout, on_host=on_host, weights=weights)
@@ -613,8 +613,8 @@ class Pretrained(decoders.ReleaseRecord):
         loading = load_settings(reference.directory(directory), numerics, dtype, param_dtype, max_seq_len)
         options = _Options(loading.dtype, loading.param_dtype, placed, streaming=streaming or not weights,
                            weights=weights, max_seq_len=loading.max_seq_len, overrides=modeling_overrides,
-                           text_only=text_only, prediction_depths=prediction_depths,
-                           packed_weights=packed_weights, dex=dex, kind=cls)
+                           text_only=text_only, prediction_depths=prediction_depths, dex=dex, kind=cls,
+                           packed_weights=packed_weights, unrounded_inputs=unrounded_inputs)
         loaded, extracted = _loaded_kind(reference, directory, composite, options, fallback=fallback,
                                          gguf_file=gguf_file, single_file=single_file, dduf_file=dduf_file)
         loaded = of_kind(loaded, cls, name_or_dir, "load")
@@ -829,12 +829,12 @@ class Pretrained(decoders.ReleaseRecord):
         if self.export_adapter is None and not self.weight_layouts:
             raise ValueError("this source has no reversible weight layout")
 
-        sent = cast_as_read(values, self.export_dtype)
+        sent, specs = cast_as_read(values, self.export_dtype), self.quantized_specs
+        model = quantized_loads.exported_rounding(model, self.weight_layouts, quantization, specs)
         tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
         if quantization is not None:
             # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
-            specs = self.quantized_specs
             inputs = quantized_loads.exported_inputs(values, self.weight_layouts, quantization, specs)
             tensors = quantization.requantize(tensors, self.quantized_tensors, specs, inputs=inputs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
@@ -856,7 +856,8 @@ class Pretrained(decoders.ReleaseRecord):
         source's own config.json as published at the root (""), and a bundle's folders each their own
         (`DecoderFamily.wrapper_folders`), so the release loads as the source did (`released_config`)."""
         tensors = self.export(variables)
-        config = loops.released_config(self.config, self.model)
+        read = self.model, self.weight_layouts, self._quantization(), self.quantized_specs
+        config = quantized_loads.released_inputs(loops.released_config(self.config, self.model), *read)
         folders = {decoder_parts.folder_config(folder): folder for folder in _folders(config)
                    if decoder_parts.folder_config(folder) in config}
         root = {key: value for key, value in config.items() if key not in folders}
@@ -1279,6 +1280,7 @@ class _Options:
     text_only: bool = False
     prediction_depths: int | None = None
     packed_weights: bool | PackedLayout = False
+    unrounded_inputs: bool = False
     dex: DifferentialExtension | None = None
     kind: type[Pretrained] = Pretrained
     """The kind of source the load was called on (`PretrainedDecoder.load`)."""
@@ -1297,12 +1299,12 @@ class _Options:
             raise another_kind(kinds[0], self.kind, source, "load")
 
     def refuse_unread(self, route: str) -> None:
-        """Refuse the overrides, the packed weights and the extension on a `route` that takes none of them,
-        before it reads a weight, rather than load without them."""
+        """Refuse the overrides, a quantized source's options and the extension on a `route` that takes none
+        of them, before it reads a weight, rather than load without them."""
         unread_overrides(self.overrides, route)
-        if self.packed_weights:
-            raise ValueError(f"packed_weights serves a source's codes in a model Dew translates; {route} "
-                             "loads its weights dense")
+        if self.packed_weights or self.unrounded_inputs:
+            raise ValueError("packed_weights and unrounded_inputs are a quantized source's, in a model Dew "
+                             f"translates; {route} loads its weights dense")
         if self.dex is not None:
             raise TypeError(f"{route} takes no differential extension")
 
@@ -2223,7 +2225,6 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
                               description.tokenizer_folder, **description.fields)
 
 
-
 class _Translated(NamedTuple):
     """A native source translated (`_translated`): its model bound, and what `save` needs to write a
     quantized source back (`_decoded`)."""
@@ -2287,8 +2288,9 @@ def _translated(config: Mapping[str, object],
                                                    built.stacks, banks, options.dtype)
         quantized.update(weight_records(codec, given, banks, None))
         scale_dtype = codec.scale_dtype(given)
-    model, variables = quantized_loads.input_quantization(
-        built.model, built.variables, built.layouts, codec, stored_grid(quantized))
+    model, variables = (built.model, built.variables) if options.unrounded_inputs else (
+        quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
+                                           stored_grid(quantized), given))
     variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
         variables = jax.tree.map(lambda leaf: leaf.read() if isinstance(leaf, SourceLeaf) else leaf,

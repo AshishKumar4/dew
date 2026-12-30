@@ -28,7 +28,7 @@ from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
-from flax import linen as nn, struct
+from flax import linen as nn
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
@@ -61,6 +61,7 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
+from .coded_rows import CodedRows, by_row, coded_rows
 from .expert_exchange import (
     WIRES,
     MxFp8Only,
@@ -123,7 +124,7 @@ from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
 from .kernels.selection import select
-from .numerics import projection_role, recipe_role
+from .numerics import projection_role, recipe_role, refuse_recipe
 from .parameters import stored_param
 from .pass_rules import RowWeights, weighed_rows
 from .precision import (
@@ -321,90 +322,10 @@ def chosen_experts(selected: Callable[[], jax.Array], shape: tuple[int, ...],
     return jnp.where(covered[..., None], replayed, selected())
 
 
-@struct.dataclass
-class RouterMoments:
-    """Additive routed-position statistics for load-times-score loss."""
-    scores: jax.Array
-    counts: jax.Array
-    positions: jax.Array
-    top_k: int = struct.field(pytree_node=False)
-
-
-def global_router_loss(stats: RouterMoments, alpha: float) -> jax.Array:
-    """DeepSeek V2 auxiliary loss for each pool of routed positions."""
-    scores = widened(stats.scores)
-    positions = jax.lax.stop_gradient(stats.positions.astype(scores.dtype))
-    counts = jax.lax.stop_gradient(stats.counts.astype(scores.dtype))
-    denominator = jnp.where(positions > 0, positions, 1) ** 2 * stats.top_k
-    return alpha * scores.shape[-1] * jnp.sum(counts * scores, axis=-1) / denominator
-
-
-def sequence_router_moments(scores: jax.Array, indices: jax.Array, valid: jax.Array,
-                            documents: jax.Array | None = None, *,
-                            max_segments: int | None = None) -> RouterMoments:
-    """Each document's router moments over its real queries."""
-    from dew.nn.scatter import sum_sequence
-
-    rows, length, experts = scores.shape
-    scores = widened(scores)
-    segments = (1 if documents is None else length) if max_segments is None else max_segments
-    documents = jnp.ones((rows, length), jnp.int32) if documents is None else documents
-
-    def moments(row_scores, row_indices, row_valid, row_docs):
-        row_owners = jnp.where(row_valid & (row_docs != 0), row_docs - 1, segments)
-        summed = jax.ops.segment_sum(jnp.where(row_valid[:, None], row_scores, 0), row_owners, segments)
-        counts = jnp.zeros((segments, experts), scores.dtype).at[row_owners[:, None], row_indices].add(
-            row_valid[:, None].astype(scores.dtype), mode="drop")
-        positions = jax.ops.segment_sum(row_valid.astype(scores.dtype), row_owners, segments)
-        return summed, counts, positions
-
-    summed, counts, positions = sum_sequence(
-        lambda s, i, v, d: jax.vmap(moments)(s, i, v, d), scores, indices, valid, documents)
-    return RouterMoments(summed, counts, positions, indices.shape[-1])
-
-
-def sequence_router_losses(scores: jax.Array, indices: jax.Array, alpha: float) -> jax.Array:
-    """One DeepSeek V2 balance loss per intact sequence (arXiv 2405.04434, section 2.1.4)."""
-    stats = sequence_router_moments(scores, indices, jnp.ones(scores.shape[:2], bool))
-    return global_router_loss(stats, alpha)[:, 0]
-
-
 def _all_rows(rows: P) -> bool:
     """Whether each device holds the full token set used by the router's histogram."""
     mesh = jax.sharding.get_abstract_mesh()
     return all(mesh.shape[axis] == 1 for axis in spec_axes(rows))
-
-
-def load_balance_update(counts: jax.Array, rate: jax.typing.ArrayLike) -> jax.Array:
-    """Bias displacement from nonnegative per-expert counts.
-
-    Integer counts must individually fit their dtype; their total need not.
-    """
-    if jnp.issubdtype(counts.dtype, jnp.integer):
-        # Narrow count elements do not imply a narrow expert-count divisor.
-        minimum = jnp.uint32 if jnp.issubdtype(counts.dtype, jnp.unsignedinteger) else jnp.int32
-        counts = counts.astype(jnp.promote_types(counts.dtype, minimum))
-        # Partial sums are represented divided by the expert count. Their
-        # quotients never exceed the largest count, even when the total does.
-        divisor = counts.size
-        quotients, remainders = jnp.divmod(counts, divisor)
-
-        def combine(left, right):
-            quotient, remainder = left
-            other_quotient, other_remainder = right
-            gap = divisor - other_remainder
-            carry = remainder >= gap
-            remainder = jnp.where(carry, remainder - gap, remainder + other_remainder)
-            return quotient + other_quotient + carry.astype(counts.dtype), remainder
-
-        zero = jnp.zeros((), counts.dtype)
-        average, remainder = jax.lax.reduce(
-            (quotients, remainders), (zero, zero), combine, dimensions=(0,))
-        direction = jnp.where(counts > average, -1,
-                              jnp.where((counts < average) | (remainder > 0), 1, 0))
-    else:
-        direction = jnp.sign(jnp.sum(counts) / counts.size - counts)
-    return jnp.asarray(rate) * direction
 
 
 class Router(nn.Module):
@@ -417,8 +338,8 @@ class Router(nn.Module):
     (`e_score_correction_bias`, arXiv 2408.15664), fp32 in the `moe`
     collection. It enters the selection only, so it changes which experts a
     token uses and not what they contribute, and no gradient reaches it.
-    `load_balance_update` computes its update and the step that applies it owns
-    the write (MaxText `layers/moe.py:965-972` hands it back the same way).
+    `router_losses.load_balance_update` computes its update and the step that
+    applies it owns the write (MaxText `layers/moe.py:965-972` hands it back the same way).
     `bias_in_weights` is LLaDA-MoE's reading of the same buffer: the biased
     scores are also the weights (modeling_lladamoe.py, LLaDAMoESparseMoeBlock).
 
@@ -677,12 +598,16 @@ class Router(nn.Module):
         """Each token's gate logit for every expert, in fp32 (`at_least_fp32`):
         `[..., num_experts]`. They multiply in IEEE float32 where nothing states a precision
         (`exact_float32`): a top-k choice flips between experts whose logits TF32's rounding moves
-        past each other, where the references' float32 routers multiply in IEEE float32. A
-        `logit_softcap` caps them (`capped_logits`)."""
+        past each other, where the references' float32 routers multiply in IEEE float32. States and a kernel
+        both stored in bf16 multiply as they lie: fp32 holds each of their products whole, so widening them
+        first computes no other. A `logit_softcap` caps them (`capped_logits`)."""
         wide, precision = widened(x), exact_float32(self.precision)
         weights = pass_weights() if self.pass_rows else None
         if weights is None:
-            logits = xla_products.small_product('...d,de->...e', wide, self.kernel, precision=precision)
+            score = functools.partial(xla_products.small_product, '...d,de->...e')
+            stored = self.precision is None and jnp.result_type(x, self.kernel) == jnp.bfloat16
+            logits = (score(x, self.kernel, dtype=jnp.bfloat16) if stored
+                      else score(wide, self.kernel, precision=precision))
         else:
             weighed, delta = weighed_rows(weights, self.pass_delta)
             logits = xla_products.weighed_small_product(wide, delta, weighed, base=self.kernel,
@@ -797,7 +722,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
                       precision: PrecisionLike, bias: jax.Array | None = None,
                       scatter: jax.Array | Combined | None = None,
                       tensor_scale: jax.Array | None = None, recipe: bool = True,
-                      weight_axes: LogicalAxes | None = None, partial: tuple[str, ...] = ()) -> jax.Array:
+                      weight_axes: LogicalAxes | None = None, partial: tuple[str, ...] = (),
+                      row_scales: jax.Array | None = None, wide: bool = False) -> jax.Array:
     """The grouped matmul of `x`'s expert-sorted rows, `[rows, in]`, through
     each expert's matrix in `kernel`, `[experts, in, out]`, `group_sizes`
     counting each expert's leading rows, under one precision contract for both
@@ -822,6 +748,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     `weight_axes`, the kernel's logical axes: where a mesh axis the partitioner holds splits its matrices,
     each device projects through its own share of them (`expert_shares.on_shares`); within such a map
     `partial` names the axes its share of their depth is cut along, over which its sums are added.
+    `row_scales` `[rows]`, fp32 (`coded_rows.CodedRows.scales`), multiply each row's sums before their one
+    rounding. `wide` returns the sums unrounded, in at least fp32.
 
     `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
     'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
@@ -838,8 +766,12 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
         def projected(x, kernels, sizes, landed, bias):
             (share,) = kernels
             return expert_projection(x, share, sizes, compute, implementation, precision, bias=bias,
-                                     scatter=landed, recipe=recipe, partial=shares.depth)
+                                     scatter=landed, recipe=recipe, partial=shares.depth,
+                                     wide=wide or row_scales is not None)
 
+        if row_scales is not None:
+            sums = on_shares(projected, (shares,), _plain_rows(x, compute), (kernel,), group_sizes)
+            return _scattered(by_row(sums, row_scales).astype(compute), scatter)
         return on_shares(projected, (shares,), _plain_rows(x, compute), (kernel,), group_sizes, scatter, bias)
     with projection_role("experts"):
         if recipe and recipe_role() is not None and (matrices := _recipe_matrices((kernel,))) is not None:
@@ -857,13 +789,16 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
         # layer or biased (`combined.Combined`'s), or a partial sum, whose rows are summed after
         # (`_combined_with`).
-        apart = _sums_after(scatter, packed or layer is not None or bias is not None or bool(partial))
+        apart = _sums_after(scatter, packed or layer is not None or bias is not None or bool(partial)
+                            or row_scales is not None)
+        summed = at_least_fp32(compute) if wide else compute
+        after: dict = (_biased(own_bias(bias, partial), compute) if row_scales is None else
+                       {'epilogue': Hook(by_row, (Side(row_scales, ('rows',)),))})
         out = gemm.gemm(tokens, stack, group_sizes, compute=compute,
-                        out_dtype=at_least_fp32(compute) if partial else compute,
+                        out_dtype=at_least_fp32(compute) if partial else summed,
                         precision=precision, layer=layer, gather=rows,
-                        scatter=None if apart else scatter, **prologue,
-                        **_biased(own_bias(bias, partial), compute))
-        out = summed_shares(out, partial, compute)
+                        scatter=None if apart else scatter, **prologue, **after)
+        out = summed_shares(out, partial, summed)
         return _combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out
 
 
@@ -1124,6 +1059,58 @@ def _gated_on_shares(
 
     return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
                      extra=extra)
+
+
+def _coded_projection(coded: CodedRows, table: Gathered | None, kernel: _ExpertKernel | Layered, name: str,
+                      *, group_sizes: jax.Array, compute: Dtype, implementation: str,
+                      precision: PrecisionLike, scatter: jax.Array | Combined | None = None) -> jax.Array:
+    """`expert_projection` `name`'s of the `coded` rows, those `table` reads where given: each row's sums
+    times its own scale, or the sums of its values' two parts added (`CodedRows.rest`), which its expert
+    reads as two rows of its own, before their one rounding."""
+    project = functools.partial(expert_projection, kernel=kernel, dtype=compute, precision=precision,
+                                implementation=implementation, weight_axes=EXPERT_AXES[name])
+    if coded.rest is None:
+        by = coded.scales if coded.scales is None or table is None else coded.scales[table.rows]
+        return project(coded.values if table is None else table._replace(tokens=coded.values),
+                       group_sizes=group_sizes, scatter=scatter, row_scales=by)
+    both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
+    parts = project(both if table is None else Gathered(
+        both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
+        group_sizes=2 * group_sizes, wide=True)
+    return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
+
+
+def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
+                  compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
+                  limit: float | None, form: str, scatter: jax.Array | Combined | None = None,
+                  adapted: Adapters | None = None) -> jax.Array:
+    """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
+    (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
+    and the hidden activation for the down projection, each product's sums taking its rows' scales before
+    their one rounding. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
+    `kernels` a gated MLP's three or a `relu2` one's two."""
+    *opening, down = kernels
+    plain = _plain_rows(x, compute)
+    rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
+    table = rows if isinstance(rows, Gathered) else None
+    tokens = coded_rows(rows if table is None else table.tokens, form, compute)
+    project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
+                                implementation=implementation, precision=precision)
+    names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)
+    axes = ('up_proj',) if len(opening) == 1 else ('gate_proj', 'up_proj')
+    made = tuple(_computed(project(tokens, table, kernel, name), compute)
+                 for name, kernel in zip(axes, opening, strict=True))
+    if adapted is not None:
+        made = adapted.paired(x, (made[0], made[1])) if len(made) == 2 else (adapted.added(0, x, made[0]),)
+    made = tuple(checkpoint_name(each, name) for each, name in zip(made, names, strict=True))
+    hidden = (relu2(made[0]) if len(made) == 1 else named_gated_product(
+        gated_product(activation)(*swiglu_clamped(made[0], made[1], limit))))
+
+    def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
+        return project(coded_rows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
+
+    out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter), compute)
+    return checkpoint_name(out, Residual.DOWN_PROJ)
 
 
 def adapted_rows(adapted: Adapters | None, index: int, rows, product: Callable[..., jax.Array],
@@ -2103,6 +2090,8 @@ class ExpertProjection(BankProjection):
 
     activation: GatedActivation
     swiglu_limit: float | None
+    input_format: str | None = None
+    """The format each product's input rows round to (`ExpertMLP.input_format`)."""
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  expert_ids: jax.Array, parameters: tuple) -> Projected:
@@ -2141,6 +2130,13 @@ class ExpertProjection(BankProjection):
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
+        if self.input_format is not None:
+            stack = kernels[0].stack if isinstance(kernels[0], Layered) else kernels[0]
+            if recipe_takes_experts(stack):
+                with projection_role("experts"):
+                    refuse_recipe(f"the mixture's expert_inputs ({self.input_format})", *stack.shape[-2:])
+            return coded_experts(tokens, kernels, sizes, self.dtype, self.implementation, self.precision,
+                                 self.activation, self.swiglu_limit, self.input_format, slots, adapted), ()
 
         # The same residual names as the dense MLP's, so one remat policy
         # covers both (residuals.RESIDUALS).
@@ -2202,6 +2198,8 @@ class ExpertMLP(nn.Module):
     routing weight on each expert's input with outputs summed unweighted
     (`Llama4TextMoe.forward`), not the same as weighting outputs, since the gate
     is not linear.
+
+    `input_format` is the format each product's input rows round to (`coded_experts`), None as they are.
     """
     num_experts: int
     hidden_features: int
@@ -2214,6 +2212,7 @@ class ExpertMLP(nn.Module):
     scale_inputs: bool = False
     init_std: float | None = None  # gate/up normal std; None: per-expert lecun normal
     output_init_std: float | None = None  # down normal std; None follows init_std
+    input_format: str | None = None
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
@@ -2279,7 +2278,8 @@ class ExpertMLP(nn.Module):
         kernels = reads.kernels
         project = ExpertProjection(
             self.implementation, self.precision, compute, tuple(history is not None for history in histories),
-            reads.sites, reads.site, reads.each, activation=self.activation, swiglu_limit=self.swiglu_limit)
+            reads.sites, reads.site, reads.each, activation=self.activation, swiglu_limit=self.swiglu_limit,
+            input_format=self.input_format)
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
@@ -2359,6 +2359,8 @@ class SparseMLP(nn.Module):
     precision: PrecisionLike = None
     pass_rows: int = 0
     """Its router's rows of change on a loop's later passes (`Router.pass_rows`), none outside a loop."""
+    expert_inputs: str | None = None
+    """The format its experts round their input rows to (`ExpertMLP.input_format`)."""
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -2417,7 +2419,7 @@ class SparseMLP(nn.Module):
             swiglu_limit=self.swiglu_limit,
             scale_inputs=self.scale_inputs,
             init_std=self.init_std, output_init_std=self.output_init_std,
-            dtype=self.dtype, precision=self.precision, name='experts')
+            input_format=self.expert_inputs, dtype=self.dtype, precision=self.precision, name='experts')
         if self.latent_features is not None:
             dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
                                       dot_general=float32_dot_general)

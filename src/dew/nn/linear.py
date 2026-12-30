@@ -419,16 +419,14 @@ def _stream(x, width: int, valid, held, segments, *, right_padded: bool) -> _Str
         last = gather_positions(owners, ends[:, None] + width - 1)
         history = jnp.where((gather_positions(owners, rows) == last)[:, :, None], history, 0)
         return _Stream(stream, owners, None, history)
-    rank, source = _stream_order(valid)
-    compact = gather_positions(x, source, fill=0)
+    rank, compact, ordered = _real_first(x, valid, segments)
     stream = jnp.concatenate([state, compact], axis=1)
     # The K-1 stream rows from the row's token count on are the history it leaves.
     rows = (rank[:, -1] + 1)[:, None] + jnp.arange(width)[None, :]
     history = gather_positions(stream, rows)
-    if segments is None:
+    if ordered is None:
         return _Stream(stream, None, rank, history)
     # The stream's documents, the history in front counting as the first real token's.
-    ordered = gather_positions(segments, source, fill=-1)
     owners = _held_first(ordered, width)
     # The next call continues the last real token's document, so the history keeps only its tokens; an
     # earlier document's, where the last is shorter than K-1, read as its start's zeros.
@@ -436,6 +434,24 @@ def _stream(x, width: int, valid, held, segments, *, right_padded: bool) -> _Str
     last = gather_positions(ordered, jnp.maximum(rank[:, -1:], 0))
     history = jnp.where(((kept == last) | (rank[:, -1:] < 0))[:, :, None], history, 0)
     return _Stream(stream, owners, rank, history)
+
+
+def _real_first(x, valid, segments) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    """Each slot's index among its row's real tokens (`_stream_order`), `x`'s real tokens gathered in that
+    order, zeros past them, and their documents of packed `segments`, -1 past them."""
+    rank, source = _stream_order(valid)
+    return rank, gather_positions(x, source, fill=0), (
+        None if segments is None else gather_positions(segments, source, fill=-1))
+
+
+def real_inputs(x, valid, segments, *, right_padded: bool) -> tuple[jax.Array, jax.Array | None]:
+    """`x`'s real tokens `[B, S, D]` in order, each row's first, and their documents `[B, S]` where packed:
+    what `_stream` puts behind a held history."""
+    x, valid, segments = (None if each is None else whole_along(jnp.asarray(each), 1)
+                          for each in (x, valid, segments))
+    if right_padded or valid is None:
+        return x, segments
+    return _real_first(x, valid.astype(bool), segments)[1:]
 
 
 def stream_histories(read: _Stream, width: int, valid) -> jax.Array:
@@ -458,11 +474,9 @@ def stream_histories(read: _Stream, width: int, valid) -> jax.Array:
     return jnp.moveaxis(windows, 1, 0)
 
 
-def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_padded: bool = False,
-                 each: bool = False):
+def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_padded: bool = False):
     """The `kernel_size` inputs each token of `x` `[B, S, D]` reads under a causal depthwise convolution
-    behind `held`, oldest first, the token itself last (`[B, S, D, K]`), and the history the next call holds,
-    or with `each` the one after each token (`stream_histories`):
+    behind `held`, oldest first, the token itself last (`[B, S, D, K]`), and the history the next call holds:
     `held_conv1d`'s stream (`_stream`), so a padding slot, a gap, another packed document's input and the
     held history read as its convolution reads them, a padding slot's window zero."""
     x, held = _conv_normalized((x, held))
@@ -473,14 +487,13 @@ def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_
     if read.owners is not None:
         same = jnp.stack([read.owners[:, place:place + length] for place in range(kernel_size)], axis=-1)
         windows = jnp.where((same == read.owners[:, width:, None])[:, :, None, :], windows, 0)
-    histories = stream_histories(read, width, valid) if each else read.history
     # Each real token's windows at its slot, a padding slot's zero, laid as `x` lies (row 17787).
     real = None if valid is None else whole_along(jnp.asarray(valid, bool), 1)
     if read.rank is not None and real is not None:
-        return gather_positions(windows, jnp.where(real, read.rank, length), fill=0, like=x), histories
+        return gather_positions(windows, jnp.where(real, read.rank, length), fill=0, like=x), read.history
     if real is not None:
         windows = jnp.where(real[:, :, None, None], windows, 0)
-    return token_placed(windows, x), histories
+    return token_placed(windows, x), read.history
 
 
 def _held_first(segments, width: int):
