@@ -16,6 +16,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.mesh import LogicalAxes
 from dew.nn.activations import GatedActivation, gated_hook, gated_product, relu2, swiglu_clamped
 from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product, fp8_share_block
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import block_shares, gated_shares, on_shares, summed_shares, whole_blocks
@@ -46,26 +47,43 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     times its own scale, or the sums of its values' two parts added (`CodedRows.rest`), which its expert
     reads as two rows of its own, before their one rounding; or, of an FP8 release's own codes, the product
     of the codes (`fp8_bank_product`), each device's over its share where a mesh splits the bank."""
-    if isinstance(kernel.stack if isinstance(kernel, Layered) else kernel, formats.Fp8Bank):
+    stack = kernel.stack if isinstance(kernel, Layered) else kernel
+    if isinstance(stack, formats.Fp8Bank):
         with _named(implementation):
             out = fp8_experts_product(rounded, table, kernel, EXPERT_AXES[name], group_sizes)
         return _scattered(out, scatter)
     coded = rounded.values
-    project = functools.partial(expert_projection, kernel=kernel, dtype=compute, precision=precision,
+    project = functools.partial(expert_projection, dtype=compute, precision=precision,
                                 implementation=implementation, weight_axes=EXPERT_AXES[name])
-    if coded.rest is None:
+
+    def scaled(x, coded, table, kernel, sizes, landed) -> jax.Array:
+        del x
         by = coded.scales if coded.scales is None or table is None else coded.scales[table.rows]
-        return project(coded.values if table is None else table._replace(tokens=coded.values),
-                       group_sizes=group_sizes, scatter=scatter, row_scales=by, partial=partial)
+        return project(coded.values if table is None else table._replace(tokens=coded.values), kernel, sizes,
+                       scatter=landed, row_scales=by, partial=partial)
+
+    def plain(x, coded, table, kernel, sizes, landed) -> jax.Array:
+        del coded
+        return project(x if table is None else table._replace(tokens=x), kernel, sizes, scatter=landed,
+                       partial=partial)
+
+    if coded.rest is None:
+        operands = rounded.x, coded, table, kernel, group_sizes, scatter
+        if coded.scales is None or not isinstance(stack, formats.PACKED_BANKS):
+            return scaled(*operands)
+        # A frozen bank's product of rounded rows moves as the rows' own does: a rounding passed straight
+        # through, the scale it divides by and the sums take again are one, and neither rounds a cotangent.
+        return bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=plain),
+                    Realization(scaled))(*operands)
     both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
     parts = project(both if table is None else Gathered(
         both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
-        group_sizes=2 * group_sizes, wide=True)
+        kernel, 2 * group_sizes, wide=True)
     return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
 
 
 def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
-                 axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
+                        axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
     matrix on. Where mesh axes split the bank into shares of whole steps of 128 inputs and whole blocks of the
     rows' own format, each device codes and multiplies its share of the rows, a block's scale its own
