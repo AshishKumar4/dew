@@ -478,7 +478,9 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
         return b300_model.apply(values, ids, coordinates=coordinates(valid=val, right_padded=True),
                                 mutable=[EXIT_PASSES])
 
-    with compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+    # Rime's attention named, whose launches this witness holds spill-free (a B300's default is cuDNN's).
+    with (compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.chosen(attention="rime")):
         raw_specs = unboxed(jax.eval_shape(init_call, jax.eval_shape(jax.random.key, 0), ids_spec, val_spec))
         var_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=replicated),
                                  raw_specs)
@@ -695,20 +697,20 @@ FUSED = {
     "sm90 flash, 32 rows of two documents": ("sm90", "flash", 32, 64, False),
     "sm90 flash, 32 rows of two documents right-padded": ("sm90", "flash", 32, 64, True),
     "sm90 flash, 2 rows of 32 documents right-padded": ("sm90", "flash", 2, 4, True),
-    "sm103, 32 rows of two documents right-padded": ("sm103", None, 32, 64, True),
-    "sm103, 2 rows of 32 documents": ("sm103", None, 2, 4, False),
+    "sm103 rime, 32 rows of two documents right-padded": ("sm103", "rime", 32, 64, True),
+    "sm103 rime, 2 rows of 32 documents": ("sm103", "rime", 2, 4, False),
 }
-"""Packed calls at sizes a run trains, each its GPU (compile-only), the attention named (FlashAttention) or
-its route left to the selector (None), its rows, its documents' tokens (128 slots of documents a row) and
-whether it pads its rows on the right."""
+"""Packed calls at sizes a run trains, each its GPU (compile-only), the attention named (FlashAttention on an
+H100, Rime's on a B300, whose default is cuDNN's, which a host whose cuDNN plans with no device alone lowers),
+its rows, its documents' tokens (128 slots of documents a row) and whether it pads its rows on the right."""
 
 
 @pytest.mark.parametrize("case", list(FUSED))
 def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes(case):
     """A bf16 packed call's stop on a GPU (compile-only, `FUSED`): every attention of the call running every
     pass over every row and of its compacted passes takes one fused route, none refused (`Route.refusal`)
-    and none XLA's, and is launched in its program (an `ffi_call` of FlashAttention's, or the template's
-    opaque kernel), FlashAttention where named: each compacted layout within the 64 its packed sequences
+    and each the kernel its case names, launched in its program (an `ffi_call` of FlashAttention's, or
+    Rime's composite), never another's: each compacted layout within the 64 its packed sequences
     hold (`Repack.capacities`), two rows' 32 documents of four tokens one compacted row's, where a compacted
     pass marked its right-padded call's valid tokens, which packed sequences cannot express, or bounded each
     compacted row by its group's every document, 129 (row 17536's review)."""
@@ -734,7 +736,6 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
 
     cudnn_fwd = (cudnn_attention._dot_product_attention_fwd_p,
                  cudnn_attention._dot_product_attention_fwd_p_wrapper)
-    chosen = {} if named is None else {"attention": named}
 
     def attention_launch(found) -> str | None:
         if found.primitive.name == "ffi_call" and "flash" in str(found.params.get("target_name")):
@@ -768,7 +769,7 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
         return switches
 
     def launched(opened):
-        with (generation.assumed(target), generation.chosen(**chosen), generation.routes() as routes,
+        with (generation.assumed(target), generation.chosen(attention=named), generation.routes() as routes,
               jax.sharding.use_abstract_mesh(mesh)):
             traced = jax.make_jaxpr(lambda values: looped.apply(values, ids, coordinates=packed,
                                                                 mutable=opened))(variables)
@@ -780,9 +781,9 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
     assert set(whole_routes) == set(compacted_routes) and len(set(whole_routes)) == 1, (
         whole_routes, compacted_routes)
     ((kernel, refusal),) = set(whole_routes)
-    assert refusal is None and kernel != "xla" and kernel == (named or kernel), (
+    assert refusal is None and kernel == named, (
         whole_routes, compacted_routes)
-    expected = kernel if kernel in ("flash", "cudnn") else "rime"
+    expected = named
     assert not whole_switches, whole_switches
     assert switches, (case, compacted_routes)
     for switch in switches:

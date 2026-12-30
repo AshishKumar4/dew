@@ -270,7 +270,6 @@ def supported(case: dict[str, str]) -> bool:
 
 
 SEEDS = {
-    ('sm90', 'rated scan', 'rime', 'bfloat16', 'packed'): 512,
     ('sm80', 'gated delta net', 'fla', 'bfloat16', 'packed'): 64,
     ('sm90', 'gated delta net', 'xla', 'float32', 'one'): 256,
     ('sm80', 'kimi delta attention', 'xla', 'float32', 'packed'): 128,
@@ -280,12 +279,14 @@ SEEDS = {
     ('sm90', 'rated scan', 'xla', 'float32', 'one'): 512,
     ('sm80', 'gated delta net', 'rime', 'bfloat16', 'packed'): 64,
     ('sm90', 'kimi delta attention', 'rime', 'bfloat16', 'one'): 8,
-    ('sm90', 'write gate', 'rime', 'bfloat16', 'one'): 64,
-    ('sm80', 'rated scan', 'rime', 'bfloat16', 'one'): 512,
+    ('sm90', 'rated scan', 'xla', 'bfloat16', 'packed'): 512,
+    ('sm80', 'rated scan', 'xla', 'bfloat16', 'one'): 512,
 }
 """Each GPU case's declared draws, paired with its independent oracle (`_reference`). Rime's bf16
 cases take the draws of their port or portable counterparts. The rated scan's rate gradient
-needs its own paired count. Under highest precision the fp32 training calls run on the portable math."""
+needs its own paired count. Under highest precision the fp32 training calls run on the portable math. Rime's
+launches train no linear rule's decay a head (the rated scan's, the step write gate's) until they give each
+step's decay gradient its own (ledger 21335): those forms' cells are the portable math's."""
 
 CASES = tuple(SEEDS)
 

@@ -1662,6 +1662,52 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
     assert scoped and met() == scoped, (met(), scoped)
 
 
+@pytest.mark.parametrize("grouped", ["rime", "xla"])
+def test_an_adapted_reads_kernel_gradient_is_rimes_launch_on_each_shards_rows_where_named(grouped):
+    """A looped decoder's adapted reads (`ResidualReads`, adapters of rank 32 at two knots, 512 wide) in a
+    bf16 training step compiled for two B300s over an FSDP axis: their adapters' up projection's kernel
+    gradient `dB` a launch of Rime's the compiled step runs at the read's site on each shard's own rows
+    (`kernel_compile.adapted_kernel_gradients`) where its grouped products are Rime's, and none where they
+    are named XLA's, whose portable product forms it there: what binds a step's compiled `dB` to Rime's
+    launch, where the lowering's composites state only what it may."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import adapted_kernel_gradients, compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import Layout, MeshSpec
+
+    built = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
+    rule = ResidualReads(block_size=2, read_at=TimeReads(knots=2, anchor_shift=True, shortcut=False),
+                         previous_weight=0.0, adapter_rank=32, step_gate=False, memory_lanes=1,
+                         identity_keys=True, core_read=True)
+    batch, seq_len, width = 4, 256, 512
+    model = CausalTransformer(vocab_size=256, emb_features=width, num_heads=4, num_kv_heads=2, head_dim=128,
+                              mlp_features=512, max_seq_len=seq_len, dtype="bfloat16", num_layers=2,
+                              loop=Loop(steps=2, layers=(0, 2), step_norm=False, remat=True, rule=rule))
+    rows = NamedSharding(built, PartitionSpec("fsdp"))
+    ids = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32, sharding=rows)
+    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
+    whole = NamedSharding(built, PartitionSpec())
+    tree = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
+                        nn.unbox(drawn))
+
+    def loss(params, tokens):
+        out = model.apply({**tree, "params": params}, tokens)
+        logits = out[0] if isinstance(out, tuple) else out
+        return jnp.mean(jnp.square(jnp.asarray(logits, jnp.float32)))
+
+    with (compiling_for("sm103", built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
+          placing(Layout(min_shard=1)), generation.chosen(grouped_matmul=grouped, attention="rime")):
+        compiled = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], ids).lower().compile()
+    found = adapted_kernel_gradients(hlo_instructions(compiled), rows=batch // 2 * seq_len * 2, depth=2 * 32,
+                                     width=width)
+    assert bool(found) == (grouped == "rime"), [(inst.target, inst.shapes) for inst in found]
+
+
 def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     """A recomputed loop's training step reading its residuals three layers at a time, compiled for a GPU, its
     blocks under a save list whose spans' reverses recompute each sub-block outside it

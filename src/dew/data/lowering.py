@@ -1628,10 +1628,11 @@ class _Build:
     def share_repeat(self) -> int | None:
         """Where a training read cut per share repeats an order that repeats nowhere (`shared`,
         `concatenated`), as the index of the stage it comes before (`_Lowering.passes_at`): past the whole
-        shuffle its rows reach by index, else at its root (0); None where it repeats none."""
+        shuffle its rows reach by index, else at its root (0), as a read restored to a position naming no
+        such repeat (`unnamed`, `dew.data.plan.SINCE`) goes on reading; None where it repeats none."""
         if self.global_order or not self.training or self.lowering.repeated:
             return None
-        return self.lowering.passes_at
+        return 0 if "passes" in self.unnamed else self.lowering.passes_at
 
     def passing(self, rows: Rows, pipeline: Pipeline, at: int) -> Rows:
         """`rows` past `pipeline`'s stage `at`, repeated where a share's repeat stands after it

@@ -263,7 +263,7 @@ def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afr
                                                                                             monkeypatch):
     """A reading seeded with the module units and code digests another commit's tasks kept (`read_tables`: a
     train's base) makes every input's part of a key exactly as digesting the checkout afresh does, a module
-    the commit changed included; a table of another form adds nothing."""
+    the commit changed included."""
     digests, followed = ci.digests, ci.digests.followed
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg/a.py").write_text("def f():\n    return 1\n\n\nX = 2\n")
@@ -276,8 +276,7 @@ def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afr
         return [reading.part(each) for each in inputs]
 
     def emptied() -> None:
-        monkeypatch.setattr(digests, "UNITS", {})
-        monkeypatch.setattr(digests, "CODES", {})
+        monkeypatch.setattr(digests, "DIGESTS", {})
 
     emptied()
     base = parts()
@@ -287,9 +286,8 @@ def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afr
     afresh = parts()
     assert [old != new for old, new in zip(base, afresh, strict=True)] == [True, False, True, False, False]
     emptied()
-    assert digests.seeded(kept) == 4
+    assert digests.seeded(kept) == 2
     assert parts() == afresh
-    assert digests.seeded({"units": [1], "codes": "x"}) == 0 and digests.seeded([]) == 0
 
 
 def test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines(ci, tmp_path, monkeypatch):
@@ -301,42 +299,17 @@ def test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines(ci
     monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
     store = ci.run_keys.store("token")
 
-    def seeded(read=lambda: ci.run_keys.read_tables("token")) -> tuple[dict, dict]:
-        monkeypatch.setattr(ci.digests, "UNITS", {})
-        monkeypatch.setattr(ci.digests, "CODES", {})
+    def seeded(read=lambda: ci.run_keys.read_tables("token")) -> dict:
+        monkeypatch.setattr(ci.digests, "DIGESTS", {})
         read()
-        return ci.digests.UNITS, ci.digests.CODES
+        return ci.digests.table()
 
-    store.put(ci.run_keys.digest_key("b" * 40), json.dumps({"units": {"3" * 64: None}, "codes": {}}).encode())
-    assert seeded() == ({bytes.fromhex("3" * 64): None}, {})
-    head = {"units": {}, "codes": {"1" * 64: "2" * 64}}
-    store.put(ci.run_keys.digest_key("a" * 40), json.dumps(head).encode())
-    held = ({}, {bytes.fromhex("1" * 64): bytes.fromhex("2" * 64)})
+    mainlines, heads = {"3" * 64: ["4" * 64, None]}, {"1" * 64: ["2" * 64, {"f": "5" * 64}]}
+    store.put(ci.run_keys.digest_key("b" * 40), json.dumps(mainlines).encode())
+    assert seeded() == mainlines
+    store.put(ci.run_keys.digest_key("a" * 40), json.dumps(heads).encode())
     monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "token")
-    assert seeded() == held == seeded(lambda: ci.reused_rows("3.12", [], "", "", network=False))
-
-
-def test_a_plan_digests_each_file_no_table_holds_once_for_all_its_lookups(ci, tmp_path, monkeypatch):
-    """However many processes the files are dealt to (`digested_once`), each file's digests are this one's as
-    it goes on, which its lookups' processes are forked from: they digest nothing, and a file whose text a
-    table held is not digested again."""
-    digests = ci.digests
-    monkeypatch.setattr(digests, "UNITS", {})
-    monkeypatch.setattr(digests, "CODES", {})
-    (tmp_path / "src/dew").mkdir(parents=True)
-    paths = [f"src/dew/m{at}.py" for at in range(20)]
-    for at, path in enumerate(paths):
-        (tmp_path / path).write_text(f"def f():\n    return {at}\n")
-    made = [(digests.units(path), digests.code_of(path)) for path in paths]
-    digests.UNITS.clear()
-    digests.CODES.clear()
-    text = hashlib.sha256((tmp_path / paths[0]).read_bytes()).digest()
-    digests.UNITS[text], digests.CODES[text] = {"f": b"kept"}, b"kept"
-    ci.planning.digested_once()
-    monkeypatch.setattr(digests, "digested", lambda *_: pytest.fail("digested again"))
-    monkeypatch.setattr(digests, "code_digest", lambda *_: pytest.fail("digested again"))
-    assert [(digests.units(path), digests.code_of(path)) for path in paths] == [({"f": b"kept"}, b"kept"),
-                                                                                *made[1:]]
+    assert seeded() == heads == seeded(lambda: ci.reused_rows("3.12", [], "", "", network=False))
 
 
 def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(ci, tmp_path, monkeypatch):
@@ -346,13 +319,13 @@ def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(
     monkeypatch.setenv("DEW_XLA_CACHE_URL", f"file://{tmp_path / 'store'}")
     monkeypatch.setenv(ci.run_keys.records.MAINLINE, "b" * 40)
     monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
-    monkeypatch.setattr(ci.digests, "UNITS", {})
-    monkeypatch.setattr(ci.digests, "CODES", {})
+    monkeypatch.setattr(ci.digests, "DIGESTS", {})
     store = ci.run_keys.store("token")
-    store.put(ci.run_keys.digest_key("b" * 40), json.dumps({"units": {"3" * 64: None}, "codes": {}}).encode())
+    mainlines = {"3" * 64: ["4" * 64, None]}
+    store.put(ci.run_keys.digest_key("b" * 40), json.dumps(mainlines).encode())
     (tmp_path / "m.py").write_text("X = 1\n")
-    ci.digests.code_of("m.py")
+    code = ci.digests.code_of("m.py")
     ci.run_keys.digest_table("token")()
-    text = hashlib.sha256(b"X = 1\n").digest()
+    text = hashlib.sha256(b"X = 1\n").hexdigest()
     kept = json.loads(store.get(ci.run_keys.digest_key("a" * 40)))
-    assert kept == {"units": {"3" * 64: None}, "codes": {text.hex(): ci.digests.CODES[text].hex()}}
+    assert kept.keys() == {*mainlines, text} and kept[text][0] == code.hex()

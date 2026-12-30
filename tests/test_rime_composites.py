@@ -1167,14 +1167,14 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
             advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
-        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode):
+        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode, attention="rime"):
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode
         selected = {(route.choice, route.kernel) for route in routes}
         assert ("gated_mlp", "fused") in selected and ("grouped_matmul", "rime") in selected, (
             scan_mode, selected)
         for spec in (MeshSpec(), MeshSpec(stage=2)):
-            with generation.chosen(layer_scan=scan_mode):
+            with generation.chosen(layer_scan=scan_mode, attention="rime"):
                 step_lowered = lowered_step(model, "sm103", 2, spec, 16)
             step_compiled = step_lowered.compile()
             rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]

@@ -107,6 +107,14 @@ def row_lengths(pipeline: Pipeline) -> frozenset[int | None]:
     return frozenset().union(*map(row_lengths, nested)) if nested else frozenset({None})
 
 
+def fields_past(stage: Stage, fields: Collection[str]) -> frozenset[str] | None:
+    """The fields records holding `fields` hold past `stage`, as its facts say (`_after`): an order, a
+    selection or a placement keeps them, a step that declares what it makes says which; None where it changes
+    records without saying how, which leaves their fields unknown."""
+    held = _after(stage, {"fields": dict.fromkeys(fields)}).get("fields")
+    return frozenset(held) if isinstance(held, Mapping) else None
+
+
 def _after(stage: Stage, facts: Mapping[str, object]) -> Mapping[str, object]:
     if isinstance(stage, _KEEPS):
         return facts

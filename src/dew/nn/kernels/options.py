@@ -1173,7 +1173,8 @@ class OuterProgram:
         exactly that program. A racing writer may not have published them yet."""
         with interrupts_held(), self._compiling:
             if reads is not None:
-                self._programs[program] = reads
+                if _facts.reusable(reads):
+                    self._programs[program] = reads
                 return reads
             found = self._programs.get(program)
         if found is None or not _facts.still(found):
@@ -1287,7 +1288,7 @@ class OuterProgram:
             if kept is None:
                 continue
             kept_reads = _facts.copied(kept.reads)
-            if kept_reads.keys() != captured.keys():
+            if not _facts.reusable(kept_reads) or kept_reads.keys() != captured.keys():
                 continue
             if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
                 return kept.executable
@@ -1351,7 +1352,10 @@ class OuterProgram:
 
     def _kept_under(self, key: Hashable, kept: _Kept) -> None:
         """Keep `kept` under `key` (`_kept`), first, past any it replaces (its executable's or its
-        compile's). Called with `_compiling` held."""
+        compile's), none where its trace read what no fact states (`_facts.reusable`). Called with
+        `_compiling` held."""
+        if not _facts.reusable(kept.reads):
+            return
         self._kept[key] = (kept, *(each for each in self._kept.get(key, ()) if each.executable is not
                                    kept.executable and each.reserved != kept.reserved))
 
@@ -1893,7 +1897,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`: the traced values a model's layers
     read from its own call, `_cache.traced_ambient`, among them; and of JAX's trace context, Dew's contexts so
-    read, `_cache.FACT_STATES`): its holding asks each fact again where it is taken. A Rime
+    read, `_cache.FACT_STATES`, and those read only as the scope facts answer within, `_cache.SCOPE_STATES`):
+    its holding asks each fact again where it is taken. A Rime
     launch verdict excludes outer parameter storage, serving reach and staging (`OUTSIDE_LAUNCH`)."""
     import decimal
     import os
@@ -1909,8 +1914,10 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     if facts_apart:
-        # Dew's contexts read only as facts (`_cache.FactContext`), which the holding asks where it is taken.
-        traced = tuple(None if at in _cache.FACT_STATES else value for at, value in enumerate(traced))
+        # Dew's contexts read only as facts (`_cache.FactContext`) or as their scope, which the holding asks
+        # where it is taken.
+        apart_states = _cache.FACT_STATES | _cache.SCOPE_STATES
+        traced = tuple(None if at in apart_states else value for at, value in enumerate(traced))
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
              | (_cache.OUTSIDE_LAUNCH if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
@@ -2349,6 +2356,7 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
     with _records.scoped(_RAN, ran), _facts.recording() as reads:
+        _facts.entered()
         returned = call()
     return returned, reads if ran else None
 

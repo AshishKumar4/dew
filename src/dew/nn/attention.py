@@ -133,8 +133,10 @@ pallas splash kernel, with the older pallas flash kernel behind it for the
 calls splash's mask descriptor cannot carry.
 'rime' is Rime's attention (`attention_rime.attend`): the call's visibility as spans, its bias in one of
 Rime's forms, a softcap, sinks and dropout, on Rime's native launch on a GPU and its meaning in XLA
-elsewhere, which walks the keys a block at a time. 'auto' takes it on every GPU where its plan admits the
-call's launches (`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
+elsewhere, which walks the keys a block at a time. 'auto' takes the reference Rime's launches are measured
+behind on a GPU generation where it takes the call (FlashAttention on an A100 and an H100, cuDNN on a B200 and
+a B300: `attention_kernels.MEASURED_REFERENCES`), else Rime's where its plan admits the call's launches
+(`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
 'cudnn_inference' run FlashAttention's or cuDNN's forward for a call no derivative is taken of and Rime's
 for one differentiated (`attention_kernels.primal_alone`): every kernel the attention selector holds is
 named here, so a run naming any of them (`dew.kernels.use(attention="flash_inference")`) traces.
@@ -271,30 +273,25 @@ def dense_bias(bias, keys: int | None = None):
     return bias.dense() if isinstance(bias, SeparableBias) else bias
 
 
-def widen_value_heads(query, value):
-    """Zero-pad `value`'s head axis out to the query's width.
+def one_head_width(query, key, value) -> tuple[jax.Array, jax.Array, jax.Array, float]:
+    """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the
+    value's, and the logits' scale at the query's own width: a zero query and key column adds nothing to a
+    logit and a zero value column gives a zero output column the caller crops (DeepSeek's latent attention,
+    values of 128 beside queries of 192; transformers pads FlashAttention alike), so a kernel taking an
+    explicit scale (jax's cuDNN attention) computes the call of any widths at the one it runs, and one of
+    none a call of values no wider than its queries (`attention_kernels.VALUE_WIDTH`)."""
+    width = max(query.shape[-1], value.shape[-1])
 
-    `jax.nn.dot_product_attention` refuses a value narrower than the key, which
-    is DeepSeek's latent attention (`v_head_dim` 128 against a 192-wide query in
-    every released V2/V3 config). Each value column is its own sum, so a zero
-    column gives a zero output column the caller crops; transformers 5.16.1 pads
-    FlashAttention the same way (integrations/flash_attention.py:63). A wider
-    value raises: padding the query and key would move the kernel's 1/sqrt(d)
-    off the query's width.
-    """
-    width, v_width = query.shape[-1], value.shape[-1]
-    if v_width > width:
-        raise ValueError(
-            "fused attention runs one head width for the keys and the values, "
-            f"and a value head of {v_width} is wider than the query head of "
-            f"{width}: the kernel would scale the logits by the padded width. "
-            "Use the reference implementation (dew.kernels.use(attention='reference')).")
-    return jnp.pad(value, ((0, 0),) * (value.ndim - 1) + ((0, width - v_width),))
+    def padded(x):
+        return jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, width - x.shape[-1]),))
+
+    return padded(query), padded(key), padded(value), query.shape[-1] ** -0.5
 
 
 def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
                     key_value_seq_lengths=None, segment_ids=None, max_segments: int | None = None):
-    """Run jax's cudnn flash attention over any sequence length.
+    """Run jax's cudnn flash attention over any sequence length, of any query and value widths at the
+    query's scale (`one_head_width`).
 
     cudnn has no backward pass for an odd query or key length (77 CLIP text
     tokens, most text-plus-image sequences), so one zero row pads it even. The
@@ -307,9 +304,10 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
     (`packed_runs`: each document, and each row's padding after them, a
     sequence), as FlashAttention runs them, the padded row in none.
     """
+    query, key, value, scale = one_head_width(query, key, value)
     if segment_ids is not None:
         assert max_segments is not None, "cuDNN packs a call's documents bounded alone (`cudnn_packs`)"
-        return _cudnn_packed(query, key, value, causal, sliding_window, segment_ids, max_segments)
+        return _cudnn_packed(query, key, value, causal, sliding_window, segment_ids, max_segments, scale)
     q_len, kv_len = query.shape[-3], key.shape[-3]
     # jax's cudnn call takes a mask or bias only at the full [.., Q, K]
     # (check_layout in jax/_src/cudnn/fused_attention_stablehlo.py), so a
@@ -332,7 +330,8 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
     if kv_lengths is None and kv_pad:
         kv_lengths = jnp.full(key.shape[:1], kv_len, jnp.int32)
 
-    local = functools.partial(_jax_nn, causal=causal, sliding_window=sliding_window, implementation='cudnn')
+    local = functools.partial(_jax_nn, causal=causal, sliding_window=sliding_window, implementation='cudnn',
+                              scale=scale)
     out = on_attention_shards(local, query, key, value,
                     bias=(None if bias is None else four_dimensional(bias), SCORES),
                     mask=(None if mask is None else four_dimensional(mask), SCORES),
@@ -340,10 +339,11 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
     return out[:, :q_len] if q_pad else out
 
 
-def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, max_segments: int):
+def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, max_segments: int,
+                  scale: float):
     """`cudnn_attention` of packed rows (`packed_runs`) through jax's cuDNN attention's packed layout (its
-    ragged offsets, `fused_attention_stablehlo.dot_product_attention`), at jax.nn's scale and masks: a
-    sequence's padding ends it, causality and a window behind the query within it."""
+    ragged offsets, `fused_attention_stablehlo.dot_product_attention`), at the logits' `scale` and jax.nn's
+    masks: a sequence's padding ends it, causality and a window behind the query within it."""
     from jax._src.cudnn import fused_attention_stablehlo as cudnn
 
     length = query.shape[-3]
@@ -356,8 +356,7 @@ def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, 
 
     def local(query, key, value, offsets, lengths):
         out = cudnn.dot_product_attention(
-            query, key, value, None, None, lengths, lengths, offsets, offsets,
-            scale=1.0 / math.sqrt(query.shape[-1]),
+            query, key, value, None, None, lengths, lengths, offsets, offsets, scale=scale,
             mask_type=cudnn.MaskType.PADDING_CAUSAL if causal else cudnn.MaskType.PADDING,
             sliding_window_length=behind)
         assert isinstance(out, jax.Array), "its FP8 path alone returns the amaxes beside the output"
@@ -369,11 +368,12 @@ def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, 
 
 
 def _jax_nn(query, key, value, bias=None, mask=None, key_value_seq_lengths=None, *, causal: bool,
-            sliding_window, implementation: Literal["xla", "cudnn"]):
-    """jax.nn's attention of the call on its `implementation`, 'xla' or 'cudnn': a window of (l, r) keeps
-    the l keys before the query and the r after it, the sides `window_sides` counts."""
+            sliding_window, implementation: Literal["xla", "cudnn"], scale: float | None = None):
+    """jax.nn's attention of the call on its `implementation`, 'xla' or 'cudnn', its logits at `scale`
+    (jax.nn's own, the query's width's, where None): a window of (l, r) keeps the l keys before the query
+    and the r after it, the sides `window_sides` counts."""
     return jax.nn.dot_product_attention(
-        query, key, value, bias=bias, mask=mask, is_causal=causal,
+        query, key, value, bias=bias, mask=mask, scale=scale, is_causal=causal,
         key_value_seq_lengths=key_value_seq_lengths,
         local_window_size=None if sliding_window is None else window_sides(causal, sliding_window),
         implementation=implementation)
@@ -1341,7 +1341,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     `implementation` names the kernel (`AttentionImpl`, dispatched by `attention_kernel`, whose
     `route` and `deciding` these are); the parameter tree never depends on it. Keys and
     values may carry fewer heads (grouped-query attention) and the value a narrower head width
-    (DeepSeek's latent attention, `widen_value_heads`), so kernel selection reads the query alone.
+    (DeepSeek's latent attention, `one_head_width`), so kernel selection reads the query alone.
 
     `causal` restricts query i to keys 0..i, top-left aligned like jax's
     is_causal, and `sliding_window=w` to the w most recent of those, or
@@ -1431,20 +1431,21 @@ def _scaled_dot_product_attention_body(
     value, in_key = _value_of(key, value)
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
+    # One form of the documents before any placement reads which side each lies on (`query_axes`).
+    segment_ids = _documents_of(segment_ids, key_segment_ids)
     shards = sequence_shards()
     if shards == 1:
         # Whole sequences, which an Explicit mesh may have typed split over its sequence axis: its prologues'
         # sides too, which a route taking none applies beside its queries and keys.
-        (query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids, key_segment_ids,
-         block_groups, image_groups, key_valid, key_runs, places, query_slots) = whole_sequence_operands(
+        (query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids, block_groups,
+         image_groups, key_valid, key_runs, places, query_slots) = whole_sequence_operands(
             query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids=segment_ids,
-            key_segment_ids=key_segment_ids, block_groups=block_groups, image_groups=image_groups,
-            key_valid=key_valid, key_runs=key_runs, places=places, query_slots=query_slots)
+            block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+            places=places, query_slots=query_slots)
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
     words = _dropping(dropout_rate, deterministic, dropout_rng)
-    segment_ids = _documents_of(segment_ids, key_segment_ids)
     # Every row- and head-scoped id the call's, before any route, fold or split reads it.
     check_rows(query.shape, {name: ids for name, ids in {
         "segment_ids": segment_ids, "key_value_seq_lengths": key_value_seq_lengths,
@@ -1670,8 +1671,10 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     its products (`products_precision`).
     """
     v_head_dim = value.shape[-1]
-    if v_head_dim != query.shape[-1] and implementation != 'rime':
-        value = widen_value_heads(query, value)
+    # cuDNN takes the call at one head width and the query's own scale (`cudnn_attention`); a kernel of no
+    # explicit scale its values no wider than its query (`attention_kernels.VALUE_WIDTH`), padded out.
+    if v_head_dim != query.shape[-1] and implementation not in ('rime', 'cudnn'):
+        query, key, value, _ = one_head_width(query, key, value)
 
     if implementation == 'cudnn':
         out = cudnn_attention(query, key, value, bias, mask, causal, sliding_window, key_value_seq_lengths,
@@ -1736,12 +1739,12 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
 def forward_mode_attention():
     """Trace the attention calls inside for `jax.jvp`.
 
-    Splash takes its own derivative at every order. TPU Flash and GPU
-    kernels with only a reverse-mode rule need a forward-mode tangent.
-    Inside this context each such call keeps the fused kernel for its value and
-    takes its tangent from the reference path's JVP, which materializes the
-    `[B, H, Q, K]` probabilities once. Consistency models (sCM, rCM) run their
-    JVP inside it and train outside it, on the fused backward.
+    Splash takes its own derivative at every order, and a GPU kernel with only a reverse-mode rule takes
+    its forward mode from Rime's meaning walked a block of keys at a time at every call (`_ran`). Inside
+    this context a GPU call prefers Rime's launch, its value and its tangent one walk
+    (`attention_kernels._reference_takes`), and TPU Flash keeps its fused kernel for its value and takes
+    its tangent from the reference path's JVP, which materializes the `[B, H, Q, K]` probabilities once.
+    Consistency models (sCM, rCM) run their JVP inside it and train outside it, on the fused backward.
     """
     with _cache.FORWARD_MODE_ATTENTION(1):
         yield
@@ -1964,9 +1967,16 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
                                       *arms.arrays, *arms.operands, primal_alone=True,
                                       parameters=arms.parameters)
     fused = on(kernel, fill, takes=arms.hooked and kernel == 'rime')
-    if not _cache.FORWARD_MODE_ATTENTION.value or not reverse_only(kernel):
+    if not reverse_only(kernel):
         return fused(*arms.arrays, *arms.operands)
-    return forward_differentiable(fused, on('reference', fill), *arms.arrays, *arms.operands,
+    walk = on('rime', fill)
+
+    def walked(*arrays):  # Rime's meaning walked a block of keys at a time (`BLOCKWISE`'s), no launch.
+        with composites.meaning():
+            return walk(*arrays)
+
+    # Its custom VJP its reverse mode, as measured; Rime's walk its forward mode (an ordinary jvp's).
+    return forward_differentiable(fused, walked, *arms.arrays, *arms.operands, own_reverse=True,
                                   parameters=arms.parameters)
 
 
@@ -2069,7 +2079,7 @@ def unlowered_launch[Tree](choice: str, kernel: str, why: str, like: Tree) -> Tr
 
 
 def forward_differentiable(value, tangent, *arrays, precision: str | None = None, primal_alone: bool = False,
-                           parameters: tuple[int, ...] = ()):
+                           own_reverse: bool = False, parameters: tuple[int, ...] = ()):
     """`value(*arrays)`, whose JVP is `tangent`'s: a kernel that defines only
     its reverse-mode derivative, or none, takes its derivatives from a
     reference computing the same function, reverse mode as the transposed JVP.
@@ -2082,7 +2092,8 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     of, and a differentiated call's output is `tangent`'s too: its forward and its derivatives one
     kernel's (a split route's FlashAttention or cuDNN forward beside Rime's training, `primal_alone`). The
     arrays at `parameters` are the call's parameters (a bias, the sinks), whose gradients reverse mode
-    forms with the others' cotangents (`derivatives.with_tangents_formed_at`)."""
+    forms with the others' cotangents (`derivatives.with_tangents_formed_at`). With `own_reverse`, `value`'s
+    own custom VJP is its first-order reverse, `tangent`'s every other derivative (`Realization.pulled`)."""
     def meaning(*arrays):
         with contextlib.nullcontext() if precision is None else _facts.at_matmul_precision(precision):
             return tangent(*arrays)
@@ -2092,8 +2103,14 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     def formed(*tangents):
         return with_tangents_formed_at(tuple(tangents), parameters)
 
+    def pulled(pullback, arrays, cotangent, live):
+        whole = jax.tree.leaves(pullback(cotangent))
+        return tuple(whole[index] for index in live)
+
+    stated = ({"forward": lambda *arrays: jax.vjp(value, *arrays), "pulled": pulled, "nested": False}
+              if own_reverse else {"schedule": formed, "differentiated_meaning": primal_alone})
     attend = bind(Statement("test_a_fused_attention_call_in_forward_mode_holds_every_order", meaning=meaning),
-                  Realization(value, kind=KernelGlue(), schedule=formed, differentiated_meaning=primal_alone))
+                  Realization(value, kind=KernelGlue(), **stated))
     return attend(*arrays)
 
 
@@ -2154,8 +2171,8 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
         else:
             mask = with_documents(mask, segment_ids)
         # cuDNN takes the documents it runs no packed sequences of as their mask, an additive bias
-        # (`kernel_for_materialized_mask`): a cache's aligned ones as it took a cache's mask, a call's own
-        # unbounded ones where cuDNN is named.
+        # (`kernel_for_materialized_mask`), only where it is named: aligned ones or a call's own unbounded
+        # ones, which automatic selection keeps compact (`attention_kernels.CUDNN_SUPPORTS`' documents).
         segment_ids = None
 
     def reference(query, key, value, bias, sinks, mask, segment_ids):
