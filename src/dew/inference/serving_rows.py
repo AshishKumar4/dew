@@ -176,9 +176,10 @@ class NextPiece(NamedTuple):
     """A seated row's next prompt piece as every process reads it to size a step (`Server._sized`): the tokens
     of its prompt it covers, `start` to `end`; `least`, the end of the shortest it could be instead; `most`,
     the tokens it is padded to at most where it holds no more of them than that (`Row.cut`, else the server's
-    `chunk`; 0 for no bound); its prompt's `length`; the group `fields` it carries; the row's `seat`; and
-    the seats of the rows it goes `after`: those still to write a page it reads (`Pages.reserve`'s `whole`),
-    whose pieces run in its step or before it."""
+    `chunk`; 0 for no bound); its prompt's `length`; the group `fields` it carries; the row's `seat`, which
+    counts its own process's rows alone; its `turn`, which orders the rows of every process (`Row.turn`,
+    `oldest`); and the seats of the rows it goes `after`: those still to write a page it reads
+    (`Pages.reserve`'s `whole`), whose pieces run in its step or before it."""
 
     start: int
     end: int
@@ -187,12 +188,19 @@ class NextPiece(NamedTuple):
     length: int
     fields: tuple[str, ...]
     seat: int
+    turn: Sequence[int]
     after: Sequence[int] = ()
 
     @property
     def final(self) -> bool:
         """Whether it ends its prompt."""
         return self.end == self.length
+
+
+def oldest(waiting: Mapping[int, Sequence[NextPiece]]) -> int:
+    """The group of `waiting`, each one's pieces oldest first, whose first was seated before the others',
+    whichever process seated it (`NextPiece.turn`): the lowest group of those seated at one turn."""
+    return min(waiting, key=lambda group: (*waiting[group][0].turn, group))
 
 
 def group_spans(groups: Mapping[str, np.ndarray]) -> list[tuple[int, int]]:
@@ -318,6 +326,9 @@ class Row:
     ones its step writes (`Server._tables`)."""
     seat: int = 0
     """The row's place in its server's seating order: a full pool preempts the row seated last first."""
+    turn: tuple[int, int] = (0, 0)
+    """When the row was seated, as every process of its server counts it: the iterations the server had run,
+    which they step together, and its place among those its own process seated then."""
     slot: int = -1
     """The slot the row is seated in, which a server moves it down from as rows below it end
     (`Server._compacted`)."""

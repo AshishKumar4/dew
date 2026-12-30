@@ -31,6 +31,7 @@ from dew.inference.serving_rows import (
     Row,
     Rows,
     block_width,
+    oldest,
     padded_count,
     padded_counts,
 )
@@ -371,6 +372,11 @@ class StepSizes:
         return padded_count(highest, self.group)
 
     @property
+    def runs(self) -> list[int]:
+        """The rows of each group a step may run (`run`), the most first."""
+        return padded_counts(self.group, self.group) if isinstance(self.rows, PagedRows) else [self.group]
+
+    @property
     def block(self) -> int:
         """The tokens a decoding step feeds a row at most: one, or a speculative block's."""
         plan = self.rows.placement.plan
@@ -444,9 +450,8 @@ class StepSizes:
         rows until a smaller one pays for its compile (`Padding`)."""
         if not self.repeatable:
             return [self.whole]
-        counts = padded_counts(self.group, self.group) if isinstance(self.rows, PagedRows) else [self.group]
         reaches = self.buckets()
-        return [Held(slots, fed, rows) for rows in counts
+        return [Held(slots, fed, rows) for rows in self.runs
                 for fed in self._widths(rows, 1, self.decode_steps) for slots in reaches]
 
     def spared(self, ran: Step, smaller: Step) -> float:
@@ -582,7 +587,7 @@ class StepSizes:
         reader."""
         widths = {group: [self.piece([(piece.start, piece.end, piece.most)]).width for piece in rows]
                   for group, rows in waiting.items()}
-        first = min(waiting, key=lambda group: (waiting[group][0].seat, group))
+        first = oldest(waiting)
         fields, step = waiting[first][0].fields, widths[first][0]
         taken: dict[int, list[NextPiece]] = {}
         alike: dict[int, int] = {}

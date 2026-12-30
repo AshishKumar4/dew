@@ -167,6 +167,7 @@ from dew.inference.serving_rows import (
     admission_of,
     admitted_writes,
     group_spans,
+    oldest,
     padded_count,
     padded_counts,
     piece_end,
@@ -1477,7 +1478,7 @@ class Server:
         and what this step was sized to (`Row.cut`), with the end of the shortest it could be."""
         ends = self._ends(row, row.prefilled, group_spans(row.groups))
         return NextPiece(row.prefilled, ends(cut=row.cut), ends(cut=1), row.cut or self.rows.chunk or 0,
-                         len(row.prompt), tuple(sorted(row.groups)), row.seat)
+                         len(row.prompt), tuple(sorted(row.groups)), row.seat, row.turn)
 
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
@@ -1812,11 +1813,11 @@ class Server:
         # After seating: a request another thread submitted while the queue
         # was read is seated too, and is admitted after it was submitted.
         now = time.perf_counter()
-        for slot, row in seated:
+        for place, (slot, row) in enumerate(seated):
             if row.ticket.admitted is None:
                 row.ticket.admitted = now
             self._seats += 1
-            row.seat, row.slot = self._seats, slot
+            row.seat, row.turn, row.slot = self._seats, (self.steps, place), slot
             self._rows[slot] = row
             if row.restore is not None:
                 self._restores.append((slot, row.restore))
@@ -2015,7 +2016,7 @@ class Server:
             laned = False
             counts, cut, lost = padded()
             size, known, lacking = fitted(counts, groups)
-        first = min(groups, key=lambda group: (waiting[group][0].seat, group))
+        first = oldest(waiting)
         if size is None and lacking is None and len(groups) > 1:
             groups = (first,)
             size, known, lacking = fitted((1,), groups)

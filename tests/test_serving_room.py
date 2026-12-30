@@ -52,6 +52,7 @@ from dew.inference.serving_room import (
     shorter,
     stand_in,
 )
+from dew.inference.serving_rows import NextPiece
 from dew.inference.serving_sizes import Padding
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import options
@@ -1098,6 +1099,38 @@ def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once
     one = Server.from_task(lone, slots=8, capacity=128, admission=1, cache=DenseKV())
     assert_drawn_alone(served(one, requests), lone, requests)
     assert {size.rows for size in sizes_run(one)} == {1}
+
+
+def test_the_prompt_seated_first_sets_a_steps_width_whichever_process_seated_it():
+    """Each process of a server counts the rows it seats itself, so the seats of one that seated few are low.
+    The step takes the width of the prompt that has waited longest by the count the processes share: a long
+    one of a busy process goes before a short one an idle process seated after it, which rides along where
+    rows are left over, and is not passed over by every such prompt the idle process seats."""
+    sizes = Server.from_task(flow_task("biased"), slots=2, capacity=128, cache=DenseKV()).sizes
+
+    def waits(tokens: int, seat: int, turn: tuple[int, int]) -> list[NextPiece]:
+        return [NextPiece(0, tokens, tokens, 0, tokens, (), seat, turn)]
+
+    idle, busy = waits(3, seat=2, turn=(9, 0)), waits(70, seat=500, turn=(4, 1))
+    assert sizes.bucketed({0: idle, 1: busy}) == ({0: idle, 1: busy}, {0: 0, 1: 1})
+    # Seated at one iteration, each the first its process seated then: the lower group's goes first.
+    assert sizes.bucketed({0: waits(3, 2, (4, 0)), 1: waits(70, 500, (4, 0))})[1] == {0: 1}
+
+
+def test_a_policy_that_reads_its_rows_tokens_beside_others_alone_is_handed_their_prompts():
+    """A caller's transform may take one path for one row and another for several. One that draws each row's
+    first prompt token again, where it draws several, does so from its first draw to its last: the server
+    writes the prompts into its rows' histories though a step of one row reads none."""
+    def opening(state, logits):
+        if state.rows == 1:
+            return logits
+        rows = jnp.arange(state.rows)
+        first = state.tokens[rows, jnp.argmax(state.valid, axis=1)]
+        return jnp.full_like(logits, -jnp.inf).at[rows, first].set(0.0)
+
+    server = Server.from_task(task(Sampling(logits=(opening,)), 64), slots=2, capacity=64, cache=DenseKV())
+    tickets = served(server, [((3, 1, 2), 6), ((5, 6, 7, 8), 4)])
+    assert [list(ticket.tokens) for ticket in tickets] == [[3] * 6, [5] * 4]
 
 
 class ToldForwards(CausalTransformer):

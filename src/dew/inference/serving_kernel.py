@@ -1228,29 +1228,32 @@ def _admitted_alone(model: nn.Module, params: Variables, pad_id: int, placement:
     pieces go on in the mixed forward runs it beside one padding token a row, every row but theirs left as
     it was."""
     if isinstance(placement, Paged) or not placement.mixed or admission.prefilled is not None:
-        prefilled = placement.prefilled(model, params, pad_id, state, admission, progress)
-        seated = _seated(state, *prefilled, admission, placement.groups)[0]
-        return (_drew(placement, seated, transforms, stopping, grammar, head) if placement.plan is None
-                else (seated, None))
-    decoder, held = state.decoder, jnp.zeros_like(state.active)
-    blank = jnp.full(held.shape, pad_id, state.tokens.dtype)
-    if placement.plan is None:
-        decoder = _mixed_step(model, params, pad_id, placement, decoder, blank, held, admission, progress)
+        left = placement.prefilled(model, params, pad_id, state, admission, progress)
     else:
-        ops = decode_ops(model, params, pad_id, drafting_depths(model, placement.plan), progress)
-        verify = _mixed_verify(model, params, pad_id, placement, ops, admission, progress)
-        after, _, _ = verify(decoder, blank[:, None], held[:, None], staging=True)
-        assert ops.commit is not None and after.rebuilt is not None, "a mixed verify names the rows it admits"
-        # A row that feeds nothing keeps its caches (`DecodeOps.commit`), its scores and its last state.
-        ours = after.rebuilt[:, None]
-        logits, hidden = jax.tree.map(lambda new, old: jnp.where(ours, new, old),
-                                      (after.logits, after.hidden), (decoder.logits, decoder.hidden))
-        decoder = dataclasses.replace(ops.commit(decoder, after, jnp.zeros(held.shape, jnp.int32)),
-                                      rebuilt=None, logits=logits, hidden=hidden)
-    real = jnp.any(real_slots(admission.prompts.token_fields, admission.prompts.tokens.shape), axis=1)
-    seated = _seated(state, decoder, real, admission, placement.groups)[0]
+        left = _verified_alone(model, params, pad_id, placement, state, admission, progress)
+    seated = _seated(state, *left, admission, placement.groups)[0]
     return (_drew(placement, seated, transforms, stopping, grammar, head) if placement.plan is None
             else (seated, None))
+
+
+def _verified_alone(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,
+                    admission: Admission, progress: Progress) -> tuple[DecoderState, jax.Array]:
+    """The decoder state `admission`'s pieces leave in the mixed verify of a server of speculative blocks
+    whose rows feed nothing (`_admitted_alone`), and which pieces hold a real token."""
+    plan, decoder, held = placement.plan, state.decoder, jnp.zeros_like(state.active)
+    assert plan is not None, "a step that samples a token a row runs its lone prompts apart (StepSizes.alone)"
+    blank = jnp.full((held.shape[0], 1), pad_id, state.tokens.dtype)
+    ops = decode_ops(model, params, pad_id, drafting_depths(model, plan), progress)
+    verify = _mixed_verify(model, params, pad_id, placement, ops, admission, progress)
+    after, _, _ = verify(decoder, blank, held[:, None], staging=True)
+    assert ops.commit is not None and after.rebuilt is not None, "a mixed verify names the rows it admits"
+    # A row that feeds nothing keeps its caches (`DecodeOps.commit`), its scores and its last state.
+    ours = after.rebuilt[:, None]
+    logits, hidden = jax.tree.map(lambda new, old: jnp.where(ours, new, old),
+                                  (after.logits, after.hidden), (decoder.logits, decoder.hidden))
+    return (dataclasses.replace(ops.commit(decoder, after, jnp.zeros(held.shape, jnp.int32)),
+                                rebuilt=None, logits=logits, hidden=hidden),
+            jnp.any(real_slots(admission.prompts.token_fields, admission.prompts.tokens.shape), axis=1))
 
 
 def mixed_refusal(model: nn.Module, shapes: Slots, placement: Placement) -> str | None:

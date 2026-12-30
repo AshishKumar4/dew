@@ -173,8 +173,8 @@ class Programs:
 
         self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
         self.reads_history = True
-        """Whether the policy reads the tokens its rows hold (`decoding.reads_history`), as taken until `open`
-        finds it does not."""
+        """Whether the policy reads the tokens its rows hold in a step of any count of rows the server runs
+        (`decoding.reads_history`), as taken until `open` finds it does not."""
         self.over: PoolPrograms
         """The programs that step the rows over the server's cache (`open`)."""
         self.bindings: Bindings = {}
@@ -424,8 +424,8 @@ class Programs:
         checkpoint stores it: laid with its depth contiguous for Rime's decode GEMV, a dense decoder's 16-row
         step took 3.71 ms on an H100 against 2.40 to 2.55 so stored."""
         self.reads_history = decoding.reads_history(
-            self.transforms, self.stopping, width=shapes.tokens.shape[-1],
-            vocab=shapes.decoder.logits.shape[-1])
+            self.transforms, self.stopping, rows=[run * self.groups for run in self.sizes.runs],
+            width=shapes.tokens.shape[-1], vocab=shapes.decoder.logits.shape[-1])
         self.over, said = self.agreed(
             "a server's first step", functools.partial(self.made, model, shapes, variables),
             lambda over: over.compile_s)
