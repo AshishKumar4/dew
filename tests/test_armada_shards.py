@@ -260,17 +260,16 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
                          looks=looks(512))
     assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
-    # A weighed check's units by its own looks, after the last of the site's.
+    # A weighed check's units after the last of the site's: its declared seeds, then the rest of its looks.
     weighed = dataclasses.replace(mark, weighed=staged_units(128), weighed_per_task=320, weighed_timed=128,
                                   weighed_looks=looks(128))
-    past = [(640, 704), (704, 768), (768, 896), (896, 1280)]
-    assert ci.costs.waves_of(weighed) == [*ci.costs.waves_of(mark), *past[:2], (768, 1280)]
+    assert ci.costs.waves_of(weighed) == [*ci.costs.waves_of(mark), (640, 768), (768, 1280)]
     assert ci.costs.waves_of(weighed, 640)[1:] == ci.costs.waves_of(weighed)[4:]
-    assert ci.costs.waves_of(weighed, 704) == [(0, 704), *past[1:]]
-    assert ci.costs.draws_of(weighed)[-3:] == [(704, 768), (768, 1088), (1088, 1280)]
-    assert ci.costs.cut_draws(weighed, {False: None, True: None}, 30.0, stop=704)[-5:] == [
-        (640, 704), (704, 768), (768, 896), (896, 1216), (1216, 1280)]
-    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1216)] == [0, 0, 1, 3]
+    assert ci.costs.waves_of(weighed, 704) == [(0, 704), (704, 768), (768, 1280)]
+    assert ci.costs.draws_of(weighed)[-3:] == [(640, 768), (768, 1088), (1088, 1280)]
+    assert ci.costs.cut_draws(weighed, {False: None, True: None}, 30.0, stop=704)[-4:] == [
+        (640, 704), (704, 768), (768, 1088), (1088, 1280)]
+    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1088)] == [0, 0, 1, 2]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]
     assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),

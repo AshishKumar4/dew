@@ -393,9 +393,13 @@ class Mark:
 
 
 LATER_ROUNDS = 3
-"""The most later waves each of a check-1 site's checks is cut into past its first (`waves_of`): each a round
-of map tasks and a judgement again that a train's longest chain waits for, so a site of more looks than that
-judges several of them in turn over one wave."""
+"""The most later waves a check-1 site's unweighted check is cut into past its first (`waves_of`): each a
+round of map tasks and a judgement again that a train's longest chain waits for, so a site of more looks than
+that judges several of them in turn over one wave."""
+WEIGHED_ROUNDS = 2
+"""The most its weighed check is: each of its tasks weighs for minutes before it draws a unit, so a wave of
+its first look alone takes near as long as one of its declared seeds (2026-12-30: one site's three waves took
+half an hour past every other's end, some 500 s of each task's 660 before its first draw)."""
 
 
 def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
@@ -406,22 +410,22 @@ def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
     else ending at its earliest looks, so a site never draws past its declared seeds before its judgement
     there asks it to, as check 1's two stages drew none (a 512-seed site undecided at 256 drew to 2,560 where
     its declared 512 decided it, test_loop's saturated gate); a `shards` test's units one wave. Its weighed
-    check's units come after, by waves of its own looks, as it weighs only a site its last look leaves
-    undecided (2026-12-30: test_cross_pass drew 1,280 of them where the first 64 decided it, 5,000
-    CPU-seconds a train). A wave ends at a look, so a judge's ask past its pool (`map_judge.ask_later`, to its
-    next look) is the next wave's."""
+    check's units come after, by waves of its own looks, `WEIGHED_ROUNDS` at most, as it weighs only a site
+    its last look leaves undecided (2026-12-30: test_cross_pass drew 1,280 of them where the first 64 decided
+    it, 5,000 CPU-seconds a train). A wave ends at a look, so a judge's ask past its pool
+    (`map_judge.ask_later`, to its next look) is the next wave's."""
     if not mark.looks:
         return [(0, mark.units)]
     first = next((end for end in mark.ends if end >= stop), mark.ends[-1])
 
-    def rounds(looks: Iterable[int], declared: int, last: int) -> list[int]:
+    def rounds(looks: Iterable[int], declared: int, last: int, most: int) -> list[int]:
         later = [look for look in looks if look > first]
         held = {look for look in (declared, last) if look in later}
-        return sorted({*held, *[look for look in later if look not in held][:LATER_ROUNDS - len(held)]})
+        return sorted({*held, *[look for look in later if look not in held][:most - len(held)]})
 
-    ends = [first, *rounds(mark.looks, mark.timed, mark.units),
+    ends = [first, *rounds(mark.looks, mark.timed, mark.units, LATER_ROUNDS),
             *rounds((mark.units + look for look in mark.weighed_looks), mark.units + mark.weighed_timed,
-                    mark.units + mark.weighed)]
+                    mark.units + mark.weighed, WEIGHED_ROUNDS)]
     return list(zip([0, *ends[:-1]], ends, strict=True))
 
 
