@@ -284,17 +284,17 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
         if not held:  # Where an earlier Dew refused the join (row 21342): the fields' own columns too.
             offered = [(*each.fields, *each.owned) for each in arrived]
             held = [field for field in offered[0] if all(field in names for names in offered)]
-        columns = frozenset.intersection(*(each.held for each in arrived))
-        layouts = _agreed(held, arrived) if reading == WorkBalance.CARRIED else None
-        if layouts is not None and not any(layouts[field] or field in columns for field in held):
-            # Names their chains read work under that no column holds and whose layouts share no column
-            # (each chain's another's): the fields' own columns they all hold, by their size where their
-            # layouts share none either.
-            owners = [field for field in arrived[0].owned
-                      if field in columns and all(field in (*each.fields, *each.owned) for each in arrived)]
-            held, layouts = (owners, _agreed(owners, arrived)) if owners else (held, layouts)
-        return carried(sorted(held, key=lambda field: field != TOKEN_FIELDS[0]), sorted(columns), stages,
-                       layouts)
+        columns = sorted(frozenset.intersection(*(each.held for each in arrived)))
+        held = sorted(held, key=lambda field: field != TOKEN_FIELDS[0])
+        if reading != WorkBalance.CARRIED:
+            return carried(held, columns, stages)
+        # After the names their chains read work under, the fields' own columns they all hold, carried
+        # through the join's own stages with them: read where none of those names survives them, no column
+        # holding it and its layouts sharing none (each chain's another's), or the stages removing it, by
+        # the columns of its own layout they all hold alike, else by its size.
+        fields = [*held, *(field for field in arrived[0].owned if field not in held
+                           and all(field in (*each.fields, *each.owned) for each in arrived))]
+        return carried(fields, columns, stages, _agreed(fields, arrived))
     if isinstance(pipeline.source, PackedLayout):
         pack = pipeline.source.packed_layout()[0]
         return carried(pack.fields, _made(pack, reading), stages)
