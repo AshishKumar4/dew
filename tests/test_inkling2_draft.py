@@ -427,10 +427,10 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
 
 @pytest.mark.parametrize('holes', [True, False])
 def test_a_named_kernel_reads_a_given_context_and_the_block_as_one_softmax(holes):
-    """A block's bf16 queries over an uncached context and the block's own keys, through jax.nn's attention
-    where the run names it, on par with the formula's one softmax over both from float64 (check 1): a row
-    that sees every other key of the context, its last few, a run cut short with gaps, or none; and, where
-    nothing marks the keys, every row all of them."""
+    """A block's bf16 queries over an uncached context and the block's own keys, where the run names jax.nn's
+    attention, on par with jax.nn's own call over the two as they lie and the mask they mean, from the one
+    softmax over both in float64 (check 1): a row that sees every other key of the context, its last few, a
+    run cut short with gaps, or none; and, where nothing marks the keys, every row all of them."""
     slots = np.arange(40)
     seen = np.stack([slots % 2 == 0, slots >= 31, (slots % 7 > 0) & (slots < 30), slots < 0])
     draw = normal_drawn(0x3C80, (4, 8, 4, 64), *((4, 40, 2, 64),) * 2, *((4, 8, 2, 64),) * 2,
@@ -441,8 +441,16 @@ def test_a_named_kernel_reads_a_given_context_and_the_block_as_one_softmax(holes
         with generation.chosen(attention='xla'):
             return context.attended(query, *own, None).astype(query.dtype)
 
-    formula = functools.partial(_one_softmax, seen=seen if holes else np.ones_like(seen), rounded=True)
-    assert_as_exact(attended, formula, draw, f'a block beside a given context, holes {holes}', seeds=16)
+    marked = seen if holes else np.ones_like(seen)
+
+    def jaxs(query, keys, values, own_keys, own_values):
+        held, read = (jnp.repeat(jnp.concatenate(pair, axis=1), 2, axis=2)
+                      for pair in ((keys, own_keys), (values, own_values)))
+        sees = np.concatenate([marked, np.ones(own_keys.shape[:2], bool)], axis=1)[:, None, None]
+        return jax.nn.dot_product_attention(query, held, read, mask=jnp.asarray(sees))
+
+    assert_as_exact(attended, jaxs, draw, f'a block beside a given context, holes {holes}', seeds=16,
+                    truth_fn=functools.partial(_one_softmax, seen=marked, rounded=False))
 
 
 @pytest.mark.parametrize('target, named, dtype, preferred, kernel', [
@@ -456,7 +464,8 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
     over the context and the block joined, by the attention's own rules, which hand jax.nn's long fp32 sums
     on a CPU to the reference and refuse a kernel the target has not. A row's real keys are one run, which a
     named kernel is told by how many they are: no mask over them is formed, which cuDNN would read as a dense
-    bias of every query's every key (row 21330)."""
+    bias of every query's every key (row 21330). On a GPU a block's few queries over a length are a decode
+    step's, whose selector answers for a named kernel."""
     from reference_error import equations
 
     valid = np.arange(CONTEXT[1])[None] < np.array([0, 3, 40, CONTEXT[1]])[:, None]
@@ -471,10 +480,13 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
                 generation.chosen(**named_here)), generation.routes() as routes:
             program = jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
                 {'cache': cache}, *operands)
-        return [each for each in routes if each.choice == generation.Choice.ATTENTION], program
+        attention, decode = ([each for each in routes if each.choice == choice] for choice in (
+            generation.Choice.ATTENTION, generation.Choice.DECODE))
+        return attention or decode, program
 
     [route], _ = read(named)
-    assert (route.preferred, route.kernel, route.forced) == (preferred, kernel, named)
+    assert (route.preferred, route.kernel) == (preferred, kernel)
+    assert route.forced == (named if route.choice == generation.Choice.ATTENTION else None)
     assert (route.refusal is not None) == (kernel != preferred)
     if target is None:
         with pytest.raises(KernelRefused):
