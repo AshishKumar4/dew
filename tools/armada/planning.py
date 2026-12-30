@@ -11,6 +11,7 @@ import json
 import math
 import multiprocessing
 import os
+import resource
 import sys
 import threading
 import time
@@ -132,6 +133,9 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     if count <= 1:
         return [work(rows)]
     forked = multiprocessing.get_context("fork")
+    # Three descriptors a process: 341 of them are past the 1,024 that most shells give, and a machine has 360 CPUs.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
     def answered(some: list[tuple[str, str]], sends: Connection) -> None:
         sends.send(work(some))
@@ -834,7 +838,7 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
         for first, end in ci.costs.waves_of(mark, stopped)[1:]:
             if first >= min(look, mark.units):
                 break
-            spans = (share.cut(first, end, mark.per_task, most, 1, pace, ceiling or 0.0) if share is not None
+            spans = (share.cut(first, end, mark.per_task, most, 1, pace, ceiling) if share is not None
                      else ci.costs.evenly(first, end, mark.per_task))
             for start, stop in spans:
                 group = f"{test}[{cell}].draws-{start}-{stop}"
@@ -1038,7 +1042,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             if group.unresolved_deadline is not None
         }
         impact = {} if key_impact is not None else None
-        common = ci.shared(python) if cache != "off" else None
+        common = ci.shared(python, reading=reading) if cache != "off" else None
         found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved,
                             reading) if common is not None else {}
         laps.append(f"{python}'s rows {time.monotonic() - began:.0f}")

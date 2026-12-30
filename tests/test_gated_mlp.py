@@ -592,9 +592,9 @@ def _held_to_check_1(fn, label: str) -> None:
 def test_fused_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_on_every_generation():
     """Under `minimal` remat with XLA's products the fused form is one program on sm80, sm90 and sm100, so it
     holds check 1 once for all three."""
+    import rime as _rime
     from jax.extend.core import ClosedJaxpr
 
-    from dew._keys import jaxpr_digest
     from dew.nn.programs import equations
 
     def constants(closed: ClosedJaxpr) -> list[tuple]:
@@ -610,11 +610,11 @@ def test_fused_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_
     drawn = _draw(0)
     programs = {}
     for name in ("sm80", "sm90", "sm100"):
-        # Each program's structure (its equations, parameters and nested programs, `jaxpr_digest`'s digest,
+        # Each program's structure (its equations, parameters and nested programs, canonicalized in Rime,
         # which names each trace's own callables by place alone) and the constants it captures by value.
         with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
             programs[name] = [
-                (jaxpr_digest(closed)[0], constants(closed))
+                (_rime.canonical_parameter_key(closed, domain="dew.test.gated_mlp.v1")[0], constants(closed))
                 for closed in (jax.make_jaxpr(fn)(*drawn)
                                for fn in (with_gradients(_fused_rematted), _hvp(_fused_rematted)))
             ]

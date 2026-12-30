@@ -15,10 +15,8 @@ import json
 import logging
 import threading
 import time
-import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from pathlib import Path
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ThreadPoolExecutor, wait
 
 import jax
 import jax.numpy as jnp
@@ -31,7 +29,7 @@ from dew import _cache, _records, communicators
 from dew._coordination import Produced, produced
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew._interrupts import interrupts_held, interrupts_let_compiling
-from dew.nn.kernels import generation, refusals, targets
+from dew.nn.kernels import admission, generation, refusals, targets
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
 
@@ -135,19 +133,43 @@ class InFlight:
 _IN_FLIGHT = InFlight()
 
 
-def compile_threads(group: Path | None = None, root: Path | None = None, *,
-                    allowed: int | None = None) -> int:
-    """The most programs `compiled_at_once` compiles at once, and launches `certifying_aside` compiles: half
-    the CPUs this process may use (`cgroups.usable_cpus` over its cgroup `group` up to `root`, its own by
-    default, and the CPUs it is `allowed`, its affinity by default), a compile threading its LLVM passes over
-    about two, so more at once only slows each: a 4-vCPU container's two, a 72-core Grace's 36. A process
-    allowed three CPUs or fewer compiles one at a time whatever its quota, which a quota can only lower: its
-    cgroup's files are not read."""
-    from dew import _cgroups as cgroups
-    allowed = cgroups.allowed_cpus() if allowed is None else allowed
-    if allowed < 4:
-        return 1
-    return max(1, cgroups.usable_cpus(group, cgroups.ROOT if root is None else root, allowed=allowed) // 2)
+def _peer_processes(*lowerings: jax.stages.Lowered) -> tuple[int, ...]:
+    """Sorted live runtime process indices participating in compiling `lowerings`.
+    Deviceless compile-only ahead targets (e.g. multi-host `compile_only_gpus`) compile locally on one
+    process and never represent distributed voters."""
+    from dew._coordination import pool_size
+
+    if pool_size() <= 1:
+        return ()
+    return tuple(sorted({
+        int(device.process_index)
+        for lowered in lowerings
+        for device in devices_of(lowered) or ()
+        if not deviceless(device)
+    }))
+
+
+def is_collective(lowered: jax.stages.Lowered) -> bool:
+    """Whether `lowered` spans devices across multiple processes (collective cache/autotune exchange)."""
+    return len(_peer_processes(lowered)) > 1
+
+
+def compile_bytes(lowered: jax.stages.Lowered, *,
+                  bytes_per_op: float = admission.BYTES_PER_OP) -> int:
+    """Estimated host RAM for compiling `lowered`, derived from its StableHLO op count."""
+    ops = _requirements(lowered).ops if _mesh_computation(lowered) is not None else 0
+    return max(admission.MIN_COMPILE_BYTES, int(ops * bytes_per_op))
+
+
+def admit_lowered(lowered: jax.stages.Lowered, *,
+                  reserved: int | None = None,
+                  agree_all: admission.AgreeAll | None = None) -> admission.SlotTicket:
+    """Admit a foreground collective `lowered` through the active `CompileSlots` owner."""
+    need = compile_bytes(lowered) if reserved is None else reserved
+    peers = _peer_processes(lowered)
+    tag = _collective_tag(lowered, peers)
+    return admission.compile_slots().acquire_foreground(
+        reserved=need, peers=peers or None, tag=tag, agree_all=agree_all)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -390,7 +412,7 @@ def args_target_gpu(leaves: Sequence, shardings: tuple = ()) -> bool:
         around = mesh_lib.get_concrete_mesh()
         if around is not None and not around.empty:
             return next(iter(around.devices.flat)).platform == "gpu"
-    return generation.backend() == "gpu"
+    return generation.backend() == "gpu" and generation.xla_lowers()
 
 
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:
@@ -452,160 +474,31 @@ def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
     return code == "NOT_FOUND" and AUTOTUNE_CACHE_REQUIRED in payloads
 
 
-_CHANGED = threading.RLock()
-"""Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`),
-each change letting go the waits for a slot (`_woken`)."""
-
-
-class Behind[T](Produced[T]):
-    """What work that no step waits on leaves (`behind`): once one waits on it (`ended`, for its result or its
-    failure among them), the work's compiles are a step's own (`CompileSlots`), as are those of the work it
-    is part of (`within`, held while it runs by that work alone: a program holds its compile for the
-    process, and must not hold with it what a server's work left). Waited on as an interrupt lands
-    (`Produced`), its wait said before it blocks (row 20854)."""
-
-    def __init__(self, within: "Behind | None" = None) -> None:
-        super().__init__()
-        self.awaited, self.within = False, (lambda: None) if within is None else weakref.ref(within)
-
-    def _waited_on(self) -> None:
-        # The waiting thread's, the main one among them: `_CHANGED` taken with interrupts held.
-        with interrupts_held():
-            if not self.done():
-                with _CHANGED:
-                    self.awaited = True
-                    _woken()
-                if (within := self.within()) is not None:
-                    within._waited_on()
-
-    def ended(self, timeout: float | None = None) -> bool:
-        self._waited_on()
-        return super().ended(timeout)
-
-
-_BEHIND: contextvars.ContextVar[Behind | None] = _cache.untraced(
-    contextvars.ContextVar("dew_compiles_behind", default=None))
-
-
-@contextlib.contextmanager
-def behind(leaves: Behind) -> Iterator[None]:
-    """Work no step waits on, until one waits on what it `leaves`: each compile within the block, on this
-    thread or one it starts, takes a slot only where one is free, and holds none from a compile a step waits
-    on (`CompileSlots`)."""
-    with _records.scoped(_BEHIND, leaves):
-        yield
-
-
-def reserved() -> Behind:
-    """What a program's compile begun here leaves, part of the work behind the steps it is begun in."""
-    return Behind(_BEHIND.get())
-
-
-class CompileSlots:
-    """Share the process's compile capacity. A compile a step waits on waits for its own kind alone: one
-    behind the steps (`behind`), never preempted, holds no slot from it, or a step that met a small program
-    first as a larger pool's steps compiled waited those out on a host of one slot. One behind the steps
-    waits for both kinds, until a step waits on it (`Behind.awaited`). No holder waits for another process: a
-    program over several takes no slot (`xla_compiled`), so there a compile behind the steps gives way to
-    none, and compiles on several threads run at once."""
-
-    def __init__(self, capacity: Callable[[], int]):
-        self._slots, self._waited, self._behind, self._waiting = 1, 0, 0, 0
-        self._capacity: Callable[[], int] | None = capacity
-
-    @contextlib.contextmanager
-    def held(self) -> Iterator[None]:
-        """A slot held for the block, as its kind may take one: behind the steps within `behind`. Taken and
-        given back with interrupts held, a wait for one blocked on a gate of its own alone (`_waited_for`)."""
-        leaves = _BEHIND.get()
-        with interrupts_held():
-            with _CHANGED:
-                # One compile fits on every host. Read the quota only when another compile wants its slot.
-                if self._waited + self._behind == self._slots and self._capacity is not None:
-                    self._slots, self._capacity = self._capacity(), None
-                if leaves is not None:
-                    _waited_for(lambda: leaves.awaited or (
-                        self._waited + self._behind < self._slots and self._waiting == 0))
-                behind = leaves is not None and not leaves.awaited
-                try:
-                    if behind:
-                        self._behind += 1
-                    else:
-                        self._waiting += 1
-                        try:
-                            _waited_for(lambda: self._waited < self._slots)
-                        finally:
-                            self._waiting -= 1
-                        self._waited += 1
-                finally:
-                    # Each change, a slot taken or a wait's place given up as an interrupt ends it: every
-                    # wait looks again, one behind the steps that waited for no step's compile to wait.
-                    _woken()
-            try:
-                yield
-            finally:
-                with _CHANGED:
-                    if behind:
-                        self._behind -= 1
-                    else:
-                        self._waited -= 1
-                    _woken()
-
-
-_GATES: list[threading.Lock] = []
-"""The gate each wait for a compile slot blocks on (`_waited_for`), let go at each change (`_woken`), both
-holding `_CHANGED`."""
-
-
-def _woken() -> None:
-    """Every slot wait's gate let go, each wait to look again; called holding `_CHANGED`."""
-    for gate in _GATES:
-        gate.release()
-    _GATES.clear()
-
-
-def _waited_for(ready: Callable[[], bool]) -> None:
-    """Wait, holding `_CHANGED`, until `ready()`: blocked on a gate of its own with `_CHANGED` let go, and
-    interrupts let in (`interrupts_let_compiling`) there alone, never as the lock is handed off, which
-    `Condition.wait` arms its restoring only past (the review of row 20854's head: one landing there left
-    `_CHANGED` let go, and its block's end raised for a lock it no longer held). A wait an interrupt ends
-    leaves its gate to the next change, which lets it go unread."""
-    with interrupts_held():
-        while not ready():
-            gate = threading.Lock()
-            gate.acquire()
-            _GATES.append(gate)
-            _CHANGED.release()
-            try:
-                interrupts_let_compiling(gate.acquire)
-            finally:
-                _CHANGED.acquire()
-
-
-_COMPILE_SLOTS = CompileSlots(compile_threads)
+def _collective_tag(lowered: jax.stages.Lowered, peers: tuple[int, ...]) -> str:
+    """Rank-identical job identity excluding local capacity/early-exit options (such as `LIMIT_EXIT`)."""
+    return f"{peers}:{_program_identity(lowered)}" if len(peers) > 1 else ""
 
 
 def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
                  ) -> jax.stages.Compiled:
-    """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`CompileSlots`, where one is free if no step waits on it: `behind`), but for a program
-    over several processes, whose compile waits for each of them to enter it (JAX asks whether every one's
-    persistent cache holds it): of two threads' programs, one held the only slot of one process and the other
-    that of its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no
-    device run has tuned yet is said so (`Untuned`), a program refused for its devices' memory so
-    (`OutOfDeviceMemory`), and a choice only the device makes, for a device to run, is refused before XLA
-    compiles (`CompiledOnDevice`). Within `compiled_once`, a program it compiled there
-    already is its executable then."""
+    """`lowered` compiled by XLA under `options` for its target (`targeted`), admitted through the process's
+    single compile resource owner (`compile_slots()`: CPU slots + conservative host-RAM reservations, or a
+    pre-admitted `SlotTicket` bound via `using_ticket`). Dew's one call of XLA's compile, where an
+    instruction no device run has tuned yet is said so (`Untuned`), a program refused for its devices' memory
+    so (`OutOfDeviceMemory`), and a choice only the device makes, for a device to run, is refused before XLA
+    compiles (`CompiledOnDevice`). Within `compiled_once`, a program it compiled there already is its
+    executable then."""
     devices = target_devices(lowered)
     if devices is not None and not offline(devices) and at_run_time(lowered):
         raise CompiledOnDevice(lowered)
     compiled_with = targeted(lowered, options)
     # Its options as JAX's persistent cache keys its compile by them, written only where the log is read.
     _log.debug("a compile's options: %s", Said(lowered, compiled_with))
+    peer_set = _peer_processes(lowered)
+    order_tag = _collective_tag(lowered, peer_set)
 
     def compile() -> jax.stages.Compiled:
-        waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
-        slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
+        slot = admission.admit_compile(lambda: compile_bytes(lowered), peers=peer_set, tag=order_tag)
         try:
             with refusals_told(devices_of(lowered) or ()), slot, _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = interrupts_let_compiling(
@@ -650,19 +543,24 @@ def stated_links(lowered: jax.stages.Lowered) -> tuple[pxla.MeshComputation, Rat
     return (computation, measured) if measured else None
 
 
+def _clone_module(module: ir.Module) -> ir.Module:
+    """Clone an MLIR `ir.Module` into a fresh owning `ir.Module` without round-tripping through serialized
+    IR (caller must hold `module.context` and `module.operation.location`)."""
+    clone = module.operation.clone(ip=False)
+    owned = ir.Module.create()
+    for attr_name in clone.attributes:
+        owned.operation.attributes[attr_name] = clone.attributes[attr_name]
+    for op in list(clone.regions[0].blocks[0].operations):
+        owned.body.append(op)
+    return owned
+
+
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
 def _linked_module(module: ir.Module, rates: Rates) -> ir.Module:
     """JAX caches a compile by module identity. Give each pricing its own module, shared across
     repeated compiles, without changing the lowering another worker or a later run can use."""
     with module.context, module.operation.location:
-        # A clone is a ModuleOp. JAX needs an owning ir.Module. Move the cloned body as a
-        # whole to keep internal references and avoid a round trip through serialized IR.
-        clone = module.operation.clone(ip=False)
-        linked = ir.Module.create()
-        for name in clone.attributes:
-            linked.operation.attributes[name] = clone.attributes[name]
-        for op in list(clone.regions[0].blocks[0].operations):
-            linked.body.append(op)
+        linked = _clone_module(module)
         linked.operation.attributes[RIME_LINKS] = ir.DictAttr.get(
             {axis: ir.FloatAttr.get(ir.F64Type.get(), rate) for axis, rate in rates})
         return linked
@@ -936,6 +834,7 @@ class _Requirements:
     convolution: bool = False
     int8: bool = False
     ieee: bool = False
+    ops: int = 0
     triton: set[str] = dataclasses.field(default_factory=set)
     """Symbols of all Triton calls, including those inside other control flow regions."""
 
@@ -946,6 +845,7 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     needs = _Requirements()
 
     def visit(op: ir.Operation) -> ir.WalkResult:
+        needs.ops += 1
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True
@@ -1004,29 +904,123 @@ type Meanwhile = Callable[[Callable[[], bool]], None]
 runs, so it starts none of its parts past their end."""
 
 
+def _ordered_attempts[S](
+    programs: Sequence[S], enters: Sequence[Enter], ordered_collective: Sequence[int],
+    local: Sequence[int], compile_one: Callable[[S], Attempt], *,
+    meanwhile: Meanwhile | None = None, max_workers: int | None = None,
+    collective_bytes: int = 0, collective_peers: tuple[int, ...] | None = None,
+    collective_tag: str = "", collective_vote: admission.AgreeAll | None = None,
+) -> list[Attempt]:
+    """Run `ordered_collective` strictly sequentially in agreed order under one ordered `SlotTicket` (sized
+    to `collective_bytes`, admitted through `CompileSlots.acquire_collective` for both foreground and
+    background callers) while overlapping `local` compiles."""
+    outcomes: list[Attempt | None] = [None] * len(programs)
+    ticket: admission.SlotTicket | None = None
+    owns_ticket = False
+    active_admission: admission.Admission | None = None
+    handed_to_worker = False
+    try:
+        if ordered_collective:
+            with interrupts_held():
+                ticket, owns_ticket, active_admission = admission.acquire_batch_ticket(
+                    collective_bytes, peers=collective_peers, tag=collective_tag, agree_all=collective_vote)
+
+        def run_collective() -> list[Attempt]:
+            settled: list[Attempt] = []
+            try:
+                with admission.bind_ticket(ticket):
+                    for position in ordered_collective:
+                        with enters[position]():
+                            settled.append(compile_one(programs[position]))
+            finally:
+                if owns_ticket and ticket is not None:
+                    ticket.release()
+                elif active_admission is not None and local:
+                    # Release before waiting for spawned local compiles so a 1-slot or tight-RAM host never
+                    # deadlocks waiting on a local compile needing this ticket's budget.
+                    active_admission.release_ticket()
+            return settled
+
+        if not local and meanwhile is None:
+            for position, attempt in zip(ordered_collective, run_collective(), strict=True):
+                outcomes[position] = attempt
+        else:
+            def run_local(position: int) -> Attempt:
+                with admission.without_admission():
+                    return compile_one(programs[position])
+
+            def on_submitted(index: int) -> None:
+                nonlocal handed_to_worker
+                if index == 0:
+                    handed_to_worker = True
+
+            tasks: list[tuple[Callable[[], object], Enter]] = [(run_collective, _cache.carried())]
+            tasks.extend((functools.partial(run_local, position), enters[position]) for position in local)
+            made = submitted(tasks, lambda pair: pair[0](), contexts=[pair[1] for pair in tasks],
+                             meanwhile=meanwhile, max_workers=max_workers, on_submitted=on_submitted)
+            col_settled = made[0].result()
+            assert isinstance(col_settled, list)
+            for position, attempt in zip(ordered_collective, col_settled, strict=True):
+                outcomes[position] = attempt
+            for position, fut in zip(local, made[1:], strict=True):
+                attempt = fut.result()
+                assert isinstance(attempt, Attempt)
+                outcomes[position] = attempt
+    except BaseException:
+        if owns_ticket and not handed_to_worker and ticket is not None:
+            ticket.release()
+        raise
+    return [attempt for attempt in outcomes if attempt is not None]
+
+
 def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]],
-             *, contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None) -> list[Attempt]:
-    """Compile the programs under the settings each was staged with, returning attempts in order, this
-    thread doing `meanwhile` as they compile."""
-    return independent(programs, lambda program: attempted(*program), contexts=contexts, meanwhile=meanwhile)
+             *, contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None,
+             max_workers: int | None = None) -> list[Attempt]:
+    """Compile `programs` under their staged settings, returning attempts in caller order while this thread
+    runs `meanwhile`. Local-only compiles overlap up to `compile_slots()`'s CPU and host-RAM budget;
+    multi-process collective compiles run strictly in `_pool_order` so no rank enters a later collective
+    compile before a peer can reach an earlier one."""
+    if not programs:
+        return []
+    enters = (_cache.carried(),) * len(programs) if contexts is None else contexts
+    force = admission.forcing_collective()
+    collective = [i for i, (low, _) in enumerate(programs) if force or is_collective(low)]
+    if not collective:
+        return independent(programs, lambda program: attempted(*program), contexts=enters,
+                           meanwhile=meanwhile, max_workers=max_workers)
+    collective_set = set(collective)
+    local = [i for i in range(len(programs)) if i not in collective_set]
+    ordered = [collective[at] for at in _pool_order([programs[i] for i in collective],
+                                                    [enters[i] for i in collective])]
+    reserve = max(compile_bytes(programs[i][0]) for i in collective)
+    peer_set = _peer_processes(*(programs[i][0] for i in collective))
+    lead_low, _ = programs[ordered[0]]
+    batch_tag = _collective_tag(lead_low, peer_set)
+    return _ordered_attempts(programs, enters, ordered, local, lambda pair: attempted(*pair),
+                             meanwhile=meanwhile, max_workers=max_workers, collective_bytes=reserve,
+                             collective_peers=peer_set if len(peer_set) > 1 else None,
+                             collective_tag=batch_tag)
 
 
 def independent[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
-                      contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None) -> list[R]:
+                      contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None,
+                      max_workers: int | None = None) -> list[R]:
     """One compile needs no pool, but where this thread works beside it (`meanwhile`). Finish all workers
     before reading any results."""
     if len(sources) == 1 and meanwhile is None:
         with contextlib.nullcontext() if contexts is None else contexts[0]():
             return [compile_one(sources[0])]
-    return [each.result() for each in submitted(sources, compile_one, contexts=contexts, meanwhile=meanwhile)]
+    return [each.result() for each in submitted(sources, compile_one, contexts=contexts,
+                                                meanwhile=meanwhile, max_workers=max_workers)]
 
 
 def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
-                    contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None
+                    contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None,
+                    max_workers: int | None = None, thread_name_prefix: str = "dew-compile",
+                    on_submitted: Callable[[int], None] | None = None,
                     ) -> list[Produced[R]]:
     """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
-    Python context, this thread doing `meanwhile` as they run. The tuner reads each candidate's failure
-    separately."""
+    Python context, this thread doing `meanwhile` as they run. Concurrency is gated by `_COMPILE_SLOTS`."""
     from dew import _cache, _facts
     from dew.nn.kernels.options import pallas_backends_imported
 
@@ -1035,6 +1029,8 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
     pallas_backends_imported()
     if contexts is None:
         contexts = (_cache.carried(),) * len(sources)
+    cpu_cap = admission.cpu_compile_slots()
+    workers = cpu_cap if max_workers is None else max(1, min(max_workers, cpu_cap))
 
     def run(source: S, enter: Enter) -> Callable[[], R]:
         context = contextvars.copy_context()
@@ -1045,11 +1041,195 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
 
         return lambda: context.run(compiled)
 
-    with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        made = [produced(pool, run(source, enter)) for source, enter in zip(sources, contexts, strict=True)]
+    with ThreadPoolExecutor(min(len(sources), workers), thread_name_prefix=thread_name_prefix) as pool:
+        made: list[Produced[R]] = []
+        for position, (source, enter) in enumerate(zip(sources, contexts, strict=True)):
+            with interrupts_held():
+                made.append(produced(pool, run(source, enter)))
+                if on_submitted is not None:
+                    on_submitted(position)
         if meanwhile is not None:
             meanwhile(lambda: not all(each.done() for each in made))
         return made
+
+
+@dataclasses.dataclass(frozen=True)
+class _Prefetched:
+    """One speculative or wave-precompiled XLA compile held by `Prefetch` until consumed."""
+
+    lowered: jax.stages.Lowered
+    options_key: str
+    refused: tuple
+    limit: int | None
+    pending: Produced[Attempt | None]
+    cancelled: admission.CancelToken
+
+
+class Prefetch[Key: Hashable]:
+    """Bounded, structured background XLA compiles for speculative candidates and frontier waves.
+
+    Runs only pure XLA compiles (`compile_one`, default `attempted`) on worker threads under
+    `behind(pending)` (admitted through the single `compile_slots()` CPU + host-RAM owner), submits and
+    settles via `dew._coordination.produced` while dropping completed handles before settlement so consumed
+    lowerings and executables are never pinned after `take()`, cancels unstarted single-process entries
+    atomically through `admission.cancel_tokens` on `quiesce()`/`close()`, and drains every running compile
+    cleanly.
+    """
+
+    def __init__(
+        self, max_workers: int | None = None, *,
+        options_key: Callable[[jax.stages.Lowered, jax.stages.CompilerOptions | None], str] = option_key,
+        limit_of: Callable[[jax.stages.CompilerOptions | None], int | None] | None = None,
+        limit_hit: Callable[[jax.stages.Compiled], bool] | None = None,
+        compile_one: Callable[[jax.stages.Lowered, jax.stages.CompilerOptions | None], Attempt] = attempted,
+        executor: Executor | None = None,
+        agree_all: admission.AgreeAll | None = None,
+    ) -> None:
+        cpu_cap = admission.cpu_compile_slots()
+        self._workers = cpu_cap if max_workers is None else max(1, min(max_workers, cpu_cap))
+        self._options_key = options_key
+        self._limit_of = limit_of
+        self._limit_hit = limit_hit
+        self._compile_one = compile_one
+        self._pool: Executor | None = executor
+        self._agree_all = agree_all
+        self._lock = threading.Lock()
+        self._pending: dict[Key, _Prefetched] = {}
+        self._active: set[Produced[Attempt | None]] = set()
+        self._cancel: set[admission.CancelToken] = set()
+
+    def __enter__(self) -> "Prefetch[Key]":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def submit(self, key: Key, lowered: jax.stages.Lowered,
+               options: jax.stages.CompilerOptions | None) -> bool:
+        """Start compiling `(lowered, options)` in the background under `key`, admitting collective
+        lowerings through the rank-agreed `acquire_collective` seam with rank-agreed pre-XLA cancellation."""
+        from dew import _facts
+        from dew._coordination import agreement_stream
+        from dew.nn.kernels.options import pallas_backends_imported
+
+        pallas_backends_imported()
+        peers = _peer_processes(lowered)
+        collective = len(peers) > 1 or self._agree_all is not None
+        opt_key = self._options_key(lowered, options)
+        snapshot = refusals._snapshot()
+        limit = None if self._limit_of is None else self._limit_of(options)
+        context, enter = contextvars.copy_context(), _cache.carried()
+        pending: admission.Behind[Attempt | None] = admission.Behind()
+        cancelled = admission.CancelToken()
+        entry = _Prefetched(lowered, opt_key, snapshot, limit, pending, cancelled)
+        compile_one, agree_all = self._compile_one, self._agree_all
+        stream_name = agreement_stream() or ""
+
+        def work() -> Attempt | None:
+            try:
+                if not collective and cancelled.is_stopped():
+                    return None
+
+                def compiled() -> Attempt | None:
+                    with enter(), _facts.detached():
+                        if collective:
+                            slots = admission.compile_slots()
+                            need = compile_bytes(lowered)
+                            tag = _collective_tag(lowered, peers) if len(peers) > 1 else str(key)
+                            order_key: admission.OrderKey = (1, f"prefetch/{stream_name}", tag)
+                            with slots.held_collective(
+                                reserved=need, order_key=order_key, peers=peers or None,
+                                agree_all=agree_all, cancelled=lambda: cancelled.stopped,
+                            ):
+                                return compile_one(lowered, options)
+                        with admission.behind(pending), admission.cancellable(cancelled):
+                            if cancelled.is_stopped():
+                                return None
+                            return compile_one(lowered, options)
+
+                return context.run(compiled)
+            except admission.Skipped as skipped:
+                _log.debug("prefetch %s skipped before compile: %s", key, str(skipped))
+                return None
+            finally:
+                with interrupts_held(), self._lock:
+                    self._active.discard(pending)
+                    self._cancel.discard(cancelled)
+
+        with interrupts_held(), self._lock:
+            if key in self._pending:
+                return False
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(self._workers, thread_name_prefix="dew-speculate")
+
+            def register(made: Produced[Attempt | None]) -> None:
+                self._pending[key] = entry
+                self._active.add(made)
+                self._cancel.add(cancelled)
+
+            produced(self._pool, work, future=pending, on_accept=register)
+        return True
+
+    def seed(self, key: Key, lowered: jax.stages.Lowered,
+             options: jax.stages.CompilerOptions | None, attempt: Attempt) -> None:
+        """Record an already-completed wave `attempt` under `key` for `take` to validate and consume."""
+        opt_key = self._options_key(lowered, options)
+        limit = None if self._limit_of is None else self._limit_of(options)
+        settled: Produced[Attempt | None] = Produced.settled(attempt)
+        entry = _Prefetched(lowered, opt_key, refusals._snapshot(), limit, settled, admission.CancelToken())
+        with interrupts_held(), self._lock:
+            self._pending[key] = entry
+
+    def take(self, key: Key, lowered: jax.stages.Lowered,
+             options: jax.stages.CompilerOptions | None) -> Attempt | None:
+        """Consume a matching, uninvalidated prefetched `Attempt` for `key`, or `None` if absent/stale."""
+        with interrupts_held(), self._lock:
+            entry = self._pending.pop(key, None)
+        if entry is None:
+            return None
+        attempt = entry.pending.result()
+        if attempt is None or lowered is not entry.lowered:
+            return None
+        if self._options_key(lowered, options) != entry.options_key:
+            return None
+        if refusals._snapshot() != entry.refused and refusals.refused_in(lowered):
+            return None
+        if (self._limit_of is not None and self._limit_hit is not None
+                and attempt.executable is not None and self._limit_hit(attempt.executable)):
+            current_limit = self._limit_of(options)
+            if current_limit is None or (entry.limit is not None and entry.limit < current_limit):
+                return None
+        return attempt
+
+    def _cancel_queued(self, *, closing: bool) -> tuple[list[Produced[Attempt | None]], Executor | None]:
+        """Atomically mark queued speculative compiles cancelled and wake `CompileSlots` under
+        `interrupts_held()`, returning the active completions to drain (and pool to shut down if closing)."""
+        with interrupts_held(), self._lock:
+            tokens = tuple(self._cancel)
+            active = list(self._active)
+            pool = None
+            if closing:
+                self._cancel.clear()
+                self._pending.clear()
+                pool, self._pool = self._pool, None
+        admission.cancel_tokens(tokens)
+        return active, pool
+
+    def quiesce(self) -> None:
+        """Cancel queued speculative compiles atomically, then wait interrupt-safely for running XLA
+        compiles to finish before reading live GPU memory."""
+        active, _ = self._cancel_queued(closing=False)
+        for running in active:
+            Produced.ended(running)
+
+    def close(self) -> None:
+        """Cancel unstarted prefetches atomically, drain every running compile, and drop unused output."""
+        with interrupts_held():
+            active, pool = self._cancel_queued(closing=True)
+            for running in active:
+                Produced.ended(running)
+            if pool is not None:
+                pool.shutdown(wait=True)
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
@@ -1088,20 +1268,35 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
 def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None,
                                              Callable[[], jax.stages.Lowered]]],
                      kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
-                     contexts: Sequence[Enter] | None = None) -> list[jax.stages.Compiled]:
+                     contexts: Sequence[Enter] | None = None,
+                     max_workers: int | None = None) -> list[jax.stages.Compiled]:
     """Each of `programs`, a lowering, its options and its `relower`, compiled as `compiled` compiles it:
-    first compiles each in its own thread (`attempted`), at most `compile_threads()` at once, as XLA's compile
+    first compiles each in its own thread (`attempted`), at most `compile_workers()` at once, as XLA's compile
     releases the GIL and runs one program on only part of a host's cores; then kept (`settled`) and admitted
     in this thread in the order given, under whose contexts a spill's refusal commits and its program
     relowers, so one lowered before an earlier one's refusals committed is relowered past them and compiled
     in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
     take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
     autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
+    kept = compiled_batch(programs, kept_from, contexts=contexts, max_workers=max_workers)
+    return [program for program in kept if program is not None]
+
+
+def compiled_batch(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None,
+                                            Callable[[], jax.stages.Lowered]]],
+                   kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
+                   contexts: Sequence[Enter] | None = None,
+                   max_workers: int | None = None,
+                   on_untuned: Callable[[int, Untuned], None] | None = None
+                   ) -> list[jax.stages.Compiled | None]:
+    """`compiled_at_once`, optionally deferring per-program `Untuned` errors via `on_untuned` (leaving `None`
+    at deferred slots) so a `picks_read` warm pass still compiles and collects every tuned sibling."""
     inputs = [(lowered, options) for lowered, options, _ in programs]
     if contexts is None:
         contexts = (_cache.carried(),) * len(inputs)
     order = _pool_order(inputs, contexts)
-    firsts = attempts([inputs[index] for index in order], contexts=[contexts[i] for i in order])
+    firsts = attempts([inputs[index] for index in order],
+                      contexts=[contexts[i] for i in order], max_workers=max_workers)
     held = refusals._snapshot()
     kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
     for index, first in zip(order, firsts, strict=True):
@@ -1111,9 +1306,14 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
         with contexts[index]():
             if refusals._snapshot() != held and refusals.refused_in(lowered):
                 lowered, first = relower(), None
-            kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
-                                            kept_from=None if kept_from is None else kept_from[index])
-    return [program for program in kept_programs if program is not None]
+            try:
+                kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
+                                                kept_from=None if kept_from is None else kept_from[index])
+            except Untuned as untuned:
+                if on_untuned is None:
+                    raise
+                on_untuned(index, untuned)
+    return kept_programs
 
 
 def _pool_order(programs: Sequence[tuple], contexts: Sequence[Enter]) -> list[int]:

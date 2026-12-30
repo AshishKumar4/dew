@@ -55,6 +55,46 @@ def test_a_compiled_programs_seconds_take_its_kernels_at_their_work_and_each_loo
     assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_programs_exchanges_are_each_of_its_collectives_once_each_priced_on_its_links():
+    """A step over two devices that gathers its sharded weight, sends its rows to each other device and sums
+    its result over both: what one call exchanges (`instrumentation.exchanged`) is the weight's gather, read
+    as a weight's, and every other collective once, the all-to-all and the all-reduce, each its result's
+    bytes and its two devices' group (row 21332: an expert dispatch's all-to-all was priced as none). Each
+    is priced on the links its group crosses, a run what a device sends the others as its kind sends it, or
+    the result its device writes, the longer (`repricing.priced_exchanges`, one range for the floor and the
+    estimate, row 21333); one a plan states no kind or groups of unbounded at most."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.telemetry.instrumentation import Exchange, entry_weights, exchanged
+    from dew.training.repricing import crossings, priced_exchanges
+
+    mesh = jax.make_mesh((2,), ("x",), devices=jax.devices()[:2])
+
+    def step(w, x):
+        y = x @ jax.lax.all_gather(w, "x", tiled=True)
+        return jax.lax.psum(jax.lax.all_to_all(y, "x", 0, 0, tiled=True), "x")
+
+    mapped = jax.jit(jax.shard_map(step, mesh=mesh, in_specs=(P("x"), P("x")), out_specs=P()))
+    rows = NamedSharding(mesh, P("x"))
+    compiled = mapped.lower(jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=rows),
+                            jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=rows)).compile()
+    read = exchanged(compiled, entry_weights(compiled, [True, False]))
+    assert read is not None and [each.bytes for each in read.gathers] == [8 * 16 * 4], read
+    assert sorted((each.kind, each.bytes, each.groups) for each in read.others) == [
+        ("all-reduce", 4 * 16 * 4, ((0, 1),)), ("all-to-all", 4 * 16 * 4, ((0, 1),))], read.others
+    # On one link of 256 bytes a second, unbounded memory: the gather sends half its 512 bytes, the
+    # all-to-all half its 256 and the all-reduce both halves of its 256.
+    exposed, hideable = priced_exchanges(crossings([*read.gathers, *read.others], mesh), mesh,
+                                         {"x": 256.0}, math.inf)
+    assert exposed[0] + hideable[0] == exposed[1] + hideable[1] == (256 + 128 + 256) / 256
+    # A device writing 64 bytes a second takes longer than the link; a plan's exchange of unstated kind
+    # and groups none at fewest and unbounded at most.
+    planned = Exchange("exchange", 64, (0.0, math.inf), hidden=False, groups=None)
+    assert priced_exchanges(crossings([*read.others, planned], mesh), mesh, {"x": 256.0}, 64.0) == (
+        (8.0, math.inf), (0.0, 0.0))
+
+
 def test_a_count_whose_read_failed_is_let_go_alone_and_a_traffic_asked_apart_lives_on():
     """A program whose first read of its module fails, as a plugin's can, while its count reads it, and a
     reprice asks its traffic meanwhile, read apart (`instrumentation.traffic`): the count fails and is let

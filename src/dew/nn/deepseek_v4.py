@@ -59,6 +59,7 @@ from dew.nn.documents import DocumentWindows, document_windows
 from dew.nn.fake_quant import FakeQuantizing
 from dew.nn.flops import cross_attention_flops, projection_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of, counted_places
+from dew.nn.joined import side_by_side
 from dew.nn.kv_cache import (
     CURSOR,
     CacheSpec,
@@ -863,9 +864,12 @@ class DeepseekV4Attention(FakeQuantizing):
         # where `down_projection` places them: on each tensor shard's own
         # tokens where the link pays for gathering them back.
         place = down_projection(x, self.q_lora_rank + self.head_dim)
-        query, q_resid = self._queries(x, cos, sin, place)
+        q_raw, kv_raw = self._down_projected(x, place)
+        query, q_resid = (self._queries(x, cos, sin, place) if q_raw is None
+                          else self._queries(x, cos, sin, place, q_raw=q_raw))
         # V4.1's window cache keeps FP8, RoPE included (v41:700-707)
-        keys = self._window_keys(x, cos, sin, place)
+        keys = (self._window_keys(x, cos, sin, place) if kv_raw is None
+                else self._window_keys(x, cos, sin, place, kv_raw=kv_raw))
 
         # The sliding window over the row's own positions: key j at or before
         # query i and within the window, its own position included
@@ -915,24 +919,36 @@ class DeepseekV4Attention(FakeQuantizing):
         output = self._attend(query, keys, values, allowed, cos, sin, kv_store=kv_store)
         return output if valid is None else jnp.where(valid[..., None], output, 0)
 
-    def _queries(self, x, cos, sin, place):
+    def _down_projected(self, x, place: LogicalAxes) -> tuple[jax.Array | None, jax.Array | None]:
+        """Join `q_a_proj` and `kv_proj` side by side on `constrain(x, place)` when neither hook is
+        overridden."""
+        if (type(self)._queries is DeepseekV4Attention._queries
+                and type(self)._window_keys is DeepseekV4Attention._window_keys
+                and (plan := side_by_side((self.q_a_proj, self.kv_proj), constrain(x, place))) is not None):
+            q_raw, kv_raw = plan()
+            return q_raw, kv_raw
+        return None, None
+
+    def _queries(self, x, cos, sin, place, *, q_raw: jax.Array | None = None):
         """The heads' queries of `x` `[B, S, width]`: the residual projected down to the query latent
         where `place` puts it (`down_projection`), normed, projected up and marked `q_proj` for a
         remat policy, split into heads, normed without a weight where the release does
         (`query_norm`), and rotated by `cos` and `sin` on their trailing channels (None for a read of
         a context, which has no positions): the ordinary forward's and DSpark's draft step's alike.
         Returns them with the normed query latent, which a compressor's indexer reads."""
-        q_resid = constrain(self.q_a_norm(self.q_a_proj(constrain(x, place))), place)
+        q_resid = constrain(self.q_a_norm(
+            self.q_a_proj(constrain(x, place)) if q_raw is None else q_raw), place)
         query = checkpoint_name(self.q_b_proj(constrain(q_resid, RESIDUAL)), Residual.Q_PROJ).reshape(
             *x.shape[:2], self.num_heads, self.head_dim)
         if self.query_norm:
             query = unweighted_rmsnorm(query, self.norm_eps, axes=HEADS)
         return (query if cos is None else _rotate_rope(query, cos, sin)), q_resid
 
-    def _window_keys(self, x, cos, sin, place: LogicalAxes):
+    def _window_keys(self, x, cos, sin, place: LogicalAxes, *, kv_raw: jax.Array | None = None):
         """The shared key head, projected where `place` puts it and gathered
         for the query heads the tensor axis splits, rotated by `cos` and `sin` (None for a context's)."""
-        projected = checkpoint_name(constrain(self.kv_norm(self.kv_proj(constrain(x, place))), place),
+        projected = checkpoint_name(constrain(self.kv_norm(
+            self.kv_proj(constrain(x, place)) if kv_raw is None else kv_raw), place),
                                     Residual.KV_PROJ)
         keys = constrain(projected if cos is None else _rotate_rope(projected, cos, sin), RESIDUAL)
         return self.fp8(keys, 32) if self.kv_qat else keys
@@ -1088,14 +1104,17 @@ class DSparkAttention(DeepseekV4Attention):
         cos, sin = rotary_freqs(positions, self.rope_dim, self.rope_theta, rope_scaling=self.rope_scaling,
                                 dtype=at_least_fp32(x.dtype))
         place = down_projection(x, self.q_lora_rank + self.head_dim)
-        query, _ = self._queries(x, cos, sin, place)
+        q_raw, kv_raw = self._down_projected(x, place)
+        query, _ = (self._queries(x, cos, sin, place) if q_raw is None
+                    else self._queries(x, cos, sin, place, q_raw=q_raw))
         window = visible(last[:, None], places, causal=True, window=self.sliding_window)
         if real is not None:
             window = window & real
         allowed = jnp.concatenate([
             jnp.broadcast_to(window[:, None], (batch, length, main_keys.shape[1])),
             jnp.ones((batch, length, length), bool)], axis=-1)
-        drafted = self._window_keys(x, cos, sin, place)
+        drafted = (self._window_keys(x, cos, sin, place) if kv_raw is None
+                   else self._window_keys(x, cos, sin, place, kv_raw=kv_raw))
         keys = jnp.concatenate([main_keys, drafted], axis=1)
         values = jnp.concatenate([main_values, drafted], axis=1)
         return self._attend(query, keys, values, allowed, cos, sin)

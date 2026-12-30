@@ -2,7 +2,6 @@
 seeds sharded across map tasks that record their draws and one judge that pools them, on small test files
 written here, each task run as armada starts it."""
 
-import dataclasses
 import json
 import os
 import re
@@ -261,17 +260,6 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
                          looks=looks(512))
     assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
-    # A weighed check's units after the last of the site's: its declared seeds, then the rest of its looks;
-    # in none of the first wave, where its judge last stopped among them.
-    weighed = dataclasses.replace(mark, weighed=staged_units(128), weighed_per_task=320, weighed_timed=128,
-                                  weighed_looks=looks(128))
-    assert ci.costs.waves_of(weighed) == [*ci.costs.waves_of(mark), (640, 768), (768, 1280)]
-    assert ci.costs.waves_of(weighed, 640)[1:] == ci.costs.waves_of(weighed)[4:]
-    assert ci.costs.waves_of(weighed, 704) == ci.costs.waves_of(weighed, 640)
-    assert ci.costs.draws_of(weighed)[-3:] == [(640, 768), (768, 1088), (1088, 1280)]
-    assert ci.costs.cut_draws(weighed, {False: None, True: None}, 30.0, stop=704)[-4:] == [
-        (576, 640), (640, 768), (768, 1088), (1088, 1280)]
-    assert [ci.costs.wave_of(weighed, start, 704) for start in (0, 640, 704, 1088)] == [0, 1, 1, 2]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]
     assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),
@@ -283,10 +271,10 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     """A site's map tasks hold as many units as two targets hold at its measured rate (`costs.SITE_TARGETS`),
     more or fewer than declared, every task paying the setup again (56 of 167 task-hours were setups); its
     setup and draws are told apart by tasks of two sizes or by their records, never task seconds over units
-    (a draw a task: 565 tasks became 1,344); a setup past two targets keeps the declared cut, and one past a
-    target alone cuts none finer; no task's estimate passes the wall cap's budget (`WALL_FILL`) and light
-    files pack within the target; an
-    unmeasured map task weighs its units at the measured ones' rate, never the judge's seconds."""
+    (a draw a task: 565 tasks became 1,344); a setup past a target alone cuts none finer than declared, but
+    where the wall cap's budget (`WALL_FILL`) asks it, which no task's estimate passes; light files pack
+    within the target; an unmeasured map task weighs its units at the measured ones' rate, never the judge's
+    seconds."""
     site_checkout(tmp_path)
     site, first = site_task(ci), site_task(ci, span=(0, 4))
 
@@ -320,9 +308,9 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     # 480 s of setup, told either way: the 16 fill two targets.
     assert measured({(0, 4): 488.0, (4, 12): 496.0}) == draw_tasks(ci, 256.0, recorded(480.0, 2.0)) == [
         ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
-    # 600 s of setup, past two targets alone: the declared cut stands.
+    # 600 s of setup, past two targets alone, and 60 s a draw: the declared 8 pass the wall cap, one is held.
     assert measured({(0, 4): 840.0, (4, 12): 1080.0}) == [
-        ("test_site.draws-0-4", 840.0), ("test_site.draws-4-12", 1080.0), ("test_site.draws-12-20", 1080.0)]
+        (f"test_site.draws-{unit}-{unit + 1}", 660.0) for unit in range(20)]
     # 50 s of setup and 2 s a draw, of two targets' 60 s: the declared 8 a task, not the 5 that fit.
     assert draw_tasks(ci, 30.0, recorded(50.0, 2.0)) == [
         ("test_site.draws-0-4", 58.0), ("test_site.draws-4-12", 66.0), ("test_site.draws-12-20", 66.0)]
@@ -797,6 +785,27 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     assert weighed is not None and weighed.spans == ()
 
 
+def test_no_task_passes_the_wall_caps_budget_on_the_slowest_class_that_a_cut_can_hold_to_it(ci):
+    """A setup over half of what a task's targets hold is paid by as few tasks as the wall cap's budget allows
+    on the slowest class: the declared 128 draws each, though two of them pass the targets beside it, and
+    fewer where that class would take such a task past the budget; a light setup's declared count too."""
+    evenly, budget = ci.costs.evenly, ci.session.WALL_CAP * ci.session.WALL_FILL
+    mostly_setup = ci.costs.Cost(setup=372.0, unit=2.0, spans=((0, 1280, 2.0),))
+    # The setup past the targets, at them, and between their half and the whole.
+    for most in (240.0, 372.0, 374.0, 480.0):
+        assert mostly_setup.cut(0, 1280, 128, most, ceiling=budget) == evenly(0, 1280, 128)
+        slower = mostly_setup.cut(0, 1280, 128, most, pace=1.5, ceiling=budget)
+        assert 1.5 * max(mostly_setup.seconds(*span) for span in slower) <= budget
+        assert {stop - start for start, stop in slower[:-1]} == {39}
+    light = ci.costs.Cost(setup=100.0, unit=2.5)
+    assert light.cut(0, 1280, 128, 480.0, ceiling=budget)[0] == (0, 152)
+    assert light.cut(0, 1280, 128, 480.0, pace=1.5, ceiling=budget)[0] == (0, 128)
+    assert light.cut(0, 1280, 128, 480.0, pace=2.0, ceiling=budget)[0] == (0, 95)
+    # A setup that passes the budget there alone, which no cut holds.
+    assert ci.costs.Cost(setup=460.0, unit=2.0).cut(0, 1280, 128, 480.0, pace=1.5, ceiling=budget) == evenly(
+        0, 1280, 128)
+
+
 def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares(ci):
     """A site no task of two units or more measured keeps its declared cut (`Cost.told`): a one-unit task's
     first draw holds what it paid once, and a cut of one never measures a later draw again (128 one-seed tasks
@@ -817,8 +826,8 @@ def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_decla
     mark = ci.costs.Mark(units=128, per_task=8, line=1, timed=128)
     assert cut(tasks(1, 27.0, 466.0, 466.0, 37.0)) == {8}
     assert cut(tasks(8, 27.0, 488.0, 466.0, 37.0)) == {8}
-    assert max(cut(tasks(8, 10.0, 244.0, 223.0, 37.0))) == 3
-    assert max(cut(tasks(3, 10.0, 229.0, 223.0, 37.0))) == 3
+    # 230 s of setup and 3 s a draw, whichever width measured them: none finer than declared.
+    assert cut(tasks(8, 10.0, 244.0, 223.0, 37.0)) == cut(tasks(3, 10.0, 229.0, 223.0, 37.0)) == {8}
     assert cut(tasks(8, 10.0, 460.0, 40.0, 30.0)) == {4}
     assert cut(ci.costs.fitted([(1, 493.0)] * 16)) == {8}
     assert max(cut({"site.setup": 10.0, "site.unit": 60.0})) == 3
@@ -826,8 +835,8 @@ def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_decla
 
 def test_a_told_sites_tasks_draw_past_their_declared_count_what_the_slowest_class_fits(ci):
     """A told site draws past its declared count what fits two targets on the slowest class serving it,
-    `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone,
-    never finer for a slower class."""
+    `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone, where
+    no budget is given."""
     mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
     light, most = ci.costs.Cost(10.0, 5.0), 120.0 * ci.costs.SITE_TARGETS
     for pace in (1.0, 2.0):
@@ -1196,6 +1205,28 @@ def test_undecided():
 undecided (Inconclusive)."""
 
 
+WEIGHED = PRODUCT + UNDECIDED.partition("@pytest.mark")[0] + """@pytest.fixture
+def held():
+    def held(arm, label):
+        assert_as_exact(as_given(arm), as_given(rounded), draw, label, seeds=8, truth_fn=as_given(exact),
+                        conditioning=8,
+                        conditioning_scale=lambda inputs, seed: np.matmul(*map(np.abs, inputs)))
+    return held
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=8, conditioning_per_task=40)
+def test_on_par(held):
+    held(rounded, "a product on par")
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=8, conditioning_per_task=40)
+def test_undecided(held):
+    held(mixed, "a mixed product")
+"""
+"""Two sites whose undecided verdict a weighed check of 8 more seeds is to settle, each draws of its own: one
+on par, which its first look decides, and `UNDECIDED`'s."""
+
+
 INLINE_SITE = SITE.replace(
     '''    with Path("runs-judge").open("a") as runs:''',
     '''    if not os.environ.get("DEW_CHECK1_POOL"):
@@ -1354,6 +1385,51 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
             continue
         assert (row["name"], row["exitCode"], row.get("first_failure")) == (
             pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
+
+
+def test_a_weighed_check_is_drawn_once_its_site_is_left_undecided_and_not_where_it_passed(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """The plan's waves run as the train CI runs them, the next only while the judge asks for more: a site its
+    first look decides draws nothing else, and one undecided at its last look draws its weighed check's units,
+    which follow its own in the plan's numbers and begin at 0 in the ask, a look at a time, and is judged by
+    them. The next plan of such a site draws its own looks at once, and its weighed ones only once asked: a
+    judge passing at its last look never read the 17,352 CPU-seconds that one drew."""
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, WEIGHED)
+    whole = staged_units(8)
+
+    def drawn(entries: dict[str, dict], test: str) -> tuple[list[tuple[int, int]], dict, list[dict]]:
+        """The units `test`'s map tasks drew until its judge asked for none, its last row and its asks."""
+        maps = [entries[name] for name in entries[site_task(ci, test)]["after"]]
+        inputs, spans, asks, row = tmp_path / f".verdict/{test}", [], [], {"more": True}
+        for wave in sorted({entry.get("later", 0) for entry in maps}):
+            if not row.get("more"):
+                break
+            due = [entry for entry in maps if entry.get("later", 0) == wave]
+            kept = inputs / f"judge-{wave}"
+            row = judge_pool(ci, monkeypatch, out, entries[site_task(ci, test)], due, inputs=inputs / "pool",
+                             judge_artifacts=kept, start_index=len(spans))
+            for entry in due:
+                start, _, stop = entry["split"].rpartition(".draws-")[2].partition("-")
+                spans.append((int(start), int(stop)))
+            if row.get("more"):
+                asks.append(json.loads((kept / "check1-later.json").read_text()))
+        return spans, row, asks
+
+    entries = planned(ci)
+    spans, row, asks = drawn(entries, "test_on_par")
+    assert (spans, row["exitCode"], asks) == ([(0, 8)], 0, [])
+    spans, row, asks = drawn(entries, "test_undecided")
+    assert spans == [(0, 8), (8, whole), (whole, whole + 8), (whole + 8, 2 * whole)]
+    assert [(ask["from"], ask["to"]) for ask in asks] == [(8, whole), (0, 8), (8, whole)]
+    assert (row["exitCode"], failure(row), row.get(ci.STOPPED)) == (1, "Inconclusive", 2 * whole)
+    passed(cache_worker, ci.STOPPED, 2 * whole)
+    source = tmp_path / "tests/test_site.py"
+    source.write_text(source.read_text() + "\nCHANGED = 1\n")
+    again = planned(ci)
+    assert [(entry["split"], bool(entry.get("later")))
+            for entry in map(again.get, again[site_task(ci, "test_undecided")]["after"])] == [
+        (f"test_undecided.draws-0-{whole}", False), (f"test_undecided.draws-{whole}-{whole + 8}", True),
+        (f"test_undecided.draws-{whole + 8}-{2 * whole}", True)]
 
 
 CELLED = GATED.split("\n\n@pytest.mark.check1_shards")[0] + """

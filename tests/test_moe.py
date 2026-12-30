@@ -597,52 +597,138 @@ def _check_router_pass_change_precision_and_promotion(
                                  f"mixed f64 weights {w_shape}", scaled=1e-5)
 
 
+def _check_router_pass_change_explicit_ep_sm80(rows: int) -> None:
+    """Compile-only 2x2 sm80 verification of routed `Router(..., precision=HIGH)` on Explicit
+    `('data', 'expert')` at model widths (row 21295): `<16` local rows fuses `fp32_sum` with zero cuBLAS
+    dots or materialized `[B_local, S, D, E_local]` buffer; `>=16` local rows lowers a batched TF32 dot."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+
+    from dew.nn import moe
+    from dew.nn.kernels import generation
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.telemetry.trace import collective
+    from dew.training.live_buffers import assignment_of
+
+    width_g, experts_g = 2048, 128
+    gpu_mesh = Mesh(np.array(generation.compile_only_gpus("sm80", 4)).reshape(2, 2), ("data", "expert"),
+                    axis_types=(AxisType.Explicit, AxisType.Explicit))
+    gpu_router = moe.Router(num_experts=experts_g, in_features=width_g, top_k=4, pass_rows=rows,
+                            precision=jax.lax.Precision.HIGH)
+
+    def gpu_routed(x_in, k_in, d_in, w_in):
+        with moe.passed_with(w_in):
+            return gpu_router.apply({"params": {"kernel": k_in, "pass_delta": d_in}}, x_in,
+                                    method=moe.Router.logits)
+
+    k_s = jax.ShapeDtypeStruct((width_g, experts_g), jnp.float32,
+                               sharding=NamedSharding(gpu_mesh, P(None, "expert")))
+    d_s = jax.ShapeDtypeStruct((rows, width_g, experts_g), jnp.float32,
+                               sharding=NamedSharding(gpu_mesh, P(None, None, "expert")))
+    w_s = jax.ShapeDtypeStruct((4, 1, rows), jnp.float32,
+                               sharding=NamedSharding(gpu_mesh, P("data", None, None)))
+    with compiling_for("sm80", gpu_mesh), jax.set_mesh(gpu_mesh):
+        dec_x_s = jax.ShapeDtypeStruct((4, 2, width_g), jnp.float32,
+                                       sharding=NamedSharding(gpu_mesh, P("data", None, None)))
+        tile_x_s = jax.ShapeDtypeStruct((4, 32, width_g), jnp.float32,
+                                        sharding=NamedSharding(gpu_mesh, P("data", None, None)))
+        dec_comp = jax.jit(gpu_routed).lower(dec_x_s, k_s, d_s, w_s).compile()
+        tile_comp = jax.jit(gpu_routed).lower(tile_x_s, k_s, d_s, w_s).compile()
+
+    (dec_mod,) = hlo.compiled_modules(dec_comp)
+    dec_ops = list(hlo.instructions(dec_mod))
+    assert not [op.opcode for op in dec_ops if collective(op.opcode)]
+    assert not [op.custom_call_target for op in dec_ops
+                if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas")]
+    dec_mem = compiled_memory(dec_comp)
+    dec_bcast_shape = sorted((2, 2, width_g, experts_g // 2))
+    assert dec_mem is not None and dec_mem.temp < 2 * 2 * width_g * (experts_g // 2) * 4, dec_mem
+    dec_ivs = assignment_of(dec_comp).intervals()
+    assert dec_ivs is not None
+    assert not [iv for iv in dec_ivs if iv.dtype == "f32" and sorted(iv.shape) == dec_bcast_shape]
+
+    (tile_mod,) = hlo.compiled_modules(tile_comp)
+    tile_ops = list(hlo.instructions(tile_mod))
+    assert not [op.opcode for op in tile_ops if collective(op.opcode)]
+    tile_hlo_dots = [op.custom_call_target or op.opcode for op in tile_ops
+                     if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas")]
+    assert tile_hlo_dots, "expected batched TF32 dot on local_rows >= 16"
+
+
 def _check_router_pass_change_explicit_ep_decode(
-    router, kernel_np, delta_np, cot_np, rng, ref_logits, f64,
+    kernel_np, delta_np, cot_np, rng, ref_logits, f64,
 ) -> None:
-    """Verify under-a-tile decode with batch-row weights on Explicit `('data', 'expert')` 2x2 mesh keeps
-    both reductions shard-local (zero `dot_general`) with exact value and gradient parity."""
+    """Verify routed `Router(..., precision=HIGH)` on Explicit `('data', 'expert')` 2x2 `sm80`: under-a-tile
+    decode (`local_rows < 16`) keeps both reductions shard-local matching `small_product`, while at/above a
+    tile (`local_rows >= 16`) emits a batched TF32 `Precision.HIGH` `dot_general` (row 21295), with exact
+    float64 value-and-gradient parity on both regimes."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
     from dew.nn import moe, programs
     from dew.nn.kernels import generation
+    from dew.nn.precision import FP32_SUMS
 
-    width, rows = kernel_np.shape[0], delta_np.shape[0]
+    width, experts, rows = kernel_np.shape[0], kernel_np.shape[1], delta_np.shape[0]
+    fast_router = moe.Router(num_experts=experts, in_features=width, top_k=2, pass_rows=rows,
+                             precision=jax.lax.Precision.HIGH)
     explicit_ep = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "expert"),
                        axis_types=(AxisType.Explicit, AxisType.Explicit))
     x_ep_np = rng.normal(size=(4, 2, width)).astype(np.float32)
     w_ep_np = rng.uniform(size=(4, 1, rows)).astype(np.float32)
+    x_tile_np = rng.normal(size=(4, 20, width)).astype(np.float32)
+    cot_tile_np = rng.normal(size=(4, 20, experts)).astype(np.float32)
     with jax.set_mesh(explicit_ep), generation.assumed("sm80"):
         x_dec = jax.device_put(jnp.asarray(x_ep_np), NamedSharding(explicit_ep, P("data", None, None)))
+        x_tile = jax.device_put(jnp.asarray(x_tile_np), NamedSharding(explicit_ep, P("data", None, None)))
         w_dec = jax.device_put(jnp.asarray(w_ep_np), NamedSharding(explicit_ep, P("data", None, None)))
         k_dec = jax.device_put(jnp.asarray(kernel_np), NamedSharding(explicit_ep, P(None, "expert")))
         d_dec = jax.device_put(jnp.asarray(delta_np), NamedSharding(explicit_ep, P(None, None, "expert")))
 
         def dec_fn(x_in, k_in, d_in, w_in):
             with moe.passed_with(w_in):
-                out = router.apply({"params": {"kernel": k_in, "pass_delta": d_in}}, x_in,
-                                   method=moe.Router.logits)
+                out = fast_router.apply({"params": {"kernel": k_in, "pass_delta": d_in}}, x_in,
+                                        method=moe.Router.logits)
             assert isinstance(out, jax.Array)
             return out
 
-        traced_dec = jax.make_jaxpr(dec_fn)(x_dec, k_dec, d_dec, w_dec)
+        with jax.default_matmul_precision(FP32_SUMS):
+            traced_dec = jax.make_jaxpr(dec_fn)(x_dec, k_dec, d_dec, w_dec)
+            traced_tile = jax.make_jaxpr(dec_fn)(x_tile, k_dec, d_dec, w_dec)
         got_ep = jax.jit(jax.value_and_grad(
             lambda x_in, k_in, d_in, w_in: jnp.sum(dec_fn(x_in, k_in, d_in, w_in) * jnp.asarray(
                 cot_np[:, :2, :])),
             argnums=(0, 1, 2, 3),
         ))(x_dec, k_dec, d_dec, w_dec)
+        got_tile = jax.jit(jax.value_and_grad(
+            lambda x_in, k_in, d_in, w_in: jnp.sum(dec_fn(x_in, k_in, d_in, w_in) * jnp.asarray(
+                cot_tile_np)),
+            argnums=(0, 1, 2, 3),
+        ))(x_tile, k_dec, d_dec, w_dec)
     assert not any(eq.primitive.name == "dot_general" for eq in programs.equations(traced_dec.jaxpr))
+    tile_dots = [eq for eq in programs.equations(traced_tile.jaxpr) if eq.primitive.name == "dot_general"]
+    router_dots = [eq for eq in tile_dots if programs.shape_of(eq.outvars[0]) == (4, 20, experts)]
+    assert len(router_dots) == 1, tile_dots
+    assert router_dots[0].params.get("precision") in (
+        jax.lax.Precision.HIGH, (jax.lax.Precision.HIGH, jax.lax.Precision.HIGH)), router_dots[0].params
     with jax.enable_x64(new_val=True):
         ref_ep = jax.value_and_grad(
             lambda x_in, k_in, d_in, w_in: jnp.sum(ref_logits(x_in, k_in, d_in, w_in)
                                                    * f64(cot_np[:, :2, :])),
             argnums=(0, 1, 2, 3),
         )(f64(x_ep_np), f64(kernel_np), f64(delta_np), f64(w_ep_np))
-    for g_leaf, r_leaf in zip(jax.tree.leaves(got_ep), jax.tree.leaves(ref_ep), strict=True):
-        assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
-                         np.asarray(r_leaf, np.float64).reshape(-1, 1),
-                         "explicit EP under_a_tile decode", scaled=1e-4)
+        ref_tile = jax.value_and_grad(
+            lambda x_in, k_in, d_in, w_in: jnp.sum(ref_logits(x_in, k_in, d_in, w_in)
+                                                   * f64(cot_tile_np)),
+            argnums=(0, 1, 2, 3),
+        )(f64(x_tile_np), f64(kernel_np), f64(delta_np), f64(w_ep_np))
+    for label, got_v, ref_v in (("explicit EP under_a_tile decode", got_ep, ref_ep),
+                                ("explicit EP tiled TF32", got_tile, ref_tile)):
+        for g_leaf, r_leaf in zip(jax.tree.leaves(got_v), jax.tree.leaves(ref_v), strict=True):
+            assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                             np.asarray(r_leaf, np.float64).reshape(-1, 1), label, scaled=1e-4)
+    _check_router_pass_change_explicit_ep_sm80(rows)
 
 
 @pytest.mark.mesh(devices=4)
@@ -738,7 +824,7 @@ def test_router_pass_change_factors_batch_kernels_and_avoids_batched_knot_dots()
                                  np.asarray(ref_leaf, np.float64).reshape(-1, 1),
                                  f"router {label} {mode}", scaled=1e-4)
 
-    _check_router_pass_change_explicit_ep_decode(router, kernel_np, delta_np, cot_np, rng, ref_logits, f64)
+    _check_router_pass_change_explicit_ep_decode(kernel_np, delta_np, cot_np, rng, ref_logits, f64)
     _check_router_pass_change_precision_and_promotion(
         router, x_np, kernel_np, delta_np, cot_np, rng, ref_logits, router_loss, f64)
 

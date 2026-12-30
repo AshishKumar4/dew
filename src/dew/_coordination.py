@@ -42,7 +42,7 @@ from dew._interrupts import (
     interrupts_let,
 )
 from dew._records import JSON, scoped
-from dew._waits import Notice
+from dew._waits import Notice, condition_told, condition_waited
 
 if TYPE_CHECKING:
     from jax._src.distributed import State
@@ -1133,59 +1133,78 @@ class Produced[T](concurrent.futures.Future[T]):
         return made
 
 
+def _held_call[T](work: Callable[[], T]) -> T:
+    """Run `work()` without releasing an enclosing `interrupts_held()` hold."""
+    return work()
+
+
 class _End:
-    """Whether a future has ended (`Produced`), and the gate of each wait for it, let go as it ends."""
+    """Whether a future has ended (`Produced`), waited on via `dew._waits.condition_waited` so a signal
+    landing on the main thread wakes the wait cleanly without a lock-acquisition race."""
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        self._changed = threading.Condition(threading.Lock())
         self.done = False
-        self.gates: list[threading.Lock] = []
 
     def ended(self, _: concurrent.futures.Future) -> None:
-        with interrupts_held(), self.lock:
+        with interrupts_held(), self._changed:
             self.done = True
-            gates, self.gates = self.gates, []
-        for gate in gates:
-            gate.release()
+            condition_told(self._changed)
 
     def waited(self, timeout: float | None) -> bool:
-        """Wait on a gate of this wait's own until the future ends, or `timeout` seconds; whether it ended. A
-        wait an interrupt or the time ends leaves its gate to the end, which lets it go unread."""
-        gate = threading.Lock()
-        gate.acquire()
-        with interrupts_held(), self.lock:
-            if self.done:
-                return True
-            self.gates.append(gate)
-        return gate.acquire(timeout=-1 if timeout is None else timeout)
+        """Wait until the future ends, or `timeout` seconds; whether it ended."""
+        kept = interrupts_keep()
+        with interrupts_held(), self._changed:
+            return condition_waited(
+                self._changed, lambda: self.done, timeout,
+                let=_held_call if kept else interrupts_let,
+            )
 
 
-def produced[T](pool: concurrent.futures.Executor, work: Callable[[], T]) -> Produced[T]:
-    """`work()` run by `pool`, its outcome its future's (`Produced`), which a reader on the main thread waits
-    on as an interrupt lands, a cancel before it runs never running it; submitted with interrupts held, as
-    the pool takes its lock by a `with` statement, so none leaves it taken. A submission the pool refuses
-    ends the future with its refusal, then raises it; one it took is its worker's alone to end."""
-    made: Produced[T] = Produced()
+def produced[T](
+    pool: concurrent.futures.Executor,
+    work: Callable[[], T],
+    *,
+    future: Produced[T] | None = None,
+    on_accept: Callable[[Produced[T]], None] | None = None,
+) -> Produced[T]:
+    """`work()` run by `pool`, its outcome its future's (`future` where given, else a fresh `Produced`),
+    which a reader on the main thread waits on as an interrupt lands, a cancel before it runs never running
+    it; submitted with interrupts held, as the pool takes its lock by a `with` statement, so none leaves it
+    taken. `on_accept(made)`, where given, runs under `interrupts_held()` after `pool.submit` succeeds and
+    before the worker is released, registering ownership atomically with handoff. A submission the pool
+    refuses ends the future with its refusal, then raises it, synchronizing with any worker that popped the
+    queued item before `pool.submit` failed so `work()` never runs on a refused submission."""
+    made: Produced[T] = Produced() if future is None else future
+    gate = threading.Lock()
+    gate.acquire()
+    accepted = False
 
     def run() -> None:
+        with gate:
+            if not accepted:
+                return
         if not made.set_running_or_notify_cancel():
             return
         try:
-            outcome = work()
+            made.set_result(work())
         except BaseException as error:
             made.set_exception(error)
-        else:
-            made.set_result(outcome)
 
     with interrupts_held():
         # Within the hold, what the except takes is the pool's refusal alone: an interrupt arriving meanwhile
         # is handed on past it, the work submitted then the pool's to end.
         try:
             pool.submit(run)
+            if on_accept is not None:
+                on_accept(made)
+            accepted = True
         except BaseException as refused:
             made.set_running_or_notify_cancel()
             made.set_exception(refused)
             raise
+        finally:
+            gate.release()
     return made
 
 

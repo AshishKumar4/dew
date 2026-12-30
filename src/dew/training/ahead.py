@@ -91,6 +91,8 @@ from dew.nn.kernels.options import (
     OuterProgram,
     collecting,
     compiled_output_shapes,
+    compiled_together,
+    on_compiled_together,
     owned_program,
     program_digest,
     program_name,
@@ -2357,45 +2359,45 @@ state among its arguments, None for one run before any state is placed."""
 
 def started[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start: Start, planned: Planned,
                              plan: FitPlan | None = None) -> Started:
-    """Collect the programs for placement, compute copies, counters and evaluation. A fit uses
+    """Collect the programs for placement, compute copies, counters and evaluation in parallel. A fit uses
     the same builders on real arrays. Each entry states how much resident state it already reads so
     the planner charges only the remainder beside it."""
     from dew.training.distributed import start_compiled
     from dew.training.narrow import handed_in, narrowing
 
-    candidate = planned.candidate
-    programs: Started = {}
+    candidate, programs = planned.candidate, {}
+    handed = handed_in(candidate.shardings.compute)
+    with compiled_together():
+        if candidate.copies or handed is not None:
+            variables = jax.tree.map(
+                lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding),
+                start.abstract.variables, start.shardings.variables)
+            with _collected(programs, _arguments):
+                narrowing(candidate.copies, candidate.shardings.compute, handed)(variables)
+        _results_programs(trainer, start, planned, plan, programs)
     if start.resume is None and not trainer.host_master:
         with _collected(programs, lambda executable: None):
-            start_compiled(start.placing, start.initializer,
-                           shapes_of(start.key), start.abstract,
-                           start.shardings, trainer.device_mesh)
-    handed = handed_in(candidate.shardings.compute)
-    if candidate.copies or handed is not None:
-        # The variables as the run's first step holds them, placed as its start placed them.
-        variables = jax.tree.map(lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
-                                                                             sharding=sharding),
-                                 start.abstract.variables, start.shardings.variables)
-        with _collected(programs, _arguments):
-            narrowing(candidate.copies, candidate.shardings.compute, handed).compiled(variables)
-    _results_programs(trainer, start, planned, plan, programs)
+            start_compiled(start.placing, start.initializer, shapes_of(start.key),
+                           start.abstract, start.shardings, trainer.device_mesh)
     return programs
 
 
 @contextlib.contextmanager
 def _collected(programs: Started, among: Callable[[jax.stages.Compiled], int | None]) -> Iterator[None]:
-    """Within the block, each program Dew's compile point compiles (`collecting`) joins `programs` by its
-    digest, with the bytes of the run's state among its arguments (`among` of it: None for one run before
-    any state is placed); a program two blocks compile, with the fewest, as its run holds the most beside
-    it there."""
+    """Record every program collected inside the block into `programs` once settled, keeping the minimum
+    resident state bytes across overlapping blocks."""
     with collecting() as collected:
         yield
-    for digest, executable in collected.items():
-        state = among(executable)
-        if digest in programs:
-            earlier = programs[digest][1]
-            state = earlier if state is None else state if earlier is None else min(state, earlier)
-        programs[digest] = (executable, state)
+
+    def record() -> None:
+        for digest, executable in collected.items():
+            state = among(executable)
+            if digest in programs:
+                earlier = programs[digest][1]
+                state = earlier if state is None else state if earlier is None else min(state, earlier)
+            programs[digest] = (executable, state)
+
+    on_compiled_together(record)
 
 
 def _arguments(executable: jax.stages.Compiled) -> int:

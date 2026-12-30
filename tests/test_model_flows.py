@@ -269,6 +269,36 @@ def test_a_product_whose_fusion_is_lost_fails_its_flow(tmp_path, monkeypatch):
             kernel_compile.held_fusions("a flow", "train", program, target)
 
 
+def test_a_truth_that_sizes_its_own_rows_is_prepared_whole_and_runs_from_its_store(tmp_path):
+    """A site whose truth sizes its own rows (`reference_error.SizedTruth`) prepares that truth's program with
+    the values it reads beside the truth, its walk, and its terms of them, and runs from those, nothing
+    unprepared: rows that cancel behind a further product, which no traced terms size, are on par by the
+    truth's own, and a term dropped from them is refused."""
+    from gate_cases import cancelling, cancelling_draw
+    from reference_error import GateFailure, SizedTruth
+    from truths_ahead import UNPREPARED
+
+    mix = np.random.default_rng(21439).standard_normal((4, 4)).astype(np.float32)
+
+    def mixed(arm):
+        return lambda x, w: {"rows": arm(x, w)["rows"] @ mix}
+
+    def sized(walked, beside, x, w):
+        sizes = jnp.sqrt(jnp.square(beside) @ jnp.square(w)).at[:8].multiply(jnp.sqrt(2.0))
+        return {"rows": jnp.sqrt(jnp.square(sizes) @ jnp.square(mix))}
+
+    reference = mixed(cancelling(split=False))
+    truth = SizedTruth(lambda x, w: (reference(x, w), x), sized)
+    for leak in (False, True):
+        store = tmp_path / str(leak)
+        for prepare in (True, False):
+            refused = pytest.raises(GateFailure) if leak and not prepare else contextlib.nullcontext()
+            with compiled_truths(store, prepare=prepare, stamp="a"), refused:
+                assert_as_exact(mixed(cancelling(split=True, leak=leak)), reference, cancelling_draw,
+                                "rows a truth sizes itself", seeds=16, truth_fn=truth)
+        assert not (store / UNPREPARED).exists()
+
+
 def test_a_truth_run_as_given_computes_in_no_prepare_and_is_held_to_float64_in_its_run(tmp_path):
     """A site whose float64 truth the gate runs as given (`as_given`: host work, NumPy, torch) has nothing
     computed of it in its prepare, on no device: a GPU part's prepare computes no dense math on its node's

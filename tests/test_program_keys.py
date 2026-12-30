@@ -1,6 +1,5 @@
-"""A program's structural keys (`dew._keys`): a parameter's (`parameter_key`), a body's digest across
-processes (`jaxpr_digest`) and whether two closed programs compute one program in this process
-(`same_closed_program`)."""
+"""A program's structural keys (`rime.canonical_parameter_key`, `dew._stated`): a parameter's key, a body's
+digest across processes, and identity of live captured arrays beside bit-exact host constants."""
 
 import dataclasses
 
@@ -8,8 +7,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import rime as _rime
 
 from dew import _keys, _stated
+
+_DOMAIN = "dew.test.program_keys.v1"
+
+
+def _same_program(first, other) -> bool:
+    """Whether two closed programs share identical canonical digest and identical opaque object identities."""
+    d1, o1 = _rime.canonical_parameter_key(first, domain=_DOMAIN)
+    d2, o2 = _rime.canonical_parameter_key(other, domain=_DOMAIN)
+    return d1 == d2 and len(o1) == len(o2) and all(a is b for a, b in zip(o1, o2, strict=True))
 
 
 def test_like_bodies_reading_and_writing_refs_digest_alike():
@@ -25,25 +34,32 @@ def test_like_bodies_reading_and_writing_refs_digest_alike():
 
     first, second = traced(), traced()
     assert any(equation.effects for equation in first.eqns), first
-    assert _keys.jaxpr_digest(first) == _keys.jaxpr_digest(second)
+    assert (_rime.canonical_parameter_key(first, domain=_DOMAIN)
+            == _rime.canonical_parameter_key(second, domain=_DOMAIN))
 
 
-def test_closed_programs_are_one_program_by_their_captured_constants_bits_and_live_arrays_identity():
-    """Two traces of a body whose nested program captures a host constant are one program, and one
-    capturing another constant's bits (a negative zero for a zero) is another (row 18801): the nested
-    captures keyed by their bits, once each over the program's DAG; a live device array captured is keyed
-    by its identity, so another array of equal values is another program."""
+def test_closed_programs_distinguish_captured_constant_bits_and_refuse_device_arrays_in_statements():
+    """Two traces of a body whose nested program captures equal host constants key alike in Rime, and one
+    capturing another constant's bits (a negative zero for a zero) keys apart; `_stated.stated` states host
+    constants alike and refuses a nested program capturing a live device `jax.Array` without D2H."""
     x = jnp.linspace(-1.0, 1.0, 32, dtype=jnp.float32).reshape(4, 8)
 
     def nested(constant):
         return jax.make_jaxpr(lambda y: jax.jit(lambda z: z + constant)(y))(x)
 
     zeros = np.zeros((4, 8), np.float32)
-    assert _keys.same_closed_program(nested(zeros), nested(np.zeros((4, 8), np.float32)))
-    assert not _keys.same_closed_program(nested(zeros), nested(np.full((4, 8), -0.0, np.float32)))
-    live, other = jnp.zeros((4, 8), jnp.float32), jnp.zeros((4, 8), jnp.float32)
-    assert _keys.same_closed_program(nested(live), nested(live))
-    assert not _keys.same_closed_program(nested(live), nested(other))
+    neg_zeros = np.full((4, 8), -0.0, np.float32)
+    assert _same_program(nested(zeros), nested(np.zeros((4, 8), np.float32)))
+    assert not _same_program(nested(zeros), nested(neg_zeros))
+    assert _stated.stated(nested(zeros), "host zeros") == _stated.stated(
+        nested(np.zeros((4, 8), np.float32)), "host zeros")
+    assert _stated.stated(nested(zeros), "host zeros") != _stated.stated(nested(neg_zeros), "host -0.0")
+    live = jnp.zeros((4, 8), jnp.float32)
+    live_neg = jnp.full((4, 8), -0.0, jnp.float32)
+    assert _same_program(nested(live), nested(live))
+    assert not _same_program(nested(live), nested(live_neg))
+    with pytest.raises(_stated.Unestablished):
+        _stated.stated(nested(live), "device array")
 
 
 def test_a_program_that_calls_the_host_has_no_statement_and_its_digest_reads_past_the_call():
@@ -63,8 +79,8 @@ def test_a_program_that_calls_the_host_has_no_statement_and_its_digest_reads_pas
     first, second = traced(2), traced(3)
     with pytest.raises(_stated.Unestablished):
         _stated.stated(first, "a program with a callback")
-    digest, identities = _keys.jaxpr_digest(first)
-    assert identities and digest != _keys.jaxpr_digest(second)[0]
+    digest, identities = _rime.canonical_parameter_key(first, domain=_DOMAIN)
+    assert identities and digest != _rime.canonical_parameter_key(second, domain=_DOMAIN)[0]
     with pytest.raises(_stated.Unestablished):
         _stated.stated(first, "the program after a full digest")
 
@@ -79,9 +95,11 @@ def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
     another stating the same unreduced axes."""
     plain = jax.sharding.PartitionSpec("data", None)
     partial = jax.sharding.PartitionSpec("data", None, unreduced={"model"})
-    assert _keys.parameter_key(partial) != _keys.parameter_key(plain)
+    assert (_rime.canonical_parameter_key(partial, domain=_DOMAIN)
+            != _rime.canonical_parameter_key(plain, domain=_DOMAIN))
     unreduced = jax.sharding.PartitionSpec("data", None, unreduced={"model"})
-    assert _keys.parameter_key(partial) == _keys.parameter_key(unreduced)
+    assert (_rime.canonical_parameter_key(partial, domain=_DOMAIN)
+            == _rime.canonical_parameter_key(unreduced, domain=_DOMAIN))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,14 +112,18 @@ class _Tiles:
 
 def test_a_parameter_leaving_a_field_unset_keys_in_process_as_across_processes():
     """A dataclass parameter's unset field keys alike in process and across processes: two parameters of
-    one value key alike and one of another value apart, by itself (`parameter_key`) and as an equation's
-    parameter in a body's digest (`jaxpr_digest`)."""
+    one value key alike and one of another value apart, by itself (`rime.canonical_parameter_key`), via
+    `_keys.parameters_key`, and as an equation's parameter in a body's digest."""
     closed = jax.make_jaxpr(lambda x: x + 1)(jnp.ones(2))
     (equation,) = closed.jaxpr.eqns
 
     def body(tiles):
         return closed.replace(jaxpr=closed.jaxpr.replace(eqns=[equation.replace(params={"tiles": tiles})]))
 
-    for keyed in (_keys.parameter_key, lambda tiles: _keys.jaxpr_digest(body(tiles))[0]):
+    for keyed in (
+        lambda tiles: _rime.canonical_parameter_key(tiles, domain=_DOMAIN)[0],
+        lambda tiles: _keys.parameters_key(equation.primitive, {"tiles": tiles}),
+        lambda tiles: _rime.canonical_parameter_key(body(tiles), domain=_DOMAIN)[0],
+    ):
         assert keyed(_Tiles(4)) == keyed(_Tiles(4))
         assert keyed(_Tiles(4)) != keyed(_Tiles(8))

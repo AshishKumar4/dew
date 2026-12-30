@@ -37,10 +37,10 @@ def test_a_clocked_fit_starts_its_display_on_its_bound_and_estimates_its_steps()
 
 
 def test_a_fit_records_the_compilation_cache_its_process_reads_and_what_it_holds(tmp_path):
-    """A fit's start record names the persistent compilation cache its process reads and the executables it
-    holds then (`FitStarted.compilation_cache`), so a resume whose cache holds none shows it was handed one
-    its earlier process's did not survive into (an 8 x H100 resume in a fresh container compiled its step
-    again): JAX's entries counted, not their access times or a record kept beside them."""
+    """A fit's start record names the persistent compilation cache its process reads and whether it holds an
+    executable then (`FitStarted.compilation_cache`), so a resume whose cache holds none shows it was handed
+    one its earlier process's did not survive into (an 8 x H100 resume in a fresh container compiled its step
+    again): JAX's entries, not their access times or a record kept beside them."""
     from jax.experimental.compilation_cache import compilation_cache
 
     kept = tmp_path / "xla"
@@ -48,7 +48,7 @@ def test_a_fit_records_the_compilation_cache_its_process_reads_and_what_it_holds
     for name in ("a-cache", "a-atime", "b-cache"):
         (kept / name).write_bytes(b"")
     (kept / "rungs").mkdir()
-    # No compile of this fit's is kept, so the record's count is the cache's as the fit found it.
+    # No compile of this fit's is kept, so the record says the cache's as the fit found it.
     names = ("jax_enable_compilation_cache", "jax_compilation_cache_dir",
              "jax_persistent_cache_min_compile_time_secs")
     before = [getattr(jax.config, name) for name in names]
@@ -65,11 +65,11 @@ def test_a_fit_records_the_compilation_cache_its_process_reads_and_what_it_holds
             jax.config.update(name, value)
         compilation_cache.reset_cache()
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
-    assert started.compilation_cache == {"directory": str(kept), "entries": 2}, started.compilation_cache
+    assert started.compilation_cache == {"directory": str(kept), "held": True}, started.compilation_cache
 
 
 def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_one(tmp_path, caplog):
-    """A resumed fit's start record counts its compilation cache as the fit found it, before it traced or
+    """A resumed fit's start record reads its compilation cache as the fit found it, before it traced or
     compiled anything (`Trainer._fit`), where its start's own compiles would have filled it, and says where
     that held no executable: a cache its earlier process's did not survive into, whose programs it compiles
     again (`dew._cache.cold_resume`)."""
@@ -89,7 +89,7 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
         return trained.fit(Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).read("streamed").batch(8),
                            steps=steps, checkpoint_every=1, log_every=1)
 
-    # Every compile kept, so a start that compiled before counting would count its own.
+    # Every compile kept, so a start that compiled before it looked would find its own.
     names = ("jax_enable_compilation_cache", "jax_compilation_cache_dir",
              "jax_persistent_cache_min_compile_time_secs")
     before = [getattr(jax.config, name) for name in names]
@@ -115,7 +115,7 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
         compilation_cache.reset_cache()
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
     assert started.resumed_from is not None and started.start_step == 1, started
-    assert started.compilation_cache == {"directory": str(fresh), "entries": 0}, started.compilation_cache
+    assert started.compilation_cache == {"directory": str(fresh), "held": False}, started.compilation_cache
     warned = [record for record in caplog.records if record.name == "dew._cache"
               and record.levelno == logging.WARNING]
     assert any(fresh.glob("*-cache")) and warned, caplog.records

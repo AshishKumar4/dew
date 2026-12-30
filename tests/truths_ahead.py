@@ -23,8 +23,9 @@ A program takes its traced constants as arguments, held beside it (`held.pkl`): 
 array it closed over. The roles are a site's truth (`truth`: its float64 program, `arm_arithmetic.Truth`),
 the terms its rows are sized by (`terms`: the float64 walk of the truth, `float64_terms`, whose compiled run
 the store holds for the run's first draw to decide on, `reference_error._cancelling_terms`) and a site's own
-terms program (`site terms`, `reference_error._SiteTerms`). A truth the gate runs as given (NumPy, torch, a
-recording) has no program, and runs as given."""
+terms program (`site terms`, `reference_error._SiteTerms`, or a truth's that sizes its own rows,
+`reference_error.SizedTruth`, whose truth is held with the values those terms read beside it). A truth the
+gate runs as given (NumPy, torch, a recording) has no program, and runs as given."""
 
 from __future__ import annotations
 
