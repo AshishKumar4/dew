@@ -39,6 +39,7 @@ from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
 from dew.nn.kernels import bits, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
+from dew.nn.kernels.selection import KernelRefused
 from dew.nn.moe import (
     EXPERT_PRODUCTS,
     ExpertMLP,
@@ -756,6 +757,26 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
                            shape((tokens, 2), jnp.int32)).lower(lowering_platforms=('cuda',))
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
     assert len(taken) >= 3 and {route.kernel for route in taken} == {'rime'}, taken
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_split_fp8_bank_refuses_the_launch_its_run_names():
+    """A mesh axis the partitioner holds splits a packed Linear's product, which no launch reads whole: XLA's
+    runs, the route saying why, and a run that names Rime's is refused it, its choice never replaced."""
+    rng, sizes = np.random.default_rng(7), jnp.asarray([5], jnp.int32)
+    bank = _fp8_bank(rng, 256, 256, 1)
+    x = jnp.asarray(rng.standard_normal((5, 256)), jnp.bfloat16)
+
+    def product(x):
+        return fp8_bank_product(x, fp8_row_codes(x, 'fp8_128'), bank, sizes)
+
+    with (jax.set_mesh(MeshSpec(tensor=2).build(jax.devices()[:2])), generation.assumed('sm90'),
+          generation.routes() as routes):
+        jax.make_jaxpr(product)(x)
+        with generation.chosen(blockwise_fp8='rime'), pytest.raises(KernelRefused):
+            jax.make_jaxpr(product)(x)
+    split = next(route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8)
+    assert split.kernel == 'xla' and split.refusal is not None and split.refusal.code == 'placement', split
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])

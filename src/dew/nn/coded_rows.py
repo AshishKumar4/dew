@@ -9,7 +9,6 @@ rows: a block's sums apart would write an output for each 128 channels."""
 
 from __future__ import annotations
 
-import contextlib
 import functools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
@@ -215,16 +214,13 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
                     table: jax.Array | None, first: jax.Array | None, wide: bool) -> jax.Array:
-    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels import gemm
     from dew.nn.sharding import launched_whole
 
     codes, scales = planes
-    # A launch reads its operands whole: over ones a mesh splits, XLA's product of each step, which it splits.
-    whole = launched_whole(rows, planes, group_sizes, table)
-    with contextlib.nullcontext() if whole else generation.chosen(blockwise_fp8="xla"):
-        return gemm.blockwise_fp8_product(rows.codes, _to_steps(codes), group_sizes, rows.scales, scales,
-                                          out_dtype=at_least_fp32(x.dtype) if wide else x.dtype,
-                                          gather=table, first=first)
+    return gemm.blockwise_fp8_product(rows.codes, _to_steps(codes), group_sizes, rows.scales, scales,
+                                      out_dtype=at_least_fp32(x.dtype) if wide else x.dtype, gather=table,
+                                      first=first, whole=launched_whole(rows, planes, group_sizes, table))
 
 
 def _fp8_bank_tangent(wide: bool, primals: tuple, tangents: tuple, value: jax.Array) -> jax.Array:
