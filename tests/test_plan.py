@@ -244,7 +244,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2))
+        priced = Priced(None, 2, fitted.least(2), None)
         return attempted(fake, defaulted(fake, lighter, 2), named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")

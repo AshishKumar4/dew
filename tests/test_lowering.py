@@ -13,22 +13,24 @@ import pytest
 from jax.sharding import Mesh
 
 from dew.nn.kernels.generation import assumed, device_generation, gpu_mesh, gpu_target, routes, runtime_facts
-from dew.nn.kernels.lowered import custom_calls
 from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
 
-def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
-    """A dense projection lowered for a GPU, where it is one kernel's launch: its roofline is no less than its
-    product takes at the GPU's peak, nor than its weights take to read, which XLA's cost analysis sees
-    neither of (it counts a custom call as -1); and looped, in either branch of a conditional, the launch
-    counts once, as that analysis counts what lies beside it."""
+def test_a_compiled_programs_seconds_take_its_kernels_at_their_work_and_each_loop_at_its_trips():
+    """A dense projection compiled for a GPU, one kernel's launch: its seconds as its compiled module states
+    its work (`repricing.compiled_seconds`) are no less than its product takes at the GPU's peak, nor than
+    its weights take to read (`instrumentation.traffic`); and looped four times, in either branch of a
+    conditional, its launch counts at each trip of the loop, the costlier branch once a trip (row 21183: the
+    uncompiled program's roofline, XLA's analysis of it, counted a loop's body once, whatever its trips)."""
+    from kernel_compile import lowered_for
+
     from dew.nn.dense import Dense
+    from dew.training.repricing import compiled_seconds
 
     layer = Dense(1024, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
     def looped(params, x):
         def either(x, _):
@@ -37,20 +39,19 @@ def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
 
         return jax.lax.scan(either, x, length=4)[0]
 
+    target = gpu_target("sm90")
+
     def seconds(function, rows: int) -> float:
         x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
         params = jax.eval_shape(layer.init, jax.random.key(0), x)
-        with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-            lowered = jax.jit(function).trace(params, x).lower(lowering_platforms=("cuda",))
-            taken = instrumentation.roofline(lowered, gpu_target())
-        assert taken is not None and custom_calls(lowered)
+        taken = compiled_seconds(lowered_for(function, (params, x), "sm90").compile(), target)
+        assert taken is not None
         return taken
 
-    target = gpu_target("sm90")
     many, few = 1 << 16, 64
     product = 2 * many * 1024 * 1024 / target.bf16_peak
-    for function in (layer.apply, looped):
-        assert product <= seconds(function, many) < 2 * product
+    assert product <= seconds(layer.apply, many) < 2 * product
+    assert 4 * product <= seconds(looped, many) < 8 * product
     assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
 
 

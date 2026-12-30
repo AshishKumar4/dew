@@ -1006,7 +1006,7 @@ def _check_prepare_code_pretrace_and_streaming(
     streamed host-master `split` preparation."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.kernels import generation
-    from dew.telemetry.instrumentation import StepFlops, roofline
+    from dew.telemetry.instrumentation import StepFlops
     from dew.training import (
         Layout,
         Trainer,
@@ -1017,7 +1017,7 @@ def _check_prepare_code_pretrace_and_streaming(
     )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
-    from dew.training.repricing import update_seconds
+    from dew.training.repricing import compiled_seconds, update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1041,16 +1041,13 @@ def _check_prepare_code_pretrace_and_streaming(
         assert adm_tr._compiler.ahead is None
 
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    prep_lowered = planned.prepare.lowered
-    assert planned.candidate.program is not None and prep_lowered is not None
-    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`).
-    cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered, commit=None)
-    step, prep = (roofline(lowered, h100, planned.candidate.share)
-                  for lowered in (planned.candidate.program, prep_lowered))
+    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`), each
+    # as its compiled module states its work.
+    prepared = planned.prepare.executable
+    step, prep = (compiled_seconds(executable, h100) for executable in (planned.executable, prepared))
     assert step is not None and prep is not None and prep > 0
-    assert update_seconds(cand_with_prep, 2, h100) == 2 * step + prep
-    unprepared = dataclasses.replace(cand_with_prep, prepare=None)
-    assert update_seconds(unprepared, 2, h100) == 2 * step
+    assert update_seconds(planned.executable, [prepared], 2, h100) == 2 * step + prep
+    assert update_seconds(planned.executable, [], 2, h100) == 2 * step
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
