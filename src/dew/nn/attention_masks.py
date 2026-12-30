@@ -349,10 +349,13 @@ def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
     it (`'right'`), `hi` where none."""
     from .kernels import generation
-    from .sharding import varied_alike
+    from .sharding import placed_alike, varied_alike
 
     # Replicated document boundaries can be narrowed by a different key limit on each shard.
     lo, hi, values, wanted = varied_alike((lo, hi, values, wanted))
+    # Each query's bounds laid where its wanted entry lies (its runs on the queries a call keeps, beside a
+    # self call's documents whole), which the search's selects read alike.
+    lo, hi, wanted = placed_alike((lo, hi, wanted))
 
     def step(_, bounds):
         low, high = bounds

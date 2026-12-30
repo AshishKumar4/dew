@@ -1165,10 +1165,10 @@ def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
     with generation.chosen(layer_scan="scanned"):
         program = jax.make_jaxpr(looped.apply)(variables, ids)
     assert 4 in {eqn.params["length"] for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p}
-    # Each layer's rotation its kernel's prologue: Rime's attention launches, as an H100's run traces them,
-    # each rotating its queries and its keys.
-    with generation.chosen(layer_scan="scanned"), generation.assumed("sm90", rime=True):
-        launched = jax.make_jaxpr(looped.apply)(variables, ids)
+    # Each layer's rotation its kernel's prologue: Rime's attention launches (named), as an H100's run of the
+    # decoder in bf16 traces them, each rotating its queries and its keys.
+    with generation.chosen(layer_scan="scanned", attention="rime"), generation.assumed("sm90", rime=True):
+        launched = jax.make_jaxpr(looped.clone(dtype=jnp.bfloat16).apply)(variables, ids)
     attends = [{key: leaves[0] for key, leaves, _ in eqn.params["attributes"]}
                for eqn in equations(launched.jaxpr)
                if eqn.primitive.name == "composite" and eqn.params["name"] == "rime.attention"]
