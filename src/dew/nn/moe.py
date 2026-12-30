@@ -1031,10 +1031,10 @@ def _gated_on_shares(
         up: _ExpertKernel | Layered, down: _ExpertKernel | Layered, group_sizes: jax.Array,
         compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
         limit: float | None, scatter: jax.Array | Combined | None, *,
-        adapted: Adapters | None, partial: tuple[str, ...]) -> jax.Array:
-    """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors
-    and propagating only input-varying manual axes (`checked` outer input axes plus `hidden_axes`, never
-    output-column `width_axes` or landing metadata) into `with_row_axes`."""
+        adapted: Adapters | None, partial: tuple[str, ...], run: Callable | None = None) -> jax.Array:
+    """Run `gated_experts`, or `run` of its arguments, over each device's `shares` of `gate`/`up`/`down`,
+    carrying down-only LoRA factors and propagating only input-varying manual axes (`checked` outer input axes
+    plus `hidden_axes`, never output-column `width_axes` or landing metadata) into `with_row_axes`."""
     hidden_axes, width_axes = shares[-1].depth, shares[-1].width
     outer = frozenset(jax.sharding.get_abstract_mesh().manual_axes)
     checked_axes = (tuple(sorted(varying(*input_operands(x), gate, up, group_sizes) & outer))
@@ -1060,9 +1060,9 @@ def _gated_on_shares(
             local_ad = Adapters((None, None, LowRank(down_u.site, a_s, b_s, k_s)), ad_sizes,
                                 adapted.dtype, adapted.implementation, adapted.precision)
         with with_row_axes((*checked_axes, *hidden_axes)):
-            return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
-                                 activation, limit, landed, adapted=local_ad,
-                                 partial=(*partial, *hidden_axes))
+            return (run or gated_experts)(x, gates, ups, downs, sizes, compute, implementation, precision,
+                                          activation, limit, landed, adapted=local_ad,
+                                          partial=(*partial, *hidden_axes))
 
     return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
                      extra=extra)

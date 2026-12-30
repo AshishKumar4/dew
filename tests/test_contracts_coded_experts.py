@@ -345,13 +345,15 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     ('fp8_128', 'dense', 'global'), ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
     ('mxfp8', 'launched', 'global'), *(
         pytest.param(form, held, 'exchange', marks=pytest.mark.mesh(devices=2))
-        for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched')))])
+        for form, held in (('mxfp8', 'dense'), ('mxfp8', 'launched'), ('nvfp4', 'launched'))),
+    pytest.param('mxfp8', 'launched', 'tensor', marks=pytest.mark.mesh(devices=2))])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
     stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
     weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
-    rounding, whether the rows stay on their device, under a capacity or none, or are exchanged between two.
-    An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
+    rounding, whether the rows stay on their device, under a capacity or none, are exchanged between two, or
+    a tensor axis splits the hidden features into shares of whole blocks, their down sums added before one
+    rounding. An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
     its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
     routing weights take their gradients either way, each token's routes summed wide and rounded once."""
     # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
@@ -391,12 +393,18 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
         del banks
         return _experts(form, x, routed, indices, *values)
 
-    devices = 2 if routed_by == 'exchange' else 1
-    mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
+    devices = 2 if routed_by in ('exchange', 'tensor') else 1
+    mesh = (MeshSpec(tensor=devices) if routed_by == 'tensor' else MeshSpec(expert=devices)).build(
+        jax.devices()[:devices])
     with (jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(),
           nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
         assert _rows_coded(jax.make_jaxpr(dew)(*draw(0)[:-1])) == (2 if held == 'launched' else 0)
+        if held != 'dense' and routed_by == 'global':
+            # Read through each token's own rows, its routes' cotangents land by no scatter.
+            landed = [each.outvars[0].aval.shape for each in equations(jax.make_jaxpr(pulled(dew))(*draw(0)))
+                      if each.primitive.name == 'scatter-add']
+            assert (tokens, width) not in landed, landed
         assert_as_exact(jax.jit(pulled(dew)), jax.jit(pulled(stated)), draw,
                         f'{form} experts, {held}, {routed_by}', seeds=16)
 
