@@ -45,7 +45,7 @@ from dew.training.contest import (
     window,
 )
 from dew.training.memory import CodeBounded
-from dew.training.planning import FitSearch
+from dew.training.planning import FitSearch, PlanRefused
 from dew.training.repricing import Priced, Tried, alike, attempted
 
 
@@ -301,10 +301,16 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
 
         contest = Contest((plan,), _noted(settled), faked.lay, Deferred(floor, compile_finer))
         run = _held(contest, 1)
-        state, _ = _run(contest, len(ALONE))
+        _run(contest, len(ALONE))
         assert ran == ["plan"] * len(ALONE) and settled == [] and compiled == [], ran
+        # Undecided, it meets an update another step opened at its plan's window: its plan joins it, and
+        # it decides at the boundary that update's end makes, no compile inside it.
+        assert contest.met(2, opened=True)
+        state, _ = _run(contest, 1, SimpleNamespace(open=True, within=0, window_size=object()))
+        assert compiled == [] and ran[-1] == "plan" and settled == [], ran
         boundary = state.window_size
         _run(contest, 1 if not compiles else 1 + len(ORDER), state)
+        del ran[len(ALONE)]
         if not compiles:
             assert compiled == [] and ran[len(ALONE):] == ["plan"], ran
             assert settled == [("plan", None, Settled("plan", by="its floor", floored=(2.0, floor)), True)]
@@ -313,6 +319,25 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
             assert ran[len(ALONE):] == [("plan", "challenger")[each] for each in ORDER] + ["challenger"], ran
             assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)]
         assert run.compiled.values() == [(contest, settled[0][0])]
+
+
+def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(faked):
+    """A deferred challenger whose compile at the boundary finds no fit, its search refusing it on every
+    process alike (`PlanRefused`), is let go: the run's plan, admitted already, is taken and steps on, the
+    refusal recorded as what settled the contest, none raised into the run."""
+    ran, settled = [], []
+
+    def refused(state, batch):
+        raise PlanRefused(())
+
+    contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
+                      Deferred(1.5, refused))
+    _held(contest, 1)
+    state, _ = _run(contest, len(ALONE))
+    _run(contest, 2, state)
+    assert ran == ["plan"] * (len(ALONE) + 2), ran
+    missed = Settled("plan", by="its challenger's compile", floored=(2.0, 1.5))
+    assert settled == [("plan", None, missed, True)], settled
 
 
 def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(faked):
@@ -325,11 +350,11 @@ def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(fak
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _held(contest, 2)
     state, _ = _run(contest, 1)
-    held = (contest.at, contest.ran, contest.seconds, run.compiled.values())
+    held = (contest.at, contest.ran, contest.seconds, run.compiled.values(), run.signature)
     with contests.branching():
         _run(contest, len(ORDER))
     assert ran == ["plan"] * (1 + len(ORDER)) and settled == [], ran
-    assert (contest.at, contest.ran, contest.seconds, run.compiled.values()) == held
+    assert (contest.at, contest.ran, contest.seconds, run.compiled.values(), run.signature) == held
     _run(contest, len(ORDER) - 1, state)
     assert ran[1 + len(ORDER):] == [("plan", "challenger")[each] for each in ORDER[1:]], ran
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled

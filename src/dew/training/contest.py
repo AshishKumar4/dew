@@ -26,6 +26,7 @@ from dew.telemetry.instrumentation import CountedFlops, counting
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training._windows import laid_out
 from dew.training.memory import code_bytes, local_devices, memory_record
+from dew.training.planning import PlanRefused
 from dew.training.repricing import alike
 
 if TYPE_CHECKING:
@@ -184,10 +185,17 @@ class Contest:
     @property
     def turn(self) -> int:
         """Which plan its next call runs, as `taken` names it: the one taken, else the one joining an update,
-        else the one whose update is next."""
+        else the one whose update is next (`next`)."""
         if self.taken is not None:
             return self.taken[0]
-        return self.order[self.at] if self.joining is None else self.joining
+        return self.next if self.joining is None else self.joining
+
+    @property
+    def next(self) -> int:
+        """Which plan the next update it begins runs: its order's turn, else, its order run and its deferred
+        challenger not yet decided at a boundary (`deciding`), its plan, which joins any update another step
+        opened meanwhile, the challenger compiled at a boundary alone."""
+        return 0 if self.deciding else self.order[self.at]
 
     @property
     def plan(self) -> Contestant:
@@ -250,14 +258,13 @@ class Contest:
         if not opened or self.begun or self.joining is not None:
             self.whole = self.whole and not opened
             return True
-        windows, turn = [each.window for each in self.contestants], self.order[self.at]
+        windows, turn = [each.window for each in self.contestants], self.next
         self.joining = turn if windows[turn] == size else (windows.index(size) if size in windows else None)
         self._entered(sum(each.code for each in self.contestants))
         return self.joining is not None
 
     def __call__(self, state: TrainState, batch: Batch, /, sampled: bool = False) -> tuple:
-        if branched():
-            self.ran_by(0 if self.taken is None else self.taken[0])
+        if branched():  # Naming nothing the run's: a branch's update is none of its provenance.
             return self.plan.step(state, batch, sampled)
         if self.taken is not None:
             which, taken = self.taken
@@ -327,7 +334,12 @@ class Contest:
             return
         median = max(from_every_process(statistics.median(self.seconds[0])))
         floored = (median, deferred.floor)
-        challenger = None if median <= deferred.floor else deferred.compile(state, batch)
+        challenger = None
+        if median > deferred.floor:
+            try:
+                challenger = deferred.compile(state, batch)
+            except PlanRefused:  # Every process's search refused it alike: the plan the run holds stands.
+                challenger = None
         if challenger is None:
             by = "its floor" if median <= deferred.floor else "its challenger's compile"
             self.take(0, Settled("plan", by=by, floored=floored), active=True)
