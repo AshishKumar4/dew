@@ -1042,23 +1042,6 @@ class Programs:
             with self.context():
                 self.compile(self.admitting_calls(dict.fromkeys(sizes, ())))
 
-    def judged_together(self, every: Sequence[Sequence[AdmittedSize]]) -> None:
-        """Compile what `fitting` would compile to answer each of `every`'s candidates, one step's admission
-        at each count of rows, the most first: what each is to be judged by next (`next_size`), all at once,
-        until the room of each is known, where one asked after another waited out the compiles of those
-        before it. None where some process's devices state no memory, which takes the most of each."""
-        while True:
-            asked = []
-            for candidates in every:
-                if (known := self._known(candidates)) is None:
-                    return
-                if (size := next_size(candidates, known)) is not None and size not in known:
-                    asked.append(size)
-            if not asked:
-                return
-            with self.context():
-                self.compile([self._call(size, self.sizes.whole) for size in asked])
-
     def _taken_behind(self) -> Step | None:
         """The step that compiles behind the others (`call_ahead`), once it has, every process alike, for the
         steps to run; None where it is not kept and has still to pay for its compile, and where it did not
