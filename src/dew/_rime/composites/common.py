@@ -234,7 +234,7 @@ def held_verdict[Found](sm: str, asked, operands: tuple, compute: Callable[[tupl
     return found
 
 
-_VERDICTS: dict[Hashable, list[tuple[object, _facts.Facts, tuple]]] = {}
+_VERDICTS: dict[Hashable, list[tuple[Any, _facts.Facts, tuple]]] = {}
 """What traces of calls' launches state by their key (`held_verdict`): a quote or a mixed price, each beside
 the facts its trace read and the objects its key names by identity, which the entry holds so that no other
 takes their ids."""
