@@ -461,6 +461,41 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
             ("cudnn", loaded(cuda_versions.cudnn_get_version)))
 
 
+CUDNN_DEVICELESS_LEAST = (9, 8)
+"""The least cuDNN, by major and minor version, XLA plans a cuDNN call with where no device is
+(`dew.nn.kernels.compiling.CUDNN_DEVICELESS`): an older one refuses each such plan ("Deviceless cuDNN
+compilation requires cuDNN >= 9.8")."""
+
+CUDA_DRIVER = "libcuda.so.1"
+"""The CUDA driver's library, by the soname every driver installs: cuDNN's runtime-compiled engines link it,
+so a cuDNN plan compiled with no device loads it too."""
+
+
+@functools.cache
+def deviceless_cudnn() -> str | None:
+    """Why this host's cuDNN plans no call with no device (a compile-only GPU's, or a GPU assumed), None where
+    it does: a plan's compile loads cuDNN, of at least `CUDNN_DEVICELESS_LEAST`, the engines it compiles
+    plans from, which link the CUDA driver's library (`CUDA_DRIVER`; without it cuDNN fails to load them,
+    CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED), and cuBLAS's distribution, whose cuBLASLt XLA's compile loads
+    beside it (without it the compile aborts). Read once: a process installs none while it runs."""
+    import ctypes
+
+    libraries = dict(cuda_libraries())
+    cudnn = libraries.get("cudnn")
+    if cudnn is None:
+        return "this host loads no cuDNN library"
+    if divmod(cudnn, 100) < CUDNN_DEVICELESS_LEAST:
+        return (f"this host's cuDNN {cudnn // 100}.{cudnn % 100} plans nothing with no device, which "
+                f"{'.'.join(map(str, CUDNN_DEVICELESS_LEAST))} first does")
+    if libraries.get("cublas") is None:
+        return "this host loads no cuBLAS, whose cuBLASLt a cuDNN plan's compile loads"
+    try:
+        ctypes.CDLL(CUDA_DRIVER)
+    except OSError as missing:
+        return f"this host loads no CUDA driver library, which cuDNN's compiled engines link: {missing}"
+    return None
+
+
 def topology_digest(serialized: bytes) -> str:
     """The digest of a GPU topology as its client serializes it
     (`jax.experimental.topologies.get_attached_topology("cuda").serialize()`): a host's GPUs, its SKU's
@@ -573,6 +608,13 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+SCOPE_STATES: set[int] = set()
+"""The places in JAX's trace context of Dew's contexts a trace reads only as the scope facts answer within
+(`dew._facts.scoped_fact`'s: Qwix's, `dew.nn.qwix_rules._scope`), which the key of a trace held with the
+facts it read leaves out as it does `FACT_STATES`: each fact it read is asked again in the scope it is taken
+in, and one reading none holds under any of their values (a span traced within a declared call's held rules,
+taken outside them)."""
+
 ADMITTED_STATES: set[int] = set()
 """The places of those (`FACT_STATES`) a run's execution admits rather than its model means: a server's
 steps' room (`WORKSPACE`), carried to another thread as any context is (`carried`), never to a rule JAX
@@ -611,11 +653,13 @@ class FactContext:
             yield
 
 
-def _context(default_value=None, *, priced: bool = True):
+def _context(default_value=None, *, priced: bool = True, portable: bool = True, scoping: bool = False):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
-    registered (`_registered`)."""
+    registered (`_registered`); `scoping`, one read only as the scope facts answer within (`SCOPE_STATES`)."""
     context = jax.make_user_context(default_value)
-    _registered(context, priced=priced)
+    _registered(context, priced=priced, portable=portable)
+    if scoping:
+        SCOPE_STATES.add(STATE_INDEX[context])
     return context
 
 
@@ -1317,10 +1361,24 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
 def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """`function` run with a quantization provider's interception off, where Qwix is loaded (its
     `disable_interceptions`, qwix/_src/interception.py): a trace of Dew's own, a quantized attention's
-    backward, whose products are no model's for a rule to quantize. `function` itself where no provider can
-    intercept."""
+    forward and backward, whose products are no model's for a rule to quantize. The rules Qwix answers at
+    its call are held within it (`QWIX_RULES`, `dew.nn.qwix_rules.held_rules`) while its providers stand
+    (`QWIX_AROUND`), Qwix's dispatch suspended there: the quantized operation it realizes reads its call's
+    rules, and so does a declared call within it, whenever JAX traces that call's rule. `function` itself
+    where no provider can intercept."""
     interception = sys.modules.get("qwix._src.interception")
-    return function if interception is None else interception.disable_interceptions(function)
+    if interception is None:
+        return function
+    disabled = interception.disable_interceptions(function)
+
+    @functools.wraps(function)
+    def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        from dew.nn.qwix_rules import held_rules, interception_token
+
+        with QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()):
+            return disabled(*args, **kwargs)
+
+    return held
 
 
 INTERCEPTED = _context(default_value=False)
@@ -1438,6 +1496,22 @@ where a call runs on its own, which sizes its scratch by its device's memory bes
 (`dew.nn.qsa._passes_held`), so a program reading none of it holds under every value; an execution's
 admission (`ADMITTED_STATES`), which no rule JAX traces later carries; registered after `STAGE_SITES` so
 existing labels never shift."""
+
+QWIX_RULES = _context(None, priced=False, scoping=True)
+"""Qwix's rules as a declared derivative's call held them (`dew.nn.qwix_rules.held_rules`: its providers'
+handlers captured, answering at any module): carried with the call to a rule JAX traces past it
+(`captured`: its reverse, once Qwix's interception ended with the call), so the reverse reads the rules its
+call was under, at the modules it runs, through their facts (`qwix_rule`), never a launch's price or name,
+which a refusal or a tuning names it by; read only as the scope those facts answer within
+(`dew.nn.qwix_rules._scope`, `SCOPE_STATES`), so a span reading no rule is held alike within and outside a
+call's held rules; registered after `WORKSPACE` so existing labels never shift."""
+
+QWIX_AROUND = _context(None, priced=False, portable=False, scoping=True)
+"""The providers of Qwix's a declared derivative's rule began within (`dew.nn.qwix_rules.interception_token`):
+its held rules (`QWIX_RULES`) answer while this thread's still are these, a provider entered or left within
+the rule its own; its providers' activations this process's alone (neither priced nor portable), read only
+as the scope Qwix's facts answer within (`SCOPE_STATES`); registered after `QWIX_RULES` so existing labels
+never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

@@ -1194,6 +1194,7 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
     from kernel_compile import compiling_for
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.moe import inference_exchanges
     from dew.telemetry import hlo
@@ -1203,7 +1204,10 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
 
     def compile_wired(*, wired: bool):
         ctx = inference_exchanges() if wired else contextlib.nullcontext()
-        with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
+        # Rime's attention named: the wire is this witness's, and a B300's default attention is cuDNN's,
+        # which a host whose cuDNN plans with no device alone lowers.
+        with (compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx,
+              generation.chosen(attention="rime")):
             lowered = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower()
             exe = lowered.compile()
@@ -1239,6 +1243,7 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.expert_exchange import wire_decoded, wired_rows
+    from dew.nn.kernels import generation
     from dew.nn.moe import expert_dispatch, inference_exchanges
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -1246,7 +1251,10 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
 
     def compile_ragged(*, wired: bool):
         ctx = inference_exchanges() if wired else contextlib.nullcontext()
-        with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
+        # Rime's attention named: the wire is this witness's, and a B300's default attention is cuDNN's,
+        # which a host whose cuDNN plans with no device alone lowers.
+        with (compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx,
+              generation.chosen(attention="rime")):
             exe = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower().compile()
         ragged = [inst for inst in hlo_instructions(exe).values() if inst.op == "ragged-all-to-all"]

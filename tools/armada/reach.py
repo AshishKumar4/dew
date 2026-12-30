@@ -31,7 +31,7 @@ def last_inputs(python: str, rows: list[tuple[str, str]]) -> dict[tuple[str, str
         for each in held:
             found = ci.records.recorded(ci.records.record_key(python, ci.row(python, *each_row), each), token)
             if found is not None:
-                return found.get("read") or found.get("depends") or []
+                return found.get("read") or [*(found.get("depends") or ()), *(found.get("drew") or ())]
         return None
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         return dict(zip(rows, pool.map(one, rows), strict=True))

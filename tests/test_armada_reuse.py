@@ -5,10 +5,13 @@ inputs a row is keyed by, which a planner's clean checkout and a task's carried 
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -18,6 +21,7 @@ from armada_support import (
     armada_task,
     cached_cgroup_checkout,
     cached_checkout,
+    dealt,
     graded_exit,
     loaded,
     task_argv,
@@ -99,10 +103,12 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert impact["placement_deferred"] == [f"3.12:{cpu_file}"]
     # Rows enough for several processes, each forked with this one's names as they stand, say the same.
     said: list = []
-    for each_at_once in (ci.planning.EACH_AT_ONCE, 1):
-        monkeypatch.setattr(ci.planning, "EACH_AT_ONCE", each_at_once)
-        missed, changed, impact = {}, {}, {}
-        found = ci.reusable("3.12", both, common, missed, changed, impact=impact)
+    for processes in (False, True):
+        with monkeypatch.context() as asked:
+            if processes:
+                dealt(ci, asked)
+            missed, changed, impact = {}, {}, {}
+            found = ci.reusable("3.12", both, common, missed, changed, impact=impact)
         said.append((found, missed, changed, impact))
     assert said[0] == said[1] and said[1][0] == kept and said[1][1]
     held_cls, held_key = kept[(mem_file, "")].split(":", 1)
@@ -255,6 +261,76 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
     assert sorted(row["name"] for row in rows) == ["3.12:tests/test_a.py", "3.12:tests/test_b.py",
                                                    "3.12:tests/test_c.py"]
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in ("a", "b", "c")] == [1, 1, 2]
+
+
+def test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_mainlines_table_holds(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Over every Python's rows and sites, what all of them share, and the processes their lookups are dealt
+    to: a plan reuses the rows whose inputs stand and plans the changed one, and parses its text alone."""
+    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    shared = next(path for path in ci.SHARED if path.startswith("src/") and path.endswith(".py"))
+    (tmp_path / shared).parent.mkdir(parents=True, exist_ok=True)
+    for at in range(16):
+        (tmp_path / f"src/m{at}.py").write_text(f"def f():\n    return {at}\n")
+    shutil.copy(ROOT / shared, tmp_path / shared)
+    assert len(ci.PYTHONS) > 1
+    log = tmp_path / "work"
+
+    def noted(kind: str, does: Callable) -> Callable:
+        def doing(*given):
+            with log.open("a") as said:
+                said.write(f"{kind} {given[-1]}\n")
+            return does(*given)
+        return doing
+
+    monkeypatch.setattr(ci.digests, "compiled", noted("parsed", ci.digests.compiled))
+    monkeypatch.setattr(Path, "read_bytes", noted("read", Path.read_bytes))
+
+    def plan(commit: str, mainline: str) -> tuple[list[str], dict[str, int]]:
+        monkeypatch.setattr(ci.run_keys, "head_commit", lambda: commit)
+        monkeypatch.setenv(ci.run_keys.records.MAINLINE, mainline)
+        monkeypatch.setattr(ci.digests, "DIGESTS", {})
+        log.write_text("")
+        entries = planned()
+        done = Counter(log.read_text().splitlines())
+        parsed_shared.append(done[f"parsed {shared}"])
+        return entries, Counter({line: count for line, count in done.items()
+                                 if re.fullmatch(r"\w+ (tests/test_\w|src/m\d+)\.py", line)})
+
+    parsed_shared: list[int] = []
+    head, tip = "a" * 40, "b" * 40
+    names = [*(f"tests/test_{name}.py" for name in "abc"), *(f"src/m{at}.py" for at in range(16))]
+    assert plan(head, head) == ([f"tests/test_{name}.py" for name in "abc"],
+                                {f"{kind} {name}": 1 for kind in ("read", "parsed") for name in names})
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
+    reads = {f"read {name}": 1 for name in names}
+    reused = ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
+    assert plan(tip, head) == (reused, {**reads, "parsed tests/test_c.py": 1})
+    assert plan(tip, head) == (reused, reads)
+    assert parsed_shared == [1, 0, 0]
+
+
+@pytest.mark.parametrize(("store", "width"), [("file:///nowhere", 16), ("http://127.0.0.1:9", 4)],
+                         ids=["files", "the Worker"])
+def test_a_plan_looks_as_many_rows_up_at_once_as_its_store_answers_best(ci, monkeypatch, store, width):
+    """One process's lookups, each of which waits here until `width` are under way."""
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", store)
+    monkeypatch.setenv("DEW_CPU_CLASSES", "AuthenticAMD-25-17")
+    monkeypatch.setattr(ci.digests.host().cgroups(), "usable_cpus", lambda **_: 1)
+    under_way = threading.Barrier(width, timeout=20)
+    looked_up: list[tuple[str, str]] = []
+
+    def waits(_, name, group, *given, **__) -> None:
+        under_way.wait()
+        looked_up.append((name, group))
+        given[4].append("no record")
+
+    monkeypatch.setattr(ci, "green_record", waits)
+    rows = [(f"tests/test_{at:02}.py", "") for at in range(2 * width)]
+    assert ci.reusable("3.12", rows, "common", {}) == {}
+    assert sorted(looked_up) == rows
 
 
 def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_cause(

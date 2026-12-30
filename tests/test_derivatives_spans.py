@@ -5,11 +5,13 @@ counted (`derivations.spans`)."""
 
 import collections
 import contextlib
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 
 
 @pytest.fixture
@@ -129,22 +131,92 @@ def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_conte
             assert isinstance(options.kernel_context().key, options.PriceContext), dispatches
 
 
-def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
+def _scaled(x):
+    """`x` twice where Qwix answers no rule of the quantized attention here (`attention_quantized.owner`),
+    thrice where it does."""
+    from dew.nn import attention_quantized
+
+    return x * (2.0 if attention_quantized.owner() is None else 3.0)
+
+
+def _ruled(x, body: str):
+    """`_scaled`, a marked span's evaluation, told by `body`."""
+    jax.monitoring.record_event("/test/span", body=body)
+    return _scaled(x)
+
+
+class _Leaf(nn.Module):
+    """A leaf scaling its input as `_scaled` does, each evaluation told as `child`'s where `told`
+    (`_ruled`)."""
+
+    told: bool
+
+    @nn.compact
+    def __call__(self, x):
+        return _ruled(x, "child") if self.told else _scaled(x)
+
+
+class _Fresh(nn.Module):
+    """A model of one leaf named `leaf` (`_Leaf`), which a span applies afresh: made at the module's level, so
+    a span applying it is stated (a class made inside a function is no statement's)."""
+
+    told: bool = True
+
+    @nn.compact
+    def __call__(self, x):
+        return _Leaf(told=self.told, name="leaf")(x)
+
+
+def _ruled_derivative(body: str):
+    """`_scaled` as a declared derivative (`derivatives.declared_derivative`): its forward `_ruled`'s, its
+    backward the cotangent `_scaled`, the rule read where JAX traces it, past the call (at transposition) as
+    the rules the call held answer (`dew._cache.QWIX_RULES`)."""
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    def backward(saved, cotangent):
+        del saved
+        return (_scaled(cotangent),)
+
+    return derivatives.declared_derivative(Protected(), _scaled, lambda x: (_ruled(x, body), None), backward)
+
+
+def _evaluated(model: Callable, x: jax.Array, scales: tuple[float, ...], differentiated: bool) -> None:
+    """Check `model`'s outputs over `x` are `x` at each of `scales`, jitted; `differentiated`, the sum of them
+    and its gradient, each output's backward scaling its cotangent as its forward scales `x`
+    (`_ruled_derivative`)."""
+    if not differentiated:
+        for each, scale in zip(jax.jit(model)(x), scales, strict=True):
+            np.testing.assert_array_equal(np.asarray(each), np.full(x.shape, scale, np.float32))
+        return
+    value, slope = jax.jit(jax.value_and_grad(lambda x: sum(jnp.sum(each) for each in model(x))))(x)
+    np.testing.assert_array_equal(np.asarray(value), np.float32(sum(scales) * x.size))
+    np.testing.assert_array_equal(np.asarray(slope), np.full(x.shape, sum(scales), np.float32))
+
+
+@pytest.mark.parametrize("way", ["read in the span", "within a suspended dispatch",
+                                 "declared, differentiated"])
+def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces, way):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
-    reads the rule through its fact, None for the plain one (`dew.nn.precision.qwix_rule`), so it holds a
-    program for each answer, the selected sibling's never the plain one's, each taken again."""
+    reads the rule through its fact, None for the plain one (`dew.nn.qwix_rules.qwix_rule`), so it holds a
+    program for each answer, the selected sibling's never the plain one's, each taken again. And so where it
+    reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`, as a quantized
+    attention's launch runs), the rules at that boundary read through their fact in the span's own scope
+    before they are held within (`dew.nn.qwix_rules.held_rules`); and where a declared derivative within it
+    reads the rule, differentiated: its forward, traced within its call, reads it live where it runs, its
+    backward, traced past the call, the rules the call held, read through their fact as it was made."""
     pytest.importorskip("qwix")
-    from flax import linen as nn
-
-    from dew.nn import attention_quantized, derivatives
+    from dew import _cache
+    from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
     from dew.quantization import Quantization
 
-    def body(x):
-        jax.monitoring.record_event("/test/span", body="body")
-        return x * (2.0 if attention_quantized.owner() is None else 3.0)
+    def read(x):
+        return _ruled(x, "body")
 
+    body = {"read in the span": read, "within a suspended dispatch": lambda x: _cache.unintercepted(read)(x),
+            "declared, differentiated": _ruled_derivative("body")}[way]
     span = derivatives.marked(Algebra(), body)
 
     class Sibling(nn.Module):
@@ -160,16 +232,371 @@ def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answer
     model = Quantization(dtype="int8", patterns=("chosen",)).apply(Model())
     x = jnp.ones((4,), jnp.float32)
     variables = model.init(jax.random.key(0), x)
-
-    def applied():
-        plain, chosen = jax.jit(lambda x: model.apply(variables, x))(x)
-        np.testing.assert_array_equal(np.asarray(plain), np.full((4,), 2.0, np.float32))
-        np.testing.assert_array_equal(np.asarray(chosen), np.full((4,), 3.0, np.float32))
-
-    applied()
+    differentiated = way == "declared, differentiated"
+    _evaluated(lambda x: model.apply(variables, x), x, (2.0, 3.0), differentiated)
     traces()
-    applied()
+    _evaluated(lambda x: model.apply(variables, x), x, (2.0, 3.0), differentiated)
     assert traces() == {}
+
+
+@pytest.mark.parametrize("differentiated", [False, True], ids=["its value", "declared, differentiated"])
+def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_call_its_calls(
+        traces, differentiated):
+    """One marked span applying a model afresh (`Child().apply`: a root of its own, whose paths read from ()
+    as the quantized model's do), whose named leaf reads the quantized attention's rule, called at the root
+    of a model Qwix quantizes directly by a rule matching a root's `leaf` alone, then from its module
+    `named`: the read is held at the fresh model's leaf (`dew.nn.qwix_rules._from_begin`, told by the tree's
+    root, never by a path's prefix, which would ask at `named/leaf`, which the rule does not match), so the
+    span is traced once and taken again in the named module, both computing as the quantized leaf, and the
+    whole is taken again with no trace. And where the span is a declared derivative around the fresh model,
+    differentiated, whose calls stand where the rule answers none: its forward and backward, traced past the
+    call (`marked` stages its body, its derivative asked later), read the rule the call's providers answer
+    at the call (`HeldRules`, `dew.nn.qwix_rules._here`), in the fresh model's leaf too, none, alike
+    wherever they are taken, the span shared by both modules as its calls' answers are."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    def applied(x):
+        return _Fresh(told=False).apply({}, x)
+
+    def told(x):
+        return _Fresh(told=True).apply({}, x)
+
+    body = derivatives.declared_derivative(
+        Protected(), applied, lambda x: (told(x), None),
+        lambda saved, cotangent: (applied(cotangent),)) if differentiated else told
+    span = derivatives.marked(Algebra(), body)
+
+    class Named(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x), Named(name="named")(x)
+
+    rule = qwix.QtRule(module_path="leaf", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    x = jnp.ones((4,), jnp.float32)
+    scales = (2.0, 2.0) if differentiated else (3.0, 3.0)
+    _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
+    assert traces() == {"child": 1}
+    _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
+    assert traces() == {}
+
+
+def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():
+    """Causal attention on Rime's launch a declared derivative wraps (`derivatives.declared_derivative`), its
+    backward recomputing the attention's own pullback from the queries, keys and values it saved, in a model
+    Dew quantizes (`Quantization(dtype="int8")`): its pullback applied once the model's call returned reads
+    the rule the call held (`dew.nn.qwix_rules.held_rules`), so the values' gradient is exactly the one the
+    pullback gives within the call, under the rule's quantized logits, never the whole products' (over
+    width 16, the second query 4 e0 and the first key e0, the second zero: a logit of (127 / 127.5)^2 at
+    the first key, not 1)."""
+    pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.derivative_kinds import Protected
+    from dew.quantization import Quantization
+
+    def attended(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="rime")
+
+    declared = derivatives.declared_derivative(
+        Protected(), attended, lambda *operands: (attended(*operands), operands),
+        lambda saved, cotangent: jax.vjp(attended, *saved)[1](cotangent))
+    pulled = []
+
+    class Attending(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            out, pull = jax.vjp(declared, query, key, value)
+            pulled.append(pull)
+            return out, pull(jnp.ones_like(out))[2]
+
+    query = jnp.zeros((1, 2, 1, 16), jnp.float32).at[0, 1, 0, 0].set(4.0)
+    key = jnp.zeros((1, 2, 1, 16), jnp.float32).at[0, 0, 0, 0].set(1.0)
+    value = jnp.ones((1, 2, 1, 16), jnp.float32)
+    out, within = Quantization(dtype="int8").apply(Attending()).apply({}, query, key, value)
+    _, _, past = pulled[-1](jnp.ones_like(out))
+    _, whole = Attending().apply({}, query, key, value)
+    np.testing.assert_array_equal(np.asarray(past), np.asarray(within), strict=True)
+    assert not np.array_equal(np.asarray(within), np.asarray(whole)), (within, whole)
+
+
+def _pulled_in_parent(declared: Callable, module_path: str):
+    """A parent calling a child that takes `declared`'s pullback, applied by the parent within its own call
+    once the child returned, both under a rule matching `module_path` (int8) that Qwix quantizes them by
+    directly; and the pullbacks taken, for one applied again outside every module."""
+    import qwix
+    pulled = []
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(declared, x)
+            pulled.append(pull)
+            return out
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out = Child(name="child")(x)
+            return out, pulled[-1](jnp.ones_like(out))[0]
+
+    rule = qwix.QtRule(module_path=module_path, weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    return qwix.quantize_model(Parent(), qwix.QtProvider([rule])), pulled
+
+
+def test_a_pullback_applied_in_its_callers_module_reads_the_rule_at_its_call():
+    """A child a rule selects calls a declared derivative whose backward reads the quantized attention's rule,
+    and its parent, which the rule does not select, applies the pullback once the child returned, within
+    its own call: the backward reads the rule at the child's module, where its call stood
+    (`dew.nn.qwix_rules._here`), so it scales by the child's int8 rule, never the parent's none; and so does
+    the pullback applied outside every module."""
+    pytest.importorskip("qwix")
+    model, pulled = _pulled_in_parent(_ruled_derivative("child"), "child")
+    out, inside = model.apply({}, jnp.ones((4,), jnp.float32))
+    (outside,) = pulled[-1](jnp.ones_like(out))
+    for each in (out, inside, outside):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_pullback_applied_in_its_callers_module_reads_its_calls_rule_in_a_helpers_suspended_read():
+    """The child's pullback applied within the parent's call, its backward entering a helper there, a module
+    of the parent's, that reads the rule with Qwix's dispatch suspended around it (`dew._cache.unintercepted`,
+    as a quantized attention's launch runs): every module reads its call's rule (`dew.nn.qwix_rules._here`),
+    the child's, which the rule selects, through the suspension's holding the rules too; never the helper's
+    own, `helper`, which it does not."""
+    pytest.importorskip("qwix")
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _cache.unintercepted(_scaled)(x)
+
+    declared = derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None),
+        lambda saved, cotangent: (Helper(name="helper")(cotangent),))
+    model, _ = _pulled_in_parent(declared, "child")
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def _applying():
+    """A module applying a pullback it is handed to a cotangent within its own call."""
+
+    class Apply(nn.Module):
+        @nn.compact
+        def __call__(self, pull, cotangent):
+            return pull(cotangent)[0]
+
+    return Apply
+
+
+def _helped_span(afresh: bool = False):
+    """A marked span over a declared derivative whose backward enters a helper (`helper`) of the module its
+    pullback is applied in, or, `afresh`, applies a model of its own whose leaf (`leaf`) is one, the helper
+    scaling the cotangent as `_scaled` does where it runs."""
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _scaled(x)
+
+    class Fresh(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Helper(name="leaf")(x)
+
+    def backward(saved, cotangent):
+        del saved
+        return (Fresh().apply({}, cotangent) if afresh else Helper(name="helper")(cotangent),)
+
+    return derivatives.marked(Algebra(), derivatives.declared_derivative(
+        Protected(), _scaled, lambda x: (_scaled(x), None), backward))
+
+
+def test_a_held_span_staging_a_declared_derivative_reads_each_siblings_call_in_its_helper():
+    """One marked span over a declared derivative whose backward enters a helper of the module its pullback
+    is applied in, called and pulled back within two siblings, `left` first, under a rule matching only
+    `right`: each sibling's call answers apart, so each takes its program, whose pullback reads its call's
+    rule in the helper (`dew.nn.qwix_rules._here`): the left none, the right int8, never the helper's own
+    (`right/helper`, which the rule does not select)."""
+    qwix = pytest.importorskip("qwix")
+    span = _helped_span()
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(span, x)
+            return out, pull(jnp.ones_like(out))[0]
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="left")(x), Sibling(name="right")(x)
+
+    rule = qwix.QtRule(module_path="right", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    (left, left_slope), (right, right_slope) = model.apply({}, jnp.ones((4,), jnp.float32))
+    for each, scale in ((left, 2.0), (left_slope, 2.0), (right, 3.0), (right_slope, 3.0)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+
+
+@pytest.mark.parametrize("afresh", [False, True], ids=["a helper of the module", "a model applied afresh"])
+def test_held_span_pullbacks_taken_first_and_applied_through_two_modules_read_alike_wherever_applied(afresh):
+    """A parent takes both siblings' pullbacks of one held marked span over a declared derivative first, then
+    applies each through a module of its own, `first` and `second`, whose helper the backward enters: the
+    span's one program and JAX's one transform of it serve both, as its backward reads alike wherever it is
+    applied, its call's rule in every module of the tree it is applied in (`dew.nn.qwix_rules._here`), the
+    siblings', which a rule matching `left|right` selects, never the helpers' (`first/helper`); and so in the
+    leaf of a model the backward applies afresh (`leaf`, which the rule does not select)."""
+    qwix = pytest.importorskip("qwix")
+    span = _helped_span(afresh)
+    pulled = []
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            out, pull = jax.vjp(span, x)
+            pulled.append(pull)
+            return out
+
+    Apply = _applying()
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            left, right = Sibling(name="left")(x), Sibling(name="right")(x)
+            ones = jnp.ones_like(left)
+            return left, right, Apply(name="first")(pulled[0], ones), Apply(name="second")(pulled[1], ones)
+
+    rule = qwix.QtRule(module_path="left|right", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_held_spans_helped_output_pulled_back_after_its_plain_one_reads_its_calls_rule():
+    """One held marked span of two outputs, its plain one's derivative reading no rule and its other a
+    declared derivative's, whose backward enters a helper of the module its pullback is applied in: a
+    module differentiates it through its plain output alone first (`plain`), then through its other twice,
+    in two modules (`second`, `third`), under a rule matching the root, where the span is called, alone:
+    each transform JAX makes once of its body reads alike wherever it is applied, the helped one its call's
+    rule (`dew.nn.qwix_rules._here`), int8 in both, never the helpers' own, which the rule does not select."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    helped = _helped_span()
+    span = derivatives.marked(Algebra(), lambda x: (x * 2.0, helped(x)))
+
+    Apply = _applying()
+
+    class Parent(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            _, plain = jax.vjp(lambda x: span(x)[0], x)
+            _, other = jax.vjp(lambda x: span(x)[1], x)
+            ones = jnp.ones_like(x)
+            return (Apply(name="plain")(plain, ones), Apply(name="second")(other, ones),
+                    Apply(name="third")(other, ones))
+
+    rule = qwix.QtRule(module_path="", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Parent(), qwix.QtProvider([rule]))
+    for each, scale in zip(model.apply({}, jnp.ones((4,), jnp.float32)), (2.0, 3.0, 3.0), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), scale, np.float32))
+
+
+@pytest.mark.parametrize("elsewhere_first", [True, False], ids=["another tree first", "its own tree first"])
+def test_a_held_spans_pullback_calling_a_bound_child_reads_its_calls_rule_in_whichever_tree_applies_it(
+        elsewhere_first):
+    """A held marked span over a declared derivative whose backward calls a child its model bound before
+    (`kept`), its pullback applied both within its own model and within another applied in its call
+    (`Elsewhere`), either first, under a rule matching only the span's calling module (`caller`): the child
+    reads the call's rule in both trees it is called from (`dew.nn.qwix_rules._here`), int8, never its own
+    (`kept`), which the rule does not select, one transform of the span serving both."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra, Protected
+
+    class Helper(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return _scaled(x)
+
+    Apply = _applying()
+    pulled = []
+
+    class Elsewhere(nn.Module):
+        @nn.compact
+        def __call__(self, cotangent):
+            return Apply(name="apply")(pulled[0], cotangent)
+
+    # Made outside every module: applied afresh within the model's call, a tree of its own.
+    elsewhere = Elsewhere()
+
+    class Caller(nn.Module):
+        @nn.compact
+        def __call__(self, span, x):
+            out, pull = jax.vjp(span, x)
+            pulled.append(pull)
+            return out
+
+    class Model(nn.Module):
+        def setup(self):
+            self.kept, self.caller, self.here = Helper(), Caller(), Apply()
+
+        def __call__(self, x):
+            def backward(saved, cotangent):
+                del saved
+                return (self.kept(cotangent),)
+
+            span = derivatives.marked(Algebra(), derivatives.declared_derivative(
+                Protected(), _scaled, lambda x: (_scaled(x), None), backward))
+            out = self.caller(span, x)
+            ones = jnp.ones_like(out)
+            if elsewhere_first:
+                there = elsewhere.apply({}, ones)
+                return out, there, self.here(pulled[0], ones)
+            here = self.here(pulled[0], ones)
+            return out, elsewhere.apply({}, ones), here
+
+    rule = qwix.QtRule(module_path="caller", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    for each in model.apply({}, jnp.ones((4,), jnp.float32)):
+        np.testing.assert_array_equal(np.asarray(each), np.full((4,), 3.0, np.float32))
+
+
+def test_a_held_declared_derivative_differentiates_where_no_quantization_is_installed():
+    """A marked span over a declared derivative, differentiated under `jax.jit` in a process where Qwix cannot
+    be imported (Dew's core alone): its call holds no providers' rules (`dew.nn.qwix_rules.held_rules`), and
+    its rule, traced past the call, reads none, importing nothing of Qwix's."""
+    from process_support import fresh
+
+    script = """
+import json, sys
+sys.modules["qwix"] = None
+import jax, jax.numpy as jnp
+from dew.nn import derivative_kinds, derivatives
+
+doubled = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * 2.0,
+                                          lambda x: (x * 2.0, None),
+                                          lambda saved, cotangent: (cotangent * 2.0,))
+span = derivatives.marked(derivative_kinds.Algebra(), doubled)
+value, slope = jax.jit(jax.value_and_grad(lambda x: jnp.sum(span(x))))(jnp.ones((4,), jnp.float32))
+print(json.dumps({"value": float(value), "slope": float(slope[0])}))
+"""
+    assert fresh(script, platforms="cpu") == {"value": 8.0, "slope": 2.0}
 
 
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):

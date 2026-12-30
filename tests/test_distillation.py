@@ -886,7 +886,10 @@ def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(
 
     params = nn.unbox(jax.eval_shape(objective.init, jax.random.key(0)))
     given = jax.tree.map(shaped, (params, token_batch(rows, vocab)))
-    with jax.default_matmul_precision("default"), generation.assumed("sm103"), jax.set_mesh(mesh):
+    # Rime's attention named: a B300's default is cuDNN's, which a host whose cuDNN plans with no device
+    # alone lowers (`dew._cache.deviceless_cudnn`), and the heads' products are this witness's.
+    with (jax.default_matmul_precision("default"), generation.assumed("sm103"), jax.set_mesh(mesh),
+          generation.chosen(attention="rime")):
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(*given).compile()
         with generation.chosen(linear_ce="rime"):
             jax.jit(functools.partial(student_gradient, objective)).trace(*given)

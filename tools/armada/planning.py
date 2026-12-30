@@ -105,24 +105,30 @@ def _primary_change(diffs: Sequence[list[str]]) -> list[str]:
 
 
 LOOKED_AT_ONCE = 32
-"""How many rows a plan looks up at once (`reusable`), whatever processes they are dealt over: more made the
-store's reads time out, each a row said not read, and run (2026-12-22: 240 at once, 20 rows of a plan)."""
+"""How many rows a plan looks up at once in the R2 Worker's store (`looking`), whatever processes they are
+dealt over: more made its reads time out, each a row said not read, and run (2026-12-22: 240 at once, 20 rows
+of a plan)."""
 EACH_AT_ONCE = 4
 """The rows one process looks up at once, a thread each: a lookup waits on the store about four times as long
 as it computes (2026-12-22: a plan of 4,003 entries on one thread waited 307 s and computed 79), so four keep
 a process computing, and more only wait for its interpreter."""
+FILES_AT_ONCE = 16
+"""As many, where the store is files: a lookup on a mount waits a hundred times as long as it computes, and
+eight processes read 138 records a second at four each, 256 at 16 and 268 at 32 (2026-12-30, Modal's
+Volume, 135 KB a record)."""
 
 
 def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[tuple[str, str]],
-                    most: int = LOOKED_AT_ONCE // EACH_AT_ONCE) -> list[tuple]:
-    """`work` over `rows` dealt to the processes that together look `LOOKED_AT_ONCE` of them up at once, each
-    `EACH_AT_ONCE`, or to `most`, as far as this one may use CPUs: a row's key is hashed in Python, a thread
+                    most: float = math.inf) -> list[tuple]:
+    """`work` over `rows` dealt to as many processes as this one may use CPUs, `most` at most, each given
+    `EACH_AT_ONCE` of them at least: a row's key is hashed in Python, a thread
     at a time however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy
     for 80 of its 115 s). Each is forked from this one as it stands, which runs no other thread then, and
-    sends back what its share came to. Rows enough for one process stay in this one."""
+    sends back what its share came to, in Python's own types: no import finds this module's, which `ci` loads
+    by its path. Rows enough for one process stay in this one."""
     host = ci.digests.host()
-    count = min(host.cgroups().usable_cpus(root=host.cgroup_root()), most,
-                math.ceil(len(rows) / EACH_AT_ONCE))
+    count = int(min(host.cgroups().usable_cpus(root=host.cgroup_root()), most,
+                    math.ceil(len(rows) / EACH_AT_ONCE)))
     if count <= 1:
         return [work(rows)]
     forked = multiprocessing.get_context("fork")
@@ -149,38 +155,59 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     return answers
 
 
-def digested_once() -> None:
-    """The units and the code of each Python file of the checkout's that digests.py's UNITS and CODES lack,
-    made once, over as many processes as this one may use CPUs: those the lookups are dealt to each digested
-    every module their rows read, most of the 880 s of processor time of a plan whose base had kept no table
-    (2026-12-30)."""
-    digests = ci.digests
+def looking(token: str) -> tuple[float, int]:
+    """The processes that may look rows up at once with the store's `token`, and how many each: what the
+    Worker answers in time (`LOOKED_AT_ONCE`), and as many as there are where the store is files, whose every
+    call is a process's own work (2026-12-30: eight took 415 s over a plan's reads, each a core's whole
+    time), `FILES_AT_ONCE` each."""
+    files = isinstance(ci.run_keys.store(token), ci.records.r2.FileStore)
+    return (math.inf, FILES_AT_ONCE) if files else (LOOKED_AT_ONCE // EACH_AT_ONCE, EACH_AT_ONCE)
 
-    def lacks(path: Path) -> bool:
-        text = hashlib.sha256(path.read_bytes()).digest()
-        return text not in digests.UNITS or text not in digests.CODES
 
-    lacked = [(str(path), "") for root in ("src", "tests", "tools") for path in Path(root).rglob("*.py")
-              if lacks(path)]
+def prepared() -> "Reading":
+    """The plan's one reading of the checkout, which the key of each row and site of every Python reads its
+    inputs from: each Python file of src/, tests/ and tools/ read once and digested once, but those whose text
+    its commit's table or its mainline's holds (`run_keys.digest_table`), over as many processes as this one
+    may use CPUs, before those the lookups are dealt to are forked from it; and what this checkout's texts are
+    digested to kept for its commit's tasks (2026-12-30: six times a plan, for each Python's rows and sites,
+    every file was read and the table fetched, and each process digested what it lacked)."""
+    writes = os.environ.get("DEW_XLA_CACHE_TOKEN")
+    keep = ci.run_keys.digest_table(writes or os.environ[ci.READ_TOKEN])
+    digests, reading = ci.digests, ci.run_keys.Reading()
+    files = {str(path): path.read_bytes() for root in ("src", "tests", "tools")
+             for path in Path(root).rglob("*.py")}
+    texts = {path: hashlib.sha256(data).digest() for path, data in files.items()}
+    lacked = {text: path for path, text in texts.items() if text not in digests.DIGESTS}
 
-    def made(some: list[tuple[str, str]]) -> tuple[dict, dict]:
-        units, codes = set(digests.UNITS), set(digests.CODES)
-        for path, _ in some:
-            digests.units(path)
-            digests.code_of(path)
-        return ({text: digests.UNITS[text] for text in digests.UNITS.keys() - units},
-                {text: digests.CODES[text] for text in digests.CODES.keys() - codes})
+    def made(some: list[tuple[str, str]]) -> tuple:
+        return tuple((texts[path], *digests.digested(files[path], path)) for path, _ in some)
 
-    for units, codes in _over_processes(made, lacked, most=len(lacked)):
-        digests.UNITS.update(units)
-        digests.CODES.update(codes)
+    for each in _over_processes(made, [(path, "") for path in lacked.values()]):
+        digests.DIGESTS.update({text: digests.Digested(code, units) for text, code, units in each})
+    for text in digests.DIGESTS.keys() - texts.values():
+        del digests.DIGESTS[text]
+    if writes:
+        keep()
+    for path, text in texts.items():
+        held = digests.DIGESTS[text]
+        reading.modules[path] = text if held.units is None else held.units
+        reading.parts[f"{path}{ci.followed.CODE}{ci.followed.WHOLE}"] = held.code
+    return reading
+
+
+def unlooked() -> str | None:
+    """Why this plan can look no row up in the test cache, or None where it can: it holds the read token and
+    the store's address, and names a class its tasks run on."""
+    return ("no read token" if not os.environ.get(ci.READ_TOKEN) else
+            "no cache endpoint" if "DEW_XLA_CACHE_URL" not in os.environ else
+            "no class the tasks run on" if not ci.pinned_classes() else None)
 
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
              changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
              alone: dict[str, float] | None = None,
-             impact: dict | None = None, proved: dict[str, dict] | None = None
-             ) -> dict[tuple[str, str], str]:
+             impact: dict | None = None, proved: dict[str, dict] | None = None,
+             reading: "Reading | None" = None) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -196,29 +223,22 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
     (`weights`, a row's planned seconds, one where none is given). `proved`, where given, takes each kept row
     by its name, as its green run left it (`hit_row`), for a caller that would else read every one again
-    (2026-12-25: 1,275 of a warm plan's 8,638 reads, 0.8 of its 2.8 GB)."""
-    token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
+    (2026-12-25: 1,275 of a warm plan's 8,638 reads, 0.8 of its 2.8 GB). `reading`, the plan's (`prepared`),
+    is given what the lookups' processes find of the checkout, for the lookups after them."""
     # A lookup the plan cannot make is said, each row counted under why (2026-12-13: a plan with no read token
     # kept nothing and said nothing).
-    endpoint = "DEW_XLA_CACHE_URL" in os.environ
-    if refused := ("no read token" if not token else "no cache endpoint" if not endpoint
-                   else "no class the tasks run on" if not held else None):
+    if refused := unlooked():
         if rows:
             missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
-    # The plan's one reading of the checkout, which every row's key reads its inputs from, its modules' units
-    # and code digests those its commit's tasks or its mainline's kept where they hold the same texts, the
-    # others made here, and all of them kept for this commit's tasks.
-    writes = os.environ.get("DEW_XLA_CACHE_TOKEN")
-    keep = ci.run_keys.digest_table(writes or token)
-    digested_once()
-    if writes:
-        keep()
-    reading = ci.run_keys.Reading()
+    token, held = os.environ[ci.READ_TOKEN], ci.pinned_classes()
+    most, at_once = looking(token)
+    mine: Reading = ci.run_keys.Reading() if reading is None else reading
+    known = frozenset(mine.parts)
 
     def looked(some: list[tuple[str, str]]) -> tuple:
-        """The rows of `some` kept, and each one's misses, changes and probes; and what the kept records
-        name in common, and of how many (`KeyCoverage`)."""
+        """The rows of `some` kept, and each one's misses, changes and probes; what the kept records name in
+        common, and of how many (`KeyCoverage`); and the parts of keys `reading` found here."""
         coverage = KeyCoverage()
         greens: dict[str, dict] = {}
         misses: dict[tuple[str, str], list[str]] = {each: [] for each in some}
@@ -227,8 +247,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
         def hit(each_row: tuple[str, str]) -> str | None:
             name, group = each_row
-            # An unplaced lookup proves the exact current-epoch green once on `reading`.
-            found = ci.green_record(python, name, group, common, token, held, reading, misses[each_row],
+            # An unplaced lookup proves the exact current-epoch green once on `mine`.
+            found = ci.green_record(python, name, group, common, token, held, mine, misses[each_row],
                                     changes[each_row], probes[each_row], placed=False)
             if found is None:
                 return None
@@ -238,18 +258,20 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             greens[ci.row(python, name, group)] = hit_row(exact, each, None)
             return f"{each}:{exact['key']}"
 
-        with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
+        with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
             kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
-        return kept, misses, changes, probes, coverage.parts, coverage.rows, greens
+        found = {path: part for path, part in mine.parts.items() if path not in known}
+        return kept, misses, changes, probes, coverage.parts, coverage.rows, greens, found
 
     kept: dict[tuple[str, str], str] = {}
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
     probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     coverage = KeyCoverage()
-    for each_kept, each_misses, each_changes, each_probes, parts, observed, greens in _over_processes(
-            looked, rows):
+    for each_kept, each_misses, each_changes, each_probes, parts, observed, greens, read in _over_processes(
+            looked, rows, most):
         kept.update(each_kept)
+        mine.parts.update(read)
         if proved is not None:
             proved.update(greens)
         misses.update(each_misses)
@@ -278,7 +300,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
 
 class Stop(NamedTuple):
-    """Where a check-1 site's judge last stopped (`stopped_sites`): the latest `look` of its judgements
+    """Where a check-1 site's judge last passed (`stopped_sites`): the latest look of its judgements
     (`STOPPED`), and each of its test's cells' by its parameter id (`CELL_STOPS`), none where it judged
     one."""
 
@@ -288,31 +310,38 @@ class Stop(NamedTuple):
 
 def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], Stop]:
     """The check-1 sites of `sites` (each its file and test) by the look their judge's last run on a class the
-    tasks run on (`pinned_classes`) stopped at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
+    tasks run on (`pinned_classes`) passed at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
     classes', which the plan's first wave then draws to (`costs.waves_of`, `site_entries`): read with the
     plan's read token from each class's last-run record (`record_key`, whatever inputs it ran on and whatever
-    its key), apart from reuse, which it never grants. A site no class's record names a stop of, a record or
-    field missing, or a Worker that did not answer, draws its first look first."""
+    its key), apart from reuse, which it never grants. A red judge's stop says nothing of where its site
+    passes once mended (2026-12-30: three sites red at their last look were drawn whole in each train after,
+    106,000 of one's 138,000 CPU-seconds of draws, where 128 to 1,280 of 2,880 units decided them). A site no
+    class's record names a passing stop of, a record or field missing, or a Worker that did not answer, draws
+    its first look first."""
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
     if not sites or not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
         return {}
+    most, at_once = looking(token)
 
     def looked(value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
 
-    def stop(site: tuple[str, str]) -> Stop:
-        rows = [(ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
-                or {} for each in held]
+    def stop(site: tuple[str, str]) -> tuple[int, dict[str, int]]:
+        found = [ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) for each in held]
+        rows = [record["row"] for record in found if record is not None and record["row"]["exitCode"] == 0]
         cells: dict[str, int] = {}
         for row in rows:
             for cell, look in (row.get(ci.CELL_STOPS) or {}).items():
                 if looked(look):
                     cells[cell] = max(cells.get(cell, 0), look)
-        return Stop(max((row[ci.STOPPED] for row in rows if looked(row.get(ci.STOPPED))), default=0), cells)
+        return max((row[ci.STOPPED] for row in rows if looked(row.get(ci.STOPPED))), default=0), cells
 
-    with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        return {site: stopped for site, stopped in zip(sites, pool.map(stop, sites), strict=True)
-                if stopped.look}
+    def stops(some: list[tuple[str, str]]) -> tuple:
+        with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
+            return tuple(zip(some, pool.map(stop, some), strict=True))
+
+    return {site: Stop(look, cells) for each in _over_processes(stops, list(sites), most)
+            for site, (look, cells) in each if look}
 
 
 PLACEMENT = "awaiting the executing task's resource limits"
@@ -330,11 +359,13 @@ def deferred_limits() -> set[str]:
 
 def usable_record(record, *, placed: bool, inline: bool, why: list[str] | None = None,
                   epoch: Callable[[], str | None] | None = None) -> TypeGuard[dict]:
-    """A planner has no destination cgroup, save any limit `UNIFORM_LIMITS` declares invariant across tasks.
-    An inline site owns its draws; a pooled row does not."""
+    """A planner has no destination cgroup, save any limit `UNIFORM_LIMITS` declares invariant across tasks;
+    nor has any lookup its draws' (`run_keys.site_inputs`), which run in tasks of their own. An inline site
+    owns its draws; a pooled row does not."""
     if record is None or record.get("depends") is None:
         return False
-    if not placed and any(limit in record["depends"] for limit in deferred_limits()):
+    if any(limit in (record.get("drew") or ()) or not placed and limit in record["depends"]
+           for limit in deferred_limits()):
         if why is not None and epoch is not None and record.get("key") and ci.standing(record, epoch()):
             why.append(PLACEMENT)
         return False
@@ -381,8 +412,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
         admitted = usable_record(found, placed=placed, inline=inline, why=why, epoch=epoch)
-        recorded_set = found["depends"] if admitted else None
-        parts = None if recorded_set is None else ci.run_keys.key_parts(name, split, recorded_set, reading)
+        parts = ci.run_keys.record_parts(name, split, found, reading) if admitted else None
         key = None if parts is None else ci.run_keys.hashed(common, parts)
         why.append("task placement or inline provenance required" if found and not admitted
                    else ci.records.missed(found, key, epoch() if found and key == found["key"] else None))
@@ -395,8 +425,9 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
 
         def stands(record: dict | None, at: str) -> TypeGuard[dict]:
             return (usable_record(record, placed=placed, inline=inline, why=why, epoch=epoch)
-                    and (at == key and record["depends"] == recorded_set
-                         or ci.run_keys.cache_key(common, name, split, record["depends"], reading) == at)
+                    and (at == key and (record["depends"], record.get("drew")) == (
+                        found["depends"], found.get("drew"))
+                         or ci.run_keys.kept_key(common, name, split, record, reading) == at)
                     and _valid_green(record, place, at, epoch(), placed=placed, inline=inline,
                                      lookup=(each, token, reading), until=until))
 
@@ -449,7 +480,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         unrecorded = last.get("parts") is None or not usable_record(last, placed=placed, inline=inline)
         own = ([ci.run_keys.UNRECORDED] if unrecorded else
                ci.run_keys.changed_parts(last["parts"], ci.run_keys.part_digests(
-                   ci.run_keys.key_parts(name, split, last["depends"], reading))))
+                   ci.run_keys.record_parts(name, split, last, reading))))
         changed.append(["shared: " + part for part in ci.run_keys.changed_parts(
             last.get("shared"), ci.run_keys.SHARED_PARTS.get(common, {}))] + own)
         if not unrecorded:
@@ -488,8 +519,8 @@ def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: boo
 def drawn_on(record: dict, place: str, held: str | None) -> bool:
     """Whether green `record` of row `place` holds class `held`'s draws alone where verdicts are isolated by
     host class (`CPU_CLASSES`): a check-1 site judge's pools draws of whichever class its map tasks ran on,
-    while its record is kept under its own host's (running.py's `judging`), so the classes its draws ran
-    on (`draw_classes`) must be `held` alone, none named a miss. A site run inline (its row `inline`) drew
+    and its record is kept under theirs where they ran on one, else under its own host's (`pooled_class`), so
+    the classes its draws ran on (`draw_classes`) must be `held` alone, none named a miss. A site run inline (its row `inline`) drew
     on its own host; it, any other row, or any green where verdicts are not isolated, stands as it is."""
     if os.environ.get(CPU_CLASSES) is None:
         return True
@@ -523,7 +554,8 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
         return False
     python, name, split = ci.parsed_row(place)
     followed = ci.run_keys.followed
-    hosts = ((*followed.LIMITS.values(), followed.LINKER_CACHE) if ci.invocation.SITE.fullmatch(split) else
+    hosts = (tuple(f"{led}{each}" for each in (*followed.LIMITS.values(), followed.LINKER_CACHE)
+                   for led in ("", ci.run_keys.DRAWN)) if ci.invocation.SITE.fullmatch(split) else
              () if placed else tuple(deferred_limits()))
     for red in after:
         kept = ci.recorded(ci.red_key(python, place, held, red), token, until=until)
@@ -531,7 +563,7 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
                 or not isinstance(kept.get("parts"), dict)):
             return False
         try:
-            now = ci.run_keys.part_digests(ci.run_keys.key_parts(name, split, kept["depends"], reading))
+            now = ci.run_keys.part_digests(ci.run_keys.record_parts(name, split, kept, reading))
         except (OSError, ValueError):
             return False
         # Proof it ran on other inputs: an input both name whose digests differ; one missing is no proof.
@@ -605,13 +637,15 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
 def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None) -> bool:
     """Whether test file `name`'s record was made by a green run on exactly these inputs, as `reading` finds
     them (`cache_key`). A run that keeps no key (`record`: a red one among them) is fresh on none."""
-    return recorded["key"] is not None and recorded["key"] == ci.run_keys.cache_key(
-        common, name, ci.parsed_row(recorded["row"]["name"])[2], recorded["depends"], reading)
+    return recorded["key"] is not None and recorded["key"] == ci.run_keys.kept_key(
+        common, name, ci.parsed_row(recorded["row"]["name"])[2], recorded,
+        ci.run_keys.Reading() if reading is None else reading)
 
 
 STOPPED = "check1_stop"
-"""A check-1 site judge's row's word for the look its judgement stopped at, the latest of its references'
-(`stopped`), which the next plan's first wave draws to (`stopped_sites`)."""
+"""A check-1 site judge's row's word for the look its judgement stopped at, the latest of its references',
+in the plan's units, its weighed check's past its unweighted one's (`stopped`), which the next plan's first
+wave draws to where it passed (`stopped_sites`)."""
 
 CELL_STOPS = "check1_cell_stops"
 """A check-1 site judge's row's word for the look each cell of its test stopped at, by the cell's parameter
@@ -679,8 +713,18 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
     return sorted({record["host"] for record in records})
 
 
+def pooled_class(python: str, name: str, test: str, held: str | None) -> str | None:
+    """The class that the verdict of the judge of site `test`, which runs on `held` (its host's own where
+    None), begins its epoch and is kept under: where verdicts are isolated by class (`CPU_CLASSES`) and every
+    draw it pooled ran on one, that one, as a lookup there takes no other's (`drawn_on`): under its host's,
+    neither class found it. One of draws of two classes is kept under its host's, where none takes it."""
+    classes = ci.site_classes(python, name, test) if os.environ.get(CPU_CLASSES) is not None else []
+    return classes[0] if len(classes) == 1 else held
+
+
 def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]", common: str | None,
-               proved: dict[str, dict] | None) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
+               proved: dict[str, dict] | None, reading: "Reading"
+               ) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
     """The check-1 sites of `marked` (`sites`, by its file) under `python`, and those kept whole: a site whose
     verdict ran green on exactly these inputs, its map tasks' among them (its judge's key covers every draw's
     executed inputs, `run_keys.site_inputs`), its judge's row read where it was found, no draw and no judge
@@ -688,7 +732,8 @@ def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]", common: 
     (`afforded`), so the queue runs the site again whole."""
     sites = [(name, test) for name, held in marked.items() for test in held]
     missed: dict[str, int] = {}
-    found = ci.reusable(python, sites, common, missed, proved=proved) if common is not None else {}
+    found = (ci.reusable(python, sites, common, missed, proved=proved, reading=reading)
+             if common is not None else {})
     if sites:
         print(f"plan: {python}: sites kept {len(found)} of {len(sites)}; not kept: {missed}", file=sys.stderr)
     return sites, found
@@ -713,8 +758,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     names no row: armada reads one whose map tasks did not all pass red under its task's name, naming them,
     which a named row would leave not graded. A check-1 site's tasks past its first wave are later, each
     wave's (`costs.waves_of`, its `later` the wave) run only where its judge asks for it past the waves
-    before, its weighed check's with its last; its first wave draws to its first look, or to the look its
-    judge last stopped at (`stops`, `stopped_sites`): its judge judges each look over that look's seeds alone
+    before, its weighed check's after them all; its first wave draws to its first look, or to the look its
+    judge last passed at (`stops`, `stopped_sites`): its judge judges each look over that look's seeds alone
     (`parity.staged_site`), so its verdict is the one it reaches asking, and it asks for nothing its pool
     holds. Where its judge stopped its test's cells at looks apart (`CELL_STOPS`), the site draws whole to
     their lowest, and each cell stopped past it draws each later wave its look reaches in the first wave, by
@@ -789,7 +834,7 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
         for first, end in ci.costs.waves_of(mark, stopped)[1:]:
             if first >= min(look, mark.units):
                 break
-            spans = (share.cut(first, end, mark.per_task, most, 1, pace) if share is not None
+            spans = (share.cut(first, end, mark.per_task, most, 1, pace, ceiling or 0.0) if share is not None
                      else ci.costs.evenly(first, end, mark.per_task))
             for start, stop in spans:
                 group = f"{test}[{cell}].draws-{start}-{stop}"
@@ -952,7 +997,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     `proved`, where given, takes the rows it kept (`reusable`)."""
     cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
     stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
-    budget = wall_budget()
+    budget, began = wall_budget(), time.monotonic()
     every, pythons, on_emulated = _plan_scope(census, selected)
     shards = {name: held for name in every if (held := ci.run_keys.sites(name))}
     if (refusal := ci.costs.refused_sites(shards)) is not None:
@@ -960,7 +1005,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     for name in every:
         ci.session.shared_setups(name)
     recorded = ci.recorded_plan(set(every) if selected is not None else None)
-    reading = ci.run_keys.Reading()
+    reading = prepared() if cache != "off" and unlooked() is None else ci.run_keys.Reading()
+    laps = [f"digests {time.monotonic() - began:.0f}"]
     heavy = ci.session.heavy_files()
     entries = []
     for python in pythons:
@@ -993,8 +1039,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         }
         impact = {} if key_impact is not None else None
         common = ci.shared(python) if cache != "off" else None
-        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved) \
-            if common is not None else {}
+        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved,
+                            reading) if common is not None else {}
+        laps.append(f"{python}'s rows {time.monotonic() - began:.0f}")
         if impact is not None and key_impact is not None and common is not None:
             key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
@@ -1006,7 +1053,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        sites, site_found = kept_sites(python, marked, common, proved)
+        sites, site_found = kept_sites(python, marked, common, proved, reading)
+        laps.append(f"its sites {time.monotonic() - began:.0f}")
         # Export the possible cost of misses and active deadline bounds for scheduling. Only
         # the task knows which rows missed and can price them together. Site judges are lookup-only
         # (`afforded` emits stale on miss), so keep them under lookup-count and byte budgets (`19255`).
@@ -1038,6 +1086,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         # The sites to run whose judge last stopped past its first look draw to that look at once
         # (`stopped_sites`).
         stops = ci.stopped_sites(python, [(name, test) for name, held in marked.items() for test in held])
+        laps.append(f"their last stops {time.monotonic() - began:.0f}")
         entries += [{**entry, **stamped}
                     for entry in ci.site_entries(python, marked, timings, target, stops, budget,
                                                  heavy)]
@@ -1050,7 +1099,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     collecting = ci.collect_entries(rest, timings, target)
     planned = entries + [{**entry, **stamped} for entry in collecting]
     told_over_cap(planned)
-    return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
+    keyed = ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
+    # Which part of a slow plan was slow: one of 415 s could not be told (2026-12-30).
+    print(f"plan: done by its second: {', '.join(laps)}, all {time.monotonic() - began:.0f}", file=sys.stderr)
+    return keyed
 
 
 def _measured_basis(

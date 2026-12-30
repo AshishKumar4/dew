@@ -1,9 +1,14 @@
 """Training reads whose positions a main saved before Dew read them otherwise (tests/fixtures/positions,
 written by tools/positions_saved_by_main.py at that main), with what that main read next (`NEXT`): a corpus
 shuffled whole and filtered, a read cut per share whose share that main repeated under its shuffle
-(`dew.data.plan.PASSES`); and two packed corpora joined and balanced, one packed along `ids` and renamed to
-`text`, whose rows' work that main read along `text` (`dew.data.balance.arriving_work`)."""
+(`dew.data.plan.PASSES`); two packed corpora joined and balanced, one packed along `ids` and renamed to
+`text`, whose rows' work that main read along `text` (`dew.data.balance.arriving_work`); two joined whose
+layouts were renamed apart, and a pack of two fields whose first's layout was renamed, each read along `text`
+by its size."""
 
+import hashlib
+
+import jax
 import numpy as np
 
 from dew.data import Memory, concat
@@ -41,16 +46,107 @@ def renamed_packs() -> Loader:
     return compile(renamed_join(), seed=0, loading=READ)
 
 
+def apart_join() -> Pipeline:
+    """Two corpora packed along `text` into windows of 16 tokens, each beside an `extra` entry a document,
+    joined, in batches of four balanced by their windows' work: each keeps `text` and renames the layouts
+    apart, one `text`'s to `a_` and `extra`'s to `b_`, the other the reverse, so both hold `text`, `a_`
+    and `b_` alike, and `text` alone is the token field they hold in common."""
+    def packed(origin: int, layout: str, beside: str) -> Pipeline:
+        rows = Pipeline(Memory([{"text": np.full(2 + index % 6, origin + index, np.int32),
+                                 "extra": np.full(1, origin + index, np.int32)} for index in range(12)]))
+        return rows.pack(16, fields=("text",), along=(("extra", 16),)).rename_columns(
+            {f"{field}_{part}": f"{name}_{part}" for field, name in (("text", layout), ("extra", beside))
+             for part in ("segment_ids", "positions")})
+    joined = concat([packed(100, "a", "b"), packed(200, "b", "a")])
+    return joined.batch(4, balance=WorkBalance(steps=2))
+
+
+def two_fields() -> Pipeline:
+    """Documents packed along `text` and `ids` into windows of 16 tokens, `text`'s layout renamed to `x_`, in
+    batches of four balanced by their windows' work: both fields reach the batch, and that main read the
+    first's work along `text`, by the size of its column."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
+                             "ids": np.full(2 + index % 6, 300 + index, np.int32)} for index in range(12)]))
+    packed = rows.pack(16, fields=("text", "ids")).rename_columns(
+        {"text_segment_ids": "x_segment_ids", "text_positions": "x_positions"})
+    return packed.batch(4, balance=WorkBalance(steps=2))
+
+
+def overwritten() -> Pipeline:
+    """Documents packed along `text` into windows of 16 tokens, each beside an `extra` entry, `text`'s segment
+    ids renamed to `x_segment_ids` and then `extra`'s renamed over them, in batches of four balanced by their
+    windows' work: main 6d8bbaa51 read `x`, the segment ids `extra`'s rename left, by the name it carried
+    `text`'s under; `text`, whose own were overwritten, is read by its size."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
+                             "extra": np.full(1 + index % 3, 300 + index, np.int32)} for index in range(12)]))
+    packed = rows.pack(16, fields=("text",), along=(("extra", 16),))
+    renamed = packed.rename_columns({"text_segment_ids": "x_segment_ids"})
+    overwritten = renamed.rename_columns({"extra_segment_ids": "x_segment_ids"})
+    return overwritten.batch(4, balance=WorkBalance(steps=2))
+
+
+def renamed_overwritten() -> Pipeline:
+    """Documents packed along `text` into windows of 16 tokens, each beside an `ids` entry of another length,
+    `text` renamed to `tokens` and its segment ids to `x_segment_ids`, then `ids`' renamed over them, in
+    batches of four balanced by their windows' work: main 6d8bbaa51 read `x`, the segment ids `ids`' rename
+    left, and named no rule, as no column of `text` was left by that name; read as records are projected,
+    `tokens` is read by its size."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 6, 200 + index, np.int32),
+                             "ids": np.full(1 + index % 3, 300 + index, np.int32)} for index in range(12)]))
+    packed = rows.pack(16, fields=("text",), along=(("ids", 16),))
+    renamed = packed.rename_columns({"text": "tokens", "text_segment_ids": "x_segment_ids"})
+    overwritten = renamed.rename_columns({"ids_segment_ids": "x_segment_ids"})
+    return overwritten.batch(4, balance=WorkBalance(steps=2))
+
+
+def overwritten_validity() -> Pipeline:
+    """Rows of one document each, unequal, held in memory with `text`'s segment ids and validity (its
+    attention mask) beside another layout's segment ids: `text`'s mask renamed to `v_attention_mask`, its
+    segment ids to `x_segment_ids`, and the other's renamed over them, in batches of four balanced by their
+    work. Main 6d8bbaa51 read `x`, the other layout's, and named the carried rule; read as records are
+    projected, `text` is read by its mask, as `v`, the carried rule named too: one name over two readings."""
+    def row(index: int) -> dict:
+        length, other = 1 + index % 8, 1 + (index * 5) % 8
+        return {"index": np.asarray(index), "text": np.ones(8, np.int32),
+                "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32),
+                "text_attention_mask": np.asarray([True] * length + [False] * (8 - length)),
+                "other_segment_ids": np.asarray([1] * other + [0] * (8 - other), np.int32)}
+
+    rows = Pipeline(Memory([row(index) for index in range(16)]))
+    renamed = rows.rename_columns({"text_attention_mask": "v_attention_mask",
+                                   "text_segment_ids": "x_segment_ids"})
+    overwritten = renamed.rename_columns({"other_segment_ids": "x_segment_ids"})
+    return overwritten.batch(4, balance=WorkBalance(steps=2))
+
+
+def whole(batch) -> str:
+    """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
+    digest = hashlib.sha256()
+    for path, leaf in jax.tree_util.tree_leaves_with_path(dict(batch)):
+        held = np.asarray(leaf)
+        digest.update(f"{jax.tree_util.keystr(path)}:{held.dtype.str}:{held.shape}".encode())
+        digest.update(np.ascontiguousarray(held).tobytes())
+    return digest.hexdigest()[:16]
+
+
 def seen(batch) -> dict:
     """What a batch of these reads holds: each row's index, or the documents each packed row holds in order,
     each document's tokens one value of its own."""
-    if "i" in batch:
-        return {"i": np.asarray(batch["i"]).tolist()}
-    return {"text": [[int(token) for token in dict.fromkeys(row.tolist()) if token]
-                     for row in np.asarray(batch["text"])]}
+    if "i" in batch or "index" in batch:
+        return {key: np.asarray(batch[key]).tolist() for key in ("i", "index") if key in batch}
+    field = "text" if "text" in batch else "tokens"
+    return {field: [[int(token) for token in dict.fromkeys(row.tolist()) if token]
+                    for row in np.asarray(batch[field])]}
 
 
-SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2)}
+SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
+         "apart_join": (lambda: compile(apart_join(), seed=0, loading=READ), 2),
+         "two_fields": (lambda: compile(two_fields(), seed=0, loading=READ), 2),
+         "two_fields_carried": (lambda: compile(two_fields(), seed=0, loading=READ), 2),
+         "overwritten": (lambda: compile(overwritten(), seed=0, loading=READ), 2),
+         "renamed_overwritten": (lambda: compile(renamed_overwritten(), seed=0, loading=READ), 2),
+         "overwritten_validity": (
+             lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {
@@ -58,6 +154,41 @@ NEXT = {
     "renamed_packs": [
         {"text": [[211], [200, 201, 202, 203, 206], [100, 101, 102, 105], [109, 111]]},
         {"text": [[106, 107, 108], [208, 209, 210], [103, 104, 110], [204, 205, 207]]},
-        {"text": [[211], [200, 201, 202, 203, 206], [100, 101, 102, 105], [109, 111]]}]}
-"""The batches main 07214f13f70 read next of each read past its position (`seen`): a share it drew with
-replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`."""
+        {"text": [[211], [200, 201, 202, 203, 206], [100, 101, 102, 105], [109, 111]]}],
+    "apart_join": [
+        {"text": [[100, 101, 102, 103, 106], [104, 105, 107], [108, 109, 110], [111]]},
+        {"text": [[200, 201, 202, 203, 206], [204, 205, 207], [208, 209, 210], [211]]},
+        {"text": [[100, 101, 102, 103, 106], [104, 105, 107], [108, 109, 110], [111]]}],
+    "two_fields": [
+        {"text": [[200, 201, 202, 203, 206], [204, 205, 207], [208, 209, 210], [211]]},
+        {"text": [[200, 201, 202, 203, 206], [204, 205, 207], [208, 209, 210], [211]]},
+        {"text": [[200, 201, 202, 203, 206], [204, 205, 207], [208, 209, 210], [211]]}],
+    "two_fields_carried": [
+        {"text": [[211], [211], [200, 201, 202, 203, 206], [200, 201, 202, 203, 206]]},
+        {"text": [[208, 209, 210], [208, 209, 210], [204, 205, 207], [204, 205, 207]]},
+        {"text": [[211], [211], [200, 201, 202, 203, 206], [200, 201, 202, 203, 206]]}],
+    "overwritten": [
+        {"text": [[211], [211], [208, 209, 210], [208, 209, 210]]},
+        {"text": [[200, 201, 202, 203, 206], [200, 201, 202, 203, 206], [204, 205, 207], [204, 205, 207]]},
+        {"text": [[211], [211], [208, 209, 210], [208, 209, 210]]}],
+    "renamed_overwritten": [
+        {"tokens": [[211], [211], [208, 209, 210], [208, 209, 210]]},
+        {"tokens": [[200, 201, 202, 203, 206], [200, 201, 202, 203, 206], [204, 205, 207], [204, 205, 207]]},
+        {"tokens": [[211], [211], [208, 209, 210], [208, 209, 210]]}],
+    "overwritten_validity": [
+        {"index": [8, 13, 10, 15]},
+        {"index": [12, 9, 14, 11]},
+        {"index": [0, 5, 2, 7]}]}
+"""The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
+with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
+6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
+6d8bbaa51 the two fields' and the overwritten layouts' windows and rows, dealt by the names it carried."""
+
+WHOLE = {
+    "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
+    "two_fields": ["e3903fdd2c5422ca", "e3903fdd2c5422ca", "e3903fdd2c5422ca"],
+    "two_fields_carried": ["6d51f9db7cbe9f07", "9fc45596a91db97b", "6d51f9db7cbe9f07"],
+    "overwritten": ["dfa617aff9fcef51", "1a67790bbc7abac5", "dfa617aff9fcef51"],
+    "renamed_overwritten": ["4a448cf9a201ef39", "55cb53ac1014abe6", "4a448cf9a201ef39"],
+    "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"]}
+"""The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""

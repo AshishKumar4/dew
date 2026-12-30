@@ -224,7 +224,7 @@ ONE_DTYPE = _one_dtype()
 
 def _value_width(kind: str = 'capability') -> _Need:
     """A fused kernel's need of values no wider than the query (`attention._fused_attention`, which pads a
-    narrower value out to the query's one head width, `widen_value_heads`): a wider value would have its
+    narrower value out to the query's one head width, `one_head_width`): a wider value would have its
     logits scaled by the padded width. A call of wider values takes a route keeping them (Rime's launch
     where its planner takes them, `BLOCKWISE`, the reference)."""
     return _Need('value_width', lambda case: case.value_dim <= case.head_dim,
@@ -302,6 +302,12 @@ FLASH_SUPPORTS = (
           lambda case: f"the installed dew_flash_attn holds no code for {generation.lowering_generation()}",
           row='roadmap: flash wheel architectures'),
 )
+def _cudnn_width(case: AttentionCase) -> int:
+    """The one head width cuDNN runs a call at: the wider of its query's and its value's, both padded out to
+    it at the query's scale (`dew.nn.attention.one_head_width`)."""
+    return max(case.head_dim, case.value_dim)
+
+
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
     """Whether cuDNN runs packed documents natively (own bounded documents, no mask/bias, sm90+)."""
     named = capability(device_generation())
@@ -316,20 +322,21 @@ CUDNN_SUPPORTS = (
     _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
     ONE_DTYPE,
-    VALUE_WIDTH,
-    _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= cudnn_max_head_dim(),
-                lambda case: f"the heads are {case.head_dim} wide, past the {cudnn_max_head_dim()} it "
+    # One head width, the wider of the query's and the value's, at the query's scale (`one_head_width`).
+    _Need('head_dim', lambda case: _cudnn_width(case) % 8 == 0 and _cudnn_width(case) <= cudnn_max_head_dim(),
+                lambda case: f"the heads are {_cudnn_width(case)} wide, past the {cudnn_max_head_dim()} it "
                              "tiles here", row=INHERENT),
     _Need('softcap', lambda case: case.softcap is None, "the call has a logit softcap",
                 row=INHERENT),
     _Need('sinks', lambda case: not case.sinks, "the call has attention sinks", row=INHERENT),
     _Need('bidirectional_window', lambda case: case.window is None or case.causal or case.aligned,
                 "cuDNN keeps a window behind the query only", row=INHERENT),
-    _Need('documents', lambda case: case.documents is None or case.aligned or case.packed,
+    _Need('documents', lambda case: case.documents is None or case.packed,
                 "cuDNN takes packed documents as its packed sequences only where they are a call's own, "
                 "bounded, beside nothing else hiding keys, on sm90 or later (`cudnn_packs`); "
-                "otherwise only as their mask, a dense bias that costs more than the xla kernel's mask "
-                "(`_attention_kernel` builds it where cuDNN is named)",
+                "otherwise, another sequence's aligned to their last keys among them "
+                "(`cross_document_mask`), only as their mask, a dense bias that costs more than the xla "
+                "kernel's mask (`_attention_kernel` builds it where cuDNN is named)",
                 row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
     _Need('mask', lambda case: not case.mask,
                 "cuDNN takes an arbitrary mask as a dense bias, which costs more than the xla kernel's "
@@ -682,38 +689,74 @@ def primal_alone(kernel: str) -> tuple[str, str] | None:
     return None
 
 
+MEASURED_REFERENCES: dict[int, Kernel[AttentionCase]] = {8: FLASH, 9: FLASH, 10: CUDNN}
+"""The one reference Rime's attention launches are measured behind on each CUDA generation (its compute
+capability's major), which a call there prefers where it takes it, the best reference staying the default
+where Rime's is slower. FlashAttention-2 on an A100 and an A10: bf16 forward and backward at five training
+shapes on an A100, Rime's 4.4 to 7.5 times its device time; the calls below on an A10, Rime's 1.29 to 1.78
+times its forward and 2.16 to 2.47 its training. FlashAttention-3 on an H100: causal bf16, 32 heads over 8
+at 1 x 4096 and 2 x 8192, widths 64 to 256, against its recorded medians, Rime's 1.33 to 2.26 times its
+forward and 1.41 to 2.35 its training. cuDNN on a B200 and a B300: the same calls, both on one B300, Rime's
+1.37 to 2.90 times its forward and 2.31 to 3.86 its training. Rime's takes every other generation,
+unmeasured, and every call its reference refuses."""
+
+
 def _attention_preferred(case: AttentionCase) -> str:
-    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU before
-    sm90 (its `mma.sync` generations) FlashAttention-2 where it takes the call, the best reference Rime's
-    launches are measured behind there (an A100's: bf16 forward and backward at five training shapes, Rime's
-    4.4 to 7.5 times its device time; row 21025, Rime's to close), else Rime's, its launches the default
-    until measured against the references natively (row 20185); on another host Rime's meaning where XLA's
-    dense step would not fit, else XLA's."""
+    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU the
+    reference Rime's launches are measured behind there where it takes the call as Rime's reads it, the
+    program may hold it and a forward derivative runs no walk beside it (`MEASURED_REFERENCES`,
+    `_reference_takes`), else Rime's; on another host Rime's meaning where XLA's dense step would not fit,
+    else XLA's."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
     if backend == 'tpu' and _flash_case(case):
         return 'tpu'
     if backend == 'gpu':
-        behind = not generation.cuda_at_least(9, 0) and FLASH.refused(case) is None
-        return FLASH.name if behind else RIME.name
+        found = generation.lowering_capability()
+        reference = None if found is None else MEASURED_REFERENCES.get(found[0])
+        return reference.name if reference is not None and _reference_takes(reference, case) else RIME.name
     if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
 
 
+def _reference_takes(reference: Kernel[AttentionCase], case: AttentionCase) -> bool:
+    """Whether the call takes its GPU's measured `reference` by default: where the reference takes it (its
+    own refusals), a program of its generation may hold it (`_held_to_one_gpu`), it reads the call's bias as
+    Rime's launch does, and the call is no forward derivative's. A compact bias (a band, a separable or a
+    relative one: `case.separable_bias`) Rime's launch reads as stated, a reference written out
+    `[B, H, Q, K]` (`attention._kernel_bias`: 256 GiB of fp32 at two rows of 32 heads over 32768 keys). A
+    reverse-only reference's forward mode is Rime's meaning walked a block of keys at a time
+    (`attention._ran`), which gives the value too: within a forward derivative's block
+    (`attention.forward_mode_attention`, a consistency model's JVP, sCM's) its own forward would run for
+    nothing beside it. The references' measurements are of calls and their reverse, none of a forward
+    derivative."""
+    return (reference.refused(case) is None and _held_to_one_gpu(reference.name) is None
+            and not case.separable_bias
+            and not (_cache.FORWARD_MODE_ATTENTION.value and reference.reverse_only))
+
+
+def _held_to_one_gpu(kernel: str) -> str | None:
+    """Why a program compiled for any GPU of its generation (`generation.assumed`'s `portable`) holds no
+    launch of `kernel`, None where it may: a target's fact, never a host's. A cuDNN plan compiled with no
+    device holds to its GPU's model alone."""
+    found = generation.assumption()
+    if kernel != 'cudnn' or found is None or not found.portable:
+        return None
+    return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
+            f"compiled for any {found.generation}: compile it for the run host's own GPUs "
+            "(`dew.training.ahead.host_gpus`)")
+
+
 def unlowered(kernel: str) -> str | None:
     """Reason this host cannot compile-only lower `kernel` for the GPU a call lowers for (an assumed one, or
-    a compile-only device it is placed on: `generation.lowering_capability`), or None."""
+    a compile-only device it is placed on: `generation.lowering_capability`), or None: a cuDNN plan in a
+    program for any GPU of the generation (`_held_to_one_gpu`), or one this host's cuDNN cannot plan with no
+    device (`dew._cache.deviceless_cudnn`)."""
     if gpu_placed() or kernel != 'cudnn' or generation.lowering_capability() is None:
         return None
-    found = generation.assumption()
-    if found is not None and found.portable:
-        return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
-                f"compiled for any {found.generation}: compile it for the run host's own GPUs "
-                "(`dew.training.ahead.host_gpus`)")
-    loaded = dict(_cache.cuda_libraries()).get("cudnn") is not None
-    return None if loaded else "this host loads no cuDNN library"
+    return _held_to_one_gpu(kernel) or _cache.deviceless_cudnn()
 
 
 ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
