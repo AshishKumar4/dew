@@ -283,14 +283,18 @@ def _placed_dimensions(x, placements: dict):
     """`x` with each dimension `placements` names placed on its partition entry, as the positions it holds
     lie (a dimension of one, a broadcast, whole: JAX's broadcasting reads no placement of it), every other
     dimension as it was less the mesh axes those take, in one reshard (`_repartitioned`)."""
-    def edited(entries: tuple) -> tuple:
-        named = {dimension % len(entries): entry for dimension, entry in placements.items()}
-        placed = {index: entry if x.shape[index] != 1 else None for index, entry in named.items()}
-        taken = {axis for entry in placed.values() for axis in mesh_axes(entry)}
-        return tuple(placed[index] if index in placed else _without(entry, lambda axis: axis not in taken)
-                     for index, entry in enumerate(entries))
+    return _repartitioned(x, lambda entries: _entries_placed(entries, x.shape, placements))
 
-    return _repartitioned(x, edited)
+
+def _entries_placed(entries: tuple, shape: tuple[int, ...], placements: dict) -> tuple:
+    """`entries`, an array of `shape`'s partitions, with each dimension `placements` names on its entry (a
+    dimension of one whole) and every other less the mesh axes those take: one mesh axis on one dimension,
+    the one rule each placement of positions takes (`_placed_dimensions`, `_id_placed`)."""
+    named = {dimension % len(entries): entry for dimension, entry in placements.items()}
+    placed = {index: entry if shape[index] != 1 else None for index, entry in named.items()}
+    taken = {axis for entry in placed.values() for axis in mesh_axes(entry)}
+    return tuple(placed[index] if index in placed else _without(entry, lambda axis: axis not in taken)
+                 for index, entry in enumerate(entries))
 
 
 def _logits_aligned(x, queries, keys):
@@ -311,12 +315,13 @@ def _id_placed(leaf, logical: tuple, along: int | None, queries):
     """A visibility id's array `leaf` in one reshard: its rows and query heads as they lie (its
     `visibility_axes`, `logical`), its queries' positions (`along`, `query_axes`'; none of a key side's) as
     the queries' lie (`queries`, their partition entry; a dimension of one whole), every other dimension
-    whole (a `[K]` validity's one, a `[B, H, K]` validity's keys, a run list's runs, packed bits' words)."""
+    whole (a `[K]` validity's one, a `[B, H, K]` validity's keys, a run list's runs, packed bits' words); a
+    mesh axis its queries' positions take off the rows and heads that held it (`_entries_placed`: ids whose
+    rows a tensor axis splits beside queries whose positions it splits)."""
     def edited(entries: tuple) -> tuple:
-        kept = [entry if axis is not None else None for entry, axis in zip(entries, logical, strict=True)]
-        if along is not None and leaf.shape[along] != 1:
-            kept[along % len(kept)] = queries
-        return tuple(kept)
+        kept = tuple(entry if axis is not None else None
+                     for entry, axis in zip(entries, logical, strict=True))
+        return kept if along is None else _entries_placed(kept, leaf.shape, {along: queries})
 
     return _repartitioned(leaf, edited)
 

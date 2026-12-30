@@ -261,14 +261,16 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents"])
+@pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents",
+                                  "runs a tensor axis splits by rows"])
 def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read):
     """An xla attention call whose queries' and keys' positions an Explicit mesh splits over a tensor axis of
     two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
     ids read at a query, its runs of keys `[B, Q, R, 2]`, its slots and its cross documents' query side, or
     its packed bits' words `[B, W, Q]` beside its own documents (`attention_parallel.query_axes`), never
-    gathered whole beside the queries each device keeps; the keys' documents come whole as the keys do. It
-    computes what the call off any mesh does, forward and back."""
+    gathered whole beside the queries each device keeps; the keys' documents come whole as the keys do; and
+    runs given split by their rows over that tensor axis come to their queries' split, the axis off their
+    rows, never on two dimensions. It computes what the call off any mesh does, forward and back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.telemetry import hlo
@@ -306,8 +308,10 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
         # Every operand's positions split as a step lays them: tokens, documents, runs or words, and slots.
         split = NamedSharding(mesh, PartitionSpec(None, positions))
         held = tuple(jax.device_put(each, split) for each in (query, key, value, documents, documents))
-        held = (*held, jax.device_put(read_runs, NamedSharding(mesh, PartitionSpec(None, None, positions)))
-                if packed else jax.device_put(runs, split), jax.device_put(slots, split))
+        laid = {"runs beside cross documents": split, "runs a tensor axis splits by rows": NamedSharding(
+            mesh, PartitionSpec("tensor")), "packed bits beside its own documents": NamedSharding(
+            mesh, PartitionSpec(None, None, positions))}[read]
+        held = (*held, jax.device_put(read_runs, laid), jax.device_put(slots, split))
         step = jax.jit(pulled)
         found = step(*held)
         (module,) = hlo.compiled_modules(step.lower(*held).compile())
