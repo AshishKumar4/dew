@@ -90,13 +90,16 @@ class Cost:
         """A task's seconds drawing units `start` to `stop`."""
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
 
-    def _fits(self, draws: float, count: int, declared: int, most: float, pace: float) -> bool:
-        """Whether a task of `count` units drawing `draws` seconds fits `most`: within `declared` at the measured
-        rate, past `declared` on the slowest serving class (`pace`)."""
-        return self.setup + draws <= (most if count <= declared else most / pace)
+    def _fits(self, draws: float, count: int, declared: int, most: float, pace: float,
+              ceiling: float) -> bool:
+        """Whether a task of `count` units drawing `draws` seconds fits `most`: within `declared` at the
+        measured rate, or `ceiling` where its setup is over half of `most`; past `declared` on the slowest
+        serving class (`pace`)."""
+        within = max(most, ceiling) if 2 * self.setup > most else most
+        return self.setup + draws <= (within if count <= declared else most / pace)
 
-    def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0
-            ) -> list[tuple[int, int]]:
+    def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0,
+            ceiling: float = 0.0) -> list[tuple[int, int]]:
         """Units `first` to `stop` in tasks of at least `least` each (the last may be less), each as many as
         fit within `most` seconds by each unit's own seconds (`unit_at`), so a heavy span is a task alone and
         light ones merge; past its mark's `declared` count, as many as fit `most` on the slowest CPU class
@@ -106,7 +109,10 @@ class Cost:
         1's draws took 8.2 fewer task-hours of 34.9 by its records, and on its tasks' own placements no
         site's chain grew, where filled by the common class's seconds alone chains of 843 to 1,033 s passed
         its 671 s). Where its setup alone fills `most`, the declared cut, as a finer task pays the setup
-        again and a coarser one passes `most`; and where no task of two units or more measured a unit
+        again and a coarser one passes `most`; where it takes over half, up to the declared count within
+        `ceiling` too, as a finer cut spends more on setups than on draws (2026-12-30: 372 s of a 450 s task
+        left 28 to 40 draws of its declared 128, and 1,280 took 17,352 CPU-seconds in 33 tasks, 7,802 in
+        10); and where no task of two units or more measured a unit
         (`told`), the declared cut too: a cut of one unit a task measures no later draw, its first draw's
         once-paid seconds read as its unit's, and stays there (train 1598: test_attention_mosaic's hook
         site, declared 8 seeds a task, ran 128 tasks of one, 8.8 of check 1's 38 task-hours; one seed a task
@@ -127,7 +133,8 @@ class Cost:
         while start < stop:
             end = start + 1
             while end < stop and (end - start < least or (
-                    self._fits(sum(rates[start - first:end + 1 - first]), end + 1 - start, declared, most, pace)
+                    self._fits(sum(rates[start - first:end + 1 - first]), end + 1 - start,
+                               declared, most, pace, ceiling)
                     and not {start, end} & alone)):
                 end += 1
             spans.append((start, end))
@@ -412,11 +419,13 @@ def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
     its declared 512 decided it, test_loop's saturated gate); a `shards` test's units one wave. Its weighed
     check's units come after, by waves of its own looks, `WEIGHED_ROUNDS` at most, as it weighs only a site
     its last look leaves undecided (2026-12-30: test_cross_pass drew 1,280 of them where the first 64 decided
-    it, 5,000 CPU-seconds a train). A wave ends at a look, so a judge's ask past its pool
-    (`map_judge.ask_later`, to its next look) is the next wave's."""
+    it, 5,000 CPU-seconds a train), and none in the first wave, though its judge last stopped among them: two
+    of test_loop_transitions' did in 163 trains, each site's next stopped at its first look, and one's were
+    drawn at once in the two trains after, 46,000 CPU-seconds that no judge read. A wave ends at a look, so a
+    judge's ask past its pool (`map_judge.ask_later`, to its next look) is the next wave's."""
     if not mark.looks:
         return [(0, mark.units)]
-    first = next((end for end in mark.ends if end >= stop), mark.ends[-1])
+    first = next(end for end in mark.ends if end >= min(stop, mark.units))
 
     def rounds(looks: Iterable[int], declared: int, last: int, most: int) -> list[int]:
         later = [look for look in looks if look > first]
@@ -496,8 +505,8 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
         for first, end, weighed in stages:
             declared = mark.weighed_per_task if weighed else mark.per_task
             cost = rates[weighed]
-            found += (cost.cut(first, end, declared, most, min(least, declared), pace) if cost is not None
-                      else evenly(first, end, declared))
+            found += (cost.cut(first, end, declared, most, min(least, declared), pace, ceiling or 0.0)
+                      if cost is not None else evenly(first, end, declared))
         return found
 
     least = 1
