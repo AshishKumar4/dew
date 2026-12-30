@@ -194,9 +194,16 @@ def _rounded(reference: CausalTransformer):
     """The rounding scale of `reference`'s training call at a draw (`assert_as_exact`'s
     `conditioning_scale`), every pass run, as its truth's: a program a traced count steers branches on it,
     so its rounding walk was traced again at every draw (`rounding_bound.rounding_scale`), two thirds of a
-    weighed draw's ten seconds; one every pass runs is static, its walk compiled once a task, a draw 0.7 s."""
+    weighed draw's ten seconds; one every pass runs is static, its walk compiled once a task. Held by its
+    seed, one draw's (`_routed_draw`): a process that classes a draw and then judges it walks it once."""
     program = _trained(reference, "plain", counted=False)
-    return lambda inputs, seed: rounding_scale(program, *inputs, seed=seed)[1]
+    held = {}
+
+    def scale(inputs, seed):
+        if seed not in held:
+            held[seed] = rounding_scale(program, *inputs, seed=seed)[1]
+        return held[seed]
+    return scale
 
 
 def _with_loop(model: CausalTransformer, **changes) -> CausalTransformer:
@@ -269,11 +276,23 @@ def _outside_the_loop(path: tuple[str, ...]) -> bool:
 
 
 @functools.cache
-def _read_cotangents(model: CausalTransformer):
-    """`model`'s training call's loss (its logits along a cotangent, every pass run) by a probe beside each
-    prelude hyper-connection read's streams (`CollapsingNorm.collapsed`) and one on each comb of a site
-    outside the loop (`HyperConnection.comb`), and that loss's gradient in the probes, compiled once: each
-    such site's streams, its pre weights and its norm's epsilon beside it, by its layer, site and call."""
+def _stream_terms(model: CausalTransformer):
+    """Each hyper-connection site's float64 terms of its mapping's gradients through two cancellations inside
+    them, squared, by its layer and site, `fn`'s, `base`'s and `scale`'s alike, none where neither runs: one
+    compiled program of the training call's variables, tokens and cotangent (dispatched an operation at a
+    time, `_comb_terms`' Jacobian traced again at each site, a draw's truth and terms took 0.9 s, not 0.23).
+    A prelude read's pre rows: a pre weight's gradient sums its stream's products with the read's cotangent,
+    which the read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at
+    layer 0, a copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms
+    are theirs, carried through that sum as `float64_terms` carries a sum's terms. And the comb rows of a
+    site outside the loop: each logit's gradient sums the comb's cotangent at each entry times that entry's
+    derivative in the logit through the softmax and Sinkhorn (`_comb_terms`), which at the stack's last site
+    cancel to float64's rounding (its streams leave collapsed by their mean, which no doubly stochastic comb
+    moves, so its cotangent is the same along each row): its terms are those products', which every
+    program's float32 rounding there follows (seed 1137's floats 1e-11 to 2.5e-9, its truth 1e-20 to 1e-17)
+    and a logit the comb barely reads keeps small. Each cotangent is the call's loss's (its logits along the
+    draw's, every pass run) in a probe beside it: one beside each prelude hyper-connection read's streams
+    (`CollapsingNorm.collapsed`) and one on each comb of a site outside the loop (`HyperConnection.comb`)."""
     def site_of(context):
         path = context.module.path
         if not _outside_the_loop(path):
@@ -308,53 +327,40 @@ def _read_cotangents(model: CausalTransformer):
             logits = model.apply(variables, ids, train=True)
         return jnp.vdot(logits, cotangent), read
 
-    return loss, jax.jit(jax.grad(loss, has_aux=True))
+    def terms(variables, ids, cotangent):
+        shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
+        probes = {**{key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()
+                     if key[0] in PRELUDE},
+                  **{(*key, "comb"): jnp.zeros((*streams.shape[:3], streams.shape[2]), pre.dtype)
+                     for key, (streams, pre, _) in shapes.items()}}
+        pulled, read = jax.grad(loss, has_aux=True)(probes, variables, ids, cotangent)
+        squares = {}
+        for key, (streams, pre, eps) in read.items():
+            layer, site, _ = key
+            weights = functools.reduce(lambda tree, name: tree[name], layer, variables["params"])[site]
+            hc, flat = streams.shape[-2], streams.reshape(*streams.shape[:2], -1)
+            normed = flat / jnp.sqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
+            mixes = normed @ weights["fn"].T
+            parts = np.repeat(np.arange(3), (hc, hc, mixes.shape[-1] - 2 * hc))
+            scale = weights["scale"][parts] if "scale" in weights else jnp.ones(parts.shape, mixes.dtype)
+            # Each mix's cancelled terms a token: its comb logits' (`_comb_terms`), the pre's products at the
+            # prelude's reads.
+            logits = (mixes * scale + weights["base"])[..., 2 * hc:].reshape(*mixes.shape[:2], hc, hc)
+            combed = _comb_terms(model.hyper_connections, logits, pulled[(*key, "comb")])
+            each = jnp.zeros(mixes.shape, mixes.dtype).at[..., 2 * hc:].set(
+                combed.reshape(*mixes.shape[:2], -1))
+            if key in pulled:
+                products = jnp.sqrt(jnp.sum(jnp.square(pulled[key] * streams / pre[..., None]), -1))
+                slope = jax.nn.sigmoid(mixes[..., :hc] * scale[:hc] + weights["base"][:hc])
+                each = each.at[..., :hc].set(slope * (1 - slope) * products)
+            rows, biases, scales = squares.get((layer, site), (0.0, 0.0, 0.0))
+            squares[(layer, site)] = (
+                rows + jnp.einsum("bts,bti->si", jnp.square(each * scale), jnp.square(normed)),
+                biases + jnp.sum(jnp.square(each), axis=(0, 1)),
+                scales + jax.ops.segment_sum(jnp.sum(jnp.square(each * mixes), axis=(0, 1)), parts, 3))
+        return squares
 
-
-def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
-    """Each hyper-connection site's float64 terms of its mapping's gradients through two cancellations inside
-    them, squared, by its layer and site, `fn`'s, `base`'s and `scale`'s alike, none where neither runs.
-    A prelude read's pre rows: a pre weight's gradient sums its stream's products with the read's cotangent,
-    which the read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at
-    layer 0, a copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms
-    are theirs, carried through that sum as `float64_terms` carries a sum's terms. And the comb rows of a
-    site outside the loop: each logit's gradient sums the comb's cotangent at each entry times that entry's
-    derivative in the logit through the softmax and Sinkhorn (`_comb_terms`), which at the stack's last site
-    cancel to float64's rounding (its streams leave collapsed by their mean, which no doubly stochastic comb
-    moves, so its cotangent is the same along each row): its terms are those products', which every
-    program's float32 rounding there follows (seed 1137's floats 1e-11 to 2.5e-9, its truth 1e-20 to 1e-17)
-    and a logit the comb barely reads keeps small."""
-    loss, pulled_by = _read_cotangents(model)
-    shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
-    probes = {**{key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()
-                 if key[0] in PRELUDE},
-              **{(*key, "comb"): jnp.zeros((*streams.shape[:3], streams.shape[2]), pre.dtype)
-                 for key, (streams, pre, _) in shapes.items()}}
-    pulled, read = pulled_by(probes, variables, ids, cotangent)
-    squares = {}
-    for key, (streams, pre, eps) in read.items():
-        layer, site, _ = key
-        weights = functools.reduce(lambda tree, name: tree[name], layer, variables["params"])[site]
-        hc, flat = streams.shape[-2], streams.reshape(*streams.shape[:2], -1)
-        normed = flat / jnp.sqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
-        mixes = normed @ weights["fn"].T
-        parts = np.repeat(np.arange(3), (hc, hc, mixes.shape[-1] - 2 * hc))
-        scale = weights["scale"][parts] if "scale" in weights else jnp.ones(parts.shape, mixes.dtype)
-        # Each mix's cancelled terms a token: its comb logits' (`_comb_terms`), the pre's products at the
-        # prelude's reads.
-        logits = (mixes * scale + weights["base"])[..., 2 * hc:].reshape(*mixes.shape[:2], hc, hc)
-        combed = _comb_terms(model.hyper_connections, logits, pulled[(*key, "comb")])
-        each = jnp.zeros(mixes.shape, mixes.dtype).at[..., 2 * hc:].set(combed.reshape(*mixes.shape[:2], -1))
-        if key in pulled:
-            products = jnp.sqrt(jnp.sum(jnp.square(pulled[key] * streams / pre[..., None]), -1))
-            slope = jax.nn.sigmoid(mixes[..., :hc] * scale[:hc] + weights["base"][:hc])
-            each = each.at[..., :hc].set(slope * (1 - slope) * products)
-        rows, biases, scales = squares.get((layer, site), (0.0, 0.0, 0.0))
-        squares[(layer, site)] = (
-            rows + jnp.einsum("bts,bti->si", jnp.square(each * scale), jnp.square(normed)),
-            biases + jnp.sum(jnp.square(each), axis=(0, 1)),
-            scales + jax.ops.segment_sum(jnp.sum(jnp.square(each * mixes), axis=(0, 1)), parts, 3))
-    return squares
+    return jax.jit(terms)
 
 
 def _comb_terms(spec: HyperConnections, logits, cotangent):
@@ -379,7 +385,7 @@ def _trained_terms(reference: CausalTransformer):
 
     def terms(variables, ids, cotangent):
         logits, gradients = jax.tree.map(np.array, float64_terms(truth, variables, ids, cotangent)[1])
-        for (layer, site), held in _stream_terms(model, variables, ids, cotangent).items():
+        for (layer, site), held in _stream_terms(model)(variables, ids, cotangent).items():
             weights = functools.reduce(lambda tree, name: tree[name], layer, gradients["params"])[site]
             for name, floor in zip(("fn", "base", "scale"), held, strict=True):
                 if name in weights:
