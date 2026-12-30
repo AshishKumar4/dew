@@ -436,10 +436,15 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         raise ValueError("a call's keys given as bits (`KeyBits`) take no chunk, window over places or block "
                          "and image groups, whose narrowings read each run of keys")
 
-    index = jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries))
+    # Each row's queries on the rows the call's coordinates lie on: a device's spans of its own rows.
+    index = _on_rows(jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries)),
+                     rowed_ids(segment_ids=segment_ids, key_value_seq_lengths=lengths,
+                               key_value_seq_starts=starts, block_groups=block_groups,
+                               image_groups=image_groups, key_valid=valid, key_runs=runs, places=positions,
+                               query_slots=slots))
     place = index
-    start = jnp.zeros((batch, queries), jnp.int32)
-    end = jnp.full((batch, queries), keys, jnp.int32)
+    start = jnp.zeros_like(index)
+    end = jnp.full_like(index, keys)
     # Each query's document's first key and one past its last, which bound a block's keys; 0 for padding.
     floor, bound = start, end
     query_ids, key_ids = (None, None) if segment_ids is None else document_ids(segment_ids)
@@ -746,21 +751,40 @@ def worded(bits: jax.Array, words: int) -> jax.Array:
     return bits[:, :words] if held > words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
-def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None,
-                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
-                    query_slots=None) -> int:
-    """The batch shared by the visibility coordinates, each side of a pair (`CrossDocuments`, query and key
-    places) at its own rank. Only a rank-four run list has a batch axis."""
+def rowed_ids(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, block_groups=None,
+              image_groups=None, key_valid=None, key_runs=None, places=None, query_slots=None) -> list:
+    """The visibility coordinates whose first dimension is the call's rows, each side of a pair
+    (`CrossDocuments`, query and key places) at its own rank: a row's lengths and starts, every id of rank
+    two or more, and only a rank-four run list's or packed bits' words."""
     documents = tuple(segment_ids) if isinstance(segment_ids, CrossDocuments) else (segment_ids,)
     places = places if isinstance(places, tuple) else (places,)
-    rowed = (*documents, block_groups, image_groups, key_valid, query_slots, *places)
-    batches = [jnp.shape(x)[:1] for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
-    batches.extend(jnp.shape(x)[:1] for x in rowed if x is not None and jnp.ndim(x) >= 2)
+    rowed = [x for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
+    rowed.extend(x for x in (*documents, block_groups, image_groups, key_valid, query_slots, *places)
+                 if x is not None and jnp.ndim(x) >= 2)
     if isinstance(key_runs, KeyBits):
-        batches.append(key_runs.words.shape[:1])
+        rowed.append(key_runs.words)
     elif key_runs is not None and jnp.ndim(key_runs) == 4:
-        batches.append(jnp.shape(key_runs)[:1])
-    return int(np.broadcast_shapes(*batches, (1,))[0])
+        rowed.append(key_runs)
+    return rowed
+
+
+def visibility_rows(**ids) -> int:
+    """The batch shared by the visibility coordinates (`rowed_ids`)."""
+    return int(np.broadcast_shapes(*(jnp.shape(x)[:1] for x in rowed_ids(**ids)), (1,))[0])
+
+
+def _on_rows(x: jax.Array, rowed: list) -> jax.Array:
+    """`x`, of the call's rows first, laid with its rows as the `rowed` coordinates (`rowed_ids`) lie
+    (`mesh.named_partitions`): each device's spans of its own rows where an Explicit axis splits them."""
+    from dew.mesh import named_partitions
+
+    found = named_partitions(tuple((each, ("rows", *(None,) * (jnp.ndim(each) - 1))) for each in rowed),
+                             ("rows",))
+    if found is None or found[1][0] is None:
+        return x
+    mesh, (rows,) = found
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(rows, *(None,) * (x.ndim - 1))))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
