@@ -15,13 +15,14 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
 from dew.nn.activations import GatedActivation, gated_product, relu2, swiglu_clamped
-from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product, fp8_share_block
+from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product, fp8_share
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import block_shares, on_shares, summed_shares
 from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels import formats
 from dew.nn.kernels.combined import Combined
+from dew.nn.kernels.product import SCALE_DEPTH
 from dew.nn.moe import (
     Adapters,
     _computed,
@@ -61,33 +62,38 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
 
 
 def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
-                 axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
+                        axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
-    matrix on. Where mesh axes split the bank into shares of whole steps of 128 inputs and whole blocks of the
-    rows' own format, each device codes and multiplies its share of the rows, a block's scale its own
-    channels' alone, and the shares' fp32 sums are added before their one rounding, as their parts of the
-    rows' gradient are; any other split leaves the product to its selector over the whole
-    (`fp8_bank_product`)."""
+    matrix on. Where mesh axes split the bank, each device codes and multiplies its share of the rows
+    (`coded_rows.fp8_share`), and the shares' fp32 sums are added before their one rounding, as their parts of
+    the rows' gradient are; a bank split another way (its experts) leaves the product to its selector over the
+    whole (`fp8_bank_product`)."""
     compute = rounded.compute
 
-    def product(rows: RoundedRows, held, table, sizes, out_dtype: Dtype) -> jax.Array:
-        bank, first = (held.stack, held.layer * sizes.shape[0]) if isinstance(held, Layered) else (held, None)
+    def matrices(held, groups: int) -> tuple[formats.Fp8Bank, jax.Array | None]:
+        bank, first = (held.stack, held.layer * groups) if isinstance(held, Layered) else (held, None)
         assert isinstance(bank, formats.Fp8Bank)
-        flat = dataclasses.replace(bank, codes=bank.codes.reshape(-1, *bank.codes.shape[-2:]),
-                                   scales=bank.scales.reshape(-1, *bank.scales.shape[-2:]))
-        return fp8_bank_product(rows.x, rows.codes, flat, sizes, table=table, first=first,
-                                out_dtype=out_dtype)
+        return dataclasses.replace(bank, codes=bank.codes.reshape(-1, *bank.codes.shape[-2:]),
+                                   scales=bank.scales.reshape(-1, *bank.scales.shape[-2:])), first
 
-    shares = block_shares(kernel, axes, fp8_share_block(rounded.form, rounded.x.shape[-1]))
+    shares = block_shares(kernel, axes, SCALE_DEPTH)
     if shares is None:
-        return product(rounded, kernel, None if table is None else table.rows, group_sizes, compute)
+        bank, first = matrices(kernel, group_sizes.shape[0])
+        return fp8_bank_product(rounded.x, rounded.codes, bank, group_sizes, first=first, out_dtype=compute,
+                                table=None if table is None else table.rows)
     depth = shares.depth
 
     def shared(x, kernels, sizes, landed, bias) -> jax.Array:
         del landed, bias
         tokens, rows = (x.tokens, x.rows) if isinstance(x, Gathered) else (x, None)
-        out = product(RoundedRows(tokens, rounded.form, compute), kernels[0], rows, sizes,
-                      at_least_fp32(compute) if depth else compute)
+        (held,) = kernels
+        if shares.cut and isinstance(held, Layered):
+            # A share laid anew (`fp8_share`): its own layer's matrices alone.
+            held = held.stack.layer(held.layer)
+        bank, first = matrices(held, sizes.shape[0])
+        own, codes, bank = fp8_share(tokens, rounded.form, compute, bank, depth)
+        out = fp8_bank_product(own, codes, bank, sizes, table=rows, first=first,
+                               out_dtype=at_least_fp32(compute) if depth else compute)
         return summed_shares(out, depth, compute)
 
     x = rounded.x if table is None else table._replace(tokens=rounded.x)

@@ -580,6 +580,10 @@ class _LinearEnvelope(nn.Module):
         raise NotImplementedError
 
 
+PACKED_OWNER = "a checkpoint's packed codes (`packed_weights`)"
+"""What holds a packed Linear's product where the run's recipe would take it (`refuse_recipe`)."""
+
+
 class Dense(_LinearEnvelope, nn.Dense):
     """Flax's Dense, its bias added by `biased` (the module docstring). `kernel_axes` are its kernel's
     logical axes, `[inputs, features]`, which its module declares where it builds it, and its bias takes
@@ -665,6 +669,7 @@ class Dense(_LinearEnvelope, nn.Dense):
         bias added to the rounded product, as vLLM adds it."""
         from .coded_rows import fp8_linear_product, sums_of
 
+        refuse_recipe(PACKED_OWNER, *matrix.shape)
         rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16)
         sums = sums_of(self.dot_general, form, rows.dtype, self.precision)
         out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to)
@@ -694,6 +699,7 @@ class Dense(_LinearEnvelope, nn.Dense):
             raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
                              "are), and a quantization rule owns its product: load it without packed_weights")
         width = jnp.shape(inputs)[-1]
+        refuse_recipe(PACKED_OWNER, width, self.features)
         dtype = self.dtype if self.dtype is not None else jnp.result_type(inputs)
         # The rows counted, not inferred: a packed matrix of no depth takes inputs of no width.
         rows = jnp.reshape(inputs, (math.prod(jnp.shape(inputs)[:-1]), width))

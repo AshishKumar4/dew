@@ -24,6 +24,7 @@ from reference_error import assert_as_exact, assert_rows_near, with_gradients
 from safetensors.numpy import load_file, save_file
 from test_inkling2 import FIXTURES
 
+from dew._cache import INPUT_ROWS
 from dew._rime import composites
 from dew.interop import Pretrained, codecs
 from dew.interop.codecs import source_quantization
@@ -56,7 +57,7 @@ from dew.nn.moe import (
     expert_projection,
     inference_exchanges,
 )
-from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
+from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused, projection_role
 from dew.nn.precision import bf16_logits, fp32_result_dot_general
 from dew.nn.protocols import OutputTable
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
@@ -803,13 +804,12 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize('axes, depth, launched', [
-    (('embed', 'mlp'), 384, True), (('mlp', 'embed'), 512, True), (('mlp', 'embed'), 384, False)],
-    ids=['columns', 'inputs', 'cut'])
-def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, launched):
-    """A tensor axis splits a packed Linear's matrix: by its columns, or by its inputs into whole blocks, each
-    device launches over its share, as a run that names Rime's launch asks. Where a share would cut a block
-    XLA's product runs, the route saying why, and a run that names the launch is refused it."""
+@pytest.mark.parametrize('axes, depth', [
+    (('embed', 'mlp'), 384), (('mlp', 'embed'), 512), (('mlp', 'embed'), 384), (('mlp', 'embed'), 896)],
+    ids=['columns', 'inputs', 'cut', 'cut-deep'])
+def test_a_split_fp8_linear_launches_on_each_devices_share(axes, depth):
+    """A tensor axis splits a packed Linear's matrix by its columns or by its inputs, into whole blocks or
+    across one: each device launches over its share, as a run that names Rime's launch asks."""
     shape = jax.ShapeDtypeStruct
     bank = formats.Fp8Bank(shape((256, depth), jnp.float8_e4m3fn), shape((depth // 128, 256), jnp.float32))
     x = shape((8, depth), jnp.bfloat16)
@@ -821,12 +821,53 @@ def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, laun
     with (generation.assumed('sm90'), jax.sharding.use_abstract_mesh(mesh),
           nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes):
         jax.make_jaxpr(product)(x, bank)
-        with (generation.chosen(blockwise_fp8='rime'),
-              contextlib.nullcontext() if launched else pytest.raises(KernelRefused)):
+        with generation.chosen(blockwise_fp8='rime'):
             jax.make_jaxpr(product)(x, bank)
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
-    assert taken and {route.kernel for route in taken} == {'rime' if launched else 'xla'}, taken
-    assert launched or (taken[0].refusal is not None and taken[0].refusal.code == 'placement'), taken
+    assert len(taken) == 2 and {route.kernel for route in taken} == {'rime'}, taken
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_fp8_bank_split_by_its_experts_refuses_the_launch_a_run_names():
+    """An expert axis no exchange maps leaves no device the matrices of its rows: XLA's product runs, the
+    route saying why, and a run that names Rime's launch is refused it, its choice never replaced."""
+    shape = jax.ShapeDtypeStruct
+    bank = formats.Fp8Bank(shape((4, 256, 256), jnp.float8_e4m3fn), shape((4, 2, 256), jnp.float32))
+    x, sizes = shape((8, 256), jnp.bfloat16), shape((4,), jnp.int32)
+
+    def product(x, bank, sizes):
+        return fp8_experts_product(RoundedRows(x, 'fp8_128', x.dtype), None, bank, EXPERT_AXES['gate_proj'],
+                                   sizes)
+
+    mesh = generation.gpu_mesh(MeshSpec(expert=2).build(jax.devices()[:2]), 'sm90')
+    with (generation.assumed('sm90'), jax.sharding.use_abstract_mesh(mesh),
+          nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes):
+        jax.make_jaxpr(product)(x, bank, sizes)
+        with generation.chosen(blockwise_fp8='rime'), pytest.raises(KernelRefused):
+            jax.make_jaxpr(product)(x, bank, sizes)
+    split = next(route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8)
+    assert split.kernel == 'xla' and split.refusal is not None and split.refusal.code == 'placement', split
+
+
+@pytest.mark.parametrize('form', ['fp8_128', 'nvfp4'])
+def test_a_recipe_taking_a_packed_linear_is_refused(form):
+    """A run's low-precision recipe multiplies the Linears of its roles itself: one whose kernel is held as a
+    checkpoint's codes is refused under a recipe that takes it, never served past it, and runs under one that
+    leaves it."""
+    layer, x = Dense(256, use_bias=False, dtype=jnp.bfloat16), jnp.ones((128, 256), jnp.bfloat16)
+    kernel = np.random.default_rng(5).standard_normal((256, 256), np.float32)
+    bank = (_fp8_bank(np.random.default_rng(5), 256, 256) if form == 'fp8_128'
+            else formats.NvFp4.quantized(jnp.asarray(kernel)))
+
+    def under(*roles):
+        recipe = LowPrecision(recipe='nvfp4', roles=roles)
+        with (run_precision(Numerics(DTYPE_PRESETS['bf16-mixed'], low_precision=recipe)),
+              projection_role('mixer'), INPUT_ROWS(form) if form == 'fp8_128' else contextlib.nullcontext()):
+            return layer.apply({QUANTIZATION: {'kernel': bank}}, x)
+
+    under('mlp')
+    with pytest.raises(RecipeRefused):
+        under('mixer')
 
 
 @pytest.mark.mesh(devices=2)
