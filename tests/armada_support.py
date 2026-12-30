@@ -162,6 +162,13 @@ def cached_checkout(ci, root: Path, monkeypatch, cache_worker) -> Path:
     return root / ".verdict/verdict.json"
 
 
+def dealt(ci, monkeypatch) -> None:
+    """A plan's lookups dealt over processes, two rows being enough for two, as a train's are over a node's
+    CPUs: whatever quota the test's task has."""
+    monkeypatch.setattr(ci.planning, "EACH_AT_ONCE", 1)
+    monkeypatch.setattr(ci.digests.host().cgroups(), "usable_cpus", lambda **_: 4)
+
+
 def fetcher(root: Path, *, due: bool = False) -> Path:
     """A stand-in tools/fetched_fixtures.py under `root`: its fetch records that it ran, and with `due`
     refuses as the real one does a pin whose upload is due."""

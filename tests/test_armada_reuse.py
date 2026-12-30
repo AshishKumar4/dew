@@ -20,6 +20,7 @@ from armada_support import (
     armada_task,
     cached_cgroup_checkout,
     cached_checkout,
+    dealt,
     graded_exit,
     loaded,
     task_argv,
@@ -101,10 +102,12 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert impact["placement_deferred"] == [f"3.12:{cpu_file}"]
     # Rows enough for several processes, each forked with this one's names as they stand, say the same.
     said: list = []
-    for each_at_once in (ci.planning.EACH_AT_ONCE, 1):
-        monkeypatch.setattr(ci.planning, "EACH_AT_ONCE", each_at_once)
-        missed, changed, impact = {}, {}, {}
-        found = ci.reusable("3.12", both, common, missed, changed, impact=impact)
+    for processes in (False, True):
+        with monkeypatch.context() as asked:
+            if processes:
+                dealt(ci, asked)
+            missed, changed, impact = {}, {}, {}
+            found = ci.reusable("3.12", both, common, missed, changed, impact=impact)
         said.append((found, missed, changed, impact))
     assert said[0] == said[1] and said[1][0] == kept and said[1][1]
     held_cls, held_key = kept[(mem_file, "")].split(":", 1)

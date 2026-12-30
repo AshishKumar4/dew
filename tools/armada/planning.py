@@ -120,7 +120,8 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     `EACH_AT_ONCE` of them at once: a row's key is hashed in Python, a thread
     at a time however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy
     for 80 of its 115 s). Each is forked from this one as it stands, which runs no other thread then, and
-    sends back what its share came to. Rows enough for one process stay in this one."""
+    sends back what its share came to, in Python's own types: no import finds this module's, which `ci` loads
+    by its path. Rows enough for one process stay in this one."""
     host = ci.digests.host()
     count = int(min(host.cgroups().usable_cpus(root=host.cgroup_root()), most,
                     math.ceil(len(rows) / EACH_AT_ONCE)))
@@ -226,8 +227,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
     token, held = os.environ[ci.READ_TOKEN], ci.pinned_classes()
-    reading = ci.run_keys.Reading() if reading is None else reading
-    known = frozenset(reading.parts)
+    mine: Reading = ci.run_keys.Reading() if reading is None else reading
+    known = frozenset(mine.parts)
 
     def looked(some: list[tuple[str, str]]) -> tuple:
         """The rows of `some` kept, and each one's misses, changes and probes; what the kept records name in
@@ -240,8 +241,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
         def hit(each_row: tuple[str, str]) -> str | None:
             name, group = each_row
-            # An unplaced lookup proves the exact current-epoch green once on `reading`.
-            found = ci.green_record(python, name, group, common, token, held, reading, misses[each_row],
+            # An unplaced lookup proves the exact current-epoch green once on `mine`.
+            found = ci.green_record(python, name, group, common, token, held, mine, misses[each_row],
                                     changes[each_row], probes[each_row], placed=False)
             if found is None:
                 return None
@@ -253,7 +254,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
         with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
             kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
-        found = {path: part for path, part in reading.parts.items() if path not in known}
+        found = {path: part for path, part in mine.parts.items() if path not in known}
         return kept, misses, changes, probes, coverage.parts, coverage.rows, greens, found
 
     kept: dict[tuple[str, str], str] = {}
@@ -264,7 +265,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     for each_kept, each_misses, each_changes, each_probes, parts, observed, greens, read in _over_processes(
             looked, rows, looking(token)):
         kept.update(each_kept)
-        reading.parts.update(read)
+        mine.parts.update(read)
         if proved is not None:
             proved.update(greens)
         misses.update(each_misses)
@@ -318,7 +319,7 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
     def looked(value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
 
-    def stop(site: tuple[str, str]) -> Stop:
+    def stop(site: tuple[str, str]) -> tuple[int, dict[str, int]]:
         found = [ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) for each in held]
         rows = [record["row"] for record in found if record is not None and record["row"]["exitCode"] == 0]
         cells: dict[str, int] = {}
@@ -326,14 +327,14 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
             for cell, look in (row.get(ci.CELL_STOPS) or {}).items():
                 if looked(look):
                     cells[cell] = max(cells.get(cell, 0), look)
-        return Stop(max((row[ci.STOPPED] for row in rows if looked(row.get(ci.STOPPED))), default=0), cells)
+        return max((row[ci.STOPPED] for row in rows if looked(row.get(ci.STOPPED))), default=0), cells
 
     def stops(some: list[tuple[str, str]]) -> tuple:
         with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
             return tuple(zip(some, pool.map(stop, some), strict=True))
 
-    return {site: stopped for each in _over_processes(stops, list(sites), looking(token))
-            for site, stopped in each if stopped.look}
+    return {site: Stop(look, cells) for each in _over_processes(stops, list(sites), looking(token))
+            for site, (look, cells) in each if look}
 
 
 PLACEMENT = "awaiting the executing task's resource limits"

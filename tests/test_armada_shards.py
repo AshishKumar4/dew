@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
-from armada_support import TASK, cached, graded_exit, interpreter, loaded, task_argv, written
+from armada_support import TASK, cached, dealt, graded_exit, interpreter, loaded, task_argv, written
 from tool_support import load
 
 from dew.parity_stages import looks, staged_units
@@ -1326,6 +1326,9 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
     passed(cache_worker, ci.STOPPED, staged_units(16))
     again = planned(ci)
     assert waves(again, "test_on_par") == [False, True] and not any(waves(again, "test_halved"))
+    with monkeypatch.context() as asked:
+        dealt(ci, asked)
+        assert planned(ci) == again
     eager = pool(again, "test_halved", maps(again, "test_halved"), "again")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED), failure(eager)) == (
         1, None, staged_units(16), "GateFailure")
