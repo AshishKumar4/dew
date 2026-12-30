@@ -193,9 +193,9 @@ class RowsInterceptor:
 
 
 def _read_apart(layer: nn.Module) -> tuple[bool, str | None]:
-    """Whether a read past `layer`'s call (`column_product`) stands in for it, and the format its rows round to
-    there: its caller's scope's (`INPUT_ROWS`), or that of an interceptor that tells it (`RowsInterceptor`).
-    Any other interceptor's call is its own (`intercepting`)."""
+    """Whether a read past `layer`'s call (`column_product`) stands in for it, and the format its rows round
+    to there: its caller's scope's (`INPUT_ROWS`), or that of an interceptor that tells it
+    (`RowsInterceptor`). Any other interceptor's call is its own (`intercepting`)."""
     from flax.linen import module as flax_module
 
     from dew.nn import inspection

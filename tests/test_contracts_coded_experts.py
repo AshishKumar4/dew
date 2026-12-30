@@ -20,7 +20,7 @@ from contract_support import normal_drawn
 from flax import linen as nn
 from interop_support import token_draw
 from model_support import attending, encoded_form, float64_twin
-from reference_error import assert_as_exact, assert_rows_near, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, equations, with_gradients
 from safetensors.numpy import load_file, save_file
 from test_inkling2 import FIXTURES
 
@@ -884,7 +884,8 @@ def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
             return layer(x)[..., :64] if read is None else read
 
     x = jnp.asarray(np.random.default_rng(3).standard_normal((128, 256)), jnp.bfloat16)
-    variables = {QUANTIZATION: {'packed': {**({} if scoped else record.declared()['packed']), 'kernel': bank}},
+    marks = {} if scoped else record.declared()['packed']
+    variables = {QUANTIZATION: {'packed': {**marks, 'kernel': bank}},
                  'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
 
     def run(x, whole, *roles):
