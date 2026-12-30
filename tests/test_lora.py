@@ -1839,7 +1839,7 @@ def test_adapted_gated_experts_sm103_preserves_fusion_and_combine():
         return jax.tree.map(lambda a: s(a.shape, a.dtype), tree)
 
     tok_shape = s((batch, seq), jnp.int32)
-    with generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default"):
+    with generation.chosen(grouped_matmul="rime", attention="rime"), jax.default_matmul_precision("default"):
         # 1. Down-only adapter keeps fused gate+up SwiGLU paired call + Combined.
         down_ad = LoRA(rank=rank, modules=("experts.down_proj",), expert_groups=4).apply(
             model, variables, key=1)

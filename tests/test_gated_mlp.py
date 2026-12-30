@@ -66,7 +66,9 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
     def loss(params, x):
         return jnp.asarray(model.apply(params, x, train=True, method=model.hidden_states), jnp.float32).sum()
 
-    with generation.chosen(layer_scan="scanned"), jax.default_matmul_precision("tensorfloat32"):
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with (generation.chosen(layer_scan="scanned", attention="rime"),
+          jax.default_matmul_precision("tensorfloat32")):
         params = jax.eval_shape(model.init, jax.random.key(0), ids)
         lowered = lowered_for(jax.value_and_grad(loss), (params, ids), "sm103")
     products = kernel_launches(lowered)
@@ -105,7 +107,8 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
         y, pull = jax.vjp(lambda p, rows: block.apply(p, rows, train=True), params, x)
         return y, pull(dy)
 
-    with jax.default_matmul_precision("tensorfloat32"):
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with jax.default_matmul_precision("tensorfloat32"), generation.chosen(attention="rime"):
         lowered = lowered_for(train, (params, x, x), "sm103")
         compiled = lowered.compile()
     # The ordinary norms read each input once. For a wide masked row that
@@ -123,7 +126,8 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
     if depth == 2048 and not bias:
         import gemm_matrix
 
-        gemm_matrix.assert_compiled_stored_squares_feed_reduction("sm100", "float16")
+        with generation.chosen(attention="rime"):
+            gemm_matrix.assert_compiled_stored_squares_feed_reduction("sm100", "float16")
 
     # A custom projection owns its call even when the following norm can
     # consume statistics. Its implementation need not expose Dense fields.

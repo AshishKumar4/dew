@@ -654,8 +654,9 @@ def _whole_product_kernels() -> set[str]:
 @pytest.mark.parametrize("target", ["sm100", "sm90"])
 def test_an_int8_attention_blocks_auto_attention_is_its_rules_on_each_gpu(target):
     """A causal bf16 attention block of 32 query heads over 8, 64 wide, over 1024 tokens (16 rows on a B200,
-    4 on an H100, shapes a retired receipt once sent to cuDNN and FlashAttention-3), its attention 'auto',
-    traced for each: plain, its attention runs Rime's launch; under Qwix's int8 rule (`Quantization`), which
+    4 on an H100), its attention 'auto', traced for each: plain, its attention runs the reference Rime's
+    launch is measured behind there (`attention_kernels.MEASURED_REFERENCES`: cuDNN on a B200,
+    FlashAttention-3 on an H100); under Qwix's int8 rule (`Quantization`), which
     owns its products (`attention_quantized.owner`), no kernel forming its products past the rule (the
     complexity audit's A1: cuDNN returned 0.5 where the rule's products give about 0.4961)."""
     pytest.importorskip("qwix")
@@ -681,7 +682,7 @@ def test_an_int8_attention_blocks_auto_attention_is_its_rules_on_each_gpu(target
             return {refused.kernel}
         return {route.kernel for route in routes if route.choice is Choice.ATTENTION}
 
-    assert kernels(CausalSelfAttention(ctx=context)) == {"rime"}
+    assert kernels(CausalSelfAttention(ctx=context)) == {{"sm100": "cudnn", "sm90": "flash"}[target]}
     owned = kernels(Quantization(dtype="int8").apply(CausalSelfAttention(ctx=context)))
     assert owned and not owned & _whole_product_kernels(), owned
 
