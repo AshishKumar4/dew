@@ -379,7 +379,8 @@ def mode_pending_local(args) -> dict:
     # A second handle's local tier on this rank, over a directory of its own, saving the same step: the
     # namespace its signals go by.
     contracted, namespaces[:] = list(namespaces), []
-    other = Checkpoints(f"{args.local_dir}-other/run", local_directory=f"{args.local_dir}-other", local_every=1)
+    other = Checkpoints(f"{args.local_dir}-other/run", local_directory=f"{args.local_dir}-other",
+                        local_every=1)
     beside = other._open_local()
     contracting.start()
     try:
