@@ -20,9 +20,9 @@ from contract_support import normal_drawn
 from flax import linen as nn
 from interop_support import token_draw
 from model_support import attending, encoded_form, float64_twin
-from reference_error import assert_as_exact, assert_rows_near, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, equations, with_gradients
 from safetensors.numpy import load_file, save_file
-from test_inkling2 import FIXTURES
+from test_inkling2 import FIXTURES, SHAPE, decoded
 
 from dew._rime import composites
 from dew.interop import Pretrained, codecs
@@ -372,12 +372,33 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     devices = 2 if routed_by == 'exchange' else 1
     mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
     with (jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(),
-          nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes,
+          nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
-        jax.make_jaxpr(dew)(*draw(0))
-        assert any(route.kernel == 'rime' and route.choice == generation.Choice.GROUPED_MATMUL
-                   for route in routes) == (held == 'launched')
+        assert _rows_coded(jax.make_jaxpr(dew)(*draw(0))) == (2 if held == 'launched' else 0)
         assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}, {routed_by}', seeds=16)
+
+
+def _rows_coded(graph) -> int:
+    """The launches of a traced program that code rows: an expert layer's tokens, and its hidden rows."""
+    return sum(each.primitive.name == 'composite' and each.params['name'] == 'rime.block_quantize'
+               for each in equations(graph))
+
+
+def test_every_expert_layer_of_a_served_release_launches_over_its_rows_codes():
+    """Inkling 2's release as a packed load holds it, its NVFP4 layers and its last MXFP8 ones, decoding as a
+    server traces it: on a Blackwell each layer of its prefill and of its step codes its tokens and its hidden
+    rows in a launch each. One its launches do not take computes the same over its rows' values, which no
+    comparison of numbers tells."""
+    loaded = Pretrained.load(FIXTURES / 'inkling2-tiny-nvfp4', dtype='bfloat16', packed_weights=True)
+    banks = [bank for bank in jax.tree.leaves(loaded.variables[QUANTIZATION],
+                                              is_leaf=lambda leaf: isinstance(leaf, formats.PACKED_BANKS))
+             if isinstance(bank, formats.PACKED_BANKS)]
+    assert {type(bank) for bank in banks} == {formats.NvFp4, formats.MxFp8Bank}
+    with generation.assumed('sm103'), inference_exchanges():
+        graph = jax.make_jaxpr(lambda ids: decoded(loaded.model, loaded.variables, ids))(
+            jnp.zeros(SHAPE, jnp.int32))
+    # Three banks a layer, or a stack of layers one loop runs, in two programs: the prefill and the step.
+    assert _rows_coded(graph) == 2 * 2 * len(banks) // 3
 
 
 def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
