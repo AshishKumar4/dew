@@ -643,7 +643,7 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
 def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows):
     """A biased bf16 Linear over an FP8 release's own codes, a decode's odd count of rows, and its input's
     gradient, on par with each block's fp32 sum of the codes' products times its row's scale and its
-    column's, rounded before the bias (check 1). A layer whose product leaves its sums in fp32 leaves these."""
+    column's, rounded before the bias (check 1). A layer whose product keeps fp32 sums keeps these."""
     record = InputQuantization(sites=(('plain', 'fp8_rows'),), rows='fp8_128')
 
     class Plain(nn.Module):
