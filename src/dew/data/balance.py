@@ -269,6 +269,9 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
     An earlier `reading` carries them as it did (`_carried`), a join's layouts by their names, in the columns
     its packs made as it took them to (`_made`) where `made`, else as they make them (`Pack.columns`)."""
     stages = _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
+    # The columns a pack makes, a stage's or a packed source's: as the reading took them to (`_made`) where
+    # `made`, else as packs make them.
+    inventory = reading if made else WorkBalance.CARRIED
 
     def carried(fields: Sequence[str], columns: Sequence[str], past: Sequence[Written],
                 layouts: Mapping[str, Layout | None] | None = None) -> _Arrived:
@@ -280,7 +283,7 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
         return _Arrived(laid=True)
     if packs := [(at, stage) for at, stage in enumerate(stages) if isinstance(stage, Pack)]:
         at, pack = packs[-1]
-        return carried(pack.fields, _made(pack, reading if made else WorkBalance.CARRIED), stages[at + 1:])
+        return carried(pack.fields, _made(pack, inventory), stages[at + 1:])
     if nested := children(pipeline):
         arrived = [_arriving(child, carry=carry, reading=reading, made=made) for child in nested]
         if all(each.laid for each in arrived):
@@ -304,7 +307,7 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
         return carried(fields, columns, stages, _agreed(fields, arrived))
     if isinstance(pipeline.source, PackedLayout):
         pack = pipeline.source.packed_layout()[0]
-        return carried(pack.fields, _made(pack, reading), stages)
+        return carried(pack.fields, _made(pack, inventory), stages)
     # Columns no one states are not guessed at: the default field, by its own name, its layout unknown, past
     # the column steps that project it; an earlier reading took it by that name as it was made.
     if (columns := _source_columns(pipeline.source)) is None:

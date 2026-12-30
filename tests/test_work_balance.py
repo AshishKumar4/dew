@@ -27,7 +27,7 @@ from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, concat
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
-from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
+from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Pack, Phases, Pipeline, Rejected
 from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
@@ -1021,6 +1021,36 @@ class Unpickled(pygrain.MapTransform):
 
     def map(self, element: bytes) -> dict:
         return pickle.loads(element)
+
+
+def test_a_packed_source_whose_earlier_fields_were_removed_resumes_on_the_field_left():
+    """A source packing three token fields (`PackedSource`), `text`, `ids` and `labels`, the first's column and
+    layout and the second's column removed, `labels` alone reaching its balanced batch: a position its read
+    saves names no rule of the fields, its reading the one a position naming none reads, and a read restored
+    to it reads on alike (row 21470's review: a packed source's resume read the columns an earlier Dew took a
+    pack to make, and the second field's segment ids, which no window held)."""
+    from saved_share_reads import whole
+
+    from dew.data.packing import PackedSource
+
+    lengths = [2 + index % 6 for index in range(12)]
+
+    def tokens(first: int) -> list[np.ndarray]:
+        return [np.full(length, first + index, np.int32) for index, length in enumerate(lengths)]
+
+    held = Memory({"text": tokens(200), "ids": tokens(400), "labels": tokens(600), "length": lengths},
+                  identity="three_fields")
+    packed = Pipeline(PackedSource.planned(held, Pack(16, fields=("text", "ids", "labels"))))
+    balanced = packed.remove_columns("text", "text_segment_ids", "text_positions", "ids").batch(
+        4, balance=WorkBalance(steps=2))
+    train = opened(balanced)
+    with contextlib.closing(train(ONE)) as stream:
+        read = [whole(batch) for batch in itertools.islice(stream, 6)]
+    state = saved_at(train, 2)
+    rules = json.loads(state).get("dew_data_plan", {}).get("rules") or {}
+    assert "balance_fields" not in rules, rules
+    with positioned(train, state=state) as stream:
+        assert [whole(batch) for batch in itertools.islice(stream, 4)] == read[2:]
 
 
 @pytest.mark.parametrize("held", ["missing", "bytes"])
