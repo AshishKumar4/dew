@@ -1970,13 +1970,11 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
         return fused(*arms.arrays, *arms.operands)
     walk = on('rime', fill)
 
-    def walked(*arrays):
-        # Rime's meaning (`BLOCKWISE`'s), no launch planned: the walk the tangent is XLA's of either way.
+    def walked(*arrays):  # Rime's meaning walked a block of keys at a time (`BLOCKWISE`'s), no launch.
         with composites.meaning():
             return walk(*arrays)
 
-    # Its own custom VJP its reverse mode, as measured; its forward mode Rime's walk, whose memory is a
-    # flash attention's, at every call: an ordinary `jax.jvp` met a custom VJP's refusal.
+    # Its custom VJP its reverse mode, as measured; Rime's walk its forward mode (an ordinary jvp's).
     return forward_differentiable(fused, walked, *arms.arrays, *arms.operands, own_reverse=True,
                                   parameters=arms.parameters)
 
@@ -2094,9 +2092,7 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     kernel's (a split route's FlashAttention or cuDNN forward beside Rime's training, `primal_alone`). The
     arrays at `parameters` are the call's parameters (a bias, the sinks), whose gradients reverse mode
     forms with the others' cotangents (`derivatives.with_tangents_formed_at`). With `own_reverse`, `value`'s
-    own first-order reverse (a reverse-only kernel's custom VJP, which its forward's `jax.vjp` saves) is the
-    call's, and `tangent`'s its forward mode and every order past the first (a stated reverse,
-    `derivatives.Realization.pulled`)."""
+    own custom VJP is its first-order reverse, `tangent`'s every other derivative (`Realization.pulled`)."""
     def meaning(*arrays):
         with contextlib.nullcontext() if precision is None else _facts.at_matmul_precision(precision):
             return tangent(*arrays)
@@ -2106,21 +2102,14 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     def formed(*tangents):
         return with_tangents_formed_at(tuple(tangents), parameters)
 
-    def forward(*arrays):
-        return jax.vjp(value, *arrays)
-
     def pulled(pullback, arrays, cotangent, live):
-        del arrays
         whole = jax.tree.leaves(pullback(cotangent))
         return tuple(whole[index] for index in live)
 
-    if own_reverse:
-        realization = Realization(value, kind=KernelGlue(), forward=forward, pulled=pulled, nested=False)
-    else:
-        realization = Realization(value, kind=KernelGlue(), schedule=formed,
-                                  differentiated_meaning=primal_alone)
+    stated = ({"forward": lambda *arrays: jax.vjp(value, *arrays), "pulled": pulled, "nested": False}
+              if own_reverse else {"schedule": formed, "differentiated_meaning": primal_alone})
     attend = bind(Statement("test_a_fused_attention_call_in_forward_mode_holds_every_order", meaning=meaning),
-                  realization)
+                  Realization(value, kind=KernelGlue(), **stated))
     return attend(*arrays)
 
 
