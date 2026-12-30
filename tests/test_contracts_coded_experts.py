@@ -469,14 +469,14 @@ SIZES = pytest.mark.parametrize('width, inner', [(256, 256), (300, 200)], ids=['
 
 
 @SIZES
-@pytest.mark.parametrize('devices', [1, 2])
-def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inner, devices):
+@pytest.mark.parametrize('form, devices', [('fp8_128', 1), ('fp8_128', 2), ('fp8', 2)])
+def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inner, form, devices):
     """An expert layer whose banks are an FP8 release's own codes under its fp32 scales, and its input's
     gradient, on par with vLLM's arithmetic (check 1): each block's fp32 sum of the codes' products times its
     row's scale and its column's, one expert no token chose, an odd count of tokens; its banks whole, or
-    split over a tensor axis, whose shares end on a block or within one."""
+    split over a tensor axis, whose shares end on a block or within one, or within a row of one scale."""
     experts, tokens, chosen = 6, 47, 2
-    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format='fp8_128',
+    layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       dtype=jnp.bfloat16)
     choice = np.random.default_rng(5)
     indices = jnp.asarray(np.stack([choice.permutation(experts - 1)[:chosen] for _ in range(tokens)]),
@@ -503,13 +503,13 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
         return layer.apply({QUANTIZATION: held}, x, routed, indices)
 
     def stated(banks, x):
-        return _experts('fp8_128', x, routed, indices, *(_values(banks[name], x.dtype) for name in names))
+        return _experts(form, x, routed, indices, *(_values(banks[name], x.dtype) for name in names))
 
     mesh = MeshSpec(tensor=devices).build(jax.devices()[:devices])
     with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
             DEFAULT_RULES):
         run = jax.jit(pulled(dew))
-        assert_as_exact(run, jax.jit(pulled(stated)), draw, f'FP8 banks of {width} and {inner}, {devices}',
+        assert_as_exact(run, jax.jit(pulled(stated)), draw, f'{form} rows, banks of {width} and {inner}, {devices}',
                         seeds=16)
 
 

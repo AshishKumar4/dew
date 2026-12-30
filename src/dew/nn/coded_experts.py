@@ -20,6 +20,7 @@ from dew.nn.coded_rows import RoundedRows, fp8_bank_product
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import bank_shares, on_shares, summed_shares
+from dew.nn.fake_quant import fp8_row_blocks
 from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels import formats
 from dew.nn.kernels.combined import Combined
@@ -54,9 +55,10 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
 def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
                  axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
-    matrix on. Where mesh axes split the bank into shares of whole steps of 128 inputs, each device codes and
-    multiplies its share of the rows, a step's scale its own channels' alone, and the shares' fp32 sums are
-    added before their one rounding; any other split leaves the product to XLA's (`fp8_bank_product`)."""
+    matrix on. Where mesh axes split the bank into shares of whole steps of 128 inputs and whole blocks of the
+    rows' own format, each device codes and multiplies its share of the rows, a block's scale its own
+    channels' alone, and the shares' fp32 sums are added before their one rounding; any other split leaves
+    the product to XLA's (`fp8_bank_product`)."""
     compute = rounded.x.dtype
 
     def product(rows: RoundedRows, held, table, sizes, wide: bool) -> jax.Array:
@@ -69,8 +71,10 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKe
     shares = bank_shares(kernel, axes)
     if shares is not None:
         mesh = jax.sharding.get_abstract_mesh().shape
-        whole = math.prod(mesh[axis] for axis in shares.depth) * SCALE_DEPTH
-        shares = shares if not shares.depth or rounded.x.shape[-1] % whole == 0 else None
+        channels = rounded.x.shape[-1]
+        block, _ = fp8_row_blocks(rounded.form, channels)
+        whole = math.prod(mesh[axis] for axis in shares.depth) * math.lcm(SCALE_DEPTH, block)
+        shares = shares if not shares.depth or channels % whole == 0 else None
     if shares is None:
         return product(rounded, kernel, None if table is None else table.rows, group_sizes, wide=False)
     depth = shares.depth
