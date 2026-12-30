@@ -992,6 +992,8 @@ class CausalTransformer(LinearProducts):
                 kind=kinds[layer_type],
                 routed=index in sparse,
                 hash_routed=index in hashed,
+                expert_inputs=(None if self.mixture is None or index not in sparse
+                               else self.mixture.inputs_at(index)),
                 width=(2 * widths[index] if self.use_double_wide_mlp and index in sharing
                        else widths[index]),
                 sparsity=0.0 if sparsity is None else sparsity[index],
@@ -1070,7 +1072,9 @@ class CausalTransformer(LinearProducts):
         ple = self.per_layer_input_dim
         spec = specs[index]
         # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
-        passed = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
+        passed: dict[str, int | str] = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
+        if spec.expert_inputs is not None:
+            passed["expert_inputs"] = spec.expert_inputs
         return DecoderBlock(
             mixer=(spec.kind.mixer or mixer_spec).build(self.spec_context(spec, index)),
             feedforward=(
@@ -1106,7 +1110,7 @@ class CausalTransformer(LinearProducts):
             wiring=wiring,
             per_layer_input_dim=ple or 0,
             gate_activation=self.mlp,
-            parallel=parallel if spec.routed else None,
+            parallel=None if parallel is None or not spec.routed else functools.partial(parallel, **passed),
             altup=self.altup,
             laurel_rank=self.laurel_rank,
             hyper_connections=None if spec.streams is None else self.hyper_connections,
@@ -2054,6 +2058,23 @@ class CausalTransformer(LinearProducts):
     def with_kv_cache(self, layout: KVCache) -> Self:
         """The same decoder over the cache layout `layout` (`Layered`)."""
         return self.clone(kv_cache=layout)
+
+    @property
+    def expert_inputs(self) -> str | tuple[str | None, ...] | None:
+        """The format its experts round their input rows to (`Mixture.expert_inputs`), None without any."""
+        return None if self.mixture is None else self.mixture.expert_inputs
+
+    @nn.nowrap
+    def with_expert_inputs(self, forms: Mapping[int, str]) -> Self:
+        """The same decoder, the routed layers `forms` names rounding their experts' input rows to its format
+        each and every other's as they are (`Mixture.expert_inputs`, `RoundsExperts`)."""
+        if self.mixture is None:
+            if not forms:
+                return self
+            raise ValueError(f"layers {sorted(forms)} round their experts' inputs, and this decoder has none")
+        each = {forms.get(index) for index in self.sparse_layers} or {None}
+        stated = each.pop() if len(each) == 1 else tuple(map(forms.get, range(self.num_layers)))
+        return self.clone(mixture=dataclasses.replace(self.mixture, expert_inputs=stated))
 
     @nn.nowrap
     def with_cache_capacity(self, capacity: int) -> Self:

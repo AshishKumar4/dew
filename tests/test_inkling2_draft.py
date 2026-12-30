@@ -21,7 +21,7 @@ from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, g
 
 from dew.interop import Pretrained
 from dew.layout import coordinates as laid_out
-from dew.nn.block_draft import ContextStore
+from dew.nn.block_draft import Context, ContextStore
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import KernelRefused
@@ -369,6 +369,19 @@ class Beside(nn.Module):
         return context.attended(query, *own, None).astype(query.dtype)
 
 
+def _one_softmax(query, keys, values, own_keys, own_values, *, seen, rounded: bool):
+    """A block's queries over the context's keys `seen` `[B, M]` marks and every one of its own, one softmax
+    over both in at least fp32, its weights `rounded` to the queries' dtype as jax.nn rounds them."""
+    wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(query.dtype, jnp.float32))
+    held, read = (jnp.repeat(jnp.concatenate([wide(each) for each in pair], axis=1), 2, axis=2)
+                  for pair in ((keys, own_keys), (values, own_values)))
+    logits = jnp.einsum('bthd,bshd->bhts', wide(query), held) / np.sqrt(query.shape[-1])
+    sees = np.concatenate([seen, np.ones(own_keys.shape[:2], bool)], axis=1)[:, None, None]
+    weights = jax.nn.softmax(jnp.where(sees, logits, -jnp.inf), axis=-1)
+    weights = weights.astype(query.dtype) if rounded else weights
+    return jnp.einsum('bhts,bshd->bthd', weights, read).astype(query.dtype)
+
+
 @pytest.mark.parametrize('arm', ['gathered', 'launched', 'joined'])
 @pytest.mark.parametrize('window', [None, 16], ids=['global', 'local'])
 @pytest.mark.parametrize('page_size', [None, 16], ids=['dense', 'paged'])
@@ -397,17 +410,7 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
         with within():
             return step({'cache': cache}, *operands)[0]
 
-    def formula(query, keys, values, own_keys, own_values):
-        wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(query.dtype, jnp.float32))
-        held, read = (jnp.repeat(jnp.concatenate([wide(each) for each in pair], axis=1), 2, axis=2)
-                      for pair in ((keys, own_keys), (values, own_values)))
-        logits = jnp.einsum('bthd,bshd->bhts', wide(query), held) / np.sqrt(width)
-        sees = np.concatenate([seen, np.ones((CONTEXT[0], block), bool)], axis=1)[:, None, None]
-        weights = jax.nn.softmax(jnp.where(sees, logits, -jnp.inf), axis=-1)
-        if arm == 'joined':
-            weights = weights.astype(query.dtype)
-        return jnp.einsum('bhts,bshd->bthd', weights, read).astype(query.dtype)
-
+    formula = functools.partial(_one_softmax, seen=seen, rounded=arm == 'joined')
     assert_as_exact(attended, formula, draw, f'a block beside its context, {page_size}, {window}, {arm}',
                     seeds=16)
     cache = nn.unbox(beside.init(jax.random.key(0), *draw(0), valid=valid))['cache']
@@ -422,6 +425,35 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
         assert any(launch.get('initial') == 'carried_values' for launch in launches), launches
 
 
+@pytest.mark.parametrize('holes', [True, False])
+def test_a_named_kernel_reads_a_given_context_and_the_block_as_one_softmax(holes):
+    """A block's bf16 queries over an uncached context and the block's own keys, where the run names jax.nn's
+    attention, on par with jax.nn's own call over the two as they lie, from the one softmax over both in
+    float64 (check 1): under the mask they mean, where a row sees every other key of the context, its last
+    few, a run cut short with gaps, or none; and, where nothing marks the keys, under no mask, as the read
+    itself then states none."""
+    slots = np.arange(40)
+    seen = np.stack([slots % 2 == 0, slots >= 31, (slots % 7 > 0) & (slots < 30), slots < 0])
+    draw = normal_drawn(0x3C80, (4, 8, 4, 64), *((4, 40, 2, 64),) * 2, *((4, 8, 2, 64),) * 2,
+                        dtype=jnp.bfloat16)
+
+    def attended(query, keys, values, *own):
+        context = Context(keys, values, jnp.asarray(seen) if holes else None, jnp.zeros(4, jnp.int32))
+        with generation.chosen(attention='xla'):
+            return context.attended(query, *own, None).astype(query.dtype)
+
+    marked = seen if holes else np.ones_like(seen)
+
+    def jaxs(query, keys, values, own_keys, own_values):
+        held, read = (jnp.repeat(jnp.concatenate(pair, axis=1), 2, axis=2)
+                      for pair in ((keys, own_keys), (values, own_values)))
+        sees = np.concatenate([marked, np.ones(own_keys.shape[:2], bool)], axis=1)[:, None, None]
+        return jax.nn.dot_product_attention(query, held, read, mask=jnp.asarray(sees) if holes else None)
+
+    assert_as_exact(attended, jaxs, draw, f'a block beside a given context, holes {holes}', seeds=16,
+                    truth_fn=functools.partial(_one_softmax, seen=marked, rounded=False))
+
+
 @pytest.mark.parametrize('target, named, dtype, preferred, kernel', [
     ('sm103', None, 'bfloat16', 'rime', 'rime'), ('sm103', None, 'float32', 'rime', 'reference'),
     ('sm103', 'xla', 'bfloat16', 'xla', 'xla'), (None, None, 'float32', 'reference', 'reference'),
@@ -431,7 +463,12 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
     """The kernel a run names for its attention reads a block's cached context too, and the read says which
     ran and why another did: Rime's launch where a GPU takes the list, else the block's own read; a named one
     over the context and the block joined, by the attention's own rules, which hand jax.nn's long fp32 sums
-    on a CPU to the reference and refuse a kernel the target has not."""
+    on a CPU to the reference and refuse a kernel the target has not. A row's real keys are one run, which a
+    named kernel is told by how many they are: no mask over them is formed, which cuDNN would read as a dense
+    bias of every query's every key (row 21330). On a GPU a block's few queries over a length are a decode
+    step's, whose selector answers for a named kernel."""
+    from reference_error import equations
+
     valid = np.arange(CONTEXT[1])[None] < np.array([0, 3, 40, CONTEXT[1]])[:, None]
     operands = normal_drawn(0x3C7F, (CONTEXT[0], 8, 4, 64), *((*CONTEXT, 2, 64),) * 2,
                             *((CONTEXT[0], 8, 2, 64),) * 2, dtype=jnp.dtype(dtype))(0)
@@ -442,16 +479,23 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
         named_here = {} if name is None else {'attention': name}
         with contextlib.nullcontext() if target is None else generation.assumed(target), (
                 generation.chosen(**named_here)), generation.routes() as routes:
-            jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
+            program = jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
                 {'cache': cache}, *operands)
-        return [each for each in routes if each.choice == generation.Choice.ATTENTION]
+        attention, decode = ([each for each in routes if each.choice == choice] for choice in (
+            generation.Choice.ATTENTION, generation.Choice.DECODE))
+        return attention or decode, program
 
-    [route] = read(named)
-    assert (route.preferred, route.kernel, route.forced) == (preferred, kernel, named)
+    [route], _ = read(named)
+    assert (route.preferred, route.kernel) == (preferred, kernel)
+    assert route.forced == (named if route.choice == generation.Choice.ATTENTION else None)
     assert (route.refusal is not None) == (kernel != preferred)
     if target is None:
         with pytest.raises(KernelRefused):
             read('cudnn')
+        formed = [made.aval for each in equations(
+            read('rime')[1], prune=lambda each: each.primitive.name == 'composite') for made in each.outvars]
+        masks = [each for each in formed if each.dtype == bool and each.shape[-1:] == (KEPT + 8,)]
+        assert not masks, masks
 
 
 @attending('reference')

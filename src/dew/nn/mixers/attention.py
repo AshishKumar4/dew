@@ -2230,13 +2230,13 @@ class CausalSelfAttention(nn.Module):
         a mixed call's pieces (`PieceTiles`), a relative bias scoring its logits over `band_width` columns."""
         named = chosen_attention()
         # A kernel the run names besides Rime's runs the call's own route, which validates it.
-        if named not in ('auto', 'rime') or not store.attends_rows(
+        if named not in ('auto', 'rime') or store.list_refusal(
                 query, self.ctx.attn_logit_softcap, sinks, groups=groups, band_width=band_width,
-                window=self.ctx.sliding_window):
+                window=self.ctx.sliding_window) is not None:
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
-        # The work list's launches its store plans (`attends_rows`): the case asks whether its attention is
+        # The work list's launches its store plans (`list_refusal`): the case asks whether its attention is
         # Rime's, of the call it is, each query reading its row's keys up to its own slot (spans a kernel of
         # dense rows refuses, FlashAttention-2 where it is a GPU's dense default among them).
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,

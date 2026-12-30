@@ -449,7 +449,7 @@ def test_scaled_native_gradients_preserve_update_and_restart(tmp_path, parameter
 
 @pytest.mark.parametrize("seq_aux", [False, True])
 def test_router_reductions_preserve_float64_scores(seq_aux):
-    from dew.nn.moe import global_router_loss, sequence_router_losses
+    from dew.nn.router_losses import global_router_loss, sequence_router_losses
     from dew.objectives.routing import router_moments
 
     def balance_loss(scores, indices):

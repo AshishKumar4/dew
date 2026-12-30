@@ -11,8 +11,8 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Iterable, Iterator
-from typing import NamedTuple
+from collections.abc import Callable, Iterable, Iterator
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -344,13 +344,40 @@ class Gathered(NamedTuple):
     summed into their tokens in its own call (a combined dispatch's). `by_token`, `[tokens, top_k]`, each
     token's rows (the gather's inverse), where the dispatch states it: the rows' cotangent read at them and
     summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
-    routes' rows into it (row 16705)."""
+    routes' rows into it (row 16705). `weights` are the rows' routing weights where the projection takes them
+    into its hidden rows (`WeighsHidden`)."""
 
     tokens: jax.Array
     rows: jax.Array
     slots: jax.Array | Combined | None
     scales: jax.Array | None = None
     by_token: jax.Array | None = None
+    weights: jax.Array | None = None
+
+
+@runtime_checkable
+class WeighsHidden[Parameters](Protocol):
+    """An expert projection that multiplies each row's routing weight (`Gathered.weights`) into its hidden
+    row, where `weighs_hidden`: one that rounds the hidden rows after, at scales no weight passes through."""
+
+    @property
+    def weighs_hidden(self) -> bool: ...
+
+    def __call__(self, tokens: jax.Array | Gathered, sizes: jax.Array, expert_ids: jax.Array,
+                 parameters: Parameters) -> tuple[jax.Array, tuple[jax.Array, ...]]: ...
+
+
+def weighs_hidden(project: Callable) -> bool:
+    """Whether `project` takes its rows' routing weights into its hidden rows (`WeighsHidden`)."""
+    return isinstance(project, WeighsHidden) and project.weighs_hidden
+
+
+def weighed_by(project: Callable, weights: jax.Array) -> tuple[jax.Array | None, jax.Array]:
+    """The routing `weights` a dispatch hands `project` with its rows, None where it takes none, and those its
+    combine sums the projected rows by: ones where the projection weighed them (`WeighsHidden`)."""
+    if weighs_hidden(project):
+        return weights, jnp.ones_like(weights)
+    return None, weights
 
 
 def gathered(x: jax.Array | Gathered) -> jax.Array:
@@ -378,7 +405,8 @@ def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: j
     if not isinstance(x, Gathered):
         return Gathered(x, order, slots, by_token=placed[:, None])
     return Gathered(x.tokens, x.rows[order], slots, None if x.scales is None else x.scales[order],
-                    None if x.by_token is None else placed[x.by_token])
+                    None if x.by_token is None else placed[x.by_token],
+                    None if x.weights is None else x.weights[order])
 
 
 def expert_axes(experts: int, mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None

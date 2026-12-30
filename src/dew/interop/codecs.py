@@ -23,7 +23,8 @@ parts for `Pretrained.save`:
   `<m>.weight_scale`.
 - AutoAWQ's gemm packing (`quant_method: awq`) and GPTQ (`quant_method:
   gptq`): int32-packed codes with fp16 scales and packed zeros per group,
-  which save back against the source's own scales and zeros.
+  which save back against the source's own scales and zeros
+  (`dew.interop.integer_codecs`).
 - compressed-tensors' other formats (`COMPRESSED_TENSORS_FORMATS`): integer
   and FP8 codes under the one weights scheme a config declares, and
   `nvfp4-pack-quantized`, E2M1 codes in groups of 16 whose dynamic local
@@ -32,6 +33,10 @@ parts for `Pretrained.save`:
   layer, or the MIXED_PRECISION table that gives each layer its own, each
   NVFP4 with its stored input multipliers, W4A16_NVFP4 or FP8
   (`MODELOPT_ALGOS`).
+
+An fp8 or compressed-tensors config may declare its inputs FP8 too, at scales
+formed as the model runs, which the loaded model computes
+(`SourceQuantization.input_rows`).
 
 MLX's affine groups, which declare no `quant_method`, are refused by their
 shape, and any other `quant_method` by its name.
@@ -85,6 +90,7 @@ from dew.nn.fake_quant import (
     block_sides,
     e8m0_on_host,
     fp8_blocks_on_host,
+    fp8_row_format,
     mxfp8_on_host,
 )
 
@@ -472,6 +478,10 @@ class SourceQuantization:
     input_format: Literal['compressed-tensors', 'modelopt'] = 'compressed-tensors'
     input_suffix: Literal['.input_global_scale', '.input_scale'] = '.input_global_scale'
     input_kind: Callable[[str], Literal['nvfp4', 'fp8', 'none']] = lambda name: 'nvfp4'
+    input_rows: Callable[[str], str | None] = lambda name: None
+    """The format (`dew.nn.coded_rows.row_format`) the config declares the input rows of a weight it stores
+    quantized, by its name, to round to at scales formed of them as the model runs; None where it declares
+    none, or inputs whose scale it stores (`input_kind`)."""
     decode_kept: Callable[[Mapping[str, Stored], str, str], Stored] | None = None
     """A weight decoded straight into the dtype `param_dtype` keeps it in, for a format that decodes
     faster so than in float32 and rounds alike; None decodes in float32 and casts (`kept`)."""
@@ -838,19 +848,9 @@ def fp8_format(quantization: Mapping[str, object]) -> tuple[tuple[int, int], boo
     of any positive rows and columns, square as DeepSeek's or a row's
     `[1, cols]`, the scales float32 (`scale_fmt` absent or 'float', V3) or
     ue8m0 (V3.2). A per-tensor scale, or a scale format with no rounding rule
-    here, is not this format.
-
-    This codec follows transformers 5.16.1's dequantize=True reader: its
-    finegrained FP8 quantizer chooses that path on CPU without a GPU/XPU,
-    leaves plain Linear modules and decodes their weights to the requested
-    dtype. Its CUDA FP8Linear kernels also quantize activations; that
-    quantized-kernel forward is outside this weight-only loader's contract.
-    DeepSeek-V3's own inference/model.py at 9b4e9788e4a3a731f7567338ed15d3ec549ce03b
-    sets gemm_impl='bf16' (line 16); linear dequantizes weights and runs
-    F.linear there (lines 155-157). act_quant runs only in its fp8 branch
-    (lines 158-160).
-    Compressed-tensors keeps input QDQ even after decompressing weights,
-    so its activation schemes cannot take the same weight-only path.
+    here, is not this format. The weights decode as transformers 5.16.1's
+    dequantize=True reader decodes them; the inputs a config declares rounded
+    beside them are `declared_rows`'.
     """
     fmt, block, scale_fmt = (quantization.get(key)
                              for key in ('fmt', 'weight_block_size', 'scale_fmt'))
@@ -862,6 +862,17 @@ def fp8_format(quantization: Mapping[str, object]) -> tuple[tuple[int, int], boo
             f"{block!r} and scale_fmt {scale_fmt!r}; this loader reads e4m3 weights "
             f"in blocks, not per tensor, with float32 or ue8m0 scales and nothing else")
     return (block[0], block[1]), scale_fmt == 'ue8m0'
+
+
+def declared_rows(quantization: Mapping[str, object], block: tuple[int, int], ue8m0: bool) -> str | None:
+    """The format an fp8 config declares each FP8 weight's input rows to round to
+    (`SourceQuantization.input_rows`): under `activation_scheme` 'dynamic', E4M3 at a scale for each of its
+    weight block's columns, a power of two where its weights' are, as the author's `act_quant` (DeepSeek-V3's
+    inference/model.py, `linear` under gemm_impl 'fp8') and vLLM's `Fp8Config` round them. A config of
+    another scheme, or of none, declares none."""
+    if quantization.get("activation_scheme") != "dynamic":
+        return None
+    return fp8_row_format(block[1], power_of_two=ue8m0)
 
 
 def _square(block: tuple[int, int], release: str) -> int:
@@ -1390,35 +1401,10 @@ def deepseek_v4(block: int, *, fp4_experts: bool, scale_dtype: str | None = None
 
 
 # --------------------------------------------------------------------------
-# Integer groups: AWQ (quant_method awq) and GPTQ (quant_method gptq)
+# Packed integer codes, shared by AWQ, GPTQ and compressed-tensors
 # --------------------------------------------------------------------------
-#
-# Both store a Linear's [in, out] weight as `bits`-bit codes packed into int32
-# words, with fp16 scales and packed zeros per group of `group_size` inputs:
-# w = (code - zero) * scale. The product is taken in fp16, as both libraries'
-# torch dequantizers take it (autoawq 0.2.9 awq/utils/packing_utils.py
-# `dequantize_gemm`, gptqmodel 7.5 nn_modules/qlinear `dequantize_weight`):
-# the float32 product of a small integer and an fp16 scale is exact, so one
-# rounding to fp16 is theirs. A trained weight encodes back against the
-# source's own scales and zeros, `round((w + zero * scale) / scale)`, both
-# libraries' pack rule given scales and zeros (autoawq `WQLinear_GEMM.from_linear`,
-# gptqmodel `pack_block`). A weight whose code leaves [0, 2**bits) is refused:
-# AutoAWQ 0.2.9 does not clamp it, so it would spill into the neighbouring
-# nibbles (gemm.py:196-206), and gptqmodel 7.5 clamps it to the grid's edge
-# (`int_block.clamp_(0, maxq)`, qlinear/__init__.py:1284), which saves a
-# different weight than the one trained.
-#
-# Re-encoding against the source grid keeps only changes of half a grid step
-# or more: a lightly trained model saves back mostly as its source. A
-# min/max grid puts codes on 0 and 2**bits - 1 by construction, so a weight
-# at an edge that trains outward past half a step is refused, and a
-# substantially trained model is refused as a whole; it saves dense.
-
-AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
-"""The column each nibble of an AWQ gemm word holds, nibble 0 in the low bits."""
 
 GPTQ_SUFFIXES = ('.qweight', '.qzeros', '.scales', '.g_idx')
-AWQ_SUFFIXES = ('.qweight', '.qzeros', '.scales')
 
 
 def _words(values: np.ndarray, bits: int) -> np.ndarray:
@@ -1450,25 +1436,6 @@ def _scaled_product(codes: Stored, zeros: Stored | int, scales: Stored) -> Store
     )
 
 
-def _encoded_codes(
-    name: str, weight: np.ndarray, zeros: np.ndarray, scales: np.ndarray, bits: int
-) -> np.ndarray:
-    """`round((w + zero * scale) / scale)` for [in, out] `weight` against per-input
-    zeros and scales, refusing codes the packing cannot hold."""
-    w, s = weight.astype(np.float64), scales.astype(np.float64)
-    codes = np.round((w + zeros * s) / s)
-    outside = int(np.count_nonzero((codes < 0) | (codes >= 1 << bits)))
-    if outside:
-        raise ValueError(
-            f"{name}: {outside} trained values fall outside the source's {bits}-bit grid, which the "
-            "libraries' packing would spill or clamp; save dense instead, with "
-            "dataclasses.replace(pretrained, "
-            "config={k: v for k, v in pretrained.config.items() if k != 'quantization_config'}, "
-            "quantized={}).save(directory)"
-        )
-    return codes.astype(np.int32)
-
-
 def _gridded(
     grid: Mapping[str, Stored] | None, name: str, parts: tuple[str, ...]
 ) -> tuple[np.ndarray, ...]:
@@ -1477,122 +1444,6 @@ def _gridded(
                          "codec was not given; save it through the Pretrained that loaded it")
     # An encode reads the grid's values (a load without its weights holds none: `PayloadUnread`).
     return tuple(np.asarray(grid[part]) for part in parts)
-
-
-def _awq_columns[Held: (np.ndarray, Stored)](words: Held, bits: int) -> Held:
-    """AWQ gemm words [..., m] to their codes [..., m * 32 / bits] in column order (`AWQ_ORDER`), the
-    inverse of `_awq_words`."""
-    codes = _codes(words, bits)
-    return codes.reshape(*codes.shape[:-1], -1, 32 // bits)[..., np.argsort(AWQ_ORDER)].reshape(codes.shape)
-
-
-def _awq_words(codes: np.ndarray, bits: int) -> np.ndarray:
-    """Codes [..., n] in column order packed into AWQ gemm words, each word's codes in `AWQ_ORDER`."""
-    ordered = codes.reshape(*codes.shape[:-1], -1, 32 // bits)[..., list(AWQ_ORDER)]
-    return _words(ordered.reshape(codes.shape), bits)
-
-
-def _awq_grid[Held: (np.ndarray, Stored)](zeros: Held, scales: Held, inputs: int, *, bits: int,
-                                          group: int) -> tuple[Held, Held]:
-    """The zero codes and scales of each of `inputs` rows from the stored packed zeros and scales, a row
-    taking its `group`'s."""
-    rows = np.arange(inputs) // group
-    return _awq_columns(zeros, bits)[rows], scales[rows]
-
-
-def _awq_decode(tensors: Mapping[str, Stored], name: str, *, bits: int, group: int) -> Stored:
-    stem = name.removesuffix('.weight')
-    codes = _awq_columns(tensors[stem + '.qweight'], bits)
-    zeros, scales = _awq_grid(tensors[stem + '.qzeros'], unread.held(tensors[stem + '.scales']),
-                              codes.shape[0], bits=bits, group=group)
-    return _scaled_product(codes, zeros, scales).T
-
-
-def _awq_encode(name: str, weight: np.ndarray, *, bits: int, group: int,
-                grid: Mapping[str, Stored] | None) -> dict[str, np.ndarray]:
-    stem = name.removesuffix('.weight')
-    packed_zeros, scales = _gridded(grid, name, (stem + '.qzeros', stem + '.scales'))
-    zeros, row_scales = _awq_grid(packed_zeros, scales, weight.shape[1], bits=bits, group=group)
-    codes = _encoded_codes(name, weight.T, zeros, row_scales, bits)
-    return {stem + '.qweight': _awq_words(codes, bits), stem + '.qzeros': packed_zeros,
-            stem + '.scales': scales}
-
-
-def _packed_format(suffixes: tuple[str, ...], decode, encode, grid: Mapping[str, Stored] | None,
-                   **settings) -> SourceQuantization:
-    """A packed integer format storing each `<m>.weight` as `<m>` with each of `suffixes`: the packed
-    codes first, then the grid (zeros, scales, ...) an encode reuses. `decode` and `encode` take the
-    format's `settings` (its bits, its group or its zero convention), the encode `grid` too."""
-    stored = partial(_partners, suffixes=suffixes)
-    return SourceQuantization(lambda tensors: _paired(tensors, suffixes, '.weight'), stored,
-                              partial(decode, **settings), partial(encode, **settings, grid=grid),
-                              grid=lambda name: stored(name)[1:])
-
-
-def awq(bits: int, group: int, grid: Mapping[str, Stored] | None = None) -> SourceQuantization:
-    """AutoAWQ's gemm packing: `<m>.qweight` int32 [in, out * bits / 32] in
-    `AWQ_ORDER`, `<m>.qzeros` likewise per group, `<m>.scales` fp16 [in / group, out]."""
-    return _packed_format(AWQ_SUFFIXES, _awq_decode, _awq_encode, grid, bits=bits, group=group)
-
-
-_V1_ZERO_OFFSET = {2: 0x55555555, 4: 0x11111111, 8: 0x01010101}
-"""What gptqmodel adds to each packed zero word of a v1 ('gptq') checkpoint:
-one per code, as an integer add over the word (utils/model.py
-`convert_gptq_v1_to_v2_format_module`), carries included."""
-
-
-def _gptq_zeros[Held: (np.ndarray, Stored)](packed: Held, bits: int, v1: bool) -> Held:
-    words = packed.astype(np.int64)
-    if v1:
-        words = (words + _V1_ZERO_OFFSET[bits]) & 0xFFFFFFFF
-    return _codes(words.astype(np.uint32).view(np.int32), bits)
-
-
-def _gptq_decode(tensors: Mapping[str, Stored], name: str, *, bits: int, v1: bool) -> Stored:
-    stem = name.removesuffix('.weight')
-    codes = _codes(unread.held(tensors[stem + '.qweight']).T, bits).T
-    zeros = _gptq_zeros(unread.held(tensors[stem + '.qzeros']), bits, v1)
-    groups = unread.held(tensors[stem + '.g_idx']).astype(np.int64)
-    return _scaled_product(codes, zeros[groups], unread.held(tensors[stem + '.scales'])[groups]).T
-
-
-def _gptq_encode(name: str, weight: np.ndarray, *, bits: int, v1: bool,
-                 grid: Mapping[str, Stored] | None) -> dict[str, np.ndarray]:
-    stem = name.removesuffix('.weight')
-    packed_zeros, scales, groups = _gridded(grid, name, (stem + '.qzeros', stem + '.scales', stem + '.g_idx'))
-    rows = groups.astype(np.int64)
-    zeros = _gptq_zeros(packed_zeros, bits, v1)
-    codes = _encoded_codes(name, weight.T, zeros[rows], scales[rows], bits)
-    return {stem + '.qweight': _words(codes.T, bits).T, stem + '.qzeros': packed_zeros,
-            stem + '.scales': scales, stem + '.g_idx': groups}
-
-
-def gptq(bits: int, *, v1: bool, grid: Mapping[str, Stored] | None = None) -> SourceQuantization:
-    """GPTQ's packing: `<m>.qweight` int32 [in * bits / 32, out] along inputs,
-    `<m>.qzeros` int32 [groups, out * bits / 32] (stored one below the zero in
-    a v1 checkpoint), `<m>.scales` fp16 [groups, out] and `<m>.g_idx` [in],
-    the group of each input, which act-order permutes."""
-    return _packed_format(GPTQ_SUFFIXES, _gptq_decode, _gptq_encode, grid, bits=bits, v1=v1)
-
-
-def _integer_bits(quantization: Mapping[str, object], method: str) -> int:
-    """The `bits` an AWQ or GPTQ config declares, refusing what this loader
-    does not decode."""
-    bits = _records.integer(quantization.get('bits'), f'{method} bits')
-    if method == 'awq':
-        if quantization.get('version', 'gemm') != 'gemm' or quantization.get('zero_point', True) is not True:
-            raise ValueError(f"awq version {quantization.get('version')!r} with zero_point "
-                             f"{quantization.get('zero_point')!r}: this loader reads gemm weights with zero "
-                             "points and nothing else")
-        if bits != 4:
-            raise ValueError(f"awq bits {bits!r}: gemm packs 4-bit weights")
-    else:
-        if bits not in (2, 4, 8):
-            raise ValueError(f"gptq bits {bits!r}: this loader reads 2-, 4- and 8-bit packing")
-        if quantization.get('checkpoint_format', 'gptq') not in ('gptq', 'gptq_v2'):
-            raise ValueError(f"gptq checkpoint_format {quantization.get('checkpoint_format')!r}: this loader "
-                             "reads the gptq and gptq_v2 formats")
-    return bits
 
 
 # --------------------------------------------------------------------------
@@ -1620,6 +1471,10 @@ COMPRESSED_TENSORS_FORMATS = ('pack-quantized', 'float-quantized', 'int-quantize
 """The compressed-tensors formats `compressed_tensors` reads, beside MXFP4."""
 
 
+_FP8_DYNAMIC = {'num_bits': 8, 'type': 'float', 'strategy': 'token', 'dynamic': True}
+"""The inputs compressed-tensors' FP8_DYNAMIC preset declares, symmetric."""
+
+
 @dataclass(frozen=True)
 class _WeightScheme:
     """The fields of compressed-tensors' weight `QuantizationArgs` that say what a code means."""
@@ -1632,15 +1487,21 @@ class _WeightScheme:
     group: int | None
     block: tuple[int, int] | None
     input_scale_dtype: Literal['unrounded', 'float8_e4m3fn'] | None
+    input_rows: str | None
 
 
-def _nvfp4_input(activations: Mapping[str, object], form: str,
-                 name: str) -> Literal['unrounded', 'float8_e4m3fn']:
-    """The local NVFP4 input scheme computed by the checkpoint Qwix provider.
+def _declared_input(activations: Mapping[str, object], form: str, name: str
+                    ) -> tuple[Literal['unrounded', 'float8_e4m3fn'] | None, str | None]:
+    """The input scheme a config group declares, as `_WeightScheme`'s last two fields: dynamic 8-bit float a
+    token (FP8_DYNAMIC), each row E4M3 at one scale of its own, or the local NVFP4 scheme the
+    checkpoint Qwix provider computes.
 
-    CT 0.17.1 rounds local scales to E4M3 only when scale_dtype says so;
+    CT 0.17.1 rounds NVFP4's local scales to E4M3 only when scale_dtype says so;
     RedHatAI/Qwen3-32B-NVFP4 omits it and keeps those scales unrounded.
     """
+    if (all(activations.get(key) == value for key, value in _FP8_DYNAMIC.items())
+            and activations.get('symmetric', True)):
+        return None, fp8_row_format(None, power_of_two=False)
     expected = {'num_bits': 4, 'type': 'float', 'strategy': 'tensor_group', 'group_size': 16,
                 'symmetric': True, 'dynamic': 'local', 'actorder': None, 'block_structure': None}
     required = {'num_bits', 'type', 'strategy', 'group_size', 'dynamic'}
@@ -1650,16 +1511,15 @@ def _nvfp4_input(activations: Mapping[str, object], form: str,
     if form != 'nvfp4-pack-quantized' or wrong or scale not in (None, 'torch.float8_e4m3fn'):
         raise ValueError(
             f"config_groups.{name}.input_activations have dynamic={activations.get('dynamic')!r}; "
-            "this loader computes local symmetric NVFP4 inputs in groups of 16, with unrounded or "
-            "E4M3 scales, and refuses other input quantizers")
-    return 'unrounded' if scale is None else 'float8_e4m3fn'
+            "this loader computes dynamic symmetric 8-bit float inputs by token and local symmetric NVFP4 "
+            "inputs in groups of 16, with unrounded or E4M3 scales, and refuses other input quantizers")
+    return ('unrounded' if scale is None else 'float8_e4m3fn'), None
 
 
 def _weight_scheme(quantization: Mapping[str, object]) -> _WeightScheme:
     """The one weights scheme a compressed-tensors config declares, refusing
-    what this loader cannot compute. Local NVFP4 inputs run through the
-    checkpoint Qwix provider; other input quantizers remain refused since
-    compressed-tensors keeps their QDQ after decompressing weights."""
+    what this loader cannot compute, an input quantizer `_declared_input` reads
+    none of among them: compressed-tensors keeps its QDQ after decompressing weights."""
     form = quantization.get('format')
     if form not in COMPRESSED_TENSORS_FORMATS:
         raise ValueError(f"compressed-tensors format {form!r}: this loader reads "
@@ -1672,9 +1532,8 @@ def _weight_scheme(quantization: Mapping[str, object]) -> _WeightScheme:
                 f"config_groups.{name}.output_activations quantizes outputs, which this loader does not"
             )
         activations = group.get('input_activations')
-        input_dtype = (None if activations is None
-                       else _nvfp4_input(_records.record(activations, "input_activations"),
-                                         str(form), str(name)))
+        input_dtype, input_rows = (None, None) if activations is None else _declared_input(
+            _records.record(activations, "input_activations"), str(form), str(name))
         weights = _records.record(group.get('weights'), f'config_groups.{name}.weights')
         strategy, kind = weights.get('strategy'), weights.get('type')
         if strategy not in ("tensor", "channel", "group", "block", "tensor_group") or kind not in (
@@ -1699,6 +1558,7 @@ def _weight_scheme(quantization: Mapping[str, object]) -> _WeightScheme:
                 else _records.integer(weights["group_size"], "group_size"),
                 _block_structure(weights),
                 input_dtype,
+                input_rows,
             )
         )
     if len(schemes) != 1:
@@ -1924,7 +1784,7 @@ def compressed_tensors(quantization: Mapping[str, object],
         partial(_ct_decode, scheme=scheme), partial(_ct_encode, scheme=scheme, grid=grid),
         grid=lambda name: (*(part for role, part in _ct_parts(scheme, name).items() if role != 'packed'),
                            name.removesuffix('.weight') + CT_PARTS['order']),
-        input_scale_dtype=scheme.input_scale_dtype)
+        input_scale_dtype=scheme.input_scale_dtype, input_rows=lambda name: scheme.input_rows)
 
 
 MODELOPT_PARTS = ('.weight_scale', '.weight_scale_2', '.input_scale')
@@ -2212,13 +2072,13 @@ _INKLING2_BANKS = (".w13_weight", ".w2_weight")
 `[experts, rows, columns]`, a tensor layout no other format stores under these names."""
 
 
-def _inkling2_bank(name: str) -> bool:
+def inkling2_bank(name: str) -> bool:
     return name.endswith(_INKLING2_BANKS)
 
 
 def with_expert_banks(banks: SourceQuantization, rest: SourceQuantization) -> SourceQuantization:
     """`rest`, a checkpoint's format as its quantization_config states it, beside Inkling 2's expert banks
-    (`inkling2_experts`) wherever the checkpoint stores them (`_inkling2_bank`): the codec is chosen by the
+    (`inkling2_experts`) wherever the checkpoint stores them (`inkling2_bank`): the codec is chosen by the
     tensors' layout, not the release's model_type, so a release of another type that stores its experts
     so (Inkling-2-Small's NVFP4 under modelopt, its MXFP8 under fp8 `[1, 32]` ue8m0 blocks) reads them as
     Inkling 2's do, and every other weight as `rest` reads it."""
@@ -2229,7 +2089,7 @@ def with_expert_banks(banks: SourceQuantization, rest: SourceQuantization) -> So
         return (*held, *rest.names({name: tensor for name, tensor in tensors.items() if name not in parted}))
 
     def chosen(name: str) -> SourceQuantization:
-        return banks if _inkling2_bank(name) else rest
+        return banks if inkling2_bank(name) else rest
 
     return replace(rest, names=names, partners=lambda name: chosen(name).partners(name),
                    decode=lambda tensors, name: chosen(name).decode(tensors, name),
@@ -2447,7 +2307,11 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
         if experts not in ("fp4", "fp8", None):
             raise ValueError(f"expert_dtype {experts!r}: DeepSeek-V4 ships routed experts as fp4 E2M1 "
                              f"pairs or as fp8 blocks and nothing else")
-        return deepseek_v4(side, fp4_experts=experts == "fp4", scale_dtype=scale_dtype)
+        fp4, form = experts == "fp4", declared_rows(quantization, block, ue8m0)
+        # The scheme is its FP8 weights'. No config states one for fp4 experts, whose inputs vLLM rounds to
+        # MXFP8 as a default its user may override (deepseek_v4/quant_config.py).
+        return replace(deepseek_v4(side, fp4_experts=fp4, scale_dtype=scale_dtype),
+                       input_rows=lambda name: None if deepseek_v4_layout(name, fp4) == "fp4" else form)
     if method == "fp8" and quantization.get("store_dtype") is not None:
         block, ue8m0 = fp8_format(quantization)
         side = _square(block, "MiMo-V2.6's")
@@ -2456,19 +2320,23 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
             raise ValueError(f"quantization_config stores fp8 as {stored!r} in groups of {group!r}; this "
                              f"loader reads store_dtype 'mxfp4' in groups of {GROUP} beside float32 FP8 "
                              f"block scales")
-        heads = config.get("num_key_value_heads")
-        return mxfp4_store(side, None if heads is None else _records.integer(heads, "num_key_value_heads"))
+        heads, form = config.get("num_key_value_heads"), declared_rows(quantization, block, ue8m0)
+        store = mxfp4_store(side, None if heads is None else _records.integer(heads, "num_key_value_heads"))
+        return replace(store, input_rows=lambda name: None if _ROUTED.search(name) else form)
     if method == "fp8":
         block, ue8m0 = fp8_format(quantization)
+        form = declared_rows(quantization, block, ue8m0)
         if block == (1, 32) and ue8m0:
             # MXFP8: E4M3 values under one power-of-two exponent per 32 inputs, Inkling 2's MXFP8 banks among
             # them (Inkling-2-Small-MXFP8), read by their layout.
-            blocks = fp8_blocks(block, ue8m0=True, grid=grid, loaded=loaded)
-            return with_expert_banks(inkling2_experts(grid, loaded), blocks)
-        tables = _records.strings(quantization.get("modules_to_convert") or [], "modules_to_convert")
-        # The embedding tables it stores in FP8 under one scale each (Qwen4-35B-A3B-FP8's n-gram tables).
-        blocks = fp8_blocks(block, ue8m0=ue8m0)
-        return fp8_tables(tuple(tables), blocks, grid, loaded) if tables else blocks
+            blocks = with_expert_banks(inkling2_experts(grid, loaded),
+                                       fp8_blocks(block, ue8m0=True, grid=grid, loaded=loaded))
+        else:
+            tables = _records.strings(quantization.get("modules_to_convert") or [], "modules_to_convert")
+            # The embedding tables it stores in FP8 under one scale each (Qwen4-35B-A3B-FP8's n-gram tables).
+            blocks = fp8_blocks(block, ue8m0=ue8m0)
+            blocks = fp8_tables(tuple(tables), blocks, grid, loaded) if tables else blocks
+        return replace(blocks, input_rows=lambda name: form)
     if method == "mxfp4":
         return MXFP4
     if method == "compressed-tensors":
@@ -2476,19 +2344,16 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
             return compressed_tensors(quantization, grid)
         packed_mxfp4_format(quantization)
         return PACKED_MXFP4
-    if method == "awq":
-        # AWQ's decode reads each input's group from group_size; GPTQ's reads
-        # it from g_idx, so any group_size holds there.
-        group = quantization.get("group_size")
-        if not isinstance(group, int) or isinstance(group, bool) or group <= 0:
-            raise ValueError(f"awq group_size {group!r}: a positive group of inputs per scale")
-        return awq(_integer_bits(quantization, "awq"), group, grid)
-    if method == "gptq":
-        return gptq(_integer_bits(quantization, "gptq"),
-                    v1=quantization.get("checkpoint_format", "gptq") == "gptq", grid=grid)
+    if method in ("awq", "gptq"):
+        from dew.interop.integer_codecs import integer_groups
+
+        return integer_groups(quantization, grid)
     if method == "modelopt":
         # Inkling 2's expert banks wherever a checkpoint stores them, by their layout (`with_expert_banks`).
-        return with_expert_banks(inkling2_experts(grid, loaded), modelopt_nvfp4(quantization, grid))
+        # NVFP4 states their input rows rounded, W4A16_NVFP4 not, no scale of either stored.
+        rest = modelopt_nvfp4(quantization, grid)
+        return replace(with_expert_banks(inkling2_experts(grid, loaded), rest), input_rows=lambda name: (
+            'nvfp4' if inkling2_bank(name) and rest.input_kind(name) != 'none' else None))
     raise ValueError(
         f"quantization_config names quant_method {method!r}; this loader reads fp8 (DeepSeek's "
         f"blocks and V4 `.scale` storage), mxfp4 (GPT OSS), compressed-tensors "

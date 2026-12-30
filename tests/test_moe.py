@@ -29,6 +29,34 @@ pytestmark = pytest.mark.kernel
 # --------------------------------------------------------------------------
 
 
+def test_a_router_stored_in_bf16_multiplies_its_states_as_they_lie():
+    """Bf16 states over a bf16 kernel, as a server holds a checkpoint's, score each expert on par with the
+    product of both widened first (check 1), fp32 holding each of their products whole; on a GPU the product
+    reads both as they are stored, past a tile of tokens."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact, equations
+
+    from dew.nn.kernels import generation
+    from dew.nn.moe import Router
+
+    tokens, width, experts = 512, 64, 16
+    router = Router(num_experts=experts, in_features=width, top_k=2)
+
+    def scored(x, kernel):
+        return router.apply({"params": {"kernel": kernel}}, x, method="logits")
+
+    def widened(x, kernel):
+        return jnp.matmul(*(each.astype(jnp.promote_types(each.dtype, jnp.float32)) for each in (x, kernel)))
+
+    draw = normal_drawn(0x90F7, (1, tokens, width), (width, experts), dtype=jnp.bfloat16)
+    assert_as_exact(jax.jit(scored), jax.jit(widened), draw, "a bf16 router's logits", seeds=16)
+    with generation.assumed("sm103"):
+        traced = jax.make_jaxpr(scored)(*draw(0))
+    read = {var.aval.dtype for each in equations(traced, platform="cuda")
+            if each.primitive.name == "dot_general" for var in each.invars}
+    assert read == {jnp.dtype(jnp.bfloat16)}
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_decode_steps_router_reads_each_devices_tokens():
     """A router's logits over a decode step's 16 tokens that an Explicit data axis splits into two devices'
