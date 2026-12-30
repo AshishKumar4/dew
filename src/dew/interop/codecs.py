@@ -1014,8 +1014,10 @@ def fp8_blocks(block: Block = BLOCK, *, ue8m0: bool = False, grid: Mapping[str, 
         if (scales := grid.get(parts[1])) is not None and not unread.valued(scales):
             codes, powers = quantize_fp8_blocks(held, block, ue8m0=ue8m0 or scales.dtype in _E8M0_DTYPES)
             return dict(zip(parts, (codes, _as_stored(powers, scales.dtype)), strict=True))
-        return dict(zip(parts, _fp8_kept(held, *_gridded(grid, name, parts), block, ue8m0=ue8m0,
-                                         loaded=None if loaded is None else loaded[name]), strict=True))
+        codes, scales = _gridded(grid, name, parts)
+        made = _fp8_kept(held, codes, scales, block, ue8m0=ue8m0,
+                         loaded=None if loaded is None else loaded[name])
+        return dict(zip(parts, made, strict=True))
 
     return SourceQuantization(
         scaled_names, lambda name: (name + SCALE_SUFFIX,),
