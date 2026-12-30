@@ -25,7 +25,7 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
 from dew.data.dataset import Loader
-from dew.state import TrainState
+from dew.state import TrainState, update_open
 from dew.training import Layout, Trainer, TrainerAdvanced, contest as contests
 from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
@@ -460,18 +460,29 @@ def test_a_phased_runs_contest_settled_in_another_phase_keeps_its_own_plan_and_a
 
 
 class _Bucketed:
-    """A fit over two batch layouts of one program, a wide batch and then a narrow one in turn, updating
-    every `accumulation` of them, each layout's plan the split `splits` names (wide, narrow), the wide's
-    beside a challenger at `challenger` microbatches where named; and the plans each of its saves states
-    (`StepCompiler.checkpoint_rung`)."""
+    """A fit over two batch layouts of one program, a wide batch or a narrow one at each step as `order`
+    turns (wide where True), updating every `accumulation` of them, each layout's plan the split `splits`
+    names (wide, narrow), but where an update another step opened binds its split (`FitRun.keyed`), the
+    wide's beside a challenger at `challenger` microbatches where named; the batch at `poisoned`, where
+    named, out of float32's range, which a dynamic loss scale rejects (`dynamic_scale`); and the plans each
+    of its saves states (`StepCompiler.checkpoint_rung`)."""
 
-    def __init__(self, monkeypatch, splits: tuple[int, int], accumulation: int = 1,
-                 challenger: int | None = None):
+    def __init__(self, monkeypatch, splits: tuple[int, int], accumulation: int = 1, *,
+                 challenger: int | None = None, order: tuple[bool, ...] = (True, False),
+                 poisoned: int | None = None):
         self.wide, self.narrow = 8 * jax.device_count(), 4 * jax.device_count()
         self.splits, self.accumulation, self.challenger, self.saved = splits, accumulation, challenger, []
+        self.order, self.poisoned, self.pooled = order, poisoned, False
         self.planning = threading.local()
         planned_for, admitted = StepCompiler._planned, FitSearch.admitted
-        rung_for = StepCompiler.checkpoint_rung
+        rung_for, compile_for = StepCompiler.checkpoint_rung, StepCompiler.compile
+
+        def compiled(compiler, stepping, state, batch, trials=None):
+            self.pooled = bool(update_open(state, "the test's read of an open update"))
+            try:
+                return compile_for(compiler, stepping, state, batch, trials)
+            finally:
+                self.pooled = False
 
         def planned(compiler, stepping, state, batch, *args, **kwargs):
             self.planning.wide = batch["x"].shape[0] == self.wide
@@ -480,10 +491,8 @@ class _Bucketed:
         def taken(search, candidates, first, *, cold=False):
             fit, _ = admitted(search, candidates, first, cold=cold)
             search.at(fit.at)
-            # Updating every step, no update another layout opened binds a split; else the split an open one
-            # binds (`FitRun.keyed`) is the one candidate there is.
-            ours = self.splits[not self.planning.wide]
-            ours = ours if ours in candidates or self.accumulation == 1 else candidates[0]
+            # An open update's split, which binds the step, is the one candidate there is.
+            ours = candidates[0] if self.pooled else self.splits[not self.planning.wide]
             if self.planning.wide and self.challenger in candidates:
                 assert search.fits_here(self.challenger)
                 search.challenger = search.found(self.challenger)
@@ -494,18 +503,21 @@ class _Bucketed:
             self.saved.append(rung_for(compiler))
             return self.saved[-1]
 
+        monkeypatch.setattr(StepCompiler, "compile", compiled)
         monkeypatch.setattr(StepCompiler, "_planned", planned)
         monkeypatch.setattr(FitSearch, "admitted", taken)
         monkeypatch.setattr(StepCompiler, "checkpoint_rung", rung)
 
     def batch_at(self, position: int) -> dict[str, np.ndarray]:
-        rows = self.wide if position % 2 == 0 else self.narrow
+        rows = self.wide if self.order[position % len(self.order)] else self.narrow
         x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+        x = x * np.float32(1e20) if position == self.poisoned else x
         return {"x": x, "y": 2 * x[:, :2]}
 
     def fitted(self, directory: str, steps: int, **fit) -> tuple[Trainer, TrainState]:
         trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), accumulation=self.accumulation,
-                          checkpoints=Checkpoints(str(directory)))
+                          checkpoints=Checkpoints(str(directory)),
+                          advanced=TrainerAdvanced(dynamic_scale=self.poisoned is not None))
         loader = Loader(lambda partition: Replaying(self.batch_at), None, batch=self.wide, records=None,
                         batches=(self.wide, self.narrow))
         return trainer, trainer.fit(loader, steps=steps, log_every=100, **fit)
@@ -534,18 +546,55 @@ def test_a_bucketed_resume_compiles_each_layout_at_the_split_its_checkpoint_stat
 
 
 def test_a_bucketed_contest_steps_each_update_at_the_split_its_first_step_laid_it_out(tmp_path, monkeypatch):
-    """A bucketing fit updating every two batches, a wide one's and a narrow one's: the wide layout's plan
-    at two microbatches contests its challenger at four, the narrow one's plan at two. In each update the
-    challenger opens, the narrow batch steps at four, its step at that split compiled once (`FitRun.keyed`)
-    and its layout's plan kept at two, which the run's save states; every update the narrow step shared is
-    untimed, so the contest settles on the wide layout's plan, none timed whole (row 21280: the narrow
-    step at two refused the challenger's open window at four)."""
+    """A bucketing fit updating every two batches, three wide ones to a narrow one: the wide layout's plan at
+    two microbatches contests its challenger at four, the narrow one's plan at two. Each update the
+    challenger opens takes a narrow batch, which steps at four, its step at that split compiled once
+    (`FitRun.keyed`) and its layout's plan kept at two, which the run's save states; an update the narrow
+    step shared is untimed, so the challenger runs none whole and the contest settles on the wide
+    layout's plan (row 21280: the narrow step at two refused the challenger's open window at four)."""
     with monkeypatch.context() as patched:
-        bucketed = _Bucketed(patched, (2, 2), accumulation=2, challenger=4)
+        bucketed = _Bucketed(patched, (2, 2), 2, challenger=4, order=(True, True, True, False))
         steps = 2 * (len(ORDER) + 2)
         trainer, _ = bucketed.fitted(tmp_path / "run", steps, checkpoint_every=steps)
     assert trainer.plan["contest"] == {"taken": "plan", "settled": "shared updates"}, trainer.plan
     assert bucketed.stated() == [2, 2], bucketed.saved[-1]
+
+
+def test_a_resumed_layout_met_inside_another_layouts_update_keeps_its_own_plan_at_its_boundary(
+        tmp_path, monkeypatch):
+    """A bucketing fit updating every two batches, the wide layout's plan at two microbatches and the narrow
+    one's at four, saved at an update's end. Resumed there, the narrow layout's first batch falls inside an
+    update the wide one opened: it steps at that update's two, compiled apart (`FitRun.keyed`), its own
+    four kept, which its next batch, opening an update, compiles at; the run's last save states each, and
+    it ends on the weights of the run straight through (row 21280: the narrow layout, reached cold inside
+    the update, compiled at two as its own plan and stepped there from then on)."""
+    order = (True, True, False, False, True, False, False, False)
+    with monkeypatch.context() as patched:
+        bucketed = _Bucketed(patched, (2, 4), 2, order=order)
+        _, ended = bucketed.fitted(tmp_path / "straight", len(order), checkpoint_every=4)
+        assert bucketed.stated() == [2, 4], bucketed.saved[-1]
+        bucketed.fitted(tmp_path / "resumed", len(order), checkpoint_every=4, stop=Pause(0.5))
+    saved, rung_for = [], StepCompiler.checkpoint_rung
+    with monkeypatch.context() as patched:
+        patched.setattr(StepCompiler, "checkpoint_rung",
+                        lambda compiler: saved.append(rung_for(compiler)) or saved[-1])
+        _, resumed = bucketed.fitted(tmp_path / "resumed", len(order), checkpoint_every=4, resume="require")
+    assert sorted(split for _, _, split in saved[-1]["splits"]) == [2, 4], saved[-1]
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, ended.variables)
+
+
+def test_an_update_whose_first_attempt_was_rejected_runs_on_at_the_split_it_opened_at(tmp_path, monkeypatch):
+    """A bucketing fit updating every two batches, the wide layout's plan at two microbatches and the narrow
+    one's at four: an update whose wide batch a dynamic loss scale rejects, its window empty but the update
+    open (`dew.state.update_open`), runs its narrow batch at two, closing it, so eight batches commit four
+    updates (row 21280: an empty window read as no update, the narrow step laid a window of its own out
+    over it, and the update closed a batch late, every update after it with it)."""
+    order = (True, True, False, False, True, False, True, True)
+    with monkeypatch.context() as patched:
+        bucketed = _Bucketed(patched, (2, 4), 2, order=order, poisoned=4)
+        _, state = bucketed.fitted(tmp_path / "run", len(order), checkpoint_every=len(order))
+    assert (int(state.step), int(state.updates)) == (len(order), len(order) // 2), state
+    assert bucketed.stated() == [2, 4], bucketed.saved[-1]
 
 
 def test_a_resumed_lowering_lowers_the_step_at_the_split_its_checkpoint_states(tmp_path):
