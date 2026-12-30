@@ -314,7 +314,10 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
         y, pull = jax.vjp(applied, params, x)
         return y, pull(dy)
 
-    with kernels.use(kernels.Kernels(**named)), jax.default_matmul_precision("tensorfloat32"):
+    # On a GPU, Rime's attention named: a B300's default is cuDNN's, which a host whose cuDNN plans with no
+    # device alone lowers, and the projections' epilogues are this witness's.
+    held = kernels.Kernels(**named, **({"attention": "rime"} if gpu else {}))
+    with kernels.use(held), jax.default_matmul_precision("tensorfloat32"):
         if isinstance(expected, list):
             target = generation.assumed(gpu) if gpu else on_the_host()
             with target, pytest.raises(KernelRefused) as refused:
