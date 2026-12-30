@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- On a Blackwell GPU, Inkling 2's NVFP4 and MXFP8 experts loaded with `packed_weights=True` multiply their input
+  rows' own codes by their banks': the tokens coded once, the gate and up banks one product, and the hidden rows
+  formed and coded in one launch. Their products read the rows' decoded values.
 - A release that declares its inputs quantized as the model runs computes so on every device: FP8 with dynamic
   activations (DeepSeek V3's, Qwen3's and MiniMax M2's), compressed-tensors' dynamic FP8 a token, and NVFP4
   and MXFP8 expert banks (Inkling 2's). Each Linear and expert whose weight it stores quantized rounds its
