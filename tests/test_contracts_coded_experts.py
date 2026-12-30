@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import re
 import shutil
 from collections.abc import Callable
 
@@ -454,10 +455,11 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
           generation.assumed('sm103') if held == 'launched' else contextlib.nullcontext()):
         assert _rows_coded(jax.make_jaxpr(dew)(*draw(0)[:-1])) == (2 if held == 'launched' else 0)
         if held != 'dense' and routed_by == 'global':
-            # Read through each token's own rows, its routes' cotangents land by no scatter.
-            landed = [each.outvars[0].aval.shape for each in equations(jax.make_jaxpr(pulled(dew))(*draw(0)))
-                      if each.primitive.name == 'scatter-add']
-            assert (tokens, width) not in landed, landed
+            # Read through each token's own rows, its routes' cotangents land by no scatter: read off the
+            # lowered program, which holds the bodies a trace's primitives keep to themselves.
+            text = jax.jit(pulled(dew)).lower(*draw(0)).as_text()
+            landed = re.findall(r'"stablehlo\.scatter"\(.*?\}\) : \((tensor<[^>]*>)', text, re.DOTALL)
+            assert landed and not [each for each in landed if f'<{tokens}x{width}x' in each], landed
         assert_as_exact(jax.jit(pulled(dew)), jax.jit(pulled(stated)), draw,
                         f'{form} experts, {held}, {routed_by}', seeds=16)
 
