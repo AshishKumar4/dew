@@ -216,9 +216,13 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     # The given states' and entry writes' gradients in their own dtypes, the walk's carried at the widest
     # its steps read (`composites.chunked._carried`: a float64 reference's tokens over fp32 states).
     dentries = None if entries is None else rest[-1].astype(entries.dtype)
+    # A decay a head's: its launches give each token's step's gradient, every term a product spanning the step
+    # (`composites.chunked._step_decays`, the WY transpose's `_spans`), where the cumulative exponents' summed
+    # back to a step's cancel to their products' rounding (row 21335).
+    step_decay = exps is not None and decay == "per_head"
     dq, dk, *dw_dg = _rime_composites.recurrence_chunk_bwd_wy_key(
         scaled, key, corrected, dout, states, exits, dcorrected if delta else None, exps, chunks=chunks,
-        decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1])
+        decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1], step_decay=step_decay)
     dq, dk, dreads, down = dq.astype(jnp.float32), dk.astype(jnp.float32), None, None
     if delta:
         # With reads of the correction's own, the WY backward's keys' gradient through its Gram's columns and
@@ -226,7 +230,7 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
         dw, *dexps = dw_dg
         dk_wy, dv, dbeta, *rest = _rime_composites.recurrence_chunk_wu_bwd(
             key, value.astype(key.dtype), gates, inverse, dw, dcorrected, exps, reads=reads, chunks=chunks,
-            decay=decay)
+            decay=decay, step_decay=step_decay)
         dk = dk + dk_wy.astype(jnp.float32)
         addend = None if exps is None else rest[0]
         if reads is not None:
@@ -250,8 +254,12 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     key_heads = key.shape[2]
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk, key_heads).astype(key.dtype)
-    dg = (None if exps is None else
-          _cumulated(dexps[0], begins, reverse=True, aligned=forks is None, reset=reset, addend=addend))
+    if exps is None:
+        dg = None
+    elif step_decay:
+        dg = dexps[0] if addend is None else dexps[0] + addend
+    else:
+        dg = _cumulated(dexps[0], begins, reverse=True, aligned=forks is None, reset=reset, addend=addend)
     if dg is not None and dg.ndim == 4 and state is not None:
         if forks is None:
             dg = _initial_decays(dg, state, dh0, begins, scaled, dout, readout)

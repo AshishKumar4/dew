@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
-from reference_error import assert_computes_the_oracle, assert_rows_near, reduction_bound
+from reference_error import (FACTOR, assert_computes_the_oracle, assert_rows_near, distance, reduction_bound,
+                             within)
 
 from dew._rime import composites
 from dew._rime.composites.chunked import CHUNK
@@ -121,11 +122,79 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
             q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
             decay=decay,
             delta_rule=delta_rule)
+        stepped = []
+        if decay == "per_head":
+            # Each token's natural-log step's gradient: the cumulative exponents' summed back over its
+            # document's later tokens, over ln 2 (`_wy_key_decomp`'s `step_decay`).
+            by_step = composites.recurrence_chunk_bwd_wy_key(
+                q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
+                decay=decay, delta_rule=delta_rule, step_decay=True)[-1]
+            cumulative = np.asarray(wanted[4])
+            later = np.concatenate([np.flip(np.cumsum(np.flip(cumulative[:, first:first + n], 1), 1), 1)
+                                    for first, n, _ in spans], axis=1) / np.log(2.0)
+            stepped = [(by_step, later, "dG of each step")]
     pairs = [(dv_new, wanted[2], "dV_new"), (dh0, wanted[5], "dH_0"), (found[0], wanted[0], "dQ"),
              (found[1], wanted[1], "dK"), *([(found[2], wanted[3], "dW")] if delta_rule else []),
-             *([(found[-1], wanted[4], "dG")] if decay != "none" else [])]
+             *([(found[-1], wanted[4], "dG")] if decay != "none" else []), *stepped]
     for got, want, label in pairs:
         assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=4 * CHUNK)
+
+
+@pytest.mark.parametrize("spans", [PACKED_SPANS, ALIGNED_SPANS], ids=["chunked-documents", "aligned"])
+@pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
+def test_a_steep_heads_decay_gradient_on_the_wy_key_launch_holds_fp32(delta_rule, spans):
+    """The WY-key launch's meaning (`rime.recurrence_chunk_bwd_wy_key`) in fp32 under a head's decay near zero
+    (each step's natural log in [-35, -25], a chunk's cumulative exponents past -2,500, row 21335), on
+    `test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gradients`' operands rounded
+    to fp32, the cumulative exponents among them, its truth the float64 chunked recurrence on those values:
+    each token's step's gradient (`step_decay`) within fp32's rounding of a chunk's sums of its RMS size,
+    the exponents' differences exact; the chunk's cumulative exponents' gradient summed back to its steps,
+    the form before it, cancels to their products' rounding, orders past that."""
+    rng = np.random.default_rng(21335)
+    length, key_heads, heads, dk, dv = 150, 1, 2, 5, 6
+    single = np.float32
+
+    def normal(*shape):
+        return np.asarray(rng.standard_normal(shape) / 2, single)
+
+    q, k = normal(1, length, key_heads, dk), normal(1, length, key_heads, dk)
+    w, u, dout = normal(1, length, heads, dk), normal(1, length, heads, dv), normal(1, length, heads, dv)
+    h0, dfinal = normal(1, heads, dk, dv), normal(1, heads, dk, dv)
+    steps = -rng.uniform(25.0, 35.0, (1, length, heads)) / np.log(2.0)
+    g = np.concatenate([np.cumsum(steps[:, first:first + n], axis=1) for first, n, _ in spans], axis=1)
+    g = g.astype(single)
+    qv, kv = (np.repeat(x, heads // key_heads, axis=2) for x in (q, k))
+    forward = functools.partial(_chunked_wy_forward, spans=spans, decay="per_head", delta_rule=delta_rule)
+    with jax.enable_x64(new_val=True):
+        wide = [jnp.asarray(x, jnp.float64) for x in (qv, kv, u, w, g, h0)]
+        _, v_new, entering, _ = forward(*wide)
+
+        def loss(*operands):
+            out, _, _, final = forward(*operands)
+            return jnp.sum(jnp.asarray(dout, jnp.float64) * out) + jnp.sum(jnp.asarray(dfinal, jnp.float64)
+                                                                          * final)
+
+        cumulative = np.asarray(jax.jit(jax.grad(loss, argnums=4))(*wide))
+    later = np.concatenate([np.flip(np.cumsum(np.flip(cumulative[:, first:first + n], 1), 1), 1)
+                            for first, n, _ in spans], axis=1) / np.log(2.0)
+    table = _packed_table(spans, length)
+    v_new, entering = (jnp.asarray(x, single) for x in (v_new, entering))
+    exits, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
+        q, k, dout, w if delta_rule else None, g, dfinal, table, decay="per_head", delta_rule=delta_rule)
+
+    def wy_key(step_decay):
+        return np.asarray(composites.recurrence_chunk_bwd_wy_key(
+            q, k, v_new, dout, entering, exits, dv_new if delta_rule else None, g, table, decay="per_head",
+            delta_rule=delta_rule, step_decay=step_decay)[-1], np.float64)
+
+    def apart(found):
+        return distance(found, later) / float(np.sqrt(np.mean(np.square(later))))
+
+    bound = FACTOR * 4 * CHUNK * float(np.finfo(single).eps)
+    summed = np.concatenate([np.flip(np.cumsum(np.flip(wy_key(False)[:, first:first + n], 1), 1), 1)
+                             for first, n, _ in spans], axis=1) / np.log(2.0)
+    assert within(apart(wy_key(True)), bound), (apart(wy_key(True)), bound)
+    assert apart(summed) > bound, (apart(summed), bound)
 
 
 def test_a_key_decay_scales_only_the_memory_entering_its_document():
@@ -321,7 +390,9 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
                                                                                      "bwd_wy_key")
     expected = [f"recurrence_chunk_{name}" for name in launches]
     if decays:
-        expected.extend(["chunked_prefix_scan"] * 2)
+        # The forward's cumulative exponents; a key dimension's backward sums its exponents' gradients back to
+        # its steps', a head's gives each step's own (`rime_delta._backward`'s `step_decay`).
+        expected.extend(["chunked_prefix_scan"] * (2 if decay == "per_key_dim" else 1))
     assert names == sorted(expected), names
     # The per-chunk tapes `[B, Hv, NC, Dk, Dv]`, the only arrays of five axes a launch reads or returns here.
     tapes = {kind for call in calls for side in call.signature for shape, kind in side if len(shape) == 5}
@@ -363,7 +434,7 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     calls = kernel_calls(lowered)
     names = sorted(call.name for call in calls if call.kind == "rime")
     launches = ("h", "o", "bwd_dq_dh", "bwd_wy_key")
-    expected = [f"recurrence_chunk_{name}" for name in launches] + ["chunked_prefix_scan"] * 2
+    expected = [f"recurrence_chunk_{name}" for name in launches] + ["chunked_prefix_scan"]
     assert names == sorted(expected), names
     assert not [call for call in calls if call.kind == "mosaic_gpu"]
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]

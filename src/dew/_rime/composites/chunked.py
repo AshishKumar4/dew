@@ -165,12 +165,14 @@ def _read(readout: str, ranks: int):
     return {"after": j <= i, "before": j < i, "apart": j // ranks < i // ranks}[readout]
 
 
-def _decays(gc, documents, *, per_key: bool, readout: str = "after", ranks: int = 1):
+def _decays(gc, documents, *, per_key: bool, readout: str = "after", ranks: int = 1, spans=None):
     """`2^(gq_i - g_j)` of a chunk's rows `j` of one document (`_documents`) that row `i` reads (`_read`),
     `[B, NC, Hv, C, C]` (`[..., C, C, Dk]` a key dimension's), zero elsewhere; `gc` `[B, NC, C, Hv(, Dk)]`,
-    the cumulative exponents a chunk's, `gq` the queries' (`_queried`)."""
+    the cumulative exponents a chunk's, `gq` the queries' (`_queried`); a head's exponents `gq_i - g_j` the
+    steps' sums `spans` where given (`_spans`)."""
     g, gq = jnp.moveaxis(gc, 2, 3), jnp.moveaxis(_queried(gc, readout), 2, 3)
-    relative = gq[..., :, None, :] - g[..., None, :, :] if per_key else gq[..., :, None] - g[..., None, :]
+    relative = (spans if spans is not None else gq[..., :, None, :] - g[..., None, :, :] if per_key
+                else gq[..., :, None] - g[..., None, :])
     read = _read(readout, ranks)
     read = read[..., None] if per_key else read
     one = (documents[..., :, None] == documents[..., None, :])[:, :, None]
@@ -183,10 +185,10 @@ def _product_operand(x, dtype):
     return widened(x.astype(dtype))
 
 
-def _scores(a, b, gc, documents, per_key: bool, readout: str = "after", ranks: int = 1):
+def _scores(a, b, gc, documents, per_key: bool, readout: str = "after", ranks: int = 1, spans=None):
     """`sum_d a_i,d b_j,d 2^(gq_i - g_j)` of a chunk's rows `j` of one document that `i` reads (`_decays`),
     `[B, NC, Hv, C, C]`: `a`, `b` `[B, NC, C, Hv, D]`."""
-    decays = _decays(gc, documents, per_key=per_key, readout=readout, ranks=ranks)
+    decays = _decays(gc, documents, per_key=per_key, readout=readout, ranks=ranks, spans=spans)
     if per_key:
         return jnp.einsum("bnihd,bnjhd,bnhijd->bnhij", a, b, decays)
     return jnp.einsum("bnihd,bnjhd->bnhij", a, b) * decays
@@ -218,19 +220,45 @@ def _leaving(x, gc, fall, leaving):
     return _scaled(x, jnp.where(live, fall[:, :, None] - gc, -jnp.inf))
 
 
-def _wu_meaning(k, v, beta, g, reads, table, *, decay: str):
+def _spans(steps):
+    """A head's chunk exponents from its tokens' steps `[B, NC, C, Hv]` (zero past its tokens): each row
+    pair's, the steps past row `j` up to row `i` summed `[B, NC, Hv, C, C]`, and each row's own from the
+    chunk's start `[B, NC, C, Hv]`, sums of the steps alone, so their transposes sum each step's terms with no
+    difference of two sums that share them (`_wu_bwd_decomp`'s `step_decay`)."""
+    rows = jnp.arange(CHUNK)
+    upto = jnp.where(rows[None, :] <= rows[:, None], jnp.moveaxis(steps, 2, 3)[..., None, :], 0)
+    reaching = jnp.flip(jnp.cumsum(jnp.flip(upto, -1), -1), -1)
+    pairs = jnp.concatenate([reaching[..., 1:], jnp.zeros_like(reaching[..., :1])], axis=-1)
+    return pairs, jnp.moveaxis(reaching[..., 0], -1, 2)
+
+
+def _steps_of(gc, documents, held):
+    """Each chunk row's step `[B, NC, C, Hv]` of a head's cumulative exponents `gc`, which restart at each
+    document's first row: its exponent less the row's before within its document, zero past its tokens."""
+    first = jnp.concatenate([jnp.ones_like(documents[..., :1], bool),
+                             documents[..., 1:] != documents[..., :-1]], axis=-1)
+    prior = jnp.concatenate([jnp.zeros_like(gc[:, :, :1]), gc[:, :, :-1]], axis=2)
+    return jnp.where(held[..., None], jnp.where(first[..., None], gc, gc - prior), 0)
+
+
+def _wu_meaning(k, v, beta, g, reads, table, *, decay: str, steps=None):
     """The WY launch's meaning: each chunk's `A = tril(beta_i R_i.K_j 2^(g_i - g_j), -1)` of one document's
     rows (`R` the reads, else the keys), its inverse `T = (I + A)^-1`, `W = T (beta R 2^g)` (its rows past the
     chunk's first document zero, the entering state none of theirs) and `U = T (beta V)`, each in the tokens'
-    dtype; `k` and `reads` a value head's."""
+    dtype; `k` and `reads` a value head's. A head's exponents formed of its chunk rows' `steps` where given
+    (`_spans`)."""
     length, per_key = v.shape[1], decay == "per_key_dim"
     at, held, _ = _laid(table, length)
     documents = _documents(table)
     entering, _, _ = _ends(documents)
     kc, vc, bc = (_chunked(x, at, held) for x in (k, v, beta))
     rc = kc if reads is None else _chunked(reads, at, held)
-    gc = _chunked(g, at) if g is not None else jnp.zeros(bc.shape, jnp.float32)
-    a = jnp.tril(_scores(rc, kc, gc, documents, per_key), -1) * jnp.moveaxis(bc, 2, 3)[..., None]
+    spans = None
+    if steps is not None:
+        spans, gc = _spans(steps)
+    else:
+        gc = _chunked(g, at) if g is not None else jnp.zeros(bc.shape, jnp.float32)
+    a = jnp.tril(_scores(rc, kc, gc, documents, per_key, spans=spans), -1) * jnp.moveaxis(bc, 2, 3)[..., None]
     eye = jnp.eye(CHUNK, dtype=a.dtype)
     inverse = jax.scipy.linalg.solve_triangular(eye + a, jnp.broadcast_to(eye, a.shape), lower=True,
                                                 unit_diagonal=True)
@@ -477,10 +505,13 @@ def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, own=None
                  accurate=accurate, uses_pdl=uses_pdl)
 
 
-def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: bool = False, **attrs):
+def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: bool = False,
+                   step_decay: bool = False, **attrs):
     """The WY launch's transpose: the gradients of the keys (a value head's), values, write gates and, with a
     decay, the cumulative exponents, and with reads of the correction's own theirs (a value head's), from
-    `W`'s and `U`'s, the WY launch's meaning's pullback."""
+    `W`'s and `U`'s, the WY launch's meaning's pullback; under `step_decay` (a head's decay) each token's
+    natural-log step's instead, the meaning's exponents formed of the steps (`_spans`), whose pullback sums
+    each step's terms with no difference (`_wy_key_decomp`'s, row 21335)."""
     del attrs
     k, v, beta = operands[:3]
     (g, reads), at = _take_optional(operands, 3, decay != "none", has_reads)
@@ -495,15 +526,23 @@ def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: b
     if reads is not None:
         wide["reads"] = _grouped(reads, heads).astype(jnp.float32)
 
+    stepped = step_decay and g is not None
+    if stepped:
+        at, held, _ = _laid(table, v.shape[1])
+        wide["steps"] = _steps_of(_chunked(wide.pop("g"), at), _documents(table), held)
+
     def meaning(wide):
         return _wu_meaning(wide["k"], wide["v"], wide["beta"], wide.get("g"), wide.get("reads"), table,
-                           decay=decay)
+                           decay=decay, steps=wide.get("steps"))
 
     (w, u, a), pulled = jax.vjp(meaning, wide)
     (grads,) = pulled((dw.astype(w.dtype), du.astype(u.dtype), jnp.zeros_like(a)))
     formed = [grads["k"].astype(k.dtype), grads["v"].astype(v.dtype),
               grads["beta"].astype(widened(beta).dtype)]
-    if g is not None:
+    if stepped:
+        # A step in base two is the natural-log one over ln 2.
+        formed.append(_tokened(grads["steps"] / jnp.log(2.0), at, held, v.shape[1], widened(g).dtype))
+    elif g is not None:
         formed.append(grads["g"].astype(widened(g).dtype))
     if reads is not None:
         formed.append(grads["reads"].astype(reads.dtype))
@@ -511,14 +550,16 @@ def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: b
 
 
 def recurrence_chunk_wu_bwd(k, v, beta, inverse, dw, du, g=None, reads=None, chunks=None, *,
-                            decay: str = "per_head", accurate: bool | None = None, uses_pdl: bool = False):
+                            decay: str = "per_head", step_decay: bool = False, accurate: bool | None = None,
+                            uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_wu_bwd`: `(dK [B, T, Hv, Dk], dV, dbeta[, dG][, dR [B, T, Hv, Dk]])` of the
     WY launch's operands and inverse, `W`'s and `U`'s gradients, a correction's reads of its own and a packed
-    row's table where given; with reads, `dK` the keys' through the Gram's columns alone."""
+    row's table where given; with reads, `dK` the keys' through the Gram's columns alone; `dG` each token's
+    step's where `step_decay` (`_wu_bwd_decomp`)."""
     ops = [x for x in (k, v, beta, g, reads, inverse, dw, du, chunks) if x is not None]
     return _emit("rime.recurrence_chunk_wu_bwd", _wu_bwd_decomp, *ops, decay=decay,
-                 has_reads=reads is not None, has_chunks=chunks is not None, accurate=accurate,
-                 uses_pdl=uses_pdl)
+                 has_reads=reads is not None, has_chunks=chunks is not None,
+                 **({"step_decay": True} if step_decay else {}), accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool = False,
@@ -630,8 +671,37 @@ def recurrence_chunk_bwd_dq_dh(q, k, dout, w=None, g=None, dh_final=None, chunks
                  **({"wide": True} if wide else {}), accurate=accurate, uses_pdl=uses_pdl)
 
 
+def _exclusive_sums(x, axis: int):
+    """`x`'s sums along `axis` of the entries before each, zero at the first: a prefix of no difference."""
+    shifted = jnp.moveaxis(x, axis, -1)
+    shifted = jnp.concatenate([jnp.zeros_like(shifted[..., :1]), shifted[..., :-1]], axis=-1)
+    return jnp.moveaxis(jnp.cumsum(shifted, axis=-1), -1, axis)
+
+
+def _step_decays(qc, kc, ds, decays, entered, leaving, through, last, readout: str):
+    """Each chunk token's natural-log step's gradient `[B, NC, C, Hv]` of a head's decay (`_wy_key_decomp`'s
+    `step_decay`), mamba_ssm's (`_chunk_scan_bwd_ddAcs_stable`): a step `k` scales every product whose
+    exponent spans it, `2^(gq_i - g_j)` for `j < k <= q(i)`, `q(i)` the token whose exponent query `i` reads
+    (`_queried`: its own, before its update its token's before), so its gradient sums those products' terms
+    alone: the chunk's scores' (`dS_ij Q_i.K_j 2^(gq_i - g_j)`, `ds` and `decays` of one document's read
+    pairs), the entering state's reads by the queries past it (`Q_i.entered_i`), the writes before it to the
+    leaving state (`K_j.leaving_j`) and the state passing the whole chunk (`through`, `<H_c, dH_{c+1}>
+    2^g_last` where one document spans it); none past the chunk's `last` token."""
+    rows = jnp.arange(CHUNK)
+    queried = rows - (readout == "before")
+    # Whether query `i`'s exponent spans step `k`: `k <= q(i)`, its lower end past `j` taken with the sums.
+    reach = queried[:, None] >= rows[None, :]
+    scores = widened(ds) * decays * jnp.einsum("bnihd,bnjhd->bnhij", qc, kc)
+    spanned = jnp.sum(jnp.where(reach, _exclusive_sums(scores, -1), 0), axis=-2)
+    reads = jnp.moveaxis(jnp.sum(qc * entered, axis=-1), 2, 3)
+    entering = jnp.sum(jnp.where(reach, reads[..., :, None], 0), axis=-2)
+    writes = _exclusive_sums(jnp.sum(kc * leaving, axis=-1), 2)
+    steps = jnp.moveaxis(spanned + entering, 2, 3) + writes + through[:, :, None]
+    return jnp.where((rows <= last[..., None])[..., None], steps, 0)
+
+
 def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = False, readout: str = "after",
-                   ranks: int = 1, **attrs):
+                   ranks: int = 1, step_decay: bool = False, **attrs):
     """The per-chunk backward's meaning, a value head's gradients in the tokens' dtype: `dQ` through the
     entering state and the chunk's scores (`dS = dO V_new^T`, each query reading the state its `readout`
     names), `dK` through the exit state's adjoint and the scores, `dW = -dV_new H_c^T` under the delta rule,
@@ -639,7 +709,11 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     before's (whose exponent it reads), the chunk's last token adding its end's terms; each the forward's of
     its chunk's documents (`_ends`: the scores one document's, `dQ`'s entering term its first document's
     rows', `dK`'s exit term its last's, the entering state's end term none where a document starts past its
-    first row)."""
+    first row). Under `step_decay` (a head's decay) its last output is each token's own natural-log step's
+    gradient instead (`_step_decays`), every term a product whose exponent spans the step, summed with no
+    difference: `dG`'s terms cancel inside its reverse sum to a step's (a score's own pair in `Q dQ` and in
+    `K dK`, each pair spanning no step between its ends), which a decay near zero or a saturated gate leaves
+    to the rounding of a product a step's gradient is orders below (row 21335)."""
     del attrs
     q, k, corrected, dout, states, exits = operands[:6]
     (dcorrected, g, table), _ = _take_optional(operands, 6, delta_rule, decay != "none", has_chunks)
@@ -670,7 +744,13 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     if dcorrected is not None:
         dw = -jnp.einsum("bnihv,bhndv->bnihd", _chunked(dcorrected, at, held), entering)
         grads.append(_tokened(dw, at, held, length, k.dtype))
-    if g is not None:
+    if g is not None and step_decay:
+        # The scalar state inner product reads the live tapes in full precision.
+        held_states = jnp.einsum("bhndv,bhndv->bnh", widened(states), widened(exits)) * whole[..., None]
+        steps = _step_decays(qc, kc, ds, decays, entered * first[..., None, None], inter_k,
+                             held_states * jnp.exp2(fall), last, readout)
+        grads.append(_tokened(steps, at, held, length, widened(g).dtype))
+    elif g is not None:
         # The scalar state inner product reads the live tapes in full precision.
         held_states = (jnp.einsum("bhndv,bhndv->bnhd", widened(states), widened(exits))
                        * whole[..., None, None])
@@ -689,12 +769,14 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
 
 def recurrence_chunk_bwd_wy_key(q, k, corrected, dout, states, exits, dcorrected=None, g=None, chunks=None,
                                 *, decay: str = "per_head", delta_rule: bool = True, readout: str = "after",
-                                ranks: int = 1, accurate: bool | None = None, uses_pdl: bool = False):
+                                ranks: int = 1, step_decay: bool = False, accurate: bool | None = None,
+                                uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_bwd_wy_key`: `(dQ, dK[, dW][, dG])`, a value head's, of the scaled queries,
     keys, `V_new`, the output's gradient, each chunk's entering state (`H_c`) and exit adjoint (`dH_{c+1}`),
     `dV_new` under the delta rule, the cumulative decays and a packed row's table where given; each query
-    reading the state its `readout` names (`recurrence_chunk_o`'s)."""
+    reading the state its `readout` names (`recurrence_chunk_o`'s); `dG` each token's step's gradient where
+    `step_decay` (`_step_decays`)."""
     ops = [x for x in (q, k, corrected, dout, states, exits, dcorrected, g, chunks) if x is not None]
     return _emit("rime.recurrence_chunk_bwd_wy_key", _wy_key_decomp, *ops, decay=decay, delta_rule=delta_rule,
-                 has_chunks=chunks is not None, **_readout(readout, ranks), accurate=accurate,
-                 uses_pdl=uses_pdl)
+                 has_chunks=chunks is not None, **_readout(readout, ranks),
+                 **({"step_decay": True} if step_decay else {}), accurate=accurate, uses_pdl=uses_pdl)
