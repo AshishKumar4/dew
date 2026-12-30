@@ -12,7 +12,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 21283, 21304, 5284, 5285]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 21300]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284, 21301]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284]
 - The kernel challenge's lessons in the templates. [5271]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20729, 20731, 20748, 20749, 20769, 20922, 21100, 21151, 21251, 21302, 21303, 21324]
 - P0 findings. [16706, 20045, 20046, 20063, 20885]
@@ -48,7 +48,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 21305, 21307, 21323]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 20727, 20759, 21305, 21307]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
