@@ -928,7 +928,11 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
         env_sh = tmp_path / "nvgpu" / "env.sh"
         env_sh.parent.mkdir(parents=True, exist_ok=True)
         env_sh.write_text("#!/bin/sh\n")
-        assert silicon_cal._should_run_oracle("B300_SXM6_AC", env_sh.parent, "auto") is False
+        from dew._rime import facts as rime_facts
+
+        b300_sku = rime_facts.sku_for_device(B300, pinned_only=True)
+        assert b300_sku is not None
+        assert silicon_cal._should_run_oracle(b300_sku, env_sh.parent, "auto") is False
 
 
 def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():

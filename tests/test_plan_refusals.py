@@ -438,20 +438,31 @@ def test_loss_shape_reuses_across_remat_and_replays_trunk_across_head_tile():
             Jump(r_base, 0, 0, 0, closest=True, defaults=(d0, d1)),
             r_base, (1,), ["start"], lambda *_a: None, lambda *_a, **_kw: None)
         assert got == 1 and len(waves) == want_waves and d1 not in asked_places, (procs, waves, asked_places)
+    _check_rime_cuda_quiesces_beside_before_fitting(batch)
 
-    # 6. Live Stage 6 (`rime_cuda`) GPUs quiesce speculative `beside` compiles strictly before `fitting`.
+
+def _check_rime_cuda_quiesces_beside_before_fitting(batch) -> None:
+    """Live Stage 6 (`rime_cuda`) GPUs quiesce speculative `beside` compiles strictly before `fitting`."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch
+
+    class _FakeExe:
+        @staticmethod
+        def memory_analysis():
+            return None
+
     events: list[str] = []
     rime_dev = SimpleNamespace(platform="rime_cuda", process_index=0,
                                client=SimpleNamespace(runtime_type="pjrt_c_api"))
     rime_mesh = SimpleNamespace(devices=SimpleNamespace(flat=[rime_dev]))
     cand = SimpleNamespace(lowered=object(), sampled=None, prepare=None, commit=None, held=0, built=0,
                            resident={}, micro=batch, most_freed=0)
-    fake_exe = SimpleNamespace(memory_analysis=lambda: None)
     fake_search = SimpleNamespace(
         mesh=rime_mesh, ahead=None, refusals=[], probes=[],
         beside=SimpleNamespace(workers=1, quiesce=lambda: events.append("quiesce")),
         compiled_options=lambda _c: None, compiled_key=lambda *_a: "k",
-        _taken=lambda _k: fake_exe, _retain=lambda *_a, **_kw: None,
+        _taken=lambda _k: _FakeExe(), _retain=lambda *_a, **_kw: None,
         fitting=lambda *_a, **_kw: (events.append("fitting") is None, 1, None), current=dict,
         held=lambda _c: 0, gathers=lambda _e: None,
     )
