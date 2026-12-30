@@ -369,15 +369,16 @@ class Beside(nn.Module):
         return context.attended(query, *own, None).astype(query.dtype)
 
 
-@pytest.mark.parametrize('target', [None, 'sm103'], ids=['gathered', 'launched'])
+@pytest.mark.parametrize('arm', ['gathered', 'launched', 'joined'])
 @pytest.mark.parametrize('window', [None, 16], ids=['global', 'local'])
 @pytest.mark.parametrize('page_size', [None, 16], ids=['dense', 'paged'])
-def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, target):
+def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, arm):
     """A block's bf16 queries over a cached context and the block's own keys, computed as one softmax over
     both, on par with the formula in fp32 from float64 (check 1), whatever each row holds: no context, a few
     tokens, more than a ring of 16, and as many as were written. Where Rime's decode takes the list, its
     launch reads the store's own buffers, a paged context's pool among them, and goes on from the block's
-    softmax."""
+    softmax; where the run names jax.nn's attention, that reads the context and the block joined, its
+    weights rounded to the values' dtype as jax.nn rounds them."""
     from test_contracts_attention import _composites
 
     counts = np.array([0, 3, 40, CONTEXT[1]])
@@ -388,10 +389,12 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, targe
                         *((CONTEXT[0], block, 2, width),) * 2, dtype=jnp.bfloat16)
     beside = Beside(KVCache(page_size=page_size), window)
     step = functools.partial(beside.apply, valid=valid, mutable=['cache'])
+    within = {'gathered': contextlib.nullcontext, 'launched': functools.partial(generation.assumed, 'sm103'),
+              'joined': functools.partial(generation.chosen, attention='xla')}[arm]
 
     def attended(*operands):
         cache = beside.init(jax.random.key(0), *operands, valid=valid)['cache']
-        with contextlib.nullcontext() if target is None else generation.assumed(target):
+        with within():
             return step({'cache': cache}, *operands)[0]
 
     def formula(query, keys, values, own_keys, own_values):
@@ -401,14 +404,16 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, targe
         logits = jnp.einsum('bthd,bshd->bhts', wide(query), held) / np.sqrt(width)
         sees = np.concatenate([seen, np.ones((CONTEXT[0], block), bool)], axis=1)[:, None, None]
         weights = jax.nn.softmax(jnp.where(sees, logits, -jnp.inf), axis=-1)
+        if arm == 'joined':
+            weights = weights.astype(query.dtype)
         return jnp.einsum('bhts,bshd->bthd', weights, read).astype(query.dtype)
 
-    assert_as_exact(attended, formula, draw, f'a block beside its context, {page_size}, {window}, {target}',
+    assert_as_exact(attended, formula, draw, f'a block beside its context, {page_size}, {window}, {arm}',
                     seeds=16)
     cache = nn.unbox(beside.init(jax.random.key(0), *draw(0), valid=valid))['cache']
-    with contextlib.nullcontext() if target is None else generation.assumed(target):
+    with within():
         launches = _composites(jax.make_jaxpr(step)({'cache': cache}, *draw(0)), include_decode=True)
-    assert bool(launches) == (target is not None)
+    assert bool(launches) == (arm == 'launched')
     if launches:
         reads = [launch for launch in launches if launch['name'] != 'rime.attention_decode_merge']
         for name in ('cached_key', 'cached_value'):
@@ -417,14 +422,16 @@ def test_a_block_and_its_stored_context_are_one_softmax(page_size, window, targe
         assert any(launch.get('initial') == 'carried_values' for launch in launches), launches
 
 
-@pytest.mark.parametrize('target, named, dtype, kernel', [
-    ('sm103', None, 'bfloat16', 'rime'), ('sm103', None, 'float32', 'reference'),
-    ('sm103', 'xla', 'bfloat16', 'xla'), (None, None, 'float32', 'reference'), (None, 'xla', 'float32', 'xla')])
-def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target, named, dtype, kernel):
+@pytest.mark.parametrize('target, named, dtype, preferred, kernel', [
+    ('sm103', None, 'bfloat16', 'rime', 'rime'), ('sm103', None, 'float32', 'rime', 'reference'),
+    ('sm103', 'xla', 'bfloat16', 'xla', 'xla'), (None, None, 'float32', 'reference', 'reference'),
+    (None, 'xla', 'float32', 'xla', 'reference'), (None, 'rime', 'float32', 'rime', 'rime')])
+def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target, named, dtype, preferred,
+                                                                         kernel):
     """The kernel a run names for its attention reads a block's cached context too, and the read says which
-    ran: Rime's launch where a GPU takes the list; on a GPU that does not, the block's own read, with why;
-    another named one over the context and the block joined, to the same output. A named one that does not
-    take the call refuses it."""
+    ran and why another did: Rime's launch where a GPU takes the list, else the block's own read; a named one
+    over the context and the block joined, by the attention's own rules, which hand jax.nn's long fp32 sums
+    on a CPU to the reference and refuse a kernel the target has not."""
     valid = np.arange(CONTEXT[1])[None] < np.array([0, 3, 40, CONTEXT[1]])[:, None]
     operands = normal_drawn(0x3C7F, (CONTEXT[0], 8, 4, 64), *((*CONTEXT, 2, 64),) * 2,
                             *((CONTEXT[0], 8, 2, 64),) * 2, dtype=jnp.dtype(dtype))(0)
@@ -435,20 +442,16 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
         named_here = {} if name is None else {'attention': name}
         with contextlib.nullcontext() if target is None else generation.assumed(target), (
                 generation.chosen(**named_here)), generation.routes() as routes:
-            made = jax.make_jaxpr(lambda *given: beside.apply({'cache': cache}, *given, valid=valid,
-                                                              mutable=['cache'])[0])(*operands)
-        return made, [each for each in routes if each.choice == generation.Choice.ATTENTION]
+            jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
+                {'cache': cache}, *operands)
+        return [each for each in routes if each.choice == generation.Choice.ATTENTION]
 
-    program, [route] = read(named)
-    assert (route.kernel, route.forced) == (kernel, named)
-    declined = target is not None and kernel == 'reference'
-    assert (route.preferred == 'rime' and route.refusal is not None) if declined else route.refusal is None
+    [route] = read(named)
+    assert (route.preferred, route.kernel, route.forced) == (preferred, kernel, named)
+    assert (route.refusal is not None) == (kernel != preferred)
     if target is None:
-        ran, plain = (jax.core.eval_jaxpr(each.jaxpr, each.consts, *operands)[0]
-                      for each in (program, read('reference')[0]))
-        np.testing.assert_allclose(ran, plain, rtol=1e-5, atol=1e-6)
-        with pytest.raises(KernelRefused, match='rime'):
-            read('rime')
+        with pytest.raises(KernelRefused):
+            read('cudnn')
 
 
 @attending('reference')
