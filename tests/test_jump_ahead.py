@@ -699,14 +699,15 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_and_keeps_each_links_p
 
 @contextlib.contextmanager
 def beside_compile() -> Iterator[None]:
-    """The first compile on the compile point's pool (`compiling.submitted`, its threads `dew-compile`), the
-    start's, which its search runs beside its main thread (`FitSearch.beside_start`), ends only once the main
-    thread has begun a trace after it began (the step lowered beside it), or two minutes on: what a search
-    lowers beside its start's compile is lowered whatever XLA's pace, the compile still running when the
-    search reads whether it runs. Every later one ends as XLA ends it: the programs a start compiles together
-    past its search (`ahead.started`) are waited on by the main thread, which traces nothing meanwhile (held
-    as the first was, each held the two minutes). Heard through JAX's events of a trace and of a backend
-    compile, each timed where it ends (`jax.monitoring`), the tests' persistent cache off."""
+    """The first compile on the compile point's pool (`compiling.submitted`, its threads `dew-compile_<n>`,
+    not one begun behind on `dew-compile-ahead`), the start's, which its search runs beside its main thread
+    (`FitSearch.beside_start`), ends only once the main thread has begun a trace after it began (the step
+    lowered beside it), or two minutes on: what a search lowers beside its start's compile is lowered
+    whatever XLA's pace, the compile still running when the search reads whether it runs. Every later one
+    ends as XLA ends it: the programs a start compiles together past its search (`ahead.started`) are waited
+    on by the main thread, which traces nothing meanwhile (held as the first was, each held the two
+    minutes). Heard through JAX's events of a trace and of a backend compile, each timed where it ends
+    (`jax.monitoring`), the tests' persistent cache off."""
     traced: list[float] = []
     held = threading.Lock()
 
@@ -714,7 +715,7 @@ def beside_compile() -> Iterator[None]:
         now = time.monotonic()
         if threading.current_thread() is threading.main_thread() and EVENTS.get(event) == "traced":
             traced.append(now - duration)
-        elif (threading.current_thread().name.startswith("dew-compile") and event == BACKEND
+        elif (threading.current_thread().name.startswith("dew-compile_") and event == BACKEND
               and held.acquire(blocking=False)):
             begun = now - duration
             while not any(start >= begun for start in traced) and time.monotonic() < now + 120:
