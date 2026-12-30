@@ -478,7 +478,8 @@ def _aval_elements(atom: jcore.Var | jcore.Literal) -> int:
 def _zero_cost_xla(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` is a zero-cost view, metadata op, identity op, or host-folded scalar constant."""
     prim = equation.primitive
-    if prim in _VIEW_PRIMITIVES or prim.name in programs.MOVES or programs.ordered_reshape(equation):
+    if (prim in _VIEW_PRIMITIVES or prim.name in programs.MOVES or programs.ordered_reshape(equation)
+            or programs.metadata_tag(equation) is not None):
         return True
     if (all(_aval_elements(out) <= 1 for out in equation.outvars)
             and all(isinstance(atom, jcore.Literal) or _aval_elements(atom) <= 1

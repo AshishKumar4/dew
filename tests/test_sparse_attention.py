@@ -1205,30 +1205,45 @@ def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_
                                "declined at its widest": (192, [200, 192])}[way]
 
 
-def test_a_mixed_price_traces_its_computation_once_and_holds_it_while_its_facts_hold():
-    """`launches.mixed_seconds` of a computation of a Rime launch (an indexer's scores) beside XLA's work
-    around it, for a B200 (a ranking pass's price, `qsa._widest_pass`'s widths): one typed trace states its
-    launches' plans and the work around them, none traced again to quote the launches, and a call alike reads
-    the price held, untraced, while the facts it read answer alike (`composites.held_verdict`); a B300's is
-    another target's, traced afresh."""
-    from dew._rime.composites import indexer_scores
+def test_a_mixed_price_quotes_the_launches_its_program_keeps_beside_the_work_around_them():
+    """`launches.mixed_seconds` of a product on Rime's GEMM (bf16 [256, 512] by [384, 512]^T) whose rows XLA
+    then sums, for a B200, from one trace held for a call alike: the launch as Rime's planner quotes it
+    beside the sum as Rime prices XLA's work, each priced alone; a launch the program drops quoted nowhere,
+    its price the work it keeps; and where the GPU's facts leave the planner declining the launch (4 KiB of
+    shared memory a block), no price, the planner's reason stated, never the work around it alone."""
+    from dew._rime.composites import gemm
     from dew.nn.kernels import generation, launches
+    from dew.nn.kernels.targets import GpuTarget
 
     traced = []
 
-    def scored(query, keys):
+    def summed(a, b):
         traced.append(None)
-        return jnp.max(indexer_scores(query, keys, 0.125), axis=-1)
+        return jnp.sum(gemm(a, b).astype(jnp.float32), axis=-1)
 
-    query = jax.ShapeDtypeStruct((1, 64, 4, 32), jnp.bfloat16)
-    keys = jax.ShapeDtypeStruct((1, 512, 32), jnp.bfloat16)
+    def dropped(a, b):
+        gemm(a, b)
+        return jnp.sum(a.astype(jnp.float32), axis=-1)
+
+    a = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    b = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16)
+    rows = jax.eval_shape(gemm, a, b)
     with generation.assumed("sm100"):
-        first = launches.mixed_seconds(("scores", 512), scored, query, keys)
-        again = launches.mixed_seconds(("scores", 512), scored, query, keys)
-    assert len(traced) == 1 and first == again, (traced, first, again)
-    with generation.assumed("sm103"):
-        launches.mixed_seconds(("scores", 512), scored, query, keys)
-    assert len(traced) == 2, traced
+        product = launches.mixed_seconds(("product",), gemm, a, b)
+        around = launches.mixed_seconds(("its rows' sum",), lambda made: jnp.sum(made.astype(jnp.float32),
+                                                                                  axis=-1), rows)
+        whole = launches.mixed_seconds(("product, summed",), summed, a, b)
+        again = launches.mixed_seconds(("product, summed",), summed, a, b)
+        kept = launches.mixed_seconds(("product dropped",), dropped, a, b)
+        alone = launches.mixed_seconds(("operand summed",), lambda a, b: jnp.sum(a.astype(jnp.float32),
+                                                                                 axis=-1), a, b)
+    assert product.seconds and around.seconds and len(traced) == 1, (product, around, traced)
+    assert whole == again == launches.Mixed(product.seconds + around.seconds), (whole, product, around)
+    assert kept == alone and kept.seconds, (kept, alone)
+    small = GpuTarget("sm100", "NVIDIA B200", shared_limit=4 * 1024, multiprocessors=148, host_links={})
+    with generation.assumed(small):
+        declined = launches.mixed_seconds(("product, summed",), summed, a, b)
+    assert declined.seconds is None and declined.declined, declined
 
 
 @pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])

@@ -183,9 +183,9 @@ class Mixed(NamedTuple):
 
 def mixed_seconds(asked, function: Callable, *operands) -> Mixed:
     """`function`'s seconds at `operands` on the GPU a call is chosen for, as its routes trace it, from one
-    typed trace (`_mixed`): its Rime launches as Rime's planner plans them as they trace, the XLA work around
-    them as Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); none where no GPU is
-    targeted, Rime's planner states no price for a launch (it prices its GEMMs' alone) or declines one, or
+    typed trace (`_mixed`): each Rime launch its program keeps live as Rime's planner quotes it, the XLA work
+    around them as Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); none where no GPU
+    is targeted, Rime's planner states no price for a launch (it prices its GEMMs' alone) or declines one, or
     XLA's work is unpriced. Held for every call alike, `asked` its key, beside the facts it read
     (`composites.held_verdict`). What a caller weighing ways to run one computation (a ranking's pass widths,
     `dew.nn.qsa`) reads of each."""
@@ -199,25 +199,39 @@ def mixed_seconds(asked, function: Callable, *operands) -> Mixed:
 
 
 def _mixed(sm: str, function: Callable, operands: tuple) -> Mixed:
-    """`mixed_seconds`' price of `function` at `operands` for target `sm` from its one trace: the plans its
-    Rime launches state as it traces (`composites.plans`, `composites.quoted`) beside the XLA work around them
-    in the same program."""
+    """`mixed_seconds`' price of `function` at `operands` for target `sm` from its one trace, its Rime
+    launches traced as themselves (`composites.launch_prices`): the verdicts the launches its program keeps
+    live state (`_live_launches`, `composites.quoted`) beside the XLA work around them in the same program."""
     from dew._rime import composites, pricing
 
-    with composites.plans(sm) as calls:
+    with composites.launch_prices(sm):
         traced = priced_trace(function, *operands)
     flat = pricing.flattened_live(traced.jaxpr, _opened_for_pricing)
     if flat is None:
         return Mixed(None)
-    launched = 0.0
-    if any(programs.is_rime_composite(equation) for equation in flat.eqns):
-        quoted = composites.quoted(calls)
-        if quoted.reason is not None or quoted.seconds is None:
-            return Mixed(None, quoted.reason)
-        launched = quoted.seconds
+    live = _live_launches(flat)
+    quoted = composites.quoted(live) if live else composites.Quote(None, 0.0)
+    if quoted.reason is not None or quoted.seconds is None:
+        return Mixed(None, quoted.reason)
     around = pricing.segments_priced(flat, generation.gpu_target(), _opened_for_pricing,
                                      programs.is_rime_composite)
-    return Mixed(None if around is None else launched + around[0])
+    return Mixed(None if around is None else quoted.seconds + around[0])
+
+
+def _live_launches(flat: jax_core.Jaxpr) -> list:
+    """Each Rime launch live in `flat` (a price's trace, `composites.launch_prices`) and the planner's verdict
+    its results state (`composites.stated_quote`), once a launch however many of its results it states it
+    on: a launch the program drops quoted nowhere."""
+    from dew._rime import composites
+
+    made = {var: at for at, equation in enumerate(flat.eqns) if programs.is_rime_composite(equation)
+            for var in equation.outvars}
+    stated = {}
+    for equation in flat.eqns:
+        if (tag := programs.metadata_tag(equation)) is not None and (
+                verdict := composites.stated_quote(tag)) is not None:
+            stated[made[equation.invars[0]]] = verdict
+    return list(stated.values())
 
 
 def _opened_for_pricing(equation: jax_core.JaxprEqn):
