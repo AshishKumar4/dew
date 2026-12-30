@@ -112,23 +112,25 @@ def _parts(value) -> Iterator:
         yield wrapped
 
 
-def _requested(test) -> Iterator:
+def _requested(test, used: tuple[str, ...]) -> Iterator:
     """The fixtures `test` names, as its module or the tests' conftest defines them, and theirs in turn: its
-    own arguments', never an autouse fixture's, which every test takes."""
-    requesting, read = [inspect.unwrap(test)], set()
-    while requesting:
-        function = requesting.pop()
-        if not isinstance(function, types.FunctionType) or function in read:
+    own arguments' and those its marks use (`used`, `pytest.mark.usefixtures`), never an autouse fixture's,
+    which every test takes."""
+    function = inspect.unwrap(getattr(test, "__func__", test))
+    # The test's module's and the tests' conftest's, where one is collected.
+    scopes = (function.__globals__, *(vars(each) for each in (sys.modules.get("conftest"),) if each))
+    pending, read = [*inspect.signature(function).parameters, *used], set()
+    while pending:
+        name = pending.pop()
+        if name in read:
             continue
-        read.add(function)
-        # The test's module's and the tests' conftest's, where one is collected.
-        scopes = (function.__globals__, *(vars(each) for each in (sys.modules.get("conftest"),) if each))
-        for name in inspect.signature(function).parameters:
-            for scope in scopes:
-                if name in scope:
-                    yield scope[name]
-                    requesting.append(inspect.unwrap(scope[name]))
-                    break
+        read.add(name)
+        found = next((scope[name] for scope in scopes if name in scope), None)
+        if found is not None:
+            yield found
+            fixture = inspect.unwrap(found)
+            if isinstance(fixture, types.FunctionType):
+                pending.extend(inspect.signature(fixture).parameters)
 
 
 def _named_in(value: str, names: frozenset[str]) -> bool:
@@ -137,15 +139,16 @@ def _named_in(value: str, names: frozenset[str]) -> bool:
     return value in names or not names.isdisjoint(re.findall(r"\w+", value))
 
 
-def compiles(test, params: dict) -> bool:
-    """Whether `test` (a test's function) with `params` puts a GPU target in force or names one."""
+def compiles(test, params: dict, used: tuple[str, ...] = ()) -> bool:
+    """Whether `test` (a test's function) with `params` and the fixtures its marks use puts a GPU target in
+    force or names one."""
     from dew.nn.kernels.targets import GpuTarget
 
     held, names = _entries()
     # A decorated test past its decorators' wrappers (functools.wraps', Hypothesis' `given`, whose closure
     # holds it).
     wrapper = _held(getattr(test, "__closure__", None) or ())
-    pending, read = [inspect.unwrap(test), *wrapper, *_requested(test), *params.values()], set()
+    pending, read = [inspect.unwrap(test), *wrapper, *_requested(test, used), *params.values()], set()
     while pending:
         value = pending.pop()
         if id(value) in read:
@@ -170,7 +173,9 @@ class _Inventory:
     def pytest_collection_finish(self, session):
         for item in session.items:
             callspec = getattr(item, "callspec", None)
-            if isinstance(item, pytest.Function) and compiles(item.obj, callspec.params if callspec else {}):
+            params = callspec.params if callspec else {}
+            used = tuple(name for mark in item.iter_markers("usefixtures") for name in mark.args)
+            if isinstance(item, pytest.Function) and compiles(item.obj, params, used):
                 self.listed.add(item.nodeid.split("[")[0])
 
 
