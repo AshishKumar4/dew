@@ -81,7 +81,8 @@ def test_the_compile_inventory_lists_tests_whose_generations_the_roster_derives_
     assert listed == sorted(set(listed)) and not [line for line in listed if "[" in line], listed
     assert ("tests/test_declared_cells_memory.py::"
             "test_a_gated_stacks_backward_holds_no_layers_outputs_past_its_layer") in listed, listed
-    assert sorted(line.split("test_targeted.py::")[1] for line in listed if "test_targeted.py::" in line) == [
+    # A file outside the rootdir is named by its tests alone (`::test_name`).
+    assert sorted(line.split("::", 1)[1] for line in listed if not line.startswith("tests/")) == [
         "TestByMethod::test_by_its_fixture", "test_by_a_name_in_capitals", "test_by_a_used_fixture",
         "test_by_a_word_of_a_name", "test_by_an_architecture", "test_by_an_interpreted_kernel"], listed
 
