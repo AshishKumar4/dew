@@ -1405,10 +1405,11 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
 @COMPILES_ON_CPU
 def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_once():
-    """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 1,024 rows, 128 by 64 features),
-    named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows into parts
-    (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm` returns them FP32,
-    rounded to bf16 once after, and its value is the product's of each group's rows rounded once."""
+    """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 1024 rows, 128 by 64
+    features), named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows
+    into parts (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm`
+    returns them FP32, rounded to bf16 once after, and its value is the product's of each group's rows
+    rounded once."""
     from dew._rime import composites
     from dew.nn.kernels import gemm, generation
 
