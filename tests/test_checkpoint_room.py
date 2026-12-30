@@ -453,12 +453,14 @@ def test_a_configured_resumes_after_hook_waits_on_a_second_handles_local_save_of
     config(2).train(Regression(), data(), name="run")
     outcome = []
 
-    def after(state, name: str) -> None:
+    def after(state, directory: str) -> None:
         def copied() -> None:
-            with config(3).trainer.checkpoints(name) as second:
+            # The run's own handle on its local tier, which first reads the run's copy of its last step.
+            with config(3).trainer.checkpoints("run") as second:
+                ended = second.local_save(int(state.step))
                 second.save_local(int(state.step), state, None)
                 second.wait()
-                outcome.append(second.local_save(int(state.step)) is not None)
+                outcome.append(ended is not None and second.local_save(int(state.step)) not in (None, ended))
 
         thread = threading.Thread(target=copied)
         thread.start()
