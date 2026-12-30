@@ -212,54 +212,6 @@
       "sm89": 1,
       "sm90": 1
      }
-    },
-    "transpose(jvp(Unet))/TimeProjection_0/GatedMLP_0/GatedMLP_0._down/DenseGeneral_1/DenseGeneral_1._linear/jvp(Unet)/TimeProjection_0/GatedMLP_0/GatedMLP_0._down/DenseGeneral_1/DenseGeneral_1._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/down_0_residual_0/temb_projection/temb_projection._linear/jvp(Unet)/down_0_residual_0/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/down_1_residual_0/temb_projection/temb_projection._linear/jvp(Unet)/down_1_residual_0/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/final_residual/temb_projection/temb_projection._linear/jvp(Unet)/final_residual/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/middle_res1_0/temb_projection/temb_projection._linear/jvp(Unet)/middle_res1_0/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/middle_res2_0/temb_projection/temb_projection._linear/jvp(Unet)/middle_res2_0/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/up_0_residual_0/temb_projection/temb_projection._linear/jvp(Unet)/up_0_residual_0/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(Unet))/up_1_residual_0/temb_projection/temb_projection._linear/jvp(Unet)/up_1_residual_0/temb_projection/temb_projection._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1
-     }
     }
    },
    "on": [
@@ -302,6 +254,30 @@
  "delta attention (KDA)": {
   "decode": {
    "fused": {
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/b_proj/b_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 -> f32": {
       "sm80": 8
@@ -317,11 +293,12 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/g_a_proj/g_a_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
       "sm120": 8,
       "sm90": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
-      "sm100": 8,
+      "sm100": 1,
       "sm103": 8,
       "sm90": 1
      }
@@ -335,50 +312,46 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm90": 1
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
-      "sm90": 8
+      "sm90": 7
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
      "bf16 f32 -> bf16": {
-      "sm100": 8,
-      "sm103": 8,
-      "sm90": 7
+      "sm100": 1,
+      "sm103": 1
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm90": 1
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
-      "sm90": 8
+      "sm90": 7
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decay/f_a_proj/f_a_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
       "sm120": 8,
       "sm90": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
-      "sm100": 8,
+      "sm100": 1,
       "sm103": 8,
       "sm90": 1
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decay/f_b_proj/f_b_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 -> f32": {
-      "sm120": 8,
-      "sm80": 8,
-      "sm86": 8,
-      "sm89": 8
-     },
-     "bf16 f32 -> f32": {
+     "bf16 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
       "sm90": 8
@@ -386,9 +359,48 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm90": 1
      },
      "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._decode_step/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
       "sm90": 8
@@ -396,12 +408,26 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm89": 1
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
       "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm120": 8,
+      "sm89": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 8,
+      "sm90": 1
      }
     }
    },
@@ -417,6 +443,16 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/b_proj/b_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 -> f32 f32": {
       "sm100": 1,
@@ -452,49 +488,54 @@
       "sm120": 1
      }
     },
-    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decay/f_b_proj/f_b_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
-     }
-    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
       "sm103": 1,
       "sm120": 1
      }
     },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
       "sm120": 1,
+      "sm89": 1,
+      "sm90": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm89": 1,
       "sm90": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/b_proj/b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/b_proj/b_proj._linear/cond/branch_0_fun/composite": {
@@ -507,11 +548,6 @@
      "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm103": 1,
       "sm120": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/g_b_proj/g_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/g_b_proj/g_b_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
@@ -532,11 +568,6 @@
       "sm120": 1
      }
     },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decay/f_b_proj/f_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decay/f_b_proj/f_b_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm103": 1
-     }
-    },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm103": 1,
@@ -545,22 +576,12 @@
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
@@ -568,25 +589,20 @@
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm89": 1,
       "sm90": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
       "sm120": 1,
+      "sm89": 1,
       "sm90": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
       "sm120": 1,
+      "sm89": 1,
       "sm90": 1
      }
     }
@@ -605,22 +621,189 @@
  "dense bf16, a user's": {
   "decode": {
    "fused": {
-    "CausalTransformer/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
-     "bf16 bf16 -> bf16": {
-      "sm80": 8,
-      "sm86": 8,
-      "sm89": 7
-     },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 8,
-      "sm89": 1
+      "sm86": 7,
+      "sm89": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
-      "sm90": 8
+      "sm103": 1,
+      "sm90": 7
      },
      "bf16 f32 f32 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
+     "bf16 bf16 -> bf16": {
+      "sm80": 1,
+      "sm86": 1
+     },
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm80": 7,
+      "sm86": 7,
+      "sm89": 8,
+      "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
      }
     }
    },
@@ -636,6 +819,56 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
      "bf16 bf16 -> bf16": {
       "sm120": 1,
@@ -645,188 +878,58 @@
       "sm90": 1
      },
      "bf16 f32 -> bf16": {
-      "sm100": 1
-     },
-     "bf16 f32 -> bf16 u8": {
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._down/down_proj/down_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._down/down_proj/down_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
       "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
       "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._down/down_proj/down_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._down/down_proj/down_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
@@ -856,7 +959,142 @@
  },
  "dense bf16, the lane's": {
   "decode": {
-   "fused": {},
+   "fused": {
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    }
+   },
    "on": [
     "sm80",
     "sm86",
@@ -869,98 +1107,104 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     }
    },
@@ -1003,7 +1247,139 @@
  },
  "gated delta net and its short conv": {
   "decode": {
-   "fused": {},
+   "fused": {
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_ba/in_proj_ba._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm89": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_qkvz/in_proj_qkvz._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm120": 8,
+      "sm89": 1,
+      "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 -> f32 bf16": {
+      "sm80": 7
+     },
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 bf16 f32 f32 -> f32 bf16": {
+      "sm120": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1
+     },
+     "bf16 f32 f32 f32 -> f32 bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    }
+   },
    "on": [
     "sm80",
     "sm86",
@@ -1016,89 +1392,104 @@
   },
   "train": {
    "fused": {
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_ba/in_proj_ba._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm89": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_qkvz/in_proj_qkvz._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
       "sm103": 1,
       "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm89": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_ba/in_proj_ba._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_ba/in_proj_ba._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
       "sm103": 1,
       "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm89": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_qkvz/in_proj_qkvz._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._project/in_proj_qkvz/in_proj_qkvz._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
       "sm103": 1,
       "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm89": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     }
    },
@@ -1116,48 +1507,181 @@
  "latent attention, a user's": {
   "decode": {
    "fused": {
-    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 8,
-      "sm90": 7
+      "sm86": 7,
+      "sm89": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
-      "sm90": 1
+      "sm103": 1,
+      "sm90": 7
      },
      "bf16 f32 f32 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decode_step/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7,
+      "sm90": 7
+     },
+     "bf16 f32 -> bf16": {
+      "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._decode_step/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
       "sm120": 8,
+      "sm86": 7,
+      "sm89": 7,
       "sm90": 7
+     },
+     "bf16 f32 -> bf16": {
+      "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
-      "sm90": 1
+      "sm103": 1,
+      "sm90": 7
      },
      "bf16 f32 f32 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 7
      }
     },
     "CausalTransformer/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
      "bf16 bf16 -> bf16": {
-      "sm80": 8,
-      "sm86": 8,
-      "sm89": 7
+      "sm80": 1,
+      "sm86": 1
      },
      "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 8,
-      "sm89": 1
+      "sm80": 7,
+      "sm86": 7,
+      "sm89": 8,
+      "sm90": 1
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
-      "sm90": 8
+      "sm103": 1,
+      "sm90": 7
      },
      "bf16 f32 f32 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 7
      }
     }
    },
@@ -1173,22 +1697,58 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm89": 1,
+      "sm90": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm100": 1,
       "sm120": 1
-     },
-     "bf16 bf16 f32 f32 -> bf16 u8": {
-      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm89": 1,
+      "sm90": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm100": 1,
       "sm120": 1
-     },
-     "bf16 bf16 f32 f32 -> bf16 u8": {
-      "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
@@ -1200,184 +1760,62 @@
       "sm90": 1
      },
      "bf16 f32 -> bf16": {
-      "sm100": 1
-     },
-     "bf16 f32 -> bf16 u8": {
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._down/down_proj/down_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._down/down_proj/down_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
       "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
       "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1,
-      "sm80": 1,
-      "sm89": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
+     "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
       "sm89": 1,
       "sm90": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
+     "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm120": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm80": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
+     "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm120": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._down/down_proj/down_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._down/down_proj/down_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm89": 1
-     },
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1,
-      "sm80": 1,
-      "sm89": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
+     "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
       "sm89": 1,
       "sm90": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
+     "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm120": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm80": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
+     "bf16 bf16 f32 f32 s32 -> bf16": {
       "sm120": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
@@ -1408,26 +1846,136 @@
  "latent attention, the lane's": {
   "decode": {
    "fused": {
-    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 8,
-      "sm90": 7
+      "sm86": 7,
+      "sm89": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._decode_step/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7,
+      "sm90": 7
+     },
+     "bf16 f32 -> bf16": {
       "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._attend/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._decode_step/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 8
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
+      "sm100": 7,
       "sm120": 8,
+      "sm86": 7,
+      "sm89": 7,
       "sm90": 7
+     },
+     "bf16 f32 -> bf16": {
+      "sm90": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 1,
+      "sm103": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
       "sm103": 8,
-      "sm90": 1
+      "sm90": 7
      }
     }
    },
@@ -1443,118 +1991,112 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1,
+      "sm89": 1,
+      "sm90": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 1,
+      "sm89": 1,
       "sm90": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm90": 1
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
       "sm120": 1,
-      "sm86": 1,
       "sm89": 1,
       "sm90": 1
-     },
-     "bf16 f32 -> bf16": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/gate_proj/gate_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/mlp._gate_and_up/up_proj/up_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._expand/kv_b_proj/kv_b_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
       "sm120": 1,
-      "sm86": 1,
       "sm89": 1,
       "sm90": 1
-     },
-     "bf16 f32 -> bf16": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._latents/kv_a_proj_with_mqa/kv_a_proj_with_mqa._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._queries/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm90": 1
+      "sm120": 1
      }
     }
    },
@@ -1589,10 +2131,11 @@
       "sm90": 1
      },
      "bf16 bf16 f32 -> bf16": {
+      "sm100": 1,
       "sm103": 1
      },
      "bf16 f32 -> bf16": {
-      "sm100": 8,
+      "sm100": 7,
       "sm103": 7,
       "sm90": 7
      }
@@ -1601,8 +2144,8 @@
      "bf16 bf16 bf16 -> bf16": {
       "sm120": 8,
       "sm80": 8,
-      "sm86": 8,
-      "sm89": 8,
+      "sm86": 1,
+      "sm89": 1,
       "sm90": 1
      },
      "bf16 bf16 f32 -> bf16": {
@@ -1638,8 +2181,29 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
      "bf16 f32 -> bf16": {
-      "sm100": 8,
+      "sm100": 7,
       "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
       "sm90": 7
      }
     }
@@ -1668,7 +2232,7 @@
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 -> bf16 bf16": {
+     "bf16 bf16 bf16 -> bf16": {
       "sm80": 1,
       "sm90": 1
      }
@@ -1695,7 +2259,7 @@
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 s32 -> f32": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
@@ -1704,7 +2268,15 @@
       "sm89": 1,
       "sm90": 1
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1,
+      "sm120": 1,
+      "sm86": 1,
+      "sm89": 1,
+      "sm90": 1
+     },
+     "bf16 bf16 f32 s32 -> f32": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
@@ -1715,7 +2287,7 @@
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 s32 -> f32": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
@@ -1724,7 +2296,15 @@
       "sm89": 1,
       "sm90": 1
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm100": 1,
+      "sm103": 1,
+      "sm120": 1,
+      "sm86": 1,
+      "sm89": 1,
+      "sm90": 1
+     },
+     "bf16 bf16 f32 s32 -> f32": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
@@ -1751,7 +2331,10 @@
    "fused": {
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
      "bf16 f32 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm80": 7,
+      "sm86": 7,
+      "sm89": 7
      },
      "f32 f32 f32 f32 -> bf16": {
       "sm100": 8,
@@ -1760,14 +2343,13 @@
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 -> f32 f32": {
+     "bf16 bf16 bf16 -> f32": {
       "sm120": 8,
-      "sm80": 8,
-      "sm86": 1
+      "sm80": 8
      },
-     "bf16 bf16 f32 -> f32 f32": {
+     "bf16 bf16 f32 -> f32": {
       "sm100": 1,
-      "sm103": 1,
+      "sm103": 8,
       "sm90": 8
      }
     },
@@ -1787,7 +2369,10 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
      "bf16 f32 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm80": 7,
+      "sm86": 7,
+      "sm89": 7
      },
      "f32 f32 f32 f32 -> bf16": {
       "sm100": 8,
@@ -1798,12 +2383,11 @@
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 -> f32": {
       "sm120": 8,
-      "sm80": 8,
-      "sm86": 1
+      "sm80": 8
      },
      "bf16 f32 f32 -> f32": {
       "sm100": 1,
-      "sm103": 1,
+      "sm103": 8,
       "sm90": 8
      }
     },
@@ -1834,34 +2418,42 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 -> f32 f32 f32": {
+     "bf16 bf16 bf16 -> f32": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
       "sm80": 1,
-      "sm86": 1,
       "sm90": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 -> f32 f32": {
+     "bf16 bf16 f32 -> f32": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
       "sm80": 1,
-      "sm86": 1,
       "sm90": 1
      }
     },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected/x_proj/x_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected/x_proj/x_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm90": 1
+    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected/x_proj/x_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected/x_proj/x_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 f32 -> bf16": {
-      "sm90": 1
+    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     }
    },
@@ -1880,15 +2472,26 @@
   "decode": {
    "fused": {
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f8e4m3fn s32 u32 -> bf16": {
+      "sm90": 16
+     },
+     "bf16 f32 f32 s32 u8 u8 -> bf16": {
+      "sm100": 8,
+      "sm103": 7,
+      "sm120": 7,
+      "sm80": 15,
+      "sm86": 1
+     },
      "bf16 f8e4m3fn s32 u32 -> f32": {
-      "sm120": 1,
+      "sm120": 2,
       "sm86": 1,
-      "sm89": 2
+      "sm89": 1
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/router/router._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 -> bf16": {
       "sm100": 8,
+      "sm103": 7,
       "sm120": 8,
       "sm80": 8,
       "sm86": 8,
@@ -1896,19 +2499,82 @@
       "sm90": 8
      },
      "bf16 bf16 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 1
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f8e4m3fn s32 u32 -> bf16": {
+      "sm90": 16
+     },
+     "bf16 f32 f32 s32 u8 u8 -> bf16": {
+      "sm100": 8,
+      "sm103": 7,
+      "sm120": 7,
+      "sm80": 15,
+      "sm86": 1
+     },
      "bf16 f8e4m3fn s32 u32 -> f32": {
-      "sm120": 1,
+      "sm120": 2,
       "sm86": 1,
-      "sm89": 2
+      "sm89": 1
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/router/router._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 -> bf16": {
       "sm100": 8,
+      "sm103": 7,
       "sm120": 8,
       "sm80": 8,
       "sm86": 8,
@@ -1916,25 +2582,79 @@
       "sm90": 8
      },
      "bf16 bf16 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 1
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
      }
     },
     "CausalTransformer/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
      "bf16 bf16 -> bf16": {
-      "sm80": 8,
-      "sm86": 8,
-      "sm89": 7
+      "sm80": 1,
+      "sm86": 1
      },
      "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 8,
-      "sm89": 1
+      "sm80": 7,
+      "sm86": 7,
+      "sm89": 8
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
+      "sm103": 1,
       "sm90": 8
      },
      "bf16 f32 f32 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm103": 7
      }
     }
    },
@@ -1951,10 +2671,22 @@
   "train": {
    "fused": {
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 f8e4m3fn s32 u32 -> bf16": {
+      "sm86": 1
+     },
+     "bf16 bf16 f8e4m3fn s32 u32 -> f32": {
+      "sm89": 1
+     },
+     "bf16 f32 f32 f8e4m3fn s32 u32 -> bf16": {
+      "sm90": 2
+     },
+     "bf16 f32 f32 s32 u8 u8 -> bf16": {
+      "sm100": 1,
+      "sm80": 1
+     },
      "bf16 f8e4m3fn s32 u32 -> f32": {
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 2
+      "sm120": 2,
+      "sm89": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/router/router._linear/cond/branch_0_fun/composite": {
@@ -1970,11 +2702,38 @@
       "sm103": 1
      }
     },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 f8e4m3fn s32 u32 -> bf16": {
+      "sm86": 1
+     },
+     "bf16 bf16 f8e4m3fn s32 u32 -> f32": {
+      "sm89": 1
+     },
+     "bf16 f32 f32 f8e4m3fn s32 u32 -> bf16": {
+      "sm90": 2
+     },
+     "bf16 f32 f32 s32 u8 u8 -> bf16": {
+      "sm100": 1,
+      "sm80": 1
+     },
      "bf16 f8e4m3fn s32 u32 -> f32": {
-      "sm120": 1,
-      "sm86": 1,
-      "sm89": 2
+      "sm120": 2,
+      "sm89": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/router/router._linear/cond/branch_0_fun/composite": {
@@ -1990,6 +2749,21 @@
       "sm103": 1
      }
     },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
      "bf16 bf16 -> bf16": {
       "sm120": 1,
@@ -1999,14 +2773,13 @@
       "sm90": 1
      },
      "bf16 f32 -> bf16": {
-      "sm100": 1
-     },
-     "bf16 f32 -> bf16 u8": {
+      "sm100": 1,
       "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp()/transpose(jvp(jvp()))/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 f32 f32 s32 -> bf16": {
+      "sm100": 1,
       "sm103": 1,
       "sm120": 1,
       "sm80": 1,
@@ -2015,76 +2788,32 @@
       "sm90": 1
      },
      "bf16 bf16 f32 s32 -> f32": {
-      "sm100": 4,
+      "sm100": 2,
       "sm103": 2,
-      "sm120": 2,
-      "sm80": 2,
-      "sm86": 3,
-      "sm89": 3,
-      "sm90": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/router/router._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/router/router._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm89": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
       "sm120": 1,
-      "sm80": 1,
+      "sm86": 2,
+      "sm89": 2,
       "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/transpose(jvp(jvp()))/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 f32 f32 s32 -> bf16": {
+      "sm100": 1,
       "sm103": 1,
       "sm120": 1,
       "sm80": 1,
@@ -2093,72 +2822,27 @@
       "sm90": 1
      },
      "bf16 bf16 f32 s32 -> f32": {
-      "sm100": 4,
+      "sm100": 2,
       "sm103": 2,
-      "sm120": 2,
-      "sm80": 2,
-      "sm86": 3,
-      "sm89": 3,
-      "sm90": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/router/router._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/router/router._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm89": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
       "sm120": 1,
-      "sm80": 1,
+      "sm86": 2,
+      "sm89": 2,
       "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/lm_head/lm_head._linear/cond/branch_0_fun/dot_general": {
@@ -2211,6 +2895,49 @@
       "sm90": 8
      }
     },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 s32 -> bf16": {
       "sm100": 16,
@@ -2231,6 +2958,49 @@
       "sm86": 8,
       "sm89": 8,
       "sm90": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 7,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
      }
     }
    },
@@ -2268,6 +3038,21 @@
       "sm90": 1
      }
     },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 s32 -> bf16": {
       "sm100": 2,
@@ -2290,68 +3075,49 @@
       "sm90": 1
      }
     },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
-     "bf16 f32 s32 -> bf16": {
-      "sm100": 1
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/experts/jvp()/cond/branch_0_fun/composite": {
-     "bf16 f32 s32 -> bf16": {
-      "sm100": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     }
    },
@@ -2371,7 +3137,9 @@
    "fused": {
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
      "bf16 f32 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
      },
      "f32 f32 f32 f32 -> bf16": {
       "sm100": 8,
@@ -2380,16 +3148,15 @@
      }
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 -> f32 f32": {
+     "bf16 bf16 bf16 -> f32": {
       "sm120": 8,
       "sm80": 8,
-      "sm86": 1,
       "sm90": 7
      },
-     "bf16 bf16 bf16 f32 f32 -> f32 f32": {
+     "bf16 bf16 bf16 f32 f32 -> f32": {
       "sm89": 1
      },
-     "bf16 bf16 f32 -> f32 f32": {
+     "bf16 bf16 f32 -> f32": {
       "sm100": 8,
       "sm103": 8,
       "sm90": 1
@@ -2397,7 +3164,9 @@
     },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
      "bf16 f32 f32 f32 -> bf16": {
-      "sm120": 8
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
      },
      "f32 f32 f32 f32 -> bf16": {
       "sm100": 8,
@@ -2409,10 +3178,9 @@
      "bf16 bf16 f32 -> f32": {
       "sm120": 8,
       "sm80": 8,
-      "sm86": 1,
       "sm90": 7
      },
-     "bf16 bf16 f32 f32 f32 -> f32": {
+     "bf16 bf16 f32 f32 -> bf16": {
       "sm89": 1
      },
      "bf16 f32 f32 -> f32": {
@@ -2434,26 +3202,43 @@
   },
   "train": {
    "fused": {
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 bf16 -> f32 f32 f32": {
+     "bf16 bf16 bf16 -> f32": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
       "sm80": 1,
-      "sm86": 1,
       "sm89": 1,
       "sm90": 1
      }
     },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/out_proj/out_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 -> f32 f32": {
+     "bf16 bf16 f32 -> f32": {
       "sm100": 1,
       "sm103": 1,
       "sm120": 1,
       "sm80": 1,
-      "sm86": 1,
-      "sm89": 1,
       "sm90": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 s32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/in_proj/in_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     }
    },
@@ -2497,6 +3282,14 @@
  "the frontier step": {
   "train": {
    "fused": {
+    "dew_update/shard_map/dot_general": {
+     "bf16 bf16 f32 f32 f32 -> bf16": {
+      "sm103": 1
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm103": 4
+     }
+    },
     "jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
      "bf16 bf16 bf16 s32 s32 -> bf16 bf16 bf16": {
       "sm103": 3
@@ -2563,90 +3356,114 @@
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> f32": {
+     "bf16 f32 -> bf16": {
       "sm103": 2
      },
-     "bf16 f32 -> bf16": {
+     "bf16 f32 f32 s32 -> f32": {
       "sm103": 2
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/layers_7/dew_rung/layers_7._forward/layers_7._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 s32 -> f32": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 2
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> f32": {
       "sm103": 2
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6.scanned/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> f32": {
+     "bf16 f32 -> bf16": {
       "sm103": 4
      },
-     "bf16 f32 -> bf16": {
+     "bf16 f32 f32 s32 -> f32": {
       "sm103": 4
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_5_6.scanned/layers_5_6/dew_rung/layers_5_6._forward/layers_5_6._feedforward/mlp/experts/layers_5_6.scanned/layers_5_6/dew_rung/layers_5_6._forward/layers_5_6._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 s32 -> f32": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 4
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm103": 4
+     },
+     "bf16 bf16 f32 s32 -> f32": {
       "sm103": 4
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/CausalTransformer.stack/layers_4/dew_rung/layers_4._forward/layers_4._feedforward/mlp/experts/CausalTransformer.one_pass/CausalTransformer.stack/layers_4/dew_rung/layers_4._forward/layers_4._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 s32 -> f32": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
       "sm103": 2
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 bf16 f32 s32 -> bf16": {
+      "sm103": 2
+     },
+     "bf16 bf16 f32 s32 -> f32": {
       "sm103": 2
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.run_mapped/CausalTransformer.held/CausalTransformer.run/jit(program)/CausalTransformer.one_pass/loop_read_4.shifted/CausalTransformer.one_pass/loop_read_4.shifted/shard_map/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> f32": {
+     "bf16 f32 -> bf16": {
       "sm103": 2
      },
-     "bf16 f32 -> bf16": {
+     "bf16 f32 f32 s32 -> f32": {
       "sm103": 2
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_11/dew_rung/layers_11._forward/layers_11._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 1
+     },
      "bf16 bf16 f32 s32 -> f32": {
       "sm103": 1
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 f32 f32 s32 -> bf16": {
       "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_2/dew_rung/layers_2._forward/layers_2._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 1
+     },
      "bf16 bf16 f32 s32 -> f32": {
       "sm103": 1
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 f32 f32 s32 -> bf16": {
       "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp(CausalTransformer.hidden_states)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/layers_3.step/layers_3/dew_rung/layers_3._forward/layers_3._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 1
+     },
      "bf16 bf16 f32 s32 -> f32": {
       "sm103": 1
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 f32 f32 s32 -> bf16": {
       "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_0_1.scanned/layers_0_1/dew_rung/layers_0_1._forward/layers_0_1._feedforward/mlp/experts/layers_0_1.scanned/layers_0_1/dew_rung/layers_0_1._forward/layers_0_1._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 2
+     },
      "bf16 bf16 f32 s32 -> f32": {
       "sm103": 2
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 f32 f32 s32 -> bf16": {
       "sm103": 2
      }
     },
     "transpose(jvp(CausalTransformer.hidden_states))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/CausalTransformer.stacked/while/body/layers_8_10.scanned/layers_8_10/dew_rung/layers_8_10._forward/layers_8_10._feedforward/mlp/experts/layers_8_10.scanned/layers_8_10/dew_rung/layers_8_10._forward/layers_8_10._feedforward/mlp/experts/jvp()/shard_map/cond/branch_0_fun/composite": {
+     "bf16 bf16 bf16 f32 s32 s32 -> f32 bf16": {
+      "sm103": 3
+     },
      "bf16 bf16 f32 s32 -> f32": {
       "sm103": 3
      },
-     "bf16 bf16 s32 s32 -> f32": {
+     "bf16 f32 f32 s32 -> bf16": {
       "sm103": 3
      }
     }
@@ -2666,17 +3483,16 @@
      },
      "bf16 bf16 bf16 -> bf16 bf16 bf16": {
       "sm100": 1,
-      "sm103": 1,
       "sm80": 8,
-      "sm86": 8,
-      "sm89": 1,
+      "sm86": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
       "sm100": 7,
-      "sm103": 7,
+      "sm103": 8,
       "sm120": 8,
-      "sm89": 7,
+      "sm86": 7,
+      "sm89": 8,
       "sm90": 7
      }
     },
@@ -2686,6 +3502,56 @@
       "sm103": 8
      }
     },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/composite": {
      "bf16 bf16 -> bf16 f32": {
       "sm100": 8,
@@ -2693,17 +3559,16 @@
      },
      "bf16 bf16 bf16 -> bf16 bf16 bf16": {
       "sm100": 1,
-      "sm103": 1,
       "sm80": 8,
-      "sm86": 8,
-      "sm89": 1,
+      "sm86": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
       "sm100": 7,
-      "sm103": 7,
+      "sm103": 8,
       "sm120": 8,
-      "sm89": 7,
+      "sm86": 7,
+      "sm89": 8,
       "sm90": 7
      }
     },
@@ -2713,26 +3578,75 @@
       "sm103": 8
      }
     },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 1,
+      "sm90": 7
+     },
+     "bf16 f32 f32 f32 -> bf16 u8": {
+      "sm103": 7
+     }
+    },
     "CausalTransformer/CausalTransformer.logits_from_hidden/...d,vd->...v/cond/branch_0_fun/dot_general": {
      "bf16 bf16 -> bf16": {
       "sm80": 1
      },
      "bf16 bf16 f32 f32 -> bf16": {
       "sm120": 1,
-      "sm89": 1
+      "sm89": 1,
+      "sm90": 1
      },
      "bf16 f32 -> bf16": {
-      "sm80": 7,
-      "sm86": 8,
-      "sm89": 7
+      "sm86": 8
      },
      "bf16 f32 f32 f32 -> bf16": {
       "sm100": 8,
+      "sm103": 8,
       "sm120": 7,
-      "sm90": 8
-     },
-     "bf16 f32 f32 f32 -> bf16 u8": {
-      "sm103": 8
+      "sm80": 7,
+      "sm89": 7,
+      "sm90": 7
      }
     }
    },
@@ -2758,17 +3672,32 @@
       "sm103": 1,
       "sm80": 1,
       "sm86": 1,
-      "sm89": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
-      "sm120": 1
+      "sm120": 1,
+      "sm89": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/cond/branch_0_fun/composite": {
      "bf16 bf16 -> bf16 f32": {
       "sm100": 1,
       "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/composite": {
@@ -2781,17 +3710,32 @@
       "sm103": 1,
       "sm80": 1,
       "sm86": 1,
-      "sm89": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
-      "sm120": 1
+      "sm120": 1,
+      "sm89": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/cond/branch_0_fun/composite": {
      "bf16 bf16 -> bf16 f32": {
       "sm100": 1,
       "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.logits_from_hidden/...d,vd->...v/cond/branch_0_fun/dot_general": {
@@ -2817,89 +3761,33 @@
      },
      "bf16 bf16 f32 -> bf16": {
       "sm100": 1,
+      "sm103": 1,
       "sm120": 1,
       "sm80": 1,
       "sm86": 1,
       "sm89": 1,
       "sm90": 1
-     },
-     "bf16 bf16 f32 -> bf16 u8": {
-      "sm103": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/cond/branch_0_fun/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm120": 2
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 2,
-      "sm80": 2,
-      "sm86": 2,
-      "sm90": 2
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm120": 1,
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 2,
+      "sm89": 2
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/composite": {
@@ -2914,89 +3802,33 @@
      },
      "bf16 bf16 f32 -> bf16": {
       "sm100": 1,
+      "sm103": 1,
       "sm120": 1,
       "sm80": 1,
       "sm86": 1,
       "sm89": 1,
       "sm90": 1
-     },
-     "bf16 bf16 f32 -> bf16 u8": {
-      "sm103": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1,
-      "sm120": 1,
-      "sm80": 1,
-      "sm86": 1,
-      "sm90": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm120": 2
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 2,
-      "sm80": 2,
-      "sm86": 2,
-      "sm90": 2
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 2
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm100": 1
-     },
-     "bf16 bf16 s32 -> bf16 u8": {
-      "sm103": 1
-     }
-    },
-    "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 s32 -> bf16": {
-      "sm120": 1,
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 2,
+      "sm89": 2
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
-     "bf16 bf16 f32 f32 s32 -> f32": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1
-     },
-     "bf16 bf16 s32 -> bf16": {
-      "sm80": 1,
-      "sm90": 1
+     "bf16 bf16 f32 f32 s32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.logits_from_hidden/...d,vd->...v/cond/branch_0_fun/dot_general": {
@@ -3032,17 +3864,16 @@
      },
      "bf16 bf16 bf16 -> bf16 bf16 bf16": {
       "sm100": 1,
-      "sm103": 1,
       "sm80": 8,
-      "sm86": 8,
-      "sm89": 1,
+      "sm86": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
       "sm100": 7,
-      "sm103": 7,
+      "sm103": 8,
       "sm120": 8,
-      "sm89": 7,
+      "sm86": 7,
+      "sm89": 8,
       "sm90": 7
      }
     },
@@ -3052,6 +3883,47 @@
       "sm103": 8
      }
     },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
     "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/composite": {
      "bf16 bf16 -> bf16 f32": {
       "sm100": 8,
@@ -3059,17 +3931,16 @@
      },
      "bf16 bf16 bf16 -> bf16 bf16 bf16": {
       "sm100": 1,
-      "sm103": 1,
       "sm80": 8,
-      "sm86": 8,
-      "sm89": 1,
+      "sm86": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
       "sm100": 7,
-      "sm103": 7,
+      "sm103": 8,
       "sm120": 8,
-      "sm89": 7,
+      "sm86": 7,
+      "sm89": 8,
       "sm90": 7
      }
     },
@@ -3077,6 +3948,47 @@
      "bf16 bf16 -> bf16 f32": {
       "sm100": 8,
       "sm103": 8
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/o_proj/o_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 f32 -> bf16": {
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 8,
+      "sm103": 8,
+      "sm90": 7
+     }
+    },
+    "CausalTransformer/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 8,
+      "sm86": 7,
+      "sm89": 7
+     },
+     "bf16 f32 f32 f32 -> bf16": {
+      "sm100": 7,
+      "sm103": 8,
+      "sm90": 7
      }
     }
    },
@@ -3102,17 +4014,32 @@
       "sm103": 1,
       "sm80": 1,
       "sm86": 1,
-      "sm89": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
-      "sm120": 1
+      "sm120": 1,
+      "sm89": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._output/cond/branch_0_fun/composite": {
      "bf16 bf16 -> bf16 f32": {
       "sm100": 1,
       "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/composite": {
@@ -3125,17 +4052,32 @@
       "sm103": 1,
       "sm80": 1,
       "sm86": 1,
-      "sm89": 1,
       "sm90": 1
      },
      "bf16 bf16 bf16 f32 f32 -> bf16 bf16 bf16": {
-      "sm120": 1
+      "sm120": 1,
+      "sm89": 1
      }
     },
     "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._output/cond/branch_0_fun/composite": {
      "bf16 bf16 -> bf16 f32": {
       "sm100": 1,
       "sm103": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
+     }
+    },
+    "jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
+     "bf16 bf16 f32 f32 -> bf16": {
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/cond/branch_0_fun/composite": {
@@ -3160,34 +4102,23 @@
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._feedforward/mlp/cond/branch_0_fun/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm120": 2
+      "sm120": 2,
+      "sm89": 2
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_0/dew_rung/layers_0._forward/layers_0._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/composite": {
@@ -3212,34 +4143,23 @@
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._feedforward/mlp/cond/branch_0_fun/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm120": 2
+      "sm120": 2,
+      "sm89": 2
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/k_proj/k_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._projected_kv/v_proj/v_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     },
     "transpose(jvp(CausalTransformer))/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/jvp(CausalTransformer)/CausalTransformer.hidden_and_mtp_inputs/CausalTransformer.looped/CausalTransformer.stack/layers_1/dew_rung/layers_1._forward/layers_1._mix/self_attn/self_attn._query/q_proj/q_proj._linear/cond/branch_0_fun/composite": {
      "bf16 bf16 f32 f32 s32 -> bf16": {
-      "sm100": 1,
-      "sm103": 1,
-      "sm120": 1,
-      "sm89": 1,
-      "sm90": 1
+      "sm120": 1
      }
     }
    },
