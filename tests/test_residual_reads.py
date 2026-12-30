@@ -1644,12 +1644,15 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
 
 
 def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
-    """A recomputed loop's bf16 training step reading its residuals three layers at a time, compiled for a
-    GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
+    """A recomputed loop's training step reading its residuals three layers at a time, compiled for a GPU, its
+    blocks under a save list whose spans' reverses recompute each sub-block outside it
     (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
     checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
     more launches, fusions and either library's products, than under the list alone (row 17115's review: the
-    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more)."""
+    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more).
+    In fp32, whose steps launch the same of Rime's kernels under both: two fewer, and seven more where the
+    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and 0.2.23rc17 folds an
+    input norm with its casts under the list alone (row 21273)."""
     from jax.sharding import Mesh
     from test_loop import tiny
 
@@ -1662,8 +1665,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
 
     def launches(rung) -> int:
         loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
-        # Heads 64 wide, as Rime's attention takes them on the GPU.
-        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop, emb_features=256)
+        model = tiny(num_layers=6, dtype="float32", remat=rung, loop=loop, emb_features=256)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
         def loss(params):
