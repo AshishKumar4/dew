@@ -426,7 +426,7 @@ def interrupted_deletion(args) -> dict:
         while frame is not None:
             names.add(frame.f_code.co_name)
             frame = frame.f_back
-        return {"deletion_settled", "joined", "wait"} <= names
+        return {"deletion_settled", "joined"} <= names and bool(names & {"wait", "join"})
 
     def interrupting() -> None:
         started.wait(120)
