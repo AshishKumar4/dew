@@ -654,10 +654,12 @@ def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every
     worker: every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
     left waiting for a process 0 that never came to their meeting. As `unlockable_local`, process 0's lock
     of its local directory, as its local save's room deletes a save there, is refused (`_local.standing`):
-    the agreement on that room ends both alike."""
+    the agreement on that room ends both alike; as `unlockable_resume`, its shared lock, as a resume lists
+    the pool's local saves: the agreement on that listing ends both alike (Code-12's review: the lock was
+    taken before any agreement, and process 1 waited in the listing for a process 0 that had left)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     modes = ("unclearable_projection", "unclearable_save", "undeletable_projection",
-             "unstartable_projection", "untransported_projection", "unlockable_local")
+             "unstartable_projection", "untransported_projection", "unlockable_local", "unlockable_resume")
     owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError",
               "unlockable_local": "OSError"}
     pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)

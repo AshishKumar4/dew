@@ -1248,8 +1248,8 @@ class Checkpoints:
         return str(epath.Path(self.directory) / str(step))
 
     def standing(self) -> contextlib.AbstractContextManager[None]:
-        """A scope in which this process's local saves stand as this handle lists them (`_local.standing`)."""
-        return contextlib.nullcontext() if self.local_directory is None else _local.standing(self)
+        """A scope in which this process's local saves stand as this handle lists them (`_local.kept`)."""
+        return contextlib.nullcontext() if self.local_directory is None else _local.kept()
 
     def source(self, step: int) -> str:
         """The selected tier's directory: a local save's where it stands (`_local.root`), or its replica's."""

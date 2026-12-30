@@ -325,7 +325,7 @@ def unclearable(args) -> dict:
     from dew.checkpoints import Checkpoints, Keep, _room
 
     run = str(args.out.parent / "run")
-    if args.mode == "unlockable_local":
+    if args.mode in ("unlockable_local", "unlockable_resume"):
         return unlockable_local(args)
     name, module = {"unclearable_projection": ("cleared", checkpointing),
                     "unclearable_save": ("cleared", _room),
@@ -377,8 +377,9 @@ def unclearable(args) -> dict:
 
 def unlockable_local(args) -> dict:
     """Two processes copying every step of a fit to their own disks, process 0's lock of its local directory
-    refused as the room for its third copy deletes its first (`_local.standing`): reports the failure each
-    process raised."""
+    refused as the room for its third copy deletes its first (`_local.standing`); or, as `unlockable_resume`,
+    the fit's two steps copied, then resumed, process 0's shared lock refused as the resume lists the pool's
+    local saves: reports the failure each process raised."""
     import fcntl
     from unittest import mock
 
@@ -387,19 +388,24 @@ def unlockable_local(args) -> dict:
 
     from dew.checkpoints import Checkpoints
 
-    flock = fcntl.flock
+    flock, resumed = fcntl.flock, args.mode == "unlockable_resume"
 
     def refused(fd, operation):
-        if operation & fcntl.LOCK_EX and jax.process_index() == 0:
-            raise OSError(errno.ENOLCK, "No locks available")
+        if operation & (fcntl.LOCK_SH if resumed else fcntl.LOCK_EX) and jax.process_index() == 0:
+            raise (PermissionError(errno.EACCES, "Permission denied") if resumed
+                   else OSError(errno.ENOLCK, "No locks available"))
         return flock(fd, operation)
 
-    checkpoints = Checkpoints(str(args.out.parent / "run"), local_directory=str(args.out.parent / "local"),
-                              local_every=1)
+    def opened() -> Checkpoints:
+        return Checkpoints(str(args.out.parent / "run"), local_directory=str(args.out.parent / "local"),
+                           local_every=1)
+
+    if resumed:
+        with opened() as checkpoints:
+            fitted(checkpoints, Regression(), steps=2)
     try:
-        with mock.patch.object(fcntl, "flock", refused):
+        with mock.patch.object(fcntl, "flock", refused), opened() as checkpoints:
             fitted(checkpoints, Regression(), steps=4)
-        checkpoints.close()
     except Exception as failure:
         return {"raised": type(failure).__name__}
     return {"raised": None}
@@ -548,6 +554,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "undeletable_projection": unclearable, "unstartable_projection": unclearable,
          "local_backend_full": local_backend_full, "local_open_refused": local_backend_full,
          "untransported_projection": unclearable, "unlockable_local": unclearable,
+         "unlockable_resume": unclearable,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

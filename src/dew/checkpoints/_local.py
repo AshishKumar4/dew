@@ -111,21 +111,54 @@ class _Hold:
         self.fd, self.reads, self.moves = fd, 0, 0
 
 
-_HOLDS = threading.local()
-"""Each thread's holds (`_Hold`), by the directory's device and inode: a thread's every scope there shares one
-descriptor, so a move inside its own read takes the lock whole and hands it back; another thread's, another
-process's, holds its own, which the lock keeps apart."""
+class _Holds(threading.local):
+    """Each thread's holds (`_Hold`), by the directory's device and inode, and how many of its kept reads
+    (`kept`) stand open: a thread's every scope there shares one descriptor, so a move inside its own read
+    takes the lock whole and hands it back; another thread's, another process's, holds its own, which the
+    lock keeps apart."""
+
+    def __init__(self) -> None:
+        self.held: dict[tuple[int, int], _Hold] = {}
+        self.keeping = 0
+
+
+_HOLDS = _Holds()
+
+
+@contextlib.contextmanager
+def kept() -> Iterator[None]:
+    """Within the block, every lock this thread takes of a local directory to read it (`standing`) is kept
+    until the block ends, its last if nested (`Checkpoints.standing`): a call, or a resume from its choice of
+    step through the chosen step's last read, reads the saves it listed as it listed them. It takes no lock
+    itself: the first is taken where the pool lists its local saves together (`held`), inside that
+    agreement, so a process refused it fails there with its peers told."""
+    _HOLDS.keeping += 1
+    try:
+        yield
+    finally:
+        _HOLDS.keeping -= 1
+        if not _HOLDS.keeping:
+            for key, hold in list(_HOLDS.held.items()):
+                if not (hold.reads or hold.moves):
+                    _let_go(key, hold)
+
+
+def _let_go(key: tuple[int, int], hold: _Hold) -> None:
+    unlocked(hold.fd)
+    os.close(hold.fd)
+    del _HOLDS.held[key]
 
 
 @contextlib.contextmanager
 def standing(checkpoints: Checkpoints, *, moving: bool = False) -> Iterator[None]:
     """Within the block, this process's local saves stand as they are for `checkpoints`' reads: an `flock` of
-    its local directory, shared by every read there (`Checkpoints.standing`), whole for a move, a rename or
-    a deletion of a save (`moving`: `_set_aside`, `made_room`), so no read lists a save, then opens it moved
-    or gone (Code-12's review of the set-aside: a second handle listing a step's save opened the step's place
-    after the writer set that save aside). Scopes nest. A read where no directory stands takes no lock and
-    makes none; a move holds its lock on this process alone, inside the agreement it is part of."""
-    held: dict[tuple[int, int], _Hold] = vars(_HOLDS).setdefault("held", {})
+    its local directory, shared by every read there, kept for a kept read's whole span (`kept`), whole for a
+    move, a rename or a deletion of a save (`moving`: `_set_aside`, `made_room`), so no read lists a save,
+    then opens it moved or gone (Code-12's review of the set-aside: a second handle listing a step's save
+    opened the step's place after the writer set that save aside). Each is taken inside the agreement of
+    the pool's work it is part of, on this process alone. A read where no directory stands takes no lock
+    and makes none."""
+    held = _HOLDS.held
     try:
         fd: int | None = os.open(checkpoints.local_path, os.O_RDONLY | os.O_DIRECTORY)
     except FileNotFoundError:
@@ -139,13 +172,15 @@ def standing(checkpoints: Checkpoints, *, moving: bool = False) -> Iterator[None
     key = (stat.st_dev, stat.st_ino)
     if (hold := held.get(key)) is None:
         hold = held[key] = _Hold(fd)
+        unheld = True
     else:
         os.close(fd)
-    if moving or not (hold.reads or hold.moves):
+        unheld = False
+    if moving or unheld:
         try:
             locked(hold.fd, shared=not moving)
         except BaseException:
-            if not (hold.reads or hold.moves):  # This scope's descriptor, held by none.
+            if unheld:  # This scope's descriptor, held by none.
                 os.close(hold.fd)
                 del held[key]
             raise
@@ -156,12 +191,11 @@ def standing(checkpoints: Checkpoints, *, moving: bool = False) -> Iterator[None
     finally:
         hold.moves -= moving
         hold.reads -= not moving
-        if moving and hold.reads and not hold.moves:
-            locked(hold.fd, shared=True)  # The reads it was taken inside hold it shared again.
-        elif not (hold.reads or hold.moves):
-            unlocked(hold.fd)
-            os.close(hold.fd)
-            del held[key]
+        if not hold.moves and (hold.reads or _HOLDS.keeping):
+            if moving:
+                locked(hold.fd, shared=True)  # The reads it was taken inside hold it shared again.
+        elif not hold.moves:
+            _let_go(key, hold)
 
 
 def _copy_at(path: epath.Path) -> Copy | None:
