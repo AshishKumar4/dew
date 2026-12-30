@@ -23,6 +23,7 @@ from reference_error import (
     FEWEST_SEEDS,
     as_given,
     assert_as_exact,
+    assert_rows_near,
     assert_within_roundings,
     dew_path,
     with_gradients,
@@ -301,7 +302,7 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps():
         found = step(*held)
         (module,) = hlo.compiled_modules(step.lower(*held).compile())
     for got, expected in zip(found, alone, strict=True):
-        np.testing.assert_allclose(np.asarray(got), np.asarray(expected), rtol=2e-6, atol=2e-6)
+        assert_rows_near(got, expected, "query-side ids kept on the queries", scaled=2e-6)
     assert found[0].sharding.spec[1] == "tensor", found[0].sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]

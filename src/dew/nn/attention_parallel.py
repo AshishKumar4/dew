@@ -215,10 +215,9 @@ def query_axes(name: str, ids):
     call of whole sequences' placement (`whole_sequence_operands`) both take."""
     from dew.nn.documents import CrossDocuments
 
-    if name == "segment_ids" and isinstance(ids, CrossDocuments):
-        return CrossDocuments(-1, None)
-    if name == "places" and isinstance(ids, tuple):
-        return (-1, None)
+    if ((name == "segment_ids" and isinstance(ids, CrossDocuments))
+            or (name == "places" and isinstance(ids, tuple))):
+        return jax.tree.unflatten(jax.tree.structure(ids), [-1, None])
     if isinstance(ids, KeyBits):
         return jax.tree.unflatten(jax.tree.structure(ids), [-1])
     if name == "key_runs":
