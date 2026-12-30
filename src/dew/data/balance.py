@@ -286,13 +286,23 @@ def _arriving(pipeline: Pipeline, *, carry: bool = True, reading: str = WorkBala
             held = [field for field in offered[0] if all(field in names for names in offered)]
         columns = frozenset.intersection(*(each.held for each in arrived))
         layouts = _agreed(held, arrived) if reading == WorkBalance.CARRIED else None
+        if layouts is not None and not any(layouts[field] or field in columns for field in held):
+            # Names their chains read work under that no column holds and whose layouts share no column
+            # (each chain's another's): the fields' own columns they all hold, by their size where their
+            # layouts share none either.
+            owners = [field for field in arrived[0].owned
+                      if field in columns and all(field in (*each.fields, *each.owned) for each in arrived)]
+            held, layouts = (owners, _agreed(owners, arrived)) if owners else (held, layouts)
         return carried(sorted(held, key=lambda field: field != TOKEN_FIELDS[0]), sorted(columns), stages,
                        layouts)
     if isinstance(pipeline.source, PackedLayout):
         pack = pipeline.source.packed_layout()[0]
         return carried(pack.fields, _made(pack, reading), stages)
-    # Columns no one states are not guessed at: the default field, by its own name, its layout unknown.
+    # Columns no one states are not guessed at: the default field, by its own name, its layout unknown, past
+    # the column steps that project it; an earlier reading took it by that name as it was made.
     if (columns := _source_columns(pipeline.source)) is None:
+        if reading != WorkBalance.CARRIED:
+            return carried(TOKEN_FIELDS, TOKEN_FIELDS, ())
         return carried(TOKEN_FIELDS, TOKEN_FIELDS, stages, dict.fromkeys(TOKEN_FIELDS))
     return carried(TOKEN_FIELDS, columns, stages)
 

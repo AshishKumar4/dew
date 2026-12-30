@@ -1051,6 +1051,26 @@ def test_a_balanced_memory_read_whose_first_slot_is_missing_reads_text_by_the_na
         assert indices(stream, 6) == whole[2:]
 
 
+def test_a_join_whose_chains_lay_text_out_apart_under_one_name_reads_the_text_they_share_by_its_size():
+    """Two chains joined whose rows hold the same columns, `text`, `x_segment_ids` and `x_attention_mask`: one
+    lays its own `text` out in the segment ids and holds another field's mask beside them, the other lays it
+    out in the mask and holds another's segment ids. Their work under `x` shares no column of either's
+    layout and no column holds `x`, so the balance reads the `text` both hold, by its size, and deals every
+    row (row 21372's review: the join read its work under `x`, found no layout of it and refused)."""
+    lengths = drawn(16, 5)
+    laid = [np.asarray([1] * length + [0] * (8 - length), np.int32) for length in lengths]
+    segmented = Pipeline(Memory([{**row(index, lengths[index]), "other_attention_mask": np.ones(8, np.int32)}
+                                 for index in range(8)])).rename_columns(
+        {"text_segment_ids": "x_segment_ids", "other_attention_mask": "x_attention_mask"})
+    masked = Pipeline(Memory([{"index": np.asarray(index), "text": np.ones(8, np.int32),
+                               "text_attention_mask": laid[index], "other_segment_ids": np.ones(8, np.int32)}
+                              for index in range(8, 16)])).rename_columns(
+        {"text_attention_mask": "x_attention_mask", "other_segment_ids": "x_segment_ids"})
+    balanced = concat([segmented, masked]).batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork("text", layout=())
+    assert sorted(itertools.chain(*steps_of(opened(balanced), 4))) == list(range(16))
+
+
 def test_a_balance_over_memory_bytes_reads_its_work_along_text_by_its_own_name():
     """Records held in memory as bytes, which a step of their read decodes: the first states no columns, so
     a balance plans its rows' work along `text` by its own name, its plan's rules stated without the first
