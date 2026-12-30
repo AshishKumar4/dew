@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -90,7 +91,7 @@ class PassPublished:
             for indices, rows in moved.pieces))
 
 
-def rows_held(value, layers: tuple[int, ...]) -> bool:
+def rows_held(value, layers: tuple[int, ...]) -> TypeGuard[PassPublished]:
     """Whether `value`, a store's entry under the name a first pass publishes its layers' rows under
     (`LayerSpec.pass_names`), holds a row of every layer of `layers` (`PassPublished.holds`): what a later
     pass's run reads, its layer's own row of it (`decoder_stack.layer_store`), and a refined query's store
