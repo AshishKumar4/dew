@@ -1167,9 +1167,8 @@ def _linear_primitive() -> type:
         stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
-            """The trace context the map was called in (`carried`), restored as its own
-            (`_cache.Carried.restored`), each rule run within it as its call ran (`_cache.as_carried`: Qwix's
-            dispatch suspended where the call's was); none within a launch's body."""
+            """The trace context the map was called in (`carried`), restored as its own, each rule run as its
+            call ran (`_cache.Carried.restored`, `_cache.as_carried`); none within a launch's body."""
             return contextlib.nullcontext() if self.carried is None else self.carried.restored()
 
         def expand(self, *args):
