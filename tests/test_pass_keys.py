@@ -157,7 +157,7 @@ def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(t
 
 
 @pytest.mark.parametrize("case", ["its documents", "a caller's mask", "a caller's mask over its documents",
-                                  "a hidden key", "a caller's places"])
+                                  "a hidden key", "a hidden key under a caller's mask", "a caller's places"])
 def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     """A row whose middle slot is padding (`valid` [True, False, True]), its one document running on across
     it ([1, 0, 1]), a later pass of window 1 in a layer of window 2: its last query reads its first pass's
@@ -166,13 +166,15 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     0 among them, the padding opening no document and widening no window (`pass_keys.counted`,
     `document_begins`, `windowed`). Where the middle slot is a real token whose key the call hides
     (`key_valid` [True, False, True]), its windows count it still, its last query reading its own pass's
-    last key alone (the tokens' validity, `pass_keys.real_tokens`, never the keys'). Under a caller's mask the
-    windows count the tokens as the runs do: the padding its documents state where no validity is given
+    last key alone (the tokens' validity, `pass_keys.real_tokens`, never the keys'), its runs and a caller's
+    mask of its ancestry beside that validity alike (`pass_keys.windowed`'s `reached`). Under a caller's mask
+    the windows count the tokens as the runs do: the padding its documents state where no validity is given
     (`pass_keys.real_tokens`), and three real tokens at a caller's key places [0, 4, 5] (its
     `key_positions`, in a layer of no window) by their tokens, never those places. It computes, as
     exactly, and differentiates as the dense oracle over both passes whose mask counts real tokens."""
-    hidden, placed, by_ids = case == "a hidden key", case == "a caller's places", case.endswith("documents")
-    pairwise = placed or case.startswith("a caller's mask")
+    hidden, placed = case.startswith("a hidden key"), case == "a caller's places"
+    by_ids = case.endswith("documents")
+    pairwise = placed or "a caller's mask" in case
     segments = np.array([[1, 1, 1]] if hidden or placed else [[1, 0, 1]])
     valid, length = segments != 0, segments.shape[1]
     shown = np.array([[True, False, True]]) if hidden else valid
@@ -188,8 +190,12 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
                        positions=jnp.asarray(places))
     own = (coordinates(segments=jnp.asarray(segments), positions=jnp.asarray(places)) if by_ids
            else coordinates(valid=jnp.asarray(valid), positions=jnp.asarray(places)))
-    metadata = (AttentionMetadata(coordinates=own, pairwise_mask=jnp.asarray(near),
-                                  key_positions=jnp.asarray([[0, 4, 5]]) if placed else None)
+    # A hidden key under a caller's mask: the mask its ancestry, the call's key validity beside it.
+    ancestry = (index[:, None] >= index[None, :]) & valid[:, :, None]
+    metadata = (AttentionMetadata(coordinates=held if hidden else own,
+                                  pairwise_mask=jnp.asarray(ancestry if hidden else near),
+                                  key_positions=jnp.asarray([[0, 4, 5]]) if placed else None,
+                                  key_valid=jnp.asarray(shown) if hidden else None)
                 if pairwise else AttentionMetadata(coordinates=held,
                                                    key_valid=jnp.asarray(shown) if hidden else None))
 
@@ -1156,18 +1162,17 @@ def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
     looped = _looped(3, layers=4)
     draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20863)
     variables, ids, _ = draw(0)
-    deferred = []
-
-    def defers(call, args, kwargs, context):
-        out = call(*args, **kwargs)
-        if isinstance(context.module, CausalSelfAttention) and context.method_name == "_defers":
-            deferred.append(out)
-        return out
-
-    with generation.chosen(layer_scan="scanned"), nn.intercept_methods(defers):
+    with generation.chosen(layer_scan="scanned"):
         program = jax.make_jaxpr(looped.apply)(variables, ids)
     assert 4 in {eqn.params["length"] for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p}
-    assert deferred and all(deferred), deferred
+    # Each layer's rotation its kernel's prologue: Rime's attention launches, as an H100's run traces them,
+    # each rotating its queries and its keys.
+    with generation.chosen(layer_scan="scanned"), generation.assumed("sm90", rime=True):
+        launched = jax.make_jaxpr(looped.apply)(variables, ids)
+    attends = [{key: leaves[0] for key, leaves, _ in eqn.params["attributes"]}
+               for eqn in equations(launched.jaxpr)
+               if eqn.primitive.name == "composite" and eqn.params["name"] == "rime.attention"]
+    assert attends and all(each.get("query_rope") and each.get("key_rope") for each in attends), attends
     assert_as_exact(_scored(looped, scan="scanned"), dew_path(_scored(looped)), draw,
                     "a loop's like layers over their first pass's keys, scanned", seeds=FEWEST_SEEDS,
                     truth_fn=_scored(looped.clone(dtype=jnp.float64)))

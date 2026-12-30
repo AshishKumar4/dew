@@ -294,9 +294,23 @@ def widen_value_heads(query, value):
     return jnp.pad(value, ((0, 0),) * (value.ndim - 1) + ((0, width - v_width),))
 
 
+def one_head_width(query, key, value) -> tuple[jax.Array, jax.Array, jax.Array, float]:
+    """`query`, `key` and `value` zero-padded out to one head width, the wider of the query's and the
+    value's, and the logits' scale at the query's own width: a zero query and key column adds nothing to a
+    logit and a zero value column gives a zero output column the caller crops, so a kernel taking an
+    explicit scale (jax's cuDNN attention) computes the call of any widths at the one it runs."""
+    width = max(query.shape[-1], value.shape[-1])
+
+    def padded(x):
+        return jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, width - x.shape[-1]),))
+
+    return padded(query), padded(key), padded(value), query.shape[-1] ** -0.5
+
+
 def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
                     key_value_seq_lengths=None, segment_ids=None, max_segments: int | None = None):
-    """Run jax's cudnn flash attention over any sequence length.
+    """Run jax's cudnn flash attention over any sequence length, of any query and value widths at the
+    query's scale (`one_head_width`).
 
     cudnn has no backward pass for an odd query or key length (77 CLIP text
     tokens, most text-plus-image sequences), so one zero row pads it even. The
@@ -309,9 +323,10 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
     (`packed_runs`: each document, and each row's padding after them, a
     sequence), as FlashAttention runs them, the padded row in none.
     """
+    query, key, value, scale = one_head_width(query, key, value)
     if segment_ids is not None:
         assert max_segments is not None, "cuDNN packs a call's documents bounded alone (`cudnn_packs`)"
-        return _cudnn_packed(query, key, value, causal, sliding_window, segment_ids, max_segments)
+        return _cudnn_packed(query, key, value, causal, sliding_window, segment_ids, max_segments, scale)
     q_len, kv_len = query.shape[-3], key.shape[-3]
     # jax's cudnn call takes a mask or bias only at the full [.., Q, K]
     # (check_layout in jax/_src/cudnn/fused_attention_stablehlo.py), so a
@@ -334,7 +349,8 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
     if kv_lengths is None and kv_pad:
         kv_lengths = jnp.full(key.shape[:1], kv_len, jnp.int32)
 
-    local = functools.partial(_jax_nn, causal=causal, sliding_window=sliding_window, implementation='cudnn')
+    local = functools.partial(_jax_nn, causal=causal, sliding_window=sliding_window, implementation='cudnn',
+                              scale=scale)
     out = on_attention_shards(local, query, key, value,
                     bias=(None if bias is None else four_dimensional(bias), SCORES),
                     mask=(None if mask is None else four_dimensional(mask), SCORES),
@@ -342,10 +358,11 @@ def cudnn_attention(query, key, value, bias, mask, causal, sliding_window,
     return out[:, :q_len] if q_pad else out
 
 
-def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, max_segments: int):
+def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, max_segments: int,
+                  scale: float):
     """`cudnn_attention` of packed rows (`packed_runs`) through jax's cuDNN attention's packed layout (its
-    ragged offsets, `fused_attention_stablehlo.dot_product_attention`), at jax.nn's scale and masks: a
-    sequence's padding ends it, causality and a window behind the query within it."""
+    ragged offsets, `fused_attention_stablehlo.dot_product_attention`), at the logits' `scale` and jax.nn's
+    masks: a sequence's padding ends it, causality and a window behind the query within it."""
     from jax._src.cudnn import fused_attention_stablehlo as cudnn
 
     length = query.shape[-3]
@@ -358,8 +375,7 @@ def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, 
 
     def local(query, key, value, offsets, lengths):
         out = cudnn.dot_product_attention(
-            query, key, value, None, None, lengths, lengths, offsets, offsets,
-            scale=1.0 / math.sqrt(query.shape[-1]),
+            query, key, value, None, None, lengths, lengths, offsets, offsets, scale=scale,
             mask_type=cudnn.MaskType.PADDING_CAUSAL if causal else cudnn.MaskType.PADDING,
             sliding_window_length=behind)
         assert isinstance(out, jax.Array), "its FP8 path alone returns the amaxes beside the output"
@@ -371,11 +387,12 @@ def _cudnn_packed(query, key, value, causal: bool, sliding_window, segment_ids, 
 
 
 def _jax_nn(query, key, value, bias=None, mask=None, key_value_seq_lengths=None, *, causal: bool,
-            sliding_window, implementation: Literal["xla", "cudnn"]):
-    """jax.nn's attention of the call on its `implementation`, 'xla' or 'cudnn': a window of (l, r) keeps
-    the l keys before the query and the r after it, the sides `window_sides` counts."""
+            sliding_window, implementation: Literal["xla", "cudnn"], scale: float | None = None):
+    """jax.nn's attention of the call on its `implementation`, 'xla' or 'cudnn', its logits at `scale`
+    (jax.nn's own, the query's width's, where None): a window of (l, r) keeps the l keys before the query
+    and the r after it, the sides `window_sides` counts."""
     return jax.nn.dot_product_attention(
-        query, key, value, bias=bias, mask=mask, is_causal=causal,
+        query, key, value, bias=bias, mask=mask, scale=scale, is_causal=causal,
         key_value_seq_lengths=key_value_seq_lengths,
         local_window_size=None if sliding_window is None else window_sides(causal, sliding_window),
         implementation=implementation)
@@ -1672,7 +1689,9 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     its products (`products_precision`).
     """
     v_head_dim = value.shape[-1]
-    if v_head_dim != query.shape[-1] and implementation != 'rime':
+    # cuDNN takes the call at one head width and the query's own scale (`cudnn_attention`); a kernel of no
+    # explicit scale its values no wider than its query (`attention_kernels.VALUE_WIDTH`), padded out.
+    if v_head_dim != query.shape[-1] and implementation not in ('rime', 'cudnn'):
         value = widen_value_heads(query, value)
 
     if implementation == 'cudnn':
