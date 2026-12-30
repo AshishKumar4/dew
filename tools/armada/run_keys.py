@@ -875,7 +875,8 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         if os.environ.get(RAN):
-            left_ran(python, rows, log, common, opened, changed)
+            left_ran(python, rows, log, common, opened, changed,
+                     device_class(network) if held_class is None else held_class)
         return
     kept = digest_table(token, until)
     try:
@@ -891,14 +892,16 @@ leaves what each green row of it ran on (`left_ran`)."""
 
 
 def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[str] | None,
-             changed: Collection[str]) -> None:
+             changed: Collection[str], held: str) -> None:
     """Leave in `RAN`, a file a row, what each green row's run read, by which a task of this commit that holds
     the cache's token records it (`keep`): each input its key would name, what this host finds of those no
     other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
     than that task's is no plan's to reuse: with every input's own, a train's 571 rows came to 65 MB. Its
-    peak is left out, as it is the runner's whole, other tasks' beside it. A check-1 site's map task leaves
-    its judge the same (`drawn_inputs`): a verdict over draws that said nothing of what they read was kept
-    by no key, and its site drawn again in every train (93 of 212 sites' records, 2026-12-30)."""
+    peak is left out, as it is the runner's whole, other tasks' beside it. It is a run of class `held`
+    (`_record`). A check-1 site's map task leaves its judge the same (`drawn_inputs`): a verdict over draws
+    that said nothing of what they read was kept by no key, and its site drawn again in every train (93 of
+    212 sites' records, 2026-12-30). A judge leaves what its draws found of their own hosts too (`Run.drew`),
+    or the green it is kept as would stand under a limit that none of them ran under."""
     executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         read = {read for ran in executed.values() for read in ran["depends"] or ()}
@@ -916,7 +919,7 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
         into.mkdir(parents=True, exist_ok=True)
         part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
         part.write_text(json.dumps(
-            {"python": python, "common": common, "class": device_class(), "ran": run.ran,
+            {"python": python, "common": common, "class": held, "ran": run.ran, "drew": run.drew,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
              **beside(file, run.ran["depends"], reading)}))
         part.replace(part.with_suffix(".json"))
@@ -980,7 +983,7 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
         here = beside_code(file, each["ran"]["depends"], each["stated"], reading)
         if differ := {kind for kind, _ in here.items() ^ each["beside"].items()}:
             return f"other inputs of kind {', '.join(sorted(differ))}"
-        run = Run(row_["name"], each["ran"], [], None, reading, each["stated"])
+        run = Run(row_["name"], each["ran"], [], None, reading, each["stated"], each["drew"])
         key = hashed(common, run.parts or [])
         current = epoch_ran_in(python, row_["name"], each["class"], common, token, None, None)
         if current in (None, UNREAD):

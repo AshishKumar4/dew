@@ -490,11 +490,13 @@ jobs:
   shards-run:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: &shard-minutes 35
     permissions:
       actions: read
       contents: read
     env:
+      # How long this job has, which a runner reads before it leaves another a bundle (shard_task.py).
+      JOB_MINUTES: *shard-minutes
       # The tasks a runner runs at once, one a core (ubuntu-latest: 4); the land queue packs each bundle to it.
       DEW_SHARD_WORKERS: "4"
       INPUT_SHA: ${{ inputs.sha }}

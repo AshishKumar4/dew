@@ -512,8 +512,8 @@ def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: boo
 def drawn_on(record: dict, place: str, held: str | None) -> bool:
     """Whether green `record` of row `place` holds class `held`'s draws alone where verdicts are isolated by
     host class (`CPU_CLASSES`): a check-1 site judge's pools draws of whichever class its map tasks ran on,
-    while its record is kept under its own host's (running.py's `judging`), so the classes its draws ran
-    on (`draw_classes`) must be `held` alone, none named a miss. A site run inline (its row `inline`) drew
+    and its record is kept under theirs where they ran on one, else under its own host's (`pooled_class`), so
+    the classes its draws ran on (`draw_classes`) must be `held` alone, none named a miss. A site run inline (its row `inline`) drew
     on its own host; it, any other row, or any green where verdicts are not isolated, stands as it is."""
     if os.environ.get(CPU_CLASSES) is None:
         return True
@@ -704,6 +704,15 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
     if not records or any("host" not in record for record in records):
         return []
     return sorted({record["host"] for record in records})
+
+
+def pooled_class(python: str, name: str, test: str, held: str | None) -> str | None:
+    """The class that the verdict of the judge of site `test`, which runs on `held` (its host's own where
+    None), begins its epoch and is kept under: where verdicts are isolated by class (`CPU_CLASSES`) and every
+    draw it pooled ran on one, that one, as a lookup there takes no other's (`drawn_on`): under its host's,
+    neither class found it. One of draws of two classes is kept under its host's, where none takes it."""
+    classes = ci.site_classes(python, name, test) if os.environ.get(CPU_CLASSES) is not None else []
+    return classes[0] if len(classes) == 1 else held
 
 
 def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]", common: str | None,

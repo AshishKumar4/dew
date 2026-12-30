@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
@@ -1430,10 +1431,10 @@ def cached_checkout(ci, tmp_path: Path, monkeypatch, cache_worker, site: str) ->
 
 
 def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str = SITE,
-               drawn_by: Callable[[], object] = lambda: None) -> None:
+               drawn_by: Callable[[], object] = lambda: None) -> Path:
     """Site `site`'s whole run with the test cache on, each task recording its rows: its map tasks (4 seeds in
     35 s, so the later ones apart at a 30 s target), its judge over them, once every one was `drawn_by` its
-    host, and the file's own row."""
+    host, and the file's own row; where its verdicts are written."""
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, site)
     entries = list(planned(ci, 30, {"rows": {site_task(ci, span=(0, 4)): 35.0}}).values())
     [judge] = [entry for entry in entries if "after" in entry]
@@ -1445,6 +1446,7 @@ def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str = SITE,
     for entry in entries:
         if not entry["split"] or entry is judge:
             assert entry_task(ci, monkeypatch, entry, out, inputs=inputs) == 0
+    return out
 
 
 def kept_rows(ci) -> set[tuple[str, str]]:
@@ -1526,10 +1528,12 @@ def test_a_sites_green_on_these_inputs_is_kept_whole_where_its_draws_ran_and_nev
     assert failed["exitCode"] != 0 and not failed.get("cached")
 
 
+@pytest.mark.parametrize("judged", ["with the cache's token", "without it"])
 def test_a_site_is_kept_where_its_draws_limit_is_the_one_they_ran_under_and_not_where_only_its_judges_is(
-        ci, tmp_path, monkeypatch, cache_worker):
+        ci, tmp_path, monkeypatch, cache_worker, judged):
     """A site whose draws read their memory limit, drawn under 4 GiB and judged on a host that has none: its
-    green stands where a task has their 4 GiB, and not where it has the judge's own."""
+    green stands where a task has their 4 GiB, and not where it has the judge's own, whether the judge's task
+    records it or, on a host without the cache's token, leaves it for one that does (`left_ran`, `keep`)."""
     cgroup = tmp_path / ".cgroup"
     cgroup.mkdir()
     memory = cgroup / "memory.max"
@@ -1539,10 +1543,58 @@ def test_a_site_is_kept_where_its_draws_limit_is_the_one_they_ran_under_and_not_
     imported = "        from draws import drawn\n"
     limited = SITE.replace(imported, f"{imported}        assert (Path(os.environ['DEW_CGROUP_ROOT']) / "
                                      "'memory.max').read_text()\n")
-    run_cached(ci, tmp_path, monkeypatch, cache_worker, limited, lambda: memory.write_text("max\n"))
+    planned_at, left = time.time(), tmp_path / ".verdict/ran"
+
+    def drawn_by() -> None:
+        memory.write_text("max\n")
+        if judged == "without it":
+            monkeypatch.delenv("DEW_XLA_CACHE_TOKEN")
+            monkeypatch.setenv(ci.run_keys.RAN, str(left))
+
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, limited, drawn_by)
+    if judged == "without it":
+        cached(monkeypatch, cache_worker[0])
+        assert not kept_rows(ci)
+        ran = [json.loads(path.read_text()) for path in left.iterdir()]
+        assert ci.run_keys.keep(ran, ci.shared, ci.reused_classes(), planned_at) == ([], {"kept": 2})
     assert SITE_ROW not in kept_rows(ci)
     memory.write_text("4294967296\n")
     assert SITE_ROW in kept_rows(ci)
+
+
+@pytest.mark.parametrize("pool", ["of one class", "of two"])
+def test_a_pool_drawn_on_one_class_keeps_its_verdict_there_whichever_host_judged_it(
+        ci, tmp_path, monkeypatch, cache_worker, pool):
+    """Where verdicts are isolated by class, a site drawn on one class and judged on another's host is kept
+    for the class that drew it and for no other, its judge's class said beside; one drawn on two is kept for
+    neither."""
+    drew, judge = ci.run_keys.cpu_class(), "AuthenticAMD-1-1"
+    monkeypatch.setenv("DEW_CPU_CLASSES", f"{drew},{judge}")
+    product = PRODUCT + """
+
+def test_light():
+    pass
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=64)
+def test_site():
+    assert_as_exact(as_given(rounded), as_given(rounded), draw, "a product drawn on another host",
+                    seeds=16, truth_fn=as_given(exact))
+"""
+
+    def drawn_by() -> None:
+        monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: judge)
+        if pool == "of two":
+            record = max((tmp_path / ".verdict/inputs").rglob("*.seconds.json"))
+            record.write_text(json.dumps({**json.loads(record.read_text()), "host": judge}))
+
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, product, drawn_by)
+    row = next(json.loads(body)["row"] for body in cache_worker[1].values() if b'"draw_classes"' in body)
+    assert (row["draw_classes"], row["judge_class"]) == (
+        [drew] if pool == "of one class" else sorted([drew, judge]), judge)
+    for held in (drew, judge):
+        monkeypatch.setenv("DEW_CPU_CLASSES", held)
+        assert (SITE_ROW in kept_rows(ci)) == (pool == "of one class" and held == drew), held
 
 
 FLAKY = SITE.replace('.split(":"))\n',

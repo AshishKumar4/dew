@@ -13,6 +13,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import dataclasses
+import datetime
 import errno
 import gzip
 import hashlib
@@ -852,42 +853,71 @@ def release_waits() -> bool:
                       f"{RELEASES}/runs/{run}/jobs?per_page=100") for [run] in begun or ())
 
 
-def left_to_owners(given: Mapping[str, Any], runners: int, claims: Sequence[int]) -> set[int]:
-    """The runners of this run at work that end every bundle cut for them in time, by the plan's seconds and
-    those claimed so far, first the one claimed first: those of its own that none claimed, after the last that
-    was, counted whole. One that none claimed any of has not begun, as far as this tells."""
-    job = os.environ["GITHUB_JOB"]
-    working = listed("this run's runners", '.jobs[]|select(.status=="in_progress")|[.name]',
-                     f"{this_run()}/jobs?per_page=100") or ()
+def moment(said: str) -> float:
+    """The time GitHub `said`, in seconds since the epoch."""
+    return datetime.datetime.fromisoformat(said).timestamp()
+
+
+TURNS = """.jobs[]|select(.status=="in_progress")
+|[.steps[]|select(.name|endswith("/actions/bundle"))] as $turns
+|[.name,.started_at,($turns|length),($turns|any(.status=="in_progress"))
+,([$turns[]|select(.started_at)|.started_at]|join(" "))]"""
+"""Of each runner at work: its name, when its job started, how many turns at a bundle that has (the steps of
+.github/actions/bundle), whether one is under way, and when each that it has come to began."""
+
+
+def left_to_owners(given: Mapping[str, Any], runners: int, claims: Mapping[int, float]) -> set[int]:
+    """The bundles that the runner each was cut for is at work to take and to end in time, by the plan's
+    seconds and as far as it has come by its own turns (`TURNS`): one that has begun none is starting, though
+    another took a bundle of its own. What it is at is read off when its turns began, as it `pick`ed by then,
+    and `claims`, when each bundle was first claimed: one claimed before its turn was another's, which costs
+    it that turn and no time. Its turns that are left, the train's time and its job's own (`JOB_MINUTES`)
+    bound the rest."""
+    now, ends, job = time.time(), given.get("ends", math.inf), os.environ["GITHUB_JOB"]
     seconds = {bundle["id"]: bundle.get("seconds", 0) for bundle in given["shards"]}
+    working = {name: rest for name, *rest in listed("this run's runners", TURNS,
+                                                    f"{this_run()}/jobs?per_page=100") or ()}
+    left: set[int] = set()
+    for owner in range(runners):
+        begun, turns, running, came = working.get(f"{job} ({owner})", ("", "0", "false", ""))
+        starts = [moment(start) for start in came.split()]
+        if not starts:
+            continue
+        own, asked = [each for each in seconds if each % runners == owner], list[int]()
+        for start in starts:
+            asked += [each for each in own if each not in asked and start + seconds[each] <= ends][:1]
+        free, more = now, int(turns) - len(starts)
+        if running == "true" and len(asked) == len(starts) and claims.get(asked[-1], math.inf) >= starts[-1]:
+            free = max(now, starts[-1] + seconds[asked[-1]])
+        for each in own:
+            if each in asked or not more or free + seconds[each] > ends:
+                continue
+            more -= 1
+            if each not in claims:
+                free += seconds[each]
+                if free <= moment(begun) + 60 * float(os.environ["JOB_MINUTES"]):
+                    left.add(each)
+    return left
 
-    def ends(owner: int) -> float:
-        own = [bundle for bundle in seconds if bundle % runners == owner]
-        last = next((seconds[bundle] for bundle in reversed(claims) if bundle in own), math.inf)
-        return time.time() + last + sum(seconds[bundle] for bundle in own if bundle not in claims)
 
-    return {owner for owner in range(runners)
-            if [f"{job} ({owner})"] in working and ends(owner) <= given.get("ends", math.inf)}
-
-
-def pick(runner: int, asked: list[int], taken: Callable[[], Sequence[int]]) -> int | None:
+def pick(runner: int, asked: list[int], taken: Callable[[], Mapping[int, float]]) -> int | None:
     """The bundle runner `runner` asks for next, of those it has not `asked` for that end in time if begun
     now, the longest first; None where there is none. First those cut for it, every `runners`th, which
     others ask for only once their own are done: runners that start together ask for different ones, and
-    only one that is to run another's asks GitHub which are `taken`: its token answers a repository 1,000
-    requests an hour. While a JAX release waits for a runner (`release_waits`) it leaves another's to it where
-    that one ends it in time (`left_to_owners`), and its own machine to the release."""
+    only one that is to run another's asks GitHub which are `taken`, and when each was: its token answers a
+    repository 1,000 requests an hour. While a JAX release waits for a runner (`release_waits`) it leaves to
+    another what that one is at work to end in time (`left_to_owners`), and its own machine to the release."""
     given = payload()
     left = [bundle["id"] for bundle in given["shards"] if bundle["id"] not in asked
             and time.time() + bundle.get("seconds", 0) <= given.get("ends", math.inf)]
     runners = given.get("runners") or len(given["shards"])
     if own := [bundle for bundle in left if bundle % runners == runner]:
         return own[0]
-    claims = taken() if left else []
+    claims = taken() if left else {}
     left = [bundle for bundle in left if bundle not in claims]
     if left and release_waits():
-        owners = left_to_owners(given, runners, claims)
-        left = [bundle for bundle in left if bundle % runners not in owners]
+        owned = left_to_owners(given, runners, claims)
+        left = [bundle for bundle in left if bundle not in owned]
     return left[runner % len(left)] if left else None
 
 
@@ -909,8 +939,9 @@ def main(argv: Sequence[str]) -> None:
             print(*sorted({str(task["python"]) for task in tasks}))
         case ["pick", runner, prefix]:
             asked = json.loads(state.read_text()) if state.is_file() else []
-            bundle = None if asked is None else pick(
-                int(runner), asked, lambda: [number for _, _, number in uploaded(prefix) or []])
+            # Of two claims on one, the first made is its runner's (`claim`).
+            bundle = None if asked is None else pick(int(runner), asked, lambda: {
+                number: moment(made) for made, _, number in reversed(uploaded(prefix) or [])})
             state.write_text(json.dumps(None if bundle is None else [*asked, bundle]))
             print(f"bundle={'' if bundle is None else bundle}")
         case ["claim", prefix, number, claim]:

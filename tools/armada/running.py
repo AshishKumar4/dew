@@ -264,7 +264,7 @@ def cell_selected(tests: Sequence[str], split: str, site: re.Match | None) -> tu
 def judging(python: str, name: str, site: re.Match | None, row: str, seconds: float) -> dict:
     """A task's row's timings, its own `seconds` under `row`; a judge's, beside its pooling, what its map
     tasks' records say they paid (`site_costs`) and the CPU classes of the draws it pooled (`site_classes`),
-    where known, which the queue grades a red site on."""
+    where known, which the queue grades a red site on, beside its own host's (`judge_class`)."""
     if not (site and site["start"] is None):
         return {"timings": {row: seconds}}
     task = ci.run_keys.site_task(python, name, site["test"])
@@ -280,7 +280,7 @@ def judging(python: str, name: str, site: re.Match | None, row: str, seconds: fl
     classes = ci.site_classes(python, name, site["test"])
     return {"timings": {row: seconds, ci.costs.costed(task, ci.costs.JUDGED): seconds,
                         **ci.site_costs(python, name, site["test"])},
-            **({"draw_classes": classes} if classes else {})}
+            **({"draw_classes": classes, "judge_class": ci.run_keys.cpu_class()} if classes else {})}
 
 
 def asked(site: re.Match | None) -> dict[str, bool]:
@@ -795,6 +795,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     began = time.monotonic()
     ends = began + deadline  # The task's one end: its reuse's lookups, its epochs and its pytest within it.
     site, group = ci.split_site(ci.varied(split, variant))
+    if site is not None and site["start"] is None and not site["inline"]:
+        held_class = ci.pooled_class(python, tests[0], site["test"], held_class)
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
     rows, tests = ci.unrun(python, tests, group, site, cache, common, network,
                            publish_by=publish_by, held_class=held_class)
