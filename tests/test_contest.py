@@ -546,14 +546,14 @@ def test_a_bucketed_resume_compiles_each_layout_at_the_split_its_checkpoint_stat
 
 
 def test_a_bucketed_contest_steps_each_update_at_the_split_its_first_step_laid_it_out(tmp_path, monkeypatch):
-    """A bucketing fit updating every two batches, a wide one's and a narrow one's: the wide layout's plan
-    at two microbatches contests its challenger at four, the narrow one's plan at two. In each update the
-    challenger opens, the narrow batch steps at four, its step at that split compiled once (`FitRun.keyed`)
-    and its layout's plan kept at two, which the run's save states; every update the narrow step shared is
-    untimed, so the contest settles on the wide layout's plan, none timed whole (row 21280: the narrow
-    step at two refused the challenger's open window at four)."""
+    """A bucketing fit updating every two batches, three wide ones to a narrow one: the wide layout's plan at
+    two microbatches contests its challenger at four, the narrow one's plan at two. Each update the
+    challenger opens takes a narrow batch, which steps at four, its step at that split compiled once
+    (`FitRun.keyed`) and its layout's plan kept at two, which the run's save states; an update the narrow
+    step shared is untimed, so the challenger runs none whole and the contest settles on the wide
+    layout's plan (row 21280: the narrow step at two refused the challenger's open window at four)."""
     with monkeypatch.context() as patched:
-        bucketed = _Bucketed(patched, (2, 2), 2, challenger=4)
+        bucketed = _Bucketed(patched, (2, 2), 2, challenger=4, order=(True, True, True, False))
         steps = 2 * (len(ORDER) + 2)
         trainer, _ = bucketed.fitted(tmp_path / "run", steps, checkpoint_every=steps)
     assert trainer.plan["contest"] == {"taken": "plan", "settled": "shared updates"}, trainer.plan
