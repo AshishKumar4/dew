@@ -315,17 +315,17 @@ def knot_mix(weights: jax.Array, table: jax.Array) -> jax.Array:
 
 
 def score_source_cotangent(
-    v_c: jax.Array, q_rows: jax.Array, cd_c: jax.Array, cr_c: jax.Array, slot: int,
-    q_acc: jax.Array | None, *, need_q_acc: bool,
+    dv: jax.Array, v_c: jax.Array, q_rows: jax.Array, cd_c: jax.Array, cr_c: jax.Array,
+    slot: int, q_acc: jax.Array | None, *, need_q_acc: bool,
 ) -> tuple[jax.Array, jax.Array | None]:
-    """Per-source scoring contribution `c_dot * q_rows + c_rms * v_c` and accumulated `q_acc += c_dot * v_c`
-    shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
+    """Add per-source scoring contribution `c_dot * q_rows + c_rms * v_c` to `dv` and accumulate
+    `q_acc += c_dot * v_c` before updating `dv` so `v_c` and `q_acc` do not stay live beside a separate
+    `dv_score` buffer; shared by `_adapted_tile_pullback` and `adapted_read._shift_tile_pullback`."""
     c_dot = cd_c[:, slot:slot + 1]
-    dv_score = c_dot * q_rows + cr_c[:, slot:slot + 1] * v_c
     if need_q_acc:
         term = c_dot * v_c
         q_acc = term if q_acc is None else q_acc + term
-    return dv_score, q_acc
+    return dv + c_dot * q_rows + cr_c[:, slot:slot + 1] * v_c, q_acc
 
 
 def contract_query_cotangents(
@@ -377,9 +377,8 @@ def _adapted_tile_pullback(
         st_parts.append(jnp.sum(d_stream * v_c))
         dv = starts[0, pos] * d_stream
         if pos >= pre:
-            dv_score, q_acc = score_source_cotangent(v_c, q_rows, cd_c, cr_c, pos - pre, q_acc,
-                                                     need_q_acc=True)
-            dv = dv + dv_score
+            dv, q_acc = score_source_cotangent(
+                dv, v_c, q_rows, cd_c, cr_c, pos - pre, q_acc, need_q_acc=True)
         out_sources.append(cast_source_bar(src, dv))
     q_bar, w_bar = contract_query_cotangents(
         q_acc, w_c, queries, wide=wide, need_q=True, need_w=weighed,
