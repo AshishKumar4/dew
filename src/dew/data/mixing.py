@@ -412,55 +412,54 @@ lists and tuples (a named tuple's among them) its passes of indexed rows and its
 read out of; every other part is the iterator's own, kept as it is."""
 
 
-def reached(state: Parts) -> JSON:
+def reached(state: Parts) -> Parts | None:
     """The passes of indexed rows a position holds (`PASS`), every other part of it left out, the mappings and
-    sequences leading to them kept; a lazy reader's its parts' frontier (`READ`), which it keeps itself, its
-    open part's among it; None where it holds none. The one projection a lazy reader keeps of what each part
-    read, open or ended."""
+    sequences leading to them kept; a lazy reader's its parts' frontier (`READ`) as it holds it, its open
+    part's among it, forwarded, not copied (a stamped mix reads it at every draw); None where it holds none.
+    The one projection a lazy reader keeps of what each part read, open or ended."""
     if isinstance(state, Mapping) and READ in state:
-        return {READ: json_value(state[READ], "a lazy reader's frontier")} if state[READ] else None
+        return {READ: state[READ]} if state[READ] else None
     if isinstance(state, Mapping):
-        kept = {key: integer(part, "a pass of indexed rows") if key == PASS
-                else reached(part) if isinstance(part, Mapping | list | tuple) else None
-                for key, part in state.items()}
+        kept = {key: part if key == PASS else reached(part) if isinstance(part, Mapping | list | tuple)
+                else None for key, part in state.items()}
         held = {key: part for key, part in kept.items() if part is not None}
         return held or None
     parts = [reached(part) if isinstance(part, Mapping | list | tuple) else None for part in state]
     return parts if any(part is not None for part in parts) else None
 
 
-def _following(passes: JSON) -> JSON:
+def _following(passes: Parts) -> Parts:
     """`passes` (`reached`), each pass of indexed rows the one after it; a lazy reader's frontier as it is,
     which the reader moves past itself as it opens each part (`opened`)."""
-    match passes:
-        case dict() if READ in passes:
-            return passes
-        case dict():
-            return {key: integer(part, "a pass of indexed rows") + 1 if key == PASS else _following(part)
-                    for key, part in passes.items()}
-        case list():
-            return [_following(part) for part in passes]
-    return passes
+    if isinstance(passes, Mapping) and READ in passes:
+        return passes
+    if isinstance(passes, Mapping):
+        return {key: integer(part, "a pass of indexed rows") + 1 if key == PASS
+                else _following(part) if isinstance(part, Mapping | list | tuple) else part
+                for key, part in passes.items()}
+    return [_following(part) if isinstance(part, Mapping | list | tuple) else part for part in passes]
 
 
-def _placed(state: Parts, passes: JSON) -> Parts:
+def _placed(state: Parts, passes: Parts) -> Parts:
     """`state`, a part just opened, at `passes` (`_following`): each pass of indexed rows they name where they
     name it, and a lazy reader within it given its frontier to read past (`READ`, `ADVANCING`)."""
-    if isinstance(state, Mapping) and isinstance(passes, dict) and READ in passes:
+    if isinstance(state, Mapping) and isinstance(passes, Mapping) and READ in passes:
         return {**state, READ: passes[READ], ADVANCING: True}
-    if isinstance(state, Mapping) and isinstance(passes, dict):
+    if isinstance(state, Mapping) and isinstance(passes, Mapping):
         return {key: passes[key] if key == PASS and key in passes
-                else _placed(part, passes[key]) if key in passes and isinstance(part, Mapping | list | tuple)
-                else part for key, part in state.items()}
-    if isinstance(state, list | tuple) and isinstance(passes, list) and len(state) == len(passes):
-        parts = [_placed(part, held) if isinstance(part, Mapping | list | tuple) else part
+                else _placed(part, held) if key in passes and isinstance(part, Mapping | list | tuple)
+                and isinstance(held := passes[key], Mapping | list | tuple) else part
+                for key, part in state.items()}
+    if isinstance(state, list | tuple) and isinstance(passes, list | tuple) and len(state) == len(passes):
+        parts = [_placed(part, held) if isinstance(part, Mapping | list | tuple)
+                 and isinstance(held, Mapping | list | tuple) else part
                  for part, held in zip(state, passes, strict=True)]
         return (parts if isinstance(state, list) else state._make(parts) if isinstance(state, _NamedTuple)
                 else tuple(parts))
     return state
 
 
-def opened[Opened: pygrain.DatasetIterator](reader: Opened, read: JSON, advancing: bool) -> Opened:
+def opened[Opened: pygrain.DatasetIterator](reader: Opened, read: Parts | None, advancing: bool) -> Opened:
     """`reader`, a part a lazy reader opens, past the passes of indexed rows it reached when last `read`
     (`reached`) where its lazy reader is `advancing`, a lazy reader within it past its own parts': the one
     way a part a repeat reopens reads its own next passes, as a part the repeat holds open throughout its
@@ -468,6 +467,8 @@ def opened[Opened: pygrain.DatasetIterator](reader: Opened, read: JSON, advancin
     if advancing and read is not None:
         reader.set_state(record(_placed(reader.get_state(), _following(read)), "a reopened part's position"))
     return reader
+
+
 NUMBERS = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == COUNT)
 BY_KIND = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == KINDS)
 
@@ -1193,7 +1194,7 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         self._opened: pygrain.DatasetIterator[Batch] | None = None
         self._cached: Mapping[str, object] | None = None
         self._counted: Mapping[str, object] | None = None
-        self._last: JSON = None
+        self._last: Parts | None = None
         """The passes of indexed rows its member reached when last read (`READ`), and whether it opens past
         them (`ADVANCING`), as a repeat's rewind marks it."""
         self._advancing = False
@@ -1224,7 +1225,8 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         return {"parent": self._cached, READ: reached(self._cached), ADVANCING: self._advancing}
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        self._last = json_value(state.get(READ), "a member's frontier")
+        read = state.get(READ)
+        self._last = None if read is None else record(read, "a member's frontier")
         self._advancing = bool(state.get(ADVANCING, False))
         if _UNOPENED in state:
             held = state[_UNOPENED]
