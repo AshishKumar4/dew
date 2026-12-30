@@ -1250,8 +1250,6 @@ def _named(implementation: str) -> contextlib.AbstractContextManager:
     return generation.chosen(**dict.fromkeys(EXPERT_PRODUCTS, 'xla'))
 
 
-
-
 class ExpertLinear(nn.Module):
     """One matrix per expert, `[exp, in_features, features]`; `ExpertMLP`
     reads the kernel and projects tokens sorted by expert through
