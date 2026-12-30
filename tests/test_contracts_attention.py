@@ -1002,7 +1002,7 @@ def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_wher
     elif operand == "dense":
         facts["bias"] = jax.ShapeDtypeStruct((rows, 32, queries, keys), dtype)
     elif operand == "documents":
-        facts["segment_ids"] = CrossDocuments(*(jax.ShapeDtypeStruct((rows, length), jnp.int32)
+        facts["segment_ids"] = CrossDocuments(*(np.ones((rows, length), np.int32)
                                                 for length in (queries, keys)))
     with generation.assumed(target, portable=portable):
         assert _routed("auto", query, key, **facts) == taken
