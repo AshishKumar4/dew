@@ -1729,25 +1729,34 @@ def _failed(compiled: jax.stages.Compiled, held: _Count, failed: BaseException, 
 def _module_traffic(computations: dict[str, _Computation], entry: str | None) -> float | None:
     """The bytes one call of a module read for a count (`_read`) moves through its devices' memory: each
     kernel it launches (a fusion, a custom call, a matmul no fusion holds), its operands read and its result
-    written whole, as many times as its computation runs (`_weights`, a loop's body its trips); none within
-    a fusion, whose kernel is the fusion's. An estimate of a compiled program's traffic, as its partitioned
-    module states it (`dew.training.repricing.compiled_seconds`): an operand or a result that is a tuple
-    beside its first array, and a kernel of another kind (a copy, a collective), move none here. None for a
-    module of no entry computation or a loop of unread trips."""
+    written whole, as many times as its computation runs (a loop's body its trips), of each conditional's
+    branches the one that moves the most, which is the one a run of it takes at most, as the count takes its
+    FLOPs (`_inclusive`); none within a fusion, whose kernel is the fusion's. An estimate of a compiled
+    program's traffic, as its partitioned module states it (`dew.training.repricing.compiled_seconds`): an
+    operand or a result that is a tuple beside its first array, and a kernel of another kind (a copy, a
+    collective), move none here. None for a module of no entry computation or a loop of unread trips."""
     if entry is None:
         return None
-    weights, fused, moved = _weights(computations, entry), _within_fusions(computations), 0.0
-    for name, computation in computations.items():
-        if name in fused or not (runs := weights.get(name, 0.0)):
-            continue
-        named = computation.counted if computation.counted is not None else tuple(computation.instructions)
-        for instruction in named:
-            each = computation.instructions[instruction]
-            if each.op not in _KERNELS:
+
+    @functools.cache
+    def moved(name: str) -> float:
+        computation, total = computations[name], 0.0
+        counted = computation.instructions if computation.counted is None else computation.counted
+        for held in counted:
+            each = computation.instructions[held]
+            if each.op in _KERNELS:
+                written = sum(each.buffers) if each.buffers else _named_bytes(computation, held)
+                total += written + sum(_named_bytes(computation, operand) for operand in each.operands)
                 continue
-            written = sum(each.buffers) if each.buffers else _named_bytes(computation, instruction)
-            moved += runs * (written + sum(_named_bytes(computation, operand) for operand in each.operands))
-    return moved if math.isfinite(moved) else None
+            branches = _branches(each)
+            for callee, times in _call_counts(each, computation, computations).items():
+                if callee in computations and times and callee not in branches:
+                    total += times * moved(callee)
+            total += max((moved(branch) for branch in branches if branch in computations), default=0.0)
+        return total
+
+    total = moved(entry)
+    return total if math.isfinite(total) else None
 
 
 _KERNELS = frozenset({"fusion", "custom-call", *_MATMULS})
