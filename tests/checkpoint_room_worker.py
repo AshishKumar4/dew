@@ -8,6 +8,7 @@ backend opens.
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 import numpy as np
 from process_support import serve_mode, worker_parser
@@ -148,7 +149,9 @@ def local_backend_full(args) -> dict:
     """One process copying each of four steps to its host's own disk, step 2's copy written as TensorStore
     writes one, natively, onto a disk that refuses a file past 256 KiB (`RLIMIT_FSIZE`, as a full disk refuses
     a write) and states no room (`Stated`), its state a mebibyte of noise no codec shrinks below that. Reports
-    what the copy's writer raised, the step the run ended at and the local skips its tracker received."""
+    what the copy's writer raised, the step the run ended at and the local skips its tracker received. As
+    `local_open_refused`, step 2's copy finds its writer failing as it is reached, with a `ValueError`, no
+    write of the copy begun: reports what the run raised."""
     import resource
     import signal
 
@@ -170,8 +173,18 @@ def local_backend_full(args) -> dict:
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     raised: list[str] = []
 
+    opening_refused = args.mode == "local_open_refused"
+
     class Filling(Checkpoints):
+        _saving = 0
+
+        def save_local(self, step, *options, **named):
+            self._saving = step
+            return super().save_local(step, *options, **named)
+
         def _open_local(self):
+            if opening_refused and self._saving == 2:
+                raise ValueError("the local writer could not be opened")
             manager = super()._open_local()
             if manager is not getattr(self, "_filling", None):
                 save, waited = manager.save, manager.wait_until_finished
@@ -208,6 +221,10 @@ def local_backend_full(args) -> dict:
     try:
         state = trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4,
                             checkpoint_final=False)
+    except Exception as failure:
+        if not opening_refused:
+            raise
+        return {"failed": type(failure).__name__}
     finally:
         signal.signal(signal.SIGXFSZ, ignored)
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
@@ -292,13 +309,15 @@ def unclearable(args) -> dict:
     what a save left: as its first projection clears what a killed save left (`unclearable_projection`), as
     it clears a save that failed for room (`unclearable_save`, step 2's every save refused), or as its
     projection's worker deletes the payloads a step kept for its weights alone no longer holds
-    (`undeletable_projection`), or as that worker cannot start (`unstartable_projection`). Reports the
+    (`undeletable_projection`), or a bucket's transport failing as it deletes them, which raises no `OSError`
+    (`untransported_projection`), or as that worker cannot start (`unstartable_projection`). Reports the
     failure each process raised."""
     import threading
     import types
 
     import jax
     from affine_run import Regression
+    from etils import epath
     from room_support import Quota, Quoted, nospace, scheduled
 
     import dew.checkpoints as checkpointing
@@ -308,7 +327,8 @@ def unclearable(args) -> dict:
     name, module = {"unclearable_projection": ("cleared", checkpointing),
                     "unclearable_save": ("cleared", _room),
                     "undeletable_projection": ("_rmtrees", checkpointing),
-                    "unstartable_projection": ("threading", checkpointing)}[args.mode]
+                    "unstartable_projection": ("threading", checkpointing),
+                    "untransported_projection": ("rmtree", type(epath.Path(run)))}[args.mode]
     held = getattr(module, name)
 
     class Unstarted(threading.Thread):
@@ -317,7 +337,14 @@ def unclearable(args) -> dict:
         def start(self) -> None:
             raise RuntimeError("can't start new thread")
 
+    class TransportError(Exception):
+        """A bucket's transport failing, which no backend raises as an `OSError`."""
+
     def refused(*options) -> None:
+        if name == "rmtree":
+            if jax.process_index() == 0 and threading.current_thread().name == "checkpoint projection":
+                raise TransportError(f"the transport ended deleting {options[0]}")
+            return held(*options)
         if jax.process_index() == 0:
             if name == "_rmtrees":
                 options[1].append(PermissionError(13, f"Permission denied deleting {options[0][0]}"))
@@ -466,7 +493,8 @@ def replace_local(args) -> dict:
 
 def reread_local(args) -> dict:
     """Two processes opening the local copies `replace_local` wrote, as a test left them: the step the pool
-    reads, its save's id, and the save in step 2's place on this process's disk once it was read."""
+    reads, its save's id, the save in step 2's place on this process's disk once it was read, and the
+    directory the run names as the one it reads, below the local directory."""
     from etils import epath
 
     from dew.checkpoints._step_records import step_header
@@ -474,7 +502,8 @@ def reread_local(args) -> dict:
     checkpoints, _ = _local_run(args)
     latest, save = checkpoints.latest, checkpoints.local_save(2)
     header = step_header(epath.Path(checkpoints.local_path) / "2")
-    return {"latest": latest, "save": save,
+    source = Path(checkpoints.source(2)).relative_to(checkpoints.local_directory or "")
+    return {"latest": latest, "save": save, "source": source.as_posix(),
             "placed": None if header is None else (header.custom_metadata or {}).get("save")}
 
 
@@ -484,7 +513,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "refused_local": refused_local,
          "unclearable_projection": unclearable, "unclearable_save": unclearable,
          "undeletable_projection": unclearable, "unstartable_projection": unclearable,
-         "local_backend_full": local_backend_full, "skewed_commit": skewed_commit,
+         "local_backend_full": local_backend_full, "local_open_refused": local_backend_full,
+         "untransported_projection": unclearable, "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
 

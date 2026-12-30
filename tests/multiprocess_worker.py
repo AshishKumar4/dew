@@ -727,8 +727,8 @@ def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) ->
     rank = jax.process_index()
 
     def refused(reader: Checkpoints, asked, step: int | None, failing: int, own: type[Exception], phase: str,
-                unreadable: str | None = None) -> None:
-        broken = (mock.patch.object(ocp.CheckpointManager, unreadable, side_effect=own("the disk is gone"))
+                unreadable: tuple[object, str] | None = None) -> None:
+        broken = (mock.patch.object(*unreadable, side_effect=own("the disk is gone"))
                   if unreadable is not None and rank == failing else contextlib.nullcontext())
         with broken, pytest.raises(own if rank == failing else PeerFailure) as failed:
             reader.restore(asked, step)
@@ -738,10 +738,13 @@ def lone_restore_failures(checkpoints: Checkpoints, template, *, holder: int) ->
     unfit = dataclasses.replace(template, step=jax.ShapeDtypeStruct(
         (2,), template.step.dtype, sharding=template.step.sharding))
     refused(checkpoints, unfit if rank == 1 else template, 1, 1, ValueError, "checkpoint restore")
-    refused(checkpoints, template, None, holder, OSError, "this process's local steps", "all_steps")
-    refused(checkpoints, template, 1, holder, OSError, "checkpoint restore", "restore")
+    # A scan of its local steps lists them as Orbax names committed steps, opening no manager there.
+    refused(checkpoints, template, None, holder, OSError, "this process's local steps",
+            (ocp.step, "standard_name_format"))
+    manager = ocp.CheckpointManager
+    refused(checkpoints, template, 1, holder, OSError, "checkpoint restore", (manager, "restore"))
     with Checkpoints(checkpoints.directory) as persistent:
-        refused(persistent, template, 1, 1, OSError, "checkpoint restore", "metadata")
+        refused(persistent, template, 1, 1, OSError, "checkpoint restore", (manager, "metadata"))
         # An interrupt landing as rank one agrees is handed on once it has read the step with the other,
         # which hears it there.
         interrupted = (an_interrupt_at(0, _coordination.agree_process_phase) if rank == 1

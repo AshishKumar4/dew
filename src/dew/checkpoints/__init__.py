@@ -712,14 +712,16 @@ class _RankedSteps(preservation.PreservationPolicy):
         return needed
 
 
-def _rmtrees(paths: Sequence[epath.Path], failures: list[OSError]) -> None:
-    """Delete each of `paths`, keeping what fails in `failures` (`Checkpoints._deleted`)."""
+def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
+    """Delete each of `paths`, keeping what fails in `failures`, whatever its kind (a bucket's transport
+    error is no `OSError`), for the agreement that settles the deletion to raise on every process
+    (`Checkpoints._deleted`): a failure this thread let end it was heard by none."""
     for path in paths:
         try:
             path.rmtree()
         except FileNotFoundError:
             continue
-        except OSError as error:
+        except Exception as error:
             failures.append(error)
 
 
@@ -809,7 +811,7 @@ class Checkpoints:
         self._swept = False
         # Process 0's deletion of the items the last projection cut, run behind the pool (`_project`), and
         # what it failed on.
-        self._deleting: tuple[threading.Thread | None, list[OSError], frozenset[int]] | None = None
+        self._deleting: tuple[threading.Thread | None, list[Exception], frozenset[int]] | None = None
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
         # Why the run these checkpoints keep has no record that rebuilds it (`python_run`).
@@ -1245,15 +1247,15 @@ class Checkpoints:
         return str(epath.Path(self.directory) / str(step))
 
     def source(self, step: int) -> str:
-        """The selected tier's directory, naming the surviving replica for a process that lost its copy."""
+        """The selected tier's directory: of a local save, where it stands (`_local.root`: its step's place,
+        or the copies set aside), naming the surviving replica's for a process that lost its copy."""
         return self._local_source(step) if step == self._local_latest() else self.directory
 
     def _local_source(self, step: int) -> str:
         recovery = self._recovering(step)
         if recovery is not None and recovery.lost:
-            holder = epath.Path(self.local_directory or '') / f'process{min(recovery.holders)}'
-            return f"{holder} (a replica)"
-        return self.local_path
+            return f"{recovery.place} (a replica)"
+        return _local.root(self, step)
 
     def _hold(self, artifact: JSON, tokenizer: Tokenizer | None) -> None:
         """The run holding `tokenizer`, where given, as `artifact`, a step's inference declaration, states
@@ -1455,7 +1457,7 @@ class Checkpoints:
         plan, self._plan = self._plan, None
         landed(self)
         newest, roles = plan
-        failures: list[OSError] = []
+        failures: list[Exception] = []
         workers: list[threading.Thread] = []
 
         def cut() -> dict[str, list[str]]:

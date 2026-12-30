@@ -354,6 +354,10 @@ def test_a_local_copy_tensorstores_own_write_finds_no_room_for_is_skipped_and_th
     [report] = run_pool("local_backend_full", tmp_path, 1, script=ROOM_WORKER, devices=1)
     assert report["raised"] == ["ValueError"], report
     assert (report["step"], report["skips"]) == (4, [[report["local"], 2]]), report
+    # Its writer failing as the copy reaches it, no write begun, on that disk: no want of room whatever the
+    # disk states, so the run ends on it (row 21350: it was skipped as a full disk's).
+    [refused] = run_pool("local_open_refused", tmp_path / "refused", 1, script=ROOM_WORKER, devices=1)
+    assert refused == {"failed": "ValueError"}, refused
 
 
 def test_a_local_step_written_again_is_read_where_each_of_its_saves_stands(tmp_path):
@@ -434,6 +438,10 @@ def test_a_pool_reads_the_one_save_of_a_rewritten_local_step_its_disks_hold_whol
         (2, second, second)] * 2, newer
     assert [(report["latest"], report["save"], report["placed"]) for report in earlier] == [
         (2, first, None), (2, first, second)], earlier
+    # Each names the directory of the save it reads (row 21349: the step's own, where it read the earlier save
+    # set aside).
+    assert [report["source"] for report in (*newer, *earlier)] == [
+        str(disk) for disk in (*disks, *(disk / "replaced" for disk in disks))], (newer, earlier)
 
 
 @pytest.mark.distributed
@@ -597,8 +605,9 @@ def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every
     left waiting for a process 0 that never came to their meeting."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     modes = ("unclearable_projection", "unclearable_save", "undeletable_projection",
-             "unstartable_projection")
+             "unstartable_projection", "untransported_projection")
+    owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError"}
     pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)
     for mode, reports in zip(modes, pools, strict=True):
-        owner = "RuntimeError" if mode == "unstartable_projection" else "PermissionError"
+        owner = owners.get(mode, "PermissionError")
         assert [report["raised"] for report in reports] == [owner, "PeerFailure"], (mode, reports)

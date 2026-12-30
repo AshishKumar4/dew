@@ -23,7 +23,7 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._interrupts import interrupts_let
-from dew._records import JSON, integer, integers, json_value, listed
+from dew._records import JSON, integer, integers, json_value, listed, record
 from dew.checkpoints._handlers import ORDERED_DIRECTORIES, _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
 from dew.checkpoints._room import cleared, short
@@ -38,11 +38,13 @@ _log = logging.getLogger(__name__)
 
 
 class Recovery(NamedTuple):
-    """The holders that can supply the local checkpoint a rank lost."""
+    """The holders that can supply the local checkpoint a rank lost, and the directory the first of them holds
+    it in (`place`: its local directory, or the copies set aside there, `ASIDE`)."""
 
     step: int
     holders: frozenset[int]
     grids: tuple[Grid, ...]
+    place: str
 
     @property
     def lost(self) -> bool:
@@ -108,11 +110,12 @@ def _copy_at(path: epath.Path) -> Copy | None:
 
 
 class Held(NamedTuple):
-    """The local saves each process holds committed, by its rank (`held`), and the directory this process
-    holds each of its own in, its step's directory named by its step there: its local directory, or the
-    copies set aside in it (`ASIDE`)."""
+    """The local saves each process holds committed, by its rank (`held`), those of them each holds set aside
+    (`ASIDE`), and the directory this process holds each of its own in, its step's directory named by its
+    step there: its local directory, or the copies set aside in it."""
 
     copies: dict[int, frozenset[Copy]]
+    aside: dict[int, frozenset[Copy]]
     places: dict[Copy, str]
 
 
@@ -123,16 +126,22 @@ def held(checkpoints: Checkpoints) -> Held:
     root = epath.Path(checkpoints.local_path)
     places: dict[Copy, str] = {}
 
-    def own() -> list[JSON]:
+    def own() -> JSON:
         for directory in (root, root / ASIDE):
             for found in ocp.step.standard_name_format().find_all(directory):
                 if (copy := _copy_at(found.path)) is not None:
                     places[copy] = str(directory)
-        return [json_value([*copy], "a local save") for copy in places]
+        return {name: [json_value([*copy], "a local save") for copy, place in places.items()
+                       if name == "held" or place != str(root)] for name in ("held", "aside")}
 
     _, told = agreed_values("this process's local steps", own, lambda copies: copies)
-    return Held(by_rank([frozenset(listed(copies, "a process's local saves", read=Copy.told,
-                                          what="a list of saves")) for copies in told]), places)
+
+    def saves(name: str) -> dict[int, frozenset[Copy]]:
+        return by_rank([frozenset(listed(record(copies, "a process's local saves").get(name),
+                                         f"a process's local saves {name}", read=Copy.told,
+                                         what="a list of saves")) for copies in told])
+
+    return Held(saves("held"), saves("aside"), places)
 
 
 def readable(checkpoints: Checkpoints, inventory: Held,
@@ -154,7 +163,11 @@ def readable(checkpoints: Checkpoints, inventory: Held,
             copy.step, local=True, root=inventory.places[copy]).custom_metadata or {}))
         grids = [from_record(Grid, grid) for grid in recorded] if isinstance(recorded, list) else None
         if grids is not None and _covered(grids, holders):
-            return Readable(copy, Recovery(copy.step, holders, tuple(grids)))
+            first = min(holders)
+            place = epath.Path(checkpoints.local_directory or "") / f"process{first}"
+            if copy in inventory.aside[first]:
+                place = place / ASIDE
+            return Readable(copy, Recovery(copy.step, holders, tuple(grids), str(place)))
     return None
 
 
@@ -193,11 +206,25 @@ def reading(checkpoints: Checkpoints, step: int) -> Iterator[ocp.CheckpointManag
 
 def lacks_room(checkpoints: Checkpoints, failed: Exception, size: int) -> bool:
     """Whether a local save of `size` bytes failed for want of room on this process's disk, by the rule the
-    persistent tier's saves are judged by (`short`): an errno among its causes, or a storage write's failure
-    with the disk short of the save, as TensorStore's native writes raise one, naming no errno; and the
-    checkpoints' `faults` lets the run go on past it."""
+    persistent tier's saves are judged by (`short`): an errno among its causes, or, of its storage writes
+    alone (`size` the bytes they wrote), a failure with the disk short of the save, as TensorStore's native
+    writes raise one, naming no errno; and the checkpoints' `faults` lets the run go on past it. Its writer's
+    opening, reload or setting aside writes no save: a failure there with no errno of room (row 21350: a
+    `ValueError` opening it) is no want of room whatever the disk holds, so is read with `size` 0."""
     room = checkpoints.room
     return checkpoints.faults != "raise" and short(failed, lambda: room.held(checkpoints.local_path), size)
+
+
+def _lacking(checkpoints: Checkpoints, part: Callable[[], object], size: int) -> Exception | None:
+    """`part` run: None where it ends, its failure where that is for want of room (`lacks_room`, `size` the
+    bytes of a save it writes, 0 for its writer's opening or setting aside), any other raised."""
+    try:
+        part()
+    except Exception as failed:
+        if not lacks_room(checkpoints, failed, size):
+            raise
+        return failed
+    return None
 
 
 def _set_aside(checkpoints: Checkpoints, step: int) -> None:
@@ -220,14 +247,8 @@ def submitted(checkpoints: Checkpoints, step: int, size: int, save: Callable[[],
     the save is waited for (`landed`), any other failure raised on each, before one waits for a save another
     never began."""
     def submitting() -> Exception | None:
-        try:
-            _set_aside(checkpoints, step)
-            save()
-        except Exception as failed:
-            if not lacks_room(checkpoints, failed, size):
-                raise
-            return failed
-        return None
+        return (_lacking(checkpoints, lambda: _set_aside(checkpoints, step), 0)
+                or _lacking(checkpoints, save, size))
 
     lacking = agreed("a local save's submission", submitting)
     checkpoints._local_unlanded = Unlanded(step, size, lacking)
@@ -244,15 +265,10 @@ def landed(checkpoints: Checkpoints) -> None:
 
     def landing() -> int:
         """The bytes this process's disk had no room for, none where its copy landed."""
-        failed = unlanded.lacking
+        failed = unlanded.lacking or _lacking(checkpoints, checkpoints._open_local, 0) or _lacking(
+            checkpoints, lambda: interrupts_let(checkpoints._open_local().wait_until_finished), unlanded.size)
         if failed is None:
-            try:
-                interrupts_let(checkpoints._open_local().wait_until_finished)
-                return 0
-            except Exception as met:
-                if not lacks_room(checkpoints, met, unlanded.size):
-                    raise
-                failed = met
+            return 0
         cleared(checkpoints.local_path)
         _log.warning("the local checkpoint of step %d finds %s full: skipped, the steps before it as they "
                      "were (%s: %s)", unlanded.step, checkpoints.local_path, type(failed).__name__, failed)
