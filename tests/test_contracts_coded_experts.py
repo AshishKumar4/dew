@@ -868,9 +868,9 @@ def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, fo
 
 @pytest.mark.parametrize('scoped', [False, True], ids=['model', 'scope'])
 def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
-    """A parent reading some columns of a Linear held as FP8 codes gets those of its whole call, its rows
-    rounded, whether a model or a caller's scope states the rounding; and a recipe that takes the Linear is
-    refused by that read as by the call."""
+    """A parent reading some columns of a biased Linear held as FP8 codes gets those of its whole call, its
+    rows rounded, whether a model or a caller's scope states the rounding, by a launch over those columns
+    alone; and a recipe that takes the Linear is refused by that read as by the call."""
     bank = _fp8_bank(np.random.default_rng(0xC01), 256, 256)
     record = InputQuantization(sites=(('packed', 'fp8_rows'),), rows='fp8_128')
 
@@ -879,24 +879,32 @@ def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
 
         @nn.compact
         def __call__(self, x):
-            layer = Dense(256, use_bias=False, dtype=jnp.bfloat16, name='packed')
+            layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name='packed')
             read = None if self.whole else column_product(layer, x, [(0, 64)])
             return layer(x)[..., :64] if read is None else read
 
     x = jnp.asarray(np.random.default_rng(3).standard_normal((128, 256)), jnp.bfloat16)
-    marks = {} if scoped else record.declared()['packed']
+    variables = {QUANTIZATION: {'packed': {**({} if scoped else record.declared()['packed']), 'kernel': bank}},
+                 'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
 
-    def run(whole, *roles):
+    def run(x, whole, *roles):
         model = Reader(whole) if scoped else record.apply(Reader(whole))
         recipe = LowPrecision(recipe='nvfp4', roles=roles)
         with (run_precision(Numerics(DTYPE_PRESETS['bf16-mixed'], low_precision=recipe)),
               projection_role('mixer'), INPUT_ROWS('fp8_128') if scoped else contextlib.nullcontext()):
-            out = model.apply({QUANTIZATION: {'packed': {**marks, 'kernel': bank}}}, x)
-            return np.asarray(jnp.asarray(out, jnp.float32))
+            return jnp.asarray(model.apply(variables, x), jnp.float32)
 
-    np.testing.assert_array_equal(run(False, 'mlp'), run(True, 'mlp'))
+    def launched(whole):
+        with generation.assumed('sm90'):
+            graph = jax.make_jaxpr(lambda x: run(x, whole, 'mlp'))(x)
+        return {each.outvars[0].aval.shape[-1] for each in equations(graph)
+                if each.primitive.name == 'composite' and each.params['name'] == 'rime.grouped_gmm'}
+
+    assert (launched(False), launched(True)) == ({64}, {256})
+    assert_rows_near(np.asarray(run(x, False, 'mlp')), np.asarray(run(x, True, 'mlp')), 'columns read apart',
+                     scaled=2.0**-7)
     with pytest.raises(RecipeRefused):
-        run(False, 'mixer')
+        run(x, False, 'mixer')
 
 
 @pytest.mark.mesh(devices=2)

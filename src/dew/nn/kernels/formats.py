@@ -1611,6 +1611,12 @@ class Fp8Bank(_Packed):
         *leading, depth, width = axes
         return {"codes": (*leading, width, depth), "scales": (*leading, depth, width)}
 
+    def columns(self, spans: Sequence[tuple[int, int]]) -> "Fp8Bank":
+        """Its output columns in `spans` as a matrix of their own (`NvFp4.columns`): each column's codes under
+        its own blocks' scales."""
+        return dataclasses.replace(self, codes=columns_of(self.codes, spans, -2),
+                                   scales=columns_of(self.scales, spans, -1))
+
     def layer(self, index: jax.Array, groups: int | None = None) -> "Fp8Bank":
         codes, scales = (jax.lax.dynamic_index_in_dim(jnp.asarray(plane), index, keepdims=False)[:groups]
                          for plane in (self.codes, self.scales))

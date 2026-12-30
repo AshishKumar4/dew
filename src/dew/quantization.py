@@ -82,6 +82,7 @@ from dew.layout import Coordinates
 from dew.nn.dense import (
     QUANTIZATION,
     STORED_COLUMNS,
+    RowsInterceptor,
     _contractions,
     _linear_site,
     dense_entry,
@@ -1470,6 +1471,14 @@ class InputQuantization:
                 return next_fun(inputs, *args[1:], **kwargs)
             return next_fun(**{**kwargs, "inputs": inputs})
 
+        def rounds(module: nn.Module) -> str | None:
+            quantizer = record.quantizer(module)
+            alone = quantizer is not None and quantizer.kind == "fp8_rows" and not module.has_variable(
+                QUANTIZATION, FROZEN_FP8[0])
+            return quantizer.rows if alone else None
+
+        interceptor = RowsInterceptor(quantize_inputs, rounds)
+
         class InputQuantized(base):
             _dew_input_quantization: ClassVar[bool] = True
             _dew_wrapped: ClassVar[type[nn.Module]] = base
@@ -1484,7 +1493,7 @@ class InputQuantization:
                 return record.quantizer(module)
 
             def apply(self, variables, *args, **kwargs):
-                with INTERCEPTED(new_value=True), nn.intercept_methods(quantize_inputs):
+                with INTERCEPTED(new_value=True), nn.intercept_methods(interceptor):
                     return super().apply(variables, *args, **kwargs)
 
             def init_with_output(self, *args, **kwargs):
