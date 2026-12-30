@@ -342,10 +342,9 @@ class Server:
         """What became of the blocks this process's rows took since the server was made, at each place of one
         (`dew.sampling.strategies.Survival`), none a row lost as it was preempted or withdrawn; None where
         rows sample a token a step."""
-        self._seats = 0
-        """Rows seated so far, each row's place among them its `Row.seat`."""
-        self._seatings = 0
-        """The rounds of seating so far (`_seated`), which every process of the server makes together."""
+        self._seats, self._seatings = 0, 0
+        """Rows seated so far, each row's place among them its `Row.seat`; and the rounds of seating so far
+        (`_seated`), which every process of the server makes together (`Row.turn`)."""
         self.sizes = StepSizes(rows, capacity, self.admission // self.groups, decode_steps,
                                reaches=reads_to_reach(model, rows), apart=prefill_mesh is not None,
                                group=slots // self.groups, repeatable=repeatable,
