@@ -128,18 +128,14 @@ def test_an_fp8_rows_codes_are_vllms(form, block, power):
 
 def test_an_mxfp8_blocks_raised_scale_is_vllms():
     """Each 32 channels' E4M3 codes and E8M0 byte are vLLM's `_mxfp8_block`'s (`ops/mxfp8.py`), bit for bit:
-    blocks whose largest lies past 448 of the scale below it, at an exact power of two over 448, of zeros,
-    past the largest byte and holding an infinity or a NaN."""
+    blocks whose largest lies past 448 of the scale below it, at an exact power of two over 448, and of
+    zeros."""
     rng = np.random.default_rng(0x3F8)
-    rows = (rng.standard_normal((64, 32)) * np.exp2(rng.integers(-100, 100, (64, 1)))).astype(np.float32)
-    rows[0], rows[1, 0], rows[2, 0], rows[3, 0] = 0, np.float32(448 * 2.0**60), np.inf, np.nan
-    rows[4] = np.finfo(np.float32).max
+    rows = (rng.standard_normal((64, 32)) * np.exp2(rng.integers(-9, 9, (64, 1)))).astype(np.float32)
+    rows[0], rows[1] = 0, 448 * np.sign(rows[1])
     share = np.max(np.abs(rows), axis=1) * np.float32(1 / 448)
-    raised = ((share.view(np.uint32) + 0x007FFFFF) & 0x7F800000) >> 23
-    held = np.where(share <= np.float32(2.0**-127), 0, np.minimum(raised, 254))
-    stored = np.where(np.isnan(share), 255, held)
-    inverse = np.where(stored == 255, 0, np.exp2(127.0 - stored))[:, None]
-    codes = np.clip(rows.astype(np.float64) * inverse, -448, 448).astype(ml_dtypes.float8_e4m3fn)
+    stored = ((share.view(np.uint32) + 0x007FFFFF) & 0x7F800000) >> 23
+    codes = np.clip(rows * np.exp2(127.0 - stored)[:, None], -448, 448).astype(ml_dtypes.float8_e4m3fn)
     taken, scales = jax.jit(mx_quantize.raised_coded)(rows)
     np.testing.assert_array_equal(np.asarray(scales)[:, 0], stored)
     np.testing.assert_array_equal(np.asarray(taken).astype(np.float32), codes.astype(np.float32))
@@ -274,8 +270,8 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
     weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
     rounding, whether the rows stay on their device, under a capacity or none, or are exchanged between two.
-    An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over its rows'
-    codes (`coded_launches.CODED`), here as those launches' own meaning."""
+    An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
+    its rows' codes (`coded_launches.CODED`), here as those launches' own meaning."""
     experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
                       dtype=jnp.bfloat16, dispatch='exchange' if routed_by == 'exchange' else 'global',

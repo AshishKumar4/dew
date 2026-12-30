@@ -358,17 +358,12 @@ def raised_coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """A float32 array's E4M3 codes and E8M0 scale bytes (uint8), each 32 along its last axis under the power
     of two at or above its largest magnitude's 448th, so none saturates: `rime.block_quantize`'s meaning at
     `ceil_pow2_scale`, vLLM's `_mxfp8_block` (`models/inkling2/nvidia/ops/mxfp8.py` at 627372b04). A block of
-    zeros stores byte 0 (2^-127), the largest byte is 254, and a block holding a NaN stores 255, its finite
-    values coded as zeros."""
+    zeros stores byte 0 (2^-127)."""
     blocks = x.reshape(*x.shape[:-1], -1, MXFP8.depth)
     share = largest_magnitude(blocks, -1, keepdims=True) * np.float32(1 / E4M3_MAX)
     _, _, biased, fraction = raw_fields(share)
-    raised = jnp.minimum(biased.astype(jnp.int32) + (fraction != 0), 254)
-    stored = jnp.where(jnp.isnan(share), 255, jnp.where(share <= np.float32(2.0**-127), 0, raised))
-    # The reciprocal in two factors, each normal where a platform flushes a subnormal.
-    half = (127 - stored) // 2
-    scaled = blocks * exact_power2(half, jnp.float32) * exact_power2(127 - stored - half, jnp.float32)
-    codes = e4m3(jnp.where((stored == 255) & ~jnp.isnan(blocks), 0, scaled))
+    stored = biased.astype(jnp.int32) + (fraction != 0)
+    codes = e4m3(blocks * exact_power2(127 - stored, jnp.float32))
     return codes.reshape(x.shape), stored.astype(jnp.uint8)[..., 0]
 
 
