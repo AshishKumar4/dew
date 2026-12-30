@@ -173,7 +173,8 @@ def unet_predictor(export: Path, *, wide: bool = False):
                 None if pooled is None else np.asarray(time_ids, dtype))
 
     if flax_declared(export, "unet"):
-        arm = flax_unet(export, wide=wide)
+        # One compiled program over its draws: applied op by op, every one of them runs the U-Net's Python.
+        arm = jax.jit(flax_unet(export, wide=wide))
 
         def predict(sample, timestep, context, pooled=None, time_ids=None):
             with jax.enable_x64(new_val=wide):

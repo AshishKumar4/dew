@@ -11,7 +11,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
 import jax
@@ -432,27 +432,45 @@ def exchanged() -> tuple[str, ...]:
     return _cache.EXCHANGED.value
 
 
-_ROW_AXES: contextvars.ContextVar[tuple[str, ...]] = _cache.outside_pricing(
-    contextvars.ContextVar("dew_expert_row_axes", default=()))
-"""Manual mesh axes along which the enclosing expert dispatch or share map varies its input rows
-(`row_axes`, `with_row_axes`), carried across unchecked maps so adapter dropout folds only over
+class RowPlacement(NamedTuple):
+    """Manual mesh axes classified as input-varying or input-replicated in the enclosing expert scope."""
+
+    varying: tuple[str, ...] = ()
+    replicated: tuple[str, ...] = ()
+
+
+_ROW_PLACEMENT: contextvars.ContextVar[RowPlacement | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_expert_row_placement", default=None))
+"""Manual mesh axes along which the enclosing expert dispatch or share map varies or replicates its input
+rows (`row_placement`, `with_row_axes`), carried across unchecked maps so adapter dropout folds only over
 input-varying axes and never over replicated output-column splits."""
 
 
-def row_axes() -> tuple[str, ...]:
-    """Manual mesh axes the enclosing expert dispatch or share map varies its input rows along."""
-    return _ROW_AXES.get()
+def input_operands(x: jax.Array | Gathered | formats.MxFp8) -> tuple:
+    """The input-side tensors of `x`, excluding `Gathered.slots` output landing metadata (`Combined.initial`)
+    so VMA inspection reads only input variance."""
+    return (x.tokens, x.rows, x.scales) if isinstance(x, Gathered) else (x,)
+
+
+def row_placement() -> RowPlacement:
+    """Manual mesh axes classified as input-varying or input-replicated in the enclosing expert scope."""
+    held = _ROW_PLACEMENT.get()
+    return RowPlacement() if held is None else held
 
 
 @contextlib.contextmanager
-def with_row_axes(axes: tuple[str, ...]) -> Iterator[None]:
-    """Record `axes` as additional input-varying manual axes inside the enclosing expert map."""
-    cur = _ROW_AXES.get()
-    merged = tuple(dict.fromkeys((*cur, *axes)))
+def with_row_axes(varying: Iterable[str] = (), *, replicated: Iterable[str] = (),
+                  over: Iterable[str] = ()) -> Iterator[None]:
+    """Record input-varying and input-replicated manual axes for the enclosing expert scope."""
+    cur = row_placement()
+    add_var = frozenset(varying)
+    add_rep = (frozenset(replicated) | frozenset(over)) - add_var
+    merged = RowPlacement(tuple(sorted((frozenset(cur.varying) - add_rep) | add_var)),
+                          tuple(sorted((frozenset(cur.replicated) - add_var) | add_rep)))
     if merged == cur:
         yield
         return
-    with scoped(_ROW_AXES, merged):
+    with scoped(_ROW_PLACEMENT, merged):
         yield
 
 

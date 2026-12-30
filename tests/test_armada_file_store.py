@@ -54,6 +54,19 @@ def test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_pre
         list(store.keys("baseline/"))
 
 
+def test_a_version_whose_bytes_have_not_come_is_unavailable_and_read_once_they_have(tmp_path):
+    """A mount names a version, its size right, before its bytes have come: a record of zeros read as one
+    ended the task that parsed it."""
+    store = FileStore(tmp_path)
+    store.put("records/a", b"one")
+    [version] = [path for path in store.versions("records/a").iterdir() if path.name.isdigit()]
+    version.write_bytes(bytes(3))
+    with pytest.raises(r2.Unavailable):
+        store.get("records/a")
+    version.write_bytes(b"one")
+    assert store.get("records/a") == b"one"
+
+
 def test_directory_prefixes_do_not_walk_class_contents(tmp_path, monkeypatch):
     store = FileStore(tmp_path)
     long_name = "x" * 210

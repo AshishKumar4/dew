@@ -33,11 +33,11 @@ from dew.nn.expert_routes import (
     _rows_at,
     exchanged,
     gathered,
-    row_axes,
+    row_placement,
 )
 from dew.nn.kernels import formats
 from dew.nn.kernels.combined import Combined
-from dew.nn.sharding import LOW_RANK_FACTORS, checked, factor_axes, varying
+from dew.nn.sharding import LOW_RANK_FACTORS, factor_axes, varying
 
 type Product = Callable[..., jax.Array]
 """A grouped product of rows through a bank, `product(rows, bank, sizes, scatter=None)`: the rows `sizes`
@@ -313,11 +313,12 @@ class LowRank:
 
     def _dropped(self, rows: jax.Array, key: jax.Array) -> jax.Array:
         """`rows` (whole, `[rows, in]`) dropped at the site's rate, as `dropout.Dropout` drops a layer's
-        input, the mask drawn from `key` folded only over the manual axes `rows` varies along (carried by
-        `expert_routes.row_axes` across unchecked maps and narrowed by `sharding.varying` when checked)."""
+        input, the mask drawn from `key` folded only over the manual axes `rows` varies along (read from
+        `sharding.varying` when checked or inherited, and carried by `expert_routes.row_placement` across
+        unchecked maps)."""
         keep = 1.0 - self.site.rate
         manual = tuple(jax.sharding.get_abstract_mesh().manual_axes)
-        inherited = frozenset(row_axes()) | (varying(rows) if (manual and checked()) else frozenset())
+        inherited = (varying(rows) | frozenset(row_placement().varying)) if manual else frozenset()
         axes = tuple(axis for axis in manual if axis in inherited)
         local = jax.random.fold_in(key, jax.lax.axis_index(axes)) if axes else key
         return lax.select(kept(local, keep, rows.shape), rows / jnp.asarray(keep, rows.dtype),

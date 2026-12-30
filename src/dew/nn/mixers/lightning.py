@@ -36,13 +36,14 @@ from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
+from dew.nn.joined import projected_output
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import Heads, fork_start, forked_scan, over_sequence, sequence_entered, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
-from dew.nn.norms import RMSNorm
+from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.precision import at_least_fp32, float32_dot_general
 from dew.nn.residuals import Residual, recurrence_output
 
@@ -139,8 +140,13 @@ class LightningAttention(nn.Module):
         return {STATE: Opened((rows, self.num_heads, self.head_dim, self.head_dim),
                               at_least_fp32(compute_dtype(self, self.dtype)))}
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is LightningAttention.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: RmsRead | None = None):
         batch, length, _ = x.shape
         tokens = coordinates_of(call.metadata, batch, length)
         shards = sequence_split(call.decode, tokens)
@@ -183,7 +189,7 @@ class LightningAttention(nn.Module):
                                (batch, self.num_heads, self.head_dim, self.head_dim), wide)
             out = forked_scan((query, key, value, log_decay), forked_rule, tokens, start)
             out = self.norm(out.reshape(batch, length, self.features).astype(qkv.dtype))
-            return self.out_proj(logistic(self.output_gate(x)) * out)
+            return projected_output(self.out_proj, logistic(self.output_gate(x)) * out, None, _squares)
         if shards > 1:
             # Each shard runs its slice from the memory the earlier ones leave it (`_sequence_memory`); a
             # call split so is no decode call and holds no cache (`sequence_split`).
@@ -236,7 +242,7 @@ class LightningAttention(nn.Module):
         # The recurrence's output under both names a remat policy reads it by (`RESIDUALS`).
         out = recurrence_output(out)
         out = self.norm(out.reshape(batch, length, self.features).astype(qkv.dtype))
-        return self.out_proj(logistic(self.output_gate(x)) * out)
+        return projected_output(self.out_proj, logistic(self.output_gate(x)) * out, None, _squares)
 
 
 def _sequence_memory(query, key, value, log_decay, starts, *, chunk_size: int, max_segments: int):

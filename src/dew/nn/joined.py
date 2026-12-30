@@ -34,6 +34,7 @@ from flax import linen as nn
 from flax.core import meta
 from flax.linen.dtypes import promote_dtype
 from flax.typing import PrecisionLike
+from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.dense import (
     Dense,
@@ -416,6 +417,15 @@ def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
     # Widen before entering the map so each shard's bias sum leaves it in fp32.
     args = (matrix,) if side is None else (matrix, widened(side))
     return _mapped(local, inputs, args, shards)
+
+
+def projected_output(projection: nn.Module, x: jax.Array, name, squares):
+    """Project `x` through `projection`, returning `Squared` rows when `squares` takes a fused sum-of-squares
+    epilogue (`squared_dense`), else the projection's own output (checkpointed under `name` when given)."""
+    if squares and (out := squared_dense(projection, x, name, squares)) is not None:
+        return out
+    out = projection(x)
+    return out if name is None else checkpoint_name(out, name)
 
 
 def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], jax.Array],

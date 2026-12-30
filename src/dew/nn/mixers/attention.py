@@ -68,7 +68,7 @@ from dew.nn.inputs import (
     intersected_runs,
 )
 from dew.nn.inspection import QK
-from dew.nn.joined import members_apart, side_by_side, squared_dense
+from dew.nn.joined import members_apart, projected_output, side_by_side
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.hooks import Hook, Side
@@ -2372,9 +2372,7 @@ class CausalSelfAttention(nn.Module):
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)
-        if squares and (out := squared_dense(self.o_proj, joined, Residual.O_PROJ, squares)) is not None:
-            return out
-        return checkpoint_name(self.o_proj(joined), Residual.O_PROJ)
+        return projected_output(self.o_proj, joined, Residual.O_PROJ, squares)
 
 
 @dataclasses.dataclass(frozen=True)
