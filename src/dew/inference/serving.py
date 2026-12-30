@@ -474,22 +474,20 @@ class Server:
             coming.update(width for each in itertools.islice(itertools.cycle(widths), self.admission)
                           for width in each)
         fitting: list[AdmittedSize] = []
-        alike = [list(more) for _, more in itertools.groupby(
-            sorted(sizes, key=lambda size: (size[1:], size.rows)), key=lambda size: size[1:])]
-        if not self.sizes.repeatable:
-            # One prompt, and the most the devices have room for of what a full burst's steps take.
-            bursts = [self._in_a_burst(more, coming) for more in alike]
-            self.programs.judged_together([every[::-1] for every in bursts])
-            for every in bursts:
+        for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
+                                         key=lambda size: size[1:]):
+            fits: list[AdmittedSize] = []
+            if not self.sizes.repeatable:
+                # One prompt, and the most the devices have room for of what a full burst's steps take.
+                one, *_ = every = self._in_a_burst(list(more), coming)
                 if (most := self.programs.fitting(every[::-1])[0]) is not None:
-                    counts = {every[0].rows, most.rows}
+                    counts = {one.rows, most.rows}
                     if self.sizes.two_forwards:
                         counts |= {padded_count(most.rows >> shift, self.sizes.share)
                                    for shift in range(0, most.rows.bit_length(), 2)}
                     fitting += [size for size in every if size.rows in counts]
-        # As many rows as a step has room for, worked up to from one as a step does.
-        for more in alike if self.sizes.repeatable else ():
-            fits: list[AdmittedSize] = []
+                continue
+            # As many rows as a step has room for, worked up to from one as a step does.
             for size in more:
                 if self.programs.fitting([size, *reversed(fits)])[0] != size:
                     break
