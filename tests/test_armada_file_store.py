@@ -2,6 +2,7 @@
 the compare-and-swap records.py's epochs rest on, under writers racing in separate processes."""
 
 import errno
+import hashlib
 import json
 import multiprocessing
 import os
@@ -94,6 +95,29 @@ def test_a_version_is_its_writers_alone_whichever_client_wrote_it(tmp_path, earl
     # And an earlier client reads this one's: zlib's stream, whatever follows it.
     written = (directory / f"{3:0{r2.WIDTH}d}").read_bytes()
     assert zlib.decompress(written.removeprefix(r2.PACKED)) == b"third"
+
+
+@pytest.mark.parametrize(("kept", "body"), [
+    (bytes(range(256)) * 16, bytes(range(256)) * 16),
+    (r2.PACKED + zlib.compress(b'{"key": "a"}' * 400, 1), b'{"key": "a"}' * 400)], ids=["program", "record"])
+def test_a_version_its_writer_named_the_digest_of_beside_it_is_read_whole_or_not_at_all(tmp_path, kept, body):
+    """Main's clients of 2026-12-30 kept a file's digest in the name of another beside it, and their versions
+    outlast them: one that begins as written, the rest of its bytes to come, is unread. The digest of such a
+    client that lost a version to this one says nothing of what this one linked."""
+    store = FileStore(tmp_path)
+    store.put("records/a", b"first")
+    digest = hashlib.sha256(kept).hexdigest()
+    second, third = (store.versions("records/a") / f"{version:0{r2.WIDTH}d}" for version in (2, 3))
+    second.with_name(f"{second.name}{r2.DIGEST}{digest}").touch()
+    for come in (0, len(r2.PACKED), len(kept) // 2, len(kept) - 1):
+        second.write_bytes(kept[:come] + bytes(len(kept) - come))
+        with pytest.raises(r2.Unavailable):
+            store.get("records/a")
+    second.write_bytes(kept)
+    assert store.read("records/a") == (2, body)
+    third.with_name(f"{third.name}{r2.DIGEST}{digest}").touch()
+    store.put("records/a", b"third")
+    assert store.read("records/a") == (3, b"third")
 
 
 def test_directory_prefixes_do_not_walk_class_contents(tmp_path, monkeypatch):

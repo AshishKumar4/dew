@@ -528,6 +528,9 @@ VERSIONS = ".v"
 """The suffix of an object's directory of versions."""
 WIDTH = 12
 """The digits a version's name holds, so a directory's names sort as their versions do."""
+DIGEST = ".sha256-"
+"""What stands between a version's name and its file's digest in the name of the empty file that some earlier
+clients left beside it (`_unpacked`)."""
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
@@ -547,22 +550,30 @@ def _packed(body: bytes) -> bytes:
     return b"".join((PACKED, zlib.compress(body, level), hashlib.sha256(body).digest()))
 
 
-def _unpacked(key: str, data: bytes) -> bytes:
-    """The body that a version's file of `key` holds, `Unavailable` where its bytes have not all come: a mount
-    can name a version before that, its size right and zeros for the rest, as a Modal Volume does while
-    hundreds of containers write (12 of 7,991 reads, 2026-12-30). An earlier client's compressed body has zlib's own
-    checksum alone. One that it kept as it was has none, and is whole if it begins as no other file can."""
-    head, unread = data[:len(PACKED)], f"{key}: the bytes read are not those written"
-    if head != PACKED:
-        if PACKED.startswith(head.rstrip(b"\0")):
+def _unpacked(path: Path, data: bytes) -> bytes:
+    """The body that a version's file `path`, read as `data`, holds; `Unavailable` where its bytes have not all
+    come: a mount can name a version before that, its size right and zeros for the rest, as a Modal Volume does
+    while hundreds of containers write (12 of 7,991 reads, 2026-12-30). A file that ends in its body's digest
+    (`_packed`) is proved by that alone. Any other is an earlier client's, its body compressed or as it was,
+    and has one of the digests named beside it (`DIGEST`). Where none is, its writer kept none: zlib's
+    checksum proves a compressed body, and one kept as it was is whole if it begins as no file with bytes to
+    come does."""
+    unread, body, packed = f"{path}: the bytes read are not those written", data, data.startswith(PACKED)
+    if packed:
+        stream = zlib.decompressobj()
+        try:
+            body = stream.decompress(data[len(PACKED):])
+        except zlib.error as error:
+            raise Unavailable(unread) from error
+        if stream.unused_data == hashlib.sha256(body).digest():
+            return body
+        if not stream.eof or stream.unused_data:
             raise Unavailable(unread)
-        return data
-    stream = zlib.decompressobj()
-    try:
-        body = stream.decompress(data[len(PACKED):])
-    except zlib.error as error:
-        raise Unavailable(unread) from error
-    if not stream.eof or stream.unused_data not in (b"", hashlib.sha256(body).digest()):
+    beside = f"{path.name}{DIGEST}"
+    named = {name.removeprefix(beside) for name in os.listdir(path.parent) if name.startswith(beside)}
+    whole = (hashlib.sha256(data).hexdigest() in named if named
+             else packed or not PACKED.startswith(data[:len(PACKED)].rstrip(b"\0")))
+    if not whole:
         raise Unavailable(unread)
     return body
 
@@ -645,7 +656,7 @@ class FileStore:
                 continue
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
-            if len(body := _unpacked(key, data)) > limit:
+            if len(body := _unpacked(path, data)) > limit:
                 raise ValueError(f"GET {key}: {len(body)} bytes unpacked, past the {limit} read")
             return version, body
         raise Unavailable(f'{key}: its generations retired during every read')
