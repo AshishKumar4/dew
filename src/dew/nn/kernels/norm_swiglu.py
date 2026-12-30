@@ -42,6 +42,7 @@ from ..sharding import (
     manual_map,
     on_shards,
     reduced_by,
+    shard_shapes,
     spec_partitions,
     split_axes,
     summed_to,
@@ -50,7 +51,7 @@ from ..sharding import (
 )
 from . import generation
 from .generation import INHERENT, Choice
-from .row_maps import mesh_anchor, shard_spec, whole_rows
+from .row_maps import mesh_anchor, shard_spec, whole_rows, whole_rows_plan
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select
 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -956,18 +957,42 @@ MEMORY_BLEND: Op[BlendCase] = Op(
 call Rime's planner declines XLA's with that refusal on its route."""
 
 
+def _blend_plan(lanes, mixing, rate, total, axes):
+    """Per-shard `(typed_total, specs, joint_total, feat_split)` for `memory_blend` keeping feature shards
+    local (pure metadata, zero reshard during selection); `mixing`/`rate` align only on leading token axes."""
+    with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
+        if not split_axes(lanes, mixing, rate, total):
+            return None
+        lead = total.ndim - 1
+        peers = ((lanes, 1), (mixing, 0, lead), (rate, 0, lead))
+        if shard_spec(axes, total, lanes, mixing, rate, peers=peers) is None:
+            return None
+        typed_total, parts, joint_total = whole_rows_plan(total, axes, 0, lanes, mixing, rate, peers=peers)
+        leading, feat = parts[:-1], parts[-1]
+        P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(lanes, mixing, rate, total))
+        specs = (P(None, *leading, feat), P(*leading, None, None), P(*leading, None), P(*leading, feat))
+        return typed_total, specs, joint_total, bool(mesh_axes(feat))
+
+
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
     """Resolve cross-pass memory blend (`rime` or `xla`)."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
     shape_fits = (size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                   and rate.shape == (*rows, size) and total.shape == lanes.shape[1:])
+    launch = None
+    if shape_fits:
+        with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
+            split = bool(split_axes(lanes, mixing, rate, total))
+            plan = _blend_plan(lanes, mixing, rate, total, axes) if split else None
+            placed = not split or plan is not None
+            if placed:
+                probed = ((lanes, mixing, rate, total) if plan is None
+                          else shard_shapes((lanes, mixing, rate, total), plan[1]))
+                launch = composites.launch(_blend_launches, *probed)
+    else:
+        placed = True
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
-                     shape_fits=shape_fits,
-                     placed=rows_placed((total, lanes, mixing, rate),
-                                        shard_spec(axes, total, lanes, mixing, rate,
-                                                   peers=((lanes, 1), (mixing, 0), (rate, 0)))), size=size,
-                     launch=(composites.launch(_blend_launches, lanes, mixing, rate, total) if shape_fits
-                             else None))
+                     shape_fits=shape_fits, placed=placed, size=size, launch=launch)
     return _selected(MEMORY_BLEND, case, implementation)
 
 
@@ -1009,15 +1034,16 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
     with typed_mesh(mesh_anchor(total, lanes, mixing, rate)):
-        if not split_axes(lanes, mixing, rate, total):
+        plan = _blend_plan(lanes, mixing, rate, total, axes)
+        if plan is None:
             return local(lanes, mixing, rate, total)
-        # Each operand placed by the joint row placement across `total`, `lanes` (row dims at offset 1),
-        # `mixing`, and `rate`, keeping the lanes axis and features whole with zero full-lane gather.
-        P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(lanes, mixing, rate, total))
-        total, leading, joint_total = whole_rows(total, axes, 1, lanes, mixing, rate,
-                                                 peers=((lanes, 1), (mixing, 0), (rate, 0)))
-        specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
-        blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
+        typed_total, specs, joint_total, feat_split = plan
+        target_total = jax.typeof(typed_total).sharding
+        total_in = total if target_total == jax.typeof(total).sharding else jax.sharding.reshard(
+            total, target_total)
+        mix_in = widened_whole(mixing) if feat_split else mixing
+        rate_in = widened_whole(rate) if feat_split else rate
+        blended = manual_map(local, specs, specs[0])(lanes, mix_in, rate_in, total_in)
     placed = explicit_spec(lanes)
     anchor = joint_total if joint_total is not None else placed
     if anchor is None:
@@ -1088,6 +1114,26 @@ def _stream_mix_output_peer(output):
         sharding=jax.sharding.NamedSharding(placed.mesh, spec))
 
 
+def _stream_mix_plan(streams, comb, post, output, axes):
+    """Per-shard `(typed, in_specs, out_spec, placed, feat_split)` for `mhc_stream_mix`, keeping the
+    stream axis `-2` whole while keeping feature shards `-1` local across forward and backward; `comb`/`post`
+    align only on leading token axes so `H == D` never misreads stream splits as feature splits."""
+    with typed_mesh(mesh_anchor(streams, comb, post, output)):
+        if not split_axes(streams, comb, post, output):
+            return None
+        parted = _parted_axes(axes)
+        lead = streams.ndim - 2
+        peers = ((comb, 0, lead), (post, 0, lead), (_stream_mix_output_peer(output), 0))
+        if shard_spec(parted, streams, comb, post, output, peers=peers) is None:
+            return None
+        typed, kept, placed = whole_rows_plan(streams, parted, 2, comb, post, output, peers=peers,
+                                              keep_trailing=1)
+        entries, feat = kept[:-1], kept[-1]
+        P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(streams, comb, post, output))
+        in_specs = (P(*entries, None, feat), P(*entries, None, None), P(*entries, None), P(*entries, feat))
+        return typed, in_specs, in_specs[0], placed, bool(mesh_axes(feat))
+
+
 def stream_mix_kernel(implementation: str, streams, comb, post, output, *, axes=None) -> str:
     """Resolve mHC residual stream mix (`rime` or `xla`) through `STREAM_MIX`: declines when `output`
     promotes past `streams`' dtype so mixed-dtype promotion stays portable."""
@@ -1096,17 +1142,21 @@ def stream_mix_kernel(implementation: str, streams, comb, post, output, *, axes=
     shape_fits = (size > 0 and streams.size > 0 and promotes_to_streams
                   and comb.shape == (*rows, size, size) and post.shape == (*rows, size)
                   and output.shape == (*rows, streams.shape[-1]))
-    parted = _parted_axes(axes)
-    out_peer = _stream_mix_output_peer(output) if shape_fits else None
+    launch = None
+    if shape_fits:
+        with typed_mesh(mesh_anchor(streams, comb, post, output)):
+            split = bool(split_axes(streams, comb, post, output))
+            plan = _stream_mix_plan(streams, comb, post, output, axes) if split else None
+            placed = not split or plan is not None
+            if placed:
+                probed = ((streams, comb, post, output) if plan is None
+                          else shard_shapes((streams, comb, post, output), plan[1]))
+                launch = composites.launch(_stream_mix_launches, *probed)
+    else:
+        placed = True
     case = StreamMixCase(
         dtypes=tuple(jnp.dtype(each.dtype) for each in (streams, comb, post, output)),
-        shape_fits=shape_fits,
-        placed=rows_placed((streams, comb, post, output),
-                           shard_spec(parted, streams, comb, post, output,
-                                      peers=((comb, 0), (post, 0), (out_peer, 0)))),
-        size=size,
-        launch=(composites.launch(_stream_mix_launches, streams, comb, post, output)
-                if shape_fits else None))
+        shape_fits=shape_fits, placed=placed, size=size, launch=launch)
     return _selected(STREAM_MIX, case, implementation)
 
 
@@ -1114,7 +1164,9 @@ def mhc_stream_mix(streams, comb, post, output, portable, *, axes=None):
     """mHC residual stream write (`hyper_connections.mix_streams`), Rime's launches (`rime.mhc_stream_mix`,
     `kind='mhc_residual_mix'`), reading and writing `streams` `[..., H, D]` in place: accumulates `comb^T @
     streams + post * output` in fp32 with one final cast to `streams.dtype` (and fp32 intermediate gradients
-    in backward under Liger's contract), qualified against portable arithmetic from float64 truth."""
+    in backward under Liger's contract), qualified against portable arithmetic from float64 truth. Feature
+    shards stay local in forward, `dstreams`, and `doutput`; only the small `dcomb`/`dpost` contractions
+    reduce across feature shards via `manual_map`'s transpose."""
     size = streams.shape[-2]
 
     def forward(streams, comb, post, output):
@@ -1147,18 +1199,19 @@ def mhc_stream_mix(streams, comb, post, output, portable, *, axes=None):
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
     with typed_mesh(mesh_anchor(streams, comb, post, output)):
-        if not split_axes(streams, comb, post, output):
+        plan = _stream_mix_plan(streams, comb, post, output, axes)
+        if plan is None:
             return local(streams, comb, post, output)
-        parted = _parted_axes(axes)
-        out_peer = _stream_mix_output_peer(output)
-        first, entries, placed = whole_rows(streams, parted, 2, comb, post, output,
-                                            peers=((comb, 0), (post, 0), (out_peer, 0)))
-        reduced = reduced_by(streams, comb, post, output)
-        in_spec = jax.sharding.PartitionSpec(*entries, None, None, reduced=reduced)
-        mixed = on_shards(local, in_spec, (first, comb, post, output), out_specs=in_spec)
+        typed, in_specs, out_spec, placed, feat_split = plan
+        target_in = jax.typeof(typed).sharding
+        first = streams if target_in == jax.typeof(streams).sharding else jax.sharding.reshard(
+            streams, target_in)
+        comb_in = widened_whole(comb) if feat_split else comb
+        post_in = widened_whole(post) if feat_split else post
+        mixed = manual_map(local, in_specs, out_spec)(first, comb_in, post_in, output)
         if placed is None:
             return mixed
         given = spec_partitions(placed.spec, first.ndim)
         target = jax.sharding.NamedSharding(
-            placed.mesh, jax.sharding.PartitionSpec(*given, reduced=reduced))
-        return jax.sharding.reshard(mixed, target)
+            placed.mesh, jax.sharding.PartitionSpec(*given, reduced=out_spec.reduced))
+        return mixed if target == jax.typeof(mixed).sharding else jax.sharding.reshard(mixed, target)
