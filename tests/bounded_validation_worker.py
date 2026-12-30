@@ -377,13 +377,13 @@ def interrupted_close(args) -> dict:
 
     agree, interrupting = _coordination._round, []
 
-    def agreeing(word, phase):
+    def agreeing(word, phase, **options):
         if jax.process_index() != 1 or interrupting != [phase]:
-            return agree(word, phase)
+            return agree(word, phase, **options)
         interrupting.clear()
-        said = agree(word, phase) if phase == "training run" else None
+        said = agree(word, phase, **options) if phase == "training run" else None
         signal.raise_signal(signal.SIGINT)
-        return said or agree(word, phase)
+        return said or agree(word, phase, **options)
 
     report = {}
     _coordination._round = agreeing
