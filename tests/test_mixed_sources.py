@@ -958,7 +958,8 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
 
         return jax.value_and_grad(loss_fn)(p)
 
-    with generation.assumed("sm103"), refusals.scope():
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with generation.assumed("sm103"), refusals.scope(), generation.chosen(attention="rime"):
         lowered = lowered_for(obj_step, (params, batch, step_spec), "sm103")
         exe = lowered.compile()
         assert not refusals.misses()

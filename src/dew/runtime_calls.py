@@ -251,10 +251,11 @@ def _attends(device: Device) -> bool:
     from dew.nn.attention_kernels import CUDNN_ATTENTION_LEAST
 
     _, capability = _lowering_target(device)
-    plans = (_cache.deviceless_cudnn() is None if deviceless(device)
-             else dict(_cache.cuda_libraries()).get("cudnn") is not None)
-    taken = capability is not None and tuple(map(int, capability.split("."))) >= CUDNN_ATTENTION_LEAST
-    return taken and plans
+    if capability is None or tuple(map(int, capability.split("."))) < CUDNN_ATTENTION_LEAST:
+        return False
+    if dict(_cache.cuda_libraries()).get("cudnn") is None:
+        return False
+    return not deviceless(device) or _cache.deviceless_cudnn() is None
 
 
 def _probe(call: str, element: str, device: Device

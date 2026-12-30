@@ -1101,10 +1101,12 @@ def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_
     key = jax.ShapeDtypeStruct((2, 256, 2, 128), jnp.bfloat16)
     small = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", shared_limit=4 * 1024, multiprocessors=132,
                       host_links={})
+    # A capped call, which the H100's reference (FlashAttention-3, `MEASURED_REFERENCES`) takes none of:
+    # Rime's where its planner takes it.
     with generation.assumed("sm90"):
-        assert _routed("auto", query, key, causal=True) == "rime"
+        assert _routed("auto", query, key, causal=True, softcap=30.0) == "rime"
     with generation.assumed(small):
-        assert _routed("auto", query, key, causal=True) != "rime"
+        assert _routed("auto", query, key, causal=True, softcap=30.0) != "rime"
         with pytest.raises(KernelRefused) as refused:
             attention.resolve_implementation("rime", query, key, causal=True, published=False)
     assert refused.value.first.code == "plan", refused.value
