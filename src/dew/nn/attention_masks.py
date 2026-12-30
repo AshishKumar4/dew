@@ -162,18 +162,21 @@ class KeySpans:
     in: `dew.nn.kv_cache.KVStore.decode`), every query's interval `[0, length)`, which `start` and `end`
     state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them; `reads`,
     the most keys any query sees where its bits or its window state one (`KeyBits.reads`), which the
-    launches' stated work takes as its bound (`dew._rime.composites.attention_surface`'s `reads`)."""
+    launches' stated work takes as its bound (`dew._rime.composites.attention_surface`'s `reads`). Each
+    array's `sides` names its leading dimensions (`_query_plan`'s, read by `_on_shards`): the bounds' and
+    query ids' rows and queries, the key ids' rows (their keys and a head's whole), the packed words' rows
+    and queries, the lengths' rows."""
 
-    start: jax.Array
-    end: jax.Array
-    query_ids: jax.Array | None
-    key_ids: jax.Array | None
+    start: jax.Array = dataclasses.field(metadata={"sides": ("rows", "queries")})
+    end: jax.Array = dataclasses.field(metadata={"sides": ("rows", "queries")})
+    query_ids: jax.Array | None = dataclasses.field(metadata={"sides": ("rows", "queries")})
+    key_ids: jax.Array | None = dataclasses.field(metadata={"sides": ("rows",)})
     keys: int = dataclasses.field(metadata={"static": True})
     form: str = dataclasses.field(default="spans", metadata={"static": True})
     per_span: int = dataclasses.field(default=1, metadata={"static": True})
     excluded: bool = dataclasses.field(default=True, metadata={"static": True})
-    bits: jax.Array | None = None
-    lengths: jax.Array | None = None
+    bits: jax.Array | None = dataclasses.field(default=None, metadata={"sides": ("rows", None, "queries")})
+    lengths: jax.Array | None = dataclasses.field(default=None, metadata={"sides": ("rows",)})
     reads: int | None = dataclasses.field(default=None, metadata={"static": True})
     reached: tuple[int, int] = dataclasses.field(default=(-1, -1), metadata={"static": True})
     """The keys left and right of its own index a query reaches (-1 unbounded), by the call's static causality
@@ -261,23 +264,18 @@ def reads(spans: KeySpans) -> jax.Array:
     return _on_shards(_reads, spans)
 
 
-_SPAN_SIDES = {"start": ("rows", "queries"), "end": ("rows", "queries"), "query_ids": ("rows", "queries"),
-               "key_ids": ("rows",), "bits": ("rows", None, "queries"), "lengths": ("rows",)}
-"""The names of the leading dimensions of each array `KeySpans` holds (`_query_plan`'s): its bounds' and query
-ids' rows and queries, its key ids' rows (their keys and a head's whole), its packed words' rows and queries,
-its lengths' rows."""
-
-
 def _on_shards(local: Callable[..., jax.Array], spans: KeySpans, *whole: jax.Array) -> jax.Array:
     """`local(spans, *whole)`, a read of each row's queries `[B, Q, ...]` (`dense`, `reads`), on each device's
     own rows and queries where an Explicit axis splits them (`manual_map`): every array of `spans` laid at the
-    one placement they take (`_query_plan`, `_SPAN_SIDES`), the keys whole, `whole` on every device; its
+    one placement they take (`_query_plan`, by their `sides`), the keys whole, `whole` on every device; its
     sorts, searches and gathers then read their own entries alone, where JAX's Explicit types would ask each
     to place its operands alike. `local(spans, *whole)` where no Explicit axis splits them."""
     from .sharding import manual_map, typed_mesh
 
     leaves, tree = jax.tree_util.tree_flatten_with_path(spans)
-    names = [_SPAN_SIDES[path[0].name] for path, _ in leaves]
+    sides = {field.name: field.metadata["sides"] for field in dataclasses.fields(KeySpans)
+             if "sides" in field.metadata}
+    names = [sides[path[0].name] for path, _ in leaves]
     arrays = [leaf for _, leaf in leaves]
     named = [(leaf, side + (None,) * (jnp.ndim(leaf) - len(side))) for leaf, side in zip(arrays, names,
                                                                                          strict=True)]
