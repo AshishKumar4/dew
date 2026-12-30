@@ -29,7 +29,7 @@ from contract_support import (
 from generation_support import interprets
 from map_judge import marked_seeds, sharded
 from reference_error import assert_as_exact
-from ssd_support import stepwise_scan
+from ssd_support import rime_rated_scan, stepwise_scan
 
 from dew.nn.kernels import (
     decays,
@@ -47,7 +47,6 @@ from dew.nn.kernels import (
     ssd,
 )
 from dew.nn.linear import causal_conv1d
-from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.programs import equations, high_expansion, scan_counts
 from dew.nn.sharding import manual_map
 
@@ -1144,23 +1143,28 @@ def _skip_draw(salt, seed, fixture):
                  for i in range(2))
 
 
-@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
-def test_the_rime_ssd_scan_holds_its_orders(taken):
-    """Every order of Mamba-2's SSD in fp32 on Rime's linear rule (its composites' decompositions off a GPU,
-    lowered for an H100) as the layer reaches it (`mamba2.chunk_ssd`, the route named), the skip added after,
-    against the token recurrence."""
+def test_the_rime_ssd_scan_holds_its_orders():
+    """Mamba-2's SSD in fp32 on Rime's linear rule (its composites' decompositions off a GPU, lowered for an
+    H100) at its kernel boundary (`_rime_ssd`), the skip added after, against the token recurrence: its
+    primal and reverse orders, a custom VJP's, whose forward mode its selector's binding gives
+    (`recurrence_chunk._per_product`), which trains it on Rime nowhere until its launches give each step's
+    decay gradient its own (ledger 21335)."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
     assert_drawn_contract(_rime_ssd, draw, 1.0, "the rime ssd scan", truth_fn=plain_ssd,
-                          plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
+                          plain_fn=plain_ssd, taking=("primal", "vjp"), seeds=SIZED_SEEDS)
 
 
-def _rime_ssd(*operands):
-    """The scan on Rime's route, unjitted as the Rime delta rule's arms are (`_rime_delta_arms`): a derivative
-    traces it through its Python, its launches selected within the target it assumes."""
-    with generation.assumed("sm90" if INTERPRETED else None), generation.chosen(ssd="rime"):
-        return chunk_ssd(*operands, chunk_size=64)
+def _rime_ssd(x, dt, A, B, C, D, state=None):
+    """`mamba2.chunk_ssd` on Rime's linear rule at its kernel boundary (`ssd_support.rime_rated_scan`), the
+    native path whose training the scan's selector refuses until its launches give each step's decay
+    gradient its own (ledger 21335); unjitted as the Rime delta rule's arms are (`_rime_delta_arms`): a
+    derivative traces it through its Python, its launches lowered for the target it assumes."""
+    held = None if state is None else jnp.swapaxes(state, -1, -2)
+    with generation.assumed("sm90" if INTERPRETED else None):
+        out, final = rime_rated_scan(x, dt, A, B, C, D, held)
+    return out, jnp.swapaxes(final, -1, -2)
 
 
 def test_the_tpu_ssd_scan_holds_its_orders():
