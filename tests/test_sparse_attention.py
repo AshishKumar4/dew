@@ -731,12 +731,12 @@ def test_the_keys_an_indexer_scores_at_each_rows_own_offset_are_each_rows_slice(
 
     rng = np.random.default_rng(21152)
     dense = jnp.asarray(rng.normal(size=(2, 96, 16)), jnp.float32)
-    keys = PagedEntries(dense.reshape(2 * 6, 16, 16), jnp.arange(12, dtype=jnp.int32).reshape(2, 6), 1, 16) \
-        if paged else dense
+    pool, table = dense.reshape(2 * 6, 16, 16), jnp.arange(12, dtype=jnp.int32).reshape(2, 6)
+    keys = PagedEntries(pool, table, 1, 16) if paged else dense
     offsets = jnp.asarray([8, 80], jnp.int32)
     taken, valid = taken_keys(keys, offset=offsets, window_count=32)
     for row in range(2):
-        held = keys.replace(table=keys.table[row:row + 1]) if paged else keys[row:row + 1]
+        held = PagedEntries(pool, table[row:row + 1], 1, 16) if paged else dense[row:row + 1]
         alone, alone_valid = taken_keys(held, offset=int(offsets[row]), window_count=32)
         np.testing.assert_array_equal(np.asarray(taken[row:row + 1]), np.asarray(alone))
         np.testing.assert_array_equal(np.asarray(valid[row:row + 1]), np.asarray(alone_valid))
