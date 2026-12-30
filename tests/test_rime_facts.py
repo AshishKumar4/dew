@@ -438,31 +438,42 @@ def test_triton_pricing_reads_the_executed_grid_and_live_tiles():
     assert grid.work.operations == 3 * wide.work.operations > 0
 
 
-def test_triton_charges_only_the_slices_each_mamba_chunk_reads():
-    """The chunks partition all three input streams. Only the head rates are read by every chunk."""
+def test_triton_charges_only_the_slices_each_chunk_reads():
+    """A launch whose programs each read their chunk's rows (a slice of a whole-array block) and every head's
+    rate: the chunks partition the rows, and only the rates are read by every chunk, their reads past the
+    first served by L2; the device moves each buffer once."""
+    from jax.experimental import pallas as pl
+
     from dew._rime import triton
     from dew.nn import programs
-    from dew.nn.kernels import mamba_ssd
+    from dew.nn.kernels.chunked_launch import Tiles, triton_call
 
     heads, chunk = 32, 64
-    config = mamba_ssd.Tiles(16, 0, 0, 4, 3)
 
-    def backward(*arrays):
-        return mamba_ssd.ChunkCumsumBwd()._fwd(*arrays, chunk=chunk, config=config,
-                                                 interpret=False, exact_sums=False)[0]
+    def summed(rows_ref, rates_ref, out_ref):
+        start = pl.program_id(0) * chunk
+        out_ref[...] = jnp.sum(rows_ref[pl.ds(start, chunk), :] * rates_ref[...], axis=0)
+
+    def chunk_sums(rows, rates):
+        length = rows.shape[0]
+        return triton_call(Tiles(0, 0, 4, 3), interpret=False, kernel=summed, name="chunk_sums",
+                           grid=(length // chunk,),
+                           in_specs=[pl.BlockSpec((length, heads), lambda c: (0, 0)),
+                                     pl.BlockSpec((heads,), lambda c: (0,))],
+                           out_specs=pl.BlockSpec((None, heads), lambda c: (c, 0)),
+                           out_shape=jax.ShapeDtypeStruct((length // chunk, heads), jnp.float32))(rows, rates)
 
     with generation.assumed("sm90"):
         for length in (512, 4096):
-            first = jax.ShapeDtypeStruct((1, heads, length), jnp.float32)
-            rows = jax.ShapeDtypeStruct((1, length, heads), jnp.float32)
+            rows = jax.ShapeDtypeStruct((length, heads), jnp.float32)
             rates = jax.ShapeDtypeStruct((heads,), jnp.float32)
-            traced = jax.make_jaxpr(backward)(first, first, rows, rates)
+            traced = jax.make_jaxpr(chunk_sums)(rows, rates)
             kernel, = (eq for eq in programs.equations(traced.jaxpr)
                        if eq.primitive in programs.NATIVE_KERNELS)
             launch = triton.launch(kernel, generation.gpu_target())
             assert launch is not None
             assert launch.work.l2_bytes == (length // chunk - 1) * heads * 4
-            assert launch.work.device_bytes == (4 * length + 1 + length // chunk) * heads * 4
+            assert launch.work.device_bytes == (length + 1 + length // chunk) * heads * 4
 
 
 def test_a_target_pickled_by_fields_loads_as_the_handle_backed_one() -> None:
