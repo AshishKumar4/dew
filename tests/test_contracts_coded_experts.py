@@ -386,19 +386,18 @@ def _rows_coded(graph) -> int:
 
 def test_every_expert_layer_of_a_served_release_launches_over_its_rows_codes():
     """Inkling 2's release as a packed load holds it, its NVFP4 layers and its last MXFP8 ones, decoding as a
-    server traces it: on a Blackwell each layer of its prefill and of its step codes its tokens and its hidden
-    rows in a launch each. One its launches do not take computes the same over its rows' values, which no
-    comparison of numbers tells."""
+    server traces it: on a Blackwell each layer of its prefill and of its step, in every pass of its loop,
+    codes its tokens and its hidden rows in a launch each. One its launches do not take computes the same over
+    its rows' values, which no comparison of numbers tells."""
     loaded = Pretrained.load(FIXTURES / 'inkling2-tiny-nvfp4', dtype='bfloat16', packed_weights=True)
-    banks = [bank for bank in jax.tree.leaves(loaded.variables[QUANTIZATION],
-                                              is_leaf=lambda leaf: isinstance(leaf, formats.PACKED_BANKS))
-             if isinstance(bank, formats.PACKED_BANKS)]
-    assert {type(bank) for bank in banks} == {formats.NvFp4, formats.MxFp8Bank}
+    text = json.loads((FIXTURES / 'inkling2-tiny-nvfp4' / 'config.json').read_text())['text_config']
+    loop = text['loop_config']
+    runs = text['num_hidden_layers'] + (loop['num_passes'] - 1) * (loop['core_end'] - loop['core_start'])
     with generation.assumed('sm103'), inference_exchanges():
         graph = jax.make_jaxpr(lambda ids: decoded(loaded.model, loaded.variables, ids))(
             jnp.zeros(SHAPE, jnp.int32))
-    # Three banks a layer, or a stack of layers one loop runs, in two programs: the prefill and the step.
-    assert _rows_coded(graph) == 2 * 2 * len(banks) // 3
+    # Two launches a layer's run, in two programs: the prefill and the step.
+    assert _rows_coded(graph) == 2 * 2 * runs
 
 
 def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
