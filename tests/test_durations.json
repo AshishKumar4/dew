@@ -32703,7 +32703,7 @@ null,
 739053568,
 "task"
 ],
-"tests/test_loop_stopping.py::test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes[sm103, 32 rows of two documents right-padded]": [
+"tests/test_loop_stopping.py::test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes[sm103 rime, 32 rows of two documents right-padded]": [
 20.856,
 61.209,
 739053568,
