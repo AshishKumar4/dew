@@ -32,6 +32,7 @@ from reference_error import as_given, assert_as_exact
 from token_support import write_token_corpus
 
 from dew import _cache
+from dew._records import record
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
@@ -1451,10 +1452,8 @@ def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_th
     """A step's lowering records its kernel launches as it traces them (`tune`), with its plan,
     so each run lowers its step once: the first again only where settling the launches changed
     a config its trace read, and a later run, which settles them from the record first, never.
-    The first, a cold start on a GPU, also lowers the split its miss would ask next while its
-    step compiles, a step of another split, which its plan states (`lowered_beside`, row 20727);
-    a later run, its plan recorded, lowers nothing beside (row 21339: the cell counted that
-    lowering as its step's again)."""
+    A cold start lowers its next split beside its compile, as its plan states (`lowered_beside`,
+    row 21339: the cell counted that lowering, another split's, as the step's again)."""
     lowered = []
 
     def lowering(event, seconds, *, fun_name=None, **_):
@@ -1466,14 +1465,12 @@ def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_th
     jax.monitoring.register_event_duration_secs_listener(lowering)
     try:
         for _ in range(2):
-            trainer = lm()
-            trained(trainer, steps=0)
+            trained(trainer := lm(), steps=0)
             counts.append(len(lowered))
             lowered.clear()
             changed, settled = _cache.KERNEL_TUNES.get_global() != settled, _cache.KERNEL_TUNES.get_global()
-            beside = trainer.plan.get("lowered_beside")
-            besides.append(beside)
-            assert beside is None or beside["split"] != trainer.plan["split"], (beside, trainer.plan["split"])
+            besides.append(beside := (plan := record(trainer.plan, "plan")).get("lowered_beside"))
+            assert beside is None or record(beside, "beside")["split"] != plan["split"], (beside, plan)
             assert counts[-1] == 1 + changed + (beside is not None), (counts, changed, beside)
     finally:
         jax.monitoring.unregister_event_duration_listener(lowering)
