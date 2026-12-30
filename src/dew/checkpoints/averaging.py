@@ -83,6 +83,13 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     their mean is a single adapter beside the projection (`_Branches`)."""
     if len(runs) < 2:
         raise ValueError(f"an average is of two or more runs, got {len(runs)}")
+    from dew._coordination import together
+
+    return together("averaging runs", lambda: _averaged(runs, ema, mesh, layout))
+
+
+def _averaged(runs: Sequence[SavedRun], ema: bool | None, mesh, layout) -> Averaged:
+    """`averaged_pinned`'s mean, a round a run (`dew._coordination.together`)."""
     from dew._coordination import agreed, from_every_process
     from dew.distributed.host import place_leaf
     from dew.inference.tasks import saved_model

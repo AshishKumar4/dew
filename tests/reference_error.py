@@ -174,9 +174,11 @@ from dew.parity import (
     _staged,
     _term_leaves,
     _verdict,
+    judged_weighed,
     log_errors,
     modelled_heavy_masks,
     recorded_kinds,
+    still_undecided,
 )
 from dew.parity_stages import REDRAW, looks, staged_units
 from dew.telemetry.compiles import Compiles
@@ -1351,12 +1353,15 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
     deferred = None if conditioning is None else f"{label}, conditioned"
     try:
         measure(label, seeds=seeds, terms=terms, weighing=None, defers_to=deferred)
-    except Inconclusive:
+    except Inconclusive as found:
         if deferred is None:
             raise
+        undecided = found
     else:
         if deferred is None or not drawing():
             return
+        # A map task draws both checks' ranges whatever its own unweighted draws decide, judging neither.
+        undecided = Inconclusive([])
 
     from rounding_bound import released_scales
 
@@ -1364,7 +1369,9 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
     # classifies the same heavy elements, independent of the range assigned to it.
     weighing = functools.partial(_conditioning, draw=draw, seeds=_classing(conditioning), scale=scale)
     try:
-        measure(deferred, seeds=conditioning, terms=False, weighing=weighing, offset=staged_units(seeds))
+        weighed = functools.partial(measure, deferred, seeds=conditioning, terms=False, weighing=weighing,
+                                    offset=staged_units(seeds))
+        judged_weighed(undecided, label, deferred, weighed)
     finally:
         released_scales()
 
@@ -1799,7 +1806,10 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
         verdict = _verdict(over, unresolved)
         if conditioning is not None and verdict == "inconclusive":
             weighing = _conditioning(reference_fn, truth_fn, draw, _classing(conditioning, base))
+            undecided = unresolved
             over, unresolved, stage = judged(weighing, conditioning)
+            # The weighed check decides the leaves the unweighted one left undecided, as a site's does.
+            unresolved = still_undecided(undecided, label, unresolved, f"{label}, conditioned")
             verdict = f"{_verdict(over, unresolved)}, conditioned"
         verdicts.append((verdict, stage, [str(finding) for finding in over + unresolved]))
     return verdicts

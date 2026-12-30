@@ -427,6 +427,24 @@ def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
             exact(term, np.asarray(final), "the last pass's term")
 
 
+def test_the_terms_trained_query_counts_its_rows_own_times_and_its_teachers_the_time_they_share():
+    """A term over a loop whose write control contracts its knots' tables counts its trained query, each row
+    at its own drawn time, at every knot's table (`pass_rules.weighed_rows`), and each forward-only
+    evaluation continuing its teacher past the walk, every row at the one later pass's time, at one mixture
+    of them: thrice the first and once the second a continuation, beside the objective's own work."""
+    controlled = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), write_control=True))
+
+    def objective(refinement: RefinementLoss | None = None) -> LMObjective:
+        return LMObjective(decoder(controlled), 12, pad_id=0, refinement=refinement, token_accuracy=False)
+
+    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
+    refined, plain = objective(RefinementLoss(1.0, target_passes=4)), objective()
+    lengths = plain.real_lengths(batch)
+    own, shared = (plain.model.refined_flops(lengths, own_time=own) for own in (True, False))
+    assert own > shared, (own, shared)
+    assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + 3 * own + 2 * shared
+
+
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
     """Teacher continuations reuse block matrices. Frozen whole matrices never move. The reads' own tables

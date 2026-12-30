@@ -11,6 +11,8 @@ record names its run class by its alias in `runs`, so a saved run reads back
 wherever its class moves, and only that kind is consulted for it.
 
 Where a person writes a record, in a config file or on the command line, the
+
+
 class may be a short alias instead, `{"class": "simple_dit"}`. Each kind's
 aliases are one table (`models`, `mixers`, ...) that maps a name to a path:
 Dew's own classes are its static entries, imported only when one is read, and a
@@ -41,7 +43,6 @@ import datetime
 import functools
 import importlib
 import importlib.util
-import inspect
 import itertools
 import json
 import logging
@@ -50,7 +51,6 @@ import os
 import sys
 import types
 import typing
-import weakref
 from abc import ABC
 from collections.abc import Callable, Collection, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from enum import Enum
@@ -77,9 +77,17 @@ import jax.numpy as jnp
 import numpy as np
 import tyro
 from jax.typing import DTypeLike
-from typing_extensions import Format, get_annotations, is_protocol
+from typing_extensions import is_protocol
 
 from dew import _records
+from dew._members import (
+    constructor_fields,
+    declared_type,
+    member_fields,
+    parameter_type,
+    parameters,
+    record_class,
+)
 from dew._records import JSON, boolean, class_record, integer, json_value, real, scoped, strings_of, text
 
 if TYPE_CHECKING:
@@ -102,6 +110,8 @@ if TYPE_CHECKING:
 # A type annotation as a value: a class, a union of them, a subscripted
 # generic, a PEP 695 alias, or the None a field with no resolvable annotation
 # leaves behind. Every reader below takes one of these and asks it what it is.
+
+
 type Annotation = type | types.UnionType | types.GenericAlias | typing.TypeAliasType | None
 
 # One field of a member, as a caller writes it or a config file carries it:
@@ -111,6 +121,8 @@ type Annotation = type | types.UnionType | types.GenericAlias | typing.TypeAlias
 # module included), and the records and sequences of any of those. This is
 # the width of what may arrive; `build` narrows each one again against the
 # type its member declared before the member ever sees it.
+
+
 type Configured = (JSON | DTypeLike | Enum | np.ndarray | np.generic | datetime.timedelta
                    | types.FunctionType | types.BuiltinFunctionType | functools.partial
                    | DataclassInstance | jax.Array | jax.ShapeDtypeStruct | Mapping[str, object]
@@ -118,6 +130,8 @@ type Configured = (JSON | DTypeLike | Enum | np.ndarray | np.generic | datetime.
 
 # A config mapping's key as a record reads it back (`_key`): a name, a
 # number, or a tree path of them.
+
+
 type RecordKey = str | int | float | tuple[str | int | float, ...]
 
 # `build` called with no record at all, which is every caller that writes its
@@ -457,31 +471,6 @@ class Aliases[T: Callable[..., Any], Built](Mapping[str, T]):
         return choices
 
 
-_DECLARED: weakref.WeakKeyDictionary[type, dict[str, Annotation]] = weakref.WeakKeyDictionary()
-"""`declared_type`'s resolutions by class and field, which a record walk asks for every field it meets."""
-
-
-def declared_type(member: type, field: str) -> Annotation:
-    """Resolve one field's annotation, without evaluating unrelated ones, once a class and field
-    (`_DECLARED`); one whose dependency is unavailable reads None afresh, as it may be defined later."""
-    if field in (held := _DECLARED.setdefault(member, {})):
-        return held[field]
-    for owner in member.__mro__:
-        annotations = get_annotations(owner, format=Format.FORWARDREF)
-        if field not in annotations:
-            continue
-        selected = types.SimpleNamespace(__annotations__={field: annotations[field]})
-        try:
-            held[field] = typing.get_type_hints(
-                selected, globalns=dict(vars(owner)),
-                localns=vars(sys.modules[owner.__module__]))[field]
-        except NameError:
-            # Only this field's unavailable dependency leaves its value opaque.
-            break
-        return held[field]
-    return None
-
-
 def resolve_alias(annotation: Annotation) -> Annotation:
     """Look a PEP 695 alias through to the type it declares. `get_origin`
     and `get_args` see nothing through one, so every reader goes through here
@@ -504,12 +493,32 @@ def _union_members(annotation: Annotation) -> tuple[Annotation, ...]:
     return (annotation,)
 
 
+def _sequence(annotation: Annotation) -> bool:
+    """Whether `annotation` declares a sequence, bare or generic (`list`, `tuple[int, ...]`, `Sequence`,
+    `MutableSequence`)."""
+    return any(held in (tuple, Sequence, list, MutableSequence)
+               for held in (annotation, typing.get_origin(annotation)))
+
+
 def _sole_sequence(annotation: Annotation) -> Annotation | None:
     """A union's one sequence member, which a record's list reads as (`Files.url: str | tuple[str, ...]`,
     `_rebuilt`); None where it holds none or several."""
-    sequences = [member for member in _union_members(annotation) if member in (tuple, Sequence, list)
-                 or typing.get_origin(member) in (tuple, Sequence, list, MutableSequence)]
+    sequences = [member for member in _union_members(annotation) if _sequence(member)]
     return sequences[0] if len(sequences) == 1 else None
+
+
+def _sole_valued(annotation: Annotation, value: str | int | float) -> Annotation | None:
+    """The member of a union a record's scalar `value` reads as (`_rebuilt`): its one member a record holds
+    as itself (`_valued`; None aside: `Mapping[str, JSON] | Mode` reads `"fast"` as `Mode.FAST`, a
+    duration's text as the duration); None where a literal of it is `value` (`bool | Literal["auto"]`'s
+    `"auto"`, which reads as written) or it holds none or several (`str | Mode`, whose text either
+    spells)."""
+    members = [member for member in _union_members(annotation) if member is not type(None)]
+    if any(type(held) is type(value) and held == value for member in members
+           if typing.get_origin(member) is Literal for held in typing.get_args(member)):
+        return None
+    valued = [member for member in members if _valued(member)]
+    return valued[0] if len(valued) == 1 else None
 
 
 def _unwrapped(annotation: Annotation) -> Annotation:
@@ -547,10 +556,14 @@ def wants_tuple(annotation: Annotation) -> bool:
 
 
 @overload
+
+
 def from_record[ValueT](annotation: type[ValueT], value: Configured, *, dtypes: bool = True) -> ValueT: ...
 
 
 @overload
+
+
 def from_record(annotation: types.UnionType | TypeAliasType, value: Configured, *,
                 dtypes: bool = True) -> Configured: ...
 
@@ -758,18 +771,19 @@ def _holds_data(annotation: Annotation) -> bool:
     return isinstance(held, type) and issubclass(held, Mapping) and not dataclasses.is_dataclass(held)
 
 
-def _admits_function(annotation: Annotation) -> bool:
-    """Whether a value `annotation` declares may be a function, so that a function record
-    (`{"function": name}`) is the function it names: not a mapping's entry type itself nor a union of
-    data alone (`dew._records.JSON`: scalars, sequences and mappings), where `{"function": ...}` is data
-    a JSON round trip keeps as it is."""
-    if _holds_data(annotation):
-        return False
+def _data_only(annotation: Annotation) -> bool:
+    """Whether a value `annotation` declares is data alone, never a member: one a record holds as its value
+    (`_valued`), a literal, a mapping it holds as data (`_holds_data`), a sequence, bare or generic (`list`,
+    `tuple`, `MutableSequence`), or a union of such (`dew._records.JSON`'s), where a record spelling a member
+    (`{"function": name}`, a shared module's `{"shared": n}`, a class record) is data a JSON round trip keeps
+    as it is (row 21128: a choice's criteria `{"shared": 1}`). The one reading of whether a field's mapping
+    can name a member."""
+    annotation = resolve_alias(annotation)
+    if annotation is JSON or typing.get_origin(annotation) is Literal:
+        return True
     if typing.get_origin(annotation) in (Union, types.UnionType):
-        scalars = (bool, int, float, str, type(None))
-        return any(member not in scalars and typing.get_origin(member) not in (list, tuple, Sequence)
-                   and _admits_function(member) for member in _union_members(annotation))
-    return True
+        return all(_data_only(member) for member in _union_members(annotation))
+    return _valued(annotation) or _sequence(annotation) or _holds_data(annotation)
 
 
 def _unnamed(annotation: Annotation, fitting: Sequence[type], value: Mapping, *, dtypes: bool) -> Configured:
@@ -878,6 +892,10 @@ def _rebuilt(annotation: Annotation, value: object, *, dtypes: bool, name: str =
             return _rebuilt(inner[0], value, dtypes=dtypes)
         if isinstance(value, list) and (sequence := _sole_sequence(annotation)) is not None:
             return _rebuilt(sequence, value, dtypes=dtypes)
+        # A scalar as a record holds it, read as the one member a record holds as itself (row 21177); any
+        # other value, built in Python (a schedule's callable beside its float), is the field's as built.
+        if isinstance(value, (str, int, float)) and (valued := _sole_valued(annotation, value)) is not None:
+            return _rebuilt(valued, value, dtypes=dtypes)
         return configured(value)
     if isinstance(value, (list, tuple)):
         rebuilt = [_rebuilt(entry, record, dtypes=dtypes)
@@ -918,10 +936,9 @@ def record_read(annotation: Annotation, value: Mapping[str, object]) -> RecordRe
         # Read here: a partial a caller calls hands its member its arguments (`Bound.read`).
         return RecordRead("bound", lambda _: _Bound(bound, **read_arguments(bound, named[1])), bound,
                           named[1])
-    if set(value) == {"function"} and isinstance(value["function"], str) and _admits_function(annotation):
+    if set(value) == {"function"} and isinstance(value["function"], str) and not _data_only(annotation):
         return RecordRead("function", lambda _: imported(str(value["function"])))
-    if (annotation not in (None, object) and not _holds_data(_unwrapped(annotation))
-            and _sharing(value) is not None):
+    if annotation not in (None, object) and not _data_only(annotation) and _sharing(value) is not None:
         return RecordRead("shared", lambda dtypes: _shared(annotation, value, dtypes=dtypes))
     if typing.get_origin(annotation) in (Union, types.UnionType):
         inner = [member for member in _union_members(annotation) if member is not type(None)]
@@ -931,8 +948,7 @@ def record_read(annotation: Annotation, value: Mapping[str, object]) -> RecordRe
         # A class record builds one of the union's classes; a union of no class but a mapping (`JSON`'s)
         # keeps a mapping as the record it is.
         mappings = [member for member in inner if _holds_data(member)]
-        classes = tuple(member for member in inner if isinstance(member, type)
-                        and member not in (bool, int, float, str, *mappings))
+        classes = tuple(member for member in inner if isinstance(member, type) and not _data_only(member))
         if named is not None and (classes or not mappings):
             if not classes:
                 raise ValueError(f"{annotation} declares no class, so nothing builds the record {value!r}")
@@ -952,7 +968,7 @@ def record_read(annotation: Annotation, value: Mapping[str, object]) -> RecordRe
                 f"and a function is the record {{'function': ...}}")
         return _record(called, named[1], "called")
     nominal = nominal_class(annotation)
-    if nominal is not None and nominal is not object and not _holds_data(nominal):
+    if nominal is not None and nominal is not object and not _data_only(nominal):
         # A field typed with a class, or a generic of one, takes a record of the class, a class derived from
         # it or a function returning it; `object` declares nothing, and its record stays the record it is.
         if named is not None:
@@ -999,6 +1015,13 @@ _SCALARS: Mapping[type, Callable[[object, str], object]] = {
 """The reader of each scalar type a field declares (`_rebuilt`), each refusing a value of another."""
 
 
+def _valued(annotation: Annotation) -> bool:
+    """Whether `annotation` declares a value a record holds as itself, as `_rebuilt` reads it: a scalar
+    (`_SCALARS`), an enum's member (its value), a duration (its text), None or bytes."""
+    return isinstance(annotation, type) and (
+        annotation in (*_SCALARS, bytes, type(None), datetime.timedelta) or issubclass(annotation, Enum))
+
+
 def nominal_class(annotation: Annotation) -> type | None:
     """The class `annotation` names: a class itself, or a subscripted generic's origin (`Base[int]`'s
     `Base`), which every reader of a field's class takes alike (`_rebuilt`, `_read`); None for a union,
@@ -1038,6 +1061,8 @@ def owned_built(record: JSON, *, called: bool, what: str) -> Configured:
 
 
 @dataclasses.dataclass
+
+
 class _Written:
     """The record being written: the Flax modules it holds, by identity, each
     with its record; the references to each one it holds more than once; and
@@ -1065,6 +1090,8 @@ _WRITTEN: contextvars.ContextVar[_Written | None] = contextvars.ContextVar("_WRI
 
 
 @contextlib.contextmanager
+
+
 def recording() -> Iterator[_Written]:
     """One record being written: a module held twice in it is written once
     and referred to after (`to_record`). The outermost call opens the record;
@@ -1096,6 +1123,8 @@ def _referred(written: _Written, key: int) -> JSON:
 
 
 @dataclasses.dataclass
+
+
 class _Shared:
     """The shared modules of the record being read: by number, every mapping
     shaped like one's definition, the module once it is built, and the record
@@ -1120,6 +1149,8 @@ _READING: contextvars.ContextVar[_Shared | None] = contextvars.ContextVar("_READ
 
 
 @contextlib.contextmanager
+
+
 def _reading(record: Configured | Mapping[str, object]) -> Iterator[None]:
     """One record being read: every module it shares (`to_record`) is built
     once, where the record first holds it or refers to it. The outermost call
@@ -1399,26 +1430,6 @@ def _owned(member: Callable[..., Configured], *, called: bool) -> bool:
             and (not called or any("__call__" in vars(base) for base in member.__mro__[:-1])))
 
 
-def record_class(member: Callable[..., Configured]) -> type | None:
-    """`member` when it is a dataclass built from its fields, whose fields a
-    record names; None for a function, a plain class, or a dataclass whose own
-    constructor takes other arguments (a metric over its base's fields), each
-    built from its parameters (`parameters`)."""
-    if not (isinstance(member, type) and dataclasses.is_dataclass(member)):
-        return None
-    # The generated constructor takes the init fields, InitVars among them, in any order
-    # keyword-only ones give it; a constructor of the class's own takes other names. The names
-    # are read from its code (under any wrapper, as Flax wraps a module's), not its signature,
-    # whose annotations may name a type not yet bound.
-    constructor = inspect.unwrap(member.__init__)
-    if not isinstance(constructor, types.FunctionType):
-        return None
-    code = constructor.__code__
-    taken = set(code.co_varnames[1:code.co_argcount + code.co_kwonlyargcount])
-    fields = {f.name for f in dataclasses.fields(member) if f.init}
-    return member if fields <= taken <= set(member.__dataclass_fields__) else None
-
-
 def _construct(member: type, fields: Mapping[str, object], *, dtypes: bool) -> Configured:
     """Build the dataclass `member` from a record of its fields; a bound member's record (`Bound`) by its
     own shape (`Bound.read`)."""
@@ -1542,57 +1553,6 @@ def argument_records(member: type | Callable[..., Configured], fields: Mapping[s
     return records
 
 
-type Parameters = dict[str, tuple[inspect.Parameter, Callable[..., Configured]]]
-
-
-def parameters(member: type | Callable[..., Configured]) -> tuple[Parameters, bool]:
-    """`member`'s named parameters, each with the function that declares it,
-    and whether it takes any other keyword besides.
-
-    A class's parameters are its constructor's, and a constructor that passes
-    `**kwargs` on to its base's takes the base's too, as a few-step
-    diffusion objective takes every `DiffusionObjective` argument. A subclass
-    that names an argument again declares its own default for it."""
-    owners = ([vars(owner)["__init__"] for owner in member.__mro__[:-1] if "__init__" in vars(owner)]
-              if isinstance(member, type) else [member])
-    named: Parameters = {}
-    for owner in owners:
-        held = list(inspect.signature(owner).parameters.values())[1 if isinstance(member, type) else 0:]
-        for parameter in held:
-            if parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
-                named.setdefault(parameter.name, (parameter, owner))
-        if not any(parameter.kind is parameter.VAR_KEYWORD for parameter in held):
-            return named, False
-    return named, bool(owners)
-
-
-def parameter_type(function: Callable[..., Configured], name: str) -> Annotation:
-    """Resolve the annotation of one parameter of `function`, or its return
-    for `name="return"`, without evaluating the others. None where it has no
-    annotation. An annotation naming what the function's module does not
-    import at runtime raises, since a record cannot be read against it."""
-    # A classmethod a record names, `Class.reader`, is a bound method; its
-    # annotations and module are its function's.
-    underlying = function.__func__ if isinstance(function, types.MethodType) else function
-    if not isinstance(underlying, types.FunctionType):
-        return None
-    annotations = get_annotations(underlying, format=Format.FORWARDREF)
-    if name not in annotations:
-        return None
-    selected = types.SimpleNamespace(__annotations__={name: annotations[name]})
-    # The names the annotation was written among are its module's: a linen module's constructor is written
-    # by Flax's dataclass transform, whose globals are Flax's own. Code made by exec names a module that may
-    # not be loaded, and its globals are where it was written.
-    module = sys.modules.get(underlying.__module__)
-    namespace = underlying.__globals__ if module is None else vars(module)
-    try:
-        return typing.get_type_hints(selected, globalns=dict(namespace))[name]
-    except NameError as error:
-        raise ValueError(f"{function.__name__}'s annotation of {name} names what {underlying.__module__} "
-                         f"does not import at runtime ({error}); a record is read against it, so "
-                         f"import it there") from error
-
-
 def _returns(member: Callable[..., Configured], held: type) -> bool:
     """Whether the function `member` is declared to return `held` or a class
     derived from it."""
@@ -1634,6 +1594,8 @@ def record_fields(value: DataclassInstance, owner: type, *, without: Collection[
 
 
 @runtime_checkable
+
+
 class Wrapper(Protocol):
     """A record that wraps a module in a class of its own and makes that
     class again over a base: a LoRA adapter (`dew.lora.AdapterRecord`), a
@@ -1651,6 +1613,8 @@ class Wrapper(Protocol):
 
 
 @runtime_checkable
+
+
 class Recorded(Protocol):
     """A component a run records by the constructor view it is rebuilt from, not by its attributes: an
     encoder's checkpoint and settings, an autoencoder's module and normalization, never the parameters
@@ -1662,6 +1626,8 @@ class Recorded(Protocol):
 
 
 @runtime_checkable
+
+
 class WrapperClass(Protocol):
     """A module class a `Wrapper` made over `_dew_wrapped`; `_dew_wrapper`
     returns that wrapper, which a model record keeps (`ModelConfig.wrappers`)."""
@@ -1670,13 +1636,6 @@ class WrapperClass(Protocol):
 
     @staticmethod
     def _dew_wrapper() -> Wrapper: ...
-
-
-def constructor_fields(member: type) -> tuple[dataclasses.Field, ...]:
-    """A dataclass's fields its constructor takes, a Flax module's `parent` and `name` aside: what
-    rebuilding an instance under another class (a wrapper's, `wrapper_layers`) passes on."""
-    return tuple(field for field in dataclasses.fields(member)
-                 if field.init and field.name not in ("parent", "name"))
 
 
 def rebuilt[Built](member: Callable[..., Built], model: DataclassInstance) -> Built:
@@ -1759,8 +1718,12 @@ def resolve_dtype(value: object) -> DTypeLike | None:
 
 
 @overload
+
+
 def dtype_name(value: DTypeLike) -> DtypeName: ...
 @overload
+
+
 def dtype_name(value: None) -> None: ...
 def dtype_name(value: DTypeLike | None) -> DtypeName | None:
     """Return the name `resolve_dtype` accepts for a dtype, for a logged config.
@@ -2099,6 +2062,8 @@ class _Bound(functools.partial):
 
 
 @dataclasses.dataclass(frozen=True)
+
+
 class Bound(ABC):
     """A registered member, a class or the function that builds one, bound to the arguments a run states
     (`bound`: a `functools.partial` of the member by keyword alone, which a type checker reads against
@@ -2274,6 +2239,8 @@ def _simple_dit() -> functools.partial[nn.Module]:
 
 
 @dataclasses.dataclass(frozen=True)
+
+
 class ModelConfig(Bound):
     """A model's class bound to the fields the run gives it.
 
@@ -2337,29 +2304,6 @@ class ModelConfig(Bound):
         for wrapper in self.wrappers:
             model = wrapper.apply(model)
         return model
-
-
-def member_fields(member: type | Callable[..., Configured]) -> Iterator[tuple[str, Configured, Annotation]]:
-    """Each field `_member_flags` flags: its name, its default
-    (`dataclasses.MISSING` for none) and its annotation (None where its
-    module cannot resolve it). A dataclass with a constructor of its own (a
-    metric over its base's fields) has that constructor's arguments, as the
-    registry builds it (`record_class`)."""
-    held = record_class(member)
-    if held is not None:
-        for field in constructor_fields(held):
-            default = (field.default_factory() if callable(field.default_factory) else field.default)
-            yield field.name, default, declared_type(held, field.name)
-        return
-    for name, (parameter, owner) in parameters(member)[0].items():
-        if parameter.kind is parameter.POSITIONAL_OR_KEYWORD and parameter.default is parameter.empty:
-            continue  # what the caller builds, the model first
-        try:
-            annotation = parameter_type(owner, name)
-        except ValueError:
-            annotation = None
-        default = dataclasses.MISSING if parameter.default is parameter.empty else parameter.default
-        yield name, default, annotation
 
 
 def default_record(name: str, declared: Configured, annotation: Annotation) -> JSON:

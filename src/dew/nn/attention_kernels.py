@@ -179,8 +179,7 @@ class AttentionCase:
     @property
     def splash_fits(self) -> bool:
         """A device mask is a lower bound on storage for either dense implementation."""
-        return (not self.splash_bytes or (limit := generation.device_memory()) is None
-                or self.splash_bytes <= limit)
+        return not self.splash_bytes or generation.device_holds(self.splash_bytes)
 
     @property
     def fp32_products(self) -> bool:
@@ -484,15 +483,14 @@ XLA_SUPPORTS = (
     _FITS,
 )
 def _dense_fits(case: AttentionCase) -> bool:
-    """Whether XLA dense attention's training step peak fits `generation.device_memory()`."""
+    """Whether XLA dense attention's training step peak fits the device (`generation.device_holds`)."""
     if not case.splash_fits:
         return False
-    memory = generation.device_memory()
-    if memory is None or _dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads,
-                                         case.head_dim, jnp.dtype(case.dtype).name, case.causal) <= memory:
+    if generation.device_holds(_dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads,
+                                               case.head_dim, jnp.dtype(case.dtype).name, case.causal)):
         return True
     peak = _dense_peak(case)
-    return peak is None or peak <= memory
+    return peak is None or generation.device_holds(peak)
 
 
 @functools.cache

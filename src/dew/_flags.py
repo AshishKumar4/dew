@@ -15,7 +15,8 @@ from typing import Annotated, Literal, Union
 import tyro
 
 from dew import registry
-from dew.registry import Annotation, Bound, JsonRecords, member_fields
+from dew._members import member_fields
+from dew.registry import Annotation, Bound, JsonRecords
 
 _PLAIN = (int, float, str, bool)
 """The values a command line sets a model's field to by a plain flag (`_flat`)."""

@@ -646,6 +646,48 @@ def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back()
         np.testing.assert_array_equal(d_query[:, :, head], d_alone[:, :, head], strict=True)
 
 
+_HEAD_VALIDITY = {
+    "each head's bits": (2, 2, 2, "bits"), "four heads' bits over two": (4, 2, 4, "bits"),
+    "one head's bits": (4, 2, 1, "bits"), "four heads' validity": (4, 2, 4, None),
+    "four heads' validity beside runs": (4, 2, 4, "runs"), "the rows' shared bits": (4, 2, 0, "bits"),
+}
+"""Each key validity a call states, by its query heads, key heads, the heads its validity holds (none: the
+rows' shared `[B, K]`) and what it is read beside: run bits, runs or neither."""
+
+
+@pytest.mark.parametrize("held", list(_HEAD_VALIDITY))
+def test_rimes_launch_takes_each_query_heads_key_validity_forward_and_back_on_a_b300(held):
+    """A call on Rime's launch over a key validity of each query head's own (`[B, H, K]`, one head's broadcast
+    to every head, or the rows' shared `[B, K]`), beside run bits, runs or neither, its query heads as many as
+    its key heads or twice, compiled for a B300 forward and back: Rime plans, emits and differentiates it,
+    declining none of its launches, and the executable runs Rime's native attention forward and backward
+    (`kernel_compile.native_kernels` of its assembled launches)."""
+    from kernel_compile import lowered_for, native_kernels
+
+    from dew.nn.kernels import assembled
+    from dew.telemetry.instrumentation import declined_launches
+
+    heads, kv_heads, valid_heads, beside = _HEAD_VALIDITY[held]
+    shape = jax.ShapeDtypeStruct
+    query, key = shape((1, 64, heads, 64), jnp.bfloat16), shape((1, 64, kv_heads, 64), jnp.bfloat16)
+    valid = shape((1, valid_heads, 64) if valid_heads else (1, 64), jnp.bool_)
+    words = shape((1, 2, 64), jnp.int32)
+
+    def pulled(query, key, value, valid, words, cotangent):
+        runs = (attention_masks.KeyBits(words, reads=2) if beside == "bits" else
+                jnp.asarray([[35, 36], [5, 6]], jnp.int32) if beside == "runs" else None)
+        out, pull = jax.vjp(lambda *operands: attention.scaled_dot_product_attention(
+            *operands, implementation="rime", key_valid=valid, key_runs=runs), query, key, value)
+        return out, *pull(cotangent)
+
+    with generation.routes() as routes:
+        compiled = lowered_for(pulled, (query, key, key, valid, words, query), "sm103").compile()
+    assert any(r.choice == generation.Choice.ATTENTION and r.kernel == "rime" for r in routes), routes
+    assert not declined_launches(compiled)
+    native = native_kernels(assembled.binaries(compiled))
+    assert any("_attn_fwd" in each for each in native) and any("_attn_bwd" in each for each in native), native
+
+
 def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wide():
     """An int8 Qwix model's call of bf16 queries and keys over fp32 values: its output and its
     straight-through pullback in the values' dtype (`attention_quantized`), so a query whose window holds its

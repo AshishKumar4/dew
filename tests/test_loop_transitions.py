@@ -7,6 +7,7 @@ import collections
 import dataclasses
 import functools
 import json
+import operator
 from pathlib import Path
 
 import jax
@@ -400,11 +401,24 @@ def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time(
 def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
     """An 8-layer attention decoder looped over layers 2 to 6 by `RULE`, every other layer's attention a
     parallel layer's branch where `wrapped` (Falcon-H1's form), beside a delta net, or a second attention
-    (`beside`), whose output it scales by zero, its attention's by one."""
-    other = (GatedDeltaNetMixer(linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8,
-                                linear_value_head_dim=8) if beside == "delta" else AttentionMixer())
-    branch = ParallelMixer(branches=(ParallelBranch("attention", AttentionMixer(), 1.0, 1.0),
-                                     ParallelBranch(beside, other, 1.0, 0.0)))
+    (`beside`), whose output it scales by zero, its attention's by one; or (`"nested"`) the first of two
+    branches, `first` and `second`, each such a parallel layer of an attention beside a delta net, the
+    second's output scaled by zero."""
+
+    def parallel(name: str, mixer, aside: str, other) -> ParallelMixer:
+        return ParallelMixer(branches=(ParallelBranch(name, mixer, 1.0, 1.0),
+                                       ParallelBranch(aside, other, 1.0, 0.0)))
+
+    def delta():
+        return GatedDeltaNetMixer(linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8,
+                                  linear_value_head_dim=8)
+
+    if beside == "nested":
+        inner = parallel("attention", AttentionMixer(), "delta", delta())
+        branch = parallel("first", inner, "second", inner)
+    else:
+        other = delta() if beside == "delta" else AttentionMixer()
+        branch = parallel("attention", AttentionMixer(), beside, other)
     return CausalTransformer(
         vocab_size=VOCAB, num_layers=8, emb_features=16, num_heads=2, num_kv_heads=1, head_dim=8,
         mlp_features=32, max_seq_len=16, layer_types=("direct", "branch") * 4,
@@ -414,25 +428,29 @@ def _attentions(*, wrapped: bool, beside: str = "delta") -> CausalTransformer:
         dtype=jnp.float32)
 
 
-@pytest.mark.parametrize("beside", ["delta", "attention2"])
+@pytest.mark.parametrize("beside", ["delta", "attention2", "nested"])
 def test_write_control_reaches_a_parallel_layers_attention_branch(beside):
     """Write control reaches an attention that is a parallel layer's branch as it reaches one that is a
     layer's own mixer (`pass_rules.write_sites`): a loop of both, its write control and transitions drawn
     nonzero, computes what the loop of direct attentions computes with the same attention leaves, its
-    logits and their gradients (row 20730's review: a branch's attention ran uncontrolled). Beside a second
-    attention, each branch is a site of its own (`loop_write_{layer}_{branch}`), its prior its own writes:
-    the first branch's controller and writes are what the direct attention's are, whatever the second's."""
+    logits and their gradients. Beside a second attention, each branch is a site of its own
+    (`loop_write_{layer}_{branch}`), its prior its own writes: the first branch's controller and writes are
+    what the direct attention's are, whatever the second's. Two attentions of one name, each a branch of
+    a branch of its own, are two sites, each named by its whole branch path
+    (`loop_write_{layer}_{branch}_{attention}`), each writing and reading its own."""
     plain, wrapped = _attentions(wrapped=False), _attentions(wrapped=True, beside=beside)
     init = jax.jit(lambda key, ids: nn.unbox(wrapped.init(key, ids, train=False)))
-    controller = "" if beside == "delta" else "_attention"
+    site = ("first", "attention") if beside == "nested" else ("attention",)
+    controller = "" if beside == "delta" else "_" + "_".join(site)
+    aside = "second_attention" if beside == "nested" else beside
 
     def unwrapped(params):
         # The branch layers' attention leaves, and their branch's controller, as a direct attention holds
         # them; the second attention's own aside.
-        held = {name: ({**tree, "self_attn": tree["self_attn"]["attention"]}
+        held = {name: ({**tree, "self_attn": functools.reduce(operator.getitem, site, tree["self_attn"])}
                        if name.startswith("layers_") and int(name.split("_")[1]) % 2 else tree)
                 for name, tree in params.items()
-                if not (name.startswith("loop_write_") and name.endswith(f"_{beside}"))}
+                if not (name.startswith("loop_write_") and name.endswith(f"_{aside}"))}
         return {(name.removesuffix(controller) if name.startswith("loop_write_") else name): tree
                 for name, tree in held.items()}
 
@@ -541,18 +559,18 @@ def test_muon_steps_the_write_and_transition_matrices_and_adamw_their_vectors():
 
 def test_a_refined_querys_count_holds_its_write_control_at_each_knot_it_contracts():
     """A refined query's count holds its write control's products once for a pass's or a scalar time, one
-    mixture of its knots' tables, and once a knot at a token's own time (`token_time`, a numbered pack's),
-    which contracts every knot's table a token apart (`pass_rules.weighed_rows`): the count with write
-    control less the count without it is, at a token's own time, as many of the first as the reads' rows."""
+    mixture of its knots' tables, and once a knot at a row's or a token's own time (`own_time`), which
+    contracts every knot's table a token apart (`pass_rules.weighed_rows`): the count with write control
+    less the count without it is, at a time of its own, as many of the first as the reads' rows."""
     rule = dataclasses.replace(RULE, read_at=dataclasses.replace(RULE.read_at, knots=8))
     lengths = np.full((ROWS,), LENGTH)
 
-    def control(*, token_time: bool) -> float:
+    def control(*, own_time: bool) -> float:
         counted = [_hybrid(dataclasses.replace(LOOP, rule=dataclasses.replace(rule, write_control=write)))
-                   .refined_flops(lengths, token_time=token_time) for write in (True, False)]
+                   .refined_flops(lengths, own_time=own_time) for write in (True, False)]
         return counted[0] - counted[1]
 
-    once, every = control(token_time=False), control(token_time=True)
+    once, every = control(own_time=False), control(own_time=True)
     assert once > 0 and every == rule.read_at.rows * once, (once, every, rule.read_at.rows)
 
 
@@ -873,11 +891,16 @@ def test_plain_lora_names_no_routed_expert_of_a_fused_bank():
 
 
 # The exchange's draws spread over map tasks (`map_judge`), the trained sites' five looks' worth, a look a
-# task: its six layers' leaves of a few elements a layer resolve no sooner. A group over two devices sends a
-# frozen expert one token now and then, whose kernel's gradient rows are that token's inputs times one row
-# each: a row's error is its input's, which cancellation upstream amplifies alike in both arms (gate_proj's
-# and up_proj's worst rows both 2.721e-02 of their size), one value ruling the row, so the site
-# declares its weighed check (`assert_as_exact`'s `conditioning`, sized paired at 256 on the fleet).
+# task: its six layers' leaves of a few elements a layer resolve no sooner. A draw holds 128 tokens
+# (`EXCHANGED`): of 24, a frozen expert got one now and then, whose kernel's gradient rows are that token's
+# inputs times one row each, so a row's error was its input's, which cancellation upstream amplifies alike in
+# both arms (gate_proj's and up_proj's worst rows both 2.721e-02 of their size). One value ruling the row left
+# a group over two devices undecided at every look, past 1,600 draws and its weighed check's 1,280; at 128
+# tokens it decides by 512. It keeps that check (`assert_as_exact`'s `conditioning`, sized paired at 256 on
+# the fleet).
+EXCHANGED = (8, 16)
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("experts", "groups", "devices"), [
     pytest.param(8, 2, 2, id="8-2-2", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
@@ -890,7 +913,7 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
     device holds whole or in part, a device's experts across groups (6 over 3 devices in 2 groups), and a
     group an expert."""
     base = _experts(experts=experts)
-    base_vars = unboxed(base.init(jax.random.key(42), _tokens(0, (4, 6)), train=False))
+    base_vars = unboxed(base.init(jax.random.key(42), _tokens(0, EXCHANGED), train=False))
     lora = LoRA(rank=4, modules=("gate_proj", "up_proj"), alpha=8.0, expert_groups=groups)
     adapted = lora.apply(base, base_vars, key=jax.random.key(43))
     wide = lora.apply(float64_twin(base), base_vars, key=jax.random.key(43)).model
@@ -909,8 +932,9 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
 
     def draw(seed):
         variables = _drawn_factors(adapted.variables, jax.random.fold_in(jax.random.key(44), seed))
-        ids = _tokens(seed, (4, 6))
-        cotangent = jnp.asarray(np.random.default_rng([0x7E4, seed]).normal(size=(4, 6, VOCAB)), jnp.float32)
+        ids = _tokens(seed, EXCHANGED)
+        cotangent = jnp.asarray(np.random.default_rng([0x7E4, seed]).normal(size=(*EXCHANGED, VOCAB)),
+                                jnp.float32)
         return variables["params"], variables[FROZEN], ids, cotangent
 
     @jax.jit
@@ -945,7 +969,7 @@ def test_write_control_over_explicit_tensor_parallel_heads_is_its_one_device_cal
     heads, whole = NamedSharding(mesh, P(None, None, "tensor", None)), NamedSharding(mesh, P())
 
     def written(context, prior, tables, weights):
-        return control_attention_write(context, WriteSlot((prior,), (tables,), weights), None)[0]
+        return control_attention_write(context, WriteSlot((prior,), (tables,), weights))[0]
 
     stepped = jax.jit(with_gradients(written))
 

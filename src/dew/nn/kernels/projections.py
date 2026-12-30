@@ -1858,13 +1858,14 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
-        # The bias's epilogue, decided once on the whole product as given, before a recipe, a map or a
-        # slice of columns (`_biased_whole`); a bias the caller rounds once with the product, where no
-        # epilogue takes it, the caller's fp32 sums', a recipe's and kept columns' among them.
+        grouped = nonempty and not kwargs and columns is None and lhs.dtype == rhs.dtype and bool(batch[0])
         if plain and columns is None and (out := _biased_whole(lhs, rhs, bias, out_dtype, precision, path,
                                                                widened)) is not None:
             return out
         if widened is not None:
+            if grouped and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
+                                                    path=path, bias=bias, rounded_once=True)) is not None:
+                return out
             if bias is None:
                 raise ValueError("a product rounded once with its bias is given one")
             return summed(widened, bias)
@@ -1905,9 +1906,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             if launches(rows_shape, jax.ShapeDtypeStruct(rhs.shape, rhs.dtype), out_dtype, precision,
                         whole=launched_whole(lhs, rhs)):
                 return added(_launched(lhs, rhs, out_dtype=out_dtype, precision=precision))
-        elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0]
-              and launched_whole(lhs, rhs)
-              and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
+        elif (grouped and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision,
+                                                   path=path)) is not None):
             return added(out)
         # The kernel's gradient placed where the layout places the kernel (`shard_placement`), the bias's as
         # formed: the whole kernel's product alone, the layout's placement read at its stored shape; a kernel
@@ -2053,18 +2053,21 @@ _fused_bias = bind(
 )
 
 
-def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:
-    """A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): decides
-    admission purely from abstract shapes before transposing operands or allocating group counts."""
-    _, _, _, _, _, _, groups, count, depth, width, _ = _grouped_geometry(
-        lhs.shape, rhs.shape, dimension_numbers)
-    rows_type = jax.ShapeDtypeStruct((groups * count, depth), lhs.dtype)
-    probed = jax.ShapeDtypeStruct((depth, width) if groups == 1 else (groups, depth, width), rhs.dtype)
-    if not launches(rows_type, probed, out_dtype, precision, whole=launched_whole(lhs, rhs)):
-        return None
-    rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
-    sizes = None if groups == 1 else jnp.full((groups,), count, jnp.int32)
-    return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
+def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, *, path: tuple | None = None,
+                     bias: jax.Array | None = None, rounded_once: bool = False) -> jax.Array | None:
+    """Delegate batched uniform-group projections to `row_maps.grouped_product` (deferring to active
+    low-precision recipes when `rounded_once` so `widened` runs `recipe_general` before the bias add)."""
+    from dew.nn.kernels.row_maps import grouped_product
+
+    if rounded_once:
+        dims = extents(lhs.shape, rhs.shape, dimension_numbers)
+        if recipe_takes(*dims):
+            return None
+        declined_recipe(*dims)
+    bias_fn = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
+    return grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision, geometry=_grouped_geometry,
+                           rows_fn=grouped_rows, launches=launches, gemm_fn=gemm, path=path, bias=bias,
+                           bias_fn=bias_fn)
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
@@ -2194,8 +2197,10 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
         if mesh.auto_axes:
             if layout is None or path is None:
                 return None
-            spec = _placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
-                                  matrix.ndim)
+            from dew.nn.kernels.row_maps import placed_beside
+
+            spec = placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
+                                 matrix.ndim)
         gathered[index] = spec
     return split, gathered, rows
 
@@ -2204,19 +2209,6 @@ def device_rows(lhs: jax.Array, split: jax.sharding.PartitionSpec) -> jax.ShapeD
     """The flat rows of `lhs` one device holds where `split` splits them (`rows_split`)."""
     held = shard_shapes((lhs,), (split,))[0]
     return jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
-
-
-def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
-                   ndim: int) -> jax.sharding.PartitionSpec:
-    """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
-    dimension's Explicit axes: the weight's one placement on a mesh of both, its sums kept."""
-    def entry(dimension: int):
-        axes = [*mesh_axes(spec[dimension] if dimension < len(spec) else None)]
-        axes += [axis for axis in mesh_axes(auto[dimension] if dimension < len(auto) else None)
-                 if axis not in axes]
-        return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
-
-    return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
 
 
 def kernel_path(layer) -> tuple:

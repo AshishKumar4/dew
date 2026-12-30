@@ -7,6 +7,7 @@ trainer's optimizer state and EMA sit as their parameters do. A step so placed t
 step on one device, and a pipeline's load on a mesh holds the values and the placement of its training
 state's (sharded against unsharded, on the same flows)."""
 
+import contextlib
 import functools
 import math
 from pathlib import Path
@@ -55,7 +56,7 @@ from dew.nn.backbones.loop_gathering import handed_copies
 from dew.nn.backbones.loop_stopping import _placed_groups, _slots_as
 from dew.nn.fake_quant import _held_codes, fp8_codes
 from dew.nn.inputs import ModelInputs
-from dew.nn.kernels import projections
+from dew.nn.kernels import generation, projections
 from dew.nn.kernels.formats import NvFp4
 from dew.nn.kernels.options import program_digest, shapes_of
 from dew.nn.linear import causal_conv1d, entered_conv1d, held_conv1d
@@ -794,6 +795,41 @@ def test_a_convolution_mapped_over_a_split_axis_and_one_of_split_documents_are_t
     assert_rows_near(np.asarray(got).reshape(-1, 4), np.asarray(held).reshape(-1, 4), "documents",
                      scaled=1e-5)
 
+    # Replicated `x` with Explicit row-sharded `segments` inherits the peer batch split on 2 GPUs
+    # (launching `rime.short_conv` under `short_conv='rime'` without refusal) and matches 1-device VJP.
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    mesh_d = explicit(data=2)
+    x_rep, k_rep = _drawn(11, 2, 8, 4), _drawn(12, 4, 1, 3)
+    segs = jnp.asarray([[1, 1, 1, 2, 2, 2, 2, 2], [1, 1, 2, 2, 3, 3, 3, 3]], jnp.int32)
+
+    def loss_conv(a, w, s):
+        return jnp.sum(causal_conv1d(a, w, segments=s, activation=False))
+
+    want_v, want_g = jax.value_and_grad(loss_conv, argnums=(0, 1))(x_rep, k_rep, segs)
+    got_v, got_g = jax.jit(jax.value_and_grad(loss_conv, argnums=(0, 1)))(
+        jax.device_put(x_rep, NamedSharding(mesh_d, P())),
+        jax.device_put(k_rep, NamedSharding(mesh_d, P())),
+        jax.device_put(segs, NamedSharding(mesh_d, P("data", None))),
+    )
+    assert_rows_near(np.asarray(got_g[0]).reshape(-1, 4), np.asarray(want_g[0]).reshape(-1, 4),
+                     "peer_conv_dx", scaled=1e-5)
+    assert_rows_near(np.asarray(got_g[1]).reshape(-1, 3), np.asarray(want_g[1]).reshape(-1, 3),
+                     "peer_conv_dw", scaled=1e-5)
+    assert_rows_near(np.asarray([[float(got_v)]]), np.asarray([[float(want_v)]]),
+                     "peer_conv_val", scaled=1e-5)
+    gpu_d = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=2)), ("data",),
+                 axis_types=(AxisType.Explicit,))
+    with generation.assumed("sm90"), generation.chosen(short_conv="rime"):
+        low_peer = jax.jit(jax.value_and_grad(loss_conv, argnums=(0, 1))).lower(
+            jax.ShapeDtypeStruct((4, 16, 32), jnp.bfloat16, sharding=NamedSharding(gpu_d, P())),
+            jax.ShapeDtypeStruct((32, 1, 4), jnp.bfloat16, sharding=NamedSharding(gpu_d, P())),
+            jax.ShapeDtypeStruct((4, 16), jnp.int32, sharding=NamedSharding(gpu_d, P("data", None))),
+        )
+        assert {"rime.depthwise_conv1d_fwd", "rime.depthwise_conv1d_bwd"} <= set(
+            reached_operations(low_peer, rime_launch))
+        low_peer.compile()
+
 
 @pytest.mark.mesh(devices=4)
 def test_a_groups_norm_split_across_its_heads_is_the_whole_ones():
@@ -891,3 +927,547 @@ def test_a_row_of_a_bank_split_by_stage_is_read_alone_bit_for_bit(dtype):
     moved = [held.dims for held in hlo_instructions(compiled).values()
              if held.op in ("all-reduce", "all-gather", "collective-permute")]
     assert moved and all(8 not in (dims or ()) for dims in moved), moved
+
+
+def _batched_dg_step(mod, k_, x_):
+    """Scalar loss and output of a batched `DenseGeneral` for VJP compile checks."""
+    out = jnp.asarray(mod.apply({"params": {"kernel": k_}}, x_))
+    return jnp.sum(out.astype(jnp.float32)), out
+
+
+@pytest.mark.mesh(devices=4)
+def test_offmesh_packed_conv_and_sharded_batched_dense_general():
+    """Verify off-mesh Explicit packed `causal_conv1d` and Explicit/Auto/mixed/biased batched
+    `DenseGeneral(axis=-1, batch_dims=(0,))` compile, match unsharded VJP, and keep zero all-gathers."""
+    _assert_explicit_offmesh_packed_causal_conv1d()
+    _assert_explicit_batched_dense_general()
+
+
+def _assert_explicit_offmesh_packed_causal_conv1d():
+    """Public `causal_conv1d(x, taps, segments=...)` on committed Explicit row-sharded operands outside
+    `jax.set_mesh` resolves and enters the operand mesh around planning and mapping (zero `RecursionError`),
+    with CPU forward+backward parity and `sm90` compiled Rime launches on 1-GPU and 2-GPU Explicit meshes."""
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    row_spec = PartitionSpec("data", None, None)
+    seg_spec = PartitionSpec("data", None)
+    repl_spec = PartitionSpec()
+
+    def conv_step(x_, w_, seg_):
+        out = causal_conv1d(x_, w_, segments=seg_)
+        return jnp.sum(out.astype(jnp.float32)), out
+
+    # CPU value + gradient parity without an ambient `jax.set_mesh` (2-device Explicit row mesh).
+    rng = np.random.default_rng(21115)
+    x_cpu = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.float32)
+    w_cpu = jnp.asarray(rng.standard_normal((32, 1, 4)), jnp.float32)
+    seg_cpu = jnp.asarray([[0] * 8 + [1] * 8, [0] * 6 + [1] * 10], jnp.int32)
+    (_, want_out), want_grads = jax.value_and_grad(conv_step, argnums=(0, 1), has_aux=True)(
+        x_cpu, w_cpu, seg_cpu)
+    cpu_mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    x_sh = jax.device_put(x_cpu, NamedSharding(cpu_mesh, row_spec))
+    w_sh = jax.device_put(w_cpu, NamedSharding(cpu_mesh, repl_spec))
+    seg_sh = jax.device_put(seg_cpu, NamedSharding(cpu_mesh, seg_spec))
+    (_, got_out), got_grads = jax.jit(
+        lambda a, b, s: jax.value_and_grad(conv_step, argnums=(0, 1), has_aux=True)(a, b, s)
+    )(x_sh, w_sh, seg_sh)
+    assert got_out.sharding.spec == row_spec and got_grads[0].sharding.spec == row_spec
+    assert_rows_near(got_out.reshape(-1, 32), want_out.reshape(-1, 32), "offmesh_conv_out", scaled=1e-5)
+    assert_rows_near(got_grads[0].reshape(-1, 32), want_grads[0].reshape(-1, 32), "offmesh_conv_dx",
+                     scaled=1e-5)
+    assert_rows_near(got_grads[1].reshape(32, 4), want_grads[1].reshape(32, 4), "offmesh_conv_dw",
+                     scaled=1e-5)
+
+    # Compile-only sm90 1-GPU and 2-GPU packed forward + backward without ambient `jax.set_mesh`.
+    for count in (1, 2):
+        mesh_g = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=count)), ("data",),
+                      axis_types=(AxisType.Explicit,))
+        x_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_g, row_spec))
+        w_g = jax.ShapeDtypeStruct((64, 1, 4), jnp.bfloat16, sharding=NamedSharding(mesh_g, repl_spec))
+        s_g = jax.ShapeDtypeStruct((4, 64), jnp.int32, sharding=NamedSharding(mesh_g, seg_spec))
+        with generation.assumed("sm90"), generation.chosen(short_conv="rime"):
+            low = jax.jit(
+                lambda a, b, s: jax.value_and_grad(conv_step, argnums=(0, 1), has_aux=True)(a, b, s)
+            ).lower(x_g, w_g, s_g)
+            launches = set(reached_operations(low, rime_launch))
+            assert {"rime.depthwise_conv1d_fwd", "rime.depthwise_conv1d_bwd"} <= launches, (count, launches)
+            comp = low.compile()
+            (mod,) = hlo.compiled_modules(comp)
+            assert hlo.scheduled(mod)
+            assert not any(op.opcode.startswith("all-gather") for op in hlo.instructions(mod)), count
+            (_, out_sh), (dx_sh, _) = comp.output_shardings
+            assert out_sh.spec == row_spec and dx_sh.spec == row_spec, (count, out_sh, dx_sh)
+
+def _batched_vjp_compile_check(step_fn, k_s, x_s, want_ops: set[str]):
+    """Lower and compile `jax.value_and_grad(step_fn)` on `sm90`, verifying Rime launches and zero gathers."""
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    low = jax.jit(
+        lambda k_, x_: jax.value_and_grad(step_fn, argnums=(0, 1), has_aux=True)(k_, x_)
+    ).lower(k_s, x_s)
+    launches = set(reached_operations(low, rime_launch))
+    assert want_ops <= launches, (want_ops, launches)
+    comp = low.compile()
+    (mod,) = hlo.compiled_modules(comp)
+    assert hlo.scheduled(mod)
+    assert not any(op.opcode.startswith("all-gather") for op in hlo.instructions(mod))
+    return comp
+
+def _assert_explicit_batched_dense_general():
+    """Public `DenseGeneral(axis=-1, batch_dims=(0,), features=(64,))` with bf16 inputs and weights split on
+    the same Explicit leading group axis runs per shard on Rime (size-1, 2-GPU grouped, and 4-GPU dense, both
+    in-mesh and off-mesh), while genuinely unsupported splits route through the selector (raising
+    `KernelRefused` under forced `grouped_matmul='rime'` instead of silently overriding to XLA)."""
+    from dew.mesh import spec_partitions
+    from dew.nn.dense import DenseGeneral
+
+    layer = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                         param_dtype=jnp.bfloat16)
+    col_layer = DenseGeneral(features=(128,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                             param_dtype=jnp.bfloat16)
+    grp_spec = PartitionSpec("data", None, None)
+
+    step = functools.partial(_batched_dg_step, layer)
+    col_step = functools.partial(_batched_dg_step, col_layer)
+
+    # CPU value + gradient parity on size-1 Explicit mesh.
+    rng = np.random.default_rng(21117)
+    x_cpu = jnp.asarray(rng.standard_normal((4, 16, 64)) * 0.25, jnp.bfloat16)
+    k_cpu = jnp.asarray(rng.standard_normal((4, 64, 64)) * 0.25, jnp.bfloat16)
+    (_, want_o), want_g = jax.value_and_grad(step, argnums=(0, 1), has_aux=True)(k_cpu, x_cpu)
+    cpu_mesh = Mesh(np.asarray(jax.devices()[:1]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(cpu_mesh):
+        (_, got_o), got_g = jax.jit(
+            lambda k_, x_: jax.value_and_grad(step, argnums=(0, 1), has_aux=True)(k_, x_)
+        )(jax.device_put(k_cpu, NamedSharding(cpu_mesh, grp_spec)),
+          jax.device_put(x_cpu, NamedSharding(cpu_mesh, grp_spec)))
+    assert got_o.sharding.spec == grp_spec and got_g[0].sharding.spec == grp_spec
+    assert_rows_near(got_o.reshape(-1, 64), want_o.reshape(-1, 64), "batched_dg_out", scaled=1e-2)
+    assert_rows_near(got_g[0].reshape(-1, 64), want_g[0].reshape(-1, 64), "batched_dg_dk", scaled=2e-2)
+    assert_rows_near(got_g[1].reshape(-1, 64), want_g[1].reshape(-1, 64), "batched_dg_dx", scaled=2e-2)
+
+    # Compile-only sm90: size-1 (4 groups), 2-GPU (2 groups), and 4-GPU (1 group -> dense gemm).
+    for count, want_op, ambient in ((1, "rime.grouped_gmm", True), (1, "rime.grouped_gmm", False),
+                                    (2, "rime.grouped_gmm", True), (4, "rime.gemm", True)):
+        mesh_g = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=count)), ("data",),
+                      axis_types=(AxisType.Explicit,))
+        x_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_g, grp_spec))
+        k_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_g, grp_spec))
+        ctx = jax.set_mesh(mesh_g) if ambient else contextlib.nullcontext()
+        with ctx, generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"), (
+                jax.default_matmul_precision("default")):
+            comp = _batched_vjp_compile_check(step, k_g, x_g, {want_op, "rime.grouped_tgmm"})
+            (_, out_sh), (dk_sh, dx_sh) = comp.output_shardings
+            assert out_sh.spec == grp_spec and dk_sh.spec == grp_spec and dx_sh.spec == grp_spec
+
+    # RHS output-column split (`P(None, None, 'tensor')`, 128 -> 64/shard) runs natively on Rime.
+    mesh_tp = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=2)), ("tensor",),
+                   axis_types=(AxisType.Explicit,))
+    col_spec = PartitionSpec(None, None, "tensor")
+    x_tp = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_tp, PartitionSpec()))
+    k_tp = jax.ShapeDtypeStruct((4, 64, 128), jnp.bfloat16, sharding=NamedSharding(mesh_tp, col_spec))
+    with (jax.set_mesh(mesh_tp), generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+          jax.default_matmul_precision("default")):
+        col_comp = _batched_vjp_compile_check(col_step, k_tp, x_tp, {"rime.grouped_gmm", "rime.grouped_tgmm"})
+        (_, col_out_sh), (col_dk_sh, col_dx_sh) = col_comp.output_shardings
+        assert col_out_sh.spec == col_spec and col_dk_sh.spec == col_spec
+        assert spec_partitions(col_dx_sh.spec, 3) == (None, None, None), col_dx_sh
+
+    _assert_explicit_batched_dense_general_edge_cases(step, col_step, grp_spec, mesh_tp)
+
+def _assert_explicit_batched_dense_general_edge_cases(step, col_step, grp_spec, mesh_tp):
+    """Mixed Explicit+Auto meshes (replicated and Auto-column-placed via `Layout`), `reduced` metadata, and
+    populated BF16 `unreduced` cancellation stay admitted on Rime (resolving `unreduced` partials before the
+    narrow BF16 store), while genuinely non-local contracted splits route through the selector."""
+    from dew.mesh import spec_partitions
+    from dew.nn.dense import DenseGeneral
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    mesh_mix = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=2)).reshape(1, 2),
+                    ("auto1", "data"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    mesh_mix2 = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=4)).reshape(2, 2),
+                     ("data", "tensor"), axis_types=(AxisType.Explicit, AxisType.Auto))
+    mesh_dt = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=4)).reshape(2, 2),
+                   ("data", "tensor"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+    red_spec = PartitionSpec("data", None, None, reduced={"tensor"})
+    unred_spec = PartitionSpec("data", None, None, unreduced={"tensor"})
+    for mesh_c, x_sp in ((mesh_mix, grp_spec), (mesh_dt, red_spec), (mesh_dt, unred_spec)):
+        x_c = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_c, x_sp))
+        k_c = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_c, grp_spec))
+        with (jax.set_mesh(mesh_c), generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+              jax.default_matmul_precision("default")):
+            low_c = jax.jit(lambda k_, x_: step(k_, x_)[1]).lower(k_c, x_c)
+            assert "rime.grouped_gmm" in set(reached_operations(low_c, rime_launch))
+            assert low_c.compile().output_shardings.spec == grp_spec
+
+    # Mixed 2x2 (Explicit 'data', Auto 'tensor') with Auto Layout placing rhs columns on 'tensor'.
+    k_mc = jax.ShapeDtypeStruct((4, 64, 128), jnp.bfloat16,
+                                sharding=NamedSharding(mesh_mix2, PartitionSpec("data", None, "tensor")))
+    x_mc = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_mix2, grp_spec))
+    with (jax.set_mesh(mesh_mix2), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          boxed({("params", "kernel"): (None, None, "mlp")}), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
+        _batched_vjp_compile_check(col_step, k_mc, x_mc, {"rime.grouped_gmm", "rime.grouped_tgmm"})
+
+    # Populated BF16 `unreduced={'tensor'}` cancellation witness on 2 CPU devices under forced Rime
+    # (interpreted): partials `[1, 2^-8, 0..]` and `[-1, 0, 0..]` must sum before the BF16 store (`-> 2^-8`).
+    mesh_u = Mesh(np.asarray(jax.devices()[:2]).reshape(1, 2), ("data", "tensor"),
+                  axis_types=(AxisType.Explicit, AxisType.Explicit))
+    u_layer = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                           param_dtype=jnp.bfloat16)
+    p0 = jnp.zeros((2, 64, 64), jnp.bfloat16).at[:, :, 0].set(jnp.bfloat16(1.0)).at[:, :, 1].set(
+        jnp.bfloat16(2.0**-8))
+    p1 = jnp.zeros((2, 64, 64), jnp.bfloat16).at[:, :, 0].set(jnp.bfloat16(-1.0))
+    partials = jnp.stack([p0, p1], axis=0)
+    k_u = jnp.zeros((2, 64, 64), jnp.bfloat16).at[:, :2, :].set(jnp.bfloat16(1.0))
+    p_spec = PartitionSpec("tensor", "data", None, None)
+
+    def run_unreduced(parts_, k_):
+        x_u = jax.shard_map(
+            lambda t: t[0], in_specs=p_spec, out_specs=unred_spec, axis_names={"tensor", "data"},
+            check_vma=False,
+        )(parts_)
+        return u_layer.apply({"params": {"kernel": k_}}, x_u)
+
+    with (jax.set_mesh(mesh_u), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
+        got_u = jax.jit(run_unreduced)(
+            jax.device_put(partials, NamedSharding(mesh_u, p_spec)),
+            jax.device_put(k_u, NamedSharding(mesh_u, grp_spec)),
+        )
+    assert got_u.sharding.spec == grp_spec
+    want_u = jnp.full((2, 64, 64), jnp.bfloat16(2.0**-8), jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(got_u), np.asarray(want_u))
+
+    # Genuinely non-local contracted-dimension split routes through the selector: forced Rime raises
+    # `KernelRefused`, while default falls back cleanly to XLA.
+    x_con = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16,
+                                 sharding=NamedSharding(mesh_tp, PartitionSpec(None, None, "tensor")))
+    k_con = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16,
+                                 sharding=NamedSharding(mesh_tp, PartitionSpec(None, "tensor", None)))
+    with (jax.set_mesh(mesh_tp), generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+          pytest.raises(selection.KernelRefused)):
+        jax.jit(lambda k_, x_: step(k_, x_)[1]).lower(k_con, x_con)
+    with jax.set_mesh(mesh_tp), generation.assumed("sm90"):
+        xla_comp = jax.jit(lambda k_, x_: step(k_, x_)[1]).lower(k_con, x_con).compile()
+        assert spec_partitions(xla_comp.output_shardings.spec, 3) == (None, None, None)
+
+    _assert_batched_dense_general_gradients_auto_and_bias()
+
+def _assert_batched_dense_general_gradients_auto_and_bias():
+    """Follow-up contracts for batched `DenseGeneral(axis=-1, batch_dims=(0,))`:
+    (1) column-parallel and free-row-parallel BF16 maps accumulate cross-shard `dX`/`dW` partials in FP32
+    before rounding once (`widened_whole`: exact `2^-8` under cancellation, never `0`);
+    (2) pure Auto `MeshSpec(tensor=2)` with `P('tensor', None, None)` leading group split runs native Rime
+    under forced `grouped_matmul='rime'`;
+    (3) default-biased BF16 `DenseGeneral` with FP32 params routes through `_grouped_product` + fused bias
+    epilogue preserving single rounding (`2^-8` vs `0`) and native Rime launches."""
+    from dew.nn.dense import DenseGeneral
+    from dew.training import MeshSpec
+
+    # 1. Column-parallel BF16 `dX` and free-row-parallel BF16 `dW` cancellation (`2^-8` vs `0`).
+    mesh_tp = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    col_dg = DenseGeneral(features=(128,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                          param_dtype=jnp.bfloat16)
+    x_c = jnp.zeros((2, 8, 64), jnp.bfloat16)
+    k_c = jnp.zeros((2, 64, 128), jnp.bfloat16).at[:, 0, 0].set(jnp.bfloat16(1.0)).at[:, 0, 1].set(
+        jnp.bfloat16(1.0)).at[:, 0, 64].set(jnp.bfloat16(1.0))
+    ct_c = jnp.zeros((2, 8, 128), jnp.bfloat16).at[:, :, 0].set(jnp.bfloat16(1.0)).at[:, :, 1].set(
+        jnp.bfloat16(2.0**-8)).at[:, :, 64].set(jnp.bfloat16(-1.0))
+    with (jax.set_mesh(mesh_tp), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
+        dx_c, _ = jax.jit(lambda x_, k_, ct_: jax.vjp(
+            lambda a, w: col_dg.apply({"params": {"kernel": w}}, a), x_, k_
+        )[1](ct_))(
+            jax.device_put(x_c, NamedSharding(mesh_tp, PartitionSpec())),
+            jax.device_put(k_c, NamedSharding(mesh_tp, PartitionSpec(None, None, "tensor"))),
+            jax.device_put(ct_c, NamedSharding(mesh_tp, PartitionSpec(None, None, "tensor"))),
+        )
+    assert float(dx_c[0, 0, 0]) == float(jnp.bfloat16(2.0**-8)), dx_c[0, 0, 0]
+
+    row_dg = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                          param_dtype=jnp.bfloat16)
+    x_r = jnp.zeros((2, 8, 64), jnp.bfloat16).at[:, 0, 0].set(jnp.bfloat16(1.0)).at[:, 1, 0].set(
+        jnp.bfloat16(1.0)).at[:, 4, 0].set(jnp.bfloat16(1.0))
+    k_r = jnp.zeros((2, 64, 64), jnp.bfloat16)
+    ct_r = jnp.zeros((2, 8, 64), jnp.bfloat16).at[:, 0, 0].set(jnp.bfloat16(1.0)).at[:, 1, 0].set(
+        jnp.bfloat16(2.0**-8)).at[:, 4, 0].set(jnp.bfloat16(-1.0))
+    with (jax.set_mesh(mesh_tp), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
+        _, dk_r = jax.jit(lambda x_, k_, ct_: jax.vjp(
+            lambda a, w: row_dg.apply({"params": {"kernel": w}}, a), x_, k_
+        )[1](ct_))(
+            jax.device_put(x_r, NamedSharding(mesh_tp, PartitionSpec(None, "tensor", None))),
+            jax.device_put(k_r, NamedSharding(mesh_tp, PartitionSpec())),
+            jax.device_put(ct_r, NamedSharding(mesh_tp, PartitionSpec(None, "tensor", None))),
+        )
+    assert float(dk_r[0, 0, 0]) == float(jnp.bfloat16(2.0**-8)), dk_r[0, 0, 0]
+
+    # 2. Pure Auto `MeshSpec(tensor=2)` with `P('tensor', None, None)` leading group split runs Rime.
+    auto_gpu = MeshSpec(tensor=2).build(generation.compile_only_gpus("sm90", count=2))
+    auto_dg = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                           param_dtype=jnp.bfloat16, kernel_axes=("mlp", None, None))
+    k_ag = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16,
+                                sharding=NamedSharding(auto_gpu, PartitionSpec("tensor", None, None)))
+    x_ag = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16,
+                                sharding=NamedSharding(auto_gpu, PartitionSpec("tensor", None, None)))
+    with (jax.set_mesh(auto_gpu), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          boxed({("params", "kernel"): ("mlp", None, None)}), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("default")):
+        _batched_vjp_compile_check(functools.partial(_batched_dg_step, auto_dg), k_ag, x_ag,
+                                   {"rime.grouped_gmm", "rime.grouped_tgmm"})
+
+    # Pure Auto concrete operand placement without `Layout` or `boxed` (both inside and outside `set_mesh`).
+    auto_cpu = MeshSpec(tensor=2).build(jax.devices()[:2])
+    auto_plain = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16,
+                              param_dtype=jnp.bfloat16)
+    rng_a = np.random.default_rng(73)
+    x_a = jnp.asarray(rng_a.standard_normal((4, 8, 64)) * 0.25, jnp.bfloat16)
+    k_a = jnp.asarray(rng_a.standard_normal((4, 64, 64)) * 0.25, jnp.bfloat16)
+    want_a = jnp.asarray(auto_plain.apply({"params": {"kernel": k_a}}, x_a))
+    x_ash = jax.device_put(x_a, NamedSharding(auto_cpu, PartitionSpec("tensor", None, None)))
+    k_ash = jax.device_put(k_a, NamedSharding(auto_cpu, PartitionSpec("tensor", None, None)))
+    for ctx_a in (contextlib.nullcontext(), jax.set_mesh(auto_cpu)):
+        with ctx_a, generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"):
+            got_a = jnp.asarray(auto_plain.apply({"params": {"kernel": k_ash}}, x_ash))
+        assert_rows_near(got_a.reshape(-1, 64), want_a.reshape(-1, 64), "auto_concrete_grouped", scaled=1e-2)
+    # Closed-over concrete Auto weight inside `jax.jit` with no ambient mesh uses abstract mesh safely.
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"):
+        got_closed = jnp.asarray(
+            jax.jit(lambda a_: auto_plain.apply({"params": {"kernel": k_ash}}, a_))(x_ash))
+    assert_rows_near(got_closed.reshape(-1, 64), want_a.reshape(-1, 64), "auto_closed_jit", scaled=1e-2)
+
+    _assert_batched_dense_general_2d_splits(auto_plain, x_a, k_a, want_a)
+    _assert_batched_dense_general_biased_2d_splits(x_a, k_a)
+    _assert_batched_dense_general_bias_and_recipe()
+
+def _assert_batched_dense_general_biased_2d_splits(x_a, k_a):
+    """Biased BF16 `DenseGeneral` with FP32 bias on dual-jit mixed `Explicit data x Auto tensor` keeps
+    exact output shape `[B, M, N]` (for both `B=4` and `B=1`), single rounding, exact forward/bias VJP
+    parity, native `__rime$kernel`, and zero `all-gather`s on both spare and split Auto arms."""
+    from dew.mesh import spec_partitions
+    from dew.nn.dense import DenseGeneral
+
+    bias_dg = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), dtype=jnp.bfloat16)
+    want_dt = PartitionSpec(None, "data", "tensor")
+    grp_spec = PartitionSpec("data", None, None)
+
+    def run_b(kw, bw, xw, gw):
+        o_, p_ = jax.vjp(lambda k_, b_, a_: bias_dg.apply({"params": {"kernel": k_, "bias": b_}}, a_),
+                         kw, bw, xw)
+        return o_, p_(gw)
+
+    gpu_mix = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=4)).reshape(2, 2),
+                   ("data", "tensor"), axis_types=(AxisType.Explicit, AxisType.Auto))
+    for tag, x_sp, k_sp, b_sp, out_sp in (
+        ("bias_spare", grp_spec, grp_spec, PartitionSpec("data", None), grp_spec),
+        ("bias_split", PartitionSpec(None, "data", None), PartitionSpec(None, None, "tensor"),
+         PartitionSpec(None, "tensor"), want_dt),
+    ):
+        x_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(gpu_mix, x_sp))
+        k_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.float32, sharding=NamedSharding(gpu_mix, k_sp))
+        b_g = jax.ShapeDtypeStruct((4, 64), jnp.float32, sharding=NamedSharding(gpu_mix, b_sp))
+        ct_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(gpu_mix, out_sp))
+        with (jax.set_mesh(gpu_mix), generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+              jax.default_matmul_precision("default")):
+            comp_b = jax.jit(run_b).lower(k_g, b_g, x_g, ct_g).compile()
+            (mod_b,) = hlo.compiled_modules(comp_b)
+            insts_b = list(hlo.instructions(mod_b))
+            assert not any(op.opcode == "all-gather" for op in insts_b), (tag, mod_b)
+            assert any(op.custom_call_target == "__rime$kernel" for op in insts_b), (tag, mod_b)
+            out_sh, (dk_sh, db_sh, dx_sh) = comp_b.output_shardings
+            assert spec_partitions(out_sh.spec, 3) == spec_partitions(out_sp, 3), (tag, out_sh)
+            assert spec_partitions(dk_sh.spec, 3) == spec_partitions(k_sp, 3), (tag, dk_sh)
+            assert spec_partitions(db_sh.spec, 2) == spec_partitions(b_sp, 2), (tag, db_sh)
+            assert spec_partitions(dx_sh.spec, 3) == spec_partitions(x_sp, 3), (tag, dx_sh)
+
+    dt_mix = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                  axis_types=(AxisType.Explicit, AxisType.Auto))
+    rng_b = np.random.default_rng(75)
+    for b_sz, x_sp, k_sp, b_sp, out_sp in (
+        (4, grp_spec, grp_spec, PartitionSpec("data", None), grp_spec),
+        (4, PartitionSpec(None, "data", None), PartitionSpec(None, None, "tensor"),
+         PartitionSpec(None, "tensor"), want_dt),
+        (1, PartitionSpec(None, "data", None), PartitionSpec(None, None, "tensor"),
+         PartitionSpec(None, "tensor"), want_dt),
+    ):
+        x_cur = x_a[:b_sz]
+        k_cur = k_a[:b_sz].astype(jnp.float32)
+        b_cur = jnp.asarray(rng_b.standard_normal((b_sz, 64)) * 0.25, jnp.float32)
+        ct_cur = jnp.asarray(rng_b.standard_normal(x_cur.shape) * 0.25, jnp.bfloat16)
+        want_o, want_g = run_b(k_cur, b_cur, x_cur, ct_cur)
+        with jax.set_mesh(dt_mix), generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+            got_o, got_g = jax.jit(run_b)(
+                jax.device_put(k_cur, NamedSharding(dt_mix, k_sp)),
+                jax.device_put(b_cur, NamedSharding(dt_mix, b_sp)),
+                jax.device_put(x_cur, NamedSharding(dt_mix, x_sp)),
+                jax.device_put(ct_cur, NamedSharding(dt_mix, out_sp)),
+            )
+        assert got_o.shape == x_cur.shape, (b_sz, got_o.shape)
+        assert_rows_near(np.asarray(got_o).reshape(-1, 64), np.asarray(want_o).reshape(-1, 64),
+                         f"bias_2d_b{b_sz}_out", scaled=1e-2)
+        for idx_g, (gg, wg) in enumerate(zip(got_g, want_g, strict=True)):
+            assert_rows_near(np.asarray(gg).reshape(-1, 64), np.asarray(wg).reshape(-1, 64),
+                             f"bias_2d_b{b_sz}_g{idx_g}", scaled=2e-2)
+
+def _assert_batched_dense_general_2d_splits(auto_plain, x_a, k_a, want_a):
+    """Independent 2D free-row (`data`) + column (`tensor`) and true-spare Auto splits:
+    (1) dual-jit-arg mixed `Explicit data x Auto tensor` (no Layout) preserves BOTH true spare Auto
+        `P(data,None,None)` and true column-split Auto `P(None,data,None) x P(None,None,tensor)` with
+        compiled `sm103` native `__rime$kernel` at exact per-shard shapes and zero `all-gather`s;
+    (2) pure Auto `data x tensor` (`jit` closed/dynamic and eager) preserves both splits with native
+        `__rime$kernel` and zero `all-gather`s."""
+    from dew.mesh import spec_partitions
+
+    want_dt = PartitionSpec(None, "data", "tensor")
+    grp_spec = PartitionSpec("data", None, None)
+
+    def same_spec(got, want) -> bool:
+        return spec_partitions(got.spec, 3) == spec_partitions(want, 3)
+
+    def check_compiled_native(comp, want_spec, want_shape: tuple[int, ...], tag: str):
+        (mod,) = hlo.compiled_modules(comp)
+        insts = list(hlo.instructions(mod))
+        assert not any(op.opcode == "all-gather" for op in insts), (tag, mod)
+        rime_shapes = {
+            tuple(op.proto.shape.dimensions) for op in insts
+            if op.custom_call_target == "__rime$kernel" and not op.proto.shape.tuple_shapes
+        }
+        assert want_shape in rime_shapes, (tag, rime_shapes)
+        assert same_spec(comp.output_shardings, want_spec), (tag, comp.output_shardings)
+
+    # Compiled sm103 HLO: mixed Explicit `data` x Auto `tensor` (both spare and split) + pure Auto 2D.
+    gpu_mix = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=4)).reshape(2, 2),
+                   ("data", "tensor"), axis_types=(AxisType.Explicit, AxisType.Auto))
+    gpu_auto = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=4)).reshape(2, 2),
+                    ("data", "tensor"))
+    for tag, mesh_g, x_sp, k_sp, out_sp, local_sh, want_bwd in (
+        ("mix_spare", gpu_mix, grp_spec, grp_spec, grp_spec, (2, 64, 64), {(2, 64, 64)}),
+        ("mix_split", gpu_mix, PartitionSpec(None, "data", None), PartitionSpec(None, None, "tensor"),
+         want_dt, (4, 32, 32), {(4, 32, 32), (4, 32, 64)}),
+        ("auto_split", gpu_auto, PartitionSpec(None, "data", None), PartitionSpec(None, None, "tensor"),
+         want_dt, (4, 32, 32), {(4, 32, 32), (4, 32, 64)}),
+    ):
+        x_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_g, x_sp))
+        k_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_g, k_sp))
+        ct_g = jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16, sharding=NamedSharding(mesh_g, out_sp))
+        with (jax.set_mesh(mesh_g), generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+              jax.default_matmul_precision("default")):
+            comp_g = jax.jit(
+                lambda k_, a_: auto_plain.apply({"params": {"kernel": k_}}, a_)
+            ).lower(k_g, x_g).compile()
+            check_compiled_native(comp_g, out_sp, local_sh, tag)
+            comp_vjp = jax.jit(lambda k_, a_, g_: (
+                (lambda o_, p_: (o_, p_(g_)))(*jax.vjp(
+                    lambda kw, xw: auto_plain.apply({"params": {"kernel": kw}}, xw), k_, a_))
+            )).lower(k_g, x_g, ct_g).compile()
+            (mod_vjp,) = hlo.compiled_modules(comp_vjp)
+            vjp_insts = list(hlo.instructions(mod_vjp))
+            assert not any(op.opcode == "all-gather" for op in vjp_insts), (tag, mod_vjp)
+            vjp_rime = [
+                tuple(op.proto.shape.dimensions) for op in vjp_insts
+                if op.custom_call_target == "__rime$kernel" and not op.proto.shape.tuple_shapes
+            ]
+            assert len(vjp_rime) >= 3 and want_bwd <= set(vjp_rime), (tag, vjp_rime)
+            out_sh, (dk_sh, dx_sh) = comp_vjp.output_shardings
+            assert same_spec(out_sh, out_sp) and same_spec(dk_sh, k_sp) and same_spec(dx_sh, x_sp), (
+                tag, out_sh, dk_sh, dx_sh)
+
+    # CPU forward+VJP numerical parity + zero-gather check (pure Auto + mixed dynamic spare & split).
+    rng_ct = np.random.default_rng(74)
+    ct_a = jnp.asarray(rng_ct.standard_normal((4, 8, 64)) * 0.25, jnp.bfloat16)
+    want_v_o, want_v_pull = jax.vjp(lambda kw, xw: auto_plain.apply({"params": {"kernel": kw}}, xw), k_a, x_a)
+    want_v_g = want_v_pull(ct_a)
+    dt_auto = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"))
+    x_dt = jax.device_put(x_a, NamedSharding(dt_auto, PartitionSpec(None, "data", None)))
+    k_dt = jax.device_put(k_a, NamedSharding(dt_auto, PartitionSpec(None, None, "tensor")))
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+        comp_dt = jax.jit(lambda a_: auto_plain.apply({"params": {"kernel": k_dt}}, a_)).lower(x_dt).compile()
+        (mod_dt,) = hlo.compiled_modules(comp_dt)
+        assert not any(op.opcode == "all-gather" for op in hlo.instructions(mod_dt)), mod_dt
+        assert same_spec(comp_dt.output_shardings, want_dt), comp_dt.output_shardings
+        assert_rows_near(jnp.asarray(comp_dt(x_dt)).reshape(-1, 64), want_a.reshape(-1, 64),
+                         "auto_2d_closed", scaled=1e-2)
+        got_eager_dt = jnp.asarray(auto_plain.apply({"params": {"kernel": k_dt}}, x_dt))
+        assert same_spec(got_eager_dt.sharding, want_dt), got_eager_dt.sharding
+        assert_rows_near(got_eager_dt.reshape(-1, 64), want_a.reshape(-1, 64), "auto_2d_eager", scaled=1e-2)
+
+    dt_mix = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                  axis_types=(AxisType.Explicit, AxisType.Auto))
+    for tag, x_sp, k_sp, out_sp in (
+        ("mix_spare_cpu", grp_spec, grp_spec, grp_spec),
+        ("mix_split_cpu", PartitionSpec(None, "data", None), PartitionSpec(None, None, "tensor"), want_dt),
+    ):
+        x_dm = jax.device_put(x_a, NamedSharding(dt_mix, x_sp))
+        k_dm = jax.device_put(k_a, NamedSharding(dt_mix, k_sp))
+        ct_dm = jax.device_put(ct_a, NamedSharding(dt_mix, out_sp))
+        with jax.set_mesh(dt_mix), generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+            got_o, got_g = jax.jit(lambda kw, xw, gw: (
+                (lambda o_, p_: (o_, p_(gw)))(*jax.vjp(
+                    lambda k_, a_: auto_plain.apply({"params": {"kernel": k_}}, a_), kw, xw))
+            ))(k_dm, x_dm, ct_dm)
+        assert same_spec(got_o.sharding, out_sp), (tag, got_o.sharding)
+        assert_rows_near(np.asarray(got_o).reshape(-1, 64), np.asarray(want_v_o).reshape(-1, 64),
+                         f"{tag}_out", scaled=1e-2)
+        for idx_g, (gg, wg) in enumerate(zip(got_g, want_v_g, strict=True)):
+            assert_rows_near(np.asarray(gg).reshape(-1, 64), np.asarray(wg).reshape(-1, 64),
+                             f"{tag}_g{idx_g}", scaled=2e-2)
+
+def _assert_batched_dense_general_bias_and_recipe():
+    """Default-biased BF16 `DenseGeneral(axis=-1, batch_dims=(0,))` with FP32 params keeps single rounding
+    (`2^-8`) and native Rime launches when no recipe applies, while deferring cleanly to active MXFP8 and
+    delayed-scaling NVFP4 recipes (`recipe_general` + FP32 bias sum)."""
+    from dew.nn.dense import DenseGeneral
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+
+    bias_dg = DenseGeneral(features=(64,), axis=-1, batch_dims=(0,), dtype=jnp.bfloat16)
+    x_b = jnp.zeros((2, 8, 64), jnp.bfloat16).at[:, :, 0].set(jnp.bfloat16(1.0)).at[:, :, 1].set(
+        jnp.bfloat16(2.0**-8))
+    k_b = jnp.zeros((2, 64, 64), jnp.float32).at[:, :2, :].set(1.0)
+    b_b = jnp.full((2, 64), -1.0, jnp.float32)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"):
+        got_b = jnp.asarray(bias_dg.apply({"params": {"kernel": k_b, "bias": b_b}}, x_b))
+    assert float(got_b[0, 0, 0]) == float(jnp.bfloat16(2.0**-8)), got_b[0, 0, 0]
+
+    gpu_1 = Mesh(np.asarray(generation.compile_only_gpus("sm90", count=2)), ("data",),
+                 axis_types=(AxisType.Explicit,))
+    with (jax.set_mesh(gpu_1), generation.assumed("sm90"), generation.chosen(grouped_matmul="rime"),
+          jax.default_matmul_precision("default")):
+        low_b = jax.jit(lambda k_, b_, x_: jax.value_and_grad(
+            lambda kw, bw, a: jnp.sum(jnp.asarray(
+                bias_dg.apply({"params": {"kernel": kw, "bias": bw}}, a), jnp.float32)),
+            argnums=(0, 1, 2),
+        )(k_, b_, x_)).lower(
+            jax.ShapeDtypeStruct((4, 64, 64), jnp.float32,
+                                 sharding=NamedSharding(gpu_1, PartitionSpec("data", None, None))),
+            jax.ShapeDtypeStruct((4, 64), jnp.float32,
+                                 sharding=NamedSharding(gpu_1, PartitionSpec("data", None))),
+            jax.ShapeDtypeStruct((4, 64, 64), jnp.bfloat16,
+                                 sharding=NamedSharding(gpu_1, PartitionSpec("data", None, None))),
+        )
+        ops_b = set(reached_operations(low_b, rime_launch))
+        assert {"rime.grouped_gmm", "rime.grouped_tgmm"} <= ops_b, ops_b
+        low_b.compile()
+
+    b300 = generation.compile_only_gpus("sm103")[0]
+    rec_dg = DenseGeneral(features=(128,), axis=-1, batch_dims=(0,), dtype=jnp.bfloat16)
+    x_rec = jax.ShapeDtypeStruct((4, 64, 128), jnp.bfloat16)
+    rec_key = jax.random.key(0)
+    for recipe, want_choice in (
+        (LowPrecision(recipe="mxfp8"), generation.Choice.MXFP8),
+        (LowPrecision(recipe="nvfp4", tensor_scaling="delayed"), generation.Choice.NVFP4_BLOCK),
+    ):
+        with (generation.assumed("sm103"), jax.default_device(b300),
+              generation.run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)),
+              projection_role("mlp")):
+            rec_vars = jax.tree.map(
+                lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype),
+                nn.unbox(jax.eval_shape(rec_dg.init, rec_key, x_rec)),
+            )
+            with generation.routes() as found:
+                low_rec = jax.jit(lambda v_, x_: rec_dg.apply(v_, x_)).lower(rec_vars, x_rec)
+            choices = {route.choice for route in found}
+            assert want_choice in choices and generation.Choice.GROUPED_MATMUL not in choices, found
+            low_rec.compile()

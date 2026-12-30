@@ -29,6 +29,8 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _position
 from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, stop_at_exit
+from dew._interrupts import interrupts_held, interrupts_let
+from dew._waits import condition_told, condition_waited
 from dew.batch import ROW_COUNTS, Batch
 from dew.data.dataset import (
     Budgeted,
@@ -495,7 +497,7 @@ class DevicePrefetchIterator:
 
     def begin(self) -> None:
         """Start reading after ownership transfers. Only next enables device placement."""
-        with self._start_lock:
+        with interrupts_held(), self._start_lock:
             if self._done.is_set():
                 return
             if self._thread.ident is None:
@@ -522,17 +524,21 @@ class DevicePrefetchIterator:
         return None if seconds is None else float(seconds)
 
     def _cancel(self) -> None:
-        """Ask the worker to stop between batches, and a stoppable source to stop its own work."""
-        first = not self._stop.is_set()
-        self._stop.set()
-        with self._ready:
-            self._notify()
-        if first:
-            self._stop_source()
+        """Ask the worker to stop between batches, and a stoppable source to stop its own work: one
+        transition, held whole (`interrupts_held`), so the stop published is the stop asked of both. One
+        landing past the stop's publication, before the source was asked, left a close that caught it to
+        join a source never asked to stop, and every later close to skip asking, the stop already set."""
+        with interrupts_held():
+            first = not self._stop.is_set()
+            self._stop.set()
+            with self._ready:
+                self._notify()
+            if first:
+                self._stop_source()
 
     def _stop_source(self) -> None:
         """Ask the source to stop its own work, unless the worker has already let it go."""
-        with self._handover:
+        with interrupts_held(), self._handover:
             source = self._iterator
             if isinstance(source, Stoppable):
                 source.request_stop()
@@ -544,7 +550,7 @@ class DevicePrefetchIterator:
         return _position.stored(self.place)
 
     def _until_placement(self, batch: Batch) -> None:
-        with self._ready:
+        with interrupts_held(), self._ready:
             self._first = batch
             self._notify()
             self._ready.wait_for(lambda: self._stop.is_set() or self._placing)
@@ -586,7 +592,7 @@ class DevicePrefetchIterator:
                     self._until_placement(batch)
                     if self._stop.is_set():
                         break
-                with self._ready:
+                with interrupts_held(), self._ready:
                     self._ready.wait_for(lambda: self._stop.is_set() or (
                         not self._holds and (self._ahead or self._wanted > 0)))
                     if self._stop.is_set():
@@ -597,11 +603,11 @@ class DevicePrefetchIterator:
                     with region("data.place"), bound_rules(self._rules):
                         placed = shard_batch(mesh, batch, self._reads)
                 finally:
-                    with self._ready:
+                    with interrupts_held(), self._ready:
                         self._placing_now = False
                         self._notify()
                 batch = None
-                with region("data.enqueue"), self._ready:
+                with region("data.enqueue"), interrupts_held(), self._ready:
                     self._ready.wait_for(lambda: self._stop.is_set() or len(self._queued) < self._depth)
                     if not self._stop.is_set():
                         self._queued.append((placed, last, before))
@@ -622,7 +628,7 @@ class DevicePrefetchIterator:
             except BaseException as error:
                 self._cleanup_error = error
             finally:
-                with self._handover:
+                with interrupts_held(), self._handover:
                     self._iterator = None
                 self._mesh = self._prepare = None
                 # No bound close method or checkpointable alias may retain a
@@ -630,7 +636,7 @@ class DevicePrefetchIterator:
                 iterator = source = mesh = close = None
                 if self._stop.is_set():
                     self._discard()
-                with self._ready:
+                with interrupts_held(), self._ready:
                     self._done.set()
                     self._notify()
 
@@ -647,21 +653,27 @@ class DevicePrefetchIterator:
         batch the stream read ahead of the pass). The block must not read this iterator, whose next
         batch may wait on the placement it holds, but through `read_held`; closing it stops the worker
         as ever."""
-        with self._ready:
-            self._holds += 1
-            self._waited(lambda: not self._placing_now)
+        # Its count given back by a cleanup armed before it is taken, as the wait for a placement under way
+        # lets interrupts in (`_waited`); taken within a fit's hold (`runtime.signal_wake`), which holds its
+        # exit's beginning too.
+        held = False
         try:
+            with interrupts_held(), self._ready:
+                self._holds += 1
+                held = True
+                self._waited(lambda: not self._placing_now)
             yield
         finally:
-            with self._ready:
-                self._holds -= 1
-                self._notify()
+            if held:
+                with interrupts_held(), self._ready:
+                    self._holds -= 1
+                    self._notify()
 
     def ahead(self) -> None:
         """Place batches ahead of the reads from here on, `depth` of them, where the iterator was made placing
         each read's alone (`ahead=False`): a run's step admitted on the devices as its reads left them, its
         plan charging the batches ahead of it as not yet placed (a fit's, `Trainer.fit`)."""
-        with self._ready:
+        with interrupts_held(), self._ready:
             self._ahead = True
             self._notify()
 
@@ -670,19 +682,22 @@ class DevicePrefetchIterator:
         let go for the read, whose batch may wait on a placement, and taken again after it, once a
         placement it let through finishes. A rollout that draws further batches reads them so
         (`dew.training.rollout.rolled_out`)."""
-        with self._ready:
-            self._holds -= 1
-            self._notify()
-        try:
-            return next(self)
-        finally:
+        # Let go and taken back held whole, the read alone let in (`interrupts_let`): one landing past the
+        # count's change, before its restoration was armed or as the restoration began, left it changed.
+        with interrupts_held():
             with self._ready:
-                self._holds += 1
-                self._waited(lambda: not self._placing_now)
+                self._holds -= 1
+                self._notify()
+            try:
+                return interrupts_let(lambda: next(self))
+            finally:
+                with self._ready:
+                    self._holds += 1
+                    self._waited(lambda: not self._placing_now)
 
     def _discard(self) -> None:
         """Drop every batch already queued, without waiting for more."""
-        with self._ready:
+        with interrupts_held(), self._ready:
             self._queued.clear()
             self._notify()
 
@@ -745,7 +760,7 @@ class DevicePrefetchIterator:
         places this batch and reads on, after which the peeked batch's buffers are the reader's
         again."""
         self.begin()
-        with self._ready:
+        with interrupts_held(), self._ready:
             self._waited(lambda: self._first is not None or bool(self._placing) or bool(self._queued)
                          or self._done.is_set() or self._stop.is_set())
             if self._first is not None:
@@ -758,14 +773,14 @@ class DevicePrefetchIterator:
     def __next__(self):
         if self._stop.is_set():
             raise StopIteration
-        with self._ready:
+        with interrupts_held(), self._ready:
             self.full_reads = self.full_reads + 1 if len(self._queued) == self._depth else 0
             self._placing = True
             # A read finding no batch placed asks the worker for one, where it places none ahead.
             self._wanted += not self._ahead and not self._queued
             self._notify()
         self.begin()
-        with self._ready:
+        with interrupts_held(), self._ready:
             self._waited(lambda: bool(self._queued) or self._done.is_set() or self._stop.is_set())
             if self._stop.is_set():
                 raise StopIteration
@@ -792,7 +807,7 @@ class DevicePrefetchIterator:
             return None
         if self._primed is None:
             start = source_place(iterator)
-            with self._ready:
+            with interrupts_held(), self._ready:
                 self._started = start
                 self._begun.set()
                 self._notify()
@@ -803,7 +818,7 @@ class DevicePrefetchIterator:
         the worker once restored and admitted (a primed batch's `started` where it was read), waited for
         here, the worker begun; for one stopped before it read, the position it was handed."""
         self.begin()
-        with self._ready:
+        with interrupts_held(), self._ready:
             self._waited(lambda: self._begun.is_set() or self._done.is_set() or self._stop.is_set())
             if self._begun.is_set():
                 return self._started
@@ -812,25 +827,19 @@ class DevicePrefetchIterator:
 
     def _waited(self, ready: Callable[[], bool]) -> None:
         """Wait, holding `_ready`, until `ready()` holds: a consumer's wait on the worker. On the main
-        thread under a fit's `SignalWake` it waits there, so a signal ends the wait and its handler runs
-        (rows 5215, 5229); elsewhere on the condition."""
-        # Read when waited on: dew.training, which owns the process's signals, imports this module.
-        from dew.training.runtime import installed
-
-        wake = installed()
-        if wake is None or threading.current_thread() is not threading.main_thread():
-            self._ready.wait_for(ready)
-        else:
-            wake.wait(self._ready, ready)
+        thread on a `SignalWake`, a fit's or its own for the wait, so a signal ends the wait and its handler
+        runs (rows 5215, 5229), the condition given back and taken again held and the poll alone let in:
+        Python's own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt
+        there left the caller's block without it. A worker's thread, which runs no signal's handler, waits on
+        the condition (`condition_waited`). Every block taking `_ready`, `_start_lock` or `_handover` takes it
+        with interrupts held (`interrupts_held`): one landing past a lock's taking, before its block armed its
+        release, left it taken, and a fit's cleanup, which begins the prefetch again to close it (`begin`),
+        waited on it for ever (Python 3.14)."""
+        condition_waited(self._ready, ready)
 
     def _notify(self) -> None:
-        """Wake every wait on the worker, holding `_ready` (`_waited`): the condition's and a main thread's
-        `SignalWake`."""
-        from dew.training.runtime import installed
-
-        self._ready.notify_all()
-        if (wake := installed()) is not None:
-            wake.notify()
+        """Wake every wait on the worker, holding `_ready` (`_waited`)."""
+        condition_told(self._ready)
 
     def _raise_ended(self) -> None:
         """Raise the worker's error, now it has ended with every batch it published read, if it had

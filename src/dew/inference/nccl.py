@@ -35,9 +35,9 @@ from __future__ import annotations
 import base64
 import contextvars
 import ctypes
+import functools
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
@@ -47,15 +47,16 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Sharding, make_single_device_sharding
 
-from dew._coordination import agreed, byte_groups
+from dew._coordination import Produced, byte_groups, producing, together
 from dew._devices import primary_context
+from dew._interrupts import interrupts_held
 from dew._records import JSON
 from dew.batch import Variables
 from dew.collective import reading_home
 from dew.interop.safetensors_io import tensor_specs
 from dew.nn.inputs import mesh_of
 
-from .rollouts import _on_every, _post, _published, _vllm_publication
+from .rollouts import _on_every, _own_part, _post, _published, _vllm_publication
 
 if TYPE_CHECKING:
     import httpx
@@ -114,9 +115,11 @@ class Collectives(Protocol):
 
     def broadcast(self, comm: ctypes.c_void_p, pointer: int, count: int, dtype: str) -> None: ...
 
-    def ready(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Future[httpx.Response]]) -> None: ...
+    def ready(self, comms: Sequence[ctypes.c_void_p],
+              peers: Sequence[Produced[httpx.Response]]) -> None: ...
 
-    def settled(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Future[httpx.Response]]) -> None: ...
+    def settled(self, comms: Sequence[ctypes.c_void_p],
+                peers: Sequence[Produced[httpx.Response]]) -> None: ...
 
     def abort(self, comm: ctypes.c_void_p) -> None: ...
 
@@ -187,21 +190,21 @@ class _Library:
         self.current()
         self._issued(self.nccl.ncclBroadcast(pointer, pointer, count, _DTYPES[dtype], 0, comm, None))
 
-    def ready(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Future[httpx.Response]]) -> None:
+    def ready(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Produced[httpx.Response]]) -> None:
         """Wait until none of `comms` is still issuing a call, as `settled` waits, leaving its
         collectives running on the stream. A nonblocking communicator takes no call while its last
         is in progress (NCCL's `ncclCommEnsureReady` refuses it), so each collective waits here
         before the next goes to the same communicator."""
         self._waited(comms, peers, stream=False)
 
-    def settled(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Future[httpx.Response]]) -> None:
+    def settled(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Produced[httpx.Response]]) -> None:
         """Wait until every one of `comms` has finished its calls and the default stream its
         collectives (not the trainer's own streams), polling NCCL between waits on `peers`, the
         replicas' HTTP calls that run meanwhile. A call that fails raises; the caller aborts the
         comms."""
         self._waited(comms, peers, stream=True)
 
-    def _waited(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Future[httpx.Response]], *,
+    def _waited(self, comms: Sequence[ctypes.c_void_p], peers: Sequence[Produced[httpx.Response]], *,
                 stream: bool) -> None:
         """Poll `comms`, and with `stream` the default stream, until no call is in progress, watching
         `peers` between polls (`settled`)."""
@@ -219,10 +222,11 @@ class _Library:
                 self._driver(running)
             if not issuing and running == 0:
                 return
-            answered, _ = wait(peers, timeout=0.001, return_when=FIRST_EXCEPTION)
-            failure = next((peer.exception() for peer in answered if peer.exception() is not None), None)
+            failure = next((held for peer in peers if peer.done() and (held := peer.exception())), None)
             if failure is not None:
                 raise RuntimeError("a replica's HTTP call failed while its NCCL group waited") from failure
+            if (calling := next((peer for peer in peers if not peer.done()), None)) is not None:
+                calling.ended(0.001)
 
     def abort(self, comm: ctypes.c_void_p) -> None:
         """Free `comm` without waiting for its peers or its operations."""
@@ -275,7 +279,8 @@ class NCCLPush:
 
     Floating-point leaves are cast to `dtype` before the push, and `timeout`
     bounds each HTTP call in seconds. Groups open on the first push and stay
-    open until `close`. Every process of a pool calls the push.
+    open until `close`. Every process of a pool calls the push, and an
+    interrupt one takes ends it on every one of them or on none.
 
     `timings` holds the seconds each phase of the last push took: `export`
     (the publication's specs and chunks, before any tensor is read, on every
@@ -302,36 +307,49 @@ class NCCLPush:
 
     def __call__(self, variables: Variables, version: int) -> None:
         began = time.perf_counter()
-        mesh = mesh_of(variables)
-        # Process 0 holds the gathered policy, so it sends, from its first device of the mesh.
-        sender = jax.local_devices()[0] if mesh is None else next(
-            device for device in mesh.devices.flat if device.process_index == 0)
         # Each chunk's tensors read home by the pool together (`reading_home`), in the same order on every
         # process, as process 0 sends them; the others read along and send none. A tree a release reads
         # whole as it exports (a decision release's readout) reads there too.
         sending = jax.process_index() == 0
-        with reading_home("weight push", writes=sending):
-            # Every tree the source exports, a decision release's readout beside the trained backbone, a
-            # table read as it is sent (`Pretrained.export`): its names, dtypes and shapes before any
-            # tensor.
-            exported = _published(self.source, variables, jnp.dtype(self.dtype)).export()
-            names = sorted(exported)
-            specs = tensor_specs(exported)
-            # Named before any replica pauses for the update, which a dtype the collectives cannot carry
-            # would leave paused.
-            uncarried = sorted({str(specs[name].dtype) for name in names} - _DTYPES.keys())
-            if uncarried:
-                raise ValueError(f"an NCCL push carries {sorted(_DTYPES)}; the publication exports "
-                                 f"{uncarried}")
-            chunks = [[names[index] for index in group] for group in byte_groups(
-                [specs[name] for name in names], self.chunk,
-                nbytes=lambda spec: int(np.prod(spec.shape)) * np.dtype(spec.dtype).itemsize)] or [[]]
-            self.timings["export"] = time.perf_counter() - began
-            agreed("weight push", lambda: self._push(
-                exported, specs, chunks, make_single_device_sharding(sender), sender.local_hardware_id,
-                version) if sending else _read_along(exported, chunks))
+
+        def pushed() -> None:
+            # All of it one part the pool agrees, interrupts let in as it runs: what one process fails at or
+            # is stopped by, before the first tensor or past the last, ends the push on every one there.
+            with reading_home("weight push", writes=sending):
+                _own_part("weight push", lambda: self._part(variables, version, began, sending=sending))
+
+        together("weight push", pushed)
         self.timings["total"] = time.perf_counter() - began
 
+    def _part(self, variables: Variables, version: int, began: float, *, sending: bool) -> None:
+        """This process's part of the push begun at `began`: `sending` the tensors, or reading them along."""
+        mesh = mesh_of(variables)
+        # Process 0 holds the gathered policy, so it sends, from its first device of the mesh.
+        sender = jax.local_devices()[0] if mesh is None else next(
+            device for device in mesh.devices.flat if device.process_index == 0)
+        # Every tree the source exports, a decision release's readout beside the trained backbone, a
+        # table read as it is sent (`Pretrained.export`): its names, dtypes and shapes before any
+        # tensor.
+        exported = _published(self.source, variables, jnp.dtype(self.dtype)).export()
+        names = sorted(exported)
+        specs = tensor_specs(exported)
+        # Named before any replica pauses for the update, which a dtype the collectives cannot carry
+        # would leave paused.
+        uncarried = sorted({str(specs[name].dtype) for name in names} - _DTYPES.keys())
+        if uncarried:
+            raise ValueError(f"an NCCL push carries {sorted(_DTYPES)}; the publication exports "
+                             f"{uncarried}")
+        chunks = [[names[index] for index in group] for group in byte_groups(
+            [specs[name] for name in names], self.chunk,
+            nbytes=lambda spec: int(np.prod(spec.shape)) * np.dtype(spec.dtype).itemsize)] or [[]]
+        self.timings["export"] = time.perf_counter() - began
+        if sending:
+            self._push(exported, specs, chunks, make_single_device_sharding(sender), sender.local_hardware_id,
+                       version)
+        else:
+            _read_along(exported, chunks)
+
+    @interrupts_held()
     def close(self) -> None:
         """Abort the NCCL groups this side opened. A later push opens them again.
 
@@ -387,16 +405,19 @@ class NCCLPush:
                 "shapes": [[int(size) for size in specs[name].shape] for name in names],
             }
         }
-        with ThreadPoolExecutor(max_workers=len(self.engines), thread_name_prefix="dew-weight-push") as pool:
-            receives = [(root, pool.submit(_post, root, "/update_weights", listing, self.timeout))
-                        for root in self.engines]
+        receives: dict[str, Produced[httpx.Response]] = {}
+        with producing(len(self.engines), "dew-weight-push") as begin:
+            # The groups aborted as anything ends it, before the receives begun are waited for: a replica's
+            # ends with its broadcast, or its group's abort.
             try:
-                self._broadcast(library, target, exported, chunks, first,
-                                [receive for _, receive in receives])
+                for root in self.engines:
+                    receives[root] = begin(functools.partial(_post, root, "/update_weights", listing,
+                                                             self.timeout))
+                self._broadcast(library, target, exported, chunks, first, [*receives.values()])
             except BaseException:
                 self.close()
                 raise
-        failures = {root: failure for root, receive in receives
+        failures = {root: failure for root, receive in receives.items()
                     if (failure := receive.exception()) is not None}
         if failures:
             self.close()
@@ -416,10 +437,14 @@ class NCCLPush:
             uid = library.unique_id()
             body: JSON = {"init_info": {"nccl_unique_id_b64": base64.b64encode(bytes(uid.internal)).decode(),
                                         "rank_offset": 1, "world_size": 1 + workers, "packed": False}}
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dew-weight-join") as pool:
-                joining = pool.submit(_post, root, "/init_weight_transfer_engine", body, self.timeout)
-                comm = library.open(uid, 0, 1 + workers)
+            with producing(1, "dew-weight-join") as begin:
                 try:
+                    # Aborted as anything ends it from here, before the replica's own join is waited for,
+                    # which nothing else would end.
+                    with interrupts_held():
+                        comm = self._groups[root] = library.open(uid, 0, 1 + workers)
+                    joining = begin(functools.partial(_post, root, "/init_weight_transfer_engine", body,
+                                                      self.timeout))
                     library.settled([comm], [joining])
                     # The workers' communicator all-reduces one float32 as it opens.
                     warm = jax.device_put(np.zeros(1, np.float32), target).block_until_ready()
@@ -428,15 +453,16 @@ class NCCLPush:
                     if (failure := joining.exception()) is not None:
                         raise RuntimeError(f"{root} did not open the weight-transfer group") from failure
                 except BaseException:
-                    library.abort(comm)
+                    with interrupts_held():
+                        if (opened := self._groups.pop(root, None)) is not None:
+                            library.abort(opened)
                     raise
-            self._groups[root] = comm
         return library
 
     def _broadcast(
         self, library: Collectives, target: Sharding, exported: Mapping[str, np.ndarray],
         chunks: Sequence[Sequence[str]], first: list[list[jax.Array]],
-        receives: Sequence[Future[httpx.Response]],
+        receives: Sequence[Produced[httpx.Response]],
     ) -> None:
         """Broadcast the `exported` tensors `chunks` name, in order, to every group, the first chunk's
         placed taken from `first` (which it empties, so the chunk is released once it has sent), a chunk
@@ -454,12 +480,15 @@ class NCCLPush:
         def placed_chunk(chunk: Sequence[str]) -> list[jax.Array]:
             return jax.device_put([exported[name] for name in chunk], target)
 
+        def ahead(chunk: Sequence[str]) -> Callable[[], list[jax.Array]]:
+            context = contextvars.copy_context()
+            return lambda: context.run(placed_chunk, chunk)
+
         groups = list(self._groups.values())
         placed = first.pop()
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dew-weight-read") as reader:
+        with producing(1, "dew-weight-read") as begin:
             for index in range(len(chunks)):
-                following = (reader.submit(contextvars.copy_context().run, placed_chunk, chunks[index + 1])
-                             if index + 1 < len(chunks) else None)
+                following = begin(ahead(chunks[index + 1])) if index + 1 < len(chunks) else None
                 for buffer in jax.block_until_ready(placed):
                     for comm in groups:
                         library.broadcast(comm, buffer.unsafe_buffer_pointer(), buffer.size,

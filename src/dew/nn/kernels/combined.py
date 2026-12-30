@@ -15,7 +15,6 @@ matrix being that row (`pulled`: the input gradient's product against the operan
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -27,20 +26,29 @@ from dew.nn.kernels.routed import gather_sum, routed_kernel
 from dew.nn.precision import at_least_fp32, widened_reduction
 
 
-class Combined(NamedTuple):
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=("order", "table", "weights", "scales", "initial"),
+    meta_fields=("wide",),
+)
+@dataclasses.dataclass(frozen=True)
+class Combined:
     """A product's rows weighed and summed into their tokens (the module's docstring): `order`, int32
     `[slots]`, the sorted routes, the product's rows in that order; `table`, int32 `[tokens, top_k]`, each
     token's slots (`order`'s inverse); `weights` `[tokens, top_k]`, each route's weight; `scales` `[slots]`,
     each slot's weight in the product's row order (`weights` at `order`, held from their derivative: the
     routes' weights take theirs through `weights` alone); `initial`, `[tokens, width]` where given, each
     token's sum's first term (a mixture's shared experts' output, its routes' added to it in the one wide
-    sum before its rounding), its cotangent the tokens' own. A call of no epilogue and no stacked layer."""
+    sum before its rounding), its cotangent the tokens' own; `wide`, when True, keeps the combined token
+    accumulator in at least fp32 so linear terms (an adapter's down update) share one final round to the
+    compute dtype. A call of no epilogue and no stacked layer."""
 
     order: jax.Array
     table: jax.Array
     weights: jax.Array
     scales: jax.Array
     initial: jax.Array | None = None
+    wide: bool = False
 
     @property
     def rows(self) -> Gather:
@@ -52,32 +60,37 @@ class Combined(NamedTuple):
 def summed(out, combined: Combined | None):
     """The product's rows `out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`),
     after its `initial` where given: at least fp32 and the weights' and the initial's width, rounded once to
-    the rows' dtype, on the routed sums' launch where its selector takes it; `out` as it is for no
-    `combined`."""
+    the rows' dtype (or kept in at least fp32 when `combined.wide`), on the routed sums' launch where its
+    selector takes it; `out` as it is for no `combined`."""
     if combined is None:
         return out
     table, weights, initial = combined.table, combined.weights, combined.initial
-    if routed_kernel(out, table, weights, initial=initial) == 'rime':
-        return gather_sum(out, table, weights, initial=initial)
-    return weighted(out, table, weights, initial)
+    out_dtype = at_least_fp32(out.dtype) if combined.wide else None
+    if routed_kernel(out, table, weights, initial=initial, output=out_dtype) == 'rime':
+        return gather_sum(out, table, weights, initial=initial, dtype=out_dtype)
+    return weighted(out, table, weights, initial, out_dtype=out_dtype)
 
 
-def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array, initial: jax.Array | None = None
-             ) -> jax.Array:
+def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array, initial: jax.Array | None = None,
+             *, out_dtype=None) -> jax.Array:
     """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed and summed after its `initial`
     where given (`weighted_slots`): a combine's meaning, as XLA sums it."""
-    return weighted_slots(rows[table.ravel()].reshape(*table.shape, rows.shape[-1]), weights, initial)
+    return weighted_slots(rows[table.ravel()].reshape(*table.shape, rows.shape[-1]), weights, initial,
+                          out_dtype=out_dtype)
 
 
-def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | None = None) -> jax.Array:
+def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | None = None,
+                   *, out_dtype=None) -> jax.Array:
     """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
     slots, its `initial` `[..., width]` where given a term of the same sum, in at least fp32 (the weights' and
-    the initial's dtype where wider), rounded once to the slots' dtype: an expert dispatch's combine, a
-    device's own slots' (`weighted`) and an exchange's landed back (`moe._dispatched`). The initial joins the
-    reduction's output, where XLA forms it: joined to the terms before it, it had them all written out."""
+    the initial's dtype where wider), rounded once to `out_dtype` (the slots' dtype when None): an expert
+    dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed back (`moe._dispatched`).
+    The initial joins the reduction's output, where XLA forms it: joined to the terms before it, it had them
+    all written out."""
     wide = at_least_fp32(slots.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
     summed = jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2)
-    return (summed if initial is None else initial.astype(wide) + summed).astype(slots.dtype)
+    return (summed if initial is None else initial.astype(wide) + summed).astype(
+        slots.dtype if out_dtype is None else out_dtype)
 
 
 def scaled(rows: jax.Array, scales: jax.Array, dtype=None) -> jax.Array:
@@ -191,15 +204,19 @@ def through(launch: Callable) -> Callable:
     return combined
 
 
-def read(cotangent, saved, scatter, *, epilogue, first, named) -> tuple:
+def read(cotangent, saved, scatter, *, epilogue, first, named, out_dtype=None) -> tuple:
     """A scattered product's cotangent, named outputs and the table its gradients' launches read it
     through: read where its rows landed (row 1376), or gathered here for an epilogue's derivative, which
     reads it row by row, or a stack's layer's input gradient, whose launch reads no slots, no table then; a
     combined product's tokens' cotangent read through each slot's token (`Combined.rows`), of a call of no
-    epilogue and no stacked layer, whose reverse weighs the slots' rows (`pulled`, `scaled_operand`)."""
+    epilogue and no stacked layer, whose reverse weighs the slots' rows (`pulled`, `scaled_operand`). When
+    `scatter.wide` deferred the single final round to `out_dtype`, restores the `out_dtype` cotangent so
+    backward GEMMs stay in the compute dtype."""
     from dew.nn.kernels._gemm import hooks, quantized
 
     if isinstance(scatter, Combined):
+        if scatter.wide and out_dtype is not None and cotangent is not None:
+            cotangent = cotangent.astype(out_dtype)
         return cotangent, saved, scatter.rows
     if scatter is None:
         return cotangent, saved, None

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
+import orbax.checkpoint as ocp
 
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints._state_trees import (
@@ -20,13 +21,41 @@ from dew.checkpoints._state_trees import (
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 
 if TYPE_CHECKING:
+    from dew._coordination import Admitted
     from dew.checkpoints import Checkpoints
     from dew.distributed.host import HostPlacement
     from dew.interop.weights import Storage
 
 
+def host_devices() -> list:
+    """This process's first CPU device, which a read onto the host restores onto (`Checkpoints.variables`'
+    `on_host`); refused where the process opened no CPU backend."""
+    try:
+        return jax.local_devices(backend="cpu")[:1]
+    except RuntimeError as error:
+        raise ValueError("a read onto the host restores onto this process's CPU device, and it opened none; "
+                         "launch with JAX_PLATFORMS=cuda,cpu (or your accelerator,cpu) before JAX "
+                         "initializes, or load onto the accelerator") from error
+
+
+def host_read(*, from_local: bool) -> ocp.ArrayRestoreArgs:
+    """How a leaf that no template places is read. It is typed as a host array, so Orbax reads no sharding
+    file and warns about none. A local checkpoint knows device arrays only, so its leaves land on one of this
+    process's devices and come home from there."""
+    if from_local:
+        return ocp.ArrayRestoreArgs(sharding=jax.sharding.make_single_device_sharding(jax.local_devices()[0]))
+    return ocp.ArrayRestoreArgs(restore_type=np.ndarray)
+
+
+def host_fields(fields, *, local: bool) -> tuple[dict, dict]:
+    """Read a saved cursor or split at its stored shape, independent of the resume template."""
+    template = stored_shapes(fields)
+    host = host_read(from_local=local)
+    return template, jax.tree.map(lambda _: host, template)
+
+
 def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, Variables],
-                   unread: tuple[tuple[str, ...], ...], *,
+                   unread: tuple[tuple[str, ...], ...], admitted: Admitted, *,
                    param_dtype: jax.typing.DTypeLike | Storage | None,
                    parameter_roots: tuple[tuple[str, ...], ...]) -> Variables:
     """The variables `template` names at persistent `step` (`variables`' `on_host`, `template` its stored
@@ -54,12 +83,12 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     # Each host table read as the step holds it, digested and handed back at its own rows (row 19475).
     tables = HeldRows.recorded((snapshot.custom_metadata or {}).get('held'))
     with NO_TABLES.reading(tables):
-        restored = (checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
+        restored = (checkpoints._host_restored(step, snapshot, metadata, admitted, local=False, asked=asked)
                     if jax.tree.leaves(asked) else {})
         # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
         asked_trees = {name: restored.get(name, {}) for name in template}
         restored = tables.trimmed(checkpoints._with_frozen(
-            asked_trees, snapshot.custom_metadata or {}, held, on_host=True))
+            asked_trees, snapshot.custom_metadata or {}, held, admitted, on_host=True))
     cast = set() if storage is None else parameter_paths(template["variables"], parameter_roots)
     restored = jax.tree_util.tree_map_with_path(
         lambda path, leaf: leaf.astype(jax.dtypes.canonicalize_dtype(

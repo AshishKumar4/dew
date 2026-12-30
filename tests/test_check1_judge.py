@@ -210,6 +210,40 @@ def test_a_range_the_pool_reads_past_is_held_to_every_hard_rule(tmp_path, monkey
         assert {found_rule for _, found_rule, _ in found(failed.value)} == {rule}
 
 
+def test_a_weighed_check_decides_the_leaves_its_unweighted_check_left_undecided():
+    """A weighed site's verdict once its unweighted check is left undecided (`parity.judged_weighed`): its
+    weighed check decides the leaves the unweighted check left undecided, each whole or by its classes
+    (`Weighed.classed`), and leaves a leaf the unweighted check passed as passed, whatever the weighed check
+    leaves of it (a hyper-connection's `fn`, which the unweighted check's terms size and the weighed check,
+    which sizes no row by terms, left undecided over 1,280 seeds); a decided failure of the weighed check
+    fails the site on any leaf."""
+    from dew.parity import Finding, Inconclusive, judged_weighed
+
+    def undecided(label: str, *leaves: str) -> Inconclusive:
+        return Inconclusive([Finding(f"{label}{leaf}", "inconclusive", 0.1, f"{label}{leaf}: undecided")
+                             for leaf in leaves])
+
+    def weighed(*leaves: str):
+        def judged():
+            raise undecided("a site, conditioned", *leaves)
+        return judged
+
+    left = undecided("a site", "['decay']")
+    judged_weighed(left, "a site", "a site, conditioned",
+                   weighed("['fn']['heavy'][32]", "['fn']['light'][36]"))
+    for leaf in ("['decay']", "['decay']['light'][3]"):
+        with pytest.raises(Inconclusive) as still:
+            judged_weighed(left, "a site", "a site, conditioned", weighed("['fn']['heavy'][32]", leaf))
+        assert [finding.leaf for finding in still.value.findings] == [f"a site, conditioned{leaf}"]
+
+    def failed():
+        raise GateFailure([Finding("a site, conditioned['fn']", "pooled", 1.0, "over")])
+
+    with pytest.raises(GateFailure) as over:
+        judged_weighed(left, "a site", "a site, conditioned", failed)
+    assert not isinstance(over.value, Inconclusive)
+
+
 def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path, monkeypatch):
     """A site that defers to its weighed check (`Verdict.defers_to`), its pool clean, whose worst row on a
     range its judge's pool reads past alone (one drawn again) is past its factor with one element ruling it,

@@ -740,24 +740,15 @@ Rime saturates the graph within the limits below, prices the forms and extracts 
 (`dew.telemetry.derivations`, §6.8). Runtime derivations and dev-time proposals
 (`tools.algebra.error.proposed`) use the same engine.
 
-```python
-@dataclass(frozen=True)
-class Saturation:
-    growth: int             # nodes allowed a region, per equation of it
-    depth: int              # iterations allowed, per level of the region's longest chain
+The limits are Rime's own (`rime-algebra`'s `DEFAULT_SATURATION`), which Dew passes no copy of:
 
-    def limits(self, region) -> tuple[int, int]: ...   # (nodes, iterations) for this region
-```
-
-- The limits are derived from the region's size where they are set (`limits`): nodes at `growth` times its
-  equations, iterations at `depth` times its longest chain, each of them at least one (`Saturation` refuses a limit
-  below one where it is built; a region of no
-  equation or no chain keeps `growth` nodes and `depth` iterations). The count
-  (every row of the graph's tables) is checked between iterations: a graph past its nodes, or one
+- The limits are derived from the region's size: nodes at `growth` times its equations, iterations at `depth`
+  times its longest chain (a region of no equation or no chain keeps `growth` nodes and `depth` iterations).
+  The count (every row of the graph's tables) is checked between iterations: a graph past its nodes, or one
   that has run its iterations, stops there, so one iteration may pass the count before it is read.
-- `growth` and `depth` (`SATURATION`: 64 and 4) sit above what the registered sets reach at their fixpoint, and
-  are measured again when a set changes.
-- A scan's two derivations stop at the same limits, as Rime reads `SATURATION`: nodes at `growth` times the
+- `growth` and `depth` (64 and 4) sit above what the registered sets reach at their fixpoint, and are measured
+  again when a set changes.
+- A scan's two derivations stop at the same limits: nodes at `growth` times the
   equations their e-graph holds as registered, iterations at `depth` times their longest chain, the token
   programs' affine form and the chunk's forms each saturating within them. Measured over the shipped scans' declarations (the scan,
   join, recurrence and Kimi Linear tests' derivations, as this sizing landed): the fullest graph and the longest
@@ -916,7 +907,7 @@ class Derived(NamedTuple):           # dew.algebra.forms
     prepare: Callable = ...          # a chunk's values that read no state, for every chunk at once
     replay: Callable | None = None   # the chunk walked token by token: (outputs, state leaving) from (chunk, h)
 
-def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int = FORMS_HELD) -> Derived: ...
+def derive_scan(declaration: Scan) -> Derived: ...
 ```
 
 - A scan derives its update and readout from the operand types of one token, including JAX weak types.

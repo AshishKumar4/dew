@@ -73,8 +73,10 @@ from .joined import joined_dense, joins
 from .kernels import generation, recurrence_algebra
 from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
+from .kernels.row_maps import mesh_anchor
 from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
+from .parameters import stored_param
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general
 from .precision_values import asks_default_precision
 from .scatter import gather_positions, token_placed
@@ -166,45 +168,55 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     """
     x = sums_taken(x)
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
-    rows = _row_split(x)
-    if rows is not None:
-        out = _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows)
-    else:
-        x = reductions_dropped(x)
-        pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
-        case = short_conv.ConvCase(whole=launched_whole(x, kernel, bias, valid, segments),
-                                   shape=x.shape, dtype=jnp.dtype(x.dtype),
-                                   out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
-                                   parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
-                                   activation=activation, valid=valid is not None,
-                                   documents=segments is not None)
-        if select(short_conv.CONV, case).kernel == 'rime':
-            out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int32),
-                                  None if segments is None else jnp.asarray(segments, jnp.int32),
-                                  pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
-            out = out[0] if parts is None else out
+    # Resolve and enter one operand mesh around both planning and mapping so committed Explicit
+    # operands work identically without an ambient `jax.set_mesh` (avoiding unwrapped `manual_map` recursion).
+    with typed_mesh(mesh_anchor(x, kernel, bias, valid, segments)):
+        rows = _row_split(x, valid, segments)
+        if rows is not None:
+            out = _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows)
         else:
-            out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
-                                        parts=parts, dtype=dtype)
+            x = reductions_dropped(x)
+            pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
+            case = short_conv.ConvCase(whole=launched_whole(x, kernel, bias, valid, segments),
+                                       shape=x.shape, dtype=jnp.dtype(x.dtype),
+                                       out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
+                                       parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
+                                       activation=activation, valid=valid is not None,
+                                       documents=segments is not None)
+            if select(short_conv.CONV, case).kernel == 'rime':
+                out = short_conv.conv(
+                    x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int32),
+                    None if segments is None else jnp.asarray(segments, jnp.int32),
+                    pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
+                out = out[0] if parts is None else out
+            else:
+                out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
+                                            parts=parts, dtype=dtype)
     # The conv's output, which a remat policy may keep (`dew.nn.residuals.RESIDUALS`).
     return jax.tree.map(lambda piece: checkpoint_name(piece, Residual.CONV), out)
 
 
-def _row_split(x) -> MeshAxes | None:
-    """The mesh axes that split the rows of a conv's `[B, S, D]` operand when no non-row axis splits it
-    and no unreduced partial sum enters the nonlinear conv, combining Explicit types with Auto layout on
-    mixed meshes (rows 18819, 18980)."""
-    automatic = set(split_axes(x))
+def _row_split(x, valid=None, segments=None) -> MeshAxes | None:
+    """The mesh axes that split the rows of a conv's `[B, S, D]` operand (inheriting compatible Explicit
+    batch splits from tokenwise `valid`/`segments` peers via `row_maps.shard_spec`) when `x` itself has no
+    non-row split (preserving sequence halo) and no unreduced partial sum enters the nonlinear conv."""
+    from dew.nn.kernels.row_maps import shard_spec
+
+    automatic = set(split_axes(x, valid, segments))
     if not automatic:
         return None
     placed = explicit_placement(jax.typeof(x))
     if placed is not None and placed.spec.unreduced:
         return None
-    residual = spec_partitions(placed_on_mesh(x, RESIDUAL), x.ndim)
-    hidden = spec_partitions(placed_on_mesh(x, MLP_HIDDEN), x.ndim)
-    if any(entry is not None for spec in (residual, hidden) for entry in spec[1:]):
+    x_res = spec_partitions(placed_on_mesh(x, RESIDUAL), x.ndim)
+    x_hid = spec_partitions(placed_on_mesh(x, MLP_HIDDEN), x.ndim)
+    if any(entry is not None for spec in (x_res, x_hid) for entry in spec[1:]):
         return None
-    rows = residual[0]
+    peers = tuple((op, 0) for op in (valid, segments) if op is not None)
+    spec = shard_spec(RESIDUAL, x, valid, segments, peers=peers)
+    if spec is None:
+        return None
+    rows = spec_partitions(spec, x.ndim)[0]
     return rows if rows is not None and set(mesh_axes(rows)) <= automatic else None
 
 
@@ -2266,9 +2278,9 @@ class DepthwiseConv1d(nn.Module):
     def __call__(self) -> tuple[jax.Array, jax.Array | None]:
         if self.kernel < 1:
             raise ValueError(f"a causal conv takes at least one tap, got {self.kernel}")
-        weight = self.param('weight', normal_kernel(self.init_std, nn.initializers.lecun_normal())[
+        weight = stored_param(self, 'weight', normal_kernel(self.init_std, nn.initializers.lecun_normal())[
             'kernel_init'], (self.features, 1, self.kernel))
-        bias = (self.param('bias', nn.initializers.zeros, (self.features,), jnp.float32)
+        bias = (stored_param(self, 'bias', nn.initializers.zeros, (self.features,), jnp.float32)
                 if self.use_bias else None)
         return weight, bias
 

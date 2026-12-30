@@ -175,14 +175,14 @@ class SimpleDiT(_DiTStackOptions):
         return x
 
     @nn.nowrap
-    def refined_flops(self, lengths, *, token_time: bool = False) -> float:
+    def refined_flops(self, lengths, *, own_time: bool = False) -> float:
         """One `refined` query over `lengths` patch tokens: its loop's block's blocks' work and their reads'
-        (`decoder_counts.read_flops`, its time a token's own where `token_time`), the noise time's
+        (`decoder_counts.read_flops`, its time a row's or a token's own where `own_time`), the noise time's
         conditioning none of it."""
         assert self.loop is not None
         first, end = self.loop.span(self.num_layers)
         return (sum(counted_flops(block, np.asarray(lengths)) for block in self.counted_blocks()[first:end])
-                + read_flops(self, lengths, 1, token_time=token_time))
+                + read_flops(self, lengths, 1, own_time=own_time))
 
     def refined(self, anchor, offsets, tau, *, temb, textcontext=None, duration=None, train: bool = False,
                 segments=None):

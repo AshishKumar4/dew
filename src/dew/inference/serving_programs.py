@@ -12,11 +12,9 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import itertools
 import logging
 import statistics
 import time
-from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 
@@ -29,12 +27,12 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew._coordination import agreed_values, spanned, within
-from dew._devices import device_memory
+from dew._devices import device_memory, host_memory_bytes
 from dew._pool import host_resources, share_among, sharing_key
 from dew._records import JSON
 from dew.batch import Variables
 from dew.distributed.placement import placed_bytes
-from dew.inference.engine import compiled_behind
+from dew.inference.engine import compiled_behind, stream_behind
 from dew.inference.pages import laid
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_kernel import (
@@ -93,6 +91,7 @@ from dew.inference.serving_room import (
     pages_held,
     placed_after,
     stand_in,
+    steps_room,
 )
 from dew.inference.serving_rows import (
     PagedRows,
@@ -120,11 +119,6 @@ from dew.telemetry.records import traceback_text
 from dew.telemetry.room import stated
 
 _log = logging.getLogger(__name__)
-
-
-_POOLED_SERVERS: defaultdict[tuple[int, ...], Iterator[int]] = defaultdict(itertools.count)
-"""The servers made over several processes, each made on every one, so its number is the same on each: what
-names its stream of agreements (`agreeing_apart`)."""
 
 
 class Programs:
@@ -195,10 +189,14 @@ class Programs:
         agreed: rows move down for one that is there (`Server._compacted`)."""
         self.padding = Padding()
         """Which smaller steps have paid for their compile (`call_ahead`)."""
-        self._stream = f"serving-call-ahead/{next(_POOLED_SERVERS[self.processes])}" if self.pooled else None
+        self._stream = stream_behind("serving-call-ahead", self.processes)
         """The stream its compiles behind the steps agree in, over several processes (`call_ahead`)."""
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
         """Each kind of call the steps have made, its admission as shapes."""
+        self.workspace: int | None = None
+        """The bytes its devices hold for its steps' temporaries beside its weights and state, the least of
+        every process's (`fitted`, `steps_room`), which every step traces under (`context`,
+        `dew._cache.WORKSPACE`); None before `fitted` sizes it, while its states' types alone are traced."""
         with self.context():
             blank = self.blank(AdmittedSize(sizes.share, Piece(1)))
             self.types = admitted_types(model, variables, pad_id, blank, self.rows.placement, progress)
@@ -222,7 +220,7 @@ class Programs:
               placing(None if self.mesh is None else FORWARD),
               contextlib.nullcontext() if self.precision is None
               else generation.run_precision(self.precision),
-              jax.default_prng_impl(self.prng)):
+              jax.default_prng_impl(self.prng), _cache.WORKSPACE(self.workspace)):
             yield
 
     def agreed[T](self, phase: str, operation: Callable[[], T],
@@ -337,7 +335,10 @@ class Programs:
         process's devices have room for as the server opens, `weights` on them (`pages_held`), the rows'
         ledgers held to it (`PagedRows.held_to`); as it is where the caller named the pool's pages. A pool
         sized by its rows alone asked for 77 GB beside an 8B decoder's weights on an 80 GB GPU, at 256 rows
-        of 2,048 slots (row 20303)."""
+        of 2,048 slots (row 20303). Its steps' room (`workspace`) is what its devices hold as stated less
+        `weights`, the drafts' tables and all the state at the pool's pages (`steps_room`), the least of every
+        process's; a mesh its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less
+        what of all those and its copy of the weights lies on them."""
         # The tables the drafts read held first, within one agreement (a process that fails to make them
         # stops every process there), so the room the pool is sized by is what they leave; no round where
         # the policy drafts by none.
@@ -345,28 +346,48 @@ class Programs:
             self.tables = self.agreed("served tables", lambda: self.derived(weights), lambda _: None)[0]
         rows, shapes = self.rows, self.shapes(model, weights)
         rows.check(shapes.decoder)
-        if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
-            return model, shapes
-        placed = jax.tree.map(
-            lambda leaf, lie: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=lie), shapes,
-            state_shardings(self.mesh, shapes, offloaded=model.kv_cache.offloaded))
-        pooled = pooled_in(placed.decoder.cache)
-        pool = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed.decoder.cache)
-                if pooled(path)]
-        # The states its rows' prefixes leave are kept beside the rows' own (row 20331).
-        kept = state_store(placed.decoder, rows.states * self.groups) if rows.stateful else None
-        # What each process may take of its host, among the server's others there.
+        offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
+
+        def placed_of(shapes: Slots) -> Slots:
+            return jax.tree.map(lambda leaf, lie: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=lie),
+                                shapes, state_shardings(self.mesh, shapes, offloaded=offloaded))
+
+        placed = placed_of(shapes)
+        devices = list(self.landing.addressable_devices)
+        # What each process may take of its host, among the server's others there, and what it may hold of it
+        # as stated, which sizes the steps' workspace alike at every start.
         share = share_among(*self.agreed("a server's hosts", sharing_key, dict))
-        _, said = self.agreed("a server's pool", lambda: pages_held(
-            list(self.landing.addressable_devices), rows.count, host=host_resources(share=share)[1],
-            pool=pool, state=(placed, kept)), int)
-        if (count := min(said)) == rows.count:
-            return model, shapes
-        _log.info("a server's pool holds %d pages a group of rows, what its devices have room for, of the %d "
-                  "its rows could come to", count, rows.count)
-        rows.held_to(count)
-        model = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=laid(count) * self.groups))
-        return model, self.shapes(model, weights)
+        host, capacity = host_resources(share=share)[1], host_memory_bytes() // share.processes
+        # The states its rows' prefixes leave are kept beside the rows' own (row 20331).
+        kept = (state_store(placed.decoder, rows.states * self.groups)
+                if isinstance(rows, PagedRows) and rows.stateful else None)
+        if isinstance(rows, PagedRows) and not rows.named and isinstance(model, Layered):
+            pooled = pooled_in(placed.decoder.cache)
+            pool = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed.decoder.cache)
+                    if pooled(path)]
+            _, said = self.agreed("a server's pool", lambda: pages_held(
+                devices, rows.count, host=host, pool=pool, state=(placed, kept)), int)
+            if (count := min(said)) != rows.count:
+                _log.info("a server's pool holds %d pages a group of rows, what its devices have room for, "
+                          "of the %d its rows could come to", count, rows.count)
+                rows.held_to(count)
+                pages = laid(count) * self.groups
+                model = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=pages))
+                shapes = self.shapes(model, weights)
+                placed = placed_of(shapes)
+        # Its steps' room, and a prefill mesh's: what each device holds less all the server keeps on it, its
+        # weights, the drafts' tables, its state with the pool at the pages every process holds among it and a
+        # prefill mesh's copy of the weights, however its meshes share devices.
+        apart = self.apart
+        resident = (weights, self.tables, placed, kept, None if apart is None else apart.variables)
+        _, said = self.agreed("a server's steps' room", lambda: steps_room(
+            devices, capacity=capacity, state=resident), int)
+        self.workspace = min(said)
+        if apart is not None:
+            _, said = self.agreed("a server's prefill room", lambda: steps_room(
+                list(apart.whole.addressable_devices), capacity=capacity, state=resident), int)
+            apart.workspace = min(said)
+        return model, shapes
 
     def made(self, model: nn.Module, shapes: Slots, weights: Variables) -> PoolPrograms:
         """The programs the server's steps run over a state of `shapes`, `model`'s, and `weights`, arrays or

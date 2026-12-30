@@ -216,6 +216,26 @@ def test_a_close_racing_a_start_ends_the_thread_it_closed_and_the_start_serves_o
     assert _on_a_thread(engine.close).result(timeout=60) is None
 
 
+def test_an_interrupt_at_each_point_of_a_scoring_servers_run_leaves_no_request_unsettled():
+    """An interrupt landing at each point of a scoring server's run over three requests, a pass each, leaves
+    each answered or settled with it (row 21033's review: one landing as a pass returned left the requests
+    after it waiting for ever), among them one landing past the first pass alone."""
+    from process_support import an_interrupt_at
+
+    landing, landed, answered = 0, True, set()
+    while landed:
+        server = ScoringServer(Named("a", width=1), weights(1.0))
+        asked = [server.submit(row) for row in "xyz"]
+        with an_interrupt_at(landing, ScoringServer.run, ScoringServer._passed,
+                             from_held=True) as events, contextlib.suppress(KeyboardInterrupt):
+            server.run()
+        landed = events[0] > landing
+        assert all(each.done() for each in asked), landing
+        answered.add(sum(each.exception() is None for each in asked))
+        landing += 1
+    assert answered == {0, 1, 2, 3}, answered
+
+
 def test_a_request_queued_before_its_engines_first_start_is_answered_by_a_close_won_instead():
     """A request submitted to a kind before its engine's first start (`Engine.start`), which a close wins
     instead (`Engine.close`), is answered as the close returns, the close serving what was queued before it;

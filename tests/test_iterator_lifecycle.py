@@ -422,8 +422,9 @@ def test_a_stop_request_racing_the_workers_close_reaches_the_source_it_read():
     """close asks a stoppable source to stop while the worker, the source just drained, closes it
     and lets it go: the request reaches the source close read, and close returns without error.
     The source holds the race open: when close checks it for request_stop, the source lets its
-    worker drain and finish, and waits a moment for it."""
-    events, drain = [], threading.Event()
+    worker drain and finish, and waits a moment for it. The close comes once the worker reads the source: one
+    it stops before then lets the source go unread, and asks nothing of it."""
+    events, reading, drain = [], threading.Event(), threading.Event()
     stream = None
 
     class Draining:
@@ -442,6 +443,7 @@ def test_a_stop_request_racing_the_workers_close_reaches_the_source_it_read():
             return self
 
         def __next__(self):
+            reading.set()
             drain.wait(10)
             raise StopIteration
 
@@ -454,6 +456,7 @@ def test_a_stop_request_racing_the_workers_close_reaches_the_source_it_read():
     stream = DevicePrefetchIterator(Draining(), MeshSpec().build(), depth=1)
     consumer = threading.Thread(target=lambda: next(stream, None))
     consumer.start()
+    assert reading.wait(30)
     stream.close()
     consumer.join(10)
     assert sorted(events) == ["close", "stop"]
@@ -681,6 +684,197 @@ def test_sigint_during_fit_restoration_closes_only_after_restoration_returns(tmp
         assert source.owners[0] != threading.get_ident()
     finally:
         stopped.set()
+
+
+def test_an_interrupt_at_each_point_of_a_prefetchs_begin_leaves_its_close_to_end_it():
+    """An interrupt landing at each point of a prefetch's first read beginning it
+    (`DevicePrefetchIterator.begin`, which starts its worker under its start lock) leaves its close, which a
+    fit's cleanup calls and which begins it again, to end it: no lock the begin took is left taken (Python
+    3.14: one landing past the start lock's taking, before its block armed its release, left it taken, and a
+    fit's cleanup, closing the prefetch on the same thread, waited on it for ever)."""
+    from process_support import an_interrupt_at
+
+    from dew.distributed.batches import DevicePrefetchIterator
+
+    mesh = MeshSpec().build()
+    landing = 0
+    while True:
+        stream = DevicePrefetchIterator(Source(), mesh)
+        with an_interrupt_at(landing, DevicePrefetchIterator.begin) as calls:
+            try:
+                next(stream)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        # Closed off the main thread, so a lock left taken holds that thread alone.
+        closing = threading.Thread(target=stream.close, daemon=True)
+        closing.start()
+        closing.join(60)
+        assert not closing.is_alive(), f"an interrupt at {landing} left the prefetch's start lock taken"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+class Stopping(Source):
+    """A source whose next read waits until it is asked to stop (`request_stop`), then ends."""
+
+    def __init__(self):
+        super().__init__()
+        self.stopped = threading.Event()
+
+    def __next__(self):
+        if self.position:
+            self.stopped.wait(60)
+            raise StopIteration
+        return super().__next__()
+
+    def request_stop(self):
+        self.stopped.set()
+
+
+def test_an_interrupt_at_each_point_of_a_prefetchs_hold_its_held_read_and_its_cancel_leaves_it_whole():
+    """An interrupt landing at each point of a prefetch's placement hold (`held`) and the read within it
+    (`read_held`), and of its cancel (`_cancel`, as it closes), leaves the prefetch whole: its hold's count
+    given back as the block ends, and its source asked to stop by the close that next ends it (the review of
+    row 20864's head: one landing past a count's change, before its restoration was armed, left the
+    prefetch held for ever or its count given back twice; one past the stop's publication, before the
+    source was asked, left a close joining a source never asked, and later closes skipping it)."""
+    from process_support import an_interrupt_at
+
+    from dew.distributed.batches import DevicePrefetchIterator
+    from dew.training import runtime
+
+    mesh = MeshSpec().build()
+    holding = (DevicePrefetchIterator.held.__wrapped__, DevicePrefetchIterator.read_held)
+    landing = 0
+    while True:
+        stream = DevicePrefetchIterator(Source(), mesh)
+        next(stream)
+        with an_interrupt_at(landing, *holding) as calls:
+            try:
+                # Within a fit's hold, as a run's blocks hold its prefetch (`FitRun.held`).
+                with runtime.signal_wake(), stream.held():
+                    stream.read_held()
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        assert stream._holds == 0, f"an interrupt at {landing} left the prefetch held {stream._holds} times"
+        stream.close()
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+    landing = 0
+    while True:
+        source = Stopping()
+        stream = DevicePrefetchIterator(source, mesh)
+        next(stream)
+        with an_interrupt_at(landing, DevicePrefetchIterator._cancel) as calls:
+            try:
+                stream.close(timeout=30)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        stream.close(timeout=30)
+        assert source.stopped.is_set() and source.closed.is_set(), f"an interrupt at {landing}"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_main_threads_wait_on_a_prefetch_leaves_its_condition_whole():
+    """An interrupt landing at each point of the main thread's wait on a prefetch outside a fit
+    (`DevicePrefetchIterator._waited` and the wake it makes and waits on, `SignalWake.wait`) leaves the
+    prefetch's condition whole, its next read and its close taking it as ever (the review of row 20864's
+    head: Python's own `Condition.wait` gives its lock back before it arms taking it again, and an interrupt
+    there left the reader's block without it)."""
+    from process_support import an_interrupt_at
+
+    from dew import _waits
+    from dew.distributed.batches import DevicePrefetchIterator
+
+    mesh = MeshSpec().build()
+    # Python's own condition's wait among them, where a wait on it gives its lock back.
+    waiting = (DevicePrefetchIterator._waited, threading.Condition.wait, _waits.SignalWake.__init__,
+               _waits.SignalWake.wait, _waits.SignalWake.close)
+    class Late(Source):
+        """A source whose reads wait for `release`."""
+
+        def __init__(self, release: threading.Event):
+            super().__init__()
+            self.release = release
+
+        def __next__(self):
+            self.release.wait(60)
+            return super().__next__()
+
+    landing = 0
+    while True:
+        release = threading.Event()
+        stream = DevicePrefetchIterator(Late(release), mesh)
+        threading.Timer(0.5, release.set).start()
+        with an_interrupt_at(landing, *waiting) as calls:
+            try:
+                next(stream)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        assert _waits.installed() is None, f"an interrupt at {landing} left a wake installed"
+        next(stream)
+        stream.close(timeout=30)
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_fits_start_ends_it_or_lets_it_run_and_leaves_the_process_as_it_was(
+        tmp_path):
+    """An interrupt landing at each point of a fresh fit's start (`Trainer._fit`'s own frame and its signal
+    wake's, `runtime.signal_wake`: every block it opens, each lock taken past its call) is held until the fit
+    lets one in, where it waits or between its updates, so the fit ends there, its cleanup whole, or runs
+    whole: the process's SIGINT handler and wakeup fd as they were, no wake left installed, and the
+    trainer's next fit runs on (row 20864: from Python 3.14 one landing past a block's opening, before its
+    exit was armed, left what it opened to no one)."""
+    from process_support import an_interrupt_at
+
+    from dew import _waits
+    from dew.training import Layout, runtime
+
+    def signals() -> tuple:
+        fd = signal.set_wakeup_fd(-1)
+        signal.set_wakeup_fd(fd)
+        return signal.getsignal(signal.SIGINT), fd, _waits.installed()
+
+    before = signals()
+    landing = 0
+    while True:
+        run = trainer(tmp_path / str(landing), advanced=TrainerAdvanced(layout=Layout()))
+        with an_interrupt_at(landing, Trainer._fit, runtime.signal_wake.__wrapped__) as calls:
+            try:
+                run.fit(loader(Source), steps=1)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        assert signals() == before, f"an interrupt at {landing} left {signals()}"
+        assert int(run.fit(loader(Source), steps=2).step) == 2
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
 
 
 def test_a_fit_inside_an_asyncio_loop_leaves_the_loop_its_signals():

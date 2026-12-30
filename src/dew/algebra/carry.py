@@ -50,12 +50,11 @@ class Split(NamedTuple):
 
 
 def split(function: Callable, state, operands: Sequence, carried: Sequence[int], *,
-          saturation: engine.Saturation, ranges: Mapping[int, float] | None = None,
-          state_range: float | None = None) -> Split:
+          ranges: Mapping[int, float] | None = None, state_range: float | None = None) -> Split:
     """`function(state, *operands)`, a tuple of outputs, at `state`'s and `operands`' shapes and dtypes, split
-    by extraction: its outputs at `carried` the carry's, its others emitted, the operands' magnitudes bounded
-    by `ranges` and the state's by `state_range`. Refused (`Refused`) where an equation outside the language
-    reads the state."""
+    by extraction within Rime's saturation limits: its outputs at `carried` the carry's, its others emitted,
+    the operands' magnitudes bounded by `ranges` and the state's by `state_range`. Refused (`Refused`) where
+    an equation outside the language reads the state."""
     with jax.disable_jit():
         closed = jax.make_jaxpr(forms.inlined(function))(state, *operands)
     declared = {1 + index: bound for index, bound in (ranges or {}).items()}
@@ -119,8 +118,6 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
             },
         ],
         literals=literals_contract,
-        growth=saturation.growth,
-        iter_depth=saturation.depth,
         **extract.oracle_inputs(),
     )
     carry_out, emit_out = extracted_multi["extractions"]

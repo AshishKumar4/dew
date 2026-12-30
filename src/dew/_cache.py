@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -43,17 +44,21 @@ from dew._facts import (
     traced_fact,
 )
 from dew._files import is_uri, publisher, write_atomically, written_once
+from dew._interrupts import interrupts_held, interrupts_let
 from dew._records import JSON, scoped
 
 _log = logging.getLogger(__name__)
 
 _HOLDING = threading.Lock()
-"""Held while a held value's cache is read or written (`holding`, `cleared`)."""
+"""Held while a held value's cache is read or written (`holding`, `cleared`), taken with interrupts held
+(`dew._interrupts.interrupts_held`), as each of this module's locks is: a trace lets them in
+(`dew.nn.kernels.options`), and from Python 3.14 one landing past a lock's taking, before its block armed
+its release, left it taken, the next trace waiting on it for ever."""
 
 
 def cleared(cache: collections.OrderedDict) -> None:
     """Forget every value `cache` holds (`holding`'s), under the lock its reads and writes take."""
-    with _HOLDING:
+    with interrupts_held(), _HOLDING:
         cache.clear()
 
 VERSION_FILE = "_version.py"
@@ -280,7 +285,7 @@ def enable_compilation_cache(path: str):
     if not is_uri(path):
         os.makedirs(path, exist_ok=True)
     global _LOCAL_CACHE_LIMIT
-    with _CACHE_SETUP:
+    with interrupts_held(), _CACHE_SETUP:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
         if (root := _environment.read('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
             # Retention is a maintenance operation, never a concurrent reader/writer's eviction.
@@ -384,7 +389,7 @@ def lowering_store(install: Callable[[str | None], None]) -> None:
     directory is named (`keep_lowerings`), which a process may have configured first. The cache itself imports
     no kernels, so its users' code digests stay independent of them."""
     global _LOWERING_STORE
-    with _LOWERING_LOCK:
+    with interrupts_held(), _LOWERING_LOCK:
         _LOWERING_STORE = install
         install(_LOWERING_DIRECTORY)
 
@@ -402,7 +407,7 @@ def keep_lowerings(path: str | None = None) -> None:
         if path is None:
             return
     directory = os.path.join(path, 'pallas')
-    with _LOWERING_LOCK:
+    with interrupts_held(), _LOWERING_LOCK:
         if directory != _LOWERING_DIRECTORY:
             _LOWERING_DIRECTORY = directory
             if _LOWERING_STORE is not None:
@@ -568,6 +573,11 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+ADMITTED_STATES: set[int] = set()
+"""The places of those (`FACT_STATES`) a run's execution admits rather than its model means: a server's
+steps' room (`WORKSPACE`), carried to another thread as any context is (`carried`), never to a rule JAX
+traces later (`captured`), which reads the room its own execution admits."""
+
 
 @traced_fact
 def context_value(label: str):
@@ -609,9 +619,19 @@ def _context(default_value=None, *, priced: bool = True):
     return context
 
 
-def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
-    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
-    return FactContext(_context(default_value, priced=priced))
+def fact_contexts() -> tuple:
+    """Dew's contexts read only through a fact of their value (`FactContext`, `FACT_STATES`): what the key of
+    a trace held with the facts it read leaves out, a restart's among them (`dew.nn.kernels.restarts`)."""
+    return tuple(context for context in _CONTEXTS if STATE_INDEX[context] in FACT_STATES)
+
+
+def _fact_context(default_value=None, *, priced: bool = True, admitted: bool = False) -> FactContext:
+    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`); `admitted`, one
+    a run's execution admits (`ADMITTED_STATES`)."""
+    held = FactContext(_context(default_value, priced=priced))
+    if admitted:
+        ADMITTED_STATES.add(STATE_INDEX[held.context])
+    return held
 
 
 def _registered(context, *, priced: bool, portable: bool = True) -> None:
@@ -1108,10 +1128,14 @@ def captured() -> Carried:
     `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
     facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals, the tables a run's
     entry binds): a trace held around the capture holds where each answers as it did, and is traced again,
-    capturing its own, where one answers otherwise."""
-    for at in FACT_STATES:
+    capturing its own, where one answers otherwise. A context the run's execution admits (`ADMITTED_STATES`:
+    a server's steps' room) is neither read nor carried here: the rule reads what its own execution admits,
+    a decision of which its reader records (`dew.nn.qsa._passes_held`)."""
+    for at in FACT_STATES - ADMITTED_STATES:
         context_value(STATE_LABELS[at])
-    return carried()
+    whole = carried()
+    admitted = {STATE_LABELS[at] for at in ADMITTED_STATES}
+    return Carried(tuple((name, value) for name, value in whole.states if name not in admitted), whole.axes)
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
@@ -1287,7 +1311,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
     made under these answers, at `key` beside them (`answered`): a value read under each of a few answers in
     turn (a span within a tied layer and outside one, a loop's walk and its prelude) is made once for each,
     never again at every turn."""
-    with _HOLDING:
+    with interrupts_held(), _HOLDING:
         found = cache.get(key)
         if found is not None:
             cache.move_to_end(key)
@@ -1297,7 +1321,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
             replay(found[1])
             return found[0]
         key = key, now
-        with _HOLDING:
+        with interrupts_held(), _HOLDING:
             found = cache.get(key)
             if found is not None:
                 cache.move_to_end(key)
@@ -1306,7 +1330,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
             return found[0]
     with recording() as reads:
         value = made()
-    with _HOLDING:
+    with interrupts_held(), _HOLDING:
         cache[key] = (value, reads)
         cache.move_to_end(key)
         if len(cache) > held:
@@ -1358,21 +1382,22 @@ as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing 
 shift."""
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False, init=False)
 class Bound:
     """A table a block binds (`dew.nn.sharding.boxed`), its `table`, compared, hashed, stated and keyed by
     the digest of its items' statement alone, taken once a binding: JAX's caches, a trace's key and a rule's
-    carried context holding it state the digest, never the table. Pickled as its digest beside its table,
-    restored with that digest (`restored`); a lowering worker's launches ship it once a binding the worker
-    holds (`dew.nn.kernels.lowering_workers._Binding`)."""
+    carried context holding it state the digest, never the table. One binding a digest while any holds it
+    (`_BINDINGS`, but where two threads bind one table at once), so the contexts JAX compares at every
+    equation of a trace (each layer's block binding its table again) hold the same binding, told equal by its
+    identity. Pickled as its digest beside its table, restored with that digest (`restored`); a lowering
+    worker's launches ship it once a binding the worker holds (`dew.nn.kernels.lowering_workers._Binding`)."""
 
     digest: str
 
-    def __init__(self, table: Mapping) -> None:
+    def __new__(cls, table: Mapping) -> "Bound":
         held = MappingProxyType(dict(table))
         statement = repr(stated(tuple(sorted(held.items(), key=repr)))).encode()
-        object.__setattr__(self, "digest", hashlib.sha256(statement).hexdigest())
-        object.__setattr__(self, "held", held)
+        return cls._held(hashlib.sha256(statement).hexdigest(), held)
 
     @property
     def table(self) -> Mapping:
@@ -1391,10 +1416,23 @@ class Bound:
     @classmethod
     def restored(cls, digest: str, table: dict) -> "Bound":
         """The binding of `table` whose digest its binder took (`digest`), not taken again."""
-        bound = object.__new__(cls)
-        object.__setattr__(bound, "digest", digest)
-        object.__setattr__(bound, "held", MappingProxyType(table))
+        return cls._held(digest, MappingProxyType(table))
+
+    @classmethod
+    def _held(cls, digest: str, table: Mapping) -> "Bound":
+        """The binding of `digest`, made of `table` where none is held (`_BINDINGS`). Two threads binding one
+        table at once may each make one: equal by their digest as any two bindings are, a comparison of the
+        two JAX's contexts then make by `__eq__`, never a wrong one."""
+        if (bound := _BINDINGS.get(digest)) is None:
+            bound = object.__new__(cls)
+            object.__setattr__(bound, "digest", digest)
+            object.__setattr__(bound, "held", table)
+            _BINDINGS[digest] = bound
         return bound
+
+
+_BINDINGS: weakref.WeakValueDictionary[str, Bound] = weakref.WeakValueDictionary()
+"""Each binding held (`Bound`) by its digest, let go with the last holder."""
 
 
 BOXED = _fact_context(Bound({}))
@@ -1413,6 +1451,17 @@ STAGE_SITES = _context(())
 read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): carried with the tables to a
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
+
+WORKSPACE = _fact_context(None, priced=False, admitted=True)
+"""The bytes one device holds for a program's temporaries as its caller admits it: a server's steps' room,
+what its devices hold as stated beside its weights and state (`dew.inference.serving_room.steps_room`,
+agreed among its processes), the same at every start, since a JAX trace cache keys on it (a user context:
+a value that changes with each start's live spare traced a restarted server's steps again); None
+where a call runs on its own, which sizes its scratch by its device's memory beside its own operands
+(`dew.nn.qsa`'s ranking passes). Read through the decisions its readers make of it
+(`dew.nn.qsa._passes_held`), so a program reading none of it holds under every value; an execution's
+admission (`ADMITTED_STATES`), which no rule JAX traces later carries; registered after `STAGE_SITES` so
+existing labels never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
@@ -1478,9 +1527,10 @@ def persist_compilations() -> None:
 
     # One decision per pool. The decision itself can change the local settings on only some ranks.
     # Keying the round by those settings made just those ranks repeat it on entry to fit.
-    with _CACHE_SETUP:
+    with interrupts_held(), _CACHE_SETUP:
         local = _cache_settings()
         directory, enabled, named = local
+        # The rank's own probe alone lets interrupts in, its outcome the pool's round (`_implicit_refused`).
         refused = _implicit_refused(local if pool_size() == 1 else None)
         if refused is _MIXED:
             # A cache set up before joining may already have enabled JAX's vote, even for a missing key.
@@ -1511,20 +1561,38 @@ def _cache_settings() -> tuple[str, bool, str | None]:
             jax.config.jax_compilation_cache_dir or None)
 
 
+def _settings_said(word: JSON) -> tuple[bool, str | None, str | None]:
+    """A process's cache settings as its word in the pool's round holds them (`_implicit_refused`)."""
+    match word:
+        case [bool(enabled), str() | None as named, str() | None as unwritable]:
+            return enabled, named, unwritable
+    raise ValueError(f"a process's compilation cache settings came as {word!r}")
+
+
 @functools.cache
 def _implicit_refused(local: tuple[str, bool, str | None] | None) -> bool | str:
     """A lone process checks its local settings once. A pool (`local=None`) decides once at
     startup, independently of any check before joining. All ranks participate, including those with an
     explicit directory or caching off. A mixed policy (`_MIXED`) would let only some ranks vote on a read.
     The default directory must be writable by all ranks and shared between them."""
-    from dew._coordination import from_every_process, seen_by_every_process
+    from dew._coordination import agreed_values, seen_by_every_process
 
     # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
     # sets as the backend opens, which a pool's round (`jax.process_count`) would open first.
     alone = local is not None
     directory, enabled, named = local or _cache_settings()
-    own = (enabled, named, None if named or not enabled else _unwritable(directory))
-    statements = [own] if alone else [tuple(each) for each in from_every_process(list(own))]
+
+    def probe() -> tuple[bool, str | None, str | None]:
+        # The rank's own work, interrupts let in: one landing here is the pool's failure of the round
+        # (`agreed_values`), never a rank leaving its peers at the round's barriers.
+        return interrupts_let(lambda: (enabled, named,
+                                       None if named or not enabled else _unwritable(directory)))
+
+    def said(own: tuple[bool, str | None, str | None]) -> JSON:
+        return [own[0], own[1], own[2]]
+
+    statements = [probe()] if alone else [
+        _settings_said(word) for word in agreed_values("compilation cache settings", probe, said)[1]]
     if len({(each[0], each[1] is not None) for each in statements}) > 1:
         if enabled:
             _log.warning("compiling with no persistent cache, so a restart compiles again: the processes' "

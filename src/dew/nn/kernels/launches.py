@@ -6,6 +6,7 @@ import dataclasses
 import functools
 import threading
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 from jax._src import config as jax_config, core as jax_core
@@ -14,6 +15,7 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
 from dew._records import scoped
+from dew.nn import programs
 from dew.nn.kernels import generation, kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
@@ -167,6 +169,52 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
     back with the meshes and the target (`unplaced`'s `within`)."""
     return generation.unplaced(lambda: jax.make_jaxpr(function)(*operands, **keywords),
                                within=(kernel_names.pricing,))
+
+
+class Mixed(NamedTuple):
+    """A computation's price on the GPU a call is chosen for (`mixed_seconds`): its `seconds`, None where it
+    has none; and, where Rime's planner declined its launches, why (`declined`), which the same computation
+    at other shapes may not meet, where an unpriced one's kinds of launch and work go unpriced at every
+    shape."""
+
+    seconds: float | None
+    declined: str | None = None
+
+
+def mixed_seconds(asked, function: Callable, *operands) -> Mixed:
+    """`function`'s seconds at `operands` on the GPU a call is chosen for, as its routes trace it: its Rime
+    launches as Rime's planner quotes them (`composites.quote`, `asked` its key), the XLA work around them as
+    Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); none where no GPU is targeted,
+    Rime's planner states no price for a launch (it prices its GEMMs' alone) or declines one, or XLA's work
+    is unpriced. What a caller weighing ways to run one computation (a ranking's pass widths, `dew.nn.qsa`)
+    reads of each."""
+    from dew._rime import composites, pricing, rows_dispatch
+
+    sm = rows_dispatch.target_sm()
+    if sm is None:
+        return Mixed(None)
+    target = generation.gpu_target()
+    flat = pricing.flattened_live(priced_trace(function, *operands).jaxpr, _opened_for_pricing)
+    if flat is None:
+        return Mixed(None)
+    launched = 0.0
+    if any(programs.is_rime_composite(equation) for equation in flat.eqns):
+        quoted = composites.quote(sm, asked, function, *operands)
+        if quoted.reason is not None or quoted.seconds is None:
+            return Mixed(None, quoted.reason)
+        launched = quoted.seconds
+    around = pricing.segments_priced(flat, target, _opened_for_pricing, programs.is_rime_composite)
+    return Mixed(None if around is None else launched + around[0])
+
+
+def _opened_for_pricing(equation: jax_core.JaxprEqn):
+    """A traced call opened for pricing (`programs.flattened`): a Rime launch kept opaque, a high-level op
+    expanded, any other call opened (`programs._called_opening`)."""
+    if programs.is_rime_composite(equation):
+        return None
+    if (expanded := programs.high_expansion(equation)) is not None:
+        return expanded, expanded.consts, [v for v in equation.invars if programs.computed(v)], None
+    return programs._called_opening(equation)
 
 
 def _held(launch: Callable, name: str) -> Callable:

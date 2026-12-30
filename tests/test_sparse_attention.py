@@ -16,9 +16,12 @@ whole FP8 step at an element, so check 1's control did not resolve within
 cotangents' too, first.
 """
 
+import collections
 import contextlib
 import itertools
+from collections.abc import Callable
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -1088,12 +1091,132 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
         assert runs.sharding.is_equivalent_to(split, runs.ndim)
 
 
-def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
+class _DecodeRanking(NamedTuple):
+    """A decode step's ranking (`_decode_ranking`): its operands (queries, blocks, starts, places), its
+    windows' kept count, its operands' bytes and the call ranking them."""
+
+    operands: tuple
+    kept: int
+    own: int
+    ranked: Callable
+
+
+def _decode_ranking() -> _DecodeRanking:
+    """A decode step's ranking of nine queries a row over 321 windows, two heads 16 wide, 16 kept."""
+    from dew.nn.qsa import QSA, QSAIndexer, decode_slots
+
+    per, kept, heads, width, total = 4, 16, 2, 16, 321
+    spec = QSA(heads, width, kept * per, per)
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(21021)
+    blocks = jnp.asarray(rng.normal(size=(2, total, width)), jnp.bfloat16)
+    query = jnp.asarray(rng.normal(size=(2, 9, heads, width)), jnp.bfloat16)
+    place = jnp.asarray(np.tile([[300 * per + 1], [210 * per + 2]], (1, 9)) - np.arange(9) * per, jnp.int32)
+    start = jnp.zeros_like(place)
+    variables = indexer.init(jax.random.key(0), jnp.zeros((1, 1, width), jnp.bfloat16),
+                             method=lambda m, x: m.pooled(m(x)[1]))
+
+    def ranked(q, b, s, p):
+        return indexer.apply(variables, q, b, None, s, p, method=lambda m, *a: decode_slots(spec, *a, m))
+
+    operands = (query, blocks, start, place)
+    return _DecodeRanking(operands, kept, sum(leaf.size * leaf.dtype.itemsize for leaf in operands), ranked)
+
+
+@pytest.mark.parametrize("widest", [128, 40], ids=["tiles", "less than a tile"])
+def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory(widest):
+    """A decode step's ranking of nine queries a row over 321 windows, its kernels interpreted on this CPU for
+    an H100 (`generation.assumed(..., interpreted=True)`) and no server's workspace: its passes are sized by
+    the assumed GPU's own memory (`qsa._planned`, `qsa._passes_held`), so where it states room for passes of
+    128 windows at most the program ranks the table in passes no wider, and so where it states room for 40,
+    fewer than a tile of Rime's scores launch (`qsa.RANK_TILE`): passes of 40 (`qsa._pass_widths`), never a
+    tile's that passes the room; each computes, on this CPU, the slots its run on the GPU's whole memory
+    does, bit for bit."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs, qsa
+    from dew.nn.kernels import generation
+
+    ranking = _decode_ranking()
+    query, blocks, start, place = ranking.operands
+    ranked, heads = ranking.ranked, query.shape[2]
+    room = ranking.own + qsa._pass_scratch(query, blocks, widest, ranking.kept, observing=False)
+    narrow = generation.gpu_target("sm90").replace(memory=room)
+    with generation.assumed(narrow, interpreted=True):
+        program = jax.make_jaxpr(ranked)(query, blocks, start, place)
+        passes = ranked(query, blocks, start, place)
+    # Each pass's heads' agreements `[B, Q, H, width]`, as wide as the pass (a query's own `[B, Q, H, D]`).
+    scored = {aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(aval := var.aval, ShapedArray) and aval.shape[:3] == (2, 9, heads)}
+    assert scored and max(scored) <= widest, scored
+    with generation.assumed(generation.gpu_target("sm90"), interpreted=True):
+        whole = ranked(query, blocks, start, place)
+    for got, want in zip(passes, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_a_decode_rankings_trace_holds_on_the_width_its_workspace_admits_never_its_bytes():
+    """A decode step's ranking of nine queries a row over 321 windows traced within a server's admitted
+    workspace (`dew._cache.WORKSPACE`) of room for passes of 100 windows, as a server's step traces it: what
+    its trace holds on of the workspace is the width it admits (`qsa._passes_held`), never its bytes, which
+    its declared derivatives' capture carries to no rule traced later (`dew._cache.captured`), so the trace
+    holds under another start's workspace a byte larger, admitting the same width, as a restart replays it
+    (`dew._facts.still`), and is traced again under one admitting 64."""
+    from dew import _cache, _facts
+    from dew.nn import qsa
+
+    ranking = _decode_ranking()
+    query, blocks, _, _ = ranking.operands
+
+    def room(windows: int) -> int:
+        return qsa._pass_scratch(query, blocks, windows, ranking.kept, observing=False)
+
+    with _cache.WORKSPACE(room(100)), _facts.recording() as reads:
+        jax.make_jaxpr(ranking.ranked)(*ranking.operands)
+    assert [answer for _, answer in _facts.of(qsa._passes_held, reads).values()] == [100], reads
+    assert not [key for key in _facts.of(_cache.context_value, reads) if _cache.WORKSPACE.label in str(key)]
+    with _cache.WORKSPACE(room(100) + 1):
+        assert _facts.still(reads)
+    with _cache.WORKSPACE(room(64)):
+        assert not _facts.still(reads)
+
+
+@pytest.mark.parametrize("way", ["priced", "unpriced", "declined at its widest"])
+def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_past_an_unpriced_one(way):
+    """A chunked ranking over 384 windows within room for passes of 200 (`qsa._cheapest_width` of the widths
+    `qsa._pass_widths` admits): where each pass is priced (here a launch and a scores tile apiece), two
+    passes of 192, whole tiles of the scores launch (`qsa.RANK_TILE`), for less than two of the room's own
+    200, though narrower; where a pass's price is none (Rime's planner prices no scores launch yet), no other
+    width is priced past the first, and the room's widest runs; and where the planner declines that widest
+    and takes the next unpriced, the next, never the width it declined."""
+    from dew.nn import qsa
+    from dew.nn.kernels import launches
+
+    asked = []
+
+    def pass_priced(width: int) -> launches.Mixed:
+        asked.append(width)
+        if way == "declined at its widest" and width == 200:
+            return launches.Mixed(None, "a pass of 200 declined")
+        return launches.Mixed(0.5 + -(-width // qsa.RANK_TILE) if way == "priced" else None)
+
+    chosen = qsa._cheapest_width(qsa._pass_widths(384, 200), 384, pass_priced)
+    assert (chosen, asked) == {"priced": (192, [200, 192, 128, 64]), "unpriced": (200, [200]),
+                               "declined at its widest": (192, [200, 192])}[way]
+
+
+@pytest.mark.parametrize("queries", [64, 1], ids=["a piece's", "a decode step's"])
+def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks(queries):
     """A long-budget QSA piece (one row of 64 queries, 4 indexer heads of 32, kept 512 of 4096 windows) whose
-    caller opens its selections (`SELECTIONS`): its heads' agreements take more room a window than its keys
-    hold, so its chunk (256 windows, `qsa._chunk_width`) is narrower than its kept windows, and its program
-    forms its agreements a chunk at a time, never the 512 windows wide its kept-windows shortcut would."""
-    from dew.nn import programs
+    caller opens its selections (`SELECTIONS`), within a workspace holding its observed pass of 256 windows
+    (`dew._cache.WORKSPACE`, `qsa._pass_scratch`): its pass (256 windows, the widest fitting, no pass priced
+    off a GPU) is narrower than its kept windows, and its program forms its agreements a pass at a time,
+    never the 512 windows wide its kept-windows shortcut would; and so does a decode step's one query, whose
+    scores take less room than its keys (`qsa._held_whole`), which ranks the table in one pass only where
+    that pass fits the room it is admitted, its passes then as many as the table takes, with no loop or
+    branch whose predicate a GPU would read back on the host (row 19031)."""
+    from dew import _cache
+    from dew.nn import programs, qsa
     from dew.nn.mla import SELECTIONS
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, piece_bits
@@ -1104,29 +1227,46 @@ def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
         lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
                              method=lambda m, x: m.pooled(m(x)[1])))
     table = jax.ShapeDtypeStruct((1, 256), jnp.int32)
-    held = (jax.ShapeDtypeStruct((1, 64, 4, 32), jnp.bfloat16),
+    held = (jax.ShapeDtypeStruct((1, queries, 4, 32), jnp.bfloat16),
             PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), table, 4, 64),
             PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), table, 4, 64),
-            jax.ShapeDtypeStruct((1, 64), jnp.int32), jax.ShapeDtypeStruct((1, 16384), jnp.int32),
+            jax.ShapeDtypeStruct((1, queries), jnp.int32), jax.ShapeDtypeStruct((1, 16384), jnp.int32),
             jax.ShapeDtypeStruct((1, 16384), jnp.bool_))
 
     def observed(v, *operands):
         return indexer.apply(v, *operands, method=lambda m, *a: piece_bits(spec, *a, m), mutable=[SELECTIONS])
 
-    program = jax.make_jaxpr(observed)(variables, *held)
-    widths = {shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
-              if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, 64, 4)}
+    def traced(room: int | None) -> list:
+        with _cache.WORKSPACE(room):
+            return list(programs.equations(jax.make_jaxpr(observed)(variables, *held).jaxpr))
+
+    def branching(found: list) -> collections.Counter:
+        return collections.Counter(name for eqn in found if (name := eqn.primitive.name) in {"while", "cond"})
+
+    found = traced(qsa._pass_scratch(held[0], held[1], 256, spec.blocks, observing=True))
+    widths = {shape[-1] for eqn in found for var in eqn.outvars
+              if (shape := tuple(getattr(var.aval, "shape", ())))[:3] == (1, queries, 4)}
     assert 256 in widths and not any(width >= 512 for width in widths), widths
+    # Against the call in one pass (no room stated off a GPU): a piece's passes loop to its rows' live
+    # windows, a decode step's add no loop or branch.
+    passes, whole = branching(found), branching(traced(None))
+    if queries == 1:
+        assert passes == whole, (passes, whole)
+    else:
+        assert passes["while"] > whole["while"], (passes, whole)
 
 
 def _check_sm103_chunked_qsa_compile():
     """Verify `sm103` `decode_slots` ranks a decode step's few queries in one pass, no loop or branch whose
     predicate the host would read (row 19031), long-budget `B=1, Q=32, budget=2048, T=16384` `piece_bits`
-    emits chunk-bounded `indexer_scores` launches (`< total` windows), and Rime's `packed_slot_bits` launch
-    (`selected_bits='rime'`) of the piece's 512 words; each program compiled keeps its indexer launch as
-    Rime's binary, its stack frame none."""
+    within a workspace holding a pass of 1,024 windows (`dew._cache.WORKSPACE`) emits `indexer_scores`
+    launches of one width a pass may take no wider (`qsa._pass_widths`, priced by Rime's planner), below the
+    table's, and Rime's `packed_slot_bits` launch (`selected_bits='rime'`) of the piece's 512 words; each
+    program compiled keeps its indexer launch as Rime's binary, its stack frame none."""
     from kernel_compile import lowered_for
 
+    from dew import _cache
+    from dew.nn import qsa
     from dew.nn.attention_masks import key_words
     from dew.nn.kernels import assembled, compiling, generation
     from dew.nn.kernels.lowered import kernel_calls, operations
@@ -1167,16 +1307,18 @@ def _check_sm103_chunked_qsa_compile():
 
     with generation.assumed("sm103"):
         lowered = lowered_for(jax.jit(compiled_decode), (big_vars, s_q, s_b, s_f, s_p, s_p), "sm103")
-        lowered_p = lowered_for(jax.jit(compiled_piece), (v_vars, vq, vb, vf, vp, vst, vhd), "sm103")
+        # Its scratch as on the GPU, whose launch sums the heads' agreements (`sums_in_launch`).
+        room = qsa._pass_scratch(vq, vb, 1024, v_spec.blocks, observing=False)
+        with _cache.WORKSPACE(room):
+            lowered_p = lowered_for(jax.jit(compiled_piece), (v_vars, vq, vb, vf, vp, vst, vhd), "sm103")
     assert not {"stablehlo.while", "stablehlo.case", "stablehlo.if"} & set(operations(lowered))
     score_calls = [c for c in kernel_calls(lowered, unrun=True) if c.name.startswith("indexer_scores")]
     assert score_calls, [c.name for c in kernel_calls(lowered, unrun=True)]
     assert all(out_shape[-1] == 2048 for c in score_calls for out_shape, _ in c.signature[1]), score_calls
     v_calls = kernel_calls(lowered_p, unrun=True)
     v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
-    # A chunk as wide as the keys' bytes hold its scores (`qsa._windows_winners`): 4096 windows of 32 bf16
-    # columns hold 2048 windows' fp32 scores of 32 queries, two passes, never the Mosaic mask's 1024.
-    assert v_scores and all(out_shape[-1] == 2048 for c in v_scores for out_shape, _ in c.signature[1])
+    widths = {out_shape[-1] for c in v_scores for out_shape, _ in c.signature[1]}
+    assert len(widths) == 1 and widths <= set(qsa._pass_widths(4096, 4096)) and max(widths) <= 1024, widths
     v_pack = [c for c in v_calls if c.kind == "rime" and c.name == "packed_slot_bits"]
     assert v_pack, [c.name for c in v_calls]
     expected_words = key_words(16384)
@@ -1307,12 +1449,12 @@ def _check_observed_live_chunks_and_explicit_slots(
 ) -> None:
     """Verify rows 19555 (explicit `selection_bounds` dispatched by `selection_margins.margin`), 19556
     (runtime chunk count with `effects_barrier` + unordered counts), plus 19554/19557."""
-    import collections
     from collections.abc import Mapping
 
     from reference_error import assert_within_roundings
     from selection_margins import bounded_indexer_margins, indexer_margins, margin
 
+    from dew import _cache
     from dew.nn import qsa
     from dew.nn.mla import SELECTIONS
     from dew.nn.qsa import decode_slots
@@ -1356,12 +1498,20 @@ def _check_observed_live_chunks_and_explicit_slots(
 
     qsa._scores = traced_scores
     try:
-        # Each count of queries reads its rows' live windows a chunk at a time, its chunk as wide as its keys'
-        # bytes hold its scores (`qsa._chunk_width`): the table in one pass where they hold it all (a decode
-        # step's few queries), past it the chunks the rows fill; 64 times the queries take several.
+        # Each count of queries reads its rows' live windows a chunk at a time: the table in one pass where
+        # its keys' bytes hold its scores (`qsa._held_whole`: a decode step's few queries), past it the passes
+        # the rows fill, each the widest whose scratch the workspace holds (`qsa._pass_scratch`; on a CPU no
+        # pass is priced), the narrowest where none does; 64 times the queries take several.
         def offsets(times: int, live_hi: int) -> list[int]:
-            chunk = qsa._chunk_width(_asked(q_arr, times), blocks_paged, blocks_paged.count, observing=False)
-            return [0] if blocks_paged.count <= chunk else list(range(0, live_hi, chunk))
+            asked, total = _asked(q_arr, times), blocks_paged.count
+            if qsa._held_whole(asked, blocks_paged, observing=False):
+                return [0]
+            widths = qsa._pass_widths(total, total)
+            room = _cache.WORKSPACE.value
+            chunk = next((width for width in widths
+                          if qsa._pass_scratch(asked, blocks_paged, width, kept, observing=False) <= room),
+                         widths[-1])
+            return [0] if total <= chunk else list(range(0, live_hi, chunk))
 
         cases = [(times, live_hi, offsets(times, live_hi))
                  for times, live_hi in ((3, 40), (3, 150), (2, 150), (1, 150), (64, 150))]
@@ -1413,16 +1563,14 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
     pages and cross-chunk equal-score ties bit-for-bit identically to full-table ranking, shares Explicit
     `(data, seq)` sharding with `selected_bits` (row 19557), and compiles `sm103` `indexer_scores` with zero
     spills beside Rime's `packed_slot_bits`."""
-    from collections.abc import Mapping
-
-    from dew.nn.attention_masks import KeyBits
-    from dew.nn.mla import SELECTIONS
+    from dew import _cache
+    from dew.nn import qsa
     from dew.nn.paged_entries import PagedEntries
-    from dew.nn.qsa import QSA, QSAIndexer, _scores, decode_slots, piece_bits
-    from dew.nn.sparse_selection import selected_bits, top_k_keys
+    from dew.nn.qsa import QSA, QSAIndexer, _scores, decode_slots
+    from dew.nn.sparse_selection import top_k_keys
 
     rng = np.random.default_rng(19417)
-    per, page_size, columns, total = 4, 6, 214, 214 * 6 // 4  # 321 windows > chunk 128
+    per, page_size, columns, total = 4, 6, 214, 214 * 6 // 4  # 321 windows > a pass of 128
     kept, heads, width, rows_n, queries_n = 16, 2, 16, 2, 3
     spec = QSA(heads, width, kept * per, per)
     indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
@@ -1468,6 +1616,28 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
 
     def run_decode(m, q, b, f, s, p):
         return decode_slots(spec, q, b, f, s, p, m)
+
+    # A server's steps' room (`dew._cache.WORKSPACE`) holding an observed pass of 128 windows over nine
+    # queries a row: the table ranked a pass of 128 at a time, below its own width, past one tile.
+    with _cache.WORKSPACE(qsa._pass_scratch(_asked(q_arr, 3), blocks_paged, 128, kept, observing=True)):
+        _ranked_within_room(spec, indexer, vars_idx, q_arr, (blocks_paged, firsts_paged, owned_dense),
+                            start, place, ref_full_table, run_decode, live, per=per, kept=kept, total=total)
+    _check_sm103_chunked_qsa_compile()
+
+
+def _ranked_within_room(spec, indexer, vars_idx, q_arr, paged, start, place, ref_full_table, run_decode, live,
+                        *, per: int, kept: int, total: int) -> None:
+    """`test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_table_buffer`'s runs within
+    its workspace, over its keys, first slots and their owned dense form (`paged`)."""
+    from collections.abc import Mapping
+
+    from dew.nn.attention_masks import KeyBits
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.qsa import piece_bits
+    from dew.nn.sparse_selection import selected_bits
+
+    blocks_paged, firsts_paged, owned_dense = paged
+    rows_n, queries_n = place.shape
 
     (ref_chosen, ref_sc, ref_agr, ref_comp), ref_col = indexer.apply(
         vars_idx, q_arr, blocks_paged, owned_dense, start, place,
@@ -1516,4 +1686,3 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
     _check_row_sharded_and_fp64_paged_qsa(
         spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
         ref_sl, ref_ct, starts_row, held_row, ref_bits)
-    _check_sm103_chunked_qsa_compile()

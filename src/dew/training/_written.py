@@ -14,14 +14,14 @@ from typing import TYPE_CHECKING
 import jax
 
 from dew import _position
-from dew._coordination import agree_process_phase, agreed, from_every_process
+from dew._coordination import agree_process_phase, agreed, by_rank, from_every_process
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.checkpoints._laid import stored_form
 from dew.checkpoints._published import generation
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
-from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded
+from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded, StepLaunched
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
@@ -223,8 +223,8 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
     if error is None and jax.process_count() > 1:
         # Each process's export waited on its own exporters alone: the root reports any's failure (the
         # review of row 16180: a failure on another rank was reported as a profile written whole).
-        unexported = next((f"process {rank}: {why}" for rank, why in enumerate(from_every_process(unexported))
-                           if why is not None), None)
+        unexported = next((f"process {rank}: {why}" for rank, why in by_rank(from_every_process(
+            unexported)).items() if why is not None), None)
     error = reported_window(trainer._report, trainer._display.note, run.profiled, error, unexported)
     if error is None:
         def report_goodput() -> None:
@@ -240,6 +240,14 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
 
         try:
             agreed("goodput reporting", report_goodput)
+        except BaseException as failure:
+            error = failure
+    if error is None:
+        try:
+            # What each step it compiled launched, read beside its FLOP count, which its build waited for.
+            for signature, launched in run.launched.items():
+                trainer._report(StepLaunched(run.signatures[signature], launched.report().record()),
+                                run.current)
         except BaseException as failure:
             error = failure
     try:

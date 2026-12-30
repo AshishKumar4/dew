@@ -29,7 +29,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import jax
 import numpy as np
 
-from dew._coordination import Produced, begun_behind, interrupts_held
+from dew._coordination import Produced, begun_behind
+from dew._interrupts import interrupts_held
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -434,8 +435,11 @@ def _held(computation: _Computation, read: hlo.Instruction, names: dict[tuple[st
     computation.shapes[read.name] = dims
     computation.elements[read.name] = element
     metadata = proto.metadata
-    traced = _traced(names, metadata) if described and metadata.op_name else ()
-    configured = described or read.opcode in ('custom-call', 'while')
+    # A count's own reads (a custom call's, a loop's), and a launch report's (`_launches`): a fusion's
+    # emitter, and the traced name of a launch and of a matmul, the composite it was planned as (`_planned`).
+    launching = read.opcode in ('custom-call', 'fusion', *_MATMULS)
+    traced = _traced(names, metadata) if (described or launching) and metadata.op_name else ()
+    configured = described or read.opcode in ('custom-call', 'while', 'fusion')
     convolution = None
     if proto.HasField('convolution_dimension_numbers'):
         numbers = proto.convolution_dimension_numbers
@@ -464,7 +468,10 @@ def _held(computation: _Computation, read: hlo.Instruction, names: dict[tuple[st
     return moved
 
 
-_COUNTED_OPS = frozenset({'dot', 'convolution', 'custom-call'})
+_MATMULS = ('dot', 'convolution')
+"""The instructions XLA runs a matmul of its own in, its work its operands' shapes state (`_matmul_flops`)."""
+
+_COUNTED_OPS = frozenset({*_MATMULS, 'custom-call'})
 """The instructions whose own work a count sizes (`_instruction_flops`): every other instruction's is none
 but the computations it calls."""
 
@@ -998,6 +1005,31 @@ BOUNDED = "dew_bounded"
 takes, not its count (a grouped GEMM's, whose groups' sizes are data, `mosaic.model_declared`): its hardware
 FLOPs counted as a bound's (`StepFlops.bounded`, row 14274)."""
 
+RIME_COMPOSITES = "rime."
+"""What a Rime composite's name begins with (`rime.gemm`, `lowered.rime_launch`), its launch traced within a
+scope of that name (`dew._rime.composites.common._emitted`): the traced name XLA keeps on whatever runs it
+after partitioning, Rime's launch (`__rime$kernel`) or, where Rime leaves the composite to XLA, the library
+call or the fusion its decomposition compiles to (a cuBLAS GEMM), from which a compiled launch's composite is
+read (`_planned`). Where JAX traced it is its traced name without those scopes (`traced_site`)."""
+
+_COMPOSITE_SCOPE = re.compile(rf"(?:\w+\()*({re.escape(RIME_COMPOSITES)}\w+)\)*")
+"""A Rime composite's scope, one part of a traced name (`RIME_COMPOSITES`), bare or under a transformation's
+(`jvp(rime.gemm)`, as JAX names a scope it transforms), the composite's name its group."""
+
+
+def _composite_scopes(op_name: str) -> list[str]:
+    """The Rime composites whose scopes the traced name `op_name` holds (`_COMPOSITE_SCOPE`), outermost
+    first."""
+    return [found[1] for part in op_name.split("/") if (found := _COMPOSITE_SCOPE.fullmatch(part))]
+
+
+def traced_site(op_name: str) -> str:
+    """Where JAX traced an operation of the traced name `op_name`, whichever Rime composite it was traced
+    within: its name without the composites' scopes (`_COMPOSITE_SCOPE`), as JAX named it before a launch was
+    traced in one."""
+    return "/".join(part for part in op_name.split("/") if not _COMPOSITE_SCOPE.fullmatch(part))
+
+
 UNSIZED = "dew_unsized"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is its common walk's
 alone, its data deciding what else it walks (a chained launch's bounded walk, which walks again the rare
@@ -1083,13 +1115,146 @@ def _launched(module: hlo.NativeModule) -> tuple[float, float]:
 
 
 def sizes(kind: str | None, stated: float | None) -> bool:
-    """Whether the FLOP count sizes the work of a custom call of `kind` (`custom_call_kind`) whose kernel
-    states `stated` FLOPs: a library's GEMM, convolution or batched attention by its shapes, a Pallas
-    kernel by the cost it states, a Rime launch by the work its composite states (`MODEL_FLOPS`), a call
-    that runs no matmul as none; never a packed attention, whose sequences its shapes do not state, nor a
-    call nothing here knows."""
+    """Whether the FLOP count sizes the work of a launch of `kind` (`custom_call_kind`, or XLA's own matmul,
+    `XLA`) whose kernel states `stated` FLOPs: a library's GEMM, convolution or batched attention by its
+    shapes, a Pallas kernel by the cost it states, a Rime launch by the work its composite states
+    (`MODEL_FLOPS`), XLA's matmul by its operands' shapes where the module states them, a call that runs no
+    matmul as none; never a packed attention, whose sequences its shapes do not state, nor a call nothing here
+    knows."""
     return (kind in ("gemm", "convolution", "attention", "no_matmul")
-            or (kind in (*PALLAS, "rime") and stated is not None))
+            or (kind in (*PALLAS, "rime", XLA) and stated is not None))
+
+
+XLA = "xla"
+"""The kind of a launch XLA's own emitters make of a matmul (`launched_calls`): a fusion holding one (a GPU's
+Triton GEMM, `__triton_gemm`, or cuDNN's, `__cudnn$fusion`), or a `dot` or a `convolution` it runs alone."""
+
+
+class Launched(NamedTuple):
+    """One kernel a compiled module launches (`launched_calls`)."""
+
+    kind: str | None
+    """What it computes (`custom_call_kind`), or `XLA` for XLA's own matmul."""
+    target: str
+    """Its custom call's target, or XLA's emitter (`_emitter`): a fusion's kind, else its op."""
+    config: str
+    """Its backend config as stored: a Pallas kernel's name and settings among it."""
+    flops: float | None
+    """The hardware's work of one launch (`_instruction_flops`), None where the count cannot size it."""
+    model_flops: float | None
+    """The model's share of `flops`, its recomputation none of it; None where `flops` is."""
+    bounded: bool
+    planned: str | None
+    """The Rime composite it was planned as (`_planned`): Rime's launch of it, or what ran it in its place."""
+    family: str | None
+    """A Rime launch's family as its installed plan states it (`_issue`), None for any other."""
+    arithmetic: str | None
+    """The product arithmetic it issues, where its plan or its operands' types state it (`_issue`)."""
+    caller: str | None
+    """The launch its frontend attributes name (`LAUNCH`)."""
+    runs: float
+    """The times one call of the module runs it: a loop's body its trips, a conditional's branches once."""
+
+
+def launched_calls(source: _Source) -> list[Launched]:
+    """Each kernel the compiled module `source` holds launches (`_module_launches`), read as the FLOP count
+    reads it (`_read` for a count alone): what a step runs, where a lowering states only what it may (a Rime
+    composite XLA's Rime pass leaves to a cuBLAS GEMM after partitioning). Its FLOP count's own read where a
+    run counts it (`launching`)."""
+    return _module_launches(*_read(source, described=False))
+
+
+def _module_launches(computations: dict[str, _Computation], entry: str | None) -> list[Launched]:
+    """`launched_calls` of a module read for a count (`_counted`): each custom call that runs a matmul
+    (`custom_call_kind`) wherever it lies, a library call XLA wraps in a fusion of its own among them, and
+    apart from them each matmul XLA runs itself (`XLA`): a fusion holding one, or a `dot` or a `convolution`
+    no fusion holds, the work of the fusion's matmuls its own; none a run never reaches."""
+    if entry is None:
+        return []
+    weights = _weights(computations, entry)
+    fused = _within_fusions(computations)
+    found = []
+    for name, computation in computations.items():
+        if not (runs := weights.get(name, 0.0)):
+            continue
+        for each in computation.counts():
+            if each.op == 'custom-call':
+                kind = custom_call_kind(each.target)
+                if kind != 'no_matmul':
+                    found.append(_launch(kind, each.target, each, ((each, computation),), runs,
+                                         computation.elements))
+            elif name not in fused and (matmuls := (((each, computation),) if each.op in _MATMULS
+                                                    else _fused_matmuls(each.called, computations)
+                                                    if each.op == 'fusion' else ())):
+                found.append(_launch(XLA, _emitter(each), each, matmuls, runs, computation.elements))
+    return found
+
+
+def _within_fusions(computations: dict[str, _Computation]) -> set[str]:
+    """Every computation a fusion runs, its body and what its body calls: none launches but a custom call."""
+    pending = [called for computation in computations.values() for each in computation.counts()
+               if each.op == 'fusion' for called in each.called]
+    within: set[str] = set()
+    while pending:
+        if (name := pending.pop()) not in within and name in computations:
+            within.add(name)
+            pending.extend(called for each in computations[name].counts() for called in each.called)
+    return within
+
+
+def _fused_matmuls(called: Sequence[str], computations: dict[str, _Computation]
+                   ) -> tuple[tuple[_Instruction, _Computation], ...]:
+    """The matmuls XLA runs within the computations a fusion calls (its body, and what that calls), each with
+    the computation that holds it; none within a custom call's own."""
+    found = []
+    for name in called:
+        if (computation := computations.get(name)) is None:
+            continue
+        for each in computation.counts():
+            if each.op in _MATMULS:
+                found.append((each, computation))
+            elif each.op != 'custom-call':
+                found.extend(_fused_matmuls(each.called, computations))
+    return tuple(found)
+
+
+def _emitter(instruction: _Instruction) -> str:
+    """What emits XLA's matmul `instruction` (`launched_calls`): a fusion's kind as XLA:GPU states it in its
+    backend config, a JSON object (`fusion_backend_config.kind`: `__triton_gemm`, `__cudnn$fusion`), else the
+    instruction's op (a CPU's fusion, a `dot`)."""
+    if instruction.op == 'fusion' and instruction.config.startswith('{'):
+        stated = json.loads(instruction.config).get('fusion_backend_config', {}).get('kind')
+        if stated:
+            return stated
+    return instruction.op
+
+
+def _launch(kind: str | None, target: str, launching: _Instruction,
+            work: Sequence[tuple[_Instruction, _Computation]], runs: float, elements: Mapping[str, str]
+            ) -> Launched:
+    """The `Launched` of `launching`, of `kind` and `target`, whose work is that of `work`'s instructions
+    (its own, or a fusion's matmuls), the model's none of a recomputation's; planned as the composite its own
+    traced name or its matmuls' names (`_planned`)."""
+    counted = [(_instruction_flops(each, computation.shapes), each.recomputed or launching.recomputed)
+               for each, computation in work]
+    hardware = _summed(_hardware(flops) for flops, _ in counted)
+    model = None if hardware is None else sum(
+        0.0 if recomputed else flops.model for flops, recomputed in counted if flops is not None)
+    family, arithmetic = _issue(launching, elements)
+    return Launched(kind, target, launching.config if launching.op == 'custom-call' else '', hardware, model,
+                    any(flops is not None and flops.bounded for flops, _ in counted),
+                    _planned((launching, *(each for each, _ in work))), family, arithmetic,
+                    launching.frontend.get(LAUNCH), runs)
+
+
+def _planned(instructions: Iterable[_Instruction]) -> str | None:
+    """The Rime composite the first of `instructions` traced within one was planned as (`RIME_COMPOSITES`):
+    the innermost composite's scope its traced name holds; None where none holds one."""
+    for each in instructions:
+        for traced in each.traced:
+            if scopes := _composite_scopes(traced.op_name):
+                return scopes[-1]
+    return None
 
 
 def _call_counts(instruction: _Instruction, caller: _Computation,
@@ -1300,9 +1465,11 @@ def _branches(instruction: _Instruction) -> list[str]:
 
 def _merged_call_counts(computation: _Computation,
                         computations: dict[str, _Computation]) -> dict[str, float]:
-    """Per call of this computation, how often each computation it names runs."""
+    """Per call of this computation, how often each computation it names runs: of the instructions a count
+    reads of it (`counts`), every one that calls a computation among them, so a lean read's is read no
+    further."""
     merged: dict[str, float] = {}
-    for instruction in computation.instructions.values():
+    for instruction in computation.counts():
         for name, times in _call_counts(instruction, computation, computations).items():
             merged[name] = merged.get(name, 0.0) + times
     return merged
@@ -1431,14 +1598,13 @@ GRANULE = 256
 """The bytes a GPU's allocator (XLA's BFC) rounds each allocation up to."""
 
 
-def placed_outputs(executable: jax.stages.Compiled) -> int | None:
-    """The bytes the allocations `executable` places its outputs in take (`CompiledMemory.placed`), each
-    rounded up to the allocator's granule (`GRANULE`), as its buffer assignment states them (JAX's
-    `Compiled.buffer_assignment()`, an `xla.BufferAssignmentProto` of no module's size limit); None where it
-    states none. XLA's output bytes count each output's own size and none of the granules a step of many small
-    outputs (its scalars, its norms' gradients) is placed in."""
-    stated = executable.buffer_assignment()
-    if stated is None:
+def placed_outputs(stated: bytes | None) -> int | None:
+    """The bytes the allocations a program places its outputs in take (`CompiledMemory.placed`), each rounded
+    up to the allocator's granule (`GRANULE`), as its buffer assignment `stated` states them (its memory
+    analysis's, an `xla.BufferAssignmentProto` of no module's size limit); None where it states none. XLA's
+    output bytes count each output's own size and none of the granules a step of many small outputs (its
+    scalars, its norms' gradients) is placed in."""
+    if not stated:
         return None
     assignment: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(stated)
     return sum(-(-allocation.size // GRANULE) * GRANULE for allocation in assignment.buffer_allocations
@@ -1453,13 +1619,13 @@ def compiled_memory(executable: jax.stages.Compiled) -> CompiledMemory | None:
     communicators (`dew.communicators`, its code's bytes) each read one compiled step, and each read walked
     its program again (0.2 to 0.5 s of a CPU U-Net step's, row 3763)."""
     if executable not in _ANALYSED:
-        stats = executable.memory_analysis()
+        stats = hlo.memory_analysis(executable)
         _ANALYSED[executable] = None if stats is None else CompiledMemory(
             int(stats.argument_size_in_bytes), int(stats.output_size_in_bytes),
             int(stats.alias_size_in_bytes), int(stats.temp_size_in_bytes),
             int(stats.generated_code_size_in_bytes),
             int(stats.peak_memory_in_bytes) or None, bool(stats.stopped_at_memory_limit),
-            placed_outputs(executable))
+            placed_outputs(stats.serialized_buffer_assignment_proto))
     return _ANALYSED[executable]
 
 
@@ -1484,6 +1650,25 @@ def counting(compiled: jax.stages.Compiled) -> Produced[StepFlops | None]:
     module walked again at each fit). A run's plan begins its step's as it takes the plan, and what reads the
     count waits for it there (a log's MFU, the plan's record, a package compiled ahead), so the first steps
     run beside it (a 40-layer hybrid MoE's step module: 21 s of its cold start)."""
+    return _count(compiled).flops
+
+
+def launching(compiled: jax.stages.Compiled) -> Produced[tuple[Launched, ...]]:
+    """The kernels `compiled` launches (`launched_calls`), read by its FLOP count's own read of its module
+    (`counting`), begun as that is: the one read of a step's module the count makes serves both, none on the
+    thread that compiled it."""
+    return _count(compiled).launches
+
+
+class _Count(NamedTuple):
+    """What one read of a compiled module gives (`_count_into`): its FLOPs and its launches."""
+
+    flops: Produced[StepFlops | None]
+    launches: Produced[tuple[Launched, ...]]
+
+
+def _count(compiled: jax.stages.Compiled) -> _Count:
+    """`compiled`'s count (`counting`, `launching`), begun at the first ask, on a thread of its own."""
     # Held, its count begun, or neither: an interrupt landing between would leave a held count nothing
     # ends, which every later ask waits on.
     with interrupts_held():
@@ -1492,8 +1677,9 @@ def counting(compiled: jax.stages.Compiled) -> Produced[StepFlops | None]:
             if held is not None:
                 return held
             # Running as its readers take it, so none cancels the count the others wait for.
-            held = _COUNTED[compiled] = Produced()
-            held.set_running_or_notify_cancel()
+            held = _COUNTED[compiled] = _Count(Produced(), Produced())
+            for each in held:
+                each.set_running_or_notify_cancel()
         # In the asker's context, so a count asked within `hlo.modules_held` reads the modules its other
         # readers read; behind the asker as a compile is, which the process's end waits for, as it waits for
         # what the count's end writes (a plan's record of it).
@@ -1515,17 +1701,22 @@ def _waiting() -> None:
     logging.getLogger(__name__).info("the process's end waits for a step's FLOP count")
 
 
-def _count_into(compiled: jax.stages.Compiled, held: Produced[StepFlops | None]) -> None:
-    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`)."""
+def _count_into(compiled: jax.stages.Compiled, held: _Count) -> None:
+    """`compiled`'s count (`hlo_flops`) and its launches (`launched_calls`), from one read of its module, into
+    `held`, or the error that ended it (`_failed`)."""
     try:
-        flops = hlo_flops(compiled)
+        module = _native_held(compiled)
+        read = ({}, None) if module is None else _read(module, described=False)
+        flops = None if module is None else _module_flops(module, *read)
+        launches = tuple(_module_launches(*read))
     except BaseException as failed:
         _failed(compiled, held, failed)
     else:
-        held.set_result(flops)
+        held.flops.set_result(flops)
+        held.launches.set_result(launches)
 
 
-def _failed(compiled: jax.stages.Compiled, held: Produced[StepFlops | None], failed: BaseException) -> None:
+def _failed(compiled: jax.stages.Compiled, held: _Count, failed: BaseException) -> None:
     """`held`, `compiled`'s count, ended by `failed`, and let go of: the error's traceback holds `compiled`,
     which its weak key would then never free, and a later ask counts again. Ended past `_COUNTING`, as its
     count's are (`_count_into`): a future runs its readers' callbacks as it ends, and one asking for a count
@@ -1533,11 +1724,11 @@ def _failed(compiled: jax.stages.Compiled, held: Produced[StepFlops | None], fai
     with _COUNTING:
         if _COUNTED.get(compiled) is held:
             del _COUNTED[compiled]
-    held.set_exception(failed)
+    for each in held:
+        each.set_exception(failed)
 
 
-_COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[StepFlops | None]] = (
-    weakref.WeakKeyDictionary())
+_COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, _Count] = weakref.WeakKeyDictionary()
 _COUNTING = threading.Lock()
 
 
@@ -1917,13 +2108,16 @@ def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     beside the custom calls it runs whose work neither counts
     (`StepFlops.unsized`, `sizes`) and the launches XLA's Rime pass declined (`declined_launches`)."""
     module = _native_held(source)
-    if module is None:
-        return None
+    return None if module is None else _module_flops(module, *_read(module, described=False))
+
+
+def _module_flops(module: hlo.NativeModule, computations: dict[str, _Computation], entry: str | None
+                  ) -> StepFlops | None:
+    """`hlo_flops` of `module`, read for a count alone (`_read`, `computations` and `entry`)."""
     declines = declined_launches(module)
     if declines:
         logging.getLogger(__name__).warning(
             "XLA inlined composites declined after partitioning: %s", declines)
-    computations, entry = _read(module, described=False)
     if entry is None:
         return None
     found = _inclusive(entry, computations, {})

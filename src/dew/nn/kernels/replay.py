@@ -12,7 +12,7 @@ import numpy as np
 from jax._src import config as jax_config
 from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
-from dew._coordination import interrupts_let_within
+from dew._interrupts import interrupts_let_within
 from dew.nn.kernels import refusals
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ def replayed(closed, placed: Certifying, name: str) -> jax.stages.Lowered:
 def lowered_on(traced: jax.stages.Traced, device: Device | None) -> jax.stages.Lowered:
     """`traced` lowered with `device` JAX's default where given (a certification's program, lowered for the
     device its placement names), set and put back with interrupts held
-    (`dew._coordination.interrupts_let_within`): a block entered as a call, past which an interrupt lands
+    (`dew._interrupts.interrupts_let_within`): a block entered as a call, past which an interrupt lands
     before its exit is armed, would leave this thread's default device a compile-only GPU's."""
     return interrupts_let_within(contextlib.nullcontext() if device is None else jax.default_device(device),
                                  traced.lower)

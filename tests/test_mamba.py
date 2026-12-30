@@ -1,5 +1,6 @@
 """Selective scan gradients, step formation and forked Mamba continuations."""
 
+import contextlib
 import functools
 
 import jax
@@ -93,18 +94,19 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
     them, what its own row of its ancestors and itself gives (check 1; `forks_support`): its selective scan
     enters each document's own state (`recurrence_selective.selective_scan`'s `entered`), on the portable math
     and on Rime's walk (`kernel`; its forked walk, one span a row through its forks table, planned for an sm90
-    and lowered to its composites' meaning off a GPU). Over 32 rows, where JAX's own fp32 sum of its skip's
+    and lowered to its composites' meaning off a GPU, `rime_routes`, where the layer's products stay the
+    host's: its kernels' gradients summed in Dew's blocks, not in those XLA:CPU's library sizes by the host's
+    L1 data cache, which under a GPU assumed for the whole call parted the arms on a 48 KB host, `out_proj`
+    1.73 times its own rows' error). Over 32 rows, where JAX's own fp32 sum of its skip's
     gradient parted the arms (`D` 1.63 to 1.78 times its own rows' error), which Dew's one broadcast sums
     alike (`precision.broadcast_summed`, row 14320); at widths whose step projection's gradient check 1
     resolves at its declared seeds under the gate's switch (its kernel `[2, 16]` sized 128 to over 512 seeds
     there, `[8, 32]` 32)."""
-    from generation_support import interprets
-
-    from dew.nn.kernels import generation
+    from generation_support import interprets, rime_routes
 
     mixer = Mamba(emb_features=16, intermediate_size=32, state_size=4, time_step_rank=8, chunk_size=4)
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 16), jnp.float32))
-    with generation.assumed("sm90" if kernel == "rime" and interprets() else None, interpreted=False):
+    with rime_routes("sm90") if kernel == "rime" and interprets() else contextlib.nullcontext():
         assert_forks_as_own_rows(mixer, variables, 16, layout, "Mamba", rows=32, gradient_seeds=64,
                                  selective_scan=kernel)
 
