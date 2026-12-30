@@ -645,15 +645,21 @@ class FileStore:
 
     def read(self,key:str,limit:int=MAX_BYTES) -> tuple[int,bytes|None]:
         for _ in range(TRIES):
-            version,path,size=self.current(key)
-            if not size:
+            if not (version := self.newest(key)):
                 return version, None
-            if size > limit + (limit >> 10) + 64:  # What `_packed` adds to a body at most.
-                raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
+            path = self.versions(key)/f'{version:0{WIDTH}d}'
             try:
-                data = path.read_bytes()
+                # Its size as it is open: one more look by its path was a quarter of a plan's time.
+                with path.open("rb") as held:
+                    if (size := os.fstat(held.fileno()).st_size) > limit + (limit >> 10) + 64:  # `_packed`'s.
+                        raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
+                    data = held.read()
             except FileNotFoundError:
                 continue
+            if not size:
+                if self.newest(key) != version:
+                    continue
+                return version, None
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
             if len(body := _unpacked(path, data)) > limit:
