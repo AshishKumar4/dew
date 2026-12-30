@@ -57,18 +57,23 @@ class Combined:
         return Gather(self.order, self.table.shape[1], in_range=True)
 
 
-def summed(out, combined: Combined | None):
-    """The product's rows `out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`),
-    after its `initial` where given: at least fp32 and the weights' and the initial's width, rounded once to
-    the rows' dtype (or kept in at least fp32 when `combined.wide`), on the routed sums' launch where its
-    selector takes it; `out` as it is for no `combined`."""
-    if combined is None:
-        return out
-    table, weights, initial = combined.table, combined.weights, combined.initial
-    out_dtype = at_least_fp32(out.dtype) if combined.wide else None
+def summed_routes(out: jax.Array, table: jax.Array, weights: jax.Array,
+                  initial: jax.Array | None = None, *, wide: bool = False) -> jax.Array:
+    """`out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`) after `initial`:
+    at least fp32 and the weights' and initial's width, rounded once to `out.dtype` (or kept in at least
+    fp32 when `wide`), on the routed sums' launch where its selector takes it."""
+    out_dtype = at_least_fp32(out.dtype) if wide else None
     if routed_kernel(out, table, weights, initial=initial, output=out_dtype) == 'rime':
         return gather_sum(out, table, weights, initial=initial, dtype=out_dtype)
     return weighted(out, table, weights, initial, out_dtype=out_dtype)
+
+
+def summed(out, combined: Combined | None):
+    """The product's rows `out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`),
+    after its `initial` where given (`summed_routes`); `out` as it is for no `combined`."""
+    if combined is None:
+        return out
+    return summed_routes(out, combined.table, combined.weights, combined.initial, wide=combined.wide)
 
 
 def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array, initial: jax.Array | None = None,

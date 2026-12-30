@@ -2042,7 +2042,7 @@ def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
     assert_rows_near(dm2_p.reshape(-1, 48), dm2_pr.reshape(-1, 48), "paired_wide_copy_dm2", scaled=2e-2)
 
     # Non-`gemm` consumers (indexing, arithmetic, `astype`, `jnp.asarray`) fall back via `__jax_array__`
-    # to `compute_read(master, copy)`, preserving exact primal bits and `f32` master gradients.
+    # to `WideCopy.read_wide()`, preserving exact primal bits and `f32` master gradients.
     scales = jnp.asarray(rng.standard_normal((4, 32)), jnp.bfloat16)
     ids = jnp.asarray([0, 1, 2, 3] * 16, jnp.int32)
     sc_out, sc_pull = jax.vjp(
@@ -2075,15 +2075,12 @@ def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
             d_a, next_carry = derivatives.with_gradients_formed(d_a, next_carry)
         return d_a, next_carry
 
-    from dew.nn.copies import wide_read, wide_reads
-
     st_w_s = jax.ShapeDtypeStruct((2, 1, 128, 128), jnp.bfloat16)
 
     def stacked_step(a, copy_w, sz, back):
         def proj(tok, master):
-            with wide_reads():
-                return gemm.gemm(tok, wide_read(master, copy_w), sz, compute=jnp.bfloat16,
-                                 out_dtype=jnp.bfloat16, layer=jnp.int32(0))
+            return gemm.gemm(tok, WideCopy(master, copy_w), sz, compute=jnp.bfloat16,
+                             out_dtype=jnp.bfloat16, layer=jnp.int32(0))
 
         _, pull = jax.vjp(proj, a, jnp.zeros(copy_w.shape, jnp.float32))
         return pull(back)
@@ -2099,6 +2096,43 @@ def test_wide_copy_and_deferred_gradient_barrier_emit_f32_tgmm_into_add():
     assert deferred_tgmm == [("f32", ("stablehlo.add",))], deferred_tgmm
     assert default_tgmm == [("f32", ("stablehlo.optimization_barrier",))], default_tgmm
     assert stacked_tgmm == [("f32", ("stablehlo.optimization_barrier",))], stacked_tgmm
+
+
+@pytest.mark.mesh(devices=2)
+def test_wide_copy_carries_explicit_pair_through_expert_shares():
+    """Explicit `WideCopy` travels across `expert_shares.on_shares` (`manual_map`) directly without any
+    side table, matching ragged-dot forward/input/f32-master gradients on a 2-device tensor split."""
+    from jax.sharding import Mesh
+
+    from dew.nn.copies import WideCopy
+    from dew.nn.expert_shares import Shares, on_shares
+
+    rng = np.random.default_rng(79)
+    x = jnp.asarray(rng.standard_normal((64, 32)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((4, 32, 48)), jnp.bfloat16)
+    ct = jnp.asarray(rng.standard_normal((64, 48)), jnp.bfloat16)
+    sizes = jnp.asarray([16, 16, 16, 16], jnp.int32)
+    out_ref, pull_ref = jax.vjp(
+        lambda a, m: jax.lax.ragged_dot(a, m.astype(jnp.bfloat16), sizes,
+                                        preferred_element_type=jnp.float32).astype(jnp.bfloat16),
+        x, w.astype(jnp.float32),
+    )
+    dx_ref, dm_ref = pull_ref(ct)
+    sh_mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",))
+    with jax.set_mesh(sh_mesh):
+        sh_out, sh_pull = jax.vjp(
+            lambda a, m: on_shares(
+                lambda x_, ks, sz_, sc_, b_: gemm.gemm(
+                    x_, ks[0], sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16),
+                (Shares((), ("tensor",)),), a, (WideCopy(m, w),), sizes,
+            ),
+            x, jnp.zeros(w.shape, jnp.float32),
+        )
+        sh_dx, sh_dm = sh_pull(ct)
+    assert sh_dm.dtype == jnp.float32
+    assert_rows_near(sh_out, out_ref, "shares_wide_copy_out", scaled=1e-2)
+    assert_rows_near(sh_dx, dx_ref, "shares_wide_copy_dx", scaled=2e-2)
+    assert_rows_near(sh_dm.reshape(-1, 48), dm_ref.reshape(-1, 48), "shares_wide_copy_dm", scaled=2e-2)
 
 
 def test_explicit_sequence_mesh_launches_projections_and_row_kernels():

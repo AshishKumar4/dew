@@ -116,6 +116,12 @@ DEFAULT_RULES: LogicalAxisRules = (
     ("exp", (EXPERT_AXIS, FSDP_AXIS)),
     ("exp", EXPERT_AXIS),
     ("exp", FSDP_AXIS),
+    # Batching and knot-table stack axes that keep every matrix whole on every device: an explicit None rule
+    # lets `sharding.ruled` honor declarations such as compact grouped LoRA `('groups', None, None)` and
+    # write-control `(LOOP_ROWS, None, None)` instead of falling back to FSDP shape sharding, while retaining
+    # the logical axis for Muon (`muon_axes.BATCH_AXES`).
+    ("groups", None),
+    (LOOP_ROWS, None),
     ("vocab", (FSDP_AXIS, TENSOR_AXIS)),
     ("mlp", TENSOR_AXIS),
     ("mlp", FSDP_AXIS),

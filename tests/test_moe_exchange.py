@@ -1389,10 +1389,15 @@ def test_an_overflowing_exchanges_rounds_add_their_kernel_gradients_as_rimes_lau
 
     shards, count, top_k, width, features, experts = 4, 128, 8, 256, 256, 16
 
-    def project(rows, sizes, ids, banks):
-        up, down = banks
-        hidden = jax.nn.relu(gemm.gemm(rows, up, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16))
-        return gemm.gemm(hidden, down, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16), ()
+    class _WideProject:
+        accepts_wide_copy = True
+
+        def __call__(self, rows, sizes, _ids, banks):
+            up, down = banks
+            hidden = jax.nn.relu(gemm.gemm(rows, up, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16))
+            return gemm.gemm(hidden, down, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16), ()
+
+    project = _WideProject()
 
     def exchanged(x, indices, ups, downs):
         out = _exchange_shard(project, x, indices, (ups, downs), None, num_experts=experts, axes=("expert",),

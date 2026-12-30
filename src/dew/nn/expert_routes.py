@@ -21,8 +21,8 @@ from dew.mesh import logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
-from .kernels.combined import Combined, weighted
-from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
+from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.routed import gather_dot, routed_kernel, routes_summed
 from .precision import at_least_fp32, widened
 from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
@@ -244,14 +244,10 @@ def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array
 
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
                     *initial: jax.Array, wide: bool = False) -> jax.Array:
-    """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
-    (`routed.ROUTED`), from the `initial` term where given."""
-    table = inverse.reshape(weights.shape)
-    init = next(iter(initial), None)
-    out_dtype = at_least_fp32(projected.dtype) if wide else None
-    if routed_kernel(projected, table, weights, initial=init, output=out_dtype) == 'rime':
-        return gather_sum(projected, table, weights, initial=init, dtype=out_dtype)
-    return _combined_meaning(projected, weights, order, inverse, *initial, wide=wide)
+    """`_combined_routes`' value: delegates forward combine routing to `kernels.combined.summed_routes`."""
+    del order
+    return summed_routes(projected, inverse.reshape(weights.shape), weights, next(iter(initial), None),
+                         wide=wide)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
