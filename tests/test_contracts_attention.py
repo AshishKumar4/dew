@@ -268,10 +268,10 @@ def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keep
     tensor axis of two, its queries' positions split over all three and its keys' over the sequence and
     tensor axes, its values placed as the keys or on no mesh (a jit's closure's), with a dense bias `[Q, K]`
     its queries' positions split over the data axis, or `[K]` replicated (broadcast to the logits, its
-    keys' positions alone): the tensor axis, which their logits would hold twice, comes off both, and the
-    data axis, which the queries alone split, stays on them and on the bias, each device taking its own
-    queries' rows, a value placed nowhere as it is; it computes what the call off any mesh does, bit for bit,
-    its output split over the data axis as its queries are, the bias never gathered."""
+    keys' positions alone): the tensor axis, which their logits would hold twice, comes off the keys' alone,
+    and the queries keep every axis they split, data and tensor, and the bias its data axis, each device
+    taking its own queries' rows, a value placed nowhere as it is; it computes what the call off any mesh
+    does, bit for bit, its output split as its queries are, neither the queries nor the bias gathered."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.telemetry import hlo
@@ -301,10 +301,12 @@ def test_an_attention_whose_queries_split_their_positions_over_an_axis_more_keep
         found = step(*held)
         (module,) = hlo.compiled_modules(step.lower(*held).compile())
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
-    assert found.sharding.spec[1] == "data", found.sharding
+    assert found.sharding.spec[1] == ("data", "tensor"), found.sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]
-    assert (64, 64) not in gathered, gathered
+    # The bias whole, or a row's queries gathered over the tensor axis (each device's share of the data
+    # axis's rows of positions, `[B, 32, H, D]`): neither.
+    assert (64, 64) not in gathered and (2, 32, 2, 16) not in gathered, gathered
 
 
 def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):

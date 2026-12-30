@@ -559,6 +559,54 @@ def test_a_later_passs_bidirectional_blocks_on_a_sequence_axis_of_one_h100_compi
         jax.jit(pulled).trace(*arguments).lower().compile()
 
 
+def test_a_later_pass_over_forks_on_rows_and_sequences_of_h100s_keeps_its_rows_and_its_kernel():
+    """A later pass of a window of two over forks (`FORKED`), its tokens and coordinates split over Explicit
+    data and sequence axes of two compile-only H100s each as a step lays them, compiled forward and back:
+    each run's window reads its row's counts whole along the sequence alone (`layout.counted_whole`), so
+    nothing moves between the devices of a data axis (`sharded.collective_axes`, the counts' and their
+    bounds' integers as the values: the rows stay split), and its attention runs the kernel its route
+    prefers, never a generic one in its place."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+    from sharded import MOVES, collective_axes
+
+    from dew._devices import cuda_lowering
+    from dew.layout import Forks
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    layer = _layer(2)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    mesh = Mesh(np.asarray(compile_only_gpus("sm90", 4)).reshape(2, 2), ("data", "sequence"),
+                axis_types=(AxisType.Explicit,) * 2)
+    depth, held = Forks.depth_of(FORKED_PARENTS), Forks.held_of(FORKED_PARENTS)
+
+    def pulled(variables, first, later, segments, places, parents, cotangent):
+        tokens = coordinates(segments=segments, positions=places, max_segments=FORKED_PARENTS.shape[1])
+        forks = Forks(parents, depth=depth, held=held)
+        call = MixerCall(metadata=AttentionMetadata(coordinates=dataclasses.replace(tokens, forks=forks)))
+        out, pull = jax.vjp(_passes_under(layer, call), variables, first, later)
+        return out, pull(jax.sharding.reshard(cotangent, jax.typeof(out).sharding.spec))
+
+    def typed(shape, dtype, spec):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+    tokens, rows = PartitionSpec("data", "sequence", None), PartitionSpec("data", "sequence")
+    arguments = (jax.tree.map(lambda leaf: typed(leaf.shape, jnp.bfloat16, PartitionSpec()), variables),
+                 *(typed((ROWS, LENGTH, FEATURES), jnp.bfloat16, tokens) for _ in range(2)),
+                 *(typed((ROWS, LENGTH), jnp.int32, rows) for _ in range(2)),
+                 typed(FORKED_PARENTS.shape, jnp.int32, PartitionSpec("data", None)),
+                 typed((ROWS, LENGTH, FEATURES), jnp.bfloat16, tokens))
+    with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="xla", rms_norm="xla"), \
+            generation.routes() as routes:
+        # Lowered for CUDA by name: a host without a GPU picks no platform for a mesh of several of them.
+        compiled = jax.jit(pulled).trace(*arguments).lower(lowering_platforms=(cuda_lowering(),)).compile()
+    attended = [route for route in routes if route.choice == generation.Choice.ATTENTION]
+    assert attended and all(route.kernel == route.preferred for route in attended), attended
+    moved = {(kind, axes) for kind, axes in collective_axes(compiled, mesh)
+             if kind in MOVES and "data" in axes}
+    assert not moved, moved
+
+
 def _passes_under(layer: CausalSelfAttention, call: MixerCall):
     """`layer`'s first pass and then its later one under `call`, each call over one store of its own: the
     later pass's output."""

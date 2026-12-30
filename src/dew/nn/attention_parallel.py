@@ -181,21 +181,19 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     `mask`, `bias`, its queries' and keys' `prologues` (two `hooks.Hook`s or None, whose sides a route
     taking none applies beside them) and its visibility `ids` in their order, as an Explicit mesh may have
     typed them: the sequence axis off each (`mesh.sequence_whole`); where queries' and keys' positions share
-    an axis besides, which their logits would hold twice, that axis off theirs, each device still taking its
-    own queries' rows over the axes they alone split; then every operand read beside their positions placed
-    as they are: the values' positions on the keys' axes alone, a dense mask or bias as the logits, each
-    prologue's sides' positions as its operand's (`_sides_aligned`), a compact bias's terms by its own
-    statement of their positions (`PlacedBias`), and every id, read at queries and keys alike, with its
-    positions whole, its rows and heads kept (`visibility_axes`)."""
+    an axis besides, which their logits would hold twice, that axis off the keys' alone, each device still
+    taking its own queries' rows over every axis they split; then every operand read beside their positions
+    placed exactly as they lie (`_placed_dimensions`): the values' positions as the keys', a dense mask or
+    bias as the logits, each prologue's sides' positions as its operand's (`_sides_aligned`), a compact
+    bias's terms by its own statement of their positions (`PlacedBias`), and every id, read at queries and
+    keys alike, with its positions whole, its rows and heads kept (`visibility_axes`)."""
     # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
     names = tuple(ids)
     query, key, value, mask, bias, prologues, held = sequence_whole(
         (query, key, value, mask, bias, prologues, tuple(ids.values())))
-    if shared := _token_axes(query) & _token_axes(key):
-        query, key = (_repartitioned(each, _positions_on(lambda axis: axis not in shared))
-                      for each in (query, key))
-    queries, keys = _token_axes(query), _token_axes(key)
-    value = _repartitioned(value, _positions_on(keys.__contains__))
+    queries = _token_entry(query)
+    keys = _without(_token_entry(key), lambda axis: axis not in mesh_axes(queries))
+    key, value = (_placed_dimensions(each, {1: keys}) for each in (key, value))
     mask, bias = (_logits_aligned(each, queries, keys) for each in (mask, bias))
     prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
     held = tuple(
@@ -204,28 +202,16 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     return query, key, value, mask, bias, prologues, *held
 
 
-def _positions_on(keep):
-    """An edit of an operand's partitions `[B, S, ...]` (`_repartitioned`'s) keeping on its positions only the
-    mesh axes `keep` holds, every other dimension as it was."""
-    def edited(entries: tuple) -> tuple:
-        return entries[0], _without(entries[1], keep), *entries[2:]
-
-    return edited
-
-
-def _sides_aligned(hook, positions: set[str]):
+def _sides_aligned(hook, positions):
     """A prologue `hook` (`hooks.Hook`, or None) with its sides' positions (their `queries` or `keys`
     dimension, `Side.axes`: a rotation's angles name its operand's tokens `queries`, whichever it rotates)
-    on none but the mesh axes its operand's lie on (`positions`), every other placement as it was."""
+    placed as its operand's lie (`positions`, their partition entry; `_placed_dimensions`)."""
     if hook is None:
         return None
 
     def aligned(side):
-        def edited(entries: tuple) -> tuple:
-            return tuple(_without(entry, positions.__contains__) if axis in ("queries", "keys") else entry
-                         for entry, axis in zip(entries, side.axes, strict=True))
-
-        return dataclasses.replace(side, value=_repartitioned(side.value, edited))
+        named = {index: positions for index, axis in enumerate(side.axes) if axis in ("queries", "keys")}
+        return dataclasses.replace(side, value=_placed_dimensions(side.value, named))
 
     return dataclasses.replace(hook, sides=tuple(aligned(side) for side in hook.sides))
 
@@ -249,15 +235,15 @@ def _without(entry, keep):
     return kept_axes(P(entry), keep).partitions[0]
 
 
-def _token_axes(x) -> set[str]:
-    """The mesh axes an Explicit placement splits `x`'s positions `[B, S, ...]` over, none off one."""
+def _token_entry(x):
+    """The partition entry an Explicit placement places `x`'s positions `[B, S, ...]` on, None off one."""
     placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-    return set() if placed is None else set(mesh_axes(spec_partitions(placed.spec, x.ndim)[1]))
+    return None if placed is None else spec_partitions(placed.spec, x.ndim)[1]
 
 
 type Placing = Callable[[jax.Array, int], jax.Array]
-"""`(x, dimension) -> x` with `x`'s `dimension` on none but the mesh axes the queries' or the keys' positions
-lie on (`_logits_aligned`'s, `_placed_dimensions`)."""
+"""`(x, dimension) -> x` with `x`'s `dimension` placed as the queries' or the keys' positions lie
+(`_logits_aligned`'s, `_placed_dimensions`)."""
 
 
 @runtime_checkable
@@ -270,22 +256,26 @@ class PlacedBias(Protocol):
     def placed(self, queries: Placing, keys: Placing) -> Self: ...
 
 
-def _placed_dimensions(x, placements: dict[int, set[str]]):
-    """`x` with each dimension `placements` names on none but its mesh axes (`mesh.kept_axes`), in one
-    reshard (`_repartitioned`), every other placement as it was."""
+def _placed_dimensions(x, placements: dict):
+    """`x` with each dimension `placements` names placed on its partition entry, as the positions it holds
+    lie (a dimension of one, a broadcast, whole: JAX's broadcasting reads no placement of it), every other
+    dimension as it was less the mesh axes those take, in one reshard (`_repartitioned`)."""
     def edited(entries: tuple) -> tuple:
-        kept = {dimension % len(entries): axes for dimension, axes in placements.items()}
-        return tuple(_without(entry, kept[index].__contains__) if index in kept else entry
+        named = {dimension % len(entries): entry for dimension, entry in placements.items()}
+        placed = {index: entry if x.shape[index] != 1 else None for index, entry in named.items()}
+        taken = {axis for entry in placed.values() for axis in mesh_axes(entry)}
+        return tuple(placed[index] if index in placed else _without(entry, lambda axis: axis not in taken)
                      for index, entry in enumerate(entries))
 
     return _repartitioned(x, edited)
 
 
-def _logits_aligned(x, queries: set[str], keys: set[str]):
+def _logits_aligned(x, queries, keys):
     """A mask or bias read beside the logits `[..., Q, K]` placed as they lie: a compact bias by its own terms
     (`PlacedBias`, each term placed on its own dimension); a dense one, broadcast to the logits (a scalar,
-    `[K]`, `[Q, K]` and on), with its queries' positions, where it holds them, on none but the axes `queries`
-    names and its keys' on none but those of `keys`, in one reshard; any other form as it is."""
+    `[K]`, `[Q, K]` and on), with its queries' positions, where it holds them, placed as the queries' lie
+    (`queries`, their partition entry) and its keys' as the keys' (`keys`), in one reshard; any other form as
+    it is."""
     if isinstance(x, PlacedBias):
         return x.placed(lambda term, dimension: _placed_dimensions(term, {dimension: queries}),
                         lambda term, dimension: _placed_dimensions(term, {dimension: keys}))
