@@ -599,6 +599,26 @@ def test_a_repeated_join_read_in_turn_reads_each_pass_of_its_shuffled_member_as_
     assert resumed == [whole(batch) for batch in batches[at + 1:]]
 
 
+def test_a_repeat_inside_a_joined_member_reads_on_past_the_passes_it_reached():
+    """A concatenation whose first member repeats a shuffled expansion twice, itself repeated twice: the
+    member reopened by the outer repeat reads on past the passes its own repeat reached, four passes of its
+    rows, each in an order of its own, never one read again (row 21235's review: the member reopened at the
+    outer repeat's pass, which read its own second pass again)."""
+    shuffled = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=3).flat_map(
+        _halves, identity="halves@1")
+    other = Memory([{"i": np.int64(100 + index)} for index in range(4)]).flat_map(
+        _halves, identity="halves@1")
+    data = compile(concat([shuffled.repeat(2), other]).repeat(2).batch(1), read="indexed", seed=0,
+                   loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        read = [_held(batch)[0] for batch in stream]
+    # The member's documents in the order each pass read them: a document's halves read together.
+    documents = [row // 10 for row in read if row < 1000 and row % 10 == 0]
+    passes = [tuple(documents[at:at + 16]) for at in range(0, 64, 16)]
+    assert len(documents) == 64 and all(sorted(each) == list(range(16)) for each in passes), read
+    assert len(set(passes)) == 4, passes
+
+
 def test_an_endless_stream_whose_window_shuffle_a_cut_follows_is_refused_at_its_first_empty_pass():
     """A stream (an expansion) shuffled in a window, cut to its first row and filtered of every row, repeated
     endlessly: its window draws each pass as it drew the first, and no step under it reads the indexed rows'

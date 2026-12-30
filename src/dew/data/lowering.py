@@ -1948,7 +1948,7 @@ class _Build:
         stream (`Shuffle.streaming`), whole where they are indexed, holding the counts of the examples its
         units carry where `held` says (an order of what the units are, `counted` False, holds none)."""
         if isinstance(stage, Shuffle):
-            if isinstance(rows, pygrain.MapDataset) and stage.block_shards is None:
+            if isinstance(rows, pygrain.MapDataset):  # Whole, in windows or by blocks: each reads its epoch.
                 self.reordering.add((id(pipeline), at))
             stage = self.ordered(stage if isinstance(rows, pygrain.MapDataset) else stage.streaming())
         if record_stage_of(stage):

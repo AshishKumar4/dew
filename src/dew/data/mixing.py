@@ -394,32 +394,62 @@ class _KeepAccepted:
 COUNTER = "dew.corpus_counts"
 """A corpus counter's key in its Grain position."""
 PASS = "dew.pass"
-"""The pass of indexed rows a stream reads in its position (`dew.data.passes.IndexedStream`), and the pass a
-reader that opens its parts as it reads them opens each at (a mix's member, `_MixRead`; a place of a
-sequential read, `dew.data.shards._SequentialIterator`): from 0, which a position before it was named
-holds."""
+"""The pass of indexed rows a stream reads in its position (`dew.data.passes.IndexedStream`): from 0, which a
+position before it was named holds."""
+OPENING = "dew.opening"
+"""In the position of a reader that opens its parts as it reads them (a mix's member, `_MixRead`; a place of a
+sequential read, `dew.data.shards._SequentialIterator`), the passes of indexed rows a part opens at
+(`opened`): those after the passes it reached when a repeat read it last (`reached`), which the repeat's
+rewind names (`rewound`)."""
+ENDED = "dew.ended"
+"""In a sequential read's position, the passes each place it read to its end reached (`reached`)."""
 
 
-def at_pass(state: object, number: int) -> object:
-    """`state`, a position a reader just opened holds, with every pass of indexed rows in it (`PASS`) the
-    `number`th, its parts' readers' and the rows' under them alike."""
+def reached(state: object) -> object:
+    """The passes of indexed rows a position holds (`PASS`), every other part of it left out, the
+    mappings and sequences leading to them kept; None where it holds none."""
     match state:
         case Mapping():
-            return {key: number if key == PASS else at_pass(part, number) for key, part in state.items()}
+            kept = {key: part if key == PASS else reached(part) for key, part in state.items()}
+            held = {key: part for key, part in kept.items() if part is not None}
+            return held or None
+        case list() | tuple():
+            parts = [reached(part) for part in state]
+            return parts if any(part is not None for part in parts) else None
+    return None
+
+
+def _following(passes: object) -> object:
+    """`passes` (`reached`), each the pass after it."""
+    match passes:
+        case Mapping():
+            return {key: integer(part, "a pass of indexed rows") + 1 if key == PASS else _following(part)
+                    for key, part in passes.items()}
         case list():
-            return [at_pass(part, number) for part in state]
-        case tuple():
-            parts = [at_pass(part, number) for part in state]
-            return state._make(parts) if isinstance(state, _NamedTuple) else tuple(parts)
+            return [_following(part) for part in passes]
+    return passes
+
+
+def _placed(state: object, passes: object) -> object:
+    """`state` with each pass of indexed rows `passes` names (`OPENING`) where it names it."""
+    match state, passes:
+        case Mapping(), Mapping():
+            return {key: passes[key] if key == PASS and key in passes
+                    else _placed(part, passes[key]) if key in passes else part for key, part in state.items()}
+        case (list() | tuple()), list() if len(state) == len(passes):
+            parts = [_placed(part, held) for part, held in zip(state, passes, strict=True)]
+            return (parts if isinstance(state, list) else state._make(parts) if isinstance(state, _NamedTuple)
+                    else tuple(parts))
     return state
 
 
-def opened[Opened: pygrain.DatasetIterator](reader: Opened, number: int) -> Opened:
-    """`reader`, a part a reader opens as it reads it, at pass `number` of the indexed rows under it
-    (`at_pass`): the one way a part opened past a repeat's first pass reads its own pass of them, as a
-    part open throughout the pass is moved on by the repeat's rewind (`rewound`)."""
-    if number:
-        reader.set_state(at_pass(reader.get_state(), number))
+def opened[Opened: pygrain.DatasetIterator](reader: Opened, passes: object) -> Opened:
+    """`reader`, a part a reader opens as it reads it, at the passes of indexed rows `passes` names
+    (`OPENING`): the one way a part a repeat reopens reads the passes after those it reached, as a part
+    open throughout the pass is moved on by the repeat's rewind (`rewound`), its own repeats' passes after
+    theirs too."""
+    if passes is not None:
+        reader.set_state(_placed(reader.get_state(), passes))
     return reader
 NUMBERS = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == COUNT)
 BY_KIND = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == KINDS)
@@ -1146,12 +1176,12 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         self._opened: pygrain.DatasetIterator[Batch] | None = None
         self._cached: Mapping[str, object] | None = None
         self._counted: Mapping[str, object] | None = None
-        self._pass = 0
-        """The pass of indexed rows it opens its member at (`opened`), which a repeat's rewind moves on."""
+        self._opening: object = None
+        """The passes of indexed rows it opens its member at (`OPENING`), which a repeat's rewind names."""
 
     def _open(self) -> pygrain.DatasetIterator[Batch]:
         if self._opened is None:
-            self._opened = opened(iter(self._source), self._pass)
+            self._opened = opened(iter(self._source), self._opening)
             if self._counted is not None:
                 self._opened.set_state(rewound(self._opened.get_state(), self._counted))
                 self._counted = None
@@ -1168,13 +1198,13 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
 
     def get_state(self) -> Mapping[str, object]:
         if self._opened is None:
-            return {_UNOPENED: self._counted, PASS: self._pass}
+            return {_UNOPENED: self._counted, OPENING: self._opening}
         if self._cached is None:
             self._cached = self._opened.get_state()
-        return {"parent": self._cached, PASS: self._pass}
+        return {"parent": self._cached, OPENING: self._opening}
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        self._pass = integer(state.get(PASS, 0), "a mixed corpus's pass")
+        self._opening = state.get(OPENING)
         if _UNOPENED in state:
             held = state[_UNOPENED]
         else:
@@ -1266,26 +1296,22 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
     the position it holds now, open or not, whose counters, every one its stages keep, it takes on as it
     opens again."""
     if _UNOPENED in start:
-        kept: dict[str, object] = {_UNOPENED: current.get("parent", current.get(_UNOPENED))}
-        if PASS in start:
-            kept[PASS] = _passed(start, current, advancing)
-        return kept
+        carried = current.get("parent", current.get(_UNOPENED))
+        # The member reopens past the passes it reached as this pass read it, or as an earlier one did.
+        return {_UNOPENED: carried,
+                OPENING: _following(reached(carried)) if advancing else start.get(OPENING)}
+    if ENDED in start:  # A sequential read: each place reopens past the passes it reached.
+        ended = record(current.get(ENDED, {}), "a sequential read's ended places")
+        return {**start, OPENING: {place: _following(passes) for place, passes in ended.items()}
+                if advancing else start.get(OPENING, {})}
     shared = [key for key in start if key in current]
     parts = _rewound_parts([start[key] for key in shared], [current[key] for key in shared], advancing)
     kept = {**start, **dict(zip(shared, parts, strict=True))}
     if COUNTER in start and COUNTER in current:
         kept[COUNTER] = current[COUNTER]
-    if PASS in start:
-        kept[PASS] = _passed(start, current, advancing)
+    if advancing and PASS in start and PASS in current:
+        kept[PASS] = integer(current[PASS], "a pass of indexed rows") + 1
     return kept
-
-
-def _passed(start: Mapping[str, object], current: Mapping[str, object], advancing: bool) -> object:
-    """The pass a rewound position holds (`rewound`): the one after `current`'s where the repeat advances,
-    else `start`'s."""
-    if advancing and PASS in current:
-        return integer(current[PASS], "a pass of indexed rows") + 1
-    return start[PASS]
 
 
 def _rewound_parts(start: Sequence[object], current: Sequence[object], advancing: bool) -> Sequence[object]:
