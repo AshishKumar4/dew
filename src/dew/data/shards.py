@@ -411,7 +411,7 @@ class _SequentialIterator(grain.DatasetIterator):
         position = _sequential_position(state)
         self.place = integer(position["place"], "sequential shard pass's place")
         read = record(position.get(READ) or {}, "a sequential read's places read")
-        self._last = {place: json_value(passes, "a sequential read's places read") for place, passes in read.items()}
+        self._last = {place: json_value(passes, "a place's passes read") for place, passes in read.items()}
         self._advancing = bool(position.get(ADVANCING, False))
         rows = position["rows"]
         if rows is not None:
