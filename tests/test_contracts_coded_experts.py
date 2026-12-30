@@ -30,9 +30,11 @@ from dew.interop.codecs import source_quantization
 from dew.interop.decoder_parts import ExportRefused
 from dew.interop.drawn import initialized
 from dew.interop.sources import load_shards
-from dew.mesh import DEFAULT_RULES
+from dew.mesh import DEFAULT_RULES, mesh_axes
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.coded_experts import fp8_experts_product
 from dew.nn.coded_rows import (
+    RoundedRows,
     coded_rows,
     fp8_bank_product,
     fp8_linear_product,
@@ -707,6 +709,9 @@ def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows
     with jax.set_mesh(mesh) if mesh else contextlib.nullcontext(), nn.logical_axis_rules(DEFAULT_RULES):
         assert_as_exact(jax.jit(dew), jax.jit(stated), draw,
                         f'an FP8 Linear of {width} and {inner}, {rows} rows, {axes}, fsdp {fsdp}', seeds=16)
+        if mesh and fsdp == 2 and width == 256:
+            # The axis splitting the rows and the matrix's inputs leaves each device the rows it held.
+            assert 'fsdp' in mesh_axes(jax.jit(dew)(*draw(0))[0].sharding.spec[0])
     x, bank, _, _ = draw(0)
     held = {'params': {'plain': {'bias': jnp.zeros((inner,), jnp.bfloat16)}},
             QUANTIZATION: {'plain': {**record.declared()['plain'], 'kernel': bank}}}
@@ -784,7 +789,7 @@ def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, laun
     x = shape((8, depth), jnp.bfloat16)
 
     def product(x, bank):
-        return fp8_linear_product(x, 'fp8_128', bank, axes, wide=False)
+        return fp8_linear_product(x, 'fp8_128', bank, axes, out_dtype=x.dtype)
 
     mesh = generation.gpu_mesh(MeshSpec(tensor=2).build(jax.devices()[:2]), 'sm90')
     with (generation.assumed('sm90'), jax.sharding.use_abstract_mesh(mesh),
@@ -796,6 +801,27 @@ def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, laun
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
     assert taken and {route.kernel for route in taken} == {'rime' if launched else 'xla'}, taken
     assert launched or taken[0].refusal is not None and taken[0].refusal.code == 'placement', taken
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize('experts', [False, True], ids=['linear', 'experts'])
+def test_the_parts_of_a_split_fp8_banks_input_gradient_add_before_they_round(experts):
+    """Each device forms the input's gradient of its own share of a bank's columns: where two large parts
+    cancel, the small one beside them is the gradient, which a part rounded to bf16 by itself has lost."""
+    bank = formats.Fp8Bank(jnp.ones((1, 256, 128), jnp.float8_e4m3fn), jnp.ones((1, 1, 256), jnp.float32))
+    moved = jnp.zeros((4, 256), jnp.bfloat16).at[:, jnp.asarray([0, 1, 128])].set(
+        jnp.asarray([1, 2.0**-12, -1], jnp.bfloat16))
+
+    def product(x):
+        if experts:
+            return fp8_experts_product(RoundedRows(x, 'fp8_128', x.dtype), None, bank,
+                                       EXPERT_AXES['gate_proj'], jnp.asarray([4], jnp.int32))
+        return fp8_linear_product(x, 'fp8_128', jax.tree.map(lambda plane: plane[0], bank), ('embed', 'mlp'),
+                                  out_dtype=x.dtype)
+
+    with jax.set_mesh(MeshSpec(tensor=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
+        back = jax.jit(lambda x: jax.vjp(product, x)[1](moved)[0])(jnp.ones((4, 128), jnp.bfloat16))
+    np.testing.assert_array_equal(back.astype(jnp.float32), 2.0**-12)
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])

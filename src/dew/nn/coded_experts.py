@@ -31,6 +31,7 @@ from dew.nn.moe import (
     adapted_rows,
     expert_projection,
 )
+from dew.nn.precision import at_least_fp32
 from dew.nn.residuals import Residual
 
 
@@ -43,7 +44,7 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     of the codes (`fp8_bank_product`), each device's over its share where a mesh splits the bank."""
     if isinstance(kernel.stack if isinstance(kernel, Layered) else kernel, formats.Fp8Bank):
         with _named(implementation):
-            out = _fp8_experts(rounded, table, kernel, EXPERT_AXES[name], group_sizes)
+            out = fp8_experts_product(rounded, table, kernel, EXPERT_AXES[name], group_sizes)
         return _scattered(out, scatter)
     coded = rounded.values
     project = functools.partial(expert_projection, kernel=kernel, dtype=compute, precision=precision,
@@ -59,32 +60,34 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     return _scattered((parts[0::2] + parts[1::2]).astype(compute), scatter)
 
 
-def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
+def fp8_experts_product(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKernel | Layered,
                  axes: LogicalAxes, group_sizes: jax.Array) -> jax.Array:
     """The `rounded` rows' product with an FP8 release's bank `kernel`, a scanned run's from its layer's first
     matrix on. Where mesh axes split the bank into shares of whole steps of 128 inputs and whole blocks of the
     rows' own format, each device codes and multiplies its share of the rows, a block's scale its own
-    channels' alone, and the shares' fp32 sums are added before their one rounding; any other split leaves
-    the product to XLA's (`fp8_bank_product`)."""
+    channels' alone, and the shares' fp32 sums are added before their one rounding, as their parts of the
+    rows' gradient are; any other split leaves the product to its selector over the whole
+    (`fp8_bank_product`)."""
     compute = rounded.compute
 
-    def product(rows: RoundedRows, held, table, sizes, wide: bool) -> jax.Array:
+    def product(rows: RoundedRows, held, table, sizes, out_dtype: Dtype) -> jax.Array:
         bank, first = (held.stack, held.layer * sizes.shape[0]) if isinstance(held, Layered) else (held, None)
         assert isinstance(bank, formats.Fp8Bank)
         flat = dataclasses.replace(bank, codes=bank.codes.reshape(-1, *bank.codes.shape[-2:]),
                                    scales=bank.scales.reshape(-1, *bank.scales.shape[-2:]))
-        return fp8_bank_product(rows.x, rows.codes, flat, sizes, table=table, first=first, wide=wide)
+        return fp8_bank_product(rows.x, rows.codes, flat, sizes, table=table, first=first,
+                                out_dtype=out_dtype)
 
     shares = block_shares(kernel, axes, fp8_share_block(rounded.form, rounded.x.shape[-1]))
     if shares is None:
-        return product(rounded, kernel, None if table is None else table.rows, group_sizes, wide=False)
+        return product(rounded, kernel, None if table is None else table.rows, group_sizes, compute)
     depth = shares.depth
 
     def shared(x, kernels, sizes, landed, bias) -> jax.Array:
         del landed, bias
         tokens, rows = (x.tokens, x.rows) if isinstance(x, Gathered) else (x, None)
-        out = product(RoundedRows(tokens.astype(compute), rounded.form, compute), kernels[0], rows, sizes,
-                      wide=bool(depth))
+        out = product(RoundedRows(tokens, rounded.form, compute), kernels[0], rows, sizes,
+                      at_least_fp32(compute) if depth else compute)
         return summed_shares(out, depth, compute)
 
     x = rounded.x if table is None else table._replace(tokens=rounded.x)

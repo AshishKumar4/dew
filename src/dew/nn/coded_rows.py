@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.typing import Dtype, PrecisionLike
+from jax.sharding import PartitionSpec as P
 
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.fake_quant import AMAX_FLOOR, FP8_ROWS, fp8_row_blocks, fp8_row_format, fp8_rows
@@ -201,16 +202,17 @@ def _to_steps(x: jax.Array) -> jax.Array:
 
 def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: jax.Array, *,
                      table: jax.Array | None = None, first: jax.Array | None = None,
-                     wide: bool = False) -> jax.Array:
+                     out_dtype: Dtype | None = None) -> jax.Array:
     """Each group's rows of `x` `[tokens, depth]`, rounded to `rows` (`fp8_row_codes`), those `table` names
     where given, times its matrix of `bank` `[bank, depth, width]` from the matrix `first` on: codes by codes,
-    each 128-deep step's fp32 sum times its row's and its column's scale, rounded once to `x`'s dtype or left
-    `wide` (`gemm.blockwise_fp8_product`), as vLLM multiplies an FP8 release. Its derivative passes the
-    rows' rounding straight through, `x`'s own product, and the bank, a checkpoint's codes, has none."""
+    each 128-deep step's fp32 sum times its row's and its column's scale, rounded once to `out_dtype`, `x`'s
+    where none is given (`gemm.blockwise_fp8_product`), as vLLM multiplies an FP8 release. Its derivative
+    passes the rows' rounding straight through, `x`'s own product in `x`'s dtype, and the bank, a checkpoint's
+    codes, has none."""
     held = bank.admitted()
     # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
     planes = jnp.asarray(held.codes), jnp.asarray(held.scales)
-    return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, wide)
+    return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, jnp.dtype(out_dtype or x.dtype))
 
 
 def fp8_share_block(form: str, depth: int) -> int:
@@ -221,55 +223,67 @@ def fp8_share_block(form: str, depth: int) -> int:
 
 
 def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str | None, ...] | None, *,
-                       wide: bool) -> jax.Array:
+                       out_dtype: Dtype) -> jax.Array:
     """`x` `[..., depth]`, rounded to `form`'s rows, times the one `matrix` of an FP8 release's Linear, its
-    logical `axes` `[depth, width]` where it declares them (`fp8_bank_product`, `wide` as its own). Under a
-    mesh each device multiplies the rows it holds by its share of the matrix, their fp32 sums added over a
-    split depth before their one rounding; where a split cuts a block (`expert_shares.block_shares`), the
-    product is its selector's over the whole."""
+    logical `axes` `[depth, width]` where it declares them (`fp8_bank_product`), in `out_dtype`. Under a mesh
+    each device multiplies the rows it holds by its share of the matrix, their fp32 sums added over a split
+    depth before their one rounding, as the parts of the rows' gradient are over a split width. An axis that
+    splits the depth and the rows both hands each device every row's share of the depth and scatters their
+    sums back to the rows it held. Where a split cuts a block (`expert_shares.block_shares`), the product is
+    its selector's over the whole."""
     from dew.mesh import mesh_axes, spec_partitions
     from dew.nn.expert_shares import block_shares, summed_shares
     from dew.nn.precision import widened
     from dew.nn.sharding import manual_map, rows_on_mesh
 
-    dtype, stored = x.dtype, at_least_fp32(x.dtype) if wide else x.dtype
+    compute = x.dtype
     bank = jax.tree.map(lambda plane: jnp.asarray(plane)[None], matrix)
 
-    def product(x: jax.Array, bank: Fp8Bank, wide: bool) -> jax.Array:
-        rows = x.astype(dtype).reshape(-1, x.shape[-1])
-        out = fp8_bank_product(rows, fp8_row_codes(rows, form), bank, jnp.full((1,), len(rows), jnp.int32),
-                               wide=wide)
+    def product(x: jax.Array, bank: Fp8Bank, out_dtype: Dtype) -> jax.Array:
+        rows = RoundedRows(x.reshape(-1, x.shape[-1]), form, compute)
+        out = fp8_bank_product(rows.x, rows.codes, bank, jnp.full((1,), len(rows.x), jnp.int32),
+                               out_dtype=out_dtype)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     shares = block_shares(bank, (None, *(axes or (None, None))), fp8_share_block(form, x.shape[-1]))
     if shares is None:
-        return product(x, bank, wide)
+        return product(x, bank, out_dtype)
     depth, width = shares
-    # The rows stay on the devices that hold them, but over an axis that splits the matrix.
-    rows = [tuple(axis for axis in mesh_axes(part) if axis not in depth + width) or None
-            for part in spec_partitions(rows_on_mesh(x), x.ndim - 1)]
+    held = [mesh_axes(part) for part in spec_partitions(rows_on_mesh(x), x.ndim - 1)]
+    # Each dimension's axes that split nothing of the matrix, and those its partial sums scatter over.
+    apart = [tuple(axis for axis in over if axis not in depth + width) for over in held]
+    scattered = [tuple(axis for axis in over if axis in depth) for over in held]
 
     def shared(x: jax.Array, bank: Fp8Bank) -> jax.Array:
-        return summed_shares(product(x, bank, wide or bool(depth)), depth, stored)
+        if not depth:
+            return product(x, bank, out_dtype)
+        sums = product(x, bank, at_least_fp32(compute))
+        for dimension, over in enumerate(scattered):
+            if over:
+                sums = jax.lax.psum_scatter(sums, over, scatter_dimension=dimension, tiled=True)
+        left = tuple(axis for axis in depth if not any(axis in over for over in scattered))
+        return summed_shares(sums, left, out_dtype).astype(out_dtype)
 
-    specs = jax.sharding.PartitionSpec(*rows, depth or None), shares.placed(bank)
-    # Entered in at least fp32, the devices' shares of the rows' gradient add there and round once.
-    return manual_map(shared, specs, jax.sharding.PartitionSpec(*rows, width or None))(widened(x), bank)
+    specs = P(*(kept or None for kept in apart), depth or None), shares.placed(bank)
+    landed = P(*(kept + over or None for kept, over in zip(apart, scattered, strict=True)), width or None)
+    # In at least fp32 from the map's edge to the product, whose parts of their gradient add there.
+    return manual_map(shared, specs, landed)(widened(x), bank)
 
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
-                    table: jax.Array | None, first: jax.Array | None, wide: bool) -> jax.Array:
+                    table: jax.Array | None, first: jax.Array | None, out_dtype: jnp.dtype) -> jax.Array:
     from dew.nn.kernels import gemm
     from dew.nn.sharding import launched_whole
 
+    del x
     codes, scales = planes
     return gemm.blockwise_fp8_product(rows.codes, _to_steps(codes), group_sizes, rows.scales, scales,
-                                      out_dtype=at_least_fp32(x.dtype) if wide else x.dtype, gather=table,
-                                      first=first, whole=launched_whole(rows, planes, group_sizes, table))
+                                      out_dtype=out_dtype, gather=table, first=first,
+                                      whole=launched_whole(rows, planes, group_sizes, table))
 
 
-def _fp8_bank_tangent(wide: bool, primals: tuple, tangents: tuple, value: jax.Array) -> jax.Array:
-    del wide
+def _fp8_bank_tangent(out_dtype: jnp.dtype, primals: tuple, tangents: tuple, value: jax.Array) -> jax.Array:
+    del out_dtype
     from dew.nn.kernels.formats import Fp8Bank
     from dew.nn.kernels.xla_products import xla_ragged_dot
 
@@ -291,7 +305,7 @@ _FP8_BANK_PRODUCT = contracted("test_an_fp8_banks_product_holds_every_order")(
 class RoundedRows:
     """Rows `x` `[tokens, depth]` rounded to `form`, in the form each product of them reads, each made once:
     their `values` in `compute` (`coded_rows`), or their `codes` where a bank holds an FP8 release's own
-    (`fp8_row_codes`)."""
+    (`fp8_row_codes`), of the values in `compute` where `x`, whose dtype its gradient takes, is wider."""
 
     def __init__(self, x: jax.Array, form: str, compute: Dtype):
         self.x, self.form, self.compute = x, form, compute
@@ -302,7 +316,7 @@ class RoundedRows:
 
     @functools.cached_property
     def codes(self) -> Fp8Rows:
-        return fp8_row_codes(self.x, self.form)
+        return fp8_row_codes(self.x.astype(self.compute), self.form)
 
 
 def by_row(sums: jax.Array, scales: jax.Array) -> jax.Array:
