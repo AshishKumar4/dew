@@ -609,6 +609,13 @@ FACT_STATES: set[int] = set()
 (`FactContext`), which the key of a trace held with the facts it read leaves out
 (`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
 
+SCOPE_STATES: set[int] = set()
+"""The places in JAX's trace context of Dew's contexts a trace reads only as the scope facts answer within
+(`dew._facts.scoped_fact`'s: Qwix's, `dew.nn.qwix_rules._scope`), which the key of a trace held with the
+facts it read leaves out as it does `FACT_STATES`: each fact it read is asked again in the scope it is taken
+in, and one reading none holds under any of their values (a span traced within a declared call's held rules,
+taken outside them)."""
+
 ADMITTED_STATES: set[int] = set()
 """The places of those (`FACT_STATES`) a run's execution admits rather than its model means: a server's
 steps' room (`WORKSPACE`), carried to another thread as any context is (`carried`), never to a rule JAX
@@ -647,11 +654,13 @@ class FactContext:
             yield
 
 
-def _context(default_value=None, *, priced: bool = True):
+def _context(default_value=None, *, priced: bool = True, portable: bool = True, scoping: bool = False):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
-    registered (`_registered`)."""
+    registered (`_registered`); `scoping`, one read only as the scope facts answer within (`SCOPE_STATES`)."""
     context = jax.make_user_context(default_value)
-    _registered(context, priced=priced)
+    _registered(context, priced=priced, portable=portable)
+    if scoping:
+        SCOPE_STATES.add(STATE_INDEX[context])
     return context
 
 
@@ -1092,8 +1101,8 @@ def apart_contexts(extra: set[contextvars.ContextVar] | frozenset[contextvars.Co
 
 def unrecorded_trace_context(*, facts_apart: bool = False, collecting_stated: bool = False) -> tuple:
     """`jax._src.config.trace_context()` with `KERNEL_SEEN` masked to `None`, `KERNEL_ROUTES` masked to `()`,
-    (when `facts_apart`) `FACT_STATES` masked to `None`, and (when `collecting_stated`) any active collecting
-    JAX user context masked to `COLLECTS`, without entering/exiting JAX user contexts."""
+    (when `facts_apart`) `FACT_STATES | SCOPE_STATES` masked to `None`, and (when `collecting_stated`) any
+    active collecting JAX user context masked to `COLLECTS`, without entering/exiting JAX user contexts."""
     traced = _jax_config().trace_context()
     seen_at, routes_at = STATE_INDEX[KERNEL_SEEN], STATE_INDEX[KERNEL_ROUTES]
     collect_indices = (
@@ -1102,16 +1111,16 @@ def unrecorded_trace_context(*, facts_apart: bool = False, collecting_stated: bo
               and traced[STATE_INDEX[ctx]] is not None)
         if collecting_stated else ()
     )
-    has_masked = traced[seen_at] is not None or traced[routes_at] != () or bool(collect_indices) or (
-        facts_apart and any(traced[at] is not None for at in FACT_STATES))
+    apart_states = FACT_STATES | SCOPE_STATES if facts_apart else ()
+    has_masked = traced[seen_at] is not None or traced[routes_at] != () or bool(collect_indices) or any(
+        traced[at] is not None for at in apart_states)
     if not has_masked:
         return traced
     masked = list(traced)
     masked[seen_at] = None
     masked[routes_at] = ()
-    if facts_apart:
-        for at in FACT_STATES:
-            masked[at] = None
+    for at in apart_states:
+        masked[at] = None
     for at in collect_indices:
         masked[at] = COLLECTS
     return tuple(masked)
@@ -1446,10 +1455,24 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
 def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """`function` run with a quantization provider's interception off, where Qwix is loaded (its
     `disable_interceptions`, qwix/_src/interception.py): a trace of Dew's own, a quantized attention's
-    backward, whose products are no model's for a rule to quantize. `function` itself where no provider can
-    intercept."""
+    forward and backward, whose products are no model's for a rule to quantize. The rules Qwix answers at
+    its call are held within it (`QWIX_RULES`, `dew.nn.qwix_rules.held_rules`) while its providers stand
+    (`QWIX_AROUND`), Qwix's dispatch suspended there: the quantized operation it realizes reads its call's
+    rules, and so does a declared call within it, whenever JAX traces that call's rule. `function` itself
+    where no provider can intercept."""
     interception = sys.modules.get("qwix._src.interception")
-    return function if interception is None else interception.disable_interceptions(function)
+    if interception is None:
+        return function
+    disabled = interception.disable_interceptions(function)
+
+    @functools.wraps(function)
+    def held(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        from dew.nn.qwix_rules import held_rules, interception_token
+
+        with QWIX_RULES(held_rules()), QWIX_AROUND(interception_token()):
+            return disabled(*args, **kwargs)
+
+    return held
 
 
 INTERCEPTED = _context(default_value=False)
@@ -1567,6 +1590,22 @@ where a call runs on its own, which sizes its scratch by its device's memory bes
 (`dew.nn.qsa._passes_held`), so a program reading none of it holds under every value; an execution's
 admission (`ADMITTED_STATES`), which no rule JAX traces later carries; registered after `STAGE_SITES` so
 existing labels never shift."""
+
+QWIX_RULES = _context(None, priced=False, scoping=True)
+"""Qwix's rules as a declared derivative's call held them (`dew.nn.qwix_rules.held_rules`: its providers'
+handlers captured, answering at any module): carried with the call to a rule JAX traces past it
+(`captured`: its reverse, once Qwix's interception ended with the call), so the reverse reads the rules its
+call was under, at the modules it runs, through their facts (`qwix_rule`), never a launch's price or name,
+which a refusal or a tuning names it by; read only as the scope those facts answer within
+(`dew.nn.qwix_rules._scope`, `SCOPE_STATES`), so a span reading no rule is held alike within and outside a
+call's held rules; registered after `WORKSPACE` so existing labels never shift."""
+
+QWIX_AROUND = _context(None, priced=False, portable=False, scoping=True)
+"""The providers of Qwix's a declared derivative's rule began within (`dew.nn.qwix_rules.interception_token`):
+its held rules (`QWIX_RULES`) answer while this thread's still are these, a provider entered or left within
+the rule its own; its providers' activations this process's alone (neither priced nor portable), read only
+as the scope Qwix's facts answer within (`SCOPE_STATES`); registered after `QWIX_RULES` so existing labels
+never shift."""
 
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX

@@ -1211,7 +1211,8 @@ class OuterProgram:
         exactly that program. A racing writer may not have published them yet."""
         with interrupts_held(), self._compiling:
             if reads is not None:
-                self._programs[program] = reads
+                if _facts.reusable(reads):
+                    self._programs[program] = reads
                 return reads
             found = self._programs.get(program)
         if found is None or not _facts.still(found):
@@ -1341,8 +1342,9 @@ class OuterProgram:
             if kept is None:
                 continue
             kept_reads = _facts.copied(kept.reads)
-            if (kept_reads.keys() == captured.keys()
-                    and all(kept_reads[k][1] == v for k, (_, v) in captured.items())):
+            if not _facts.reusable(kept_reads) or kept_reads.keys() != captured.keys():
+                continue
+            if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
                 return publish(kept.digest, kept.executable)
         executable, digest, accepted = self._compiled_digested(args, kwargs, joined)
         _facts.replay(accepted.reads)
@@ -1406,7 +1408,10 @@ class OuterProgram:
 
     def _kept_under(self, key: Hashable, kept: _Kept) -> None:
         """Keep `kept` under `key` (`_kept`), first, past any it replaces (its executable's or its
-        compile's). Called with `_compiling` held."""
+        compile's), none where its trace read what no fact states (`_facts.reusable`). Called with
+        `_compiling` held."""
+        if not _facts.reusable(kept.reads):
+            return
         self._kept[key] = (kept, *(each for each in self._kept.get(key, ()) if each.executable is not
                                    kept.executable and each.reserved != kept.reserved))
 
@@ -1927,26 +1932,7 @@ def _given_tuple(given) -> tuple:
 type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
-_SHARDING_MOD = None
 _KEYED_ENV = tuple(sorted(_environment.KEYED))
-
-
-def _sharding_mod():
-    global _SHARDING_MOD
-    if _SHARDING_MOD is None:
-        from dew.nn import sharding
-
-        _SHARDING_MOD = sharding
-    return _SHARDING_MOD
-
-
-def _at_default(variable: contextvars.ContextVar, held: Hashable) -> bool:
-    """Whether `variable`, holding `held` (`stated`), is one of Dew's read only with no fallback
-    (`_cache.elided_at_default`) holding its default, which no reader tells from its being unset: a trace
-    under a block that sets it so (`compiling.read_offline`) is the trace under none (a frontier's ladder of
-    plans, some read offline, traced its 41 written regions 119 times). Any other variable is keyed as it
-    holds."""
-    return variable in _cache.DEFAULTED_STATED and _cache.DEFAULTED_STATED[variable] == held
 
 
 def trace_context(*, facts_apart: bool = False, launch: bool = False,
@@ -1957,23 +1943,25 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False,
     concrete mesh in place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the
     step's own entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew,
     `sharding.STATED`); every other context variable set but those no trace reads (`_cache.untraced`), one of
-    Dew's read with no fallback holding its default as one unset (`_at_default`); Flax's logical axis rules;
-    Dew's environment variables that may change a computation (`dew._environment.KEYED`); whether XLA's flags
-    ask for deterministic operations (`_devices.deterministic_ops_requested`). With `facts_apart`, contexts
-    read only as facts leave it (`_cache.READ_AS_FACTS`, `_cache.FACT_STATES`). With `collecting_stated`,
-    active `_cache.COLLECTING` contexts state as `_cache.COLLECTS` directly. A Rime launch verdict excludes
-    `OUTSIDE_LAUNCH`."""
-    sharding = _sharding_mod()
+    Dew's read with no fallback holding its default as one unset (`_cache.elided_at_default`); Flax's logical
+    axis rules; Dew's environment variables that may change a computation (`dew._environment.KEYED`); whether
+    XLA's flags ask for deterministic operations (`_devices.deterministic_ops_requested`). With `facts_apart`,
+    contexts read only as facts or fact scopes leave it (`_cache.READ_AS_FACTS`, `_cache.FACT_STATES`,
+    `_cache.SCOPE_STATES`). With `collecting_stated`, active `_cache.COLLECTING` contexts state as
+    `_cache.COLLECTS` directly. A Rime launch verdict excludes `OUTSIDE_LAUNCH`."""
+    from dew.nn import sharding
+
     traced = _cache.unrecorded_trace_context(facts_apart=facts_apart, collecting_stated=collecting_stated)
     apart = _cache.apart_contexts(sharding.STATED, facts_apart=facts_apart, launch=launch)
     collecting = _cache.COLLECTING if collecting_stated else ()
+    defaulted = _cache.DEFAULTED_STATED
     variables = []
     for variable, value in contextvars.copy_context().items():
         if variable in apart or isinstance(value, decimal.Context):
             continue
         held = (_cache.COLLECTS if (collecting_stated and value is not None and variable in collecting)
                 else stated(value))
-        if not _at_default(variable, held):
+        if variable not in defaulted or defaulted[variable] != held:
             variables.append((variable, held))
     if len(variables) > 1:
         variables.sort(key=lambda pair: (pair[0].name, id(pair[0])))
@@ -2407,6 +2395,7 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
     with _records.scoped(_RAN, ran), _facts.recording() as reads:
+        _facts.entered()
         returned = call()
     return returned, reads if ran else None
 

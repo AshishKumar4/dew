@@ -8,6 +8,7 @@ import functools
 import os
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
@@ -234,32 +235,113 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
                            "Qwix's own PTQ decoder scanned and unrolled")
 
 
-def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
+@pytest.mark.parametrize("named", [False, True], ids=["the model's own", "a named layer its rule matches"])
+def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace(named):
     """A Dense layer Qwix quantizes directly (`qwix.quantize_model` with a provider that runs unjitted,
-    which sets none of Dew's quantization contexts), stepped through `dew.jit`: the rule its provider answers
-    within the call (`dew.nn.precision.qwix_rule`, read where the layer hands Qwix its product) is the
-    call's own, never the step's, where Qwix answers none, so the step's program is taken again at the next
-    identical call with no trace (`executable_only`)."""
+    which sets none of Dew's quantization contexts), the model's own or a named `proj` (no bias) a model
+    calls, under a rule matching `.*proj` alone, stepped through `dew.jit`: the rule its provider answers
+    within the call (`dew.nn.qwix_rules.qwix_rule`, read where the layer hands Qwix its product) is the
+    call's own, never the step's, where Qwix answers none (at its root, where the named layer's rule matches
+    nothing), so the step computes as JAX's jit computes the quantized model and its program is taken again
+    at the next identical call with no trace (`executable_only`)."""
     qwix = pytest.importorskip("qwix")
     import dew
     from dew.nn.dense import Dense
     from dew.telemetry.compiles import executable_only
 
-    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    model = qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
+    class Calling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Dense(16, use_bias=False, name="proj")(x)
+
+    rule = qwix.QtRule(module_path=".*proj" if named else ".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Calling() if named else Dense(16), qwix.QtProvider([rule], disable_jit=True))
     x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
     variables = model.init(jax.random.key(1), x)
     step = dew.jit(lambda x: model.apply(variables, x))
     first = step(x)
+    jitted = jax.jit(lambda x: model.apply(variables, x))(x)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(jitted), strict=True)
     with executable_only():
         again = step(x)
     np.testing.assert_array_equal(np.asarray(first), np.asarray(again), strict=True)
 
 
+def test_an_attention_qwix_quantizes_directly_runs_its_rules_launch():
+    """A causal attention call on Rime's launch in a model Qwix quantizes directly (`qwix.quantize_model`, an
+    int8 rule of activations and weights at every module, its provider unjitted, which sets none of Dew's
+    quantization contexts): the rule owns its products (`dew.nn.attention_quantized.owner`, read where Qwix
+    intercepts them), so its program runs Rime's quantized launch (`rime.attention` of the codes' scales,
+    its weights coded at each row's maximum, 127.5), never the whole products' launch, which on a GPU no
+    interception of Qwix's reaches."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.programs import equations
+
+    class Attending(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            return scaled_dot_product_attention(query, key, value, causal=True, implementation="rime")
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Attending(), qwix.QtProvider([rule], disable_jit=True))
+    operands = [jax.ShapeDtypeStruct((1, 4, 2, 16), jnp.float32)] * 3
+    program = jax.make_jaxpr(lambda *operands: model.apply({}, *operands))(*operands)
+    launches = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
+                for each in equations(program.jaxpr)
+                if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
+    coded = [each.get("rounds") == 127.5 and each.get("query_scales") is True for each in launches]
+    assert coded and all(coded), launches
+
+
+def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
+    """Two Dense layers Qwix quantizes directly under providers of different rules for one op (int8, fp8), in
+    one `dew.jit` step: each reads its own provider's rule (`dew.nn.qwix_rules.qwix_rule`, its scope each
+    provider entered its own, `_scope`), so the step computes as JAX's jit computes the two layers apart (a
+    compile of Qwix's fake quantization rounds as no eager run does), and is taken again at its next call
+    with no trace. (A provider swapped within the step's closure between its calls is no call of its own,
+    as under `jax.jit`.)"""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.dense import Dense
+    from dew.telemetry.compiles import executable_only
+
+    class Stacked(nn.Module):
+        first: nn.Module
+        second: nn.Module
+
+        @nn.compact
+        def __call__(self, x):
+            return self.second(self.first(x))
+
+    def quantized(dtype):
+        rule = qwix.QtRule(module_path=".*", weight_qtype=dtype, act_qtype=dtype)
+        return qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
+
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    int8, fp8 = quantized(jnp.int8), quantized(jnp.float8_e4m3fn)
+    model = Stacked(int8, fp8)
+    variables = model.init(jax.random.key(1), x)
+    step = dew.jit(lambda x: model.apply(variables, x))
+
+    def apart(first, second):
+        @jax.jit
+        def layers(x):
+            inner = first.apply({"params": variables["params"]["first"]}, x)
+            return second.apply({"params": variables["params"]["second"]}, inner)
+
+        return layers(x)
+
+    first = step(x)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(apart(int8, fp8)), strict=True)
+    with executable_only():
+        np.testing.assert_array_equal(np.asarray(step(x)), np.asarray(first), strict=True)
+
+
 def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_module():
     """One `dew.jit` contraction (`float32_einsum`) called plain, then within a module Qwix quantizes
     directly (`qwix.quantize_model`, its provider's jits left jitted, so the step's program is held) at the
-    same shapes: its plain program held Qwix's rule absent (`dew.nn.precision.qwix_rule`, read where none
+    same shapes: its plain program held Qwix's rule absent (`dew.nn.qwix_rules.qwix_rule`, read where none
     intercepts), which Qwix's interception answers otherwise, so the step is traced again there and computes
     as a step first called within the module, never as its plain program."""
     qwix = pytest.importorskip("qwix")
@@ -286,6 +368,276 @@ def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_mod
     first = qwix.quantize_model(Projected(cold), provider).apply(variables, x)
     np.testing.assert_array_equal(np.asarray(within), np.asarray(first), strict=True)
     assert not np.array_equal(np.asarray(within), np.asarray(plain))
+
+
+def test_one_contraction_step_in_two_sibling_modules_of_one_provider_reads_each_ones_rule():
+    """One `dew.jit` contraction (`float32_einsum`) called within two sibling modules of one model Qwix
+    quantizes directly, its provider's rules matching them apart (`left` int8, `right` fp8), at the same
+    shapes: its program at `left` held `left`'s rule (`dew.nn.qwix_rules.qwix_rule`, its scope the calling
+    module's path), which `right` answers otherwise, so the step is traced again there and each sibling
+    computes as one whose step is its own."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.precision import float32_einsum
+
+    def product(x, kernel):
+        return float32_einsum("bi,io->bo", x, kernel)
+
+    class Projected(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return self.step(x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+    class Siblings(nn.Module):
+        left: Callable
+        right: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return Projected(self.left, name="left")(x), Projected(self.right, name="right")(x)
+
+    provider = qwix.QtProvider([
+        qwix.QtRule(module_path="left", weight_qtype=jnp.int8, act_qtype=jnp.int8),
+        qwix.QtRule(module_path="right", weight_qtype=jnp.float8_e4m3fn, act_qtype=jnp.float8_e4m3fn)])
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    shared = dew.jit(product)
+    variables = Siblings(dew.jit(product), dew.jit(product)).init(jax.random.key(1), x)
+    left, right = qwix.quantize_model(Siblings(shared, shared), provider).apply(variables, x)
+    apart = qwix.quantize_model(Siblings(dew.jit(product), dew.jit(product)), provider).apply(variables, x)
+    np.testing.assert_array_equal(np.asarray(left), np.asarray(apart[0]), strict=True)
+    np.testing.assert_array_equal(np.asarray(right), np.asarray(apart[1]), strict=True)
+
+
+def test_one_step_applying_a_child_model_within_a_module_of_two_providers_reads_each_ones_rule():
+    """One `dew.jit` step applying a child model (its own root, `child.apply`) called within a named module
+    of a model Qwix quantizes directly under two providers whose rules match the child's root alone (int8,
+    fp8), at the same shapes: the child reads its provider's rule within a scope of its own, which never
+    reaches the step's recording, but the step's program holds the scope it opened in (its provider's), so
+    the step is traced again under the second and computes under each as a step of its own."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.precision import float32_einsum
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return float32_einsum("bi,io->bo", x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    child = Child()
+    variables = child.init(jax.random.key(1), x)
+
+    def applied(x):
+        return child.apply(variables, x)
+
+    class Entry(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return self.step(x)
+
+    class Outer(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return Entry(self.step, name="entry")(x)
+
+    def provider(qtype):
+        return qwix.QtProvider([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)])
+
+    shared = dew.jit(applied)
+    for qtype in (jnp.int8, jnp.float8_e4m3fn):
+        taken = qwix.quantize_model(Outer(shared), provider(qtype)).apply({}, x)
+        own = qwix.quantize_model(Outer(dew.jit(applied)), provider(qtype)).apply({}, x)
+        np.testing.assert_array_equal(np.asarray(taken), np.asarray(own), strict=True)
+
+
+def test_one_step_applying_a_child_a_fixed_provider_leaves_reads_each_ambient_providers_rule():
+    """One `dew.jit` step applying a child model a provider of its own quantizes (`qwix.quantize_model`)
+    whose rule matches none of it, so Qwix falls through to the ambient provider's, called within a named
+    module of a model two ambient providers quantize apart (int8, fp8) at the same path and shapes: the
+    step's program holds the provider stack it began under (`dew.nn.qwix_rules.qwix_entry`), so it is traced
+    again under the second and computes under each as a step of its own."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.precision import float32_einsum
+
+    class Child(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return float32_einsum("bi,io->bo", x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    variables = Child().init(jax.random.key(1), x)
+    fixed = qwix.quantize_model(Child(), qwix.QtProvider([qwix.QtRule(module_path="^none$",
+                                                                      weight_qtype=jnp.int8)]))
+
+    def applied(x):
+        return fixed.apply(variables, x)
+
+    class Entry(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return self.step(x)
+
+    class Outer(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return Entry(self.step, name="entry")(x)
+
+    def provider(qtype):
+        return qwix.QtProvider([qwix.QtRule(module_path=".*", weight_qtype=qtype, act_qtype=qtype)])
+
+    shared = dew.jit(applied)
+    for qtype in (jnp.int8, jnp.float8_e4m3fn):
+        taken = qwix.quantize_model(Outer(shared), provider(qtype)).apply({}, x)
+        own = qwix.quantize_model(Outer(dew.jit(applied)), provider(qtype)).apply({}, x)
+        np.testing.assert_array_equal(np.asarray(taken), np.asarray(own), strict=True)
+
+
+def test_a_step_under_a_provider_stating_none_of_its_dispatch_is_made_again_at_each_call():
+    """A `dew.jit` step called twice within a model a provider quantizes whose class states none of what
+    decides its ops (a subclass of Qt's opting into no dispatch key, `QuantizationProvider.dispatch_key`):
+    its trace read what no fact states (`dew._facts.unreused`), so its program is held for no later call,
+    traced again at the second, computing alike, never tried again past it."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.precision import float32_einsum
+    from dew.telemetry.compiles import Compiles
+
+    class Own(qwix.QtProvider):
+        pass
+
+    def product(x, kernel):
+        return float32_einsum("bi,io->bo", x, kernel)
+
+    class Projected(nn.Module):
+        step: Callable
+
+        @nn.compact
+        def __call__(self, x):
+            return self.step(x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    variables = Projected(dew.jit(product)).init(jax.random.key(1), x)
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Projected(dew.jit(product)), Own([rule]))
+    with Compiles(None) as listened:
+        first, second = model.apply(variables, x), model.apply(variables, x)
+    traced = {id(program.span) for program in listened.programs
+              if program.span is not None and program.span.traced}
+    assert len(traced) == 2, traced
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(second), strict=True)
+
+
+RULED_CHILD = """
+import flax.linen as nn
+from dew.nn.precision import float32_einsum
+
+
+class Child(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return float32_einsum("bi,io->bo", x, self.param("kernel", nn.initializers.normal(1.0), (16, 16)))
+
+
+def applied(variables, x):
+    return Child().apply(variables, x)
+"""
+
+RESTARTED_RULED = """
+import json, site, sys
+
+sys.path.insert(0, site.getusersitepackages())
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import numpy as np
+import qwix
+import ruled_child
+from dew.nn.kernels.options import answering
+from dew.telemetry.compiles import Compiles
+
+listened = Compiles(None).__enter__()
+step = answering(ruled_child.applied)
+x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+variables = ruled_child.Child().init(jax.random.key(1), x)
+
+
+class Entry(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return step(variables, x)
+
+
+class Outer(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return Entry(name="entry")(x)
+
+
+class Own(qwix.QtProvider):
+    pass
+
+
+qtype = {"int8": jnp.int8, "fp8": jnp.float8_e4m3fn}[sys.argv[1]]
+kind = {"qt": qwix.QtProvider, "own": Own}[sys.argv[2]]
+provider = kind([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)])
+out = qwix.quantize_model(Outer(), provider).apply({}, x)
+traced = len({id(program.span) for program in listened.programs
+              if program.span is not None and program.span.traced})
+print(json.dumps({"traced": traced, "out": np.asarray(out).tolist()}))
+"""
+
+
+def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_providers_own(tmp_path):
+    """A restarted step (`answering`) of an installed package's code applying a child model, its rule
+    matched at the child's root alone, called within a named module of a model Qwix quantizes directly, in
+    new processes over one compilation cache (the child's rule asked again at the child's root, where its
+    recording began elsewhere, `dew.nn.qwix_rules._from_begin`): under int8 it is traced and kept, and under
+    int8 again traced not at all; under fp8, the same path and shapes, its program holds the provider stack
+    it began under (`dew.nn.qwix_rules.qwix_entry`, stated, never a provider's identity), so it is traced
+    again and computes
+    as a process keeping nothing. Under a provider stating none of its dispatch (a subclass of Qt's opting
+    into no key) it reaches its keeping and is kept for no process: traced again in the next, computing
+    alike, the cache holding no record more."""
+    pytest.importorskip("qwix")
+    from process_support import fresh
+
+    installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
+    (release := installed / "ruled-1.0.dist-info").mkdir(parents=True)
+    (release / "METADATA").write_text("Metadata-Version: 2.1\nName: ruled\nVersion: 1.0\n")
+    (release / "top_level.txt").write_text("ruled_child\n")
+    (installed / "ruled_child.py").write_text(RULED_CHILD)
+    variables = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": "true",
+                 "PYTHONUSERBASE": str(tmp_path)}
+
+    def run(qtype, cache, kind="qt"):
+        return fresh(RESTARTED_RULED, qtype, kind, cache_dir=tmp_path / cache, variables=variables)
+
+    def records(cache):
+        return sorted(path.name for path in (tmp_path / cache).glob("dew-*")
+                      if path.is_file() and not path.name.endswith("-atime"))
+
+    int8, again = run("int8", "kept"), run("int8", "kept")
+    assert int8["traced"] and not again["traced"], (int8, again)
+    fp8, alone = run("fp8", "kept"), run("fp8", "alone")
+    assert fp8["traced"], fp8
+    assert fp8["out"] == alone["out"] != int8["out"] == again["out"]
+    assert records("kept")
+    unkeyed = run("int8", "unkeyed", "own")
+    assert not records("unkeyed")
+    unkeyed_again = run("int8", "unkeyed", "own")
+    assert unkeyed["traced"] and unkeyed_again["traced"], (unkeyed, unkeyed_again)
+    assert unkeyed["out"] == unkeyed_again["out"] == int8["out"]
 
 
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
@@ -964,3 +1316,63 @@ def assert_step_moves_by_the_hosts_gradient():
 
     assert_as_exact(moved, gradient(jnp.float32), draw, "an int8 training step's gradient", seeds=HOST_SEEDS,
                     truth_fn=gradient(jnp.float64))
+
+
+def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within_it():
+    """A declared derivative called within an int8 provider's module holds its call's rules for its reverse
+    (`dew.nn.qwix_rules.held_rules`): taken past that provider, the reverse reads int8, and a model a provider
+    excluding it quantizes, entered within the reverse, reads none, its provider's own answer, though the
+    answers where the reverse began and within the entry alike are none; taken within another provider's
+    module, a module of that provider's entry the reverse calls, which its rules match apart (fp8), reads
+    int8 still: within one entry the call's rules answer at every module."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import derivative_kinds, derivatives, qwix_rules
+
+    seen = []
+
+    class Reading(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            rule = qwix_rules.qwix_rule()
+            seen.append((self.name, None if rule is None else rule.weight_qtype))
+            return x
+
+    entered = qwix.quantize_model(Reading(), qwix.QtProvider([qwix.QtRule(module_path="^none$",
+                                                                          weight_qtype=jnp.int8)]))
+    within = []
+
+    def backward(saved, cotangent):
+        del saved
+        rule = qwix_rules.qwix_rule()
+        seen.append(("reverse", None if rule is None else rule.weight_qtype))
+        if within:
+            Reading(name="leaf")(cotangent)
+        else:
+            entered.apply({}, cotangent)
+        return (cotangent,)
+
+    copied = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x, lambda x: (x, None),
+                                             backward)
+    pulled = []
+
+    class Calling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            pulled.append(jax.vjp(copied, x)[1])
+            return x
+
+    class Taking(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return pulled[-1](x)[0]
+
+    int8 = qwix.QtProvider([qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)])
+    fp8 = qwix.QtProvider([qwix.QtRule(module_path="leaf", weight_qtype=jnp.float8_e4m3fn)])
+    x = jnp.ones((2, 4), jnp.float32)
+    qwix.quantize_model(Calling(), int8).apply({}, x)
+    pulled[-1](x)
+    within.append(True)
+    qwix.quantize_model(Taking(), fp8).apply({}, x)
+    assert seen == [("reverse", jnp.int8), (None, None), ("reverse", jnp.int8), ("leaf", jnp.int8)]
