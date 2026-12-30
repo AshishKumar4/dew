@@ -289,9 +289,7 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     def spans(*groups: tuple[int, ...]) -> tuple[str, ...]:
         return crossings([gather((1.0, 1.0), groups)], mesh)[0][1]
 
-    def priced_gathers(crossed, mesh, rates):  # On links alone: a device's memory unbounded.
-        return priced_exchanges(crossed, mesh, rates, math.inf)
-
+    priced_gathers = functools.partial(priced_exchanges, memory=math.inf)  # Links alone: memory unbounded.
     # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
     gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
     rates = {FSDP_AXIS: 256.0, TENSOR_AXIS: 1024.0}
