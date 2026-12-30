@@ -1402,7 +1402,9 @@ class InputQuantization:
         kernel, under an interceptor `apply` installs, so every entry method
         of the model runs them, inside an adapter's branch. An input's dot
         is otherwise unchanged, so its dtype, accumulation precision, output
-        sharding and the bias placement stay as the model defines them.
+        sharding and the bias placement stay as the model defines them, but a
+        bf16 head's of rounded rows, which are no bf16 numbers: its logits stay
+        in fp32, in its own call and in its output table (`precision.SumsWide`).
         """
         from dew.registry import rebuilt
 

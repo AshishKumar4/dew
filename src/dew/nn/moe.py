@@ -61,7 +61,7 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
-from .coded_rows import CodedRows, by_row, coded_rows
+from .coded_rows import CodedRows, by_row, coded_from, coded_rows
 from .expert_exchange import (
     WIRES,
     MxFp8Only,
@@ -116,6 +116,7 @@ from .expert_routes import (
     row_placement,
     slot_tokens,
     weighed_by,
+    weighs_hidden,
     with_row_axes,
 )
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
@@ -1088,15 +1089,16 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                   adapted: Adapters | None = None) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
-    and the hidden activation for the down projection, each product's sums taking its rows' scales before
-    their one rounding. The hidden rows `x` states routing weights of (`Gathered.weights`) take them before
-    both roundings. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
+    and the hidden activation for the down projection, coded as wide as its release forms it (`coded_from`),
+    each product's sums taking its rows' scales before their one rounding. The hidden rows `x` states routing
+    weights of (`Gathered.weights`) take them first. An adapter's update reads the rows as they are. Its
+    arguments else `gated_experts`',
     `kernels` a gated MLP's three or a `relu2` one's two."""
     *opening, down = kernels
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
     table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
-    tokens = coded_rows(source, form, compute)
+    tokens = coded_rows(source.astype(compute), form, compute)
     project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
                                 implementation=implementation, precision=precision)
     names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)
@@ -1112,17 +1114,14 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         return (relu2(*made) if len(made) == 1
                 else gated_product(activation)(*swiglu_clamped(made[0], made[1], limit)))
 
-    if by is None:
-        hidden = activated(*made)
-    else:
-        wide = at_least_fp32(compute, by.dtype)
-        hidden = (activated(*(each.astype(wide) for each in made)) * by.astype(wide)[:, None]).astype(compute)
+    hidden = activated(*(each.astype(coded_from(form, compute)) for each in made))
+    hidden = hidden if by is None else hidden * by[:, None].astype(hidden.dtype)
     hidden = hidden if len(made) == 1 else named_gated_product(hidden)
 
     def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
         return project(coded_rows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
 
-    out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter), compute)
+    out = _computed(adapted_rows(adapted, len(opening), hidden.astype(compute), down_rows, scatter), compute)
     return checkpoint_name(out, Residual.DOWN_PROJ)
 
 
@@ -1963,7 +1962,9 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
         with with_row_axes(axes):
             return projected(rows, read(leaves, wide), runs)
 
-    use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
+    # Rows carried as codes state no routing weights beside them.
+    use_mxfp8 = (wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
+                 and not weighs_hidden(project))
     takes_rows = not (isinstance(project, MxFp8Only) and project.mxfp8_only)
     if most <= share:
         send = routed()

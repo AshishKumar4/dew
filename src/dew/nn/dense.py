@@ -287,7 +287,7 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         if INPUT_ROWS.value is not None:
             from .coded_rows import rows_dot_general
 
-            product = functools.partial(rows_dot_general, INPUT_ROWS.value, product)
+            product = functools.partial(rows_dot_general, INPUT_ROWS.value, layer.dot_general)
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
@@ -891,8 +891,7 @@ def rounding_rows(layer: nn.Dense | nn.DenseGeneral, form: str) -> Iterator[None
             yield
             return
         held = layer.dot_general
-        product = functools.partial(rows_dot_general, form, jax.lax.dot_general if held is None else held)
-        object.__setattr__(layer, "dot_general", product)
+        object.__setattr__(layer, "dot_general", functools.partial(rows_dot_general, form, held))
         try:
             yield
         finally:
