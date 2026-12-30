@@ -258,18 +258,7 @@ class RoundedRows:
 
     @functools.cached_property
     def values(self) -> CodedRows:
-        # Under a scale of a row's own each value is few enough bits for any compute dtype: held in at least
-        # fp32, which their product narrows, so its cotangent of them rounds once, past the scale.
-        held = at_least_fp32(self.compute) if self._row_scaled else self.compute
-        return coded_rows(self.x, self.form, held)
-
-    @property
-    def _row_scaled(self) -> bool:
-        """Whether each row takes one scale of its own (`CodedRows.scales`)."""
-        if not self.form.startswith("fp8"):
-            return self.form == "nvfp4"
-        block, power = fp8_row_blocks(self.form, self.x.shape[-1])
-        return block == self.x.shape[-1] and not power
+        return coded_rows(self.x, self.form, self.compute)
 
     @functools.cached_property
     def codes(self) -> Fp8Rows:

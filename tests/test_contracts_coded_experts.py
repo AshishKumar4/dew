@@ -85,6 +85,13 @@ def rounded(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             np.array(scales, np.float32))
 
 
+def _rounded_values(rows) -> np.ndarray:
+    """`rounded`'s values of `rows`, in fp32."""
+    codes, blocks, scales = rounded(np.asarray(rows.astype(jnp.float32)))
+    values = np.where(codes >> 3 != 0, -1.0, 1.0) * E2M1[codes & 7].astype(np.float64)
+    return (values * np.repeat(blocks, 16, axis=1) * scales[:, None]).astype(np.float32)
+
+
 def test_a_rows_nvfp4_codes_are_vllms():
     """Rows of one scale, of scales a block apart by thousands and of zeros take vLLM's codes, block scales
     and row scales, bit for bit."""
@@ -270,49 +277,63 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
 
 
 def _coded_values(rows, form: str):
-    """`rows` `[..., depth]` rounded as vLLM rounds an expert's inputs, in at least fp32: MXFP8, each 32 under
-    the power of two at or above its largest's 448th; or NVFP4, whose codes are those vLLM's fp32 arithmetic
-    decides (`rounded`, which `bits.nvfp4_rows_coded` is held to bit for bit): bf16 rows often lie midway
-    between two codes, where another order of the same divisions takes the other."""
+    """`rows` `[..., depth]` rounded as vLLM rounds an expert's inputs (`rounded`, in at least fp32): NVFP4,
+    a row's scale its largest over 1536 and each sixteen's an E4M3 one taking its largest to six or, where
+    that errs less, to four; or MXFP8, each 32 under the power of two at or above its largest's 448th."""
     wide = jnp.promote_types(rows.dtype, jnp.float32)
     given = rows.astype(wide)
-    if form == 'nvfp4':
-        codes, blocks, row = bits.nvfp4_rows_coded(given.astype(jnp.float32))
-        scale = jnp.repeat(blocks.astype(wide), 16, axis=-1) * row[..., None].astype(wide)
-        return bits.decoded(codes, bits.E2M1).astype(wide) * scale
-    blocks = given.reshape(*given.shape[:-1], -1, 32)
-    peak = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
-    mantissa, exponent = jnp.frexp(jnp.where(peak > 0, peak, 1) / 448)
-    scale = jnp.ldexp(jnp.ones((), wide), exponent - (mantissa == 0.5))
-    codes = jnp.clip(blocks / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
-    return (codes * scale).reshape(given.shape)
+
+    def largest(values):
+        peak = jnp.max(jnp.abs(values), axis=-1, keepdims=True)
+        return jnp.where(peak > 0, peak, 1)
+
+    if form == 'mxfp8':
+        blocks = given.reshape(*given.shape[:-1], -1, 32)
+        mantissa, exponent = jnp.frexp(largest(blocks) / 448)
+        scale = jnp.ldexp(jnp.ones((), wide), exponent - (mantissa == 0.5))
+        codes = jnp.clip(blocks / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
+        return (codes * scale).reshape(given.shape)
+    blocks, row = given.reshape(*given.shape[:-1], -1, 16), largest(given)[..., None] / 1536
+
+    def taken_to(bound):
+        tallest = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
+        scale = jnp.minimum(tallest / (row * bound), 448).astype(jnp.float8_e4m3fn).astype(wide) * row
+        codes = jnp.clip(blocks / jnp.where(scale > 0, scale, 1), -6, 6).astype(jnp.float4_e2m1fn)
+        values = codes.astype(wide) * scale
+        return values, jnp.sum(jnp.abs(values - blocks), axis=-1, keepdims=True)
+
+    tried, losses = (jnp.stack(each) for each in zip(taken_to(6), taken_to(4), strict=True))
+    nearest = jnp.argmin(losses, axis=0, keepdims=True)
+    return jnp.take_along_axis(tried, nearest, axis=0)[0].reshape(given.shape)
 
 
 GATE_CAP, UP_CAP = 4.0, 25.0
 """The caps of the SiTU gating Inkling 2's experts, the release that stores NVFP4 or MXFP8 banks."""
 
 
-def _experts(form: str, x, weights, indices, gate, up, down):
+def _experts(form: str, x, weights, indices, gate, up, down, coded=None):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
     gated activation rounded again, and the down rows summed in fp32. Inkling 2's, SiTU's, take the routing
     weight in fp32, round to the rows' dtype and are coded from that (activation.py's `_situ`, line 79:
     `(((gate * sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's are SwiGLU's, weighed after. An
     NVFP4 row's values follow its weight, their scale its own largest's, so the weight's derivative is their
-    product; MXFP8's do not, and it passes through their rounding."""
+    product; MXFP8's do not, and it passes through their rounding. `coded` are the tokens' values where vLLM's
+    own fp32 arithmetic decides them (`rounded`): a bf16 row often lies midway between two NVFP4 codes, where
+    another order of the same divisions takes the other, six times the gradient's rounding."""
     wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(x.dtype, jnp.float32))
 
-    def product(rows, kernels):
+    def product(rows, kernels, coded=None):
         if form.startswith('fp8'):
             return _fp8_product(rows[:, None], kernels, form)[:, 0].astype(x.dtype)
         # A derivative passes the rounding straight through.
         given, held = wide(rows), jax.lax.stop_gradient
-        coded = held(_coded_values(rows, form)) + (given - held(given))
-        return jnp.einsum('...d,...dn->...n', coded, wide(kernels)).astype(x.dtype)
+        taken = held(_coded_values(rows, form) if coded is None else coded) + (given - held(given))
+        return jnp.einsum('...d,...dn->...n', taken, wide(kernels)).astype(x.dtype)
 
-    rows = jnp.repeat(wide(x), indices.shape[1], axis=0)
+    rows, coded = (None if each is None else jnp.repeat(wide(each), indices.shape[1], axis=0)
+                   for each in (x, coded))
     chosen, weight = indices.reshape(-1), wide(weights).reshape(-1, 1)
-    gates, ups = product(rows, gate[chosen]), product(rows, up[chosen])
-    gates, ups = wide(gates), wide(ups)
+    gates, ups = (wide(product(rows, bank[chosen], coded)) for bank in (gate, up))
     if form.startswith('fp8'):
         hidden, landed = jax.nn.silu(gates) * ups, weight
     else:
@@ -361,7 +382,8 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
         pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}.get(form)
         banks = kernels if held == 'dense' else [pack(each) for each in kernels]
         values = kernels if held == 'dense' else [packed_values(bank) for bank in banks]
-        return x, routed, banks, values, moved
+        coded = jnp.asarray(_rounded_values(x)) if form == 'nvfp4' else None
+        return x, routed, banks, [*values, coded], moved
 
     def pulled(fn):
         def run(x, routed, banks, values, moved):
