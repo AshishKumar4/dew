@@ -340,7 +340,8 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
     return order.astype(jnp.int32), lo, hi
 
 
-def _per_query(here: Callable[..., jax.Array], keyed: jax.Array, *wanted: jax.Array) -> jax.Array:
+def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
+               *wanted: jax.Array) -> jax.Array:
     """`here(keyed, *wanted)`: a key-side `keyed` `[B, K]` read at each query's `wanted` `[B, Q]` entries, all
     laid where they lie (`placed_alike`: a whole-sequence call's runs, slots and cross documents' query side
     on the queries it keeps, beside a self call's documents whole); where an Explicit axis splits them, each
@@ -362,12 +363,12 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array, *wanted: jax.Ar
         return manual_map(here, (rows, *(spec,) * len(wanted)), spec)(keyed, *wanted)
 
 
-def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
+def _indexed(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:
     """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries, laid as `at` (`_per_query`)."""
     return _per_query(lambda order, at: _indexed_here(order, at, fill), order, at)
 
 
-def _indexed_here(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
+def _indexed_here(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:
     """`_indexed` of operands placed alike: each device's own where a map runs it."""
     if order.shape[1] == 0:
         return jnp.full_like(at, fill, jnp.int32)
@@ -378,7 +379,10 @@ def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array
     """`jnp.searchsorted` of each query's `wanted` `[B, Q]` within its own run `[lo, hi)` of `values`
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
     it (`'right'`), `hi` where none, laid as the queries' entries (`_per_query`)."""
-    return _per_query(lambda values, *bounds: _searched_here(values, *bounds, side), values, lo, hi, wanted)
+    def here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array) -> jax.Array:
+        return _searched_here(values, lo, hi, wanted, side)
+
+    return _per_query(here, values, lo, hi, wanted)
 
 
 def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array,
