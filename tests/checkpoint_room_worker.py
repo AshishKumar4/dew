@@ -416,10 +416,14 @@ def interrupted_deletion(args) -> dict:
         held(paths, failures)
 
     def waiting() -> bool:
+        """Whether the run's thread is joining the projection's deletion worker."""
         frame = sys._current_frames().get(threading.main_thread().ident)
-        while frame is not None and frame.f_code.co_name != "deletion_settled":
+        while frame is not None:
+            joined = frame.f_locals.get("self") if frame.f_code.co_name == "join" else None
+            if isinstance(joined, threading.Thread) and joined.name == "checkpoint projection":
+                return True
             frame = frame.f_back
-        return frame is not None
+        return False
 
     def interrupting() -> None:
         started.wait(120)
