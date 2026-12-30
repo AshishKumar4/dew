@@ -1252,13 +1252,14 @@ class ScaledCase:
     GEMMs give it where it is traced (`refusal`, asked once and only where its selector weighs them: no Rime
     lowering, no target naming Rime's GPU, or the planner's decline, `rows_dispatch.plan_refused`), None
     where they take it; why Rime's element programs do not say its epilogue (`untranslated`,
-    `_scaled_program`), None where they do or it has none; and why the planner declines the launch storing
+    `_scaled_program`), None where they do or it has none; why the planner declines the launch storing
     its fp32 sums for XLA's epilogue (`summed`, `STEP_SCALED_SUMS`'s, its refusal `summed_refusal`), None
-    where that launch is `declined`'s, no program in it."""
+    where that launch is `declined`'s, no program in it; and whether a launch sees its operands `whole`."""
 
     declined: Callable[[str], str | None]
     untranslated: str | None = None
     summed: Callable[[str], str | None] | None = None
+    whole: bool = True
 
     @functools.cached_property
     def refusal(self) -> selection.Refusal | None:
@@ -1289,6 +1290,8 @@ def _rime_takes(product: str, kind: str = 'capability', *, summed: bool = False
     row the GEMM plan's where the planner declines) naming the `product`; `kind`, `selection.Requirement`'s
     (a 'handoff' passes a call naming Rime on to the op's next kernel, a 'capability' refuses it)."""
     def refused(case: ScaledCase) -> selection.Refusal | None:
+        if not case.whole:
+            return selection.Refusal('placement', f"a mesh axis splits {product}'s operands", 'ledger 1306')
         found = case.summed_refusal if summed else case.refusal
         return None if found is None else dataclasses.replace(
             found, detail=f"Rime's GEMMs do not take {product} here: {found.detail}")
@@ -1316,10 +1319,8 @@ def _scaled_op(choice: generation.Choice, product: str, kind: str = 'capability'
     return selection.Op(choice, kernels, _launch_first)
 
 
-def _launch_first(case: ScaledCase) -> str:
-    """A scaled selector's preference (`_scaled_op`): Rime's launch with its epilogue in it (`STEP_SCALED`),
-    whose refusal the route of a call another kernel takes then states (`selection.select`)."""
-    del case
+def _launch_first(_: ScaledCase) -> str:
+    """A scaled selector's preference (`_scaled_op`), whose refusal another kernel's route then states."""
     return STEP_SCALED.name
 
 
@@ -1405,19 +1406,19 @@ def _scaled_outputs(made, sides: tuple, epilogue: Callable | None, program: str 
 
 def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
                           column_scales: jax.Array, *, out_dtype, gather: jax.Array | None = None,
-                          first: jax.Array | None = None) -> jax.Array:
+                          first: jax.Array | None = None, whole: bool = True) -> jax.Array:
     """Each group's rows of `lhs` (FP8 codes, `[rows, depth]`) times its matrix of `kernel` (FP8 codes,
     K-major `[groups, width, depth]`, as Hopper's FP8 tensor cores read it), each 128-deep block's partial,
     summed exactly in fp32, times its rows' scales (`row_scales`, `[depth / 128, rows]`) and its group's
     column scales (`column_scales`, `[groups, depth / 128, width / c]`, a scale every `c` columns: 128 a
-    weight block's, 1 a column's) before it is added, rounded once to `out_dtype`: DeepSeek-V3's
-    blockwise FP8 product (1 x 128 activation tiles, 128 x 128 weight blocks; row 4518). Its forward alone:
-    a recipe's gradients are their own FP8 products of requantized operands (row 2513). Its selector
-    (`BLOCKWISE_FP8`) runs Rime's step-scaled grouped GEMM where their planner takes it, else XLA's. `gather`
-    `[rows]` names the row of `lhs`, and of its scales, each of the product's reads where it lies; `first`,
-    the matrix of a bank `kernel` `[bank, width, depth]`, and its scales, the first group multiplies."""
+    weight block's, 1 a column's) before it is added, rounded once to `out_dtype`: DeepSeek-V3's blockwise FP8
+    product (1 x 128 activation tiles, 128 x 128 weight blocks; row 4518). Its forward alone: a recipe's
+    gradients are their own FP8 products of requantized operands (row 2513). Its selector (`BLOCKWISE_FP8`)
+    runs Rime's step-scaled grouped GEMM where their planner takes it, else XLA's. `gather` `[rows]` names the
+    row of `lhs`, and of its scales, each of the product's reads where it lies; `first`, the matrix of a bank
+    `kernel` `[bank, width, depth]`, and its scales, the first group multiplies. `whole` is `ScaledCase`'s."""
     (out,) = _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales,
-                            dtypes=(jnp.dtype(out_dtype),), gather=gather, first=first)
+                            dtypes=(jnp.dtype(out_dtype),), gather=gather, first=first, whole=whole)
     return out
 
 
@@ -1438,7 +1439,7 @@ def blockwise_fp8_finished(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.A
                           sides=tiles, out_forms=out_forms)
 
 
-def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtypes: tuple,
+def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtypes: tuple, whole: bool = True,
                    epilogue: Callable | None = None, sides: tuple = (), out_forms: tuple | None = None,
                    gather: jax.Array | None = None, first: jax.Array | None = None) -> tuple[jax.Array, ...]:
     """The blockwise FP8 product's outputs (`blockwise_fp8_product`'s, `blockwise_fp8_finished`'s), each a
@@ -1483,7 +1484,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, gather, first, *sides)
     abstract = _abstract(*operands)
     case = ScaledCase(_rime_declined(launched(program, read), *abstract), untranslated,
-                      None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract))
+                      None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract), whole)
     route = selection.select(BLOCKWISE_FP8, case)
     # The launch its route runs: its epilogue's program in it, or its fp32 sums for XLA's epilogue.
     return _scaled_run(route, launched(*_summed_on(route, program, read)), portable, *operands)
