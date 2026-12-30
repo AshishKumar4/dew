@@ -1876,7 +1876,7 @@ def varying(*operands) -> frozenset[str]:
     """The manual axes (a checked `shard_map`'s) any array among `operands` (trees; None for none; an
     abstract value, its own) varies over: what a value computed from them varies over, as JAX types an
     operation's result. The one owner of that union: a launch's results (`computed_from`), operands made
-    to vary alike (`varied_alike`) and the algebra's primitives' result types (`dew.algebra.scaled.varying`)
+    to vary alike (`varied_alike`) and the scaled values' primitives' result types (`dew.nn.scaled.varying`)
     read it (rows 10531, 10571)."""
     typed = (leaf if isinstance(leaf, jax_core.ShapedArray) else jax.typeof(leaf)
              for leaf in jax.tree.leaves(operands))
@@ -1899,9 +1899,9 @@ def varied_alike(operands: Sequence) -> list:
     """`operands` (None where a call has none, kept) each varying over every manual axis any of them varies
     over (their union read once, `varying`), each cast where it misses an axis alone, as JAX's own operations
     make theirs before they compute: a kernel's or a primitive's computation then reads operands that vary
-    alike (a launch's, `norm_swiglu`; the algebra's primitives, `dew.algebra.scaled`; a chunked delta rule's
-    contraction, `dew.algebra.scan`), where a quotient of a replicated value by each device's own was refused
-    as it lowered (row 12152)."""
+    alike (a launch's, `norm_swiglu`; the scaled values' primitives, `dew.nn.scaled`; a chunked delta rule's
+    contraction, `dew.nn.kernels.recurrence_forms`), where a quotient of a replicated value by each device's
+    own was refused as it lowered (row 12152)."""
     axes = varying(*operands)
     return [None if operand is None else _varying_over(operand, axes) for operand in operands]
 
@@ -1957,7 +1957,7 @@ def summed_like(cotangent, like):
     which JAX's accumulator refuses unsummed); and placed as `like` is where an Explicit axis places it, as
     `templates.gemm.factored` places its rows' (a replicated value's cotangent left split as a split
     exponent's was; train 1398's review). One transpose's reduction for every declared rule that broadcasts
-    an operand (`dew.algebra.scan`'s, `dew.nn.kernels.recurrence_inner`'s; train 1430's review)."""
+    an operand (`dew.nn.kernels.recurrence_forms`', `dew.nn.kernels.recurrence_inner`'s)."""
     summing = jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32)
     return placed_like(summed_to(unbroadcast(cotangent.astype(summing), like.shape), like), like)
 
@@ -1968,7 +1968,7 @@ def placed_like(value, like):
     placement on a value made for it, a cotangent summed to its operand's type (`summed_like`, a tabled step's
     spread scaled back, `dew.sampling.solvers.common`, an aligned sum's factor's, `dew.nn.aligned`), a
     direction typed as its probabilities (`dew.nn.categorical`) and a tangent broadcast to its primal's shape
-    (`dew.algebra.scan`)."""
+    (`dew.nn.kernels.recurrence_forms`)."""
     placed = explicit_placement(like if isinstance(like, ShapedArray) else jax.typeof(like))
     return value if placed is None else jax.sharding.reshard(value, placed)
 

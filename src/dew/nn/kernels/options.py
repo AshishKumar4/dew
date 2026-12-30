@@ -1979,8 +1979,8 @@ def kernel_context() -> KernelContext:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
     under no route choices, pins, stored picks read, or outer
-    settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`, the algebra's derivation settings,
-    `_cache.ALGEBRA`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`), which choose a program's
+    settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`; a tuned pick's count no price states,
+    `_cache.KERNEL_TUNES`), which choose a program's
     launches and their configs, each a part of its kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
@@ -1995,8 +1995,7 @@ def kernel_context() -> KernelContext:
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.nn.kernels import compiling
 
-    with (_records.scoped(_PASSING, value=True),
-          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
+    with (_records.scoped(_PASSING, value=True), _cache.TUNING_READS(0),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),

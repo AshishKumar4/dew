@@ -1,20 +1,47 @@
-"""A strided readout emits one row per group while document hooks use update indices."""
+"""The portable route's chunk forms (`recurrence_forms`) under a strided readout: one row emitted per group of
+updates while a document's window and a walk's hooks use update indices."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from reference_error import assert_as_exact
-from test_algebra_scan import GATED, KEY, VALUE, gated_delta, gated_draw, gated_readout
 
-from dew.algebra import scan
+from dew.nn.kernels.recurrence_forms import RESET, Transition, forms
+
+TOKENS, KEY, VALUE = 128, 16, 32
+GATED = ("q", "k", "v", "g", "beta")
+
+
+def gated_delta(h, q, k, v, g, beta):
+    """The gated delta rule `h = exp(g) (h - beta k (k^T h)) + beta k v^T`."""
+    del q
+    return jnp.exp(g) * (h - beta * k[:, None] * (k @ h)[None, :]) + beta * k[:, None] * v[None, :]
+
+
+def gated_readout(h, q, k, v, g, beta):
+    del k, v, g, beta
+    return (q @ h) * q.shape[-1] ** -0.5
+
+
+def gated_draw(seed):
+    """Unit keys (a correction of strength beta < 1 stays a contraction), decays to 1e-3 a token."""
+    rng = np.random.default_rng(seed)
+    k = rng.standard_normal((TOKENS, KEY))
+    return (jnp.asarray(rng.standard_normal((TOKENS, KEY)), jnp.float32),
+            jnp.asarray(k / np.linalg.norm(k, axis=-1, keepdims=True), jnp.float32),
+            jnp.asarray(rng.standard_normal((TOKENS, VALUE)), jnp.float32),
+            jnp.asarray(-(10.0 ** rng.uniform(-3, 0, TOKENS)), jnp.float32),
+            jnp.asarray(rng.uniform(0.05, 0.95, TOKENS), jnp.float32))
 
 
 def _forms(stride):
+    """The gated delta rule's forms read every update and every `stride`-th, its resets marked."""
     def at(interval):
-        declaration = scan.Scan(gated_delta, gated_readout, {**GATED, "first": ("time",)}, walked="time",
-                                state=((KEY, VALUE), jnp.float32), reset="first", readout_stride=interval)
-        return scan.derive_scan(declaration)
+        shapes = {"q": (KEY,), "k": (KEY,), "v": (VALUE,), "g": (), "beta": (), RESET: ()}
+        operands = {name: jax.ShapeDtypeStruct((interval, *shape), bool if name == RESET else jnp.float32)
+                    for name, shape in shapes.items()}
+        return forms(Transition.of(operands, delta=True, scale=KEY ** -0.5, readout_stride=interval))
 
     return at(1), at(stride)
 
@@ -47,11 +74,11 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
         *parts, h0 = xs
         chunk_map = dict(zip(GATED, parts, strict=True), first=first_mask)
         strided_map = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}
-        st0 = (jnp.zeros((KEY,), h0.dtype), h0)
         prep = forms_strided.prepare(strided_map, window=(origin, through))
-        out = forms_strided.mapped(prep, st0)
+        final, kept = forms_strided.step(h0, prep)
+        out = forms_strided.mapped(prep, h0, kept)
         assert out.shape == (readouts, VALUE)
-        return out, forms_strided.step(st0, prep)[0][1]
+        return out, final
 
     def window_ref(*xs):
         q, k, v, g, beta, h0 = xs
@@ -93,7 +120,7 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
         fed, d_out = _operands(parts, first_mask, d_out_s, stride, strided=strided)
         out, h, own = forms.replay(fed, h0, (before, after, carried0))
         dh, dops, down = forms.backward(
-            fed, (None, h0), d_h, d_out, (before, after, carried0, (jnp.zeros_like(slot), d_slot)))
+            fed, h0, d_h, d_out, (before, after, carried0, (jnp.zeros_like(slot), d_slot)))
         if strided:
             assert out.shape == (readouts, VALUE) and dops["q"].shape == (readouts, KEY)
             return (out, h, own[1], dh, dops["q"], *(dops[n] for n in ("k", "v", "g", "beta")), down[0])
@@ -162,7 +189,7 @@ def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride
         *parts, h0, memory, d_out_s = xs
         fed, d_out = _operands(parts, first, d_out_s, stride, strided=strided)
         out, _, _ = forms.replay(fed, h0, (before, after, memory))
-        _, dops, _ = forms.backward(fed, (None, h0), jnp.zeros_like(h0), d_out,
+        _, dops, _ = forms.backward(fed, h0, jnp.zeros_like(h0), d_out,
                                     (before, after, memory, jnp.zeros_like(memory)))
         return (out, dops["q"]) if strided else (out[stride - 1::stride], dops["q"][stride - 1::stride])
 
@@ -184,3 +211,32 @@ def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride
     assert_as_exact(jax.jit(lambda *xs: run(forms_strided, xs, strided=True)),
                     jax.jit(lambda *xs: run(forms_full, xs, strided=False)), draw,
                     f"strided hook's query stride={stride}", seeds=8, truth_fn=jax.jit(truth))
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_the_doubling_is_the_systems_inverse(size):
+    """The solve's inverse by doubling (`recurrence_algebra.doubled`), evaluated over the reals, is exactly
+    `(I - a)^-1` of a symbolic strictly lower `a` at sizes 2, 4 and 8, every level's join among them, and the
+    forms' inverse (`recurrence_forms._lowered`) pulls back through its law's transpose as the doubling's
+    own derivative does, its strict lower triangle alone taking part."""
+    import algebra_laws as laws
+    from sympy.core.symbol import Symbol
+
+    from dew.nn.kernels import recurrence_algebra, recurrence_forms
+
+    def doubled(a):
+        return recurrence_algebra.doubled(a, lambda name, left, right: left @ right)
+
+    closed = jax.make_jaxpr(doubled)(jax.ShapeDtypeStruct((size, size), jnp.float32))
+    symbols = [[Symbol(f"a_{i}_{j}", real=True) for j in range(size)] for i in range(size)]
+    a = np.tril(np.asarray(symbols, dtype=object), -1)
+    inverse, = laws.evaluate(closed.jaxpr, closed.consts, [a])
+    solved: list = []
+    for i, row in enumerate(np.eye(size, dtype=int).astype(object)):
+        solved.append(row + sum((a[i, j] * solved[j] for j in range(i)), np.zeros_like(row)))
+    laws._equal("the doubling's inverse", inverse, np.asarray(solved, dtype=object))
+    overlaps = jnp.tril(jnp.full((size, size), 0.5), -1)
+    seed = jnp.tril(jnp.ones_like(overlaps), -1)
+    expected, = jax.vjp(recurrence_forms._doubled, overlaps)[1](seed)
+    actual, = jax.vjp(recurrence_forms._lowered, overlaps)[1](seed)
+    np.testing.assert_array_equal(actual, expected)

@@ -311,8 +311,8 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
     others held as constants (`programs.holes`): a zero direction would meet an infinite factor (inf * 0, NaN,
     where a bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros in its
     dtypes (`zero_from_primal`): an instantiated zero met the next infinite factor past the rule (a held
-    group of `dew.algebra.scan._portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN; train
-    1484's K-F2). Where some are live, an output of several the directions do not reach keeps its symbolic
+    group of `dew.nn.kernels.decays.portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN).
+    Where some are live, an output of several the directions do not reach keeps its symbolic
     zero beside the others' tangents, as a rule taking each output's tangent apart did (a held group of
     several the meaning computes at once): the tangent traced once, as JAX's own rules state it, and each of
     its outputs no direction reaches through it (`programs.reached_tangent`: one a rule drops, a

@@ -51,9 +51,6 @@ from dew.training.guided import Trials
 from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
 from dew.training.planning import SEARCHED, Companion, PlanRefused
 
-pytestmark = pytest.mark.greedy_extraction
-"""A fit search's plans, its kernels' derivations extracted greedily as a run's are."""
-
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
 
@@ -244,7 +241,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2))
+        priced = Priced(None, 2, fitted.least(2), None)
         return attempted(fake, defaulted(fake, lighter, 2), named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")
@@ -2147,7 +2144,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     with t_base._compiler.recording_pretrace():
         t_base.compile(t_base.place()[0], BATCH)
     base_info = t_base._compiler._last_pretrace
-    assert base_info is not None and t_base.executable is not None and t_base._shape.split is not None
+    assert base_info is not None and t_base.executable is not None and t_base._shape.decided is not None
     mesh = t_base.device_mesh
     devs = list(mesh.devices.flat)
     target = gpu_target()
@@ -2156,7 +2153,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
         base_info.digest, target=target, devices=devs, mesh_shape=mesh.shape, links=links,
         gathered=base_info.gathered, inspection=base_info.inspection,
         sampled_passes=base_info.sampled_passes, staging_sites=base_info.staging_sites,
-        split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
+        split=t_base._shape.decided, rung=base_info.rung, examples=base_info.examples,
     )
     ahead1 = AheadOfTime(
         target.generation, len(devs), dict(mesh.shape), "a" * 64,

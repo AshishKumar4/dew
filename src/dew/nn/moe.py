@@ -214,28 +214,13 @@ def pass_weighed(path: tuple[str, ...]) -> bool:
     return path[-1:] == ("router_pass_delta",) or path[-2:] in (("gate", "kernel"), ("gate", "pass_delta"))
 
 
-def pass_kernel(weights: jax.Array, delta: jax.Array, wide: jax.Array) -> jax.Array:
-    """A pass's change of a router's kernel where its rows weigh every token alike (`weights` `[rows]`, the
-    rows they reach, `weighed_rows`): its rows of change `delta` `[rows, in, experts]` summed by them, a small
-    product of as many rows as a device holds of the tokens `wide` (`xla_products.token_rows`), a decode
-    step's few."""
-    return xla_products.small_product('r,rde->de', weights, delta, tokens=xla_products.token_rows(wide, 1))
-
-
 def pass_change(wide: jax.Array, delta: jax.Array, weights: RowWeights, *,
                 precision: PrecisionLike = None) -> jax.Array:
-    """A router's change of its logits over `wide` (its tokens in at least fp32) on a loop's later pass: its
-    rows of change `delta` `[rows, in, experts]` (`Router.pass_delta`) weighed by the pass's `weights`
-    (`pass_weights`, `ResidualReads.row_weights`): alike over its tokens (`[rows]`, the run it weighs), a
-    token's own, or its row's over its tokens (`[B, 1, rows]`), each row's change of the logits summed in
-    fp32; a token's own run its whole weights, the changes one product of every row (`weighed_rows`)."""
-    weights, delta = weighed_rows(weights, delta)
-    if weights.ndim == 1:
-        return xla_products.small_product('...d,de->...e', wide, pass_kernel(weights, delta, wide),
-                                          precision=precision)
-    changes = xla_products.small_product('...d,rde->...re', wide, delta, precision=precision)
-    rows = jnp.broadcast_to(weights, (*changes.shape[:-2], weights.shape[-1]))
-    return xla_products.small_product('...r,...re->...e', rows, changes)
+    """A router's change of its logits over `wide` (in at least fp32) on a loop's later pass: contracts 1D
+    `[rows]` or per-batch `[B, 1, ..., rows]` weights into `delta` before multiplying `wide`, and reduces
+    per-token `[..., rows]` weights elementwise over projected rows (`xla_products.weighed_small_product`)."""
+    weighed, sliced = weighed_rows(weights, delta)
+    return xla_products.weighed_small_product(wide, sliced, weighed, precision=precision)
 
 
 @contextlib.contextmanager
@@ -696,13 +681,12 @@ class Router(nn.Module):
         `logit_softcap` caps them (`capped_logits`)."""
         wide, precision = widened(x), exact_float32(self.precision)
         weights = pass_weights() if self.pass_rows else None
-        kernel = self.kernel
-        if weights is not None and weights.ndim == 1:
-            # A pass's rows alike over its tokens: its change of the kernel, one product.
-            kernel = kernel + pass_kernel(*weighed_rows(weights, self.pass_delta), wide)
-        logits = xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
-        if weights is not None and weights.ndim > 1:
-            logits = logits + pass_change(wide, self.pass_delta, weights, precision=precision)
+        if weights is None:
+            logits = xla_products.small_product('...d,de->...e', wide, self.kernel, precision=precision)
+        else:
+            weighed, delta = weighed_rows(weights, self.pass_delta)
+            logits = xla_products.weighed_small_product(wide, delta, weighed, base=self.kernel,
+                                                        precision=precision)
         return capped_logits(logits, self.logit_softcap)
 
     def group_mask(self, selection):

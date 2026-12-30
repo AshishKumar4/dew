@@ -167,8 +167,8 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
     lane by lane into rows (one given every lane broadcast first), or lanes of queries alone over shared keys
     along each row's queries, the keys one copy; a pool each lane holds its own laid after
     the one before, each lane's tables indexing it whole (`whole_pool_table`), so each entry reads its own
-    lane's page and one naming none reads none. A slice's offset each lane states its own is no one
-    launch's: each lane its own launch in turn (`jax.lax.map`)."""
+    lane's page and one naming none reads none; a slice's offset each lane states its own laid on each of its
+    rows (`[R]`, which the launch reads row by row), every lane still one launch (`_offset_rows`)."""
     query, keys, table, live, offset = _parts(form, arrays)
     query_lanes, key_lanes, table_lanes, live_lanes, offset_lanes = _parts(form, batched)
 
@@ -185,9 +185,8 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
         laid = jnp.moveaxis(query, 0, 1).reshape(query.shape[1], lanes * query.shape[2], *query.shape[3:])
         scored = launch(laid, *arrays[1:])
         return jnp.moveaxis(scored.reshape(scored.shape[0], lanes, query.shape[2], *scored.shape[2:]), 1, 0)
-    if offset_lanes:
-        return jax.lax.map(lambda lane: launch(*lane), tuple(
-            whole(each, mapped) for each, mapped in zip(arrays, batched, strict=True)))
+    if offset is not None:
+        offset = _offset_rows(offset, offset_lanes, lanes, whole(query, query_lanes).shape[1])
     if table is None:
         held = (rows(keys, key_lanes),)
     elif key_lanes:
@@ -204,21 +203,38 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
     return folded.reshape(lanes, -1, *folded.shape[1:])
 
 
+def _offset_rows(offset: jax.Array, mapped: bool, lanes: int, rows: int) -> jax.Array:
+    """The slice offset `_folded`'s one launch reads over `lanes` of `rows` rows each, folded lane by lane:
+    one every lane and row shares as it is (`[1]`); else each folded row's own `[lanes * rows]`, a lane's one
+    (`mapped`, `[lanes]`) repeated over its rows, and each row's own (`[rows]`, `[lanes, rows]` where mapped)
+    repeated over the lanes that share it."""
+    if not mapped and jnp.size(offset) == 1:
+        return offset
+    laid = (offset if mapped else jnp.broadcast_to(offset, (lanes, *jnp.shape(offset)))).reshape(lanes, -1)
+    return jnp.broadcast_to(laid, (lanes, rows)).reshape(-1)
+
+
+def _row_offsets(offset, rows: int) -> bool:
+    """Whether `offset` is each of the call's `rows` own (`[rows]`, rows past one), which its launch reads
+    row by row, else the one every row shares."""
+    return jnp.ndim(offset) == 1 and offset.shape[0] == rows != 1
+
+
 def _launched(query, keys: jax.Array | PagedEntries, live, offset) -> tuple[tuple, tuple | None]:
     """`summed_agreements`' operands as its launches read them, and their specs on the active mesh's automatic
     axes (None off one): the queries' rows, and each row's table and live keys, a shard's (`rows_on_mesh`),
     the keys whole on each, a paged cache's pool its shards' own group's part where they are its groups
-    (`shards_are_groups`), else whole; the slice's offset, as given, where it starts anywhere but zero. A
-    paged cache's keys keep their tables as written (`_addressed` names the pages each launch's tables
-    read)."""
+    (`shards_are_groups`), else whole; the slice's offset, as given, where it starts anywhere but zero, a
+    shard's own rows' where each row states its own (`_row_offsets`), else whole. A paged cache's keys keep
+    their tables as written (`_addressed` names the pages each launch's tables read)."""
     shifted = () if isinstance(offset, int) and offset == 0 else (offset,)
     operands = (query, keys, live, *shifted)
     if not automatic_axes():
         return operands, None
     batch, queries = rows_on_mesh(query)
     placed = _pool_specs(keys, batch) if isinstance(keys, PagedEntries) else P(batch, None, None)
-    return operands, (P(batch, queries, None, None), placed, None if live is None else P(batch),
-                      *((P(),) * len(shifted)))
+    offsets = tuple(P(batch) if _row_offsets(each, query.shape[0]) else P() for each in shifted)
+    return operands, (P(batch, queries, None, None), placed, None if live is None else P(batch), *offsets)
 
 
 def _addressed(keys: jax.Array | PagedEntries, specs: tuple | None) -> jax.Array | PagedEntries:

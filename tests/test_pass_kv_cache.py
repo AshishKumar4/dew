@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernel_matrix import traced_routes
 from model_support import TINY_DECODER, allocated_cache, called_outputs, decode_steps, model_draw
 from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
 from test_cache_opening import assert_opens_as_it_decodes
@@ -471,32 +470,46 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning(order):
                     f"Rime's decode from a carried state, {order}", seeds=FEWEST_SEEDS)
 
 
-ROUTED = {"a softmax outside fp32": ({"force_fp32_for_softmax": False}, {}, set())}
-"""A later pass's one-token step traced for an H100 that no paged decode takes: the model's fields, the
-step's inputs, and the kernels its paged decode takes (`test_each_later_passs_step_reads_its_first_passs_
-pool_where_it_lies_at_a_models_width` holds a step Rime's decode takes)."""
+def test_a_later_passs_step_outside_fp32_softmax_reads_both_sources_as_its_uncached_call():
+    """A looped decoder whose softmax runs outside fp32 (`force_fp32_for_softmax=False`), which no paged
+    decode takes (`kv_cache.RIME_PAGED`'s requirements): a later pass's one-token step of its attention,
+    traced for an H100 over its first pass's store and its own ring given apart, reads both, each live in
+    its output (no dead code over either's keys); and on a host the model's cached calls a token at a time,
+    past its ring's three slots, are its uncached forward's, which reads both sources (check 1)."""
+    from jax._src.interpreters import partial_eval
+    from jax.sharding import Mesh
 
+    rows, features = 2, 128
+    module = CausalSelfAttention(ctx=MixerContext(
+        emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64, max_seq_len=64, dtype=jnp.bfloat16,
+        force_fp32_for_softmax=False, pass_kv="first", pass_kv_window=2))
+    token = jnp.zeros((rows, 1, features), jnp.bfloat16)
+    params = jax.eval_shape(lambda: module.init(jax.random.key(0), token, MixerCall()))
+    first, own = (jax.eval_shape(lambda later=later: materialized(module.cache_spec(rows, later=later)))
+                  for later in (False, True))
 
-@pytest.mark.parametrize("case", list(ROUTED))
-def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies(case):
-    """A looped decoder's one-token step traced for an H100 whose softmax runs outside fp32, which no paged
-    decode takes (`kv_cache.RIME_PAGED`'s requirements): each later pass reads both sources through the
-    layer's attention."""
-    fields, given, kernels = ROUTED[case]
-    looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
+    def later_step(params, first, own, token):
+        with kv_rings.later_pass():
+            return module.apply({**params, "cache": {**own, kv_rings.FIRST_PASS: first}}, token,
+                                MixerCall(decode=True), mutable=["cache"])[0]
+
+    given = (params, first, own, token)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        traced = jax.make_jaxpr(later_step)(*given)
+    _, used = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True)
+    live = [(path[0].idx, jax.tree_util.keystr(path)) for (path, _), kept in
+            zip(jax.tree_util.tree_leaves_with_path(given), used, strict=True) if kept]
+    assert any(source == 1 and "cached_key" in name for source, name in live), live
+    assert any(source == 2 and "ring_key" in name for source, name in live), live
+
+    looped = tiny(dtype="bfloat16", emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64,
                   mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
-                  **fields)
-    variables, ids = model_draw(looped, (ROWS, PROMPT), VOCAB)(0)
-    cache = jax.eval_shape(lambda variables: allocated_cache(looped, variables, ROWS), variables)
-    inputs = {name: jnp.asarray(np.broadcast_to(field, (ROWS, *field.shape)))
-              for name, field in given.items()}
-
-    def step(variables, cache, ids):
-        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"], **inputs)
-
-    routes = traced_routes("sm90", step, variables, cache, ids[:, :1])
-    paged = [route.kernel for route in routes if route.choice is generation.Choice.PAGED_DECODE]
-    assert set(paged) == kernels, routes
+                  force_fp32_for_softmax=False)
+    split = CALLS["a token at a time"]
+    assert_as_exact(_calls(looped, split), dew_path(_uncached(looped, split)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB), "a later pass's step outside fp32 softmax",
+                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
 
 
 @pytest.mark.parametrize("heads", [True, False], ids=["each-head", "every-row"])

@@ -732,7 +732,7 @@ class _Imports:
                     self.bind(alias.asname or alias.name, found)
 
     def resolved(self, node: ast.expr) -> set[str]:
-        """The modules an expression of names and attributes holds (`dew.algebra.scan`), each module its
+        """The modules an expression of names and attributes holds (`dew.nn.kernels.decays`), each module its
         reading imports read; marks its names as read here."""
         self.read_whole.add(id(node))
         if isinstance(node, ast.Name):

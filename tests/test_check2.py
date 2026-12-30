@@ -76,7 +76,7 @@ def test_a_floats_split_is_held_exactly_and_a_step_off_either_part_breaks_it():
     value's alone; a significand a step off, or an exponent one off, breaks it at that element alone (the
     merge P0's base review 3: a derivative of the law split its quotients' binades, which check 2 had no
     contract for)."""
-    from dew.algebra import scaled
+    from dew.nn import scaled
 
     x = np.float32([1.5, -3.0, 2.0 ** 100, 2.0 ** -120, 2.0 ** -140, 0.0, -0.0, 7.0 * 2.0 ** -126])
     significand, exponent = (np.asarray(part) for part in jax.jit(scaled.split_p.bind)(x))

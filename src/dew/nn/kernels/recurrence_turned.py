@@ -16,10 +16,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra import scan
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import within_documents
-from dew.nn.kernels import generation
+from dew.nn.kernels import decays, generation
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, first_tokens
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
 from dew.nn.kernels.recurrence_forked import exit_cotangents
@@ -48,8 +47,8 @@ def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, ...]:
     """Each token's frame `[B, T, ..., A]`, its document's turns through it (`turn` `[B, T, ..., A]`; `starts`
     `[B, T]` each document's first token, where given), as a tuple of its parts. Where `plain`
     (`plain_frames`), mamba_ssm's prefix of the turns as given (`_plain_frames`), one part. Else a double
-    float `(high, low)`: each turn within pi of zero first (`scan.within_pi`), their compensated prefix
-    (`scan.compensated` walked in chunks of `CHUNK`, its whole turns taken off at every sum, `_wrapped`)
+    float `(high, low)`: each turn within pi of zero first (`decays.within_pi`), their compensated prefix
+    (`decays.compensated` walked in chunks of `CHUNK`, its whole turns taken off at every sum, `_wrapped`)
     within pi of zero, which holds an angle to 2^-48 of pi, its whole turns' 2 pi each to 2^-48 of itself:
     past 2^20 tokens' turns, their drift below fp32's rounding of a turned key."""
     turn = widened(turn)
@@ -57,7 +56,7 @@ def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, ...]:
     if plain:
         return (_plain_frames(turn, starts),)
     restarts = jnp.reshape(starts, (*starts.shape, *(1,) * (turn.ndim - 2)))
-    return scan.compensated(scan.within_pi(turn), axis=1, restarts=restarts, wrap=_wrapped, chunk=CHUNK)
+    return decays.compensated(decays.within_pi(turn), axis=1, restarts=restarts, wrap=_wrapped, chunk=CHUNK)
 
 
 def plain_frames(dtype) -> bool:
@@ -185,10 +184,10 @@ def _in_last_frame(local, starts, documents):
             following = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
             ending = jnp.clip(following - 1, 0, length - 1)
         owned = tuple(gather_positions(part, ending) for part in local)
-    # A plain frame's difference plain, its rotation one angle's (`scan.rotation`); a double float's exact.
+    # A plain frame's difference plain, its rotation one angle's (`decays.rotation`); a double float's exact.
     relative = ((local[0] - last[0],) if len(local) == 1
                 else compensated_add(local, tuple(-part for part in last)))
-    return scan.rotation(*relative), scan.rotation(*(-part for part in owned))
+    return decays.rotation(*relative), decays.rotation(*(-part for part in owned))
 
 
 def _memory_axis(rotation, memory):
@@ -222,7 +221,7 @@ def _framed(query, key, state, entry, turn, starts, documents):
 def _turned_in(x, cos, sin, *, axis: int = -1):
     """`x` with its pairs along `axis` turned by `(cos, sin)` in at least fp32 and rounded back to its dtype:
     an operand in its frame as a launch reads it, or a cotangent in it turned back (`sin` negated)."""
-    return scan.rotated(widened(x), cos, sin, axis=axis).astype(x.dtype)
+    return decays.rotated(widened(x), cos, sin, axis=axis).astype(x.dtype)
 
 
 def _in_frames(query, key, state, rotations):
@@ -407,8 +406,8 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
         q_raw, k_raw = q[..., 1, :, :], k[..., 0, :, :]
         sq, inv_q = _rotated_scale(q_raw)
         sk, inv_k = _rotated_scale(k_raw)
-        q_later = scan.rotated(q_raw * sq, *scan.rotation(*p_later)).astype(query.dtype)
-        k_earlier = scan.rotated(k_raw * sk, *scan.rotation(*p_earlier)).astype(key.dtype)
+        q_later = decays.rotated(q_raw * sq, *decays.rotation(*p_later)).astype(query.dtype)
+        k_earlier = decays.rotated(k_raw * sk, *decays.rotation(*p_earlier)).astype(key.dtype)
         small_p = jax.lax.stop_gradient(jnp.abs(pairs) <= limit)
         p_big = jnp.where(small_p, 0.0, pairs)
         p_small_k = jnp.where(small_p, pairs * jnp.swapaxes(inv_k, -1, -2), 0.0)
@@ -501,7 +500,7 @@ def turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, start
     decayed = passes * memories
     p_fac, p_inv = _rotated_scale(jnp.swapaxes(decayed, -1, -2))
     p_fac, p_inv = jnp.swapaxes(p_fac, -1, -2), jnp.swapaxes(p_inv, -1, -2)
-    passed = scan.rotated(decayed * p_fac, c_cos[..., None, :], -c_sin[..., None, :], axis=-2)
+    passed = decays.rotated(decayed * p_fac, c_cos[..., None, :], -c_sin[..., None, :], axis=-2)
     total_scale = mem_scales * cot_scales * p_inv
     left_small = jax.lax.stop_gradient(
         jnp.max(jnp.abs(leaving), axis=(-2, -1), keepdims=True)
@@ -538,7 +537,7 @@ def _rotated_scale(x):
 def _reduced_turn(turn, work):
     """Reduce `turn` within pi in at least fp32, preserving wider angle dtypes (e.g. float64 under x64)
     through prefix sums and trigonometry."""
-    return scan.within_pi(jnp.asarray(turn, jnp.promote_types(at_least_fp32(turn.dtype), work)))
+    return decays.within_pi(jnp.asarray(turn, jnp.promote_types(at_least_fp32(turn.dtype), work)))
 
 
 def _scaled_einsum(mat, vec, rem):
@@ -556,10 +555,10 @@ def _scaled_einsum(mat, vec, rem):
 def _chunk_frames(g_laid, turn_laid, cut_laid):
     """Chunk-local log-decay prefix, turn-angle prefix, and closing rotation from laid operands and
     restarts."""
-    log = scan.compensated(g_laid, axis=-1, restarts=cut_laid)
-    phi = scan.compensated(turn_laid, axis=-2,
+    log = decays.compensated(g_laid, axis=-1, restarts=cut_laid)
+    phi = decays.compensated(turn_laid, axis=-2,
                            restarts=jnp.broadcast_to(cut_laid[..., None], turn_laid.shape))
-    return log, phi, scan.rotation(phi[0][..., -1, :], phi[1][..., -1, :])
+    return log, phi, decays.rotation(phi[0][..., -1, :], phi[1][..., -1, :])
 
 
 def _transfer(state, kept, added, cos_c, sin_c):
@@ -575,7 +574,7 @@ def _transfer(state, kept, added, cos_c, sin_c):
     grow = (m_scale > one) & (peak > 0.0) & (peak <= floor)
     rot_fac = jnp.where(halve, half, jnp.where(reset, m_scale, jnp.where(grow, two, one)))
     new_scale = jnp.where(reset, one, m_scale * (one / rot_fac))
-    rotated = scan.rotated(decayed * rot_fac, cos_c[..., None, :], sin_c[..., None, :],
+    rotated = decays.rotated(decayed * rot_fac, cos_c[..., None, :], sin_c[..., None, :],
                            axis=-2).astype(matrix.dtype)
     return rotated + added * (one / new_scale), new_scale
 
@@ -586,9 +585,9 @@ def _sides(q, k, phi, log, b, reads, writes, scale: float):
     `|weight * inv| <= 1` and neither side overflows."""
     sq, inv_q = _rotated_scale(q)
     sk, inv_k = _rotated_scale(k)
-    q_open = scan.rotated(q * sq, *scan.rotation(*phi)).astype(q.dtype)
+    q_open = decays.rotated(q * sq, *decays.rotation(*phi)).astype(q.dtype)
     phi_to_end = compensated_add(phi, tuple(-part[..., -1:, :] for part in phi))
-    k_close = scan.rotated(k * sk, *scan.rotation(*phi_to_end)).astype(k.dtype)
+    k_close = decays.rotated(k * sk, *decays.rotation(*phi_to_end)).astype(k.dtype)
     half, one = jnp.asarray(0.5, q.dtype), jnp.asarray(1.0, q.dtype)
     w_q = (scale * jnp.exp(jnp.where(reads, log[0] + log[1], -jnp.inf)))[..., None]
     abs_q = jax.lax.stop_gradient(jnp.abs(w_q) <= half)
@@ -623,10 +622,10 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     # Each chunk's log decays' prefix restarts at each document's first token: summed across a chunk's
     # documents, a pair of a later one took its decays as a difference of the earlier ones' (PaTH's row
     # 7609: a first document's -2^30 rounded the next one's to nothing). A token whose decay vanishes cuts
-    # a head's as a document's start does (`scan.vanished`).
+    # a head's as a document's start does (`decays.vanished`).
     given = jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool)
     begins = rows_like(given, query)
-    g, cut = scan.vanished(jnp.asarray(g, work))
+    g, cut = decays.vanished(jnp.asarray(g, work))
     cut = cut | begins[..., None]
     cut_laid = laid(cut)
     log, phi, chunk_rot = _chunk_frames(laid(g), laid(_reduced_turn(turn, work)), cut_laid)
@@ -697,8 +696,8 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
 
     q, k = (laid(jnp.asarray(x, work)[..., :turned]) for x in (query, key))
     v, do = (laid(jnp.asarray(x, work)) for x in (value, d_out))
-    # A token whose decay vanishes cuts its chunk's prefix (`scan.vanished`): a span through it is none.
-    g, cut = scan.vanished(jnp.asarray(g, work))
+    # A token whose decay vanishes cuts its chunk's prefix (`decays.vanished`): a span through it is none.
+    g, cut = decays.vanished(jnp.asarray(g, work))
     cut_laid = laid(cut)
     log, phi, chunk_rot = _chunk_frames(laid(g), laid(_reduced_turn(turn, work)), cut_laid)
     seen = jnp.cumsum(cut_laid.astype(jnp.int32), axis=-1)

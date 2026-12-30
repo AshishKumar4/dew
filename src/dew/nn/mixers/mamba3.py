@@ -33,7 +33,6 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax import lax
 
-from dew.algebra import scan
 from dew.layout import document_firsts, real_bounds
 from dew.mesh import LayoutRefused
 from dew.nn.activations import logistic, silu
@@ -41,6 +40,8 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
+from dew.nn.joined import projected_output
+from dew.nn.kernels import decays
 from dew.nn.kernels.recurrence import Hooks, skip_added
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
@@ -48,7 +49,7 @@ from dew.nn.linear import forked_scan, held_call, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step
 from dew.nn.mixers.mamba2 import MambaRMSNormGated
-from dew.nn.norms import RMSNorm
+from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.precision import at_least_fp32, biased, float32_dot_general, softplus
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.scatter import gather_positions
@@ -308,9 +309,9 @@ def step_mamba3(x, dt, A, B, C, lam, theta, carried: Carried, valid=None, begins
     again = jnp.einsum('bhrp,bhrn->bhpn', carried.value, carried.key)
     written = jnp.einsum('brhp,brhn->bhpn', x, key)
     # The carried state with its token's writes again, turned by this token's turn (`Hooks.turns`, `e^{-i
-    # turn}` on its key pairs, `scan.turned`), decayed, then this token's own writes.
+    # turn}` on its key pairs, `decays.turned`), decayed, then this token's own writes.
     entering = carried.state + ((1 - lam) * dt)[..., None, None] * again
-    state = (alpha[..., None, None] * scan.turned(entering, turn[:, :, None, :])
+    state = (alpha[..., None, None] * decays.turned(entering, turn[:, :, None, :])
              + (lam * dt)[..., None, None] * written)
     out = jnp.einsum('bhpn,brhn->brhp', state, query)
     key, x = (jnp.swapaxes(t, 1, 2) for t in (key, x))
@@ -510,8 +511,13 @@ class Mamba3(nn.Module):
         ranked = (*heads, self.mimo_rank)
         return (*heads, self.head_dim, self.state_size), (*ranked, self.state_size), (*ranked, self.head_dim)
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is Mamba3.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: RmsRead | None = None):
         batch, length, _ = x.shape
         # A server's mixed call runs its rows' scans apart, its projections and norm on its one row.
         x, tokens, admitted = held_call(self, x, call, CARRIED[0])
@@ -600,7 +606,7 @@ class Mamba3(nn.Module):
         out = out.reshape(batch, length, self.intermediate_size).astype(projected.dtype)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
-        return self.out_proj(out)
+        return projected_output(self.out_proj, out, None, _squares)
 
 
 @dataclasses.dataclass(frozen=True)

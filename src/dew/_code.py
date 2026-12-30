@@ -61,10 +61,6 @@ REVIEWED = {
         "a lazily exporting package's own module of an `_EXPORTS` value, resolved as the name is",
     "dew.nn.kernels:__getattr__:f'{__name__}.{module}'":
         "the package's `_NAMED` value, each name a closure reads resolved to its module",
-    "dew.algebra:__getattr__:f'{__name__}.{name}'":
-        "the package's `_SUBMODULES` member, each name a closure reads resolved to its module",
-    "dew.algebra:__getattr__:f'{__name__}.{_NAMED[name]}'":
-        "the package's `_NAMED` value, each name a closure reads resolved to its module",
     "dew._devices:cublas_version:f'jax_{build}_plugin._versions'": "JAX's CUDA plugin's version reader",
     "dew.nn.kernels.restarts:_asks:module":
         "the module of a fact a kept program's record names (`_facts.traced_fact`), whose trace read it: the "

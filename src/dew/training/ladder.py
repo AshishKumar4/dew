@@ -22,7 +22,6 @@ from dew.training.memory import Held, LiveProfile, LiveSet, rung_record
 
 if TYPE_CHECKING:
     from dew.objectives.base import Objective
-    from dew.telemetry.derivations import Recorded
     from dew.training.candidate import Candidate, ProbeCosts
     from dew.training.planning import Probe
 
@@ -263,16 +262,16 @@ class Lower(Protocol):
 
 class Beside:
     """Steps lowered beside a compile (`FitSearch.beside_start`) by their split and rung, each a deferred
-    result owed to the first ask of its step (`owed`): what its lowering took and recorded, or what it raised,
+    result owed to the first ask of its step (`owed`): what its lowering took, or what it raised,
     which that ask raises and no compile beside it does."""
 
     def __init__(self) -> None:
-        self.held: dict[tuple[int, str], Future[tuple[ProbeCosts, Recorded] | None]] = {}
+        self.held: dict[tuple[int, str], Future[ProbeCosts | None]] = {}
 
-    def hold(self, key: tuple[int, str], lower: Callable[[], tuple[ProbeCosts, Recorded] | None]) -> bool:
+    def hold(self, key: tuple[int, str], lower: Callable[[], ProbeCosts | None]) -> bool:
         """`lower`'s outcome held for the ask of `key`'s step once settled, `lower` reading none held for it;
         whether it lowered without raising."""
-        held: Future[tuple[ProbeCosts, Recorded] | None] = Future()
+        held: Future[ProbeCosts | None] = Future()
         try:
             held.set_result(lower())
         except Exception as error:  # A step lowered ahead of its ask: raised by that ask alone (`owed`).
@@ -280,7 +279,7 @@ class Beside:
         self.held[key] = held
         return held.exception() is None
 
-    def owed(self, key: tuple[int, str]) -> tuple[ProbeCosts, Recorded] | None:
+    def owed(self, key: tuple[int, str]) -> ProbeCosts | None:
         """What `key`'s step lowered beside a compile owes its first ask, raising what its lowering raised;
         None where none was."""
         held = self.held.pop(key, None)

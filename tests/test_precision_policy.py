@@ -1307,7 +1307,7 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     rows, length, heads, width = 1, 128, 2, 64
     operands = [jax.ShapeDtypeStruct((rows, length, heads, width), jnp.float32)] * 3 + [
         jax.ShapeDtypeStruct((rows, length, heads), jnp.float32)] * 2
-    hooks = recurrence.Hooks(decay='scalar', scale=width ** -0.5, write_bound=1.0)
+    hooks = recurrence.Hooks(decay='scalar', scale=width ** -0.5)
 
     def forward(query, key, value, log_decay, beta):
         return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta))[0]
@@ -1831,3 +1831,18 @@ def test_a_runs_matmul_precision_takes_every_level_jax_names():
         assert precision_values.effective_precision(None) == "high"
     with pytest.raises(ValueError):
         Numerics(matmul="float31")
+
+
+def test_a_dtype_is_lossless_in_another_that_holds_its_every_value():
+    """`dtype_lossless_in` holds a dtype lossless in another exactly where every value of it is one of the
+    other's: a narrower float's in a wider one's range and significand, a real's in a complex whose component
+    holds it, a dtype in itself; never a float's in a narrower range, a complex's in a real, nor an
+    integer's in a float."""
+    from dew.nn.precision_values import dtype_lossless_in
+
+    cases = ((jnp.bfloat16, jnp.float32, True), (jnp.float16, jnp.bfloat16, False),
+             (jnp.float6_e2m3fn, jnp.float32, True), (jnp.float6_e3m2fn, jnp.float16, True),
+             (jnp.float32, jnp.complex64, True), (jnp.complex64, jnp.float32, False),
+             (jnp.int16, jnp.float32, False), (jnp.int32, jnp.int32, True))
+    assert [dtype_lossless_in(source, destination) for source, destination, _ in cases] == [
+        lossless for *_, lossless in cases]
