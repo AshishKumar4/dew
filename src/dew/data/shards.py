@@ -16,10 +16,10 @@ import grain.python as grain
 from grain._src.python.dataset.transformations.shuffle import ShuffleMapDataset
 
 from dew import _position
-from dew._records import boolean, integer, integers, listed, record
+from dew._records import boolean, integer, integers, json_value, listed, record
 
 from .dataset import LONG_RUN, DataPartition, Loading, logged_run, restore_parent
-from .mixing import ADVANCING, READ, opened, reached
+from .mixing import ADVANCING, READ, Position, opened, reached
 from .sources.base import IndexedShards, Shard, ShardManifest, ShardOpener, ShardRows
 
 if TYPE_CHECKING:
@@ -315,7 +315,7 @@ class _SequentialIterator(grain.DatasetIterator):
         # The passes of indexed rows each place reached when last read (`READ`), by its place's number as a
         # position's, the open place's as it stands among them, and whether each opens past them
         # (`ADVANCING`), as a repeat's rewind marks it (`dew.data.mixing.opened`).
-        self._last: dict[str, object] = {}
+        self._last: dict[str, Position] = {}
         self._advancing = False
         # Each place's records by index, read as a window asks for them (`window`), by its place: none holds
         # its file open between reads (`ShardRows`).
@@ -398,7 +398,7 @@ class _SequentialIterator(grain.DatasetIterator):
         rows = None if self.rows is None else self.rows.get_state()
         return {"place": self.place, "rows": rows, READ: self._read(rows), ADVANCING: self._advancing}
 
-    def _read(self, rows: object = None) -> dict[str, object]:
+    def _read(self, rows: Position = None) -> Mapping[str, Position]:
         """What each place reached when last read (`READ`), the open place's as `rows`, its position, or as it
         stands, holds it: a copy, a position's, of what it keeps (`_last`)."""
         if self.rows is None:
@@ -410,7 +410,8 @@ class _SequentialIterator(grain.DatasetIterator):
         self._close_rows()
         position = _sequential_position(state)
         self.place = integer(position["place"], "sequential shard pass's place")
-        self._last = dict(record(position.get(READ) or {}, "a sequential read's places read"))
+        read = record(position.get(READ) or {}, "a sequential read's places read")
+        self._last = {place: json_value(passes, "a sequential read's places read") for place, passes in read.items()}
         self._advancing = bool(position.get(ADVANCING, False))
         rows = position["rows"]
         if rows is not None:
