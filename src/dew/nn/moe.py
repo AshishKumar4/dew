@@ -114,6 +114,7 @@ from .expert_routes import (
     input_operands,
     row_placement,
     slot_tokens,
+    weighed_by,
     with_row_axes,
 )
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
@@ -1087,7 +1088,8 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
     and the hidden activation for the down projection, each product's sums taking its rows' scales before
-    their one rounding. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
+    their one rounding. The hidden rows `x` states routing weights of (`Gathered.weights`) take them before
+    both roundings. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
     `kernels` a gated MLP's three or a `relu2` one's two."""
     *opening, down = kernels
     plain = _plain_rows(x, compute)
@@ -1103,8 +1105,18 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     if adapted is not None:
         made = adapted.paired(x, (made[0], made[1])) if len(made) == 2 else (adapted.added(0, x, made[0]),)
     made = tuple(checkpoint_name(each, name) for each, name in zip(made, names, strict=True))
-    hidden = (relu2(made[0]) if len(made) == 1 else named_gated_product(
-        gated_product(activation)(*swiglu_clamped(made[0], made[1], limit))))
+    by = x.weights if isinstance(x, Gathered) else None
+
+    def activated(*made: jax.Array) -> jax.Array:
+        return (relu2(*made) if len(made) == 1
+                else gated_product(activation)(*swiglu_clamped(made[0], made[1], limit)))
+
+    if by is None:
+        hidden = activated(*made)
+    else:
+        wide = at_least_fp32(compute, by.dtype)
+        hidden = (activated(*(each.astype(wide) for each in made)) * by.astype(wide)[:, None]).astype(compute)
+    hidden = hidden if len(made) == 1 else named_gated_product(hidden)
 
     def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
         return project(coded_rows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
@@ -1809,18 +1821,21 @@ def _sorted_locally[Parameters](
         # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the tokens),
         # their cotangent summed back into each token at its rows (`Gathered.by_token`), no slots (the down
         # projection's rows in the experts' order, summed at their slots below); else gathered ahead.
-        table, weights = inverse().reshape(-1, top_k), input_weights.reshape(-1, top_k)
+        table = inverse().reshape(-1, top_k)
+        by, weights = weighed_by(project, input_weights.reshape(-1, top_k))
+        by = None if by is None else _permute(by.ravel(), order, inverse())
         if gathered_project is not None and not dropped:
             # The down projection weighs and sums its rows into their tokens in its own call
             # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
             combine = Combined(order, table, weights, jax.lax.stop_gradient(weights.ravel()[order]),
                                None if initial is None else initial.reshape(-1, initial.shape[-1]))
-            rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table)
+            rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table, weights=by)
             summed, observed = gathered_project(rows, sizes, ordered.ids, parameters)
             return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
-        rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table)
+        rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table, weights=by)
         if gathered_project is None:
-            projected, observed = project(gathered(rows), sizes, ordered.ids, parameters)
+            projected, observed = project(gathered(rows) if by is None else rows, sizes, ordered.ids,
+                                          parameters)
         else:
             projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
         projected = kept(projected, ordered.ids)
@@ -2059,17 +2074,18 @@ def _exchange_combined[Parameters](
                            by_row.slots[jnp.minimum(first[:, None] + rank, held - 1)], held)
         slot_index = jnp.append(jnp.where(real, place, 0), 0)
         expert_ids = jnp.append(grouped, per_shard)
+        by, summing = weighed_by(project, jnp.append(weight, jnp.zeros((), weight.dtype)))
         if isinstance(rows, formats.MxFp8):
             assert isinstance(project, AcceptsMxFp8)
             slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
             computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
         else:
-            computed, observed = project(_routes(rows, slot_index, within), landed.groups, expert_ids,
-                                         cur_parameters)
+            slotted = (_routes(rows, slot_index, within) if by is None
+                       else Gathered(rows, slot_index, None, by_token=within, weights=by))
+            computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
         # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
         # and a slot past the groups of no row.
-        sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)),
-                          jnp.append(weight, jnp.zeros((), weight.dtype)),
+        sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)), summing,
                           jnp.append(jnp.where(real, place, landing), landing),
                           jnp.where(within < held, within, held + 1))
         return sums.astype(output_dtype), observed
@@ -2092,6 +2108,12 @@ class ExpertProjection(BankProjection):
     swiglu_limit: float | None
     input_format: str | None = None
     """The format each product's input rows round to (`ExpertMLP.input_format`)."""
+
+    @property
+    def weighs_hidden(self) -> bool:
+        """MXFP8's powers of two do not follow a row's routing weight, which its release multiplies in before
+        rounding (vLLM's `ops/activation.py`); a scale of the rows' own largest does."""
+        return self.input_format == 'mxfp8'
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  expert_ids: jax.Array, parameters: tuple) -> Projected:

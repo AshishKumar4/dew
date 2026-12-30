@@ -124,11 +124,11 @@ from it (`fp8_block_cast`'s, `kernels.bits.nvfp4_coded`'s tensor scale) keeps th
 where a word maximum's alone is zero."""
 
 
-def fp8_block_scale(amax, *, power_of_two: bool = True):
+def fp8_block_scale(amax, *, power_of_two: bool = True, floor: float = AMAX_FLOOR):
     """A block's FP8 scale from its largest magnitude `amax` (act_quant, kernel.py:40-124): amax floored at
-    `AMAX_FLOOR` over 448, or the power of two at or above it (its scale_fmt ue8m0); the one statement a
+    `floor` over 448, or the power of two at or above it (its scale_fmt ue8m0); the one statement a
     separate pass (`fp8_scaled_blocks`) and a GEMM epilogue's (`quantized`, row 8547) read."""
-    scale = jnp.maximum(amax, AMAX_FLOOR) * jnp.float32(1 / E4M3_MAX)
+    scale = jnp.maximum(amax, floor) * jnp.float32(1 / E4M3_MAX)
     return _power_of_two_ceil(scale) if power_of_two else scale
 
 
@@ -145,7 +145,7 @@ def _channel_blocks(x, block: int):
     return x.reshape(*x.shape[:-1], x.shape[-1] // block, block)
 
 
-def fp8_scaled_blocks(x, block: int, *, power_of_two: bool = True):
+def fp8_scaled_blocks(x, block: int, *, power_of_two: bool = True, floor: float = AMAX_FLOOR):
     """`x` in fp32 blocks of `block` channels and each block's scale (`fp8_block_scale`), resolving any
     Explicit `unreduced` partial sums before computing block scales (row 18766)."""
     from dew.nn.sharding import sums_taken
@@ -156,7 +156,7 @@ def fp8_scaled_blocks(x, block: int, *, power_of_two: bool = True):
 
     def scales(local):
         peak = largest_magnitude(local, -1, keepdims=True)
-        return fp8_block_scale(peak.astype(wide), power_of_two=power_of_two)
+        return fp8_block_scale(peak.astype(wide), power_of_two=power_of_two, floor=floor)
 
     return blocks.astype(wide), bitwise(scales, blocks)
 
@@ -254,16 +254,16 @@ def fp8_row_blocks(form: str, depth: int) -> tuple[int, bool]:
     return depth if held[1] is None else min(int(held[1]), depth), held[2] is not None
 
 
-def fp8_rows(x, block: int, *, power_of_two: bool):
+def fp8_rows(x, block: int, *, power_of_two: bool, floor: float = AMAX_FLOOR):
     """`x` `[..., depth]` rounded to E4M3 at a scale for each `block` channels, a row's last block the
     channels left: its codes' values `[..., depth]` and the scales `[..., blocks]`, in at least fp32, whose
     products are the rounded values: the inputs an FP8 release rounds as its model runs (DeepSeek's
-    `act_quant`, vLLM's `per_token_group_quant_fp8`). It has no derivative of its own
-    (`coded_rows.coded_rows`)."""
+    `act_quant`, vLLM's `per_token_group_quant_fp8`), a block's largest magnitude at least `floor`. It has
+    no derivative of its own (`coded_rows.coded_rows`)."""
     depth = x.shape[-1]
     short = -depth % block
     whole = jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, short)]) if short else x
-    blocks, scales = fp8_scaled_blocks(whole, block, power_of_two=power_of_two)
+    blocks, scales = fp8_scaled_blocks(whole, block, power_of_two=power_of_two, floor=floor)
     return fp8_codes(blocks / scales).reshape(whole.shape)[..., :depth], scales[..., 0]
 
 

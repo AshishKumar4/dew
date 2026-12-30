@@ -137,7 +137,8 @@ def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantizati
     declared, partners = codec.input_rows, codec.partners
 
     def form_of(name: str) -> str | None:
-        return declared(name) if any(part in names for part in partners(name)) else None
+        form = declared(name)
+        return form if form is not None and any(part in names for part in partners(name)) else None
 
     for name in filter(inkling2_bank, names):
         if form_of(name) is not None:

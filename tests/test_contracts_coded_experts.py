@@ -3,6 +3,7 @@ experts' (`Mixture.expert_inputs`) and Linears' (`InputQuantization`), held to v
 627372b04, models/inkling2/nvidia/ops/nvfp4.py, activation.py and moe.py, and
 model_executor/layers/quantization/utils/fp8_utils.py) written out here."""
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -25,6 +26,7 @@ from dew.interop import Pretrained, codecs
 from dew.interop.codecs import source_quantization
 from dew.interop.decoder_parts import ExportRefused
 from dew.interop.sources import load_shards
+from dew.mesh import DEFAULT_RULES
 from dew.nn.coded_rows import coded_rows, rows_dot_general
 from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.kernels import bits, formats
@@ -32,6 +34,7 @@ from dew.nn.kernels.generation import run_precision
 from dew.nn.moe import ExpertMLP, expert_projection
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
+from dew.training import MeshSpec
 
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
 LARGEST = np.finfo(np.float32).max
@@ -82,7 +85,8 @@ def test_a_rows_nvfp4_codes_are_vllms():
 
 
 @pytest.mark.parametrize('form, block, power', [('fp8', 200, False), ('fp8_128', 128, False),
-                                                 ('fp8_128_ue8m0', 128, True), ('fp8_32_ue8m0', 32, True)])
+                                                 ('fp8_128_ue8m0', 128, True), ('fp8_32_ue8m0', 32, True),
+                                                 ('mxfp8', 32, True)])
 def test_an_fp8_rows_codes_are_vllms(form, block, power):
     """Each block of a row, the last of the channels left, is E4M3 over its largest magnitude's 448th, or the
     power of two at or above it, as vLLM's `_per_token_group_quant_fp8` codes it, magnitudes a row apart by
@@ -186,7 +190,7 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
 def _coded_values(rows, form: str):
     """`rows` `[..., depth]` rounded as vLLM rounds an expert's inputs (`rounded`, in at least fp32): NVFP4,
     a row's scale its largest over 1536 and each sixteen's an E4M3 one taking its largest to six or, where
-    that errs less, to four; or MXFP8, each 32 under the power of two eight below its largest's."""
+    that errs less, to four; or MXFP8, each 32 under the power of two at or above its largest's 448th."""
     wide = jnp.promote_types(rows.dtype, jnp.float32)
     given = rows.astype(wide)
 
@@ -196,8 +200,8 @@ def _coded_values(rows, form: str):
 
     if form == 'mxfp8':
         blocks = given.reshape(*given.shape[:-1], -1, 32)
-        _, exponent = jnp.frexp(largest(blocks))
-        scale = jnp.ldexp(jnp.ones((), wide), exponent - 1 - 8)
+        mantissa, exponent = jnp.frexp(largest(blocks) / 448)
+        scale = jnp.ldexp(jnp.ones((), wide), exponent - (mantissa == 0.5))
         codes = jnp.clip(blocks / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
         return (codes * scale).reshape(given.shape)
     blocks, row = given.reshape(*given.shape[:-1], -1, 16), largest(given)[..., None] / 1536
@@ -216,31 +220,41 @@ def _coded_values(rows, form: str):
 
 def _experts(form: str, x, weights, indices, gate, up, down):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
-    gated activation times the routing weight rounded to it and coded again, the down rows summed in fp32."""
+    gated activation rounded again, and the down rows summed in fp32. Inkling 2's take the routing weight
+    before that rounding, in fp32; an FP8 release's round their hidden rows' dtype and weigh their outputs."""
     wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(x.dtype, jnp.float32))
 
     def product(rows, kernels):
         if form.startswith('fp8'):
-            return _fp8_product(rows[:, None], kernels, form)[:, 0].astype(rows.dtype)
-        return jnp.einsum('...d,...dn->...n', _coded_values(rows, form), wide(kernels)).astype(rows.dtype)
+            return _fp8_product(rows[:, None], kernels, form)[:, 0].astype(x.dtype)
+        return jnp.einsum('...d,...dn->...n', _coded_values(rows, form), wide(kernels)).astype(x.dtype)
 
     rows = jnp.repeat(x, indices.shape[1], axis=0)
     chosen, weight = indices.reshape(-1), wide(weights).reshape(-1, 1)
     gates, ups = product(rows, gate[chosen]), product(rows, up[chosen])
-    hidden = (jax.nn.silu(wide(gates)) * wide(ups) * weight).astype(x.dtype)
-    out = wide(product(hidden, down[chosen])).reshape(*indices.shape, -1)
+    hidden, landed = jax.nn.silu(wide(gates)) * wide(ups), jnp.ones_like(weight)
+    if form.startswith('fp8'):
+        hidden, landed = hidden.astype(x.dtype), weight
+    else:
+        hidden = hidden * weight
+    out = (wide(product(hidden, down[chosen])) * landed).reshape(*indices.shape, -1)
     return jnp.sum(out, axis=1).astype(x.dtype)
 
 
-@pytest.mark.parametrize('form, held', [('nvfp4', 'dense'), ('nvfp4', 'packed'), ('mxfp8', 'dense'),
-                                        ('fp8_128', 'dense')])
-def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held):
+@pytest.mark.parametrize('form, held, routed_by', [
+    ('nvfp4', 'dense', 'global'), ('nvfp4', 'packed', 'global'), ('fp8_128', 'dense', 'global'),
+    ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
+    pytest.param('mxfp8', 'dense', 'exchange', marks=pytest.mark.mesh(devices=2))])
+def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as NVFP4
-    words, on par with vLLM's arithmetic (check 1), its routing weights taken in the combine where vLLM
-    multiplies them in before the down product's rounding. An FP8 row has two blocks of a scale each."""
+    words, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing weight,
+    which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their rounding,
+    whether the rows stay on their device, under a capacity or none, or are exchanged between two. An FP8 row
+    has two blocks of a scale each."""
     experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
-                      dtype=jnp.bfloat16)
+                      dtype=jnp.bfloat16, dispatch='exchange' if routed_by == 'exchange' else 'global',
+                      capacity_factor=float(experts) if routed_by == 'capacity' else None)
     choice = np.random.default_rng(3)
     indices = jnp.asarray(np.stack([choice.permutation(experts)[:chosen] for _ in range(tokens)]), jnp.int32)
     routed = jnp.asarray(choice.dirichlet(np.ones(chosen), tokens), jnp.float32)
@@ -262,7 +276,11 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held):
         del banks
         return _experts(form, x, routed, indices, *values)
 
-    assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}', seeds=16)
+    devices = 2 if routed_by == 'exchange' else 1
+    mesh = MeshSpec(expert=devices).build(jax.devices()[:devices])
+    with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
+            DEFAULT_RULES):
+        assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}, {routed_by}', seeds=16)
 
 
 def test_a_rounded_row_passes_its_derivatives_through():
