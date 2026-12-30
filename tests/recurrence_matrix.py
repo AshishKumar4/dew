@@ -285,8 +285,8 @@ SEEDS = {
 """Each GPU case's declared draws, paired with its independent oracle (`_reference`). Rime's bf16
 cases take the draws of their port or portable counterparts. The rated scan's rate gradient
 needs its own paired count. Under highest precision the fp32 training calls run on the portable math. Rime's
-launches train no head's written decay (the rated scan's, the step write gate's) until they give each step's
-decay gradient its own (ledger 21335): those forms' cells are the portable math's."""
+launches train no linear rule's decay a head (the rated scan's, the step write gate's) until they give each
+step's decay gradient its own (ledger 21335): those forms' cells are the portable math's."""
 
 CASES = tuple(SEEDS)
 

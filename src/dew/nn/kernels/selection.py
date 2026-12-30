@@ -394,10 +394,33 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
         if kernel is first:
             refusal = failed
             if insisted is not None and failed.kind != "handoff":
-                follow = any(each.asked(forced=True) for each in kernel.requirements[after:])
-                raise KernelRefused(op.choice, kernel.name, failed, functools.partial(
-                    kernel.refusals, case, forced=True, after=after) if follow else None)
+                raise _named_refusal(op, kernel, case, failed, after)
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
+
+
+def _named_refusal[C](op: Op[C], kernel: Kernel[C], case: C, failed: Refusal, after: int) -> KernelRefused:
+    """What a named `kernel` that refuses `case` with `failed` raises: its refusal and, where a requirement
+    past it is asked of a named kernel, the rest of them on demand."""
+    follow = any(each.asked(forced=True) for each in kernel.requirements[after:])
+    return KernelRefused(op.choice, kernel.name, failed, functools.partial(
+        kernel.refusals, case, forced=True, after=after) if follow else None)
+
+
+def refused[C](op: Op[C], case: C, named: str | None = None) -> KernelRefused | None:
+    """The refusal `select` raises for `case`, held rather than raised, or None where it raises none: a named
+    kernel's first refusal of the case, its measured requirements unasked, that hands the call to no other
+    kernel. A caller that defers the refusal to the part of a call it concerns holds it
+    (`recurrence_chunk._per_product`'s reverse mode, whose forward runs the named kernel)."""
+    from . import generation
+
+    insisted = _named(op, named)
+    if insisted is None or generation.draws():
+        return None
+    first = op.kernel(insisted)
+    found = first.refusing(case, forced=True)
+    if found is None or found[0].kind == "handoff":
+        return None
+    return _named_refusal(op, first, case, *found)
 
 
 def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:
