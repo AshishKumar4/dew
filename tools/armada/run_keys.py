@@ -133,6 +133,19 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
     return hashed(common, key_parts(name, split, depends, reading))
 
 
+def record_parts(name: str, split: str, record: Mapping, reading: Reading) -> list[tuple[str, bytes]]:
+    """The parts of the key (`key_parts`) that the run of `record` would have here, as `reading` finds its
+    inputs: a judge's draws' host's own too (`drew`), a limit of whose stands for none here unless every task
+    has it (planning.py's `usable_record`)."""
+    return key_parts(name, split, record["depends"], reading, drew={
+        path: reading.part(path).hex() for path in record.get("drew") or ()})
+
+
+def kept_key(common: str, name: str, split: str, record: Mapping, reading: Reading) -> str:
+    """The key that the run of `record` would have here (`record_parts`)."""
+    return hashed(common, record_parts(name, split, record, reading))
+
+
 def hashed(common: str, parts: Sequence[tuple[str, bytes]]) -> str:
     """The key of a row whose run shares `common` and whose own `parts` are these (`key_parts`)."""
     digest = hashlib.sha256(common.encode())
@@ -141,6 +154,9 @@ def hashed(common: str, parts: Sequence[tuple[str, bytes]]) -> str:
     return digest.hexdigest()
 
 
+DRAWN = "drawn "
+"""What leads the name of a key's part that is what a judge's draws found of their own host (`key_parts`)."""
+
 JUDGED_CELLS = b"\0its cells' draws among its inputs"
 """What a check-1 site judge's `site` part holds beside its split: its inputs cover the draws of each cell
 drawn alone (`site_inputs`), so a judge's green recorded while they did not keys otherwise and stands no
@@ -148,18 +164,22 @@ more."""
 
 
 def key_parts(name: str, split: str, depends: list[str], reading: Reading | None = None,
-              stated: Mapping[str, str] | None = None) -> list[tuple[str, bytes]]:
+              stated: Mapping[str, str] | None = None, drew: Mapping[str, str] | None = None
+              ) -> list[tuple[str, bytes]]:
     """What a row's key (`cache_key`) hashes beside what every row's run shares, in its order, each part
     named: each input by its path (`inputs`, its path and what `reading` finds of it, or, of a run on another
-    host, what that host `stated` of it: `left_ran`), a test node by `node`,
-    a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its split, and for
-    a cut group the tests split.py cuts into it and those the record names for the file). The names are what a
-    lookup that misses says changed (`changed_parts`)."""
+    host, what that host `stated` of it: `left_ran`), what a judge's draws found that is their hosts' own
+    (`drew`, `site_inputs`) apart from what the judge found of the same, by `drawn` and its path, a test node
+    by `node`, a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its
+    split, and for a cut group the tests split.py cuts into it and those the record names for the file). The
+    names are what a lookup that misses says changed (`changed_parts`)."""
     reading = Reading() if reading is None else reading
     # A test node's (`file::test`) inputs are its file's, the node named beside them.
     parts = [(path, path.encode() + (bytes.fromhex(stated[path]) if stated is not None and path in stated
                                      else reading.part(path)))
              for path in inputs(grading.owning(name), depends)]
+    parts += [(f"{DRAWN}{path}", f"{DRAWN}{path}".encode() + bytes.fromhex(found))
+              for path, found in sorted((drew or {}).items())]
     if "::" in name:
         parts.append(("node", name.encode()))
     if not split:
@@ -456,11 +476,13 @@ def marked_sites(name: str, text: str) -> "dict[str, Mark]":
     (`PARITY_STAGES`)."""
     stages = loaded(PARITY_STAGES)
     return {site: costs.Mark(stages.staged_units(declared) if check1 else declared, counts["per_task"],
-                       line, declared, stages.staged_units(counts.get("conditioning", 0)),
+                       line, declared, stages.staged_units(weighed),
                        counts.get("conditioning_per_task", 0), check1,
-                       stages.looks(declared) if check1 else ())
+                       stages.looks(declared) if check1 else (), weighed,
+                       stages.looks(weighed) if weighed else ())
             for site, (kind, counts, line) in session.declared_marks(name, text).items()
-            for declared, check1 in [(counts[invocation.SHARDS[kind]], kind == "check1_shards")]}
+            for declared, check1, weighed in [(counts[invocation.SHARDS[kind]], kind == "check1_shards",
+                                               counts.get("conditioning", 0))]}
 
 
 def site_task(python: str, name: str, test: str, span: tuple[int, int] | None = None) -> str:
@@ -512,9 +534,10 @@ def looked_entry(path: str, looked: str) -> bool:
             or (parent == looked and entry.partition(".")[0] == "__init__"))
 
 
-def drawn_inputs(python: str, row_name: str, depends: list[str] | None) -> None:
+def drawn_inputs(python: str, row_name: str, depends: list[str] | None, reading: Reading) -> None:
     """Keep what check-1 map task `row_name` ran on (`depends`, None where that is not known) among its
-    artifacts, for its judge (`site_inputs`)."""
+    artifacts, for its judge (`site_inputs`), beside what its host's `reading` finds of the inputs that are no
+    code (`beside`), whichever host drew: a judge's own limits are none of its draws'."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     assert site is not None and site["start"] is not None, row_name
@@ -524,40 +547,57 @@ def drawn_inputs(python: str, row_name: str, depends: list[str] | None) -> None:
             else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
     kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
     kept.parent.mkdir(parents=True, exist_ok=True)
-    kept.write_text(json.dumps(depends))
+    kept.write_text(json.dumps(None if depends is None else
+                               {"depends": depends, **beside(name, depends, reading)}))
 
 
-def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
+def drew_on(name: str, kept: Path, reading: Reading) -> dict | None:
+    """What a map task of test file `name` ran on, as it `kept` it (`drawn_inputs`): None where that is not
+    known, or where the files it read beside its code are not those `reading` finds here."""
+    found = json.loads(kept.read_text())
+    return None if found is None or found["beside"] != beside_code(
+        name, found["depends"], found["stated"], reading) else found
+
+
+def site_inputs(python: str, row_name: str, depends: list[str] | None
+                ) -> tuple[list[str], dict[str, str]] | None:
     """What row `row_name` of a check-1 site's task ran on (`invocation.SITE`), given what its own run
     executed and read (`depends`, None where that is not known): a judge's is its own and every one of its map
     tasks' (`drawn_inputs`), which it keys on with its own (`cache_key`), so the site's key covers what its
     draws ran, which the judge runs none of (an arm run as given, a branch of a later seed): its first wave's
     map tasks', and its later waves' where they ran (`costs.waves_of`), and each cell's drawn alone
-    (`cell_task`), every draw its pool holds keyed; None where one of those is not known or not found. Any
-    other row's, a map task's among them, as it is."""
+    (`cell_task`), every draw its pool holds keyed; None where one of those is not known or not found. Beside
+    them, what its draws found that is their hosts' own (`HOSTS`), which its judge's host may find otherwise:
+    None for the whole where two draws did, as no one key holds both. Any other row's, a map task's among
+    them, as it is, and none beside."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
-    if site is None or site["start"] is not None:
-        return depends
+    if depends is None or site is None or site["start"] is not None:
+        return None if depends is None else (depends, {})
     test = site["test"]
     # Each map task's inputs, an attempt again's beside the first's, by the directory its artifacts are in,
     # the cell it drew alone ("" for the site whole, `cell_task`) and the span it drew, whatever cut the plan
     # made of its units (`cut_draws`).
     task, suffix = site_task(python, name, test), ".inputs.json"
-    attempts: dict[tuple[Path, str, tuple[int, ...]], list[str] | None] = {}
+    attempts: dict[tuple[Path, str, tuple[int, ...]], dict | None] = {}
+    reading = Reading()
     for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{task}-*{suffix}"):
         drawn = path.name[len(task) + 1:-len(suffix)]
         cell, _, span = drawn.removeprefix("cell-").partition("-draws-") if drawn.startswith("cell-") else (
             "", "", drawn.removeprefix("draws-"))
-        attempts[path.parent, cell, tuple(int(end) for end in span.split("-"))] = json.loads(path.read_text())
+        attempts[path.parent, cell, tuple(int(end) for end in span.split("-"))] = drew_on(name, path, reading)
     mark = sites(name).get(test)
     # A judge's waves past its first ran only where it asked for them (`site_entries`), each whole: one that
-    # judged without some judged over the waves before alone, its units drawn end to end from 0 to a look,
-    # or to its last unit, its weighed check's among them. A map task missing from those is not known.
+    # judged without some judged over the waves before alone, its units drawn end to end from 0 to a look
+    # of either of its checks. A map task missing from those is not known.
     spans = sorted({span for _, cell, span in attempts if not cell})
-    ends = {*(look for look in mark.looks if look < mark.units), mark.units + mark.weighed} if mark else set()
-    if (depends is None or not spans or not drawn_whole(spans, 0, spans[-1][1]) or spans[-1][1] not in ends
-            or any(paths is None for paths in attempts.values())):
+    ends = mark.ends if mark else ()
+    draws = [ran for ran in attempts.values() if ran is not None]
+    if (len(draws) < len(attempts) or not spans or not drawn_whole(spans, 0, spans[-1][1])
+            or spans[-1][1] not in ends):
+        return None
+    drew = {path: found for ran in draws for path, found in ran["stated"].items()}
+    if any(ran["stated"].items() - drew.items() for ran in draws):
         return None
     # Every draw its pool holds keyed: each record a map task wrote beside its draws (`drawn_records`), a
     # cell's among them, has that task's own inputs beside it, or the judge keys nothing (a map task's inputs
@@ -566,7 +606,7 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
         cell = cell_digest(record["cell"]) if "cell" in record else ""
         if (path.parent, cell, (record["task_start"], record["task_stop"])) not in attempts:
             return None
-    return sorted({*depends, *(path for paths in attempts.values() for path in paths or ())})
+    return sorted({*depends, *(path for ran in draws for path in ran["depends"] if path not in drew)}), drew
 
 
 def site_records(python: str, name: str, test: str, *, include_cells: bool = False) -> list[dict]:
@@ -739,9 +779,9 @@ def digest_key(commit: str) -> str:
     return f"{records.CACHE_PREFIX}-digests/{digests.VERSION}/{commit}"
 
 
-def read_tables(token: str, until: float | None = None) -> tuple[str, object] | None:
+def read_tables(token: str, until: float | None = None) -> tuple[str, dict] | None:
     """The table of module units and code digests (digests.py's `table`) kept of this checkout's commit read
-    into digests.py's UNITS and CODES, else its mainline's (records.py's `mainline`: a train's base, most of
+    into digests.py's DIGESTS, else its mainline's (records.py's `mainline`: a train's base, most of
     whose modules it holds unchanged), which a commit's own holds once a task of it kept one. Each entry is
     read for the text whose digest names it alone, so a table of another commit, kept partly, or by a task
     that raced another, makes no key wrong, and spares only the digesting of the texts it shares (a plan
@@ -761,8 +801,8 @@ def read_tables(token: str, until: float | None = None) -> tuple[str, object] | 
 
 
 def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
-    """This commit's table of module units and code digests, else its mainline's, read into digests.py's UNITS
-    and CODES (`read_tables`), and the call that keeps this commit's, grown by what this task's keys
+    """This commit's table of module units and code digests, else its mainline's, read into digests.py's
+    DIGESTS (`read_tables`), and the call that keeps this commit's, grown by what this task's keys
     digested, once they are made: a commit's every task keys its rows on the same modules' units, which each
     digested again (11.7 s of a task's 24 s outside pytest), and a train's first tasks find none of their own
     commit's kept yet. One not written costs only the digesting. Nothing where the checkout names no
@@ -773,11 +813,11 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
     read = read_tables(token, until)
     # Kept already is what this commit's own table holds alone: every other entry, its mainline's table's and
     # what this task's earlier lookups digested (its reused rows', a miss among them) among them, is kept.
-    held = digests.texts(read[1]) if read is not None and read[0] == commit else (set(), set())
+    held = read[1] if read is not None and read[0] == commit else {}
 
     def kept() -> None:
         table = digests.table()
-        if set(table["units"]) <= held[0] and set(table["codes"]) <= held[1]:
+        if table.keys() <= held.keys():
             return
         body = json.dumps(table, separators=(",", ":")).encode()
         if len(body) > records.r2.MAX_BYTES:
@@ -835,7 +875,8 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         if os.environ.get(RAN):
-            left_ran(python, rows, log, common, opened, changed)
+            left_ran(python, rows, log, common, opened, changed,
+                     device_class(network) if held_class is None else held_class)
         return
     kept = digest_table(token, until)
     try:
@@ -851,12 +892,16 @@ leaves what each green row of it ran on (`left_ran`)."""
 
 
 def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[str] | None,
-             changed: Collection[str]) -> None:
+             changed: Collection[str], held: str) -> None:
     """Leave in `RAN`, a file a row, what each green row's run read, by which a task of this commit that holds
     the cache's token records it (`keep`): each input its key would name, what this host finds of those no
     other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
     than that task's is no plan's to reuse: with every input's own, a train's 571 rows came to 65 MB. Its
-    peak is left out, as it is the runner's whole, other tasks' beside it."""
+    peak is left out, as it is the runner's whole, other tasks' beside it. It is a run of class `held`
+    (`_record`). A check-1 site's map task leaves its judge the same (`drawn_inputs`): a verdict over draws
+    that said nothing of what they read was kept by no key, and its site drawn again in every train (93 of
+    212 sites' records, 2026-12-30). A judge leaves what its draws found of their own hosts too (`Run.drew`),
+    or the green it is kept as would stand under a limit that none of them ran under."""
     executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         read = {read for ran in executed.values() for read in ran["depends"] or ()}
@@ -865,21 +910,32 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
     for row_ in (each for each in rows if each["exitCode"] == 0):
         file = grading.owning(parsed_row(row_["name"])[1])
         run = run_of(python, row_, row_["name"], executed, opened, changed)
+        site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
+        if site is not None and site["start"] is not None:
+            drawn_inputs(python, row_["name"], run.ran["depends"], reading)
+            continue
         if run.ran["depends"] is None:
             continue
-        stated = {path: reading.part(path).hex() for path in run.ran["depends"] if path.startswith(HOSTS)}
         into.mkdir(parents=True, exist_ok=True)
         part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
         part.write_text(json.dumps(
-            {"python": python, "common": common, "class": device_class(), "ran": run.ran,
+            {"python": python, "common": common, "class": held, "ran": run.ran, "drew": run.drew,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
-             "stated": stated, "beside": beside_code(file, run.ran["depends"], stated, reading)}))
+             **beside(file, run.ran["depends"], reading)}))
         part.replace(part.with_suffix(".json"))
 
 
 HOSTS = ("limit:", followed.LINKER_CACHE, followed.PROBED)
 """The inputs whose answer is the host's own, whatever the commit and its locks: its limits, the libraries it
 links, and what stood where a run probed."""
+
+
+def beside(file: str, depends: list[str], reading: Reading) -> dict[str, dict[str, str]]:
+    """What `reading` finds of the inputs of test file `file`'s run, which executed or read `depends`, that
+    are no code of its commit's: `stated`, each that is its host's own (`HOSTS`), and `beside`, a digest of
+    each kind of the rest (`beside_code`)."""
+    stated = {path: reading.part(path).hex() for path in depends if path.startswith(HOSTS)}
+    return {"stated": stated, "beside": beside_code(file, depends, stated, reading)}
 
 
 def beside_code(file: str, depends: list[str], stated: Container[str], reading: Reading) -> dict[str, str]:
@@ -927,7 +983,7 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
         here = beside_code(file, each["ran"]["depends"], each["stated"], reading)
         if differ := {kind for kind, _ in here.items() ^ each["beside"].items()}:
             return f"other inputs of kind {', '.join(sorted(differ))}"
-        run = Run(row_["name"], each["ran"], [], None, reading, each["stated"])
+        run = Run(row_["name"], each["ran"], [], None, reading, each["stated"], each["drew"])
         key = hashed(common, run.parts or [])
         current = epoch_ran_in(python, row_["name"], each["class"], common, token, None, None)
         if current in (None, UNREAD):
@@ -959,7 +1015,7 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
     kept_row = {k: v for k, v in row_.items() if k != "pending_revocations"}
     body = json.dumps({"key": key, "why": stated,
                        "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
-                       "parts": run.digests,
+                       "parts": run.digests, **({"drew": run.drew} if run.drew else {}),
                        **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
                           else {}),
                        "shared": SHARED_PARTS.get(common),
@@ -1020,6 +1076,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         opened = opened | native_inputs(opened, recorded)
     # Each red's run first, what it ran on sealed, then sent, before the store is asked for anything else.
     runs: dict[str, Run] = {}
+    reading = Reading()
     for row_ in (each for each in rows if each["name"] in reds):
         place, names = reds[row_["name"]]
         runs[row_["name"]] = run_of(python, row_, place, executed, opened, changed)
@@ -1036,7 +1093,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         # its artifacts, and a record of it is read by none (2026-11-25: ~196,000 a day).
         site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
         if site is not None and site["start"] is not None:
-            drawn_inputs(python, row_["name"], ran["depends"])
+            drawn_inputs(python, row_["name"], ran["depends"], reading)
             continue
         if row_["exitCode"] == 0 and file not in executed:
             continue
@@ -1073,13 +1130,15 @@ class Run:
     """What reads its inputs here, one its own where none is given."""
     stated: Mapping[str, str] | None = None
     """What the host it ran on stated of its inputs, where that is another (`left_ran`)."""
+    drew: Mapping[str, str] | None = None
+    """What a judge's draws found that is their hosts' own (`site_inputs`)."""
 
     @functools.cached_property
     def parts(self) -> list[tuple[str, bytes]] | None:
         """Its key's parts, None where its inputs are unknown."""
         _, name, split = parsed_row(self.place)
         return None if self.ran["depends"] is None else key_parts(
-            name, split, self.ran["depends"], self.reading, self.stated)
+            name, split, self.ran["depends"], self.reading, self.stated, self.drew)
 
     @functools.cached_property
     def digests(self) -> dict[str, str] | None:
@@ -1091,7 +1150,7 @@ class Run:
         """What a red ran on, on its own tree: a later lookup lets an earlier green stand past it only where
         some of it differs there (planning.py's `outlasts`); none kept, it revokes."""
         return None if self.digests is None else json.dumps(
-            {"depends": self.ran["depends"], "parts": self.digests}).encode()
+            {"depends": self.ran["depends"], "parts": self.digests, "drew": self.drew}).encode()
 
 
 def run_of(python: str, row_: Mapping, place: str, executed: Mapping[str, dict], opened: set[str] | None,
@@ -1116,10 +1175,12 @@ def run_of(python: str, row_: Mapping, place: str, executed: Mapping[str, dict],
         why += (["its task's watch of the checkout was blind"] if inputs_ is None
                 else [f"its task wrote its input {path}" for path in wrote[:6]])
         ran = {**ran, "depends": None if inputs_ is None or wrote else inputs_}
-    judged = ran["depends"] if site is None else site_inputs(python, row_["name"], ran["depends"])
-    if ran["depends"] is not None and judged is None:
-        why.append("its check-1 site's judge ran over map tasks not drawn whole")
-    return Run(place, {**ran, "depends": judged}, why, read)
+    if site is None or ran["depends"] is None:
+        return Run(place, ran, why, read)
+    if (judged := site_inputs(python, row_["name"], ran["depends"])) is None:
+        why.append("its check-1 site's judge ran over map tasks not drawn whole, or drawn on unlike hosts")
+        return Run(place, {**ran, "depends": None}, why, read)
+    return Run(place, {**ran, "depends": judged[0]}, why, read, drew=judged[1])
 
 
 def sealed(python: str, run: Run, names: Mapping[str, str]) -> None:

@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import itertools
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -517,6 +518,59 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
         data = compile(streamed.shuffle(seed=1, streamed=4).filter(_kept).batch(4), read=read, loading=READ)
         with contextlib.closing(data.train(one)) as stream:
             assert len(list(itertools.islice(stream, 9))) == 9
+
+
+@pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
+                                  "two_fields_carried", "overwritten", "overwritten_validity",
+                                  "renamed_overwritten"])
+def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
+    """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
+    whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
+    pack renamed to `text` with one packed along it, whose rows' work that main read along `text`; a join of
+    layouts renamed apart and a pack of two fields, its first's layout renamed, both of whose fields survive,
+    each read along `text` by its size where no rule was named (row 21342); that pack, and segment ids renamed
+    over others', which main 6d8bbaa51 read by the names it carried them under and named so
+    (`WorkBalance.ARRIVING`), one of them a rule's name this Dew names over another reading, and one it read
+    so naming no rule, as no column of `text` was left by that name (`unmarked_field`). Each reads on the
+    batches that main read next, whole where it recorded them (`WHOLE`), and a position it saves past the
+    first reads on the rest alike, naming the rule it was read by."""
+    import saved_share_reads
+
+    load, _ = saved_share_reads.SAVED[name]
+    expected = saved_share_reads.NEXT[name]
+    saved = (Path(__file__).parent / f"fixtures/positions/v20/{name}.position").read_bytes()
+    with positioned(load().train, state=saved) as reader:
+        given = [next(reader)]
+        again = reader.get_state()
+        given += list(itertools.islice(reader, len(expected) - 1))
+    with positioned(load().train, state=again) as reader:
+        resumed = list(itertools.islice(reader, len(expected) - 1))
+    assert [saved_share_reads.seen(batch) for batch in given] == expected
+    if (whole := saved_share_reads.WHOLE.get(name)) is not None:
+        assert [saved_share_reads.whole(batch) for batch in given] == whole
+    assert [saved_share_reads.whole(batch) for batch in resumed] == [
+        saved_share_reads.whole(batch) for batch in given[1:]]
+
+
+def test_a_mix_by_tokens_whose_members_state_no_counts_is_read_as_a_stream_as_it_compiles():
+    """A mix by tokens of two corpora that state no token counts draws by its deficit as its members stream:
+    shuffled whole over a read by index it is refused as it compiles, where its reader refused it as it
+    opened; read in memory, its members' targets measured, a fixed schedule, it is shuffled whole. Where a
+    member holds rows of no target and a step after the mix refuses rows, those measured counts price no
+    draw, and the whole shuffle is refused as it compiles."""
+    tokens = [Memory([{"text": np.full(4, 3, np.int32)} for _ in range(6)]) for _ in "ab"]
+    with pytest.raises(ValueError):
+        compile(mix(tokens, by="tokens").shuffle(seed=7).batch(8), read="indexed", loading=READ)
+    held = compile(mix(tokens, by="tokens").shuffle(seed=7).batch(2), read="memory", loading=READ)
+    assert len(next(iter(held.train(DataPartition())))["text"]) == 2
+    empty = Memory([{"text": np.full(length, 3, np.int32)} for length in (4, 1, 4, 1, 4, 4)])
+    with pytest.raises(ValueError):
+        compile(mix([empty, tokens[1]], by="tokens").shuffle(seed=7).filter(_holds_text).batch(2),
+                read="memory", loading=READ)
+
+
+def _holds_text(row) -> bool:
+    return len(row["text"]) > 0
 
 
 def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():

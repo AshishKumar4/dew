@@ -32,6 +32,7 @@ from reference_error import as_given, assert_as_exact
 from token_support import write_token_corpus
 
 from dew import _cache
+from dew._records import record
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
@@ -1450,26 +1451,30 @@ def test_a_temporary_lack_of_free_space_rules_out_no_split(monkeypatch):
 def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them():
     """A step's lowering records its kernel launches as it traces them (`tune`), with its plan,
     so each run lowers its step once: the first again only where settling the launches changed
-    a config its trace read, and a later run, which settles them from the record first, never."""
+    a config its trace read, and a later run, which settles them from the record first, never.
+    A cold start lowers its next split beside its compile, as its plan states (`lowered_beside`,
+    row 21339: the cell counted that lowering, another split's, as the step's again)."""
     lowered = []
 
     def lowering(event, seconds, *, fun_name=None, **_):
         if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" and fun_name == "jit(step)":
             lowered.append(seconds)
 
-    counts = []
+    counts, besides = [], []
     settled = _cache.KERNEL_TUNES.get_global()
     jax.monitoring.register_event_duration_secs_listener(lowering)
     try:
         for _ in range(2):
-            trained(lm(), steps=0)
+            trained(trainer := lm(), steps=0)
             counts.append(len(lowered))
             lowered.clear()
             changed, settled = _cache.KERNEL_TUNES.get_global() != settled, _cache.KERNEL_TUNES.get_global()
-            assert counts[-1] == 1 + changed
+            besides.append(beside := (plan := record(trainer.plan, "plan")).get("lowered_beside"))
+            assert beside is None or record(beside, "beside")["split"] != plan["split"], (beside, plan)
+            assert counts[-1] == 1 + changed + (beside is not None), (counts, changed, beside)
     finally:
         jax.monitoring.unregister_event_duration_listener(lowering)
-    assert counts[1] == 1
+    assert counts[1] == 1 and besides[1] is None, (counts, besides)
 
 
 @contextlib.contextmanager

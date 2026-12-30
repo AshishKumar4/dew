@@ -282,7 +282,9 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
         pairwise = jnp.asarray(pairwise)
         if pairwise.shape != (batch, queries, keys) or pairwise.dtype != jnp.bool_:
             raise ValueError("attention_pairwise_mask must be boolean [B, queries, keys]")
-        mask = pairwise[:, None] if valid is None else (pairwise & valid[:, None, :])[:, None]
+        # The caller's visibility, its key validity beside it: a later pass counts its window over what the
+        # query's ancestry reaches before the validity hides a key (`pass_keys.windowed`), as over runs.
+        mask = pairwise[:, None]
         if forked is not None:
             mask = mask & visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=runs)
         if sliding_window is not None and (key_positions is not None or (forked is not None and not cached)):
@@ -292,7 +294,7 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
             mask = mask & windowed(query_positions[:, :, None], places[:, None, :], sliding_window,
                                    causal=False)[:, None]
         return CallVisibility(mask, None, None, key_places if key_positions is None else key_positions,
-                              query_places)
+                              query_places, valid)
     window = sliding_window if key_positions is not None or (forked is not None and not cached) else None
     key_places = key_places if key_positions is None else key_positions
     return CallVisibility(None, runs, window, key_places, query_places, valid)

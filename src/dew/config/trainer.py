@@ -23,7 +23,7 @@ from dew._builds import dew_cache_dir
 from dew._cache import untraced
 from dew._records import duration, is_share, recorded_duration
 from dew.checkpoints import Checkpoints, Keep, Resume, location
-from dew.checkpoints._step_records import Selected, selecting
+from dew.checkpoints._step_records import Selected, chose
 from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
 from dew.data.ramp import ramped
@@ -493,13 +493,12 @@ class TrainerConfig:
         else:
             read = None
             checkpoints = self.checkpoints(name)
-        with checkpoints:
-            selected = Selected.of(checkpoints, None if read is None else read.selected)
+        # The choice made inside the one scope whose close, as the fit places its state, lets its saves go.
+        with checkpoints, chose(checkpoints, None if read is None else read.selected) as (scope, selected):
             if read is None:
                 read = ResumeRead(checkpoints, selected)
-            with selecting(checkpoints, selected) as scope:
-                scope.callback(_READING.reset, _READING.set(read))
-                yield read
+            scope.callback(_READING.reset, _READING.set(read))
+            yield read
 
     def resumes(self) -> bool:
         """Whether this run continues from a checkpoint of its own: False when `resume='never'`, True when

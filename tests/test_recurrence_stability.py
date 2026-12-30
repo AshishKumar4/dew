@@ -24,6 +24,7 @@ template's Mosaic path, the default on a GPU, takes the same sites and regimes i
 test_recurrence_template_stability (row 1968); this suite runs compiled on a GPU as on a CPU, where a CPU's
 interpretation of a kernel judges its host's arithmetic, not the kernel's."""
 
+import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable
@@ -33,9 +34,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_store import ShapedAlike
-from port_support import row_names_port
 from reference_error import assert_as_exact, with_gradients
-from ssd_support import mamba_side
+from ssd_support import mamba_side, rime_rated_scan
 from test_recurrence_chunk import (
     CHUNK,
     KEY_WIDTH,
@@ -357,6 +357,60 @@ def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
                     seeds=GRADIENT_SEEDS[name, regime])
 
 
+DECAY_REGIMES = ('decays near zero', 'saturated gates', 'the decay bound', 'spread gates', 'aligned keys')
+"""The regimes whose decay a head's gradient Rime's linear rule summed back from the chunk's cumulative
+exponents, cancelling to their products' rounding (row 21335: on an A10G its rate's error 2.8e12, 7.5e13,
+1038, 164 and 8.9 times mamba_ssm's, its step's 34, 33 and 5.5 times under the first three)."""
+
+WRITTEN_FORMS = {'rated': ('rated', SITES['rated']),
+                 'rated at a unit scale': ('rated', dataclasses.replace(SITES['rated'], scale=1.0)),
+                 'scalar write': ('scalar write', SITES['scalar write'])}
+"""The linear rule written at a gate under a decay a head, each form its selector takes (row 21335): Mamba-2's
+rated scan as its layer hands it over (the scan's selector, `recurrence_chunk.SCAN`), the same scan stating
+its unit scale (the delta rule's selector, `recurrence_chunk.GATED_DELTA`, rows 21359 and 21360), and a
+write gate of its own (a gated linear attention's), each with its site's portable arm, on its site's
+draws."""
+
+
+def _decay_gradients(hooks, fn):
+    """`fn`'s gradients (`with_gradients`') of the decay's own leaves alone, the rate's or the log decay's,
+    and the step's."""
+    def run(*inputs):
+        _, gradients = fn(*inputs)
+        return gradients.rate if hooks.rated else gradients.log_decay, gradients.beta
+    return run
+
+
+@pytest.mark.parametrize('regime', DECAY_REGIMES)
+@pytest.mark.parametrize('form', WRITTEN_FORMS)
+def test_a_16_bit_written_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths(form, regime):
+    """A bf16 linear rule written at a gate under a decay a head (`WRITTEN_FORMS`), its decay's and step's
+    gradients on the kernels its selector takes at an H100's facts (Rime's launches lowered to their meaning
+    off a GPU), their errors from the token recurrence's float64 on par with the portable math's (check 1)
+    (`DECAY_REGIMES`, row 21335): its queries' and keys' gradients rounded to bf16 as the launches give them,
+    a sum of their products back to a step's cancels to that rounding, as an fp32 call's TF32 products do on
+    a GPU."""
+    from generation_support import rime_routes
+
+    site, hooks = WRITTEN_FORMS[form]
+    kind = layout(regime)
+    scan = with_gradients(restarting(
+        functools.partial(chunk, hooks, chunk_size=CHUNK, **bounded(kind)), kind))
+
+    def selected(*inputs):
+        with rime_routes("sm90"):
+            return scan(*inputs)
+
+    portable, truth = _scan_arms(site, kind)
+    def drawn(seed):
+        operands, (output, final) = cotangents(SITES[site], regime, seed)
+        return bf16(operands, SITES[site]), (output.astype(jnp.bfloat16), final)
+
+    assert_as_exact(_decay_gradients(hooks, selected), _decay_gradients(hooks, portable), drawn,
+                    f"the {form} decay gradient at an H100's facts under {regime}",
+                    seeds=GRADIENT_SEEDS[site, regime], truth_fn=_decay_gradients(hooks, truth))
+
+
 def the_portable_gradient_is_as_exact_as_flas_port(name, regime):
     """The portable math's gradient as a user's process computes it on a GPU, its state products at the run's
     precision (`recurrence_algebra.state_precision`: TF32 under the fast forms), held from the recurrence's
@@ -381,12 +435,19 @@ def the_accurate_portable_gradient_is_as_exact_as_the_recurrences(name, regime):
         test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime)
 
 
-def rime_scan(hooks, *args, **kwargs):
-    """`chunk` with its rated scan on Rime's linear rule (`recurrence_chunk.SCAN`'s 'rime'), at the default
-    product precision its fp32 products are declared at (`recurrence_chunk._port_precision`; the suite's
-    lanes configure 'highest')."""
-    with row_names_port("ssd", "rime"):
-        return chunk(hooks, *args, **kwargs)
+def rime_scan(hooks, operands: Chunk, **laid):
+    """The rated scan (`hooks`, Mamba-2's) on Rime's linear rule at its kernel boundary
+    (`ssd_support.rime_rated_scan`), the native path whose training the scan's selector refuses until its
+    launches give each step's decay gradient its own (ledger 21335), its output in the operands' dtype as
+    `chunk` gives it; at the default product precision its fp32 products are declared at on a GPU
+    (`recurrence_chunk._port_precision`; the suite's lanes configure 'highest'). Rime's launches lay their
+    own chunks (`laid`, `chunk`'s)."""
+    del hooks, laid
+    precision = (jax.default_matmul_precision("default") if generation.cuda_at_least(8, 0)
+                 else contextlib.nullcontext())
+    with precision:
+        return rime_rated_scan(operands.value, operands.beta, operands.rate, operands.key, operands.query,
+                               operands.skip, operands.state, starts=operands.starts, wide=False)
 
 
 SCAN_SEEDS = {

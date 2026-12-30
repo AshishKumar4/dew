@@ -1194,6 +1194,7 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
     from kernel_compile import compiling_for
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.moe import inference_exchanges
     from dew.telemetry import hlo
@@ -1203,7 +1204,10 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
 
     def compile_wired(*, wired: bool):
         ctx = inference_exchanges() if wired else contextlib.nullcontext()
-        with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
+        # Rime's attention named: the wire is this witness's, and a B300's default attention is cuDNN's,
+        # which a host whose cuDNN plans with no device alone lowers.
+        with (compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx,
+              generation.chosen(attention="rime")):
             lowered = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower()
             exe = lowered.compile()
@@ -1239,6 +1243,7 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.expert_exchange import wire_decoded, wired_rows
+    from dew.nn.kernels import generation
     from dew.nn.moe import expert_dispatch, inference_exchanges
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -1246,7 +1251,10 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
 
     def compile_ragged(*, wired: bool):
         ctx = inference_exchanges() if wired else contextlib.nullcontext()
-        with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
+        # Rime's attention named: the wire is this witness's, and a B300's default attention is cuDNN's,
+        # which a host whose cuDNN plans with no device alone lowers.
+        with (compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx,
+              generation.chosen(attention="rime")):
             exe = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower().compile()
         ragged = [inst for inst in hlo_instructions(exe).values() if inst.op == "ragged-all-to-all"]
@@ -1817,9 +1825,11 @@ def test_a_bank_its_mixture_dispatches_globally_weighs_on_a_steps_gathers_where_
     assert gathered is not None and unsplit is not None and gathered > unsplit, (gathered, unsplit)
 
 
-def _assert_checked_fsdp_initial_excluded(rng: np.random.Generator) -> None:
+def _assert_checked_fsdp_initial_excluded(rng: np.random.Generator, *, varying_banks: bool = False) -> None:
     """Checked outer `fsdp` around `_gated_on_shares` with `Gathered.slots.initial` sharded on `fsdp`
-    must not pull `fsdp` into the down-LoRA dropout key."""
+    must not pull `fsdp` into the down-LoRA dropout key. A gate and up typed varying along `fsdp`
+    (`varying_banks`, their values alike) make the hidden rows each device's own there: their masks fold over
+    it too, each output column share's at its own device."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
@@ -1844,20 +1854,32 @@ def _assert_checked_fsdp_initial_excluded(rng: np.random.Generator) -> None:
         a_2 = jnp.asarray(rng.standard_normal((e_n, h_n, 2)) * 0.25, jnp.float64)
         b_2 = jnp.asarray(rng.standard_normal((e_n, 2, d_n)) * 0.25, jnp.float64)
         drop_key, keep = jax.random.key(99), 0.5
-        mask_0, mask_1 = (kept(jax.random.fold_in(drop_key, s), keep, (t_n * k_n, h_n // 2)) for s in (0, 1))
-        full_mask, tok_idx = jnp.concatenate([mask_0, mask_1], axis=-1), slot_tokens(ord_2.slots, k_n)
-        rows_ref, hi = x_2[tok_idx], jax.lax.Precision.HIGHEST
+        rows_ref, hi = x_2[slot_tokens(ord_2.slots, k_n)], jax.lax.Precision.HIGHEST
         hid_ref = gated_product("swiglu")(jax.lax.ragged_dot(rows_ref, gw_2, sz_2, precision=hi),
                                           jax.lax.ragged_dot(rows_ref, uw_2, sz_2, precision=hi))
-        drop_ref = jax.lax.select(full_mask, hid_ref / jnp.asarray(keep, hid_ref.dtype),
-                                  jnp.zeros_like(hid_ref))
-        indep_o = init_2 + jnp.sum(
-            (jax.lax.ragged_dot(hid_ref, dw_2, sz_2, precision=hi)
-             + jax.lax.ragged_dot(jax.lax.ragged_dot(drop_ref, a_2, sz_2, precision=hi) * 0.75,
-                                  b_2, sz_2, precision=hi))[tab_2] * w_2[:, :, None], axis=1)
+
+        def independent(fold):
+            # The output, each `tensor` share of the hidden rows dropped by a mask folded at `fold(share)`.
+            masks = [kept(jax.random.fold_in(drop_key, fold(s)), keep, (t_n * k_n, h_n // 2)) for s in (0, 1)]
+            drop_ref = jax.lax.select(jnp.concatenate(masks, axis=-1),
+                                      hid_ref / jnp.asarray(keep, hid_ref.dtype), jnp.zeros_like(hid_ref))
+            return init_2 + jnp.sum(
+                (jax.lax.ragged_dot(hid_ref, dw_2, sz_2, precision=hi)
+                 + jax.lax.ragged_dot(jax.lax.ragged_dot(drop_ref, a_2, sz_2, precision=hi) * 0.75,
+                                      b_2, sz_2, precision=hi))[tab_2] * w_2[:, :, None], axis=1)
+
+        # Folded over `tensor` alone, or over (`tensor`, `fsdp`), the device's linear index, each `fsdp`
+        # device's output columns its own masks'.
+        if varying_banks:
+            columns = [independent(lambda s, f=f: 2 * s + f)[:, 4 * f:4 * f + 4] for f in (0, 1)]
+            indep_o = jnp.concatenate(columns, axis=-1)
+        else:
+            indep_o = independent(lambda s: s)
         drop_site = LowRankSite(0.75, rate=0.5, group_size=1)
 
         def down_fwd(rx, rg, ru, rd, rwt, rini, ra, rb):
+            if varying_banks:
+                rg, ru = (jax.lax.pcast(bank, ("fsdp",), to="varying") for bank in (rg, ru))
             comb = Combined(ord_2.slots, tab_2, rwt, jax.lax.stop_gradient(rwt.ravel()[ord_2.slots]), rini)
             gx = Gathered(rx, slot_tokens(ord_2.slots, k_n), comb, by_token=tab_2)
             ad = Adapters((None, None, LowRank(drop_site, ra, rb, drop_key)), sz_2,
@@ -1978,4 +2000,5 @@ def test_expert_lora_dropout_authoritative_vma_and_unchecked_replicas():
     VMA on `SparseMLP(dispatch="global")`, and never guesses on unclassified external `check_vma=False`."""
     rng = np.random.default_rng(181)
     _assert_checked_fsdp_initial_excluded(rng)
+    _assert_checked_fsdp_initial_excluded(rng, varying_banks=True)
     _assert_sparse_mlp_global_lora_dropout(rng)

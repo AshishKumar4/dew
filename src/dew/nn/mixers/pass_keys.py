@@ -372,23 +372,24 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
         jnp.concatenate([first_valid, jnp.ones_like(first_valid) if valid is None else valid], axis=-1)))
 
 
-def windowed(seen: jax.Array, prior: jax.Array, width: int, real: jax.Array | None,
+def windowed(seen: _Seen, prior: jax.Array, width: int, real: jax.Array | None,
              first: jax.Array | None) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
-    query of its own keys, `seen` `[B, 1, S, K]`, and of its first pass's, `prior` (`seen` within the
-    documents those keys' own ids state): the first pass's keys of its causal prefix as it shows them, its own
-    of the last `width + 1` real tokens (`real`, the tokens' validity) up to its own that it sees, counted
-    over what it sees as `sources` counts them over a call's runs (a fork's ancestry, never a sibling
-    between), never by the places a caller's mask states; the first pass's keys its own call hid
-    (`first`, `PassKV.valid`) none."""
-    queries, keys = seen.shape[-2], seen.shape[-1]
+    query of its own keys (`seen`'s `shown`, `[B, 1, S, K]`) and of its first pass's, `prior` (`shown` within
+    the documents those keys' own ids state): the first pass's keys of its causal prefix as it shows them,
+    its own of the last `width + 1` real tokens (`real`, the tokens' validity) up to its own that its
+    ancestry reaches (`seen`'s `reached`), counted as `sources` counts them over a call's runs (a fork's
+    ancestry, never a sibling between; a key the call's validity hides counted still, then hidden), never by
+    the places a caller's mask states; the first pass's keys its own call hid (`first`, `PassKV.valid`)
+    none."""
+    queries, keys = seen.shown.shape[-2], seen.shown.shape[-1]
     index = jnp.arange(keys, dtype=jnp.int32)
     prefix = (index[:queries, None] >= index[None, :])[None, None]
-    visible = seen & prefix
+    reached = seen.reached & prefix
     if real is not None:
-        visible = visible & jnp.broadcast_to(real, (seen.shape[0], keys))[:, None, None, :]
+        reached = reached & jnp.broadcast_to(real, (seen.shown.shape[0], keys))[:, None, None, :]
     early = prior & prefix if first is None else prior & prefix & first[:, None, None, :]
-    return jnp.concatenate([early, in_window(visible, width)], axis=-1)
+    return jnp.concatenate([early, in_window(reached, width) & seen.shown], axis=-1)
 
 
 def in_window(visible: jax.Array, width: int, ring: jax.Array | None = None) -> jax.Array:
@@ -453,9 +454,10 @@ def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | Own
             or masking.query_places is not None or masking.query_slots is not None
             or isinstance(runs, KeyBits) or isinstance(documents, CrossDocuments)):
         laid = joined(shared, masking.key, masking.value, masking.key_places)
-        seen, documents, (real, first_ids, first_valid) = _seen(masking, real, shared.documents, shared.valid)
+        seen = _seen(masking, real, shared.documents, shared.valid)
+        documents, (real, first_ids, first_valid) = seen.documents, seen.beside
         # Its first pass's keys by their own documents too, never the call's alone (`sources`' ids).
-        prior = seen if documents is None or first_ids is None else seen & document_mask(
+        prior = seen.shown if documents is None or first_ids is None else seen.shown & document_mask(
             CrossDocuments(document_ids(documents)[0], first_ids))[:, None]
         return _masked(masking, laid.key, laid.value, laid.key_places,
                        windowed(seen, prior, width, real, first_valid),
@@ -485,7 +487,7 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     rows, queries, keys = own.keys.shape[0], masking.query.shape[1], masking.key.shape[-3]
     asked = own.places[:, -queries:]
     # The first pass's keys of the query's causal prefix alone, whatever later keys its blocks show it.
-    seen = _seen(masking)[0] & (jnp.arange(keys) <= asked[..., None])[:, None]
+    seen = _seen(masking).shown & (jnp.arange(keys) <= asked[..., None])[:, None]
     at = jnp.clip(own.places, 0, keys - 1)
     visible = jnp.take_along_axis(seen, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
                                   axis=-1) & (own.places >= 0)[:, None, None, :]
@@ -524,13 +526,23 @@ def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | 
     return composites.Carried(peak, jnp.sum(weights, axis=-1), jnp.einsum("bhqm,bmhd->bqhd", weights, values))
 
 
-def _seen(masking: _Masking, *beside) -> tuple[jax.Array, jax.Array | CrossDocuments | None, list]:
-    """What a call shows each query of its own keys `[B or 1, H or 1, S, K]`, as its attention reads it
-    (`_attended`), each operand of it a key's side reads whole beside the queries' sequence, settled once
-    (`whole_beside`; a caller's mask along its keys alone): an Explicit axis splitting it would place each
-    visibility and the counts' differences on it twice, a query's side and a key's; a query's own (its runs,
-    its slots) and a mask's queries stay as they lie. Beside it, the documents it read so and each of
-    `beside` read so too."""
+class _Seen(NamedTuple):
+    """What a call shows each query of its own keys (`shown`, `[B or 1, H or 1, S, K]`, as its attention reads
+    it) and what its ancestry reaches before the call's key validity hides a key (`reached`, `shown` where
+    the call states none); the documents it read them by, and each of `_seen`'s `beside` read so too."""
+
+    shown: jax.Array
+    reached: jax.Array
+    documents: jax.Array | CrossDocuments | None
+    beside: list
+
+
+def _seen(masking: _Masking, *beside) -> _Seen:
+    """What a call shows each query of its own keys and what its ancestry reaches (`_Seen`), as its attention
+    reads it (`_attended`), each operand of it a key's side reads whole beside the queries' sequence, settled
+    once (`whole_beside`; a caller's mask along its keys alone): an Explicit axis splitting it would place
+    each visibility and the counts' differences on it twice, a query's side and a key's; a query's own (its
+    runs, its slots) and a mask's queries stay as they lie."""
     groups = masking.groups
     held = (None if (masking.valid is None and masking.runs is None) or masking.window is None
             else masking.key_places if masking.query_places is None
@@ -538,10 +550,13 @@ def _seen(masking: _Masking, *beside) -> tuple[jax.Array, jax.Array | CrossDocum
     mask = None if masking.mask is None else whole_along(masking.mask, -1)
     documents, valid, held, blocks, images, *beside = whole_beside(masking.query, (
         masking.documents, masking.valid, held, groups.block_groups, groups.image_groups, *beside))
-    seen = visibility_mask(masking.query.shape[1], masking.key.shape[-3], masking.causal, masking.window,
-                           mask, documents, block_groups=blocks, image_groups=images, key_valid=valid,
-                           key_runs=masking.runs, places=held, query_slots=masking.query_slots)
-    return seen, documents, beside
+    def shown(key_valid):
+        return visibility_mask(masking.query.shape[1], masking.key.shape[-3], masking.causal, masking.window,
+                               mask, documents, block_groups=blocks, image_groups=images, key_valid=key_valid,
+                               key_runs=masking.runs, places=held, query_slots=masking.query_slots)
+
+    seen = shown(valid)
+    return _Seen(seen, seen if valid is None else shown(None), documents, beside)
 
 
 def _masked(masking: _Masking, key: jax.Array, value: jax.Array, key_places: jax.Array, mask: jax.Array,

@@ -264,7 +264,7 @@ def cell_selected(tests: Sequence[str], split: str, site: re.Match | None) -> tu
 def judging(python: str, name: str, site: re.Match | None, row: str, seconds: float) -> dict:
     """A task's row's timings, its own `seconds` under `row`; a judge's, beside its pooling, what its map
     tasks' records say they paid (`site_costs`) and the CPU classes of the draws it pooled (`site_classes`),
-    where known, which the queue grades a red site on."""
+    where known, which the queue grades a red site on, beside its own host's (`judge_class`)."""
     if not (site and site["start"] is None):
         return {"timings": {row: seconds}}
     task = ci.run_keys.site_task(python, name, site["test"])
@@ -280,7 +280,7 @@ def judging(python: str, name: str, site: re.Match | None, row: str, seconds: fl
     classes = ci.site_classes(python, name, site["test"])
     return {"timings": {row: seconds, ci.costs.costed(task, ci.costs.JUDGED): seconds,
                         **ci.site_costs(python, name, site["test"])},
-            **({"draw_classes": classes} if classes else {})}
+            **({"draw_classes": classes, "judge_class": ci.run_keys.cpu_class()} if classes else {})}
 
 
 def asked(site: re.Match | None) -> dict[str, bool]:
@@ -297,23 +297,27 @@ def later_file() -> Path:
 
 def stopped(site: re.Match | None) -> dict[str, object]:
     """A check-1 site judge's row's `STOPPED`: the look its judgements stopped at, the latest of those it
-    completed (its stages log, STAGES, each judgement's `look`), which the row's record keeps (`record`) and
-    the next plan's first wave draws to (`stopped_sites`); and where they judged two cells of its test or more
-    (each judgement's `site`, its test's node id, `test[id]`), each cell's latest (`CELL_STOPS`), which that
-    plan draws each to (`site_entries`). Nothing where it completed none (it asked, LATER) or for any other
-    row."""
+    completed (its stages log, STAGES: the units of the plan's that each had `drawn`, else its `look`), which
+    the row's record keeps (`record`) and the next plan's first wave draws to where it passed
+    (`stopped_sites`); and where they judged two cells of its test or more (each judgement's `site`, its
+    test's node id, `test[id]`), each cell's latest (`CELL_STOPS`), which that plan draws each to
+    (`site_entries`). Nothing where it completed none (it asked, LATER) or for any other row."""
     if not site or site["start"] is not None or site["inline"] or not ci.stages_file().is_file():
         return {}
     entries = [entry for line in ci.stages_file().read_text().splitlines() if line.strip()
                for entry in [json.loads(line)] if isinstance(entry.get("look"), int)]
     if not entries:
         return {}
+
+    def reached(entry: dict) -> int:
+        return entry.get("drawn") or entry["look"]
+
     cells: dict[str, int] = {}
     for entry in entries:
         _, bracket, cell = entry.get("site", "").partition("[")
         if bracket and cell.endswith("]"):
-            cells[cell[:-1]] = max(cells.get(cell[:-1], 0), entry["look"])
-    return {ci.STOPPED: max(entry["look"] for entry in entries),
+            cells[cell[:-1]] = max(cells.get(cell[:-1], 0), reached(entry))
+    return {ci.STOPPED: max(map(reached, entries)),
             **({ci.CELL_STOPS: cells} if len(cells) > 1 else {})}
 
 
@@ -791,6 +795,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     began = time.monotonic()
     ends = began + deadline  # The task's one end: its reuse's lookups, its epochs and its pytest within it.
     site, group = ci.split_site(ci.varied(split, variant))
+    if site is not None and site["start"] is None and not site["inline"]:
+        held_class = ci.pooled_class(python, tests[0], site["test"], held_class)
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
     rows, tests = ci.unrun(python, tests, group, site, cache, common, network,
                            publish_by=publish_by, held_class=held_class)
