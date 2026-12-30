@@ -22,7 +22,7 @@ from dew.nn.derivatives import contracted, surrogate
 from dew.nn.fake_quant import AMAX_FLOOR, FP8_ROWS, fp8_row_blocks, fp8_row_format, fp8_rows
 from dew.nn.float_bits import largest_magnitude
 from dew.nn.kernels import bits
-from dew.nn.precision import SumsWide, at_least_fp32, float32_dot_general
+from dew.nn.precision import SumsWide, at_least_fp32, float32_dot_general, rounds_to_bf16
 
 
 def row_format(name: str) -> str:
@@ -117,24 +117,41 @@ _CODED = contracted("test_a_rounded_row_passes_its_derivatives_through")(
     surrogate(_coded, _straight, nondiff_argnums=(1, 2)))
 
 
-def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: jax.Array, rhs: jax.Array,
-                     dimension_numbers, precision: PrecisionLike = None) -> jax.Array:
-    """A Linear's `product` (its `dot_general`, None for the layer's plain one; `lhs` contracted along its
-    last axis alone) of its input rows `lhs` rounded to `form`: summed in at least fp32, each row's sums times
-    its own scale or its values' two parts' sums added, then rounded once to the operands' dtype. A product
-    that states its sums unrounded (`SumsWide`: a head's, an fp32 result's) leaves these so, at its own
-    precision. Any other callable's arithmetic is its own, which no sums here stand in for, and is refused."""
-    wide = at_least_fp32(lhs.dtype)
+class Sums(NamedTuple):
+    """A Linear's product as rows rounded to a format take it (`sums_of`): the product `summed` in at least
+    fp32, the dtype it multiplies its operands in, and the one its sums round to once scaled."""
+
+    summed: Callable[..., jax.Array]
+    multiplied: jnp.dtype
+    rounded_to: jnp.dtype
+
+
+def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtype,
+            precision: PrecisionLike = None) -> Sums:
+    """The `Sums` of a Linear's `product` (its `dot_general`, None for the layer's plain one) of operands in
+    `dtype`, its rows rounded to `form`: rounded to `dtype`, or left as they are of a product that states them
+    unrounded (`SumsWide`: a head's, an fp32 result's), at its own precision. Any other callable's arithmetic
+    is its own, which no sums here stand in for, and is refused."""
+    wide = at_least_fp32(dtype)
     if isinstance(product, SumsWide):
-        summed, rounded_to = product.unrounded(), wide
+        summed, asked, rounded_to = product.unrounded(), product.asked, wide
     elif product in (None, jax.lax.dot_general, float32_dot_general):
-        summed, rounded_to = functools.partial(float32_dot_general, precision=precision,
-                                               preferred_element_type=wide), lhs.dtype
+        summed, asked, rounded_to = functools.partial(
+            float32_dot_general, precision=precision, preferred_element_type=wide), precision, dtype
     else:
         raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
                          f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")
+    return Sums(summed, jnp.dtype(jnp.bfloat16) if rounds_to_bf16(dtype, asked) else dtype, rounded_to)
+
+
+def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: jax.Array, rhs: jax.Array,
+                     dimension_numbers, precision: PrecisionLike = None) -> jax.Array:
+    """A Linear's `product` (`lhs` contracted along its last axis alone) of its input rows `lhs` rounded to
+    `form`: its sums (`sums_of`) of values the dtype it multiplies in holds, each row's times its own scale or
+    its values' two parts' added, then rounded once."""
+    summed, multiplied, rounded_to = sums_of(product, form, lhs.dtype, precision)
     (contracted, against), (batch, matched) = dimension_numbers
-    coded = coded_rows(lhs, form, lhs.dtype)
+    coded = coded_rows(lhs, form, multiplied)
     if coded.rest is None:
         sums = summed(coded.values, rhs, dimension_numbers)
     else:
