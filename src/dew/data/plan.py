@@ -1095,7 +1095,8 @@ PASSES = "after-shuffle"
 """How a training read cut per share repeats an order that repeats nowhere where it begins with a whole
 shuffle (`dew.data.analysis._Lowering.passes_at`): past that shuffle, each pass drawing each of the share's
 rows once in an order of its own. A Dew before it repeated the share under the shuffle, which drew its rows
-with replacement. Taken only where such a shuffle stands."""
+with replacement, and a read restored to a position that Dew saved, which names none, reads on so (`SINCE`).
+Taken only where such a shuffle stands."""
 
 LOWERED = ("windows", "completion", "passes")
 """The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
@@ -1129,12 +1130,14 @@ def lowered(plan: Mapping[str, object], noted: Mapping[str, str], unnamed: froze
     return {**plan, "rules": {**held, **noted}}
 
 
-SINCE = ("balance_work",)
+SINCE = ("balance_work", "balance_fields", "passes")
 """The rules a position names only since Dew came to record them, each a way of reading beside an earlier one
-a read still takes: a balance's work of the windows a step lays out (`dew.data.pipeline.WorkBalance.LAID`). A
-read restored to a position naming none (`unnamed`) reads on to its end as the Dew that saved it did, and
-saves positions that name none; one naming another way is refused as any rule's is. A plan is identified
-without them (`Plan.parts`), as a saved run's finished phases were before Dew recorded them."""
+a read still takes: a balance's work of the windows a step lays out (`dew.data.pipeline.WorkBalance.LAID`),
+the name a balance reads its field by (`dew.data.pipeline.WorkBalance.CARRIED`), and where a read cut per
+share repeats past its whole shuffle (`PASSES`). A read restored to a position naming
+none (`unnamed`) reads on to its end as the Dew that saved it did, and saves positions that name none; one
+naming another way is refused as any rule's is. A plan is identified without them (`Plan.parts`), as a saved
+run's finished phases were before Dew recorded them."""
 
 
 def unnamed(saved: Mapping[str, object] | None) -> frozenset[str]:
