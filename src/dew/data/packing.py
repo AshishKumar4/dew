@@ -172,8 +172,7 @@ def window_fields(pack: Pack) -> tuple[dict[str, int], tuple[str, ...]]:
     """Each field a window of `pack` holds and its length, and the fields a document's sizes are counted
     along, each with its segment ids and positions: the first token field, and each along an axis of
     its own (`PackedWindows`)."""
-    return (dict.fromkeys(pack.fields, pack.seq_len) | dict(pack.along),
-            (pack.fields[0], *(name for name, _ in pack.along)))
+    return dict.fromkeys(pack.fields, pack.seq_len) | dict(pack.along), pack.segmented()
 
 
 @dataclasses.dataclass(frozen=True)
