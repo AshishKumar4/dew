@@ -436,12 +436,10 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         raise ValueError("a call's keys given as bits (`KeyBits`) take no chunk, window over places or block "
                          "and image groups, whose narrowings read each run of keys")
 
-    # Each row's queries on the rows the call's coordinates lie on: a device's spans of its own rows.
-    index = _on_rows(jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries)),
-                     rowed_ids(segment_ids=segment_ids, key_value_seq_lengths=lengths,
-                               key_value_seq_starts=starts, block_groups=block_groups,
-                               image_groups=image_groups, key_valid=valid, key_runs=runs, places=positions,
-                               query_slots=slots))
+    rowed = rowed_ids(segment_ids=segment_ids, key_value_seq_lengths=lengths, key_value_seq_starts=starts,
+                      block_groups=block_groups, image_groups=image_groups, key_valid=valid, key_runs=runs,
+                      places=positions, query_slots=slots)
+    index = _on_rows(jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries)), rowed)
     place = index
     start = jnp.zeros_like(index)
     end = jnp.full_like(index, keys)
@@ -774,8 +772,9 @@ def visibility_rows(**ids) -> int:
 
 
 def _on_rows(x: jax.Array, rowed: list) -> jax.Array:
-    """`x`, of the call's rows first, laid with its rows as the `rowed` coordinates (`rowed_ids`) lie
-    (`mesh.named_partitions`): each device's spans of its own rows where an Explicit axis splits them."""
+    """`x`, of the call's rows first (`spans`' query index), laid with its rows as the `rowed` coordinates
+    (`rowed_ids`) lie (`mesh.named_partitions`): each device's spans of its own rows where an Explicit axis
+    splits them."""
     from dew.mesh import named_partitions
 
     found = named_partitions(tuple((each, ("rows", *(None,) * (jnp.ndim(each) - 1))) for each in rowed),

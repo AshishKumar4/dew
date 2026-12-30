@@ -260,6 +260,16 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
 
 
+def _pulled_back(attended):
+    """`attended(query, key, value, *ids)`'s output beside its pullback of that output to the query, key and
+    value, over the same arguments."""
+    def pulled(*arguments):
+        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
+        return out, *pull(out)
+
+    return pulled
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents",
                                   "runs a tensor axis splits by rows"])
@@ -297,9 +307,7 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
             key_runs=attention_masks.KeyBits(runs) if packed else runs, query_slots=None if packed else slots,
             implementation="xla")
 
-    def pulled(*arguments):
-        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
-        return out, *pull(out)
+    pulled = _pulled_back(attended)
 
     read_runs = words if packed else runs
     alone = jax.jit(pulled)(query, key, value, documents, documents, read_runs, slots)
@@ -350,9 +358,7 @@ def test_a_group_table_split_along_data_beside_slots_every_row_shares_is_read_on
         return attention.scaled_dot_product_attention(query, key, value, causal=True, block_groups=groups,
                                                       query_slots=slots, implementation="xla")
 
-    def pulled(*arguments):
-        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
-        return out, *pull(out)
+    pulled = _pulled_back(attended)
 
     alone = jax.jit(pulled)(query, key, value, groups, slots)
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 1, 2), ("data", "sequence", "tensor"),
