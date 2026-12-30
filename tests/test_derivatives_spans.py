@@ -246,13 +246,14 @@ def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_c
     as the quantized model's do), whose named leaf reads the quantized attention's rule, called at the root
     of a model Qwix quantizes directly by a rule matching a root's `leaf` alone, then from its module
     `named`: the read is held at the fresh model's leaf (`dew.nn.qwix_rules._from_begin`, told by the tree's
-    root, never by a path's prefix, which would ask at `named/leaf`, which the rule does not match), so the
-    span is traced once and taken again in the named module, both computing as the quantized leaf, and the
-    whole is taken again with no trace. And where the span is a declared derivative around the fresh model,
-    differentiated, whose calls stand where the rule answers none: its forward and backward, traced past the
-    call (`marked` stages its body, its derivative asked later), read the rule the call's providers answer
-    at the call (`HeldRules`, `dew.nn.qwix_rules._here`), in the fresh model's leaf too, none, alike
-    wherever they are taken, the span shared by both modules as its calls' answers are."""
+    root, never by a path's prefix, which would ask at `named/leaf`, which the rule does not match), so both
+    compute as the quantized leaf; the span's program begins where each module calls it, under the providers
+    and module there (`dew.nn.qwix_rules.qwix_entry`, the entry fact every program holds on), so it is traced
+    once in each, and the whole is taken again with no trace. And where the span is a declared derivative
+    around the fresh model, differentiated, whose calls stand where the rule answers none: its forward and
+    backward, traced past the call (`marked` stages its body, its derivative asked later), read the rule the
+    call's providers answer at the call (`HeldRules`, `dew.nn.qwix_rules._here`), in the fresh model's leaf
+    too, none, alike wherever they are taken."""
     qwix = pytest.importorskip("qwix")
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra, Protected
@@ -283,9 +284,102 @@ def test_a_held_span_applying_a_model_afresh_reads_its_leafs_rule_and_past_its_c
     x = jnp.ones((4,), jnp.float32)
     scales = (2.0, 2.0) if differentiated else (3.0, 3.0)
     _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
-    assert traces() == {"child": 1}
+    assert traces() == {"child": 2}
     _evaluated(lambda x: model.apply({}, x), x, scales, differentiated)
     assert traces() == {}
+
+
+_CONTRACTED = (((1,), (0,)), ((), ()))
+"""A `[B, K] @ [K, N]` product's dimension numbers (`jax.lax.dot_general`'s)."""
+
+
+def _raw_weight() -> jax.Array:
+    """A `[4, 4]` weight an int8 rule rounds: its entries on no grid of 127 steps."""
+    return jnp.asarray(np.linspace(-1.3, 1.7, 16, dtype=np.float32).reshape(4, 4))
+
+
+def test_a_held_span_whose_raw_product_qwix_intercepts_holds_a_program_for_each_sibling(traces):
+    """One marked span over a raw `jax.lax.dot_general` (no rule read of Dew's: Qwix's dispatch intercepts the
+    product itself), called from two siblings of one shape a Qwix model's rule tells apart, the chosen one
+    first: its program begins where each sibling calls it, as every program's does (`dew._facts.entered`: the
+    providers and module it began at, `dew.nn.qwix_rules.qwix_entry`), so the plain sibling computes the whole
+    product, never the chosen one's quantized one, and the whole is taken again with no trace."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    weight = _raw_weight()
+
+    def product(x):
+        jax.monitoring.record_event("/test/span", body="product")
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    span = derivatives.marked(Algebra(), product)
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="chosen")(x), Sibling(name="plain")(x)
+
+    rule = qwix.QtRule(module_path="chosen", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = qwix.quantize_model(Model(), qwix.QtProvider([rule]))
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    whole = np.asarray(jax.lax.dot_general(x, weight, _CONTRACTED))
+    chosen, plain = jax.jit(lambda x: model.apply({}, x))(x)
+    np.testing.assert_array_equal(np.asarray(plain), whole)
+    assert not np.array_equal(np.asarray(chosen), whole)
+    assert traces() == {"product": 2}
+    jax.jit(lambda x: model.apply({}, x))(x)
+    assert traces() == {}
+
+
+def test_a_declared_backwards_raw_product_is_one_program_within_its_call_and_past_it():
+    """A declared derivative whose backward contracts its cotangent with a raw `jax.lax.dot_general`, in
+    models Qwix quantizes every product of: its backward runs with Qwix's dispatch suspended wherever JAX
+    traces it (`derivatives._InContext.suspended`), as Qwix's own quantized products take theirs from what
+    their forward decided, so its gradient pulled back within a model's call is the one pulled back past
+    another's, the whole product's, never a contraction a provider quantizes, and numbers, within the call
+    alone."""
+    qwix = pytest.importorskip("qwix")
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Protected
+
+    weight = _raw_weight()
+    transposed = (((1,), (1,)), ((), ()))
+
+    def product(x):
+        return jax.lax.dot_general(x, weight, _CONTRACTED)
+
+    def backward(saved, cotangent):
+        del saved
+        return (jax.lax.dot_general(cotangent, weight, transposed),)
+
+    declared = derivatives.declared_derivative(Protected(), product, lambda x: (product(x), None),
+                                               backward)
+
+    class Within(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return jax.grad(lambda x: jnp.sum(declared(x)))(x)
+
+    class Past(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return declared(x)
+
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    within, past = (qwix.quantize_model(model(), qwix.QtProvider([rule])) for model in (Within, Past))
+    x = jnp.asarray(np.linspace(-2.1, 2.9, 8, dtype=np.float32).reshape(2, 4))
+    inside = np.asarray(jax.jit(lambda x: within.apply({}, x))(x))
+    outside = np.asarray(jax.jit(jax.grad(lambda x: jnp.sum(past.apply({}, x))))(x))
+    np.testing.assert_array_equal(inside, outside)
+    whole = jax.lax.dot_general(jnp.ones_like(x), weight, transposed)
+    np.testing.assert_array_equal(outside, np.asarray(whole))
 
 
 def test_a_quantized_attentions_recomputing_backward_applied_past_its_models_call_reads_its_calls_rule():

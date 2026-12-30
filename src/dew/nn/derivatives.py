@@ -50,7 +50,7 @@ from jax.core import ShapedArray, Tracer, eval_context
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
 
-from dew import _cache, _records
+from dew import _cache, _facts, _records
 from dew._facts import Held
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
@@ -937,13 +937,14 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     alone, not its primal too, and each part is traced where it runs, so a value of that trace it closes over
     is its own (`marked`); its forward and backward, which JAX may trace after the call (at transposition,
     or past a checkpoint's or a loop's body), under the trace context the call stood in (`_Calling`: a
-    block's kernel choices, its numerics). Forward mode refuses it as a bare `jax.custom_vjp` does."""
+    block's kernel choices, its numerics), the backward with Qwix's dispatch suspended wherever it is traced
+    (`_InContext.suspended`). Forward mode refuses it as a bare `jax.custom_vjp` does."""
     fixed = _static_places(nondiff_argnums)
     span = bound_span(kind, primal, static=fixed)
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_vjp(
         _Called(span), nondiff_argnums=_after_context(fixed)))
     rule.defvjp(_InContext(bound_span(kind, forward, static=fixed, saving=True)),
-                _InContext(bound_span(kind, backward, static=range(len(fixed)))),
+                _InContext(bound_span(kind, backward, static=range(len(fixed))), suspended=True),
                 symbolic_zeros=symbolic_zeros)
     return _Calling(rule, span)
 
@@ -1012,20 +1013,27 @@ class _Called:
 class _InContext:
     """A declared derivative's rule (`_Calling`'s rule's forward, tangent or backward): `function` over its
     arguments past the context its call stood in (`_cache.captured`), traced under that context where JAX
-    traces it past the call (`_CALLING`), the rules the call held answering its reads (`QWIX_RULES`)."""
+    traces it past the call (`_CALLING`), the rules the call held answering its reads (`QWIX_RULES`). A
+    backward (`suspended`) runs with Qwix's dispatch suspended wherever JAX traces it
+    (`_cache.unintercepted`), as Qwix's own quantized products take their backward from what their forward
+    decided: its products are no model's op a provider numbers (an op id, a static scale's statistics), so
+    traced within its call or past it at transposition it is one program, its quantized sites reading the
+    call's rules (`dew.nn.qwix_rules.held_rules`)."""
 
     function: Callable
+    suspended: bool = False
 
     def __call__(self, context: _Context, *args):
         from dew.nn.qwix_rules import interception_token
 
+        function = _cache.unintercepted(self.function) if self.suspended else self.function
         if _CALLING.get() is context:
             # Traced within its call: in the context the call stands in, Qwix's rules read where they are.
-            return self.function(*args)
+            return function(*args)
         # The providers the rule begins within: its call's held rules answer, at the call's module, while no
         # other enters.
         with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):
-            return self.function(*args)
+            return function(*args)
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,
@@ -1184,12 +1192,16 @@ class Recorded(NamedTuple):
 
 def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     """`make()`, a trace of Dew's, and what it reported (`Recorded`): the record-and-replay of a held marked
-    span's reports (`_traced_span`), held through `_cache.holding`."""
+    span's reports (`_traced_span`), held through `_cache.holding`. It begins as every program's trace does
+    (`_facts.entered`, as `kernels.options._read_by`'s): where Qwix's dispatch intercepts a product of it no
+    fact of Dew's reads (a raw `jax.lax.dot_general`), the program holds under the providers and module it
+    began in (`dew.nn.qwix_rules.qwix_entry`), never taken by a sibling their rules dispatch otherwise."""
     # Imported where used: the kernels' selectors import this module.
     from dew.nn.kernels import generation
     from dew.nn.kernels.tuning import seen as launched
 
     with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
+        _facts.entered()
         made = make()
     return made, Recorded(tuple(routes), seen, tuple(collected))
 
