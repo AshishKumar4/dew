@@ -698,11 +698,12 @@ FUSED = {
     "sm90 flash, 32 rows of two documents right-padded": ("sm90", "flash", 32, 64, True),
     "sm90 flash, 2 rows of 32 documents right-padded": ("sm90", "flash", 2, 4, True),
     "sm103, 32 rows of two documents right-padded": ("sm103", None, 32, 64, True),
-    "sm103, 2 rows of 32 documents": ("sm103", None, 2, 4, False),
+    "sm103 rime, 2 rows of 32 documents": ("sm103", "rime", 2, 4, False),
 }
-"""Packed calls at sizes a run trains, each its GPU (compile-only), the attention named (FlashAttention) or
-its route left to the selector (None), its rows, its documents' tokens (128 slots of documents a row) and
-whether it pads its rows on the right."""
+"""Packed calls at sizes a run trains, each its GPU (compile-only), the attention named (FlashAttention, or
+Rime's where a B300's default is cuDNN's, which a host whose cuDNN plans with no device alone lowers) or its
+route left to the selector (None), its rows, its documents' tokens (128 slots of documents a row) and whether
+it pads its rows on the right."""
 
 
 @pytest.mark.parametrize("case", list(FUSED))
