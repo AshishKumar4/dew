@@ -1055,9 +1055,9 @@ class _InContext:
             # Traced within its call: in the context the call stands in, Qwix's rules read where they are.
             return function(*args)
         # The providers the rule begins within: its call's held rules answer, at the call's module, while no
-        # other enters.
+        # other enters; Qwix's dispatch suspended where the call's was (`_cache.as_carried`).
         with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):
-            return function(*args)
+            return _cache.as_carried(function)(*args)
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,
