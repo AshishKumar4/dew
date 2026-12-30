@@ -21,7 +21,6 @@ import jax
 
 from dew._coordination import from_every_process
 from dew._records import record
-from dew.distributed.batches import batch_signature
 from dew.state import Open, update_open
 from dew.telemetry.instrumentation import CountedFlops, counting
 from dew.telemetry.profile import region
@@ -120,11 +119,14 @@ class Settled(NamedTuple):
 
 class Attempted(NamedTuple):
     """What a deferred challenger's compile made (`Deferred.compile`, `Contest.decided`): the search's
-    compile (`compiled`), none where it refused every place (`PlanRefused`), and the contestant it admits
-    (`challenger`), none where that compile hands the state on otherwise or is the run's own plan."""
+    compile (`compiled`), none where it refused every place (`PlanRefused`), the contestant it admits
+    (`challenger`), none where that compile hands the state on otherwise or is the run's own plan, and what
+    its objective recomputed as it compiled (`remat`, `recompute_record`), read inside the compile's own
+    scope, which the run's plan's is again past it."""
 
     compiled: Compiled | None
     challenger: Contestant | None
+    remat: JSON = None
 
 
 class Deferred(NamedTuple):
@@ -173,6 +175,8 @@ class Contest:
         """Whether an update a sampled call ran is of another dispatch than the run's others, which it counts
         for neither plan (`inspected`, `sampled_apart`): not where the run samples every update, each plan
         timed over its sampled dispatch then, the one it runs."""
+        self.fresh: Contestant | None = contestants[1] if len(contestants) > 1 else None
+        """Its challenger until a call first runs it (`unproven`)."""
         self.order = ORDER if deferred is None else ALONE
         """Which plan each update it begins runs (`ORDER`; `ALONE` while its challenger is deferred)."""
         self.deciding = False
@@ -221,6 +225,13 @@ class Contest:
         challenger not yet decided at a boundary (`deciding`), its plan, which joins any update another step
         opened meanwhile, the challenger compiled at a boundary alone."""
         return 0 if self.deciding else self.order[self.at]
+
+    @property
+    def unproven(self) -> bool:
+        """Whether its next call in the run runs its challenger first (`fresh`), whose first run the fit
+        awaits as a newly compiled step's (`dew.training.contest.unproven`)."""
+        return (self.taken is None and self.fresh is not None and self.running is self.fresh
+                and not branched())
 
     @property
     def due(self) -> bool:
@@ -318,6 +329,7 @@ class Contest:
         self.ran_by(running)
         began = time.perf_counter()
         stepped = jax.block_until_ready(self.contestants[running].step(state, batch, sampled))
+        self.fresh = None if self.contestants[running] is self.fresh else self.fresh
         self.update += 0.0 if joined else time.perf_counter() - began
         self.ran = (running, stepped[0].window_size)
         # The update this call ends, none open past it: the contest moves on, or settles, at its boundary,
@@ -391,6 +403,7 @@ class Contest:
             self.take(0, Settled("plan", by=by, floored=floored), active=True)
             return attempted
         self.contestants, self.order = (self.contestants[0], attempted.challenger), ORDER
+        self.fresh = attempted.challenger
         self.launching(1, attempted.challenger)
         self.at, self.seconds = 0, ([], [])
         self._entered(sum(each.code for each in self.contestants))
@@ -505,15 +518,18 @@ def timed_updates[L, E](trainer: Trainer[L, E], run: FitRun) -> int | None:
     inspection = trainer.inspection
     if inspection is None or not sampled_apart(trainer):
         return remaining
+    every = inspection.every
 
-    def timed(update: int) -> bool:
-        first = run.current + 1 + update * accumulation
-        return not any(inspection.samples(step, accumulation) for step in range(first, first + accumulation))
+    def sampled(low: int, high: int) -> int:  # The inspection's sampled windows among [low, high].
+        return high // every - (low - 1) // every
 
-    # The inspection's windows repeat every `every` of them, and the updates' places among them with them.
-    cycle = [timed(update) for update in range(min(inspection.every, remaining))]
-    whole, part = divmod(remaining, inspection.every)
-    return whole * sum(cycle) + sum(cycle[:part])
+    # The update `u` places on from here spans the inspection's window `first + u`, and, past a short
+    # window, the next one too: each a sample apart where either is sampled (`every` > 1: never both).
+    first = -(-(run.current + 1) // accumulation)
+    missed = sampled(first, first + remaining - 1)
+    if run.current % accumulation:
+        missed += sampled(first + 1, first + remaining)
+    return remaining - missed
 
 
 def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | None, batch: Batch) -> Compiled:
@@ -568,14 +584,14 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
         beside the run's: one that hands the state on otherwise, or the run's own plan, which a search past
         a miss there may reach."""
         assert deferral is not None, "a deferred challenger is the deferral's"
-        found = challenged(trainer, run, state, ran, deferral)
+        found, remat = challenged(trainer, run, state, ran, deferral)
         if (found.planned is None or found.step is None
                 or (found.planned.split, found.planned.at) == (planned.split, planned.at)
                 or not alike(planned, found.planned, relaid=trainer.diloco is None)):
             if found.planned is not None:
                 let_go(found.planned, planned)
-            return Attempted(found, None)
-        return Attempted(found, entered(found, found.step, found.planned))
+            return Attempted(found, None, remat)
+        return Attempted(found, entered(found, found.step, found.planned), remat)
 
     assert plain.step is not None, "a fit's plan is compiled to a step"
     ours = entered(trainer._took(plain), plain.step, planned)
@@ -618,15 +634,41 @@ def challenger_compiled[L, E](trainer: Trainer[L, E], run: FitRun, key: Hashable
         return None
     run.challenged += 1
     found = attempted.compiled
-    if attempted.challenger is not None:
-        # The batch the run places for this key read by every program either plan dispatches.
-        signature = batch_signature(batch)
-        held = trainer.phase_passes.key(signature)
-        run.reads[held] = tuple(map(any, zip(run.reads[held], *(
-            _batch_reads(each.compiled.planned, signature) for each in contest.contestants), strict=True)))
-    return StepCompiled(time.perf_counter() - began, recompute_record(trainer.objective),
-                        AxisLink.of(trainer.links), None if found is None else found.memory,
-                        None if found is None else found.plan, signature_digest((key, 1)))
+    if found is None:  # A search refusing every place: no fit, plan or links to state.
+        return StepCompiled(time.perf_counter() - began, attempted.remat, {},
+                            signature=signature_digest((key, 1)))
+    return StepCompiled(time.perf_counter() - began, attempted.remat, AxisLink.of(found.links), found.memory,
+                        found.plan, signature_digest((key, 1)))
+
+
+def unproven(run: FitRun) -> bool:
+    """Whether the run's next call, of the step it keyed last (`FitRun.keyed_last`), runs a contest's
+    challenger first (`Contest.unproven`): compiled beside the plan or decided at its boundary, its first run
+    awaited as a newly compiled step's (`dew.training.trainer.first_run`), not the plan's update before it
+    (row 21452's review)."""
+    held = run.compiled[run.keyed_last][0]
+    return isinstance(held, Contest) and held.unproven
+
+
+def placing[L, E](trainer: Trainer[L, E], run: FitRun, signature: Signature) -> None:
+    """Which leaves of the run's batches of `signature` the prefetcher places for the step it keyed last
+    (`FitRun.reads`, `placing`), published as that step compiles or its contest decides a challenger: the
+    step's own (`step_reads`); a contest's every plan's (`_batch_reads`); none narrowed, every batch placed
+    whole, while a contest holds a challenger deferred, whose reads are unknown till it compiles, so a batch
+    the prefetcher queued before the decision holds every leaf whichever plan reads it (row 21452's review:
+    a challenger's batch was placed as another step read it)."""
+    from dew.training.distributed import step_reads
+
+    held, key = run.compiled[run.keyed_last][0], trainer.phase_passes.key(signature)
+    if isinstance(held, Contest) and held.deferred is not None:
+        run.reads.pop(key, None)
+    elif isinstance(held, Contest):
+        read = [_batch_reads(each.compiled.planned, signature) for each in held.contestants]
+        run.reads[key] = tuple(map(any, zip(*read, strict=True)))
+    else:
+        assert trainer.executable is not None, "a step's reads are its executable's"
+        prepare = None if trainer._compiled is None else trainer._compiled.prepare_executable
+        run.reads[key] = step_reads(trainer.executable, signature, prepare=prepare)
 
 
 def _batch_reads(planned: Planned, signature: Signature) -> tuple[bool, ...]:
@@ -642,7 +684,7 @@ def _batch_reads(planned: Planned, signature: Signature) -> tuple[bool, ...]:
 
 
 def challenged[L, E](trainer: Trainer[L, E], run: FitRun, state: TrainState, batch: Batch,
-                     deferral: Deferral) -> Compiled:
+                     deferral: Deferral) -> tuple[Compiled, JSON]:
     """The step over `batch` compiled at `deferral`'s split and place over `state`, the run's at an update's
     end, as a resumed run compiles its checkpoint's plan, which a search replays where it fits and prices
     nothing else (`StepCompiler.resolved`, `FitSearch.searched`): its layout's plans kept as they stood
@@ -655,4 +697,4 @@ def challenged[L, E](trainer: Trainer[L, E], run: FitRun, state: TrainState, bat
     with (run.held(), host_admitted(), compiler.plan_kept(batch, kept=True),
           with_state_objective(trainer, state), trainer.phase_passes.scoped(trainer, compiler)):
         compiler.keep_plan(compiler.plan_key(batch), dict(deferral.rung), deferral.split, None)
-        return compiler.compile(trainer._stepping(), state, batch)
+        return compiler.compile(trainer._stepping(), state, batch), recompute_record(trainer.objective)

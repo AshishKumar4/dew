@@ -28,11 +28,11 @@ from dew.data.compile import compile
 from dew.data.dataset import Loader
 from dew.distributed.batches import shard_batch
 from dew.state import Open, TrainState, update_open
+from dew.telemetry.records import StepCompiled
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
 from dew.training._fit import FitRun, signature_digest
 from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
-from dew.training.inspection import Inspection
 from dew.training.contest import (
     ALONE,
     ORDER,
@@ -47,7 +47,7 @@ from dew.training.contest import (
     settle_for_save,
     window,
 )
-from dew.telemetry.records import StepCompiled
+from dew.training.inspection import Inspection
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
 from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
@@ -124,7 +124,7 @@ class _Run:
 
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
-        self.challenged = 0
+        self.challenged, self.keyed_last = 0, "signature"
         self.signatures: dict = {}
         self.signature: str | None = None
 
@@ -423,6 +423,22 @@ def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compil
     assert compiled.signature == signature_digest(("signature", 1)) and run.challenged == 1, compiled
     assert run.compiled.made == made and settled[0][2].by == "its challenger's compile", settled
     assert contests.challenger_compiled(trainer, run, "signature", state, None) is None
+    assert not contests.unproven(run)
+
+
+def test_a_challengers_first_run_is_awaited_at_its_own_first_call(faked):
+    """A contest's challenger, compiled beside the plan or decided at its boundary: the fit awaits its first
+    run as a newly compiled step's at the call that first runs it (`contest.unproven`), none of the plan's
+    calls before it nor the challenger's after (row 21452's review: the check was spent on the plan's
+    update first)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 1.0, "challenger", ran, 1, 4))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    run, awaited, state = _held(contest, 2), [], None
+    for _ in ORDER:
+        awaited.append(contests.unproven(run))
+        state, _ = _run(contest, 1, state)
+    assert awaited == [False, True, *[False] * (len(ORDER) - 2)], awaited
 
 
 @pytest.mark.parametrize("factor", [1, 2], ids=["its_own", "finer"])
@@ -440,7 +456,8 @@ def test_a_fits_deferred_challenger_compiles_at_its_compile_boundary_recorded_an
     def deferring(search, candidates, first, *, cold=False):
         taken, probes = admitted(search, candidates, first, cold=cold)
         search.at(taken.at)
-        return dataclasses.replace(taken, deferral=Deferral(taken.split * factor, search.current(), 0.0)), probes
+        deferral = Deferral(taken.split * factor, search.current(), 0.0)
+        return dataclasses.replace(taken, deferral=deferral), probes
 
     monkeypatch.setattr(FitSearch, "admitted", deferring)
     rows, tracker = 4 * jax.device_count(), RecordingTracker()

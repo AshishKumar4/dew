@@ -142,7 +142,7 @@ from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
-from dew.training.contest import admitted, challenger_compiled, contested, contests_ended
+from dew.training.contest import admitted, challenger_compiled, contested, contests_ended, placing, unproven
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -158,7 +158,6 @@ from dew.training.distributed import (
     ruled,
     stage_microbatches,
     start_compiling,
-    step_reads,
     transferred_copy,
 )
 from dew.training.evaluation import EvalSuite, Evaluator, admitting, episodic
@@ -1488,10 +1487,9 @@ class Trainer(Generic[Loss, Effects]):
                 began, before = time.perf_counter(), interval.compiling
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
-                if compiled.made > known and self.executable is not None and not self.host_master:
-                    sig = batch_signature(device)
-                    prep = None if self._compiled is None else self._compiled.prepare_executable
-                    run.reads[self.phase_passes.key(sig)] = step_reads(self.executable, sig, prepare=prep)
+                if ((compiled.made > known or run.challenged > tried) and self.executable is not None
+                        and not self.host_master):
+                    placing(self, run, batch_signature(device))
                 interval.compiles = compiled.made + run.challenged
                 if not known:
                     # Rebound once the step is compiled, so the first tick measures steps, not the compile.
@@ -1501,6 +1499,7 @@ class Trainer(Generic[Loss, Effects]):
                     # A shape met later compiles inside the interval, which reports that time apart from
                     # its steps', its first draw's admissions (`DrawingStep.drawn`) among it.
                     interval.compiling = before + time.perf_counter() - began
+                self._unproven = self._unproven or unproven(run)
                 with (region("train.step"),
                       run.startup.phase("dispatch", "dispatching the first step", when=not seen)):
                     state, loss, aux, finite, accepted, committed = self._run_step(
@@ -2473,7 +2472,6 @@ class Trainer(Generic[Loss, Effects]):
             self._unproven = True
         elif (decided := challenger_compiled(self, run, key, state, batch)) is not None:
             self._report(decided, int(trials.state.step) if reported is None else reported)
-            self._unproven = True
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
         # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
         run.placed_ahead()
