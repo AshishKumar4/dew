@@ -175,8 +175,9 @@ class Contest:
         """Whether an update a sampled call ran is of another dispatch than the run's others, which it counts
         for neither plan (`inspected`, `sampled_apart`): not where the run samples every update, each plan
         timed over its sampled dispatch then, the one it runs."""
-        self.fresh: Contestant | None = contestants[1] if len(contestants) > 1 else None
-        """Its challenger until a call first runs it (`unproven`)."""
+        self.fresh = len(contestants) > 1
+        """Whether no call has run its challenger yet (`unproven`): a flag, holding nothing of the plan a
+        settling lets go."""
         self.order = ORDER if deferred is None else ALONE
         """Which plan each update it begins runs (`ORDER`; `ALONE` while its challenger is deferred)."""
         self.deciding = False
@@ -230,8 +231,7 @@ class Contest:
     def unproven(self) -> bool:
         """Whether its next call in the run runs its challenger first (`fresh`), whose first run the fit
         awaits as a newly compiled step's (`dew.training.contest.unproven`)."""
-        return (self.taken is None and self.fresh is not None and self.running is self.fresh
-                and not branched())
+        return self.taken is None and self.fresh and self.turn == 1 and not branched()
 
     @property
     def due(self) -> bool:
@@ -329,7 +329,7 @@ class Contest:
         self.ran_by(running)
         began = time.perf_counter()
         stepped = jax.block_until_ready(self.contestants[running].step(state, batch, sampled))
-        self.fresh = None if self.contestants[running] is self.fresh else self.fresh
+        self.fresh = self.fresh and running != 1
         self.update += 0.0 if joined else time.perf_counter() - began
         self.ran = (running, stepped[0].window_size)
         # The update this call ends, none open past it: the contest moves on, or settles, at its boundary,
@@ -403,7 +403,7 @@ class Contest:
             self.take(0, Settled("plan", by=by, floored=floored), active=True)
             return attempted
         self.contestants, self.order = (self.contestants[0], attempted.challenger), ORDER
-        self.fresh = attempted.challenger
+        self.fresh = True
         self.launching(1, attempted.challenger)
         self.at, self.seconds = 0, ([], [])
         self._entered(sum(each.code for each in self.contestants))
@@ -416,6 +416,7 @@ class Contest:
         taken = self.contestants[which]
         gone = self.contestants[1 - which] if len(self.contestants) > 1 else None
         self.taken, self.contestants, self.joining, self.deferred = (which, taken), (taken,), None, None
+        self.fresh = False
         self._entered(taken.code)
         self.settle(taken, gone, settled, active)
 

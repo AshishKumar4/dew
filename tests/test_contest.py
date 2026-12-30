@@ -192,6 +192,22 @@ def test_a_save_inside_a_contest_settles_on_the_runs_plan_and_states_that_plans_
     assert ran == [("plan", "challenger")[each] for each in ORDER[:updates]] + ["plan"] * 2, ran
 
 
+def test_a_save_before_a_challenger_ever_ran_lets_it_go_whole(faked):
+    """A save after the plan's first update, its challenger never run (`settle_for_save`): the contest takes
+    the plan and holds nothing of the challenger it lets go, whose compile is collected (row 21452's review:
+    the challenger awaited its first run held it past the settling)."""
+    ran, settled = [], []
+    challenger = _contestant(faked, 1.0, "challenger", ran, 1, 4)
+    gone = weakref.ref(challenger.compiled)
+    contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2), challenger), _noted(settled), faked.lay)
+    del challenger
+    run = _held(contest, 2)
+    state, _ = _run(contest, 1)
+    settle_for_save(run, state)
+    gc.collect()
+    assert ran == ["plan"] and settled[0][2] == Settled("plan", by="a save") and gone() is None, settled
+
+
 def test_a_contest_its_runs_steps_let_go_is_neither_held_again_nor_settled(faked):
     """A contest whose entry the run's steps let go past their budget (a later signature's step held) is
     not held again as it moves on, nor settled by a save, which settles only what the steps hold."""
