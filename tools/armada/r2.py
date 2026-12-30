@@ -626,6 +626,10 @@ class FileStore:
                 continue
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
+            # A mount can name a version before its bytes have come, its size right and each byte zero, as a
+            # Modal Volume does while hundreds of containers write (12 of 7,991 reads, 2026-12-30).
+            if not any(data):
+                raise Unavailable(f"{key}: its bytes have not come")
             if len(body := _unpacked(data)) > limit:
                 raise ValueError(f"GET {key}: {len(body)} bytes unpacked, past the {limit} read")
             return version, body
