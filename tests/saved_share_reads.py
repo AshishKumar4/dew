@@ -155,6 +155,21 @@ def masked_apart() -> Pipeline:
     return moved.batch(4, balance=WorkBalance(steps=2))
 
 
+LENGTHS = (3, 8, 1, 5, 2, 7, 4, 6, 8, 1, 6, 3, 5, 2, 7, 4, 1, 8, 2, 6, 3, 7, 5, 4, 6, 1, 8, 3, 2, 5, 7, 4)
+"""The lengths of `renamed_alone`'s documents, in order."""
+
+
+def renamed_alone() -> Pipeline:
+    """Rows of one document each, unequal, held in memory, the first slot missing, `text` renamed to `tokens`
+    alone, its segment ids keeping their name, in batches of four balanced by their work. Main 117412657
+    named no rule and read `text`'s work by the segment ids named after it, which needs no `text` column."""
+    rows = [{"index": np.asarray(index), "text": np.ones(8, np.int32),
+             "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32)}
+            for index, length in enumerate(LENGTHS)]
+    return Pipeline(Memory([None, *rows])).rename_columns({"text": "tokens"}).batch(
+        4, balance=WorkBalance(steps=2))
+
+
 def whole(batch) -> str:
     """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
     digest = hashlib.sha256()
@@ -184,7 +199,8 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
          "overwritten_validity": (
              lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2),
          "inventoried": (lambda: compile(inventoried(), seed=0, loading=READ), 2),
-         "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2)}
+         "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2),
+         "renamed_alone": (lambda: compile(renamed_alone(), read="indexed", seed=0, loading=READ), 2)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {
@@ -224,13 +240,18 @@ NEXT = {
     "masked_apart": [
         {"index": [8, 9, 13, 10]},
         {"index": [11, 15, 12, 14]},
-        {"index": [0, 1, 5, 2]}]}
+        {"index": [0, 1, 5, 2]}],
+    "renamed_alone": [
+        {"index": [9, 13, 11, 15]},
+        {"index": [12, 10, 14, 8]},
+        {"index": [16, 18, 20, 23]}]}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
 6d8bbaa51 the two fields' and the overwritten layouts' windows and rows, dealt by the names it carried, and
 the inventoried layout's by the segment ids it took to be `ids`'; main 117412657 the rows whose masks were
-renamed apart, dealt by the columns named after `x`."""
+renamed apart, dealt by the columns named after `x`, and the rows whose `text` alone was renamed, dealt by
+`text`'s segment ids."""
 
 WHOLE = {
     "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
@@ -240,5 +261,6 @@ WHOLE = {
     "renamed_overwritten": ["4a448cf9a201ef39", "55cb53ac1014abe6", "4a448cf9a201ef39"],
     "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"],
     "inventoried": ["80ab780965578257", "14d3b752eb56734d", "80ab780965578257"],
-    "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"]}
+    "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"],
+    "renamed_alone": ["0fd70e5450303cee", "4844a45ff79f1873", "42bec15da7965725"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""

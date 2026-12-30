@@ -522,7 +522,8 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
 
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
-                                  "renamed_overwritten", "inventoried", "masked_apart"])
+                                  "renamed_overwritten", "inventoried", "masked_apart",
+                                  "renamed_alone"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -534,9 +535,10 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     so naming no rule, as no column of `text` was left by that name (`unmarked_field`); segment ids renamed to
     a later packed field's, which 6d8bbaa51 read as that field's, taking a pack to hold its every field's
     (row 21373), and a mask renamed beside another's segment ids, which main 117412657 read by the name it
-    carried them under (`WorkBalance.PROJECTED`). Each reads on the batches that main read next, whole where
-    it recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the
-    rule it was read by."""
+    carried them under (`WorkBalance.PROJECTED`), and `text` renamed alone over rows whose first slot is
+    missing, which it read by `text`'s segment ids, naming no rule (row 21374's review). Each reads on the
+    batches that main read next, whole where it recorded them (`WHOLE`), and a position it saves past the
+    first reads on the rest alike, naming the rule it was read by."""
     import saved_share_reads
 
     load, _ = saved_share_reads.SAVED[name]
