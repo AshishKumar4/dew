@@ -28,7 +28,6 @@ from dew.data.compile import compile
 from dew.data.dataset import Loader
 from dew.distributed.batches import batch_signature, shard_batch
 from dew.state import Open, TrainState, update_open
-from dew.telemetry.records import StepCompiled
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
 from dew.training._fit import FitRun, signature_digest
 from dew.training.budget import Pause
