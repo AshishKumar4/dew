@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
@@ -16,15 +15,13 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
 from dew.nn.activations import GatedActivation, gated_product, relu2, swiglu_clamped
-from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product
+from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product, fp8_share_block
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
-from dew.nn.expert_shares import bank_shares, on_shares, summed_shares
-from dew.nn.fake_quant import fp8_row_blocks
+from dew.nn.expert_shares import block_shares, on_shares, summed_shares
 from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels import formats
 from dew.nn.kernels.combined import Combined
-from dew.nn.kernels.product import SCALE_DEPTH
 from dew.nn.moe import (
     Adapters,
     _computed,
@@ -78,13 +75,7 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKe
                                    scales=bank.scales.reshape(-1, *bank.scales.shape[-2:]))
         return fp8_bank_product(rows.x, rows.codes, flat, sizes, table=table, first=first, wide=wide)
 
-    shares = bank_shares(kernel, axes)
-    if shares is not None:
-        mesh = jax.sharding.get_abstract_mesh().shape
-        channels = rounded.x.shape[-1]
-        block, _ = fp8_row_blocks(rounded.form, channels)
-        whole = math.prod(mesh[axis] for axis in shares.depth) * math.lcm(SCALE_DEPTH, block)
-        shares = shares if not shares.depth or channels % whole == 0 else None
+    shares = block_shares(kernel, axes, fp8_share_block(rounded.form, rounded.x.shape[-1]))
     if shares is None:
         return product(rounded, kernel, None if table is None else table.rows, group_sizes, wide=False)
     depth = shares.depth

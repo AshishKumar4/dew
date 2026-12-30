@@ -10,6 +10,7 @@ rows: a block's sums apart would write an output for each 128 channels."""
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -210,6 +211,50 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
     # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
     planes = jnp.asarray(held.codes), jnp.asarray(held.scales)
     return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, wide)
+
+
+def fp8_share_block(form: str, depth: int) -> int:
+    """The inputs a device's share of a bank `depth` deep must hold whole: a step of the product's and a block
+    of rows rounded to `form`, each under a scale."""
+    block, _ = fp8_row_blocks(form, depth)
+    return math.lcm(SCALE_DEPTH, block)
+
+
+def fp8_linear_product(x: jax.Array, form: str, matrix: Fp8Bank, axes: tuple[str | None, ...] | None, *,
+                       wide: bool) -> jax.Array:
+    """`x` `[..., depth]`, rounded to `form`'s rows, times the one `matrix` of an FP8 release's Linear, its
+    logical `axes` `[depth, width]` where it declares them (`fp8_bank_product`, `wide` as its own). Under a
+    mesh each device multiplies the rows it holds by its share of the matrix, their fp32 sums added over a
+    split depth before their one rounding; where a split cuts a block (`expert_shares.block_shares`), the
+    product is its selector's over the whole."""
+    from dew.mesh import mesh_axes, spec_partitions
+    from dew.nn.expert_shares import block_shares, summed_shares
+    from dew.nn.precision import widened
+    from dew.nn.sharding import manual_map, rows_on_mesh
+
+    dtype, stored = x.dtype, at_least_fp32(x.dtype) if wide else x.dtype
+    bank = jax.tree.map(lambda plane: jnp.asarray(plane)[None], matrix)
+
+    def product(x: jax.Array, bank: Fp8Bank, wide: bool) -> jax.Array:
+        rows = x.astype(dtype).reshape(-1, x.shape[-1])
+        out = fp8_bank_product(rows, fp8_row_codes(rows, form), bank, jnp.full((1,), len(rows), jnp.int32),
+                               wide=wide)
+        return out.reshape(*x.shape[:-1], out.shape[-1])
+
+    shares = block_shares(bank, (None, *(axes or (None, None))), fp8_share_block(form, x.shape[-1]))
+    if shares is None:
+        return product(x, bank, wide)
+    depth, width = shares
+    # The rows stay on the devices that hold them, but over an axis that splits the matrix.
+    rows = [tuple(axis for axis in mesh_axes(part) if axis not in depth + width) or None
+            for part in spec_partitions(rows_on_mesh(x), x.ndim - 1)]
+
+    def shared(x: jax.Array, bank: Fp8Bank) -> jax.Array:
+        return summed_shares(product(x, bank, wide or bool(depth)), depth, stored)
+
+    specs = jax.sharding.PartitionSpec(*rows, depth or None), shares.placed(bank)
+    # Entered in at least fp32, the devices' shares of the rows' gradient add there and round once.
+    return manual_map(shared, specs, jax.sharding.PartitionSpec(*rows, width or None))(widened(x), bank)
 
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,

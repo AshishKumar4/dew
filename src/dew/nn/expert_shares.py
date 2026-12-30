@@ -12,6 +12,7 @@ its one rounding (`summed_shares`), as a product on one device rounds once.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -94,6 +95,17 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
                                        explicit)
     return None if experts is None or experts else Shares(depth, width)
+
+
+def block_shares(bank: Bank, axes: LogicalAxes, block: int) -> Shares | None:
+    """`bank_shares` where each device's share of the depth is whole `block`s of inputs, each under scales of
+    its own whatever the others hold; None where a split cuts one."""
+    shares = bank_shares(bank, axes)
+    if shares is None or not shares.depth:
+        return shares
+    mesh = jax.sharding.get_abstract_mesh().shape
+    depth = (bank.stack if isinstance(bank, Layered) else bank).shape[-2]
+    return shares if depth % (block * math.prod(mesh[axis] for axis in shares.depth)) == 0 else None
 
 
 def _split(leaf, axes: LogicalAxes, automatic: set[str], explicit: bool) -> tuple:

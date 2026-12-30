@@ -32,7 +32,13 @@ from dew.interop.drawn import initialized
 from dew.interop.sources import load_shards
 from dew.mesh import DEFAULT_RULES
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.coded_rows import coded_rows, fp8_bank_product, fp8_row_codes, rows_dot_general
+from dew.nn.coded_rows import (
+    coded_rows,
+    fp8_bank_product,
+    fp8_linear_product,
+    fp8_row_codes,
+    rows_dot_general,
+)
 from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.expert_parameters import EXPERT_AXES
 from dew.nn.expert_routes import Gathered
@@ -659,11 +665,15 @@ def test_an_expert_layer_over_an_fp8_releases_codes_computes_as_vllm(width, inne
 
 
 @SIZES
-@pytest.mark.parametrize('rows', [1, 7])
-def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows):
+@pytest.mark.parametrize('rows, axes, fsdp', [(1, None, 0), (7, None, 0), *(
+    pytest.param(4, axes, fsdp, marks=pytest.mark.mesh(devices=4)) for axes, fsdp in (
+        (('embed', 'mlp'), 1), (('mlp', 'embed'), 1), (('embed', 'mlp'), 2)))],
+    ids=['one', 'seven', 'columns', 'inputs', 'both'])
+def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows, axes, fsdp):
     """A biased bf16 Linear over an FP8 release's own codes, a decode's odd count of rows, and its input's
     gradient, on par with each block's fp32 sum of the codes' products times its row's scale and its
-    column's, rounded before the bias (check 1). A layer whose product keeps fp32 sums keeps these."""
+    column's, rounded before the bias (check 1); its rows over two devices, its matrix over two more by its
+    columns or its inputs, or over all four by both. A layer whose product keeps fp32 sums keeps these."""
     record = InputQuantization(sites=(('plain', 'fp8_rows'),), rows='fp8_128')
 
     class Plain(nn.Module):
@@ -672,7 +682,7 @@ def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows
         @nn.compact
         def __call__(self, x):
             return Dense(inner, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, dot_general=self.product,
-                         name='plain')(x)
+                         kernel_axes=axes, name='plain')(x)
 
     model = record.apply(Plain())
 
@@ -693,8 +703,10 @@ def test_a_linear_over_an_fp8_releases_codes_computes_as_vllm(width, inner, rows
         out, pull = jax.vjp(lambda x: _fp8_product(x, kernel, 'fp8_128').astype(x.dtype) + bias, x)
         return out, *pull(moved)
 
-    assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'an FP8 Linear of {width} and {inner}, {rows} rows',
-                    seeds=16)
+    mesh = MeshSpec(fsdp=fsdp, tensor=2).build(jax.devices()[:4]) if fsdp else None
+    with jax.set_mesh(mesh) if mesh else contextlib.nullcontext(), nn.logical_axis_rules(DEFAULT_RULES):
+        assert_as_exact(jax.jit(dew), jax.jit(stated), draw,
+                        f'an FP8 Linear of {width} and {inner}, {rows} rows, {axes}, fsdp {fsdp}', seeds=16)
     x, bank, _, _ = draw(0)
     held = {'params': {'plain': {'bias': jnp.zeros((inner,), jnp.bfloat16)}},
             QUANTIZATION: {'plain': {**record.declared()['plain'], 'kernel': bank}}}
@@ -760,23 +772,30 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_split_fp8_bank_refuses_the_launch_its_run_names():
-    """A mesh axis the partitioner holds splits a packed Linear's product, which no launch reads whole: XLA's
-    runs, the route saying why, and a run that names Rime's is refused it, its choice never replaced."""
-    rng, sizes = np.random.default_rng(7), jnp.asarray([5], jnp.int32)
-    bank = _fp8_bank(rng, 256, 256, 1)
-    x = jnp.asarray(rng.standard_normal((5, 256)), jnp.bfloat16)
+@pytest.mark.parametrize('axes, depth, launched', [
+    (('embed', 'mlp'), 384, True), (('mlp', 'embed'), 512, True), (('mlp', 'embed'), 384, False)],
+    ids=['columns', 'inputs', 'cut'])
+def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, launched):
+    """A tensor axis splits a packed Linear's matrix: by its columns, or by its inputs into whole blocks, each
+    device launches over its share, as a run that names Rime's launch asks. Where a share would cut a block
+    XLA's product runs, the route saying why, and a run that names the launch is refused it."""
+    shape = jax.ShapeDtypeStruct
+    bank = formats.Fp8Bank(shape((256, depth), jnp.float8_e4m3fn), shape((depth // 128, 256), jnp.float32))
+    x = shape((8, depth), jnp.bfloat16)
 
-    def product(x):
-        return fp8_bank_product(x, fp8_row_codes(x, 'fp8_128'), bank, sizes)
+    def product(x, bank):
+        return fp8_linear_product(x, 'fp8_128', bank, axes, wide=False)
 
-    with (jax.set_mesh(MeshSpec(tensor=2).build(jax.devices()[:2])), generation.assumed('sm90'),
-          generation.routes() as routes):
-        jax.make_jaxpr(product)(x)
-        with generation.chosen(blockwise_fp8='rime'), pytest.raises(KernelRefused):
-            jax.make_jaxpr(product)(x)
-    split = next(route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8)
-    assert split.kernel == 'xla' and split.refusal is not None and split.refusal.code == 'placement', split
+    mesh = generation.gpu_mesh(MeshSpec(tensor=2).build(jax.devices()[:2]), 'sm90')
+    with (generation.assumed('sm90'), jax.sharding.use_abstract_mesh(mesh),
+          nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes):
+        jax.make_jaxpr(product)(x, bank)
+        with (generation.chosen(blockwise_fp8='rime'),
+              contextlib.nullcontext() if launched else pytest.raises(KernelRefused)):
+            jax.make_jaxpr(product)(x, bank)
+    taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
+    assert taken and {route.kernel for route in taken} == {'rime' if launched else 'xla'}, taken
+    assert launched or taken[0].refusal is not None and taken[0].refusal.code == 'placement', taken
 
 
 @pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
