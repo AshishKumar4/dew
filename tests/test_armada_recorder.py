@@ -516,6 +516,9 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     for other in ({"common": "0" * 64}, {"stated": {}}, {"beside": {"dist": "0" * 64}}):
         assert keep({**left, **other}, planned_at)[1]["kept"] == 0
     assert keep(left, planned_at) == ([], {"kept": 1}) and reusable_now(ci, tests) == [True, False]
+    # The record tells when the run ended, not when it was kept.
+    record = ci.recorded(ci.record_key("3.12", left["row"]["name"], left["class"]), "token")
+    assert record["at"] == left["at"] < planned_at
     # A red of it ends its green's epoch, whatever class either ran on; and no green planned before that red
     # is kept in the epoch it begins, though one planned after is.
     red = {"python": "3.12", "row": {"name": left["row"]["name"], "exitCode": 1}}
