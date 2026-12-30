@@ -41,8 +41,8 @@ def test_by_an_interpreted_kernel():
     interpreted(interpret_on_cpu=True)
 
 
-def test_by_a_device_name():
-    assert "NVIDIA H100 80GB HBM3"
+def test_by_a_name_in_capitals():
+    assert "SM90"
 
 
 def test_by_a_word_of_a_name():
@@ -69,7 +69,7 @@ def test_the_compile_inventory_lists_tests_whose_generations_the_roster_derives_
     """The gated stack's backward, whose generations `FAMILIES` derives from the roster (`targets.TARGETS`)
     and whose code spells none, is listed; so is each test that takes its GPU target from a fixture its mark
     uses or a method's argument requests (one registered under another name), interprets a kernel on the
-    host as a GPU, or names one by its device's name in any case, a word of a name or its CUDA architecture;
+    host as a GPU, or names one in capitals, as a word of a name or by its CUDA architecture;
     a test on the host is not. Each once, by its function, its parameters apart, sorted. A file that fails
     to collect fails the inventory and lists nothing, where a shorter list would leave its tests out of a
     pin's check."""
@@ -82,7 +82,7 @@ def test_the_compile_inventory_lists_tests_whose_generations_the_roster_derives_
     assert ("tests/test_declared_cells_memory.py::"
             "test_a_gated_stacks_backward_holds_no_layers_outputs_past_its_layer") in listed, listed
     assert sorted(line.split("test_targeted.py::")[1] for line in listed if "test_targeted.py::" in line) == [
-        "TestByMethod::test_by_its_fixture", "test_by_a_device_name", "test_by_a_used_fixture",
+        "TestByMethod::test_by_its_fixture", "test_by_a_name_in_capitals", "test_by_a_used_fixture",
         "test_by_a_word_of_a_name", "test_by_an_architecture", "test_by_an_interpreted_kernel"], listed
 
     broken = tmp_path / "test_broken.py"
