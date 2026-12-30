@@ -1105,10 +1105,11 @@ def _gated_on_shares(
         limit: float | None, scatter: jax.Array | Combined | None, *,
         adapted: Adapters | None, partial: tuple[str, ...]) -> jax.Array:
     """Run `gated_experts` over each device's `shares` of `gate`/`up`/`down`, carrying down-only LoRA factors:
-    the map's rows placed as it enters them (`on_shares`), the down projection's rows split along the hidden
-    axes its sums add over (`partial`), which its adapter's rows read as their placement
-    (`adapted_rows`)."""
+    the map's rows placed as it enters them (`on_shares`); its hidden rows, the down projection's, vary too
+    along the enclosing axes its gate, up and group sizes vary along (`entered_rows`), and along the hidden
+    axes its sums add over (`partial`, which its adapter's rows read as their placement, `adapted_rows`)."""
     hidden_axes, width_axes = shares[-1].depth, shares[-1].width
+    hidden_rows = entered_rows((gate, up, group_sizes), jax.sharding.get_abstract_mesh()).varying
     if adapted is not None:
         assert adapted.updates[2] is not None
         down_u = adapted.updates[2]
@@ -1129,8 +1130,10 @@ def _gated_on_shares(
             a_s, b_s, k_s, ad_sizes = rest
             local_ad = Adapters((None, None, LowRank(down_u.site, a_s, b_s, k_s)), ad_sizes,
                                 adapted.dtype, adapted.implementation, adapted.precision)
-        return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision, activation,
-                             limit, landed, adapted=local_ad, partial=(*partial, *hidden_axes))
+        with with_row_axes(hidden_rows):
+            return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
+                                 activation, limit, landed, adapted=local_ad,
+                                 partial=(*partial, *hidden_axes))
 
     return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter,
                      extra=extra)
