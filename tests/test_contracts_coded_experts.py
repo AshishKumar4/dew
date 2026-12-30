@@ -114,11 +114,12 @@ def test_an_fp8_rows_codes_are_vllms(form, block, power):
         assert_rows_near(taken / peaks, expected / peaks, f'{form} from {dtype}', scaled=apart)
         moved = jax.grad(lambda x, dtype=dtype, along=rows: jnp.vdot(restored(x, dtype), along))(
             jnp.asarray(rows))
-        assert_rows_near(np.asarray(moved), rows, f'{form} gradient from {dtype}', scaled=256 * apart)
+        # Rounded to the rows' dtype twice, over a row's own scale and back.
+        assert_rows_near(np.asarray(moved), rows, f'{form} gradient from {dtype}', scaled=512 * apart)
 
 
 def _fp8_product(x, kernel, form: str):
-    """vLLM's product of FP8 rows (`fp8_utils.py`): `x` `[..., rows, depth]` coded in fp32 as an FP8 release's
+    """vLLM's product of FP8 rows (`fp8_utils.py`): `x` `[..., rows, depth]` coded as an FP8 release's
     `act_quant` codes it, each block's codes times its channels of `kernel` `[..., depth, width]` summed in at
     least fp32, times the block's fp32 scale, and the blocks' sums added; the rounding passed straight
     through."""
@@ -129,7 +130,7 @@ def _fp8_product(x, kernel, form: str):
     given, kernel = x.astype(wide), kernel.astype(wide)
     summed, taken = 0, []
     for at in range(0, depth, block):
-        held = jax.lax.stop_gradient(x[..., at:at + block].astype(jnp.float32))
+        held = jax.lax.stop_gradient(given[..., at:at + block])
         scale = jnp.maximum(jnp.max(jnp.abs(held), -1, keepdims=True), np.float32(1e-4)) * np.float32(1 / 448)
         scale = jnp.exp2(jnp.ceil(jnp.log2(scale))) if power else scale
         codes = jnp.clip(held / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
@@ -182,6 +183,36 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
                      f'{form} terms that cancel', scaled=2.0**-10)
 
 
+def _coded_values(rows, form: str):
+    """`rows` `[..., depth]` rounded as vLLM rounds an expert's inputs (`rounded`, in at least fp32): NVFP4,
+    a row's scale its largest over 1536 and each sixteen's an E4M3 one taking its largest to six or, where
+    that errs less, to four; or MXFP8, each 32 under the power of two eight below its largest's."""
+    wide = jnp.promote_types(rows.dtype, jnp.float32)
+    given = rows.astype(wide)
+
+    def largest(values):
+        peak = jnp.max(jnp.abs(values), axis=-1, keepdims=True)
+        return jnp.where(peak > 0, peak, 1)
+
+    if form == 'mxfp8':
+        blocks = given.reshape(*given.shape[:-1], -1, 32)
+        _, exponent = jnp.frexp(largest(blocks))
+        scale = jnp.ldexp(jnp.ones((), wide), exponent - 1 - 8)
+        codes = jnp.clip(blocks / scale, -448, 448).astype(jnp.float8_e4m3fn).astype(wide)
+        return (codes * scale).reshape(given.shape)
+    blocks, row = given.reshape(*given.shape[:-1], -1, 16), largest(given)[..., None] / 1536
+
+    def taken_to(bound):
+        tallest = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
+        scale = jnp.minimum(tallest / (row * bound), 448).astype(jnp.float8_e4m3fn).astype(wide) * row
+        codes = jnp.clip(blocks / jnp.where(scale > 0, scale, 1), -6, 6).astype(jnp.float4_e2m1fn)
+        values = codes.astype(wide) * scale
+        return values, jnp.sum(jnp.abs(values - blocks), axis=-1, keepdims=True)
+
+    (six, error), (four, lower) = taken_to(6), taken_to(4)
+    return jnp.where(lower < error, four, six).reshape(given.shape)
+
+
 def _experts(form: str, x, weights, indices, gate, up, down):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
     gated activation times the routing weight rounded to it and coded again, the down rows summed in fp32."""
@@ -190,9 +221,7 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     def product(rows, kernels):
         if form.startswith('fp8'):
             return _fp8_product(rows[:, None], kernels, form)[:, 0].astype(rows.dtype)
-        taken = coded_rows(rows, form, rows.dtype)
-        summed = jnp.einsum('...d,...dn->...n', wide(taken.values), wide(kernels))
-        return (summed if taken.scales is None else summed * taken.scales[..., None]).astype(rows.dtype)
+        return jnp.einsum('...d,...dn->...n', _coded_values(rows, form), wide(kernels)).astype(rows.dtype)
 
     rows = jnp.repeat(x, indices.shape[1], axis=0)
     chosen, weight = indices.reshape(-1), wide(weights).reshape(-1, 1)
@@ -214,22 +243,23 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held):
     choice = np.random.default_rng(3)
     indices = jnp.asarray(np.stack([choice.permutation(experts)[:chosen] for _ in range(tokens)]), jnp.int32)
     routed = jnp.asarray(choice.dirichlet(np.ones(chosen), tokens), jnp.float32)
-    draw = normal_drawn(0xC0DE, (tokens, width), (experts, width, inner), (experts, width, inner),
-                        (experts, inner, width), dtype=jnp.bfloat16)
+    drawn = normal_drawn(0xC0DE, (tokens, width), (experts, width, inner), (experts, width, inner),
+                         (experts, inner, width), dtype=jnp.bfloat16)
 
-    def dew(x, gate, up, down):
-        kernels = {'gate_proj': gate, 'up_proj': up, 'down_proj': down}
-        if held == 'packed':
-            banks = {name: {'kernel': formats.NvFp4.quantized(each)} for name, each in kernels.items()}
-            return layer.apply({QUANTIZATION: banks}, x, routed, indices)
-        return layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}}, x, routed,
-                           indices)
+    def draw(seed):
+        x, *kernels = drawn(seed)
+        banks = [formats.NvFp4.quantized(each) for each in kernels] if held == 'packed' else kernels
+        return x, banks, [packed_values(bank) for bank in banks] if held == 'packed' else kernels
 
-    def stated(x, gate, up, down):
-        if held == 'packed':
-            gate, up, down = (packed_values(formats.NvFp4.quantized(each.astype(jnp.bfloat16)))
-                              for each in (gate, up, down))
-        return _experts(form, x, routed, indices, gate, up, down)
+    def dew(x, banks, values):
+        del values
+        kernels = {name: {'kernel': bank} for name, bank in zip(
+            ('gate_proj', 'up_proj', 'down_proj'), banks, strict=True)}
+        return layer.apply({QUANTIZATION if held == 'packed' else 'params': kernels}, x, routed, indices)
+
+    def stated(x, banks, values):
+        del banks
+        return _experts(form, x, routed, indices, *values)
 
     assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}', seeds=16)
 

@@ -4,8 +4,8 @@ formed of the rows as the model runs (`row_format`): an expert's (`dew.nn.backbo
 the codes themselves scales each block's fp32 sum. A product here, in whatever dtype it multiplies, computes
 that exactly where a scale is a whole row's, taken on the row's sums before their one rounding, or a power of
 two, whose values bfloat16 holds. A value of a block scaled by any other fp32 number is multiplied as two
-parts in that dtype, twice its bits (2^-17 of the value in bfloat16), by one product of twice the rows: a
-block's sums apart would write an output for each 128 channels."""
+parts in that dtype, twice its bits (within 2^-16 of the value in bfloat16), by one product of twice the
+rows: a block's sums apart would write an output for each 128 channels."""
 
 from __future__ import annotations
 
