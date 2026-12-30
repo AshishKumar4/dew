@@ -261,12 +261,14 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps():
+@pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents"])
+def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read):
     """An xla attention call whose queries' and keys' positions an Explicit mesh splits over a tensor axis of
     two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
-    ids read at a query, its runs of keys `[B, Q, R, 2]`, its slots and its cross documents' query side
-    (`attention_parallel.query_axes`), never gathered whole beside the queries each device keeps; the keys'
-    documents come whole as the keys do. It computes what the call off any mesh does, forward and back."""
+    ids read at a query, its runs of keys `[B, Q, R, 2]`, its slots and its cross documents' query side, or
+    its packed bits' words `[B, W, Q]` beside its own documents (`attention_parallel.query_axes`), never
+    gathered whole beside the queries each device keeps; the keys' documents come whole as the keys do. It
+    computes what the call off any mesh does, forward and back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.telemetry import hlo
@@ -279,25 +281,33 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps():
     runs = jnp.asarray(np.broadcast_to(np.stack([starts, places + 1], -1)[None, :, None], (2, 64, 1, 2)),
                        jnp.int32)
     slots = jnp.asarray(np.broadcast_to(places, (2, 64)), jnp.int32)
+    # The same runs packed: bit b of word w whether query q sees key 32 w + b.
+    seen = (places[None, :] >= starts[:, None]) & (places[None, :] <= places[:, None])
+    bits = np.sum(seen.reshape(64, 2, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64), axis=-1)
+    words = jnp.asarray(np.broadcast_to(bits.T.astype(np.uint32).view(np.int32), (2, 2, 64)))
+    packed = read.startswith("packed")
 
     def attended(query, key, value, documents, keyed, runs, slots):
         return attention.scaled_dot_product_attention(
-            query, key, value, segment_ids=documents, key_segment_ids=keyed, key_runs=runs, query_slots=slots,
+            query, key, value, segment_ids=documents, key_segment_ids=None if packed else keyed,
+            key_runs=attention_masks.KeyBits(runs) if packed else runs, query_slots=None if packed else slots,
             implementation="xla")
 
     def pulled(*arguments):
         out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
         return out, *pull(out)
 
-    alone = jax.jit(pulled)(query, key, value, documents, documents, runs, slots)
+    read_runs = words if packed else runs
+    alone = jax.jit(pulled)(query, key, value, documents, documents, read_runs, slots)
     mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(1, 2), ("sequence", "tensor"),
                 axis_types=(AxisType.Explicit, AxisType.Explicit))
     positions = ("sequence", "tensor")
     with jax.set_mesh(mesh):
-        # Every operand's positions split as a step lays them: tokens, documents, runs and slots.
+        # Every operand's positions split as a step lays them: tokens, documents, runs or words, and slots.
         split = NamedSharding(mesh, PartitionSpec(None, positions))
-        held = tuple(jax.device_put(each, split) for each in (query, key, value, documents, documents, runs,
-                                                              slots))
+        held = tuple(jax.device_put(each, split) for each in (query, key, value, documents, documents))
+        held = (*held, jax.device_put(read_runs, NamedSharding(mesh, PartitionSpec(None, None, positions)))
+                if packed else jax.device_put(runs, split), jax.device_put(slots, split))
         step = jax.jit(pulled)
         found = step(*held)
         (module,) = hlo.compiled_modules(step.lower(*held).compile())
@@ -306,7 +316,7 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps():
     assert found[0].sharding.spec[1] == "tensor", found[0].sharding
     gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
                 if op.opcode.startswith("all-gather")]
-    assert (2, 64, 1, 2) not in gathered, gathered
+    assert (words.shape if packed else runs.shape) not in gathered, gathered
 
 
 @pytest.mark.mesh(devices=4)

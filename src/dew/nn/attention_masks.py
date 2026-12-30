@@ -290,8 +290,11 @@ def _reads(spans: KeySpans) -> jax.Array:
 
 def _reads_words(queries, keys, words):
     """Intersect each packed word with the document predicate, retaining one bit per query."""
-    from .sharding import varying_like
+    from .sharding import placed_alike, varying_like
 
+    # Each query's ids laid where its words' queries lie (words on the queries a call keeps beside a self
+    # call's documents whole), so the scan's carry, read off them, keeps one placement.
+    queries, _ = placed_alike((queries, jnp.any(words != 0, axis=1)))
     batch, count, _ = words.shape
     ids = jnp.pad(keys, ((0, 0), (0, 32 * count - keys.shape[1]))).reshape(batch, count, 32)
     bits = jax.lax.shift_left(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
