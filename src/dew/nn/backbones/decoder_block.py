@@ -35,7 +35,7 @@ from ..attention_residuals import (
     zero_read_eps,
 )
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
-from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
+from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites, served_messages
 from ..engram import Engram
 from ..expert_routes import EXPERT_DISPATCHES, exchange_axes
 from ..flops import counted_flops, parameter_flops, projection_flops
@@ -1575,14 +1575,17 @@ class DecoderBlock(nn.Module):
             # initialized at one pass resumes at more.
             for merge in self.cross_pass_merges.values():
                 merge.declare()
-        site_inputs = None
+        site_inputs = messages = None
         if bank is not None:
             # Each site's input its own merge of the bank, normed as the block norms its attention's input;
             # a seam norm's fused stream would norm the stream, which no merge reads.
-            # The sites' merges read the bank once together (`merged_sites`).
-            merged = merged_sites(tuple(self.cross_pass_merges[name] for name in sites),
-                                  read if site_reads is None else tuple(site_reads[name] for name in sites),
-                                  bank)
+            # The sites' merges read the bank once together (`merged_sites`), where a server packed them the
+            # feed-forward's with them (`served_messages`).
+            reads = read if site_reads is None else tuple(site_reads[name] for name in sites)
+            messages = served_messages(tuple(self.cross_pass_merges.values()), bank,
+                                       jax.tree.leaves(reads)[0].dtype)
+            merged = merged_sites(tuple(self.cross_pass_merges[name] for name in sites), reads, bank,
+                                  messages)
             normed, *rest = (self._site_input(name, each) for name, each in zip(sites, merged, strict=True))
             site_inputs = dict(zip(sites[1:], rest, strict=True)) or None
         elif site_reads is not None:
@@ -1628,7 +1631,7 @@ class DecoderBlock(nn.Module):
                 assert not isinstance(read, dict), "a feed-forward reads one input"
                 if bank is not None:
                     # The feed-forward's site (and a parallel branch's, which reads it unnormed).
-                    read = self.cross_pass_merges['mlp'](read, bank)
+                    read = self.cross_pass_merges['mlp'](read, bank, messages)
                 if self.wiring.shared_parallel_norm:
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)

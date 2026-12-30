@@ -11,6 +11,7 @@ import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -51,7 +52,9 @@ from dew.inference.serving_room import (
     shorter,
     stand_in,
 )
+from dew.inference.serving_rows import NextPiece
 from dew.inference.serving_sizes import Padding
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import options
 from dew.nn.kv_cache import CURSOR, KVCache, leaf_name, pooled_in
 from dew.sampling import Sampling, Speculative
@@ -256,7 +259,7 @@ def test_a_server_prepares_a_prompt_alike_whatever_prompts_its_pages_hold(monkey
     other = np.where(np.arange(120) < 60, prompt, 12)
     reserved = pool.reserve(other, 120)
     assert reserved is not None
-    pool.publish(other, reserved[0])
+    pool.publish(other, reserved.pages)
     assert pool.parting(prompt) == 15
     server.prepare([prompt])
     assert asked[0] == asked[1]
@@ -884,7 +887,9 @@ def test_a_group_that_cannot_keep_up_uses_its_own_refill_rate():
 
 def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
     """What prompts padded a row each lose (`Padding.lost_in_rows`) is what playing their steps out comes to
-    (`lost_by`), whatever their lengths, the count a step reads and the width it cuts them to. By the seconds
+    (`lost_by`), whatever their lengths, the count a step reads and the width it cuts them to; and where they
+    prefill in a forward of their own, that and every second its steps take, once for each row that waits
+    them out, the prompts still queued among them. By the seconds
     a server's steps have taken it settles on the count that loses them least: sixty-four prompts of 256
     tokens in one step each waited 850 ms for the last one's; eight a step, their last tokens came later than
     all at once; and sixteen went one a step, at 33 ms each. A server that has timed nothing takes an
@@ -917,9 +922,14 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
     for groups, beside in ((1, 0), (1, 63), (2, 5)):
         prompts = [rng.integers(1, 600, rng.integers(1, 12)).tolist() for _ in range(groups)]
         lost = timed.lost_in_rows(prompts, beside, 512, 1)
+        apart = timed.lost_in_rows(prompts, beside, 512, 1, apart=True, queued=3)
+        waiting = sum(map(len, prompts)) + beside + 3
         for rows, width in itertools.product((1, 2, 4, 8), (64, 128, 256, 512)):
-            steps = played(prompts, rows, width, floored)
-            assert round(lost(rows, width)) == round(lost_by(steps, 300.0, beside)), (prompts, rows, width)
+            steps = list(played(prompts, rows, width, floored))
+            loses_them = lost_by(steps, 300.0, beside)
+            assert round(lost(rows, width)) == round(loses_them), (prompts, rows, width)
+            held = waiting * sum(seconds for seconds, _ in steps)
+            assert round(apart(rows, width)) == round(loses_them + held), (prompts, rows, width)
 
     def loses(count: int, waiting: int, drawing: float, prompt: float, start: float = 0) -> float:
         """What `waiting` prompts of 256 tokens lose `count` a step, one that reads any taking `start` past a
@@ -1044,6 +1054,164 @@ def test_a_server_reads_its_prompts_as_loses_them_the_least():
     # What the next prompts' share of a step is told by: the tokens read of the one that ended, and its draws.
     assert (320, 4) in [(read, draws) for read, draws, _ in ledger.served[0]]
     assert_drawn_alone(tickets, lone, requests)
+
+
+def test_prompts_in_a_forward_of_their_own_go_together_by_width_and_draw_at_once():
+    """Prompts whose layers take no mixed step (`biased`, Inkling 2's attention) prefill in a forward of their
+    own. Eight come together to a server prepared for them, short and long in turn: where a forward's fixed
+    seconds outweigh its tokens', the four short go in the first step, none padded to a long one's width, and
+    draw their first tokens in it, no row beside them fed; the long go in the next. Both steps run at the
+    count of rows prepared, and the stepping thread compiles neither. A server whose caller names an
+    admission of eight takes all eight in its first step, as it says it does.
+    Each request draws what it draws alone, as it does admitted one a step."""
+    lone = flow_task("biased")
+    requests = [(tuple(1 + (at + place) % 9 for place in range(70 if at % 2 else 3 + at % 3)), 5)
+                for at in range(8)]
+
+    server = Server.from_task(lone, slots=8, capacity=128, cache=DenseKV())
+    assert server.sizes.two_forwards
+    server.prepare([3, 70])
+    assert {(size.rows, size.piece.width, size.alone) for size in server.programs.over.admits} == set(
+        itertools.product((1, 4), (64, 128), (False, True)))
+    clocked(server, 100, {64: 100, 128: 101, 256: 103, 512: 107, 1024: 115})
+    with compiled_on_this_thread() as compiled:
+        tickets = submitted(server, requests)
+        server.step()
+        server.step()
+        assert [bool(ticket.tokens) for ticket in tickets] == [True, False] * 4
+        server.step()
+        assert all(ticket.tokens for ticket in tickets)
+        server.run()
+    assert not [name for name in compiled if "step" in name], compiled
+    assert {(size.rows, size.piece.width, size.alone) for size in sizes_run(server)} == {
+        (4, 64, True), (4, 128, False)}
+    assert_drawn_alone(tickets, lone, requests)
+
+    named = Server.from_task(lone, slots=8, capacity=128, admission=8, cache=DenseKV())
+    tickets = submitted(named, requests)
+    named.step()
+    named.step()
+    assert all(ticket.tokens for ticket in tickets)
+    named.run()
+    assert {(size.rows, size.piece.width) for size in sizes_run(named)} == {(8, 128)}
+    assert_drawn_alone(tickets, lone, requests)
+
+    one = Server.from_task(lone, slots=8, capacity=128, admission=1, cache=DenseKV())
+    assert_drawn_alone(served(one, requests), lone, requests)
+    assert {size.rows for size in sizes_run(one)} == {1}
+
+
+def test_the_prompt_seated_first_sets_a_steps_width_whichever_process_seated_it():
+    """Each process of a server counts the rows it seats itself, so the seats of one that seated few are low.
+    The step takes the width of the prompt that has waited longest by the count the processes share: a long
+    one of a busy process goes before a short one an idle process seated after it, which rides along where
+    rows are left over, and is not passed over by every such prompt the idle process seats. The count is of
+    the rounds they seat in: a step that reads part of a long prompt and draws nothing is one, so a prompt
+    seated after it comes after."""
+    sizes = Server.from_task(flow_task("biased"), slots=2, capacity=128, cache=DenseKV()).sizes
+
+    def waits(tokens: int, seat: int, turn: tuple[int, int]) -> list[NextPiece]:
+        return [NextPiece(0, tokens, tokens, 0, tokens, (), seat, turn)]
+
+    idle, busy = waits(3, seat=2, turn=(9, 0)), waits(70, seat=500, turn=(4, 1))
+    assert sizes.bucketed({0: idle, 1: busy}) == ({0: idle, 1: busy}, {0: 0, 1: 1})
+    # Seated in one round, each the first its process seated in it: the lower group's goes first.
+    assert sizes.bucketed({0: waits(3, 2, (4, 0)), 1: waits(70, 500, (4, 0))})[1] == {0: 1}
+
+    server = Server.from_task(flow_task("depths"), slots=2, capacity=128, chunk=16, repeatable=True,
+                              cache=DenseKV())
+    submitted(server, [(tuple(1 + at % 9 for at in range(60)), 2)])
+    server.step()
+    assert server.steps == 0
+    submitted(server, [((1, 2, 3), 2)], first=1)
+    server.step()
+    long, short = sorted(server._rows.values(), key=lambda row: len(row.prompt), reverse=True)
+    assert long.prefilled < len(long.prompt) and long.turn < short.turn
+
+
+def test_a_policy_that_reads_its_rows_tokens_beside_others_alone_is_handed_their_prompts():
+    """A caller's transform may take one path for one row and another for several. One that draws each row's
+    first prompt token again, where it draws several, does so from its first draw to its last: the server
+    writes the prompts into its rows' histories though a step of one row reads none."""
+    def opening(state, logits):
+        if state.rows == 1:
+            return logits
+        rows = jnp.arange(state.rows)
+        first = state.tokens[rows, jnp.argmax(state.valid, axis=1)]
+        return jnp.full_like(logits, -jnp.inf).at[rows, first].set(0.0)
+
+    server = Server.from_task(task(Sampling(logits=(opening,)), 64), slots=2, capacity=64, cache=DenseKV())
+    tickets = served(server, [((3, 1, 2), 6), ((5, 6, 7, 8), 4)])
+    assert [list(ticket.tokens) for ticket in tickets] == [[3] * 6, [5] * 4]
+
+
+class ToldForwards(CausalTransformer):
+    """A decoder that tells the tokens `[rows, width]` of each forward as it is traced, on any thread."""
+
+    traced: ClassVar[list[tuple[int, ...]]] = []
+
+    def hidden_and_mtp_inputs(self, tokens, *args, **kwargs):
+        self.traced.append(tokens.shape)
+        return super().hidden_and_mtp_inputs(tokens, *args, **kwargs)
+
+
+def test_a_server_that_prepared_nothing_comes_to_run_lone_prompts_alone(unkept):
+    """The first prompt of a server that prepared nothing waits for one compile, of a step that prompts beside
+    drawing rows take too, whose rows' forward feeds none where none draws. Once those forwards have come to a
+    compile's seconds, a step that holds none compiles behind it, and the next lone prompt runs in that. Each
+    request draws what it draws alone."""
+    lone, request = flow_task("biased"), ((1, 2, 3), 2)
+    model = ToldForwards(**{field.name: getattr(lone.model, field.name) for field in dataclasses.fields(
+        lone.model) if field.init and field.name not in ("parent", "name")})
+    server = clocked(Server.from_task(dataclasses.replace(lone, model=model), slots=8, capacity=128,
+                                      cache=DenseKV()), 100, {64: 100, 128: 101, 256: 103})
+
+    def fed() -> int:
+        """The forwards traced that feed each of the eight rows its last draw."""
+        return model.traced.count((8, 1))
+
+    tickets, ran, traced = [], [], [fed()]
+    for key in range(6):
+        tickets += served(server, [request], first=key)
+        server.programs.drained()
+        # Half of each step's 200 s are the rows' own.
+        server.programs.padding.compile_s = 250.0
+        ran.append({size.alone for size in sizes_run(server)})
+        traced.append(fed())
+    assert ran == [{False}] * 4 + [{False, True}] * 2
+    # The first prompt's step holds the rows' forward; the one compiled in its place holds none.
+    assert traced[0] < traced[1] == traced[-1]
+    assert_drawn_alone(tickets, lone, [request] * 6)
+
+
+def test_a_prompt_that_reads_pages_a_wider_one_writes_waits_for_it():
+    """Three prompts together over shared pages: a short one, a long one, and one that begins with the long
+    one's first pages and goes on for a few tokens. The third is padded to the first's width, and goes no
+    sooner than the long one that writes the pages it reads: each request draws what it draws alone."""
+    lone, shared = flow_task("biased"), tuple(1 + place % 9 for place in range(64))
+    requests = [((3, 1, 2), 5), ((*shared, 9, 8, 7, 6, 5, 4), 5), ((*shared, 2, 4), 5)]
+    server = clocked(Server.from_task(lone, slots=4, capacity=128, cache=PagedKV(
+        page_size=4, pages=128, prefix_cache=True)), 100, {64: 100, 128: 101, 256: 103, 512: 107})
+    assert server.sizes.two_forwards
+    tickets = served(server, requests)
+    assert server.prefix_hits == len(shared)
+    assert_drawn_alone(tickets, lone, requests)
+
+
+@pytest.mark.parametrize("kind", ["plain", "biased"])
+def test_a_server_makes_no_call_past_the_one_its_rows_budgets_end_in(kind):
+    """Requests that end by their budgets alone take as many iterations as the longest of them draws: the
+    host knows as it makes the call whose draws spend the last of them, and launches none behind it. A
+    request that waits is seated once that call is read, in the same step."""
+    lone = flow_task(kind)
+    server = Server.from_task(lone, slots=2, capacity=64, admission=2, cache=DenseKV())
+    requests = [((1, 2, 3), 6), ((4, 5, 6), 3)]
+    tickets = served(server, requests)
+    assert server.steps == 6
+    behind = [((7, 8), 2), ((9, 1), 2), ((2, 3), 2)]
+    tickets += served(server, behind, first=len(requests))
+    assert server.steps == 6 + 2 + 2
+    assert_drawn_alone(tickets, lone, [*requests, *behind])
 
 
 def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(crossover):

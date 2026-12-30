@@ -132,8 +132,8 @@ class Programs:
                  tables: Callable[[Variables], Variables] | None = None) -> None:
         self.sizes, self.rows = sizes, sizes.rows
         self._derive = tables
-        """What the served model derives of its weights alone for its drafts (`serving.drafted_tables`), None
-        where its policy drafts by none."""
+        """What the served model derives of its weights alone for its steps (`serving.derived_tables`), None
+        where they read none."""
         self.tables: Variables = {}
         """The tables it derived of the weights served now (`fitted`, `derived`), handed every call beside
         them (`Server._handed`)."""
@@ -169,8 +169,9 @@ class Programs:
         from dew.nn.kernels import tuning_run
 
         self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
-        self.reads_history: bool
-        """Whether the policy reads the tokens its rows hold (`decoding.reads_history`, as `open` finds)."""
+        self.reads_history = True
+        """Whether the policy reads the tokens its rows hold in a step of any count of rows the server runs
+        (`decoding.reads_history`), as taken until `open` finds it does not."""
         self.over: PoolPrograms
         """The programs that step the rows over the server's cache (`open`)."""
         self.bindings: Bindings = {}
@@ -251,14 +252,25 @@ class Programs:
         """`local`'s arrays placed as an admission's are (`placed`), by their names."""
         return dict(zip(local, self.placed(list(local.values())), strict=True))
 
-    def row_keys(self, keys: Sequence[jax.Array | np.ndarray], *rows: np.ndarray) -> jax.Array:
+    @functools.cached_property
+    def _unkeyed(self) -> jax.Array:
+        """The key data a row whose request came with a seed names (`row_keys`), one array for all of them: a
+        blank sent for each row was a transfer a lane of every admission. Placed as the first admission is
+        keyed, so programs over devices that compile alone, which hold no array, are made as any."""
+        blank = key_data(self.prng)
+        return jax.device_put(np.zeros(blank.shape, blank.dtype), self._keyed_on)
+
+    def row_keys(self, keys: Mapping[int, jax.Array], seeds: np.ndarray, *rows: np.ndarray) -> jax.Array:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
         the server's own context but for its mesh, as each process makes its own rows', and as they are
-        compiled ahead (`compile`). `keys` lie wherever their requests put them, or on the host: each
-        goes to one device first, so every mix of them is one program's, and each group's from there to its
-        devices by a copy alone, never through the host, so a key still being computed holds no call back."""
+        compiled ahead (`compile`). `keys` holds those that came as keys, by their rows, wherever their
+        requests put them: each goes to one device first, beside the blank a row of the `seeds` names there
+        (`_unkeyed`), so every mix of them is one program's, and each group's from there to its devices by a
+        copy alone, never through the host, so a key still being computed holds no call back."""
         with self.context(), jax.set_mesh(None):
-            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng, len(self.local))
+            given = jax.device_put(dict(keys), self._keyed_on)
+            made = row_keys(tuple(given.get(row, self._unkeyed) for row in range(len(seeds))), seeds, *rows,
+                            self.prng, len(self.local))
         if self._admitted is None:
             return made[0]
         each, *shape = made[0].shape
@@ -270,7 +282,7 @@ class Programs:
 
     def carries(self, size: AdmittedSize) -> dict[str, RowField]:
         """Fields of the rows given to an admitting step of this size (`row_fields`)."""
-        return self._fields(size.piece.width, size.fields, laned=size.laned)
+        return self._fields(size.piece.width, size.fields, laned=size.laned, told=self.reads_history)
 
     def blank(self, size: AdmittedSize) -> Admission:
         """Shapes of this admission, placed as a step's. No array is made."""
@@ -322,8 +334,8 @@ class Programs:
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
 
     def derived(self, weights: Variables) -> Variables:
-        """The tables the served model derives of `weights` for its drafts (`tables`), made and held before
-        they are returned, so a failure to make them is this call's; none where its policy drafts by none."""
+        """The tables the served model derives of `weights` for its steps (`tables`), made and held before
+        they are returned, so a failure to make them is this call's; none where they read none."""
         if self._derive is None:
             return {}
         with self.context():
@@ -336,12 +348,12 @@ class Programs:
         ledgers held to it (`PagedRows.held_to`); as it is where the caller named the pool's pages. A pool
         sized by its rows alone asked for 77 GB beside an 8B decoder's weights on an 80 GB GPU, at 256 rows
         of 2,048 slots (row 20303). Its steps' room (`workspace`) is what its devices hold as stated less
-        `weights`, the drafts' tables and all the state at the pool's pages (`steps_room`), the least of every
+        `weights`, their tables and all the state at the pool's pages (`steps_room`), the least of every
         process's; a mesh its prompts prefill on (`PrefillMesh.workspace`), what that mesh's devices hold less
         what of all those and its copy of the weights lies on them."""
-        # The tables the drafts read held first, within one agreement (a process that fails to make them
+        # The tables the steps read held first, within one agreement (a process that fails to make them
         # stops every process there), so the room the pool is sized by is what they leave; no round where
-        # the policy drafts by none.
+        # they read none.
         if self._derive is not None:
             self.tables = self.agreed("served tables", lambda: self.derived(weights), lambda _: None)[0]
         rows, shapes = self.rows, self.shapes(model, weights)
@@ -376,7 +388,7 @@ class Programs:
                 shapes = self.shapes(model, weights)
                 placed = placed_of(shapes)
         # Its steps' room, and a prefill mesh's: what each device holds less all the server keeps on it, its
-        # weights, the drafts' tables, its state with the pool at the pages every process holds among it and a
+        # weights, their tables, its state with the pool at the pages every process holds among it and a
         # prefill mesh's copy of the weights, however its meshes share devices.
         apart = self.apart
         resident = (weights, self.tables, placed, kept, None if apart is None else apart.variables)
@@ -417,8 +429,8 @@ class Programs:
         checkpoint stores it: laid with its depth contiguous for Rime's decode GEMV, a dense decoder's 16-row
         step took 3.71 ms on an H100 against 2.40 to 2.55 so stored."""
         self.reads_history = decoding.reads_history(
-            self.transforms, self.stopping, width=shapes.tokens.shape[-1],
-            vocab=shapes.decoder.logits.shape[-1])
+            self.transforms, self.stopping, rows=[run * self.groups for run in self.sizes.runs],
+            width=shapes.tokens.shape[-1], vocab=shapes.decoder.logits.shape[-1])
         self.over, said = self.agreed(
             "a server's first step", functools.partial(self.made, model, shapes, variables),
             lambda over: over.compile_s)

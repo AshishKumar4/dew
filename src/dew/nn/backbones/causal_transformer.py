@@ -1397,10 +1397,10 @@ class CausalTransformer(LinearProducts):
         return decoder_drafts.reach(self, tokens, dtype)
 
     @nn.nowrap
-    def served_tables(self) -> Callable[[Mapping], dict] | None:
-        """What a server derives once a snapshot of its weights for its drafts (`DerivesServedTables`,
-        `decoder_drafts.served_tables`)."""
-        return decoder_drafts.served_tables(self)
+    def served_tables(self, *, drafts: bool = True) -> Callable[[Mapping], dict] | None:
+        """What a server derives once a snapshot of its weights, for its `drafts` among them where it draws by
+        them (`DerivesServedTables`, `decoder_drafts.served_tables`)."""
+        return decoder_drafts.served_tables(self, drafts=drafts)
 
     def draft_context(self, prediction_inputs: Mapping) -> jax.Array:
         """The block drafter's context `[B, S, targets * D]` from `prediction_inputs`

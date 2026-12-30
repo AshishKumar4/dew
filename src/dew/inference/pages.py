@@ -67,6 +67,7 @@ import itertools
 from collections import Counter, OrderedDict, deque
 from collections.abc import Container, Iterator, Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
@@ -463,6 +464,23 @@ def laid(count: int) -> int:
     return count + 1
 
 
+class Reserved(NamedTuple):
+    """What a pool gives a row it seats (`Pages.reserve`)."""
+
+    pages: list[int]
+    """The row's pages, those it shares first."""
+    held: int
+    """How many leading tokens of its prompt they already hold."""
+    entry: int | None
+    """The `States` entry holding the state the row starts from after those; None where it starts afresh."""
+    writing: tuple[bytes, ...]
+    """The hashes of the full prompt pages it writes that no page names yet, which other prompts wait for
+    (`Pages.waits`) until it publishes them or gives its pages back (`Pages.written`)."""
+    awaits: tuple[int, ...]
+    """The pages it shares that a row seated before it in this step is still to write (`Pages.reserve`'s
+    `whole`): its own prompt runs in that row's step or a later one."""
+
+
 class Pages:
     """Free, held and cached pages of one pool of `count` pages of `size` slots, with `host` page slots in
     host memory that a reclaimed prefix page goes to (`Transfers`), the server's prefix store `store` where
@@ -629,16 +647,11 @@ class Pages:
         self._leaving_states = +self._leaving_states
 
     def reserve(self, prompt: np.ndarray, total: int, salt: bytes = b"", *, whole: bool = False,
-                session: str | None = None) -> tuple[list[int], int, int | None, tuple[bytes, ...]] | None:
+                session: str | None = None) -> Reserved | None:
         """Pages for a row that will hold `total` tokens of which `prompt`, under `salt`, comes first, of
         a request of `session`, which owns those it reads (`Owners`).
 
-        Returns the row's pages, how many leading prompt tokens they
-        already hold, the `States` entry holding the state the row starts
-        from after them (None where it starts afresh), and the hashes of the
-        full prompt pages it writes that no page names yet, which other
-        prompts wait for (`waits`) until it publishes them or gives its pages
-        back (`written`); or None when the pool cannot cover the row; then
+        None when the pool cannot cover the row; then
         nothing changes. With `whole` (the row prefills the rest of its
         prompt in the step it is seated in, and the pool keeps no row
         states), a prompt seated after it in this step names those pages now.
@@ -653,6 +666,8 @@ class Pages:
             self._hold(page)
         entry = None if self.states is None or last is None else self.states.entry(last)
         hashes = self.names(prompt, self.whole(len(prompt)), salt) if self.prefix_cache else []
+        awaits = tuple(page for digest, page in zip(hashes, shared, strict=False)
+                       if self._this_step.get(digest) == page)
         for digest, page in zip(hashes, shared, strict=False):
             self.owners.claimed(digest, session, found=True)
             if self._by_hash.get(digest) == page and page not in self._landing:
@@ -677,7 +692,7 @@ class Pages:
             # The step writes these pages' keys before any attention reads them.
             written = zip(hashes[len(shared):], fresh, strict=False)
             self._this_step.update((digest, page) for digest, page in written if digest in writing)
-        return pages + fresh, held, entry, writing
+        return Reserved(pages + fresh, held, entry, writing, awaits)
 
     def prefetch(self, prompt: np.ndarray, salt: bytes = b"") -> None:
         """Owe the host's copies of the pages `prompt` shares under `salt` back into fresh device pages, for

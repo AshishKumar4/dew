@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
-from dew.batch import COORDINATES_FIELD
+from dew.batch import COORDINATES_FIELD, thaw
 from dew.layout import Coordinates, real_slots
 
 from ..block_draft import MARKOV_FOLDED, Draft, draft as markov_draft, tapped
+from ..cross_pass import served_merge_tables
 from ..deepseek_v4 import DeepseekV4Mixer
-from ..dense import watched_or_owned
+from ..dense import owned, watched_or_owned
 from ..dspark import DSparkStage, draft as dspark_draft
 from . import decoder_head
 from .decoder_block import BlockWiring, DecoderBlock
@@ -100,21 +101,29 @@ def linear_head(decoder: CausalTransformer) -> bool:
         watched_or_owned(getattr(decoder, name)) for name in names)
 
 
-def served_tables(decoder: CausalTransformer) -> Callable[[Mapping], dict] | None:
-    """What a server derives once a snapshot of `decoder`'s weights for its drafts to read
-    (`DerivesServedTables`): a Markov block drafter's readout scored by a linear head
+def served_tables(decoder: CausalTransformer, *, drafts: bool = True) -> Callable[[Mapping], dict] | None:
+    """What a server derives once a snapshot of `decoder`'s weights (`DerivesServedTables`): a looped
+    decoder's cross-pass merges packed a layer (`cross_pass.served_merge_tables`, `SERVED_MERGES`); and, where
+    the server `drafts`, a Markov block drafter's readout folded into a linear head's rows
     (`BlockDrafter.hold_folded`, `MARKOV_FOLDED`), in the dtype its drafted states take, which an abstract
-    evaluation of a drafted block reads as the function is traced (no array made), none where the head
-    scores no such readout; None where the decoder drafts by no block drafter."""
-    if decoder.block_draft is None:
+    evaluation of a drafted block reads as the function is traced (no array made), none where the head scores
+    no such readout. None where the decoder has neither, or a quantization owns its products, whose calls read
+    their own parameters (`served_messages`, `linear_head`): its class enters each method in its scope, this
+    one too, where an adapted model's enters it in `apply` alone, which finds none to derive."""
+    drafts = drafts and decoder.block_draft is not None
+    merges = decoder.loop is not None and decoder.loop.messages is not None
+    if owned() or not (drafts or merges):
         return None
 
     def derived(held: Mapping) -> dict:
-        states = jax.eval_shape(lambda weights: decoder.apply(weights, method=_drafted_states), held)
-        if states is None:
-            return {}
-        _, tables = decoder.apply(held, states.dtype, method=_hold_folded, mutable=[MARKOV_FOLDED])
-        return dict(tables)
+        packs = merges and not decoder.apply(held, method=lambda module: owned())
+        tables = served_merge_tables(thaw(held)['params']) if packs else {}
+        if drafts:
+            states = jax.eval_shape(lambda weights: decoder.apply(weights, method=_drafted_states), held)
+            if states is not None:
+                _, folded = decoder.apply(held, states.dtype, method=_hold_folded, mutable=[MARKOV_FOLDED])
+                tables |= dict(folded)
+        return tables
 
     return derived
 
@@ -132,8 +141,11 @@ def _drafted_states(decoder: CausalTransformer):
 
 
 def _hold_folded(decoder: CausalTransformer, narrow) -> None:
-    """The block drafter's readout folded by the decoder's head in `narrow`, held (`served_tables`)."""
-    decoder.block_drafter.hold_folded(decoder.head_scores, narrow)
+    """The block drafter's readout folded into the rows of the decoder's linear head in `narrow`, held
+    (`served_tables`)."""
+    table = decoder_head.output_table(decoder)
+    assert table is not None, "a head linear in its states is a table (`linear_head`)"
+    decoder.block_drafter.hold_folded(decoder.head_scores, table, narrow)
 
 
 def reach(decoder: CausalTransformer, tokens, dtype):

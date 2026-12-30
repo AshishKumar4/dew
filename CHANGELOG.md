@@ -7,6 +7,38 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A server whose prompts prefill in a forward of their own reads them together by width. A step takes the
+  waiting prompts padded to the oldest one's width and weighs each forward's seconds once for every row that
+  waits it out, where it padded unlike prompts to the widest and judged a step by its prompts' own wait. A
+  server given an `admission` still fills each step with the prompts that wait, whatever their widths. With no
+  row drawing it runs the prompts' forward alone and draws their first tokens from it: at once where
+  `Server.prepare` compiled that step, else once the rows' idle forwards have cost what its compile does.
+  `Server.prepare` compiles the counts of prompts between one and a full burst, each a quarter of the next.
+- A server makes no call after the one that spends its rows' budgets. It launched one more, which drew
+  nothing, before it read that call.
+- `Server.survival` counts what became of a server's speculative blocks at each place: the candidates offered,
+  tested, kept and rejected, the bonus tokens and the tokens emitted.
+- Prediction depths of a server that lays prompts in lanes draft from their row's own places where its prompt
+  shares a prefix's pages. Under a policy that reads no row's tokens, greedy decoding among them, the shared
+  tokens were left out of the row's count and its drafts were placed that far before its keys: the same
+  tokens, fewer of the drafts kept.
+- A server sends its rows' prompts to their histories only where the policy reads a row's tokens, and one
+  key for all the requests that name an integer seed. Each admission carried its rows' whole capacity and a
+  transfer a row.
+- A greedy speculative block is verified by the target's likeliest tokens alone, in two walks of the verified
+  logits. Each of its slots built a point mass over the vocabulary and scored two distributions.
+- A speculative block keeps no candidate the target gives no chance. One was kept where the row's uniform
+  draw was exactly zero.
+- A server folds a Markov block drafter's readout into the head in float64 and rounds the result to the
+  states' dtype, its bias included, as vLLM does. The fold ran through the head's own product in fp32, as a
+  TPU's, which has no float64, still does.
+- A Markov block drafter reads its cached context where the store holds it on GPUs whose Rime decode takes the
+  block. Each layer's launch walks the rows' own pages and goes on from the block's softmax. It copied every
+  page of a layer's keys and values out of the pool once a block.
+- A server packs a looped decoder's cross-pass merges once for the weights it serves. Each layer reads its
+  bank once for all of its merges and runs its mixer's controllers as one batched product.
+- A windowed layer's decode step splits its walk by the keys its window holds. The split was planned over
+  every slot of the cache.
 - `dew.nn.derived` holds the derived tangents alone. Its generated copies of the FP4, FP8 and MX codecs, the
   GEMM's quantizing epilogues, the rounding surrogates and classifier-free guidance
   (`format_cases`, `guidance_cases`, `acceptance` and their `shared` helpers) are gone with the generator's
