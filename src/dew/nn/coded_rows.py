@@ -97,8 +97,8 @@ def rows_dot_general(form: str, product: Callable[..., jax.Array], lhs: jax.Arra
     """A Linear's `product` (`dot_general`'s arguments, `lhs` contracted along its last axis alone) of its
     input rows `lhs` rounded to `form`: summed in at least fp32, each row's sums times its own scale or its
     values' two parts' sums added, then rounded once to the dtype `product` returns."""
-    result = jax.eval_shape(functools.partial(product, dimension_numbers=dimension_numbers,
-                                              precision=precision), lhs, rhs).dtype
+    rounded_to = jax.eval_shape(functools.partial(product, dimension_numbers=dimension_numbers,
+                                                  precision=precision), lhs, rhs).dtype
     (contracted, against), (batch, matched) = dimension_numbers
     coded = coded_rows(lhs, form, lhs.dtype)
     summed = functools.partial(float32_dot_general, precision=precision,
@@ -115,7 +115,7 @@ def rows_dot_general(form: str, product: Callable[..., jax.Array], lhs: jax.Arra
         kept = [axis for axis in range(coded.scales.ndim) if axis not in batch]
         by = jnp.transpose(coded.scales, (*batch, *kept))
         sums = sums * by.reshape(by.shape + (1,) * (sums.ndim - by.ndim))
-    return sums.astype(result)
+    return sums.astype(rounded_to)
 
 
 def by_row(sums: jax.Array, scales: jax.Array) -> jax.Array:

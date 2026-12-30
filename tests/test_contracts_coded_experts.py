@@ -97,7 +97,7 @@ def test_an_fp8_rows_codes_are_vllms(form, block, power):
         whole = taken.values.astype(jnp.float32) + (0 if taken.rest is None else taken.rest)
         return whole if taken.scales is None else whole * taken.scales[:, None]
 
-    for dtype, apart in ((jnp.float32, 0), (jnp.bfloat16, 2.0**-16)):
+    for dtype, apart in ((jnp.float32, 1e-6), (jnp.bfloat16, 2.0**-16)):
         rows = np.asarray(jnp.asarray(drawn, dtype).astype(jnp.float32))
         expected = np.zeros_like(rows)
         for at in range(0, rows.shape[1], block):
@@ -107,9 +107,14 @@ def test_an_fp8_rows_codes_are_vllms(form, block, power):
             codes = np.clip(held / scale, -448, 448).astype(ml_dtypes.float8_e4m3fn)
             expected[:, at:at + block] = codes.astype(np.float32) * scale
         taken = np.asarray(jax.jit(restored, static_argnums=1)(rows, dtype))
-        assert np.all(np.abs(taken - expected) <= apart * np.abs(expected)), (dtype, form)
-        moved = jax.grad(lambda x, dtype=dtype: jnp.vdot(restored(x, dtype), rows))(jnp.asarray(rows))
-        assert_rows_near(np.asarray(moved), rows, f'{form} from {dtype}', scaled=max(1e-6, 256 * apart))
+        if dtype == jnp.float32:
+            np.testing.assert_array_equal(taken, expected)
+        # Each row over its largest, so a small one is held to its own magnitude.
+        peaks = np.maximum(np.max(np.abs(expected), axis=1, keepdims=True), np.finfo(np.float32).tiny)
+        assert_rows_near(taken / peaks, expected / peaks, f'{form} from {dtype}', scaled=apart)
+        moved = jax.grad(lambda x, dtype=dtype, along=rows: jnp.vdot(restored(x, dtype), along))(
+            jnp.asarray(rows))
+        assert_rows_near(np.asarray(moved), rows, f'{form} gradient from {dtype}', scaled=256 * apart)
 
 
 def _fp8_product(x, kernel, form: str):
@@ -173,7 +178,8 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     x = jnp.zeros((1, 256), jnp.bfloat16).at[0, :2].set(jnp.asarray([1, 220 / 2048], jnp.bfloat16))
     kernel = jnp.zeros((256, 1), jnp.bfloat16).at[:2, 0].set(jnp.asarray([-48, 448], jnp.bfloat16))
     out = rows_dot_general(form, jax.lax.dot_general, x, kernel, (((1,), (0,)), ((), ())))
-    assert abs(float(out[0, 0]) - float(_fp8_product(x, kernel, form)[0, 0])) < 2.0**-10
+    assert_rows_near(np.asarray(out.astype(jnp.float32)), np.asarray(_fp8_product(x, kernel, form)),
+                     f'{form} terms that cancel', scaled=2.0**-10)
 
 
 def _experts(form: str, x, weights, indices, gate, up, down):

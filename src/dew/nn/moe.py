@@ -1092,8 +1092,8 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     *opening, down = kernels
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
-    table = rows if isinstance(rows, Gathered) else None
-    tokens = coded_rows(rows if table is None else table.tokens, form, compute)
+    table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
+    tokens = coded_rows(source, form, compute)
     project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
                                 implementation=implementation, precision=precision)
     names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)

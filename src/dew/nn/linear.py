@@ -447,11 +447,11 @@ def _real_first(x, valid, segments) -> tuple[jax.Array, jax.Array, jax.Array | N
 def real_inputs(x, valid, segments, *, right_padded: bool) -> tuple[jax.Array, jax.Array | None]:
     """`x`'s real tokens `[B, S, D]` in order, each row's first, and their documents `[B, S]` where packed:
     what `_stream` puts behind a held history."""
-    x, valid, segments = (None if each is None else whole_along(jnp.asarray(each), 1)
-                          for each in (x, valid, segments))
+    x = whole_along(jnp.asarray(x), 1)
+    segments = None if segments is None else whole_along(jnp.asarray(segments), 1)
     if right_padded or valid is None:
         return x, segments
-    return _real_first(x, valid.astype(bool), segments)[1:]
+    return _real_first(x, whole_along(jnp.asarray(valid, bool), 1), segments)[1:]
 
 
 def stream_histories(read: _Stream, width: int, valid) -> jax.Array:

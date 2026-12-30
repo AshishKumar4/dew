@@ -14,7 +14,6 @@ from dew.mesh import inferred_like
 from dew.nn.kv_cache import RING, Banked, CacheSpec, Opened, as_words, cursor, from_words, write_cache
 from dew.nn.scatter import DROPPED
 
-
 RING_DOCUMENTS = "history_ring_documents"
 """The document of each token a staged call kept for the ring beside it, where the call's are packed."""
 

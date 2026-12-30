@@ -82,8 +82,6 @@ from dew.layout import Coordinates
 from dew.nn.dense import (
     QUANTIZATION,
     STORED_COLUMNS,
-    Dense,
-    DenseGeneral,
     _contractions,
     _linear_site,
     dense_entry,
@@ -1448,7 +1446,6 @@ class InputQuantization:
                                  "which a Linear contracting its input's trailing axis alone reads, a frozen "
                                  "kernel's in no batches of its own")
             if quantizer is not None and quantizer.kind == "fp8_rows" and not frozen:
-                assert isinstance(module, (Dense, DenseGeneral)), "a load marks Dew's own Linears"
                 with INPUT_ROWS(quantizer.rows):
                     return next_fun(*args, **kwargs)
             if quantizer is not None:
