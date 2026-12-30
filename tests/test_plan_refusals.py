@@ -164,16 +164,18 @@ def test_a_kept_refusal_is_raised_again_only_where_no_room_since_could_reach_wha
     assert past_refusal(kept(1), mesh, None, unplaced=True) is None
 
 
-def test_a_split_lowered_beside_a_compile_is_untried_and_a_released_miss_is_crossed():
+def test_a_split_lowered_beside_a_compile_is_untried_and_a_place_is_screened_by_the_steps_floor():
     """A split lowered beside a compile (`FitSearch.beside_start`) and never compiled is no split measured: a
     jump's walk of the splits it left (`FitSearch.untried`) asks it, here the only one that fits, where a
-    forecast passed over it. And a miss whose lowering was let go is crossed, not priced
-    (`FitSearch.cheaper`): a climb past it reads it again without a compile, asking the next heavier place."""
+    forecast passed over it. And a place is screened by the step's floor alone (`FitSearch.cheaper`,
+    `repricing.Floor`), lowering nothing: asked where its floor at its split, a call's gathers once at a
+    split that folds them, is below the fit's update, or where no floor is read; not where it is not (row
+    21183: screened by its uncompiled roofline, an estimate, a faster place was never compiled)."""
     from types import SimpleNamespace
 
     from dew.nn.kernels import generation
     from dew.training.planning import FitSearch
-    from dew.training.repricing import Priced
+    from dew.training.repricing import Floor, Priced
 
     trainer = lm(policy="auto")
     search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
@@ -188,4 +190,11 @@ def test_a_split_lowered_beside_a_compile_is_untried_and_a_released_miss_is_cros
         return split == 2
 
     assert search.untried([1, 2, 4], [start], fits) == 2 and tried == [1, 2], tried
-    assert search.cheaper(4, Priced(generation.gpu_target("NVIDIA H100 80GB HBM3"), 1, 0.0))
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    # An update no faster than 1 s of FLOPs, nor than 0.3 s of a call's gathers a call.
+    floor = Floor(1.0, 0.3, 0.1)
+    priced, tighter = Priced(target, 1, 1.5, floor), Priced(target, 1, 1.0, floor)
+    assert [search.cheaper(split, priced) for split in (2, 4, 8)] == [True, True, False]
+    search.folded[8] = None  # Its gathers folded: once an update.
+    assert search.cheaper(8, priced) and not search.cheaper(8, tighter)
+    assert search.cheaper(4, Priced(target, 1, 0.0, None))

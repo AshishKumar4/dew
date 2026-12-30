@@ -312,7 +312,7 @@ def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_hol
     search.fits_here = lambda split: compiled.append(search.current) or True
     search.found = lambda split: plan(split, object() if search.current == "unlike" else None)
     named: list[str] = []
-    assert attempted(search, order(), named, Priced(None, 2, 1.0)) == 2
+    assert attempted(search, order(), named, Priced(None, 2, 1.0, None)) == 2
     assert compiled == named == ["unlike", "alike"] and told == [Tried.UNLIKE], (compiled, told)
     assert search.current == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
 
