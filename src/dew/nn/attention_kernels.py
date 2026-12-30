@@ -224,7 +224,7 @@ ONE_DTYPE = _one_dtype()
 
 def _value_width(kind: str = 'capability') -> _Need:
     """A fused kernel's need of values no wider than the query (`attention._fused_attention`, which pads a
-    narrower value out to the query's one head width, `widen_value_heads`): a wider value would have its
+    narrower value out to the query's one head width, `one_head_width`): a wider value would have its
     logits scaled by the padded width. A call of wider values takes a route keeping them (Rime's launch
     where its planner takes them, `BLOCKWISE`, the reference)."""
     return _Need('value_width', lambda case: case.value_dim <= case.head_dim,
@@ -302,6 +302,12 @@ FLASH_SUPPORTS = (
           lambda case: f"the installed dew_flash_attn holds no code for {generation.lowering_generation()}",
           row='roadmap: flash wheel architectures'),
 )
+def _cudnn_width(case: AttentionCase) -> int:
+    """The one head width cuDNN runs a call at: the wider of its query's and its value's, both padded out to
+    it at the query's scale (`dew.nn.attention.one_head_width`)."""
+    return max(case.head_dim, case.value_dim)
+
+
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
     """Whether cuDNN runs packed documents natively (own bounded documents, no mask/bias, sm90+)."""
     named = capability(device_generation())
@@ -316,9 +322,9 @@ CUDNN_SUPPORTS = (
     _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
     ONE_DTYPE,
-    VALUE_WIDTH,
-    _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= cudnn_max_head_dim(),
-                lambda case: f"the heads are {case.head_dim} wide, past the {cudnn_max_head_dim()} it "
+    # One head width, the wider of the query's and the value's, at the query's scale (`one_head_width`).
+    _Need('head_dim', lambda case: _cudnn_width(case) % 8 == 0 and _cudnn_width(case) <= cudnn_max_head_dim(),
+                lambda case: f"the heads are {_cudnn_width(case)} wide, past the {cudnn_max_head_dim()} it "
                              "tiles here", row=INHERENT),
     _Need('softcap', lambda case: case.softcap is None, "the call has a logit softcap",
                 row=INHERENT),

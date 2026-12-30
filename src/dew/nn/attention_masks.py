@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.mesh import mesh_axes
+from dew.mesh import explicit_placement, mesh_axes, spec_partitions
 
 from .documents import CrossDocuments, aligned_places, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
@@ -290,8 +290,11 @@ def _reads(spans: KeySpans) -> jax.Array:
 
 def _reads_words(queries, keys, words):
     """Intersect each packed word with the document predicate, retaining one bit per query."""
-    from .sharding import varying_like
+    from .sharding import placed_alike, varying_like
 
+    # Each query's ids laid where its words' queries lie (words on the queries a call keeps beside a self
+    # call's documents whole), so the scan's carry, read off them, keeps one placement.
+    queries, _ = placed_alike((queries, jnp.any(words != 0, axis=1)))
     batch, count, _ = words.shape
     ids = jnp.pad(keys, ((0, 0), (0, 32 * count - keys.shape[1]))).reshape(batch, count, 32)
     bits = jax.lax.shift_left(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
@@ -347,7 +350,30 @@ def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
 def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
     """`jnp.searchsorted` of each query's `wanted` `[B, Q]` within its own run `[lo, hi)` of `values`
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
-    it (`'right'`), `hi` where none."""
+    it (`'right'`), `hi` where none. Each query's bounds laid where its wanted entry lies (`placed_alike`:
+    a whole-sequence call's runs on the queries it keeps, beside a self call's documents whole); where an
+    Explicit axis splits them, each device searches its own entries (`manual_map`), its rows of `values`
+    whole over the keys: a search gathers each query's entry at its index, whose placement JAX's Explicit
+    types state for no indices split past their rows."""
+    from .sharding import manual_map, placed_alike, typed_mesh
+
+    lo, hi, wanted = placed_alike((lo, hi, wanted))
+    placed = explicit_placement(jax.typeof(wanted))
+    if placed is None or not any(spec_partitions(placed.spec, 2)):
+        return _searched_here(values, lo, hi, wanted, side)
+    spec = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2))
+    keyed = jax.sharding.PartitionSpec(spec[0], None)
+    values = jax.sharding.reshard(values, jax.sharding.NamedSharding(placed.mesh, keyed))
+    def searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array) -> jax.Array:
+        return _searched_here(values, lo, hi, wanted, side)
+
+    with typed_mesh(wanted):
+        return manual_map(searched, (keyed, spec, spec, spec), spec)(values, lo, hi, wanted)
+
+
+def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array,
+                   side: str) -> jax.Array:
+    """`_searched` of operands placed alike: each device's own where a map runs it."""
     from .kernels import generation
     from .sharding import varied_alike
 
@@ -889,7 +915,7 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
     split over it on both free dimensions would place the result on it twice, which no sharding holds. The
     attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
     where no Explicit axis splits the queries' sequence."""
-    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions, with_partitions
+    from dew.nn.sharding import explicit_spec, with_partitions
 
     placed = explicit_spec(query)
     if placed is None:

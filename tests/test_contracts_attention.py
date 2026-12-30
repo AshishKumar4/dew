@@ -23,6 +23,7 @@ from reference_error import (
     FEWEST_SEEDS,
     as_given,
     assert_as_exact,
+    assert_rows_near,
     assert_within_roundings,
     dew_path,
     with_gradients,
@@ -257,6 +258,69 @@ def test_an_attention_whose_positions_share_a_tensor_axis_reads_its_key_validity
         keys = PartitionSpec(positions) if validity == "every row's" else PartitionSpec(None, None, positions)
         found = jax.jit(attended)(*placed, jax.device_put(valid, NamedSharding(mesh, keys)))
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(alone, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("read", ["runs beside cross documents", "packed bits beside its own documents",
+                                  "runs a tensor axis splits by rows"])
+def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read):
+    """An xla attention call whose queries' and keys' positions an Explicit mesh splits over a tensor axis of
+    two beside a sequence axis of one: the keys come whole and the queries keep their split, and so do the
+    ids read at a query, its runs of keys `[B, Q, R, 2]`, its slots and its cross documents' query side, or
+    its packed bits' words `[B, W, Q]` beside its own documents (`attention_parallel.query_axes`), never
+    gathered whole beside the queries each device keeps; the keys' documents come whole as the keys do; and
+    runs given split by their rows over that tensor axis come to their queries' split, the axis off their
+    rows, never on two dimensions. It computes what the call off any mesh does, forward and back."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(21259)
+    query, key, value = (jnp.asarray(rng.normal(size=(2, 64, 2, 16)), jnp.float32) for _ in range(3))
+    documents = jnp.asarray(np.repeat([[1] * 40 + [2] * 24], 2, axis=0), jnp.int32)
+    places = np.arange(64)
+    starts = np.where(places < 40, 0, 40)
+    runs = jnp.asarray(np.broadcast_to(np.stack([starts, places + 1], -1)[None, :, None], (2, 64, 1, 2)),
+                       jnp.int32)
+    slots = jnp.asarray(np.broadcast_to(places, (2, 64)), jnp.int32)
+    # The same runs packed: bit b of word w whether query q sees key 32 w + b.
+    seen = (places[None, :] >= starts[:, None]) & (places[None, :] <= places[:, None])
+    bits = np.sum(seen.reshape(64, 2, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64), axis=-1)
+    words = jnp.asarray(np.broadcast_to(bits.T.astype(np.uint32).view(np.int32), (2, 2, 64)))
+    packed = read.startswith("packed")
+
+    def attended(query, key, value, documents, keyed, runs, slots):
+        return attention.scaled_dot_product_attention(
+            query, key, value, segment_ids=documents, key_segment_ids=None if packed else keyed,
+            key_runs=attention_masks.KeyBits(runs) if packed else runs, query_slots=None if packed else slots,
+            implementation="xla")
+
+    def pulled(*arguments):
+        out, pull = jax.vjp(lambda q, k, v: attended(q, k, v, *arguments[3:]), *arguments[:3])
+        return out, *pull(out)
+
+    read_runs = words if packed else runs
+    alone = jax.jit(pulled)(query, key, value, documents, documents, read_runs, slots)
+    mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(1, 2), ("sequence", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Explicit))
+    positions = ("sequence", "tensor")
+    with jax.set_mesh(mesh):
+        # Every operand's positions split as a step lays them: tokens, documents, runs or words, and slots.
+        split = NamedSharding(mesh, PartitionSpec(None, positions))
+        held = tuple(jax.device_put(each, split) for each in (query, key, value, documents, documents))
+        laid = {"runs beside cross documents": split, "runs a tensor axis splits by rows": NamedSharding(
+            mesh, PartitionSpec("tensor")), "packed bits beside its own documents": NamedSharding(
+            mesh, PartitionSpec(None, None, positions))}[read]
+        held = (*held, jax.device_put(read_runs, laid), jax.device_put(slots, split))
+        step = jax.jit(pulled)
+        found = step(*held)
+        (module,) = hlo.compiled_modules(step.lower(*held).compile())
+    for got, expected in zip(found, alone, strict=True):
+        assert_rows_near(got, expected, "query-side ids kept on the queries", scaled=2e-6)
+    assert found[0].sharding.spec[1] == "tensor", found[0].sharding
+    gathered = [tuple(op.proto.shape.dimensions) for op in hlo.instructions(module)
+                if op.opcode.startswith("all-gather")]
+    assert (words.shape if packed else runs.shape) not in gathered, gathered
 
 
 @pytest.mark.mesh(devices=4)
@@ -1020,11 +1084,12 @@ def test_a_b300_calls_cudnn_default_lowers_where_this_hosts_cudnn_plans_and_refu
     assert taken <= {"cudnn"}, routes
 
 
-def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
+def test_a_call_of_values_wider_than_its_query_is_no_fixed_scale_kernels_own():
     """A bf16 call on an A100 whose values (128 wide) are wider than its queries and keys (64), as a model
-    of a wider `value_head_dim` makes: no fused kernel takes it, each refusing by its values' width
-    (`attention_kernels.VALUE_WIDTH`, its one head width the one its logits are scaled by), a call naming
-    FlashAttention refused so; its auto route another's (Rime's), which lowers it."""
+    of a wider `value_head_dim` makes: a kernel whose one head width scales its logits refuses it by its
+    values' width (`attention_kernels.VALUE_WIDTH`), a call naming FlashAttention refused so, its auto route
+    another's (Rime's), which lowers it; cuDNN, which takes the query's own scale beside one head width
+    (`attention.one_head_width`), takes it named, on an A100 and an H100 alike."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.selection import KernelRefused
@@ -1036,12 +1101,67 @@ def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
             attention.resolve_implementation("flash", query, query, value=value, causal=True,
                                              published=False)
         assert _routed("auto", query, query, value=value, causal=True) == "rime"
+        assert _routed("cudnn", query, query, value=value, causal=True) == "cudnn"
+    with generation.assumed("sm90"):
+        assert _routed("cudnn", query, query, value=value, causal=True) == "cudnn"
     assert refused.value.first.code == "value_width", refused.value
 
     def attended(q, k, v):
         return attention.scaled_dot_product_attention(q, k, v, causal=True)
 
     lowered_for(attended, (query, query, value), "sm80")
+
+
+@pytest.mark.parametrize("widths", [(64, 128), (128, 64)], ids=["wider values", "narrower values"])
+def test_one_head_width_at_the_querys_scale_is_the_unpadded_attention(widths):
+    """A causal bf16 call of queries and keys of one width and values of another, padded out to one head
+    width at the query's own scale (`attention.one_head_width`, cuDNN's adapter) and run by jax.nn's
+    attention at that scale, the padded value columns cropped: its output and gradients on par with the
+    unpadded call's reference (Check 1), forward and back."""
+    query_width, value_width = widths
+
+    def padded(query, key, value):
+        q, k, v, scale = attention.one_head_width(query, key, value)
+        out = jax.nn.dot_product_attention(q, k, v, scale=scale, is_causal=True, implementation="xla")
+        return out[..., :value.shape[-1]]
+
+    def reference(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True,
+                                                      implementation="reference")
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        q, k = (jax.random.normal(at, (2, 64, 4, query_width), jnp.bfloat16) for at in keys[:2])
+        v, cotangent = (jax.random.normal(at, (2, 64, 4, value_width), jnp.bfloat16) for at in keys[2:])
+        return q, k, v, cotangent
+
+    assert_as_exact(jax.jit(with_gradients(padded)), jax.jit(with_gradients(reference)), draw,
+                    f"one head width of {query_width}-wide queries and {value_width}-wide values",
+                    seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.gpu
+@pytest.mark.generations("sm90")
+def test_a_cudnn_call_of_values_wider_than_its_queries_is_the_unpadded_attention():
+    """An H100's bf16 causal call naming cuDNN, its queries and keys 64 wide and its values 128, as a model
+    of a wider `value_head_dim` makes: cuDNN runs it at one head width and the query's scale
+    (`attention.one_head_width`), its output and gradients on par with the unpadded call's reference
+    (Check 1)."""
+    def cudnn(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True, implementation="cudnn")
+
+    def reference(query, key, value):
+        return attention.scaled_dot_product_attention(query, key, value, causal=True,
+                                                      implementation="reference")
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        q, k = (jax.random.normal(at, (2, 512, 8, 64), jnp.bfloat16) for at in keys[:2])
+        v, cotangent = (jax.random.normal(at, (2, 512, 8, 128), jnp.bfloat16) for at in keys[2:])
+        return q, k, v, cotangent
+
+    assert_as_exact(jax.jit(with_gradients(cudnn)), jax.jit(with_gradients(reference)), draw,
+                    "cuDNN over 64-wide queries and 128-wide values", seeds=FEWEST_SEEDS)
 
 
 def test_a_padded_sliding_call_of_wider_values_takes_a_route_keeping_them():
