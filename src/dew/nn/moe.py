@@ -61,7 +61,7 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
-from .coded_rows import CodedRows, by_row, coded_from, coded_rows
+from .coded_rows import CodedRows, by_row, coded_rows, formed_in
 from .expert_exchange import (
     WIRES,
     MxFp8Only,
@@ -1089,11 +1089,11 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                   adapted: Adapters | None = None) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
-    and the hidden activation for the down projection, coded as wide as its release forms it (`coded_from`),
-    each product's sums taking its rows' scales before their one rounding. The hidden rows `x` states routing
-    weights of (`Gathered.weights`) take them first. An adapter's update reads the rows as they are. Its
-    arguments else `gated_experts`',
-    `kernels` a gated MLP's three or a `relu2` one's two."""
+    and the hidden activation for the down projection, formed as wide as its release forms it (`formed_in`)
+    and rounded once to `compute`, each product's sums taking its rows' scales before their one rounding. The
+    hidden rows `x` states routing weights of (`Gathered.weights`) take them before that rounding. An
+    adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a gated MLP's
+    three or a `relu2` one's two."""
     *opening, down = kernels
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
@@ -1114,14 +1114,14 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         return (relu2(*made) if len(made) == 1
                 else gated_product(activation)(*swiglu_clamped(made[0], made[1], limit)))
 
-    hidden = activated(*(each.astype(coded_from(form, compute)) for each in made))
-    hidden = hidden if by is None else hidden * by[:, None].astype(hidden.dtype)
+    hidden = activated(*(each.astype(formed_in(form, compute)) for each in made))
+    hidden = (hidden if by is None else hidden * by[:, None].astype(hidden.dtype)).astype(compute)
     hidden = hidden if len(made) == 1 else named_gated_product(hidden)
 
     def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
         return project(coded_rows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
 
-    out = _computed(adapted_rows(adapted, len(opening), hidden.astype(compute), down_rows, scatter), compute)
+    out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter), compute)
     return checkpoint_name(out, Residual.DOWN_PROJ)
 
 
