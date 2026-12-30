@@ -933,15 +933,17 @@ GATED_DELTA: Op[PortCase] = Op(
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
         ('sm90', ('NVIDIA H100 80GB HBM3', (1, 4096), (32, 32, 128), 128, True, jnp.dtype(jnp.bfloat16),
-                  None, False, 'training')): (FLA_PORT, Refusal(
-                      "reference", "Dew's port follows upstream FLA 0.5.2, which measured faster than Rime "
-                      "on H100 for (1, 4096) tokens and (32, 32, 128) heads",
-                      "reference: upstream FLA 0.5.2 on NVIDIA H100 80GB HBM3", kind="measured")),
+                  None, False, product)): (FLA_PORT, Refusal(
+                      "reference", f"Dew's port follows upstream FLA 0.5.2, whose {product} measured faster "
+                      "than Rime's on H100 for (1, 4096) tokens and (32, 32, 128) heads",
+                      "reference: upstream FLA 0.5.2 on NVIDIA H100 80GB HBM3", kind="measured"))
+        for product in ('forward', 'training')
     })
-"""The delta rule's selector: the upstream reference's port on the call above (Kimi delta attention's
-training on an H100, where fla 0.5.2 measured ahead of Rime; a decay a head's trains on Rime there, ahead
-of fla, measurements.md M-REC-H100-2), otherwise Rime's chunked launches where its planner takes the call
-on the target, else the port on any GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated
+"""The delta rule's selector: the upstream reference's port on the calls above (Kimi delta attention's
+forward and training on an H100, where fla 0.5.2 measured ahead of Rime, its forward 1.16 times, past the
+15% a default may trail its reference, its training 1.08; a decay a head's runs on Rime there, at parity or
+ahead of fla, measurements.md M-REC-H100-2), otherwise Rime's chunked launches where its planner takes the
+call on the target, else the port on any GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated
 scalar-decay calls (Mamba-3 turned calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`),
 the forms derived from the token update."""
 

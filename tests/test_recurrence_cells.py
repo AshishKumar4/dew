@@ -65,9 +65,9 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 @pytest.mark.parametrize(("key_heads", "per_key", "measured"),
                          [(16, False, set()), (32, True, {("fla", "reference")})])
 def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key, measured):
-    """Only an H100's training of a decay a key dimension's (Kimi delta attention's) follows the reference
-    measurement, fla's port; a decay a head's trains on Rime there (measurements.md M-REC-H100-2). An
-    explicit kernel owns both products."""
+    """Only an H100's forward and training of a decay a key dimension's (Kimi delta attention's) follow the
+    reference measurement, fla's port; a decay a head's runs on Rime there (measurements.md M-REC-H100-2).
+    An explicit kernel owns both products."""
     args = _delta_operands(key_heads, 32, per_key)
 
     def choices(device, run):
@@ -75,8 +75,8 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
 
     hopper = generation.gpu_target("NVIDIA H100 80GB HBM3")
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    assert choices(hopper, _gated_delta) == {("rime", None)}
-    assert choices(hopper, _delta_gradients) == {("rime", None)} | measured
+    for call in (_gated_delta, _delta_gradients):
+        assert choices(hopper, call) == (measured or {("rime", None)})
     for call in (_gated_delta, _delta_gradients):
         assert choices("sm86", call) == choices(gh200, call) == {("rime", None)}
         with generation.chosen(gated_delta_rule="fla"):
