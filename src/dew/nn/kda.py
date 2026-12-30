@@ -40,7 +40,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn import norms
 from dew.nn.activations import logistic
 from dew.nn.dense import Dense, watched_or_owned
-from dew.nn.joined import projected_output
+from dew.nn.joined import projected_output, side_by_side
 
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall
@@ -216,11 +216,18 @@ class KimiDeltaAttention(nn.Module):
         # modeling_glm5_next.py:361-370); a server's mixed call runs its rows' recurrences apart.
         x, tokens, admitted = held_call(self, x, call, 'conv_state')
         valid = tokens.valid
-        projections = (self.q_proj(x), self.k_proj(x), self.v_proj(x))
-        if decode:
-            # At one row XLA lowers each projection to a reduction and fuses the three into their
-            # concatenate, which ran 34 of an H100's 151 us a step (`held_conv1d`'s barrier, behind it).
-            projections = jax.lax.optimization_barrier(projections)
+        input_projs = ((self.q_proj, self.k_proj, self.v_proj, self.g_proj) if self.full_rank_gate
+                       else (self.q_proj, self.k_proj, self.v_proj))
+        gate_raw = None
+        if (plan := side_by_side(input_projs, x)) is not None:
+            outputs = plan()
+            projections, gate_raw = (outputs[:3], outputs[3]) if self.full_rank_gate else (outputs, None)
+        else:
+            projections = (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            if decode:
+                # At one row XLA lowers each projection to a reduction and fuses the three into their
+                # concatenate, which ran 34 of an H100's 151 us a step (`held_conv1d`'s barrier, behind it).
+                projections = jax.lax.optimization_barrier(projections)
         projected = jnp.concatenate(projections, axis=-1)
         wide = at_least_fp32(projected.dtype)
         taps = jnp.concatenate([conv()[0] for conv in (self.q_conv1d, self.k_conv1d, self.v_conv1d)])
@@ -230,7 +237,8 @@ class KimiDeltaAttention(nn.Module):
             # exp(0) = 1 and beta = 0 preserve the memory across a padded slot.
             g = jnp.where(valid[:, :, None, None], g, 0.0)
             beta = jnp.where(valid[:, :, None], beta, 0.0)
-        gate = self.g_proj(x) if self.full_rank_gate else self.g_b_proj(self.g_a_proj(x))
+        gate = ((gate_raw if gate_raw is not None else self.g_proj(x)) if self.full_rank_gate
+                else self.g_b_proj(self.g_a_proj(x)))
         gate = gate.reshape(B, S, self.num_heads, self.head_dim)
         token = None
         forked = tokens.forks is not None
