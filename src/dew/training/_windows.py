@@ -147,12 +147,14 @@ def relaid(window: Accumulation, sums: Variables, params: Variables, pending: Ac
             own = with_partials(own, stacks, wanted, placed)
         return dataclasses.replace(window, gradient=own)
 
-    given = tuple((leaf.shape, leaf.dtype, leaf.sharding) for leaf in jax.tree.leaves(window))
-    key = ("relaid", held, wanted, jax.tree.structure(window), given, jax.tree.structure(laid),
+    # The window's other leaves beside its sums, each flattened once: its gradient stands apart.
+    rest = dataclasses.replace(window, gradient=None)
+    given = tuple((leaf.shape, leaf.dtype, leaf.sharding) for leaf in jax.tree.leaves((rest, sums)))
+    key = ("relaid", held, wanted, jax.tree.structure((rest, sums)), given, jax.tree.structure(laid),
            tuple(jax.tree.leaves(laid)))
     program = holding(_WINDOWS, key, lambda: owned_program(summed, out_shardings=laid), held=32)
     with jax.set_mesh(next(sharding.mesh for sharding in jax.tree.leaves(laid))):
-        return program(window, sums)
+        return program(rest, sums)
 
 
 def window_for(current: TrainState, pending: Accumulation, placement: Placement[TrainState],

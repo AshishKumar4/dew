@@ -2170,14 +2170,15 @@ def test_an_update_one_layout_opened_commits_under_another_whose_sums_lie_otherw
     first, second = (handed, own) if opened == "handed" else (own, handed)
     batches = [shard_batch(first.device_mesh, batch)
                for batch in itertools.islice(repeated_token_batch(VOCAB, 8, 17), 3)]
-    start = first.place()[0]
+    # Placed as the gathered step places it, whose region reads its stacked layers on Explicit axes.
+    start = handed.place()[0]
     steps = {name: each.compile(start, batches[0]) for name, each in (("first", first), ("second", second))}
 
     def relayouts() -> int:
         return sum(isinstance(key, tuple) and key[0] == "relaid" for key in _windows._WINDOWS)
 
     def stepped(order: tuple[str, ...]):
-        state, stacked, made = first.place()[0], [], relayouts()
+        state, stacked, made = handed.place()[0], [], relayouts()
         for name, batch in zip(order, batches, strict=True):
             state, *_ = steps[name](state, batch)
             stacked.append((sum(held.ndim == matrix.ndim + 1 for held, matrix in zip(
