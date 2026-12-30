@@ -537,6 +537,27 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     assert given == expected
 
 
+def test_a_mix_by_tokens_whose_members_state_no_counts_is_read_as_a_stream_as_it_compiles():
+    """A mix by tokens of two corpora that state no token counts draws by its deficit as its members stream:
+    shuffled whole over a read by index it is refused as it compiles, where its reader refused it as it
+    opened; read in memory, its members' targets measured, a fixed schedule, it is shuffled whole. Where a
+    member holds rows of no target and a step after the mix refuses rows, those measured counts price no
+    draw, and the whole shuffle is refused as it compiles."""
+    tokens = [Memory([{"text": np.full(4, 3, np.int32)} for _ in range(6)]) for _ in "ab"]
+    with pytest.raises(ValueError):
+        compile(mix(tokens, by="tokens").shuffle(seed=7).batch(8), read="indexed", loading=READ)
+    held = compile(mix(tokens, by="tokens").shuffle(seed=7).batch(2), read="memory", loading=READ)
+    assert len(next(iter(held.train(DataPartition())))["text"]) == 2
+    empty = Memory([{"text": np.full(length, 3, np.int32)} for length in (4, 1, 4, 1, 4, 4)])
+    with pytest.raises(ValueError):
+        compile(mix([empty, tokens[1]], by="tokens").shuffle(seed=7).filter(_holds_text).batch(2),
+                read="memory", loading=READ)
+
+
+def _holds_text(row) -> bool:
+    return len(row["text"]) > 0
+
+
 def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():
     """A loading worker's group (`handoff._Grouped`) of documents whose token lists don't stack, a packed
     read's inputs before its pack, crosses Grain's worker queue, which walks it leaf by leaf on both sides,
