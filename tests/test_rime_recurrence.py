@@ -370,11 +370,12 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
 
+_RATED = {"decay": "scalar", "rated": True, "delta": False, "skip": True}
 WRITTEN = {
-    "a rated scan": dict(decay="scalar", rated=True, delta=False, skip=True),
-    "a rated scan at a unit scale": dict(decay="scalar", rated=True, delta=False, skip=True, scale=1.0),
-    "a rated scan of normed keys": dict(decay="scalar", rated=True, delta=False, skip=True, l2norm=True),
-    "a linear write gate": dict(decay="scalar", delta=False, write_gate=True),
+    "a rated scan": _RATED,
+    "a rated scan at a unit scale": {**_RATED, "scale": 1.0},
+    "a rated scan of normed keys": {**_RATED, "l2norm": True},
+    "a linear write gate": {"decay": "scalar", "delta": False, "write_gate": True},
 }
 """The linear rule written at a gate under a decay a head, by the selector each form reaches (ledger 21335):
 Mamba-2's rated scan as its layer hands it over (`recurrence_chunk.SCAN`), the same scan stating its unit
@@ -430,10 +431,10 @@ def test_a_written_linear_rule_trains_off_rime_and_a_run_naming_rime_is_refused_
         return {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
 
     trained = jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5))
-    assert FORWARD_LAUNCHES <= launches(loss) and not launches(loss) & BACKWARD_LAUNCHES
+    assert launches(loss) >= FORWARD_LAUNCHES and not launches(loss) & BACKWARD_LAUNCHES
     assert not launches(trained)
     with generation.chosen(ssd="rime", gated_delta_rule="rime"):
-        assert FORWARD_LAUNCHES <= launches(loss)
+        assert launches(loss) >= FORWARD_LAUNCHES
         with pytest.raises(KernelRefused) as refused:
             launches(trained)
         with generation.run_precision(Numerics(forms="accurate")):
