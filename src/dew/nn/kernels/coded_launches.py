@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +26,15 @@ type Bank = formats.NvFp4 | formats.MxFp8Bank
 type Rows = tuple[jax.Array, jax.Array, jax.Array | None]
 """Coded rows as a launch reads them: their codes (two a byte in NVFP4), their blocks' scales, and NVFP4's
 rows' own fp32 scales."""
+
+
+class Routes(NamedTuple):
+    """The rows a layer's experts read of its tokens (`expert_routes.Gathered`): each row's token, and
+    `by_token`, each token's rows where the dispatch states them, which the layer's reverse alone reads."""
+
+    rows: jax.Array
+    by_token: jax.Array | None
+
 
 STORED = {'nvfp4': formats.NvFp4, 'mxfp8': formats.MxFp8Bank}
 """The packed bank a format's rows multiply as codes."""
@@ -147,11 +157,13 @@ def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.A
     return made
 
 
-def _served(tokens: jax.Array, table: jax.Array | None, weights: jax.Array | None, sizes: jax.Array,
+def _served(tokens: jax.Array, routes: Routes | None, weights: jax.Array | None, sizes: jax.Array,
             first: jax.Array | None, banks: tuple[Bank, Bank, Bank], *, layer: Layer) -> jax.Array:
-    """The down product's rows of the expert-sorted rows `table` reads of `tokens`, whose hidden rows take
-    their `weights` where given: four launches."""
+    """The down product's rows of the expert-sorted rows `routes` read of `tokens`, whose hidden rows take
+    their `weights` where given: four of Rime's launches, beside which XLA gathers NVFP4's row scales where
+    `routes` read the tokens, as no side of a launch is read through a table."""
     gate, up, down = jax.lax.stop_gradient(banks)
+    table = None if routes is None else routes.rows
     pair = _product(_coded(tokens, layer.form), (gate, up), sizes, first, table)
     sides = () if weights is None else layer.hidden.operands((weights,), axes_of=WEIGHED)
     hidden = _coded(pair, layer.form, *sides, prologue=layer.hidden.text, input_parts=2)
@@ -185,22 +197,22 @@ CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
 rows' values by its own selector (`coded_experts.coded_experts`)."""
 
 
-def launches(form: str, activation: Callable, tokens: jax.Array, table: jax.Array | None,
+def launches(form: str, activation: Callable, tokens: jax.Array, routes: Routes | None,
              weights: jax.Array | None, sizes: jax.Array, layer: jax.Array | None, banks: tuple,
              meaning: Callable[..., jax.Array]) -> Callable[[], jax.Array] | None:
     """The layer's launches bound to its operands where the selector runs them, None where it hands the layer
     to its products apart: `tokens` in bfloat16 through three packed `banks` of the rows' own `form` (a gate,
     an up and a down, read at a stack's `layer` where given), the gated `activation`'s hidden rows taking
     their routing `weights` before they are coded where given. Their derivatives are `meaning`'s, the same
-    layer over the rows' values."""
+    layer over the rows' values, of the same operands."""
     if (tokens.dtype != jnp.bfloat16
             or not all(isinstance(bank, STORED.get(form, ())) and bank.shape[-3] == sizes.shape[0]
                        and not (isinstance(bank, formats.NvFp4) and bank.columned) for bank in banks)):
         return None
-    rows = tokens.shape[0] if table is None else table.shape[0]
+    rows = tokens.shape[0] if routes is None else routes.rows.shape[0]
     hidden = _hidden_program(activation, weights, (rows, banks[0].shape[-1]))
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * banks[0].shape[1]
-    operands = (tokens, table, weights, sizes, first, banks)
+    operands = (tokens, routes, weights, sizes, first, banks)
     if isinstance(hidden, str):
         selection.select(CODED, Case(hidden, launched_whole(operands)))
         return None

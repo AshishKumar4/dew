@@ -104,7 +104,7 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKe
 def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
                   compute: Dtype, implementation: str, precision: PrecisionLike, activation: GatedActivation,
                   limit: float | None, form: str, scatter: jax.Array | Combined | None = None,
-                  adapted: Adapters | None = None, *, launched: bool = True) -> jax.Array:
+                  adapted: Adapters | None = None) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
     and the hidden activation for the down projection, formed as wide as its release forms it (`formed_in`)
@@ -112,31 +112,44 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     hidden rows `x` states routing weights of (`Gathered.weights`) take them before that rounding. An
     adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a gated MLP's
     three or a `relu2` one's two. Where banks packed in the rows' own format and a GPU's launches take the
-    codes themselves (`coded_launches`), they multiply those, unless not `launched`: this reading of the rows'
-    values is their meaning."""
-    *opening, down = kernels
+    codes themselves (`coded_launches`), they multiply those, their meaning the products of the rows' values
+    (`_valued_experts`)."""
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
     table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
     source = source.astype(compute)
-
     by = x.weights if isinstance(x, Gathered) else None
+    valued = functools.partial(_valued_experts, compute=compute, implementation=implementation,
+                               precision=precision, activation=activation, limit=limit, form=form)
 
-    def valued(tokens, table, weights, sizes, first, banks) -> jax.Array:
+    def meaning(tokens, routes, weights, sizes, first, banks) -> jax.Array:
         held = banks if first is None else tuple(Layered(bank, first // bank.shape[1]) for bank in banks)
-        read = tokens if table is None else Gathered(tokens, table, None, weights=weights)
-        return coded_experts(read, held, sizes, compute, implementation, precision, activation, limit, form,
-                             launched=False)
+        read = None if routes is None else Gathered(tokens, routes.rows, None, by_token=routes.by_token)
+        return valued(tokens, read, weights, held, sizes)
 
-    if launched and adapted is None and len(opening) == 2 and not separate_activation(activation):
+    if adapted is None and len(kernels) == 3 and not separate_activation(activation):
+        down = kernels[-1]
         layered = isinstance(down, Layered)
         with projection_role("experts"), _named(implementation):
             served = coded_launches.launches(
-                form, gated_hook(activation, limit), source, None if table is None else table.rows, by,
-                group_sizes, down.layer if layered else None,
-                tuple(kernel.stack for kernel in kernels) if layered else kernels, valued)
+                form, gated_hook(activation, limit), source,
+                None if table is None else coded_launches.Routes(table.rows, table.by_token), by, group_sizes,
+                down.layer if layered else None,
+                tuple(kernel.stack for kernel in kernels) if layered else kernels, meaning)
         if served is not None:
             return checkpoint_name(_scattered(_computed(served(), compute), scatter), Residual.DOWN_PROJ)
+    return valued(source, table, by, kernels, group_sizes, scatter=scatter, adapted=adapted, given=x)
+
+
+def _valued_experts(source: jax.Array, table: Gathered | None, by: jax.Array | None, kernels: tuple,
+                    group_sizes: jax.Array, *, compute: Dtype, implementation: str, precision: PrecisionLike,
+                    activation: GatedActivation, limit: float | None, form: str,
+                    scatter: jax.Array | Combined | None = None, adapted: Adapters | None = None,
+                    given: jax.Array | Gathered | formats.MxFp8 | None = None) -> jax.Array:
+    """`coded_experts` over its rows' values, in every differentiation mode: the rows `source`, or those
+    `table` reads of them, rounded once for their products, the hidden rows times their routing weights `by`
+    where given. An adapter's update (`adapted`) reads the rows as the layer was `given` them."""
+    *opening, down = kernels
     tokens = RoundedRows(source, form, compute)
     project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
                                 implementation=implementation, precision=precision)
@@ -145,7 +158,9 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     made = tuple(_computed(project(tokens, table, kernel, name), compute)
                  for name, kernel in zip(axes, opening, strict=True))
     if adapted is not None:
-        made = adapted.paired(x, (made[0], made[1])) if len(made) == 2 else (adapted.added(0, x, made[0]),)
+        assert given is not None, "an adapted layer states the rows it was given"
+        made = (adapted.paired(given, (made[0], made[1])) if len(made) == 2
+                else (adapted.added(0, given, made[0]),))
     made = tuple(checkpoint_name(each, name) for each, name in zip(made, names, strict=True))
 
     def activated(*made: jax.Array) -> jax.Array:
