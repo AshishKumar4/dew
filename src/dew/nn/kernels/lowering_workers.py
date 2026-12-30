@@ -29,7 +29,7 @@ from jax._src.core import ManualAxisType
 from dew import _cache, _isolated, _records
 from dew._coordination import Produced
 from dew._interrupts import interrupts_held
-from dew.nn.kernels import compiling, generation, kept_lowerings
+from dew.nn.kernels import admission, generation, kept_lowerings
 from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
@@ -325,8 +325,8 @@ the memory its share of its host leaves."""
 
 def _most() -> int:
     """The most workers this process starts: as many programs as its share of its host compiles at once
-    (`compiling.compile_workers` over its CPUs and host/cgroup memory, `WORKER_BYTES` each)."""
-    return compiling.compile_workers(per_compile=WORKER_BYTES)
+    (`admission.compile_workers` over its CPUs and host/cgroup memory, `WORKER_BYTES` each)."""
+    return admission.compile_workers(per_compile=WORKER_BYTES)
 
 
 class _Workers:

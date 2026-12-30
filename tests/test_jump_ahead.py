@@ -929,7 +929,7 @@ def test_frontier_below_and_compile_ahead_started_compile_in_parallel_with_seria
 
     from dew.checkpoints import Checkpoints, Keep
     from dew.data.sources.memory import Memory
-    from dew.nn.kernels import admission, compiling
+    from dew.nn.kernels import admission
     from dew.nn.kernels.generation import chosen
     from dew.training.ahead import _targeted, compile_ahead, step_batch, stepping_whole
 
@@ -991,3 +991,5 @@ def test_two_processes_admit_collective_compiles_with_differing_rank_local_limit
     assert reports[0]["tag_a"] == reports[1]["tag_a"] and reports[0]["stream_a"] == reports[1]["stream_a"]
     assert reports[0]["tag_b"] == reports[1]["tag_b"] and reports[0]["stream_b"] == reports[1]["stream_b"]
     assert all(report["ok"] and report["rounds_a"] >= 1 and report["rounds_b"] >= 1 for report in reports)
+    assert reports[0]["setup_fail_kind"] == "_Rank0SetupBoom", reports
+    assert reports[1]["setup_fail_kind"] == "PeerFailure" and not reports[1]["setup_fail_compiled"], reports

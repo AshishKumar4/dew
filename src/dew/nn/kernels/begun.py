@@ -83,8 +83,7 @@ def compiling(program: OuterProgram, *args, _pre_admit: bool | None = None, **kw
     with interrupts_held():
         ticket = None
         if admit_now:
-            slots = admission.compile_slots()
-            ticket = slots.acquire_for_lowered(lowered, None)
+            ticket = compiling.admit_lowered(lowered)
 
         def attempted() -> None:
             attempt.set_running_or_notify_cancel()

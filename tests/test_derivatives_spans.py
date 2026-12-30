@@ -1312,31 +1312,24 @@ def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
 
 
 @pytest.mark.mesh(devices=2)
-def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
-    """Rime composite emissions reuse cached `declared_tangent` wrappers and sealed span statements while
-    still re-stating rebound `nonlocal` closures and nested mutable containers; `options.trace_context` masks
-    recording/fact slots cleanly; and `loop_gathering.read_dtypes` reuses its cache across remat rungs."""
+def _check_loop_reads_keying() -> None:
+    """`loop_gathering.read_dtypes` keys via `forward_module_key` (sharing across backward-only remat changes,
+    separating forward-affecting remat policies, and bypassing `_READS` for unstateable local subclasses)."""
+    import dataclasses
+
     import jax.numpy as jnp
     from flax import linen as nn
 
     from dew import _cache, _facts
-    from dew._rime import composites
-    from dew._rime.composites import common as composite_common
     from dew.batch import unboxed
     from dew.distributed.placement import Layout, MeshSpec
     from dew.mesh import DEFAULT_RULES
-    from dew.nn import derivatives, residuals
     from dew.nn.backbones import loop_gathering
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.backbones.looping import Loop
-    from dew.nn.derivative_kinds import Protected
-    from dew.nn.kernels import generation, options, tuning
     from dew.nn.sharding import placing
 
-    # 1. `loop_gathering.read_dtypes` keys via `forward_module_key`: shares `_READS` across backward-only
-    # remat changes (`save_dot_except_mlp` vs `save_qkv_proj`) while distinguishing forward-affecting remat
-    # policies (`minimal_with_context`) and tracing the actual configured `remat`.
     model = CausalTransformer(
         vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
         loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16,
@@ -1356,8 +1349,35 @@ def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
         diff_fwd = model.clone(remat=REMAT_POLICIES["minimal_with_context"])
         jax.jit(jax.grad(lambda p: jnp.mean(diff_fwd.apply(p, tokens, train=True)))).trace(sharded)
         assert len(loop_gathering._READS) == count_after_first + 1
+
+        class _LocalDecoder(CausalTransformer):
+            extra: int = dataclasses.field(default=0, repr=False)
+
+        local_a = _LocalDecoder(
+            vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32, max_seq_len=8,
+            loop=Loop(steps=2, layers=(0, 2), gathered=True), dtype=jnp.bfloat16, extra=1)
+        local_b = local_a.clone(extra=2)
+        before_local = len(loop_gathering._READS)
+        jax.jit(jax.grad(lambda p: jnp.mean(local_a.apply(p, tokens, train=True)))).trace(sharded)
+        jax.jit(jax.grad(lambda p: jnp.mean(local_b.apply(p, tokens, train=True)))).trace(sharded)
+        assert len(loop_gathering._READS) == before_local
     flat = ("layers_0", "mlp", 0)
     assert _facts.stated(flat) is flat
+
+
+def test_composite_wrapper_span_cache_cached_hash_and_loop_reads_reuse():
+    """Rime composite emissions reuse cached `declared_tangent` wrappers and sealed span statements while
+    still re-stating rebound `nonlocal` closures and nested mutable containers; `options.trace_context` masks
+    recording/fact slots cleanly; and `loop_gathering.read_dtypes` reuses its cache across remat rungs."""
+    import jax.numpy as jnp
+
+    from dew._rime import composites
+    from dew._rime.composites import common as composite_common
+    from dew.nn import derivatives, residuals
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.kernels import generation, options, tuning
+
+    _check_loop_reads_keying()
 
     # 2. `options.trace_context` masks recording/fact contexts cleanly.
     base_apart = options.trace_context(facts_apart=True)

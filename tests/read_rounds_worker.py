@@ -133,10 +133,45 @@ def collective_admission(args) -> dict:
     assert compiling.xla_compiled(low_b, opts) is not None
     rounds_a = next(_coordination._agreements[stream_a])
     rounds_b = next(_coordination._agreements[stream_b])
+
+    # One-rank setup failure inside pooled `compiled_behind`: rank 0's context fails while rank 1's succeeds;
+    # both ranks agree on setup before entering `compiling()`, waking both callers with zero hang.
+    import contextlib
+
+    from dew.inference.engine import compiled_behind, stream_behind
+
+    class _Rank0SetupBoom(RuntimeError):
+        pass
+
+    class _FailOnRank0:
+        def __enter__(self):
+            raise _Rank0SetupBoom("rank 0 entry failure")
+
+        def __exit__(self, *_exc) -> bool:
+            return False
+
+    compiled_ran = [False]
+
+    def behind_compile():
+        compiled_ran[0] = True
+        return compiling.xla_compiled(low_a, opts)
+
+    fail_stream = stream_behind("setup-fail", peers)
+    fail_thread, fail_future = compiled_behind(
+        _FailOnRank0 if rank == 0 else contextlib.nullcontext, behind_compile,
+        name="pooled-setup-fail", stream=fail_stream, collective=True)
+    fail_thread.join(30)
+    assert not fail_thread.is_alive() and fail_future.done()
+    setup_fail_kind = ""
+    try:
+        fail_future.result(timeout=5)
+    except BaseException as exc:
+        setup_fail_kind = type(exc).__name__
     return {
         "option_key": compiling.option_key(low_a, opts),
         "tag_a": tag_a, "stream_a": stream_a, "rounds_a": rounds_a,
         "tag_b": tag_b, "stream_b": stream_b, "rounds_b": rounds_b,
+        "setup_fail_kind": setup_fail_kind, "setup_fail_compiled": compiled_ran[0],
         "ok": True,
     }
 

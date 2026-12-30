@@ -44,7 +44,78 @@ def test_a_context_registered_while_the_collectors_are_read_leaves_each_read_who
         registering.held = None
 
 
-def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_collected(monkeypatch):
+def _check_joined_untuned_defers() -> None:
+    """Joining a foreign reservation under `compiling.picks_read()` defers real `sm90` `Untuned` cleanly
+    through `_defer_untuned`, both when the foreign owner settles `Untuned` and when `_joined` hits `Untuned`
+    on a different-fact variant."""
+    import contextvars
+    import threading
+
+    import jax
+    import jax.numpy as jnp
+    import kernel_compile as kc
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew import _facts
+    from dew.nn.kernels import compiling, options
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.options import RIME_REWRITER_PASS, without_pass
+
+    gpu_mesh = jax.sharding.Mesh(compile_only_gpus("sm90", 1), ("x",))
+    gpu_sharding = NamedSharding(gpu_mesh, PartitionSpec())
+    lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16, sharding=gpu_sharding)
+    rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16, sharding=gpu_sharding)
+    use_matmul: contextvars.ContextVar[bool] = contextvars.ContextVar("test_join_untuned", default=True)
+
+    @_facts.traced_fact
+    def read_use_matmul() -> bool:
+        return use_matmul.get()
+
+    prog = options.owned_program(
+        lambda a, b: (jnp.matmul(a, b) if read_use_matmul()
+                      else a.astype(jnp.float32) + b[:a.shape[0], :a.shape[1]].astype(jnp.float32)),
+        step=without_pass(None, RIME_REWRITER_PASS),
+    )
+    for owner_mm, joiner_mm in ((True, True), (False, True)):
+        prog.released()
+        owner_r, joiner_q = threading.Event(), threading.Event()
+        owner_errs: list[BaseException] = []
+
+        def _owner(flag=owner_mm, ev_r=owner_r, ev_q=joiner_q, errs=owner_errs):
+            tok = use_matmul.set(flag)
+            try:
+                with (kc.compiling_for("sm90", gpu_mesh), compiling.for_devices(),
+                      compiling.picks_read(), options.collecting(), options.compiled_together()):
+                    prog(lhs, rhs)
+                    ev_r.set()
+                    assert ev_q.wait(timeout=30.0)
+            except BaseException as exc:
+                errs.append(exc)
+            finally:
+                use_matmul.reset(tok)
+
+        t = threading.Thread(target=contextvars.copy_context().run, args=(_owner,), daemon=True)
+        t.start()
+        try:
+            assert owner_r.wait(timeout=30.0)
+            tok = use_matmul.set(joiner_mm)
+            try:
+                with (kc.compiling_for("sm90", gpu_mesh), compiling.for_devices(),
+                      compiling.picks_read() as joiner_deferred,
+                      options.collecting(), options.compiled_together()):
+                    prog(lhs, rhs)
+                    joiner_q.set()
+            finally:
+                use_matmul.reset(tok)
+            t.join(timeout=60.0)
+        finally:
+            joiner_q.set()
+            t.join(timeout=5.0)
+        assert not owner_errs, (owner_mm, joiner_mm, owner_errs)
+        assert joiner_deferred == [prog.called], (owner_mm, joiner_mm, joiner_deferred)
+
+
+def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_collected():
     """Row 21297: when a joining batch inside `options.collecting()` traces different routing facts from a
     foreign `compiled_together()` reservation and compiles (or loads ahead) via `_joined`, that executable is
     published into the passed `collected` set through the same collection path, and `Untuned` on either
@@ -126,66 +197,4 @@ def test_joined_foreign_reservation_with_different_routing_facts_publishes_to_co
         scale_var.reset(token)
     assert len(explicit_collected.live) == 1 and id(exe3) in explicit_collected.live, explicit_collected.live
     np.testing.assert_array_equal(np.asarray(exe3(x_in)), np.full((4,), 3.0, np.float32))
-
-    # Joining a foreign reservation under `compiling.picks_read()` must defer `Untuned` cleanly through the
-    # shared deferral path both when the foreign owner settles `Untuned` and when `_joined` hits `Untuned`
-    # on a different-fact variant.
-    from dew.nn.kernels import compiling
-
-    untuned_var: contextvars.ContextVar[float] = contextvars.ContextVar("test_join_untuned", default=1.0)
-
-    @_facts.traced_fact
-    def read_untuned() -> float:
-        return untuned_var.get()
-
-    @options.program
-    def untuned_prog(x):
-        return x * jnp.asarray(read_untuned(), x.dtype)
-
-    real_compiled = compiling.compiled
-    raise_on = [1.0, 2.0]
-
-    def fake_compiled(lowered, opts=None, **kw):
-        if read_untuned() in raise_on:
-            raise compiling.Untuned(lowered)
-        return real_compiled(lowered, opts, **kw)
-
-    monkeypatch.setattr(compiling, "compiled", fake_compiled)
-    for owner_val, joiner_val, fail_vals in ((1.0, 1.0, [1.0]), (1.0, 2.0, [2.0])):
-        raise_on[:] = fail_vals
-        untuned_prog._kept.clear()
-        untuned_prog._compiles.clear()
-        owner_r, joiner_q = threading.Event(), threading.Event()
-        owner_errs: list[BaseException] = []
-        owner_deferred: list[list[str]] = []
-
-        def _owner(val=owner_val, ev_r=owner_r, ev_q=joiner_q, errs=owner_errs, defs=owner_deferred):
-            tok = untuned_var.set(val)
-            try:
-                with compiling.picks_read() as d_own, options.collecting(), options.compiled_together():
-                    defs.append(d_own)
-                    untuned_prog(x_in)
-                    ev_r.set()
-                    assert ev_q.wait(timeout=30.0)
-            except BaseException as exc:
-                errs.append(exc)
-            finally:
-                untuned_var.reset(tok)
-
-        t = threading.Thread(target=contextvars.copy_context().run, args=(_owner,), daemon=True)
-        t.start()
-        try:
-            assert owner_r.wait(timeout=30.0)
-            tok = untuned_var.set(joiner_val)
-            try:
-                with compiling.picks_read() as joiner_deferred, options.collecting(), options.compiled_together():
-                    untuned_prog(x_in)
-                    joiner_q.set()
-            finally:
-                untuned_var.reset(tok)
-            t.join(timeout=30.0)
-        finally:
-            joiner_q.set()
-            t.join(timeout=5.0)
-        assert not owner_errs, (owner_val, joiner_val, owner_errs)
-        assert joiner_deferred == [untuned_prog.called], (owner_val, joiner_val, joiner_deferred)
+    _check_joined_untuned_defers()

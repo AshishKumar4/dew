@@ -393,14 +393,14 @@ def test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota(tm
     """A process allowed three CPUs or fewer (`_cgroups.allowed_cpus`) compiles one program at a time
     (`compiling.compile_threads`) and reads no quota, which can only lower it; one allowed eight under a
     quota of four compiles two at a time."""
-    from dew.nn.kernels import compiling
+    from dew.nn.kernels import admission
 
     unread, limited = tmp_path / "unread", tmp_path / "limited"
     for group, quota in ((unread, "unreadable"), (limited, "400000 100000")):
         group.mkdir()
         (group / "cpu.max").write_text(quota)
-    assert [compiling.compile_threads(unread, unread, allowed=allowed) for allowed in (1, 2, 3)] == [1, 1, 1]
-    assert compiling.compile_threads(limited, limited, allowed=8) == 2
+    assert [admission.compile_threads(unread, unread, allowed=allowed) for allowed in (1, 2, 3)] == [1, 1, 1]
+    assert admission.compile_threads(limited, limited, allowed=8) == 2
 
 
 def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
@@ -1321,10 +1321,10 @@ def test_compile_workers_bounds_by_host_memory_and_prefetch_compiles_and_invalid
     from dew.training.memory import LIMIT_EXIT, limit_exited
 
     gib = 1 << 30
-    assert compiling.compile_workers(resources=lambda: (16, 4 * gib), per_compile=2 * gib) == 2
-    assert compiling.compile_workers(resources=lambda: (16, gib), per_compile=2 * gib) == 1
-    assert compiling.compile_workers(resources=lambda: (2, 64 * gib), per_compile=2 * gib) == 1
-    assert compiling.compile_workers(resources=lambda: (16, 64 * gib), per_compile=2 * gib) == 8
+    assert admission.compile_workers(resources=lambda: (16, 4 * gib), per_compile=2 * gib) == 2
+    assert admission.compile_workers(resources=lambda: (16, gib), per_compile=2 * gib) == 1
+    assert admission.compile_workers(resources=lambda: (2, 64 * gib), per_compile=2 * gib) == 1
+    assert admission.compile_workers(resources=lambda: (16, 64 * gib), per_compile=2 * gib) == 8
 
     low_a = jax.jit(lambda x: x * 2.0 + 1.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))
     low_b = jax.jit(lambda x: jnp.sin(x) + 3.0).lower(jax.ShapeDtypeStruct((4,), jnp.float32))

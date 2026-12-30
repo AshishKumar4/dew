@@ -216,7 +216,7 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     from dew.nn.kernels.options import trace_context as kernel_trace_context
 
     module_key = forward_module_key(unbound)
-    key = (module_key if module_key is not None else repr(unbound),
+    key = (module_key,
            tuple((path, jax.typeof(raw)) for path, raw in summed), typed(x), typed(inputs),
            typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), writable, span, train,
            kernel_trace_context(facts_apart=True))
@@ -262,7 +262,7 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
                          frozenset(path for path, (_, raw) in zip(paths, summed, strict=True)
                                    if raw.ndim == 1 and path not in mixed))
 
-    return _cache.holding(_READS, key, made, 64)
+    return made() if module_key is None else _cache.holding(_READS, key, made, 64)
 
 
 def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping, store: dict | None):

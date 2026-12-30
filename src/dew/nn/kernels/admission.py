@@ -15,24 +15,67 @@ import hashlib
 import itertools
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
+from pathlib import Path
 from typing import Protocol
-
-import jax
 
 from dew import _cache, _records
 from dew._coordination import Produced
 from dew._interrupts import interrupts_held, interrupts_let_compiling
 from dew._waits import condition_told, condition_waited
 
+COMPILE_BYTES = 3 << 29
+"""Default host RAM budgeted per worker when no lowered module is given (1.5 GiB, matching
+`lowering_workers.WORKER_BYTES`)."""
+
+MIN_COMPILE_BYTES = 64 << 20
+"""Minimum host RAM reserved per concurrent XLA compile (64 MiB)."""
+
+BYTES_PER_OP = 64 << 10
+"""Initial host RAM estimate per StableHLO op (64 KiB/op), refined by measured solo-compile RSS growth."""
+
 _CHANGED = threading.Condition(threading.RLock())
 """Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`),
 each change waking waits via `dew._waits.condition_told` (`_woken`)."""
 
 
+def compile_threads(group: Path | None = None, root: Path | None = None, *,
+                    allowed: int | None = None) -> int:
+    """The most programs `compiled_at_once` compiles at once, and launches `certifying_aside` compiles: half
+    the CPUs this process may use (`cgroups.usable_cpus` over its cgroup `group` up to `root`, its own by
+    default, and the CPUs it is `allowed`, its affinity by default), a compile threading its LLVM passes over
+    about two, so more at once only slows each: a 4-vCPU container's two, a 72-core Grace's 36. A process
+    allowed three CPUs or fewer compiles one at a time whatever its quota, which a quota can only lower: its
+    cgroup's files are not read."""
+    from dew import _cgroups as cgroups
+
+    allowed = cgroups.allowed_cpus() if allowed is None else allowed
+    if allowed < 4:
+        return 1
+    return max(1, cgroups.usable_cpus(group, cgroups.ROOT if root is None else root, allowed=allowed) // 2)
+
+
+def compile_workers(*, per_compile: int = COMPILE_BYTES,
+                    resources: Callable[[], tuple[int, int]] | None = None) -> int:
+    """Host-thread concurrency for parallel XLA compiles, bounded by both this process's share of the host's
+    CPUs (`compile_threads`) and its share of available host/cgroup memory (`dew._pool.host_resources`,
+    `per_compile` per concurrent compile), at least one."""
+    if resources is None and (scoped := _SLOTS.get()) is not _COMPILE_SLOTS:
+        by_cpu = scoped.slot_limit()
+        if by_cpu <= 1 or per_compile <= 0 or scoped._available_memory is None:
+            return max(1, by_cpu)
+        return max(1, min(by_cpu, scoped._available_memory() // per_compile))
+    from dew import _pool
+
+    cpus, memory = _pool.host_resources() if resources is None else resources()
+    by_cpu = compile_threads(allowed=cpus)
+    if by_cpu <= 1 or per_compile <= 0:
+        return 1
+    return max(1, min(by_cpu, memory // per_compile))
+
+
 def _host_cpu_compile_slots() -> int:
     from dew import _pool
-    from dew.nn.kernels.compiling import compile_threads
 
     return compile_threads(allowed=_pool.host_resources()[0])
 
@@ -94,24 +137,40 @@ def reserved() -> Behind:
 
 
 @dataclasses.dataclass(eq=False)
-class _Cancel:
+class CancelToken:
     """Identity-tracked cancellation token read and updated under `_CHANGED` with interrupts held."""
 
     stopped: bool = False
 
+    def is_stopped(self) -> bool:
+        """Read cancellation state atomically under `_CHANGED` with interrupts held."""
+        with interrupts_held(), _CHANGED:
+            return self.stopped
 
-_CANCELLED: contextvars.ContextVar[_Cancel | None] = _cache.untraced(
+
+_CANCELLED: contextvars.ContextVar[CancelToken | None] = _cache.untraced(
     contextvars.ContextVar("dew_compile_cancelled", default=None))
 
 
-class _Skipped(Exception):
+class Skipped(Exception):
     """Internal signal that a queued speculative compile was cancelled before entering XLA."""
 
 
 @contextlib.contextmanager
-def _cancellable(cancel: _Cancel) -> Iterator[None]:
-    with _records.scoped(_CANCELLED, cancel):
+def cancellable(token: CancelToken) -> Iterator[None]:
+    """Scope `token` so queued local behind compiles abort cleanly with `Skipped` when cancelled."""
+    with _records.scoped(_CANCELLED, token):
         yield
+
+
+def cancel_tokens(tokens: Collection[CancelToken]) -> None:
+    """Atomically mark every token in `tokens` stopped and wake waiting compile slots."""
+    if not tokens:
+        return
+    with interrupts_held(), _CHANGED:
+        for token in tokens:
+            token.stopped = True
+        _woken()
 
 
 class SlotTicket:
@@ -158,6 +217,23 @@ def using_ticket(ticket: SlotTicket) -> Iterator[None]:
             yield
     finally:
         ticket.release()
+
+
+@contextlib.contextmanager
+def bind_ticket(ticket: SlotTicket | None) -> Iterator[None]:
+    """Bind `ticket` without releasing it on exit (caller owns release)."""
+    if ticket is None:
+        yield
+        return
+    with _records.scoped(_ADMITTED, ticket):
+        yield
+
+
+@contextlib.contextmanager
+def without_admission() -> Iterator[None]:
+    """Run local sibling compiles without inheriting a parent collective ticket or `Admission`."""
+    with _records.scoped(_ADMITTED, None), _records.scoped(_ADMISSION, None):
+        yield
 
 
 type OrderKey = tuple[int, str, str]
@@ -291,6 +367,12 @@ def admitting_behind(admission: Admission) -> Iterator[None]:
         admission.close()
 
 
+def forcing_collective() -> bool:
+    """Whether an enclosing `Admission` forces collective admission for its batch."""
+    active = _ADMISSION.get()
+    return active is not None and active.force_collective
+
+
 class CompileSlots:
     """Single owner of this process's compile CPU slots and host-RAM reservations.
 
@@ -299,7 +381,7 @@ class CompileSlots:
     a lone compile (`_active() == 0`) always admitted. Callers launching asynchronous collective compiles
     (`begun.compiling`, `engine.compiled_behind`) hand off an admitted `SlotTicket` before XLA runs so no
     two ranks can admit conflicting collective jobs in opposite order. Queued speculative (`behind` +
-    `_CANCELLED`) compiles abort cleanly via `_Skipped` before entering XLA when cancelled.
+    `_CANCELLED`) compiles abort cleanly via `Skipped` before entering XLA when cancelled.
     """
 
     def __init__(
@@ -325,12 +407,6 @@ class CompileSlots:
             if self._capacity is not None:
                 self._slots, self._capacity = max(1, self._capacity()), None
             return self._slots
-
-    def estimate(self, lowered: jax.stages.Lowered) -> int:
-        """Return conservatively estimated host RAM bytes for compiling `lowered`."""
-        from dew.nn.kernels.compiling import compile_bytes
-
-        return compile_bytes(lowered)
 
     def _active(self) -> int:
         return self._waited + self._behind
@@ -452,7 +528,7 @@ class CompileSlots:
                     "collective compile admission", acquired=tentative,
                     fits_committed=fits_committed, cancelled=stopped)
                 if any_cancelled:
-                    raise _Skipped
+                    raise Skipped
                 if all_acquired:
                     assert tentative
                     with interrupts_held():
@@ -485,7 +561,7 @@ class CompileSlots:
                     "collective compile retry", acquired=True, fits_committed=True,
                     cancelled=cancelled is not None and cancelled())
                 if retry_cancelled:
-                    raise _Skipped
+                    raise Skipped
                 with interrupts_held(), _CHANGED:
                     self._pending_collective[token] = (order_key, need, True)
                     _woken()
@@ -506,22 +582,17 @@ class CompileSlots:
         assert committed_ticket is not None
         return committed_ticket
 
-    def acquire_for_lowered(
-        self, lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
-        reserved: int | None = None, agree_all: AgreeAll | None = None,
+    def acquire_foreground(
+        self, *, reserved: int, peers: tuple[int, ...] | None = None, tag: str = "",
+        agree_all: AgreeAll | None = None,
     ) -> SlotTicket:
-        """Admit a foreground collective lowering through the single `acquire_collective` owner."""
+        """Admit a foreground collective compile through `acquire_collective`."""
         from dew._coordination import agreement_stream
-        from dew.nn.kernels.compiling import _collective_tag, _peer_processes
 
-        del options
-        need = self.estimate(lowered) if reserved is None else reserved
-        peers = _peer_processes(lowered)
-        tag = _collective_tag(lowered, peers)
         order_key: OrderKey = (0, agreement_stream() or "", tag)
         return self.acquire_collective(
-            reserved=need, order_key=order_key,
-            vote=_collective_vote(order_key, peers=peers or None, agree_all=agree_all),
+            reserved=reserved, order_key=order_key,
+            vote=_collective_vote(order_key, peers=peers, agree_all=agree_all),
         )
 
     @contextlib.contextmanager
@@ -560,10 +631,10 @@ class CompileSlots:
                                 or (cancelled is not None and cancelled.stopped)
                                 or (self._waiting == 0 and self._fits_with_tentative(need)))
                     if not leaves.awaited and cancelled is not None and cancelled.stopped:
-                        raise _Skipped
-                behind = leaves is not None and not leaves.awaited
+                        raise Skipped
+                behind_flag = leaves is not None and not leaves.awaited
                 try:
-                    if behind:
+                    if behind_flag:
                         self._anchor_wave_locked()
                         self._behind += 1
                     else:
@@ -579,7 +650,7 @@ class CompileSlots:
                     # Each change, a slot taken or a wait's place given up as an interrupt ends it:
                     # every wait looks again, one behind the steps that waited for no step's compile.
                     _woken()
-                ticket = SlotTicket(self, need, behind=behind)
+                ticket = SlotTicket(self, need, behind=behind_flag)
         except BaseException:
             if ticket is not None:
                 ticket.release()
@@ -615,7 +686,8 @@ _SLOTS: contextvars.ContextVar[CompileSlots] = _cache.untraced(
     contextvars.ContextVar("dew_compile_slots", default=_COMPILE_SLOTS))
 
 
-def _cpu_compile_slots() -> int:
+def cpu_compile_slots() -> int:
+    """Active CPU slot limit, respecting any scoped `using_slots` budget."""
     scoped = _SLOTS.get()
     if scoped is not _COMPILE_SLOTS:
         return scoped.slot_limit()
@@ -632,3 +704,40 @@ def using_slots(slots: CompileSlots) -> Iterator[None]:
     """Scope an alternate `CompileSlots` budget for this block and threads spawned from it."""
     with _records.scoped(_SLOTS, slots):
         yield
+
+
+def admit_compile(estimate: Callable[[], int], *, peers: tuple[int, ...], tag: str
+                  ) -> contextlib.AbstractContextManager[None]:
+    """Return a context manager admitting one XLA compile under the active ticket, `Admission`, or slots."""
+    if _ADMITTED.get() is not None:
+        return contextlib.nullcontext()
+    slots = _SLOTS.get()
+    reserved_bytes = estimate()
+    active = _ADMISSION.get()
+    collective = len(peers) > 1
+    admit_collective = collective or (active is not None and active.force_collective)
+    vote_peers = peers if (collective or not admit_collective) and peers else None
+    if active is not None and (admit_collective or active.ticket is not None):
+        active.acquire_for(slots, reserved_bytes, peers=vote_peers, tag=tag)
+        return contextlib.nullcontext()
+    if collective:
+        from dew._coordination import agreement_stream
+
+        return slots.held_collective(
+            reserved=reserved_bytes, order_key=(0, agreement_stream() or "", tag), peers=peers)
+    return slots.held(reserved=reserved_bytes)
+
+
+def acquire_batch_ticket(
+    reserved: int, *, peers: tuple[int, ...] | None, tag: str, agree_all: AgreeAll | None,
+) -> tuple[SlotTicket, bool, Admission | None]:
+    """Acquire or reuse the collective `SlotTicket` for an ordered batch of collective compiles."""
+    active = _ADMISSION.get()
+    if (pre_admitted := _ADMITTED.get()) is not None:
+        return pre_admitted, False, active
+    slots = _SLOTS.get()
+    if active is not None:
+        return active.acquire_for(slots, reserved, peers=peers, tag=tag), False, active
+    with interrupts_held():
+        ticket = slots.acquire_foreground(reserved=reserved, peers=peers, tag=tag, agree_all=agree_all)
+    return ticket, True, None

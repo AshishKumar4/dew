@@ -410,3 +410,30 @@ def test_loss_shape_reuses_across_remat_and_replays_trunk_across_head_tile():
     assert repr(loop_obj.model) == repr(looped)
     loop_step.loss_shape(loop_state, batch, 16, 1)
     assert loop_obj.hidden_traces == 2
+
+    # 5. Multi-process collective `asked_closest` keeps ordered first-fit without waving fallback defaults.
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch, Rung
+
+    r_base = Rung((), None, fused=False, xla_defaults=False, narrow=True)
+    d0 = dataclasses.replace(r_base, xla_defaults=True)
+    d1 = dataclasses.replace(r_base, xla_defaults=True, narrow=False)
+    for procs, want_waves in ((2, 0), (1, 1)):
+        waves: list = []
+        asked_places: list = []
+        dev_mesh = SimpleNamespace(devices=SimpleNamespace(
+            flat=[SimpleNamespace(process_index=idx) for idx in range(procs)]))
+        closest_fake = SimpleNamespace(
+            asked=[r_base], mesh=dev_mesh, jump={},
+            at=lambda _r: None, current=dict,
+            release_covers=lambda _n: False, unproven_asked=lambda *_a: None,
+            _precompile_wave=waves.append,
+            asked_jump=lambda j, *_a, seen=asked_places, first=d0: (
+                seen.append(j.rung), 1 if j.rung == first else None)[1],
+        )
+        got = FitSearch.asked_closest(
+            closest_fake,
+            SimpleNamespace(rung=r_base, closest=True, defaults=(d0, d1), first=0),
+            r_base, (1,), ["start"], lambda *_a: None, lambda *_a, **_kw: None)
+        assert got == 1 and len(waves) == want_waves and d1 not in asked_places, (procs, waves, asked_places)

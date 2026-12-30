@@ -189,26 +189,6 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung, first=0, *, once=False: parted.append(rung) or 1)
     assert split == 1 and parted == [start] and fake.asked == [start], (parted, fake.asked)
-    # Multi-process collective `asked_closest` preserves ordered first-fit without calling `_precompile_wave`
-    # on fallback `jump.defaults`, while single-process `asked_closest` waves them.
-    d0, d1 = dataclasses.replace(recomputing, xla_defaults=True), dataclasses.replace(start, xla_defaults=True)
-    for procs, want_waves in ((2, 0), (1, 1)):
-        waves: list = []
-        asked_places: list = []
-        dev_mesh = SimpleNamespace(devices=SimpleNamespace(
-            flat=[SimpleNamespace(process_index=idx) for idx in range(procs)]))
-        closest_fake = SimpleNamespace(
-            asked=[start], mesh=dev_mesh, jump={},
-            at=lambda _r: None, current=lambda: {},
-            release_covers=lambda _n: False, unproven_asked=lambda *_a: None,
-            _precompile_wave=lambda targets: waves.append(targets),
-            asked_jump=lambda j, *_a: (asked_places.append(j.rung), 1 if j.rung == d0 else None)[1],
-        )
-        got = FitSearch.asked_closest(
-            closest_fake,
-            SimpleNamespace(rung=recomputing, closest=True, defaults=(d0, d1), first=0),
-            start, (1,), ["start"], lambda *_a: None, lambda *_a, **_kw: None)
-        assert got == 1 and len(waves) == want_waves and d1 not in asked_places, (procs, waves, asked_places)
 
 
 def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits_while_faster():

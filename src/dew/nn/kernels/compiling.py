@@ -17,7 +17,6 @@ import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Executor, Future, ThreadPoolExecutor, wait
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -30,26 +29,7 @@ from dew import _cache, _records, communicators
 from dew._coordination import Produced, produced
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew._interrupts import interrupts_held, interrupts_let_compiling
-from dew.nn.kernels import generation, refusals, targets
-from dew.nn.kernels.admission import (
-    _ADMISSION,
-    _ADMITTED,
-    _CHANGED,
-    _COMPILE_SLOTS,
-    _SLOTS,
-    AgreeAll,
-    Behind,
-    OrderKey,
-    SlotTicket,
-    _Cancel,
-    _cancellable,
-    _collective_vote,
-    _cpu_compile_slots,
-    _Skipped,
-    _woken,
-    behind,
-    compile_slots,
-)
+from dew.nn.kernels import admission, generation, refusals, targets
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
 
@@ -153,17 +133,6 @@ class InFlight:
 _IN_FLIGHT = InFlight()
 
 
-COMPILE_BYTES = 3 << 29
-"""Default host RAM budgeted per worker when no lowered module is given (1.5 GiB, matching
-`lowering_workers.WORKER_BYTES`)."""
-
-MIN_COMPILE_BYTES = 64 << 20
-"""Minimum host RAM reserved per concurrent XLA compile (64 MiB)."""
-
-BYTES_PER_OP = 64 << 10
-"""Initial host RAM estimate per StableHLO op (64 KiB/op), refined by measured solo-compile RSS growth."""
-
-
 def _peer_processes(*lowerings: jax.stages.Lowered) -> tuple[int, ...]:
     """Sorted live runtime process indices participating in compiling `lowerings`.
     Deviceless compile-only ahead targets (e.g. multi-host `compile_only_gpus`) compile locally on one
@@ -185,44 +154,22 @@ def is_collective(lowered: jax.stages.Lowered) -> bool:
     return len(_peer_processes(lowered)) > 1
 
 
-def compile_bytes(lowered: jax.stages.Lowered, *, bytes_per_op: float = BYTES_PER_OP) -> int:
+def compile_bytes(lowered: jax.stages.Lowered, *,
+                  bytes_per_op: float = admission.BYTES_PER_OP) -> int:
     """Estimated host RAM for compiling `lowered`, derived from its StableHLO op count."""
     ops = _requirements(lowered).ops if _mesh_computation(lowered) is not None else 0
-    return max(MIN_COMPILE_BYTES, int(ops * bytes_per_op))
+    return max(admission.MIN_COMPILE_BYTES, int(ops * bytes_per_op))
 
 
-def compile_threads(group: Path | None = None, root: Path | None = None, *,
-                    allowed: int | None = None) -> int:
-    """The most programs `compiled_at_once` compiles at once, and launches `certifying_aside` compiles: half
-    the CPUs this process may use (`cgroups.usable_cpus` over its cgroup `group` up to `root`, its own by
-    default, and the CPUs it is `allowed`, its affinity by default), a compile threading its LLVM passes over
-    about two, so more at once only slows each: a 4-vCPU container's two, a 72-core Grace's 36. A process
-    allowed three CPUs or fewer compiles one at a time whatever its quota, which a quota can only lower: its
-    cgroup's files are not read."""
-    from dew import _cgroups as cgroups
-    allowed = cgroups.allowed_cpus() if allowed is None else allowed
-    if allowed < 4:
-        return 1
-    return max(1, cgroups.usable_cpus(group, cgroups.ROOT if root is None else root, allowed=allowed) // 2)
-
-
-def compile_workers(*, per_compile: int = COMPILE_BYTES,
-                    resources: Callable[[], tuple[int, int]] | None = None) -> int:
-    """Host-thread concurrency for parallel XLA compiles, bounded by both this process's share of the host's
-    CPUs (`compile_threads`) and its share of available host/cgroup memory (`dew._pool.host_resources`,
-    `per_compile` per concurrent compile), at least one."""
-    if resources is None and (scoped := _SLOTS.get()) is not _COMPILE_SLOTS:
-        by_cpu = scoped.slot_limit()
-        if by_cpu <= 1 or per_compile <= 0 or scoped._available_memory is None:
-            return max(1, by_cpu)
-        return max(1, min(by_cpu, scoped._available_memory() // per_compile))
-    from dew import _pool
-
-    cpus, memory = _pool.host_resources() if resources is None else resources()
-    by_cpu = compile_threads(allowed=cpus)
-    if by_cpu <= 1 or per_compile <= 0:
-        return 1
-    return max(1, min(by_cpu, memory // per_compile))
+def admit_lowered(lowered: jax.stages.Lowered, *,
+                  reserved: int | None = None,
+                  agree_all: admission.AgreeAll | None = None) -> admission.SlotTicket:
+    """Admit a foreground collective `lowered` through the active `CompileSlots` owner."""
+    need = compile_bytes(lowered) if reserved is None else reserved
+    peers = _peer_processes(lowered)
+    tag = _collective_tag(lowered, peers)
+    return admission.compile_slots().acquire_foreground(
+        reserved=need, peers=peers or None, tag=tag, agree_all=agree_all)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -547,29 +494,11 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     compiled_with = targeted(lowered, options)
     # Its options as JAX's persistent cache keys its compile by them, written only where the log is read.
     _log.debug("a compile's options: %s", Said(lowered, compiled_with))
-    slots = compile_slots()
-    pre_admitted = _ADMITTED.get()
-    admission = _ADMISSION.get()
-    reserved_bytes = 0 if pre_admitted is not None else slots.estimate(lowered)
     peer_set = _peer_processes(lowered)
-    collective = len(peer_set) > 1
-    admit_collective = collective or (admission is not None and admission.force_collective)
-    vote_peers = peer_set if (collective or not admit_collective) and peer_set else None
     order_tag = _collective_tag(lowered, peer_set)
 
     def compile() -> jax.stages.Compiled:
-        if pre_admitted is not None:
-            slot = contextlib.nullcontext()
-        elif admission is not None and (admit_collective or admission.ticket is not None):
-            admission.acquire_for(slots, reserved_bytes, peers=vote_peers, tag=order_tag)
-            slot = contextlib.nullcontext()
-        elif collective:
-            from dew._coordination import agreement_stream
-
-            slot = slots.held_collective(
-                reserved=reserved_bytes, order_key=(0, agreement_stream() or "", order_tag), peers=peer_set)
-        else:
-            slot = slots.held(reserved=reserved_bytes)
+        slot = admission.admit_compile(lambda: compile_bytes(lowered), peers=peer_set, tag=order_tag)
         try:
             with refusals_told(devices_of(lowered) or ()), slot, _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = interrupts_let_compiling(
@@ -980,50 +909,35 @@ def _ordered_attempts[S](
     local: Sequence[int], compile_one: Callable[[S], Attempt], *,
     meanwhile: Meanwhile | None = None, max_workers: int | None = None,
     collective_bytes: int = 0, collective_peers: tuple[int, ...] | None = None,
-    collective_tag: str = "", collective_vote: AgreeAll | None = None,
+    collective_tag: str = "", collective_vote: admission.AgreeAll | None = None,
 ) -> list[Attempt]:
     """Run `ordered_collective` strictly sequentially in agreed order under one ordered `SlotTicket` (sized
     to `collective_bytes`, admitted through `CompileSlots.acquire_collective` for both foreground and
     background callers) while overlapping `local` compiles."""
     outcomes: list[Attempt | None] = [None] * len(programs)
-    admission = _ADMISSION.get()
-    pre_admitted = _ADMITTED.get()
-    ticket: SlotTicket | None = None
+    ticket: admission.SlotTicket | None = None
     owns_ticket = False
+    active_admission: admission.Admission | None = None
     handed_to_worker = False
     try:
         if ordered_collective:
-            if pre_admitted is not None:
-                ticket = pre_admitted
-            elif admission is not None:
-                ticket = admission.acquire_for(
-                    compile_slots(), collective_bytes, peers=collective_peers, tag=collective_tag)
-            else:
-                from dew._coordination import agreement_stream
-
-                with interrupts_held():
-                    order_key: OrderKey = (0, agreement_stream() or "", collective_tag)
-                    ticket = compile_slots().acquire_collective(
-                        reserved=collective_bytes, order_key=order_key,
-                        vote=_collective_vote(order_key, peers=collective_peers, agree_all=collective_vote),
-                    )
-                    owns_ticket = True
+            ticket, owns_ticket, active_admission = admission.acquire_batch_ticket(
+                collective_bytes, peers=collective_peers, tag=collective_tag, agree_all=collective_vote)
 
         def run_collective() -> list[Attempt]:
             settled: list[Attempt] = []
-            bind = contextlib.nullcontext() if ticket is None else _records.scoped(_ADMITTED, ticket)
             try:
-                with bind:
+                with admission.bind_ticket(ticket):
                     for position in ordered_collective:
                         with enters[position]():
                             settled.append(compile_one(programs[position]))
             finally:
                 if owns_ticket and ticket is not None:
                     ticket.release()
-                elif admission is not None and local:
+                elif active_admission is not None and local:
                     # Release before waiting for spawned local compiles so a 1-slot or tight-RAM host never
                     # deadlocks waiting on a local compile needing this ticket's budget.
-                    admission.release_ticket()
+                    active_admission.release_ticket()
             return settled
 
         if not local and meanwhile is None:
@@ -1031,7 +945,7 @@ def _ordered_attempts[S](
                 outcomes[position] = attempt
         else:
             def run_local(position: int) -> Attempt:
-                with _records.scoped(_ADMITTED, None), _records.scoped(_ADMISSION, None):
+                with admission.without_admission():
                     return compile_one(programs[position])
 
             def on_submitted(index: int) -> None:
@@ -1068,8 +982,7 @@ def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOpt
     if not programs:
         return []
     enters = (_cache.carried(),) * len(programs) if contexts is None else contexts
-    admission = _ADMISSION.get()
-    force = admission is not None and admission.force_collective
+    force = admission.forcing_collective()
     collective = [i for i, (low, _) in enumerate(programs) if force or is_collective(low)]
     if not collective:
         return independent(programs, lambda program: attempted(*program), contexts=enters,
@@ -1078,8 +991,7 @@ def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOpt
     local = [i for i in range(len(programs)) if i not in collective_set]
     ordered = [collective[at] for at in _pool_order([programs[i] for i in collective],
                                                     [enters[i] for i in collective])]
-    slots = compile_slots()
-    reserve = max(slots.estimate(programs[i][0]) for i in collective)
+    reserve = max(compile_bytes(programs[i][0]) for i in collective)
     peer_set = _peer_processes(*(programs[i][0] for i in collective))
     lead_low, _ = programs[ordered[0]]
     batch_tag = _collective_tag(lead_low, peer_set)
@@ -1116,7 +1028,7 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
     pallas_backends_imported()
     if contexts is None:
         contexts = (_cache.carried(),) * len(sources)
-    cpu_cap = _cpu_compile_slots()
+    cpu_cap = admission.cpu_compile_slots()
     workers = cpu_cap if max_workers is None else max(1, min(max_workers, cpu_cap))
 
     def run(source: S, enter: Enter) -> Callable[[], R]:
@@ -1149,7 +1061,7 @@ class _Prefetched:
     refused: tuple
     limit: int | None
     pending: Produced[Attempt | None]
-    cancelled: _Cancel
+    cancelled: admission.CancelToken
 
 
 class Prefetch[Key: Hashable]:
@@ -1159,8 +1071,8 @@ class Prefetch[Key: Hashable]:
     `behind(pending)` (admitted through the single `compile_slots()` CPU + host-RAM owner), submits and
     settles via `dew._coordination.produced` while dropping completed handles before settlement so consumed
     lowerings and executables are never pinned after `take()`, cancels unstarted single-process entries
-    atomically under `_CHANGED` with interrupts held on `quiesce()`/`close()`, and drains every running
-    compile cleanly.
+    atomically through `admission.cancel_tokens` on `quiesce()`/`close()`, and drains every running compile
+    cleanly.
     """
 
     def __init__(
@@ -1170,9 +1082,9 @@ class Prefetch[Key: Hashable]:
         limit_hit: Callable[[jax.stages.Compiled], bool] | None = None,
         compile_one: Callable[[jax.stages.Lowered, jax.stages.CompilerOptions | None], Attempt] = attempted,
         executor: Executor | None = None,
-        agree_all: AgreeAll | None = None,
+        agree_all: admission.AgreeAll | None = None,
     ) -> None:
-        cpu_cap = _cpu_compile_slots()
+        cpu_cap = admission.cpu_compile_slots()
         self._workers = cpu_cap if max_workers is None else max(1, min(max_workers, cpu_cap))
         self._options_key = options_key
         self._limit_of = limit_of
@@ -1183,7 +1095,7 @@ class Prefetch[Key: Hashable]:
         self._lock = threading.Lock()
         self._pending: dict[Key, _Prefetched] = {}
         self._active: set[Produced[Attempt | None]] = set()
-        self._cancel: set[_Cancel] = set()
+        self._cancel: set[admission.CancelToken] = set()
 
     def __enter__(self) -> "Prefetch[Key]":
         return self
@@ -1206,39 +1118,36 @@ class Prefetch[Key: Hashable]:
         snapshot = refusals._snapshot()
         limit = None if self._limit_of is None else self._limit_of(options)
         context, enter = contextvars.copy_context(), _cache.carried()
-        pending: Behind[Attempt | None] = Behind()
-        cancelled = _Cancel()
+        pending: admission.Behind[Attempt | None] = admission.Behind()
+        cancelled = admission.CancelToken()
         entry = _Prefetched(lowered, opt_key, snapshot, limit, pending, cancelled)
         compile_one, agree_all = self._compile_one, self._agree_all
         stream_name = agreement_stream() or ""
 
         def work() -> Attempt | None:
             try:
-                if not collective:
-                    with interrupts_held(), _CHANGED:
-                        if cancelled.stopped:
-                            return None
+                if not collective and cancelled.is_stopped():
+                    return None
 
                 def compiled() -> Attempt | None:
                     with enter(), _facts.detached():
                         if collective:
-                            slots = compile_slots()
-                            need = slots.estimate(lowered)
+                            slots = admission.compile_slots()
+                            need = compile_bytes(lowered)
                             tag = _collective_tag(lowered, peers) if len(peers) > 1 else str(key)
-                            order_key: OrderKey = (1, f"prefetch/{stream_name}", tag)
+                            order_key: admission.OrderKey = (1, f"prefetch/{stream_name}", tag)
                             with slots.held_collective(
                                 reserved=need, order_key=order_key, peers=peers or None,
                                 agree_all=agree_all, cancelled=lambda: cancelled.stopped,
                             ):
                                 return compile_one(lowered, options)
-                        with behind(pending), _cancellable(cancelled):
-                            with interrupts_held(), _CHANGED:
-                                if cancelled.stopped:
-                                    return None
+                        with admission.behind(pending), admission.cancellable(cancelled):
+                            if cancelled.is_stopped():
+                                return None
                             return compile_one(lowered, options)
 
                 return context.run(compiled)
-            except _Skipped as skipped:
+            except admission.Skipped as skipped:
                 _log.debug("prefetch %s skipped before compile: %s", key, str(skipped))
                 return None
             finally:
@@ -1266,7 +1175,7 @@ class Prefetch[Key: Hashable]:
         opt_key = self._options_key(lowered, options)
         limit = None if self._limit_of is None else self._limit_of(options)
         settled: Produced[Attempt | None] = Produced.settled(attempt)
-        entry = _Prefetched(lowered, opt_key, refusals._snapshot(), limit, settled, _Cancel())
+        entry = _Prefetched(lowered, opt_key, refusals._snapshot(), limit, settled, admission.CancelToken())
         with interrupts_held(), self._lock:
             self._pending[key] = entry
 
@@ -1294,17 +1203,15 @@ class Prefetch[Key: Hashable]:
     def _cancel_queued(self, *, closing: bool) -> tuple[list[Produced[Attempt | None]], Executor | None]:
         """Atomically mark queued speculative compiles cancelled and wake `CompileSlots` under
         `interrupts_held()`, returning the active completions to drain (and pool to shut down if closing)."""
-        with interrupts_held(), self._lock, _CHANGED:
-            for cancel in self._cancel:
-                cancel.stopped = True
-            if self._cancel:
-                _woken()
+        with interrupts_held(), self._lock:
+            tokens = tuple(self._cancel)
             active = list(self._active)
             pool = None
             if closing:
                 self._cancel.clear()
                 self._pending.clear()
                 pool, self._pool = self._pool, None
+        admission.cancel_tokens(tokens)
         return active, pool
 
     def quiesce(self) -> None:

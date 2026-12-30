@@ -622,9 +622,22 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     def compiled() -> None:
         try:
             with (contextlib.nullcontext() if admission is None else admitting_behind(admission),
-                  _yielding(), enter(), context(), behind(settled_by),
+                  _yielding(),
                   contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
-                outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
+                if stream is None:
+                    with enter(), context(), behind(settled_by):
+                        outcome = compiling()
+                else:
+                    # Establish stream agreement on worker setup before any rank enters `compiling()` so a
+                    # one-rank context failure aborts peers cleanly instead of hanging in admission votes.
+                    with contextlib.ExitStack() as stack:
+                        def setup() -> None:
+                            stack.enter_context(enter())
+                            stack.enter_context(context())
+                            stack.enter_context(behind(settled_by))
+
+                        agreed(f"entering {name}", setup)
+                        outcome = agreed(f"the work of {name}", compiling)
         except BaseException as failure:
             settled_by.set_exception(failure)
         else:

@@ -156,15 +156,16 @@ def _submitted(aside: Aside, key: _Certificate, work: Callable[[], lowerings.Res
 
 
 def _pool(aside: Aside) -> ThreadPoolExecutor:
-    """The compile threads of `aside`'s block (`compile_threads`), opened here at the first launch it
-    certifies."""
+    """The compile threads of `aside`'s block (`admission.compile_threads`), opened here at the first launch
+    it certifies."""
+    from dew.nn.kernels import admission
     from dew.nn.kernels.options import pallas_backends_imported
 
     with guarded():
         if aside.opened is None:
             # Every Pallas backend imported before its threads trace beside this one.
             pallas_backends_imported()
-            aside.opened = ThreadPoolExecutor(compiling.compile_threads(), thread_name_prefix="dew-certify")
+            aside.opened = ThreadPoolExecutor(admission.compile_threads(), thread_name_prefix="dew-certify")
         return aside.opened
 
 
