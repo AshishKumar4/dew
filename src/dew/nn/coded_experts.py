@@ -15,8 +15,8 @@ from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
-from dew.nn.activations import GatedActivation, Situ, gated_hook, gated_product, relu2, swiglu_clamped
-from dew.nn.coded_rows import RoundedRows, coded_from, fp8_bank_product
+from dew.nn.activations import GatedActivation, gated_hook, gated_product, relu2, swiglu_clamped
+from dew.nn.coded_rows import RoundedRows, formed_in, fp8_bank_product
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import bank_shares, on_shares, summed_shares
@@ -107,12 +107,13 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                   adapted: Adapters | None = None, *, launched: bool = True) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
-    and the hidden activation for the down projection, coded as wide as its release forms it (`coded_from`),
-    each product's sums taking its rows' scales before their one rounding. The hidden rows `x` states routing
-    weights of (`Gathered.weights`) take them first. An adapter's update reads the rows as they are. Its
-    arguments else `gated_experts`', `kernels` a gated MLP's three or a `relu2` one's two. Where banks packed
-    in the rows' own format and a GPU's launches take the codes themselves (`coded_launches`), they multiply
-    those, unless not `launched`: this reading of the rows' values is their meaning."""
+    and the hidden activation for the down projection, formed as wide as its release forms it (`formed_in`)
+    and rounded once to `compute`, each product's sums taking its rows' scales before their one rounding. The
+    hidden rows `x` states routing weights of (`Gathered.weights`) take them before that rounding. An
+    adapter's update reads the rows as they are. Its arguments else `gated_experts`', `kernels` a gated MLP's
+    three or a `relu2` one's two. Where banks packed in the rows' own format and a GPU's launches take the
+    codes themselves (`coded_launches`), they multiply those, unless not `launched`: this reading of the rows'
+    values is their meaning."""
     *opening, down = kernels
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
@@ -127,8 +128,7 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         return coded_experts(read, held, sizes, compute, implementation, precision, activation, limit, form,
                              launched=False)
 
-    if launched and adapted is None and len(opening) == 2 and not (
-            isinstance(activation, Situ) or separate_activation(activation)):
+    if launched and adapted is None and len(opening) == 2 and not separate_activation(activation):
         layered = isinstance(down, Layered)
         with projection_role("experts"), _named(implementation):
             served = coded_launches.launches(
@@ -152,12 +152,12 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         return (relu2(*made) if len(made) == 1
                 else gated_product(activation)(*swiglu_clamped(made[0], made[1], limit)))
 
-    hidden = activated(*(each.astype(coded_from(form, compute)) for each in made))
-    hidden = hidden if by is None else hidden * by[:, None].astype(hidden.dtype)
+    hidden = activated(*(each.astype(formed_in(form, compute)) for each in made))
+    hidden = (hidden if by is None else hidden * by[:, None].astype(hidden.dtype)).astype(compute)
     hidden = hidden if len(made) == 1 else named_gated_product(hidden)
 
     def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
         return project(RoundedRows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
 
-    out = _computed(adapted_rows(adapted, len(opening), hidden.astype(compute), down_rows, scatter), compute)
+    out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter), compute)
     return checkpoint_name(out, Residual.DOWN_PROJ)

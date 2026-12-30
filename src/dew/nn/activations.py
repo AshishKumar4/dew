@@ -297,17 +297,19 @@ def cast_rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
     return x.astype(dtype).astype(x.dtype)
 
 
-def gated_hook(activation: str, limit: float | None = None) -> Callable[[jax.Array, jax.Array], jax.Array]:
+def gated_hook(activation: GatedActivation,
+               limit: float | None = None) -> Callable[[jax.Array, jax.Array], jax.Array]:
     """A gated MLP's product of its gate and up projections as a GEMM hook traces it (`dew.nn.gated_mlp`):
     the projections clamped by `limit` (`swiglu_clamped`), then `gated_product`'s arithmetic of
-    `activation`'s gate ('swiglu', 'geglu', 'geglu_exact'), each rounding a cast pair (`cast_rounded`),
-    declared column-local (`templates.gemm.hooks.ColumnLocal`)."""
+    `activation`'s gate ('swiglu', 'geglu', 'geglu_exact'), each rounding a cast pair (`cast_rounded`), or a
+    `Situ`'s own, declared column-local (`templates.gemm.hooks.ColumnLocal`)."""
     from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     # Entrywise in its operands, so a GEMM reads its tile, or its derivative's, out a chunk of columns at a
     # time (`ColumnLocal`: the paired backward's pulled d_hidden, row 1958).
-    return ColumnLocal(_ClampedGated(_Gated(_gate_function(activation, 'xla'), cast_rounded), limit),
-                       rows_local=True)
+    product = (activation if isinstance(activation, Situ)
+               else _Gated(_gate_function(activation, 'xla'), cast_rounded))
+    return ColumnLocal(_ClampedGated(product, limit), rows_local=True)
 
 
 @dataclasses.dataclass(frozen=True)

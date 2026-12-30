@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from dew._rime import composites, hooks, rows_dispatch
 from dew._rime.hooks import Program
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import formats, generation, grouped_matmul, mx_quantize, selection
+from dew.nn.kernels import formats, generation, grouped_matmul, selection
 from dew.nn.kernels._gemm.hooks import Hooks
 from dew.nn.kernels.grouped_rows import as_groups, group_offsets
 from dew.nn.sharding import launched_whole
@@ -43,19 +43,25 @@ WEIGHED = (('rows',),)
 """The axes of a hidden row's one side, its routing weight."""
 
 
+@dataclasses.dataclass(frozen=True)
+class _Weighed:
+    """A gated `activation`'s hidden rows times their routing weights."""
+
+    activation: Callable
+
+    def __call__(self, gate: jax.Array, up: jax.Array, weight: jax.Array) -> jax.Array:
+        return self.activation(gate, up) * weight
+
+
 def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tuple[int, int]) -> Program:
-    """The element program of `shape`'s hidden rows in fp32, which their codes are formed from
-    (`coded_rows.coded_from`): the gated `activation` of a joined product's halves, times its row's routing
-    weight where `weights` are given. Raises `hooks.Untranslatable` where Rime's programs state none."""
-    dtype = jnp.dtype(jnp.float32)
-    if weights is None:
-        text = mx_quantize.gated_program(activation, dtype, shape)
-        if isinstance(text, hooks.Untranslatable):
-            raise text
-        return Program(text, ())
+    """The element program of `shape`'s hidden rows, formed in fp32 and rounded once to bfloat16, which their
+    codes are formed from (`coded_rows.formed_in`): the gated `activation` of a joined product's halves,
+    times its row's routing weight where `weights` are given. Raises `hooks.Untranslatable` where Rime's
+    programs state none."""
+    sides, stored = () if weights is None else (weights,), jnp.dtype(jnp.bfloat16)
     made = grouped_matmul.epilogue_program(
-        Hooks(epilogue=lambda gate, up, weight: activation(gate, up) * weight, epilogue_axes=WEIGHED,
-              out_dtypes=(dtype.name,)), (weights,), dtype, shape, lanes=2)
+        Hooks(epilogue=_Weighed(activation) if sides else activation, epilogue_axes=WEIGHED[:len(sides)],
+              out_dtypes=(stored.name,)), sides, stored, shape, lanes=2)
     assert made is not None, "an epilogue has a program"
     return made
 
