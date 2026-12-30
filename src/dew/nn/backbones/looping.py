@@ -854,8 +854,8 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     if model.opens_store:
         given = {} if store is None else store
         missing = sorted(name for name, layers in _block_imports(model, loop.span(model.num_layers)).items()
-                         if name not in given or (isinstance(given[name], PassPublished)
-                                                  and not given[name].holds(layers)))
+                         if name not in given or (layers is not None and not (
+                             isinstance(given[name], PassPublished) and given[name].holds(layers))))
         if missing:
             raise ValueError(f"a refined query of a block reads {missing} from outside it, the publications "
                              "its walk sowed (REFINEMENT's 'store'): pass that store")
@@ -989,27 +989,26 @@ def _layer_publications(spec, default_mixer) -> tuple[frozenset[str], frozenset[
     return (frozenset(), frozenset()) if mixer is None else mixer.publications(kv_shared=spec.kv_shared)
 
 
-def _block_imports(model, span: tuple[int, int]) -> dict[str, tuple[int, ...]]:
+def _block_imports(model, span: tuple[int, int]) -> dict[str, tuple[int, ...] | None]:
     """The publications a later pass of a looped block's layers `span` reads from outside it, by their store
-    names, each beside the layers reading it: what a refined query of the block reads from its walk's store
-    (`refined`). A sharing layer's provider's keys where the provider lies before the block (under their
-    layer type, `kv_store_key`), a key no layer of the block before it writes (`MixerBase.publications`),
-    and what each layer's first pass publishes for its later ones (`LayerSpec.pass_names`, a row of each
-    layer's under one name, `PassPublished`; `pass_selection`). A block whose layers read only what they
-    write (a whole stack's provider and the layer sharing its keys) imports none."""
+    names: what a refined query of the block reads from its walk's store (`refined`). Each its own entry, None
+    beside it: a sharing layer's provider's keys where the provider lies before the block (under their layer
+    type, `kv_store_key`), a key no layer of the block before it writes (`MixerBase.publications`), a layer's
+    first pass's selection (`pass_selection`); or each layer's row of one name (`LayerSpec.pass_names`, a
+    first pass's keys, `PassPublished`), the layers reading it beside it, a row each. A block whose layers
+    read only what they write (a whole stack's provider and the layer sharing its keys) imports none."""
     first, end = span
     providers, types = model.kv_sharing, model.per_layer_types
-    written, needed = set[str](), dict[str, list[int]]()
+    written, keyed, rows = set[str](), set[str](), dict[str, list[int]]()
     for layer in range(first, end):
         spec = model.specs[layer]
         reads, writes = _layer_publications(spec, model.mixer)
-        names = [*(reads - written), *spec.pass_names,
-                 *(() if spec.pass_selection is None else (spec.pass_selection,)),
-                 *((types[layer],) if providers.get(layer, first) < first else ())]
-        for name in names:
-            needed.setdefault(name, []).append(layer)
+        keyed |= {*(reads - written), *(() if spec.pass_selection is None else (spec.pass_selection,)),
+                  *((types[layer],) if providers.get(layer, first) < first else ())}
+        for name in spec.pass_names:
+            rows.setdefault(name, []).append(layer)
         written |= writes
-    return {name: tuple(layers) for name, layers in needed.items()}
+    return {**dict.fromkeys(keyed), **{name: tuple(layers) for name, layers in rows.items()}}
 
 
 def _entered(model, x, bank, injected, *, stop: bool, normed=None, theta=None):

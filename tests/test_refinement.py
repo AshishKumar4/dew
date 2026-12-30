@@ -452,7 +452,8 @@ def test_a_refined_query_reads_the_publications_its_block_imports_from_its_walks
     empty store, as each of its passes does, and a term continuing its teacher two passes past the walk
     trains on it (its query was refused, asking for the store no layer outside the block leaves); a block
     whose later passes read their first pass's keys (`Loop.pass_kv_window`) imports them, its query
-    refused without the walk's store or with one missing them, where it read its layers as a first pass."""
+    refused without the walk's store, or with one missing them or holding no layer's row of them, where it
+    read its layers as a first pass."""
     tokens = ids(length=6)
 
     def estimated(model):
@@ -466,12 +467,12 @@ def test_a_refined_query_reads_the_publications_its_block_imports_from_its_walks
 
         sown = walk["store"][0] if "store" in walk else None
         np.testing.assert_array_equal(query(sown), forward["estimate"][0])
-        return query
+        return query, sown
 
     shared = decoder(LOOP).clone(kv_shared_layers=(1,))
     estimated(shared)
-    windowed = estimated(decoder(dataclasses.replace(LOOP, pass_kv_window=2)))
-    for store in (None, {}):
+    windowed, sown = estimated(decoder(dataclasses.replace(LOOP, pass_kv_window=2)))
+    for store in (None, {}, dict.fromkeys(sown)):
         with pytest.raises(ValueError):
             windowed(store)
 
