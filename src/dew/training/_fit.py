@@ -85,7 +85,7 @@ from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
 from dew.optim import OptimConfig
 from dew.optim_schedules import reclocked
 from dew.scores import Summary
-from dew.state import Accumulation, Count, Open, TrainState, last_commit, local_count, occupied, update_open
+from dew.state import Accumulation, Count, Open, TrainState, last_commit, local_count, update_open
 from dew.telemetry.profile import Profiler, region
 from dew.telemetry.records import EvaluationFailed
 from dew.training._lowering import LaunchedStep, launched_step
@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from dew.training._candidates import RunShape, StepSettings
     from dew.training.distributed import StartBuild
     from dew.training.phase_passes import PhasePasses
+    from dew.training.compiler import Plan
     from dew.training.planning import Planned
     from dew.training.reading import Timing
     from dew.training.stages import StageLocal
@@ -1015,30 +1016,41 @@ class FitRun:
         self.compiled.hold(signature, step, charge)
         self.programs.add(program)
 
-    def keyed(self, signature: Hashable, state: TrainState, accumulation: int) -> Hashable:
-        """The key of the step that runs `state` for `signature`: its own (`hold_step`), unless another step
-        laid the state out last inside an update whose window its plan's split does not fill, where a step
-        compiled at that update's split runs it (`(signature, split)`, row 21280): every call of an update
-        runs at the split the update's first laid its window out at (`_windows.laid_out` refuses another).
-        A contest held there is asked first (`Contest.met`), which joins it at its plan of that window where
-        it holds one. Read only where another step ran last: its window's size, which that step's runner
-        reads there too, and the pool's read of whether it is open only where neither fills it. A DiLoCo
-        group's state binds its split at its first step (`_windows.resumed_stepping`): none is read."""
-        key = signature
-        held = (self.compiled.get(signature) if self.keyed_last != signature and state.inner is None
-                else None)
+    def keyed(self, signature: Hashable, state: TrainState, accumulation: int,
+              plan: Callable[[], Plan | None]) -> tuple[Hashable, bool]:
+        """The key of the step that runs `state` for `signature`, and whether `state` stands inside an update
+        another step opened (`dew.state.update_open`), where a step compiled for it contests nothing
+        (`dew.training.contest.contested`): its own (`hold_step`), unless that update's window is laid out at
+        another split than its own, where a step compiled at that update's split runs it (`(signature,
+        split)`, row 21280): every call of an update runs at the split its first laid its window out at, an
+        attempt it rejected among them, whose window holds nothing (`_windows.laid_out` would lay it out
+        again). Its own split is its held step's (`splits`; a contest's asked first, `Contest.met`, which
+        joins the update at its plan of that window where it holds one), else, none held (a resumed or let
+        go step's), its layout's plan's (`plan`: a checkpoint's or this process's search's), else none: a
+        layout's first step is planned at the update's split. Read only where another step ran last or none
+        is held: the window's size, which a step's runner reads there too, and the pool's read of whether an
+        update is open only where that size is not its own. A DiLoCo group's state binds its split at its
+        first step (`_windows.resumed_stepping`): none is read."""
+        held = None if state.inner is not None else self.compiled.get(signature)
         step = None if held is None else held[0]
-        if isinstance(step, Contest) and step.taken is None:
+        key, opened = signature, False
+        if state.inner is not None or (held is not None and self.keyed_last == signature):
+            pass  # The state the step it runs returned, or a DiLoCo group's.
+        elif isinstance(step, Contest) and step.taken is None:
             size = int(state.window_size)
-            if not step.met(size, bool(update_open(state, "a contest's next update"))):
-                key = (signature, size // accumulation)
-        elif held is not None:
-            split = step.running.planned.split if isinstance(step, Contest) else self.splits.get(signature)
-            if split is not None and (size := int(state.window_size)) != split * accumulation and occupied(
-                    state.window, "a step's open window"):
-                key = (signature, size // accumulation)
+            opened = bool(update_open(state, "a contest's next update"))
+            key = signature if step.met(size, opened) else (signature, size // accumulation)
+        else:
+            split = (None if (stated := plan()) is None else stated.split) if held is None else (
+                step.running.planned.split if isinstance(step, Contest) else self.splits.get(signature))
+            if held is None or split is not None:
+                size = int(state.window_size)
+                if (held is None or split is None or size != split * accumulation) and (
+                        opened := bool(update_open(state, "a step's open update"))):
+                    if split is not None and size != split * accumulation:
+                        key = (signature, size // accumulation)
         self.keyed_last = key
-        return key
+        return key, opened
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch

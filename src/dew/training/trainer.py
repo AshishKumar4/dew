@@ -2434,7 +2434,8 @@ class Trainer(Generic[Loss, Effects]):
         may replace the original state with its trial copy, including after a ramp changes the window."""
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
-        if (key := run.keyed(signature, state, self.accumulation)) not in compiled:
+        key, opened = run.keyed(signature, state, self.accumulation, lambda: self._compiler.plan_of(batch))
+        if key not in compiled:
             run.wait_for_evaluation(interval)
         later = (None if signature in compiled or self._later is None  # its phase's plan off the loop
                  else self._later.waited(self.phase_passes.phase, signature))
@@ -2464,10 +2465,9 @@ class Trainer(Generic[Loss, Effects]):
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
             with (region("compile"), run.held(), _compiler.host_admitted(),
-                  self._compiler.plan_kept(batch, kept := key != signature)):
-                step = self._compiled_step(state, batch, trials, run.passes_words, None if kept else run)
-            planned = None if self._compiled is None else self._compiled.planned
-            counted = None if self._compiled is None else self._compiled.counted
+                  self._compiler.plan_kept(batch, key != signature)):
+                step = self._compiled_step(state, batch, trials, run.passes_words, None if opened else run)
+            planned, counted = (made.planned, made.counted) if (made := self._compiled) else (None, None)
             run.hold_step(key, (step, counted), self.executable, planned, self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
