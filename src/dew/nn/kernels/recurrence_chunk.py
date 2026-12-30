@@ -850,12 +850,12 @@ class Produced(Protocol):
 
 
 _WRITTEN_GRADIENT = (
-    "a decay a head's gradient on Rime's linear rule at a write gate (Mamba2's rated scan, its step the gate, "
-    "in every form of it, and every linear write gate a head's decay scales: Mamba-3's, a gated linear "
-    "attention's): the rule's WY-key backward sums each step's from its chunk's cumulative exponents' terms, "
-    "which cancel to their products' rounding (its rate's error 2.8e12 times mamba_ssm's under decays near "
-    "zero on an A10G); its forward alone runs there, its training on another kernel, and a run naming Rime "
-    "for it is refused, until its launches give each step's own")
+    "a decay a head's gradient on Rime's linear rule at a write gate (Mamba2's rated scan, its step the "
+    "gate, in every form of it, and every linear write gate a head's decay scales: Mamba-3's, a gated linear "
+    "attention's): the rule's WY-key backward sums each step's from its chunk's cumulative exponents' "
+    "terms, which cancel to their products' rounding (its rate's error 2.8e12 times mamba_ssm's under decays "
+    "near zero on an A10G); its forward alone runs there, its training on another kernel, and a run naming "
+    "Rime for it is refused, until its launches give each step's own")
 """Why Rime's linear rule takes no training call written at a gate under a decay a head (`_trains_written`,
 ledger 21335): a capability, so a run naming Rime gets a refusal, never the known-wrong gradient."""
 
