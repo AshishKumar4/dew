@@ -32,10 +32,12 @@ from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
 from dew.training._fit import FitRun
 from dew.training.contest import (
+    ALONE,
     ORDER,
     TIMED,
     Contest,
     Contestant,
+    Deferred,
     Settle,
     Settled,
     contests_ended,
@@ -86,8 +88,10 @@ def _contestant(faked: SimpleNamespace, seconds: float, name: str, ran: list[str
 
 
 def _noted(into: list) -> Settle:
-    """A contest's settling noted in `into`: the plan taken, the one let go, how, and whether active."""
-    return lambda taken, gone, settled, active: into.append((taken.planned, gone.planned, settled, active))
+    """A contest's settling noted in `into`: the plan taken, the one let go (none never compiled), how, and
+    whether active."""
+    return lambda taken, gone, settled, active: into.append(
+        (taken.planned, None if gone is None else gone.planned, settled, active))
 
 
 def _run(contest: Contest, calls: int, state=None) -> tuple[SimpleNamespace, list[str]]:
@@ -273,6 +277,38 @@ def test_a_contest_joins_an_update_another_step_opened_at_the_plan_of_its_window
     _run(contest, calls)
     assert [len(each) for each in contest.seconds] == [TIMED, TIMED], contest.seconds
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower_than_its_floor(faked):
+    """A start on attached GPUs takes the remat at the coarser split and holds the finer split uncompiled,
+    with its floor (`repricing.outpaced`, `Deferred`): the run's plan updates alone, warmed once and then
+    timed, and at the boundary after them, where its median is no slower than that floor, it is taken and
+    the finer split never compiled; where it is slower, the finer split compiles there, over the state at
+    that boundary, and the two contest as any two plans do, the faster taken (row 21183: a two-GPU start
+    compiled the finer split first, 98 s of its 540, however fast its remat updated)."""
+    for floor, compiles in ((3.0, False), (1.5, True)):
+        ran, settled, compiled = [], [], []
+        plan = _contestant(faked, 2.0, "plan", ran, 1, 2)
+        challenger = _contestant(faked, 1.0, "challenger", ran, 1, 4)
+
+        def compile_finer(state, batch, challenger=challenger, compiled=compiled):
+            compiled.append(state.window_size)
+            return challenger
+
+        contest = Contest((plan,), _noted(settled), faked.lay, Deferred(floor, compile_finer))
+        run = _held(contest, 1)
+        state, _ = _run(contest, len(ALONE))
+        assert ran == ["plan"] * len(ALONE) and settled == [] and compiled == [], ran
+        boundary = state.window_size
+        _run(contest, 1 if not compiles else 1 + len(ORDER), state)
+        if not compiles:
+            assert compiled == [] and ran[len(ALONE):] == ["plan"], ran
+            assert settled == [("plan", None, Settled("plan", by="its floor", floored=(2.0, floor)), True)]
+        else:
+            assert compiled == [boundary], compiled
+            assert ran[len(ALONE):] == [("plan", "challenger")[each] for each in ORDER] + ["challenger"], ran
+            assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)]
+        assert run.compiled.values() == [(contest, settled[0][0])]
 
 
 def test_a_contests_runs_steps_launch_its_plans_record_made_once(faked):

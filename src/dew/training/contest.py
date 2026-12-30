@@ -24,6 +24,7 @@ from dew.telemetry.instrumentation import CountedFlops, counting
 from dew.training._lowering import LaunchedStep, launched_step
 from dew.training._windows import laid_out
 from dew.training.memory import code_bytes, local_devices, memory_record
+from dew.training.repricing import alike
 
 if TYPE_CHECKING:
     from dew._records import JSON
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from dew.training._fit import FitRun
     from dew.training.compiler import Compiled, CompiledStep
     from dew.training.planning import Planned
+    from dew.training.repricing import Finer
     from dew.training.trainer import Trainer
 
 TIMED = 3
@@ -41,6 +43,10 @@ waited on the host or on another process does not move."""
 ORDER = (0, 1, *(each for _ in range(TIMED) for each in (0, 1)))
 """Which plan each update of a contest runs, the run's (0) and its challenger's (1): each warmed once, then
 the two in turn, so a drift over the contest weighs on both alike."""
+
+ALONE = (0,) * (1 + TIMED)
+"""The updates the run's plan runs alone while its challenger is not compiled (`Deferred`): warmed once,
+then timed, its median read against the floor of the challenger's update."""
 
 
 class Contestant(NamedTuple):
@@ -61,22 +67,39 @@ class Contestant(NamedTuple):
         return self.compiled.planned
 
 
+type By = Literal["a save", "the run's end", "shared updates", "its floor", "its challenger's compile"]
+"""What settled a contest before both plans' updates ran (`Settled.by`)."""
+
+
 class Settled(NamedTuple):
     """How a contest settled (its plan record's `contest`): the plan it `taken`, and each plan's median
     seconds where every update ran (`seconds`), else what settled it (`by`: a save or the run's end before
-    them, or updates another signature's steps shared, which left a plan fewer than `TIMED` timed)."""
+    them, updates another signature's steps shared, which left a plan fewer than `TIMED` timed, the
+    floor of a challenger not compiled, which the plan's median read no slower than, or that challenger's
+    compile, which found no plan to contest), with the plan's median and that floor (`floored`)."""
 
     taken: Literal["plan", "challenger"]
     seconds: tuple[float, float] | None = None
-    by: Literal["a save", "the run's end", "shared updates"] | None = None
+    by: By | None = None
+    floored: tuple[float, float] | None = None
 
     def record(self) -> dict[str, JSON]:
         """The plan record's `contest`."""
         return {"taken": self.taken, **({} if self.seconds is None else {"seconds": list(self.seconds)}),
-                **({} if self.by is None else {"settled": self.by})}
+                **({} if self.by is None else {"settled": self.by}),
+                **({} if self.floored is None else {"floored": list(self.floored)})}
 
 
-Settle = Callable[[Contestant, Contestant, Settled, bool], None]
+class Deferred(NamedTuple):
+    """A challenger a contest holds uncompiled (`repricing.Finer`): the fewest seconds its update takes
+    (`floor`), and its compile over the state and batch of the update its plan's runs read slower than that
+    (`compile`): its contestant, None where it finds no plan to contest."""
+
+    floor: float
+    compile: Callable[[TrainState, Batch], Contestant | None]
+
+
+Settle = Callable[[Contestant, Contestant | None, Settled, bool], None]
 """What a contest hands the plan it takes (`Contest.take`), the plan it lets go, how it settled, and
 whether the state the run holds is its step's: the plan the trainer publishes as its last."""
 
@@ -98,11 +121,20 @@ class Contest:
     holding the count of the plan its next call runs, which the run reads before the call
     (`StepCompiler.drawn`): settling holds the one taken there at its own count and code, publishes what it
     launches, and lets the other go. A save settles it first (`settle_for_save`), on the run's plan unless
-    the contest has ended; a state the plan let go stepped last is laid out for the one taken (`lay`)."""
+    the contest has ended; a state the plan let go stepped last is laid out for the one taken (`lay`). A
+    challenger it holds uncompiled (`deferred`: the finer split a start on attached GPUs compiled none of,
+    `repricing.outpaced`) waits on the run's plan's updates alone (`ALONE`): it compiles where their median
+    is past its floor, then contests as any challenger does, else the plan is taken (row 21183)."""
 
-    def __init__(self, contestants: tuple[Contestant, Contestant], settle: Settle, lay: Lay) -> None:
+    def __init__(self, contestants: tuple[Contestant, ...], settle: Settle, lay: Lay,
+                 deferred: Deferred | None = None) -> None:
         self.contestants: tuple[Contestant, ...] = contestants
-        self.settle, self.lay = settle, lay
+        self.settle, self.lay, self.deferred = settle, lay, deferred
+        self.order = ORDER if deferred is None else ALONE
+        """Which plan each update it begins runs (`ORDER`; `ALONE` while its challenger is deferred)."""
+        self.deciding = False
+        """Whether its plan's updates alone have all run, its challenger compiled or let go at its next
+        call at a boundary (`decided`)."""
         self.taken: tuple[int, Contestant] | None = None
         """Which of the two it took (0 the run's plan, 1 its challenger) and that plan, once it has."""
         self.at = 0
@@ -129,7 +161,7 @@ class Contest:
         else the one whose update is next."""
         if self.taken is not None:
             return self.taken[0]
-        return ORDER[self.at] if self.joining is None else self.joining
+        return self.order[self.at] if self.joining is None else self.joining
 
     @property
     def running(self) -> Contestant:
@@ -167,9 +199,8 @@ class Contest:
         if not opened or self.begun or self.joining is not None:
             self.whole = self.whole and not opened
             return True
-        windows = [each.window for each in self.contestants]
-        self.joining = ORDER[self.at] if windows[ORDER[self.at]] == size else (
-            windows.index(size) if size in windows else None)
+        windows, turn = [each.window for each in self.contestants], self.order[self.at]
+        self.joining = turn if windows[turn] == size else (windows.index(size) if size in windows else None)
         self._entered(sum(each.code for each in self.contestants))
         return self.joining is not None
 
@@ -179,6 +210,10 @@ class Contest:
             stepped = taken.step(state, batch, sampled)
             self.ran = (which, stepped[0].window_size)
             return stepped
+        if self.deciding and self.joining is None and not self.begun:
+            self.decided(state, batch)
+            if self.taken is not None:
+                return self(state, batch, sampled)
         joined, running = self.joining is not None, self.turn
         if not joined and not self.begun:
             self.begun, self.whole, self.update = True, True, 0.0
@@ -204,11 +239,14 @@ class Contest:
         own) and past its first warm, the contest on to the next, and once every update has run, the faster
         taken where each plan ran `TIMED` timed, else the run's plan; `active` where the state the run holds
         is its own step's."""
-        if timed and self.at >= 2:  # Past each plan's warming update.
-            self.seconds[ORDER[self.at]].append(self.update)
+        turn = self.order[self.at]
+        if timed and turn in self.order[:self.at]:  # Past its plan's warming update.
+            self.seconds[turn].append(self.update)
         self.at, self.update = self.at + 1, 0.0
-        if self.at < len(ORDER):
+        if self.at < len(self.order):
             self._entered(sum(each.code for each in self.contestants))
+        elif self.deferred is not None:
+            self.deciding = True
         elif any(len(each) < TIMED for each in self.seconds):
             self.take(0, Settled("plan", by="shared updates"), active=active)
         else:
@@ -216,12 +254,36 @@ class Contest:
             which = int(theirs < ours)
             self.take(which, Settled(("plan", "challenger")[which], seconds=(ours, theirs)), active=active)
 
+    def decided(self, state: TrainState, batch: Batch) -> None:
+        """Its deferred challenger (`Deferred`), its plan's updates alone run, at a boundary, over `state` and
+        `batch`: compiled where its plan's median, the pool's most, is past the challenger's floor and every
+        update of it was timed whole, and contested from here (`ORDER`, the plan timed again beside it), else
+        let go, the plan taken (row 21183: a start on attached GPUs compiled the finer split first however
+        fast its remat updated)."""
+        deferred, self.deferred, self.deciding = self.deferred, None, False
+        assert deferred is not None, "a contest decides a challenger it holds deferred"
+        if len(self.seconds[0]) < TIMED:
+            self.take(0, Settled("plan", by="shared updates"), active=True)
+            return
+        median = max(from_every_process(statistics.median(self.seconds[0])))
+        floored = (median, deferred.floor)
+        challenger = None if median <= deferred.floor else deferred.compile(state, batch)
+        if challenger is None:
+            by = "its floor" if median <= deferred.floor else "its challenger's compile"
+            self.take(0, Settled("plan", by=by, floored=floored), active=True)
+            return
+        self.contestants, self.order = (self.contestants[0], challenger), ORDER
+        self.at, self.seconds = 0, ([], [])
+        self._entered(sum(each.code for each in self.contestants))
+
     def take(self, which: int, settled: Settled, *, active: bool) -> None:
         """Take `contestants[which]` from here on: held at the run's steps entry at its own count and code,
-        what it launches the run's (`FitRun.launched`), `settle` handed it, the one it lets go, how it
-        `settled` and whether it is `active`, the state the run holds its step's."""
-        taken, gone = self.contestants[which], self.contestants[1 - which]
-        self.taken, self.contestants, self.joining = (which, taken), (taken,), None
+        what it launches the run's (`FitRun.launched`), `settle` handed it, the one it lets go (none where its
+        challenger was never compiled, `Deferred`), how it `settled` and whether it is `active`, the state the
+        run holds its step's."""
+        taken = self.contestants[which]
+        gone = self.contestants[1 - which] if len(self.contestants) > 1 else None
+        self.taken, self.contestants, self.joining, self.deferred = (which, taken), (taken,), None, None
         self._entered(taken.code)
         if (owner := self.owner()) is not None:
             run, signature = owner
@@ -300,9 +362,10 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
     steps own. The plan a contest takes is the one a checkpoint states (`StepCompiler.keep_plan`), and the
     trainer's where its step made the state the run holds, its record the contest's."""
     planned = compiled.planned
-    if planned is None or (challenger := planned.challenger) is None:
+    if planned is None or (planned.challenger is None and planned.finer is None):
         return trainer._took(compiled)
-    plain = dataclasses.replace(compiled, planned=dataclasses.replace(planned, challenger=None))
+    challenger, finer = planned.challenger, planned.finer
+    plain = dataclasses.replace(compiled, planned=dataclasses.replace(planned, challenger=None, finer=None))
     stepping, mesh, compiler = trainer._stepping(), trainer.device_mesh, trainer._compiler
     accumulation = stepping.settings.accumulation
 
@@ -313,24 +376,17 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
     # A run's steps are its batches, `accumulation` of them an update.
     if (run is None or run.checkpointed or trainer.phase_passes.sampled is not None
             or not window(None if run.steps is None else (run.steps - run.current) // accumulation)):
-        let_go(challenger, planned)
+        if challenger is not None:
+            let_go(challenger, planned)
         return trainer._took(plain)
-    runner = compiler.runner(stepping, challenger, mesh)
-    theirs = dataclasses.replace(
-        plain, split=challenger.split, executable=challenger.executable, planned=challenger, step=runner,
-        plan={**record(plain.plan, "the step's plan"), **challenger.record(),
-              "kernels": challenger.candidate.kernels.record()},
-        memory=memory_record(challenger.executable, local_devices(mesh), challenger.candidate.held,
-                             fits=True),
-        counted=CountedFlops(counting(challenger.executable), challenger.split),
-        validation=stepping.validation(challenger.candidate.prepared))
     # Its plan's key and policy as its step was compiled, in its batch's phase: a save settling it may fall
     # in another phase, whose program keys another plan (`StepCompiler.keep_plan`).
     held, key = compiler.plan_of(batch), compiler.plan_key(batch)
     policy = () if held is None or held.policy is None else held.policy
 
-    def settle(taken: Contestant, gone: Contestant, settled: Settled, active: bool) -> None:
-        let_go(gone.planned, taken.planned)
+    def settle(taken: Contestant, gone: Contestant | None, settled: Settled, active: bool) -> None:
+        if gone is not None:
+            let_go(gone.planned, taken.planned)
         if active:
             trainer._took(dataclasses.replace(taken.compiled, plan={
                 **record(taken.compiled.plan, "the step's plan"), "contest": settled.record()}))
@@ -340,7 +396,49 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
         code = max(from_every_process(code_bytes(*(exe for _, exe in plan.inventory()))))
         return Contestant(each, step, code, plan.split * accumulation, launched_step(plan, plan.executable))
 
+    def compiled_finer(state: TrainState, ran: Batch) -> Contestant | None:
+        """The finer split its start compiled none of (`finer`), compiled now at its place over the run's
+        state at an update's end (`challenged`), none where that finds no plan to contest beside the run's."""
+        assert finer is not None, "a deferred challenger is the finer split's"
+        found = challenged(trainer, run, state, ran, finer)
+        if found.planned is None or found.step is None or not alike(planned, found.planned,
+                                                                    relaid=trainer.diloco is None):
+            if found.planned is not None:
+                let_go(found.planned, planned)
+            return None
+        return entered(found, found.step, found.planned)
+
     assert plain.step is not None, "a fit's plan is compiled to a step"
-    contestants = (entered(trainer._took(plain), plain.step, planned),
-                   entered(theirs, runner, challenger))
-    return dataclasses.replace(plain, step=Contest(contestants, settle, laid_out))
+    ours = entered(trainer._took(plain), plain.step, planned)
+    if challenger is None:
+        assert finer is not None, "a plan contested holds a challenger or the finer split it deferred"
+        deferred = Deferred(finer.floor, compiled_finer)
+        return dataclasses.replace(plain, step=Contest((ours,), settle, laid_out, deferred))
+    runner = compiler.runner(stepping, challenger, mesh)
+    theirs = dataclasses.replace(
+        plain, split=challenger.split, executable=challenger.executable, planned=challenger, step=runner,
+        plan={**record(plain.plan, "the step's plan"), **challenger.record(),
+              "kernels": challenger.candidate.kernels.record()},
+        memory=memory_record(challenger.executable, local_devices(mesh), challenger.candidate.held,
+                             fits=True),
+        counted=CountedFlops(counting(challenger.executable), challenger.split),
+        validation=stepping.validation(challenger.candidate.prepared))
+    return dataclasses.replace(plain, step=Contest((ours, entered(theirs, runner, challenger)), settle,
+                                                   laid_out))
+
+
+def challenged[L, E](trainer: Trainer[L, E], run: FitRun, state: TrainState, batch: Batch, finer: Finer
+                     ) -> Compiled:
+    """The step over `batch` compiled at `finer`'s split and place over `state`, the run's at an update's
+    end, as a resumed run compiles its checkpoint's plan, which a search replays where it fits and prices
+    nothing else (`StepCompiler.resolved`, `FitSearch.searched`): its layout's plans kept as they stood
+    (`StepCompiler.plan_kept`), the plan this compile takes the run's only once a contest takes it (row
+    21183). Within the run's compile, as a step the run meets anew compiles (`Trainer._compiled_step`)."""
+    from dew.training.compiler import host_admitted
+    from dew.training.restoring import with_state_objective
+
+    compiler = trainer._compiler
+    with (run.held(), host_admitted(), compiler.plan_kept(batch, True), with_state_objective(trainer, state),
+          trainer.phase_passes.scoped(trainer, compiler)):
+        compiler.keep_plan(compiler.plan_key(batch), dict(finer.rung), finer.split, None)
+        return compiler.compile(trainer._stepping(), state, batch)

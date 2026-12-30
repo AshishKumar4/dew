@@ -606,7 +606,7 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     at four microbatches, not at two, where a remat fits at two: its plan takes the remat at two
     microbatches, whose update its compiled programs read as faster, each microbatch reading every expert's
     weights (row 16509), where the search, which reads memory alone, took four microbatches recomputing
-    nothing. The remat at two compiles first (`FitSearch.outpaced`); on one device, no weight gathered, the
+    nothing. The remat at two compiles first (`repricing.outpaced`); on one device, no weight gathered, the
     four's floor is its model's work alone (`repricing.Floor`), which bounds them under the remat's update,
     so they compile too and are repriced to the remat (row 21183: an uncompiled roofline, no bound, priced
     them slower and left them uncompiled). Its kernels XLA's, which the pricing reads as any program, to
@@ -642,7 +642,7 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_fast_fsdp_
     figure a resumed run read for the placement they span (`link_topology`), read as its mesh is placed,
     before its search compiles a step (`StepCompiler.calibrated`, row 21131). Its start, missing at two
     microbatches recomputing nothing, compiles the remat at two and prices its update at most against the
-    finer split's floor (`FitSearch.outpaced`, `repricing.Floor`): over a slow link the four calls' gathers
+    finer split's floor (`repricing.outpaced`, `repricing.Floor`): over a slow link the four calls' gathers
     at fewest are past the remat's update, and the plan takes the remat at two, the finer split never
     compiled; over a fast one nothing bounds the finer split above it, which compiles and fits, and its
     fit, whose gathers at four microbatches outweigh the remat's at two, is repriced to the remat

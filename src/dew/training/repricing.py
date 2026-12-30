@@ -17,11 +17,14 @@ import jax
 import numpy as np
 
 from dew._devices import is_gpu
+from dew.nn.kernels.generation import device_target
 from dew.telemetry.instrumentation import WeightGather, counting, gathered_weights, launching, traffic
 from dew.training.memory import pipelines
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
+
+    from dew._records import JSON
 
     from dew.nn.kernels.targets import GpuTarget
     from dew.training.ladder import Rung
@@ -63,7 +66,7 @@ def update_seconds(executable: jax.stages.Compiled, companions: Sequence[jax.sta
 class Floor(NamedTuple):
     """The fewest seconds an update of a step takes a device at any place and split, read off one compile
     of it (`floor`, row 21183): a bound, which a place is screened by before it compiles (`FitSearch.cheaper`)
-    and a finer split priced by before it does (`FitSearch.outpaced`). Each term is work no place of the step
+    and a finer split priced by before it does (`outpaced`). Each term is work no place of the step
     can do less of: its model's FLOPs an update (`flops`: `StepFlops.model`, none of a remat's recomputation
     nor of a loop counted at its bound) at the fastest of the arithmetics its products issue, which its
     split and its remat change none of (`_fastest`); and of each
@@ -81,6 +84,17 @@ class Floor(NamedTuple):
         gathers, one call's where its split gathers once an update (`folded`)."""
         calls = 1 if folded else split
         return max(self.flops, calls * self.read, calls * self.linked)
+
+
+class Finer(NamedTuple):
+    """The finer split a start on attached GPUs compiled none of (`outpaced`): its split, the place it is
+    asked at (the start's, `rung`, as a plan's record states it) and the fewest seconds an update at it takes
+    (`Floor.seconds`), which a run compiles it at only where its plan's updates read slower than
+    (`dew.training.contest`, row 21183)."""
+
+    split: int
+    rung: Mapping[str, JSON]
+    floor: float
 
 
 def floor(executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
@@ -201,7 +215,7 @@ def staged(executable: jax.stages.Compiled, companions: Sequence[jax.stages.Comp
 
 def reprices(mesh: Mesh, candidates: Sequence[int], pipelined: bool) -> bool:
     """Whether a search over `mesh` may price a fit against another place (`FitSearch.repriced`,
-    `FitSearch.outpaced`), known before any step compiles: on a GPU, with another split among `candidates`
+    `outpaced`), known before any step compiles: on a GPU, with another split among `candidates`
     to try, or another effort, its rungs at XLA's effort where its devices pipeline (`pipelined`,
     `memory.pipelines`)."""
     tries = len(candidates) > 1 or (pipelined and pipelines(mesh.size))
@@ -387,3 +401,39 @@ def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:
     if plan.split != challenger.split:
         return held and relaid
     return held and placed(plan.executable) == placed(challenger.executable)
+
+
+def outpaced(search: FitSearch, coarse: int, split: int, named: list[str]) -> int | None:
+    """`coarse`, the split the start missed at, where the step fits there at the heavier remat its miss
+    reads as fitting (`coarsened`'s first alone) and its update is below the floor of the start's own over
+    `split` microbatches, the walk's next (`Floor`, read off that compile: no place of the step updates in
+    less): priced before the finer compiles, as `FitSearch.repriced` would once it fit, one compile fewer
+    (row 20727: 98 s of a two-GPU start's 540). A compile-only search takes it where its estimate at most
+    is below that floor (row 21183: against the finer's uncompiled roofline, an estimate); a search on
+    attached GPUs, where only the run's updates time the two (`FitSearch.timed`), takes it where it fits,
+    the finer split held beside it uncompiled with its floor (`Finer`, `FitSearch.finer`), which the run
+    compiles only where the remat's updates read slower than that (`dew.training.contest`). None off a GPU,
+    where the remat misses, where no floor is read, or where the walk goes on to the finer split."""
+    device, start, finer = search.mesh.devices.flat[0], search.rung_now(), search.current()
+    if not is_gpu(device.platform):
+        return None
+    asking = next(coarsened(search, coarse, search.recomputing(start, start.narrow, start.ns_group),
+                            first=True), None)
+    if asking is None:
+        return None
+    place, at = asking
+    search.at(place)
+    if place not in search.asked:
+        search.asked.append(place)
+        named.append(search.rung())
+    if search.fits_here(at):
+        target = device_target(device)
+        bound = search.floored(target)
+        fewest = None if bound is None else bound.seconds(split, folded=False)
+        if fewest is not None and search.timed:
+            search.finer = Finer(split, finer, fewest)
+            return at
+        if fewest is not None and faster(search, at, Priced(target, split, fewest, bound)):
+            return at
+    search.at(start)
+    return None
