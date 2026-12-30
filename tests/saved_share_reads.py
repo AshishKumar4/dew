@@ -5,7 +5,9 @@ shuffled whole and filtered, a read cut per share whose share that main repeated
 `text`, whose rows' work that main read along `text` (`dew.data.balance.arriving_work`); two joined whose
 layouts were renamed apart, and a pack of two fields whose first's layout was renamed, each read along `text`
 by its size; layouts renamed over others', read by the names a main carried them under, as it took a pack's
-columns to be (`inventoried`) and as it read a field's layout by its name (`masked_apart`)."""
+columns to be (`inventoried`) and as it read a field's layout by its name (`masked_apart`); and a run's
+packed stream repeated before its batch, each pass of which a main read in its first's order
+(`run_packed`)."""
 
 import hashlib
 
@@ -13,9 +15,9 @@ import jax
 import numpy as np
 
 from dew.data import Memory, concat
-from dew.data.compile import compile
+from dew.data.compile import compile, fitted
 from dew.data.dataset import Loader, Loading
-from dew.data.pipeline import Pipeline, WorkBalance
+from dew.data.pipeline import ObjectiveData, Pipeline, WorkBalance
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
 
@@ -155,6 +157,20 @@ def masked_apart() -> Pipeline:
     return moved.batch(4, balance=WorkBalance(steps=2))
 
 
+def even(row) -> bool:
+    """Documents whose first token is even."""
+    return int(np.asarray(row["text"]).ravel()[0]) % 2 == 0
+
+
+def run_packed() -> Loader:
+    """Sixteen documents shuffled whole, those of an even first token kept, packed into windows of 8 tokens,
+    read as a run reads it (`fitted`): the pack ends each pass with what it holds, so the run's read repeats
+    its packed rows before the batch, each pass of which main 32634ba0f read in the first pass's order."""
+    rows = Pipeline(Memory([{"text": np.full(2 + index % 3, 10 + index, np.int32)} for index in range(16)]))
+    chain = rows.shuffle(seed=7).filter(even, reason="odd", identity="saved-even@1").pack(8).batch(1)
+    return fitted(chain.read("indexed").loading(READ), None, objective=ObjectiveData())[0]
+
+
 def whole(batch) -> str:
     """A digest of every leaf of a batch, each by its path, its type, its shape and its bytes."""
     digest = hashlib.sha256()
@@ -184,7 +200,8 @@ SAVED = {"cut_share": (cut_share, 3), "renamed_packs": (renamed_packs, 2),
          "overwritten_validity": (
              lambda: compile(overwritten_validity(), read="indexed", seed=0, loading=READ), 2),
          "inventoried": (lambda: compile(inventoried(), seed=0, loading=READ), 2),
-         "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2)}
+         "masked_apart": (lambda: compile(masked_apart(), read="indexed", seed=0, loading=READ), 2),
+         "run_packed": (run_packed, 5)}
 """Each read whose position a main saved, and the steps it read before."""
 
 NEXT = {

@@ -13,7 +13,7 @@ from dew._records import integer
 from dew.data.analysis import _identity, _volatile
 from dew.data.handoff import _Barren
 from dew.data.mixing import PASS, Streak, rewound, sliced
-from dew.data.ordering import Placed
+from dew.data.ordering import PassRows
 from dew.data.pipeline import (
     Artifact,
     Configured,
@@ -106,30 +106,15 @@ class IndexedStream(pygrain.IterDataset):
             self._rows = self._rows.slice(selection)
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        view = _Pass(self._rows)
+        view = PassRows(self._rows)
         return IndexedStreamIterator(view.to_iter_dataset(self._options).__iter__(), view)
-
-
-class _Pass[Row](Placed[Row]):
-    """`rows` as one pass reads them, its `number` the iterator's (`IndexedStreamIterator`): each place
-    `number` lengths of the rows on."""
-
-    def __init__(self, rows: pygrain.MapDataset[Row]):
-        super().__init__(rows)
-        self._rows, self.number = rows, 0
-
-    def __len__(self) -> int:
-        return len(self._rows)
-
-    def placed(self, index: int) -> int:
-        return self.number * len(self._rows) + index
 
 
 class IndexedStreamIterator(pygrain.DatasetIterator):
     """Grain's read of a pass of indexed rows (`IndexedStream`) and its pass, which a restore sets before
     Grain's position, Grain dropping every row it read ahead as it restores."""
 
-    def __init__(self, parent: pygrain.DatasetIterator, view: _Pass):
+    def __init__(self, parent: pygrain.DatasetIterator, view: PassRows):
         super().__init__(parent)
         self._rows, self._view = parent, view
 

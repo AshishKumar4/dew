@@ -133,6 +133,23 @@ class PassWindows(Placed[Batch]):
         return passes * size + start + permuted(offset, min(self._window, size - start) - 1, seed)
 
 
+class PassRows[Row](Placed[Row]):
+    """Indexed `rows` as their pass `number` reads them: each place `number` lengths of the rows on, a later
+    epoch's of every step that reads a place past their end so (a shuffle's draw, a random step's), as
+    Grain's repeat of them reads its later passes. A stream of them sets its pass as it is restored
+    (`dew.data.passes.IndexedStream`, `dew.data.elastic_order._InputOrder`)."""
+
+    def __init__(self, rows: grain.MapDataset[Row], number: int = 0):
+        super().__init__(rows)
+        self._rows, self.number = rows, number
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def placed(self, index: int) -> int:
+        return self.number * len(self._rows) + index
+
+
 class WindowOrder(abc.ABC):
     """How a windowed read (`Windowed`) gives each window of the records it holds (`sized`), named `name` to
     Grain's statistics: in the order `given` puts the window's records read whole, or, for an order that

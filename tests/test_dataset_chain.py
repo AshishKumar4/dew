@@ -13,7 +13,7 @@ from data_support import Questioned, WideDraw
 from resumed_support import positioned
 
 from dew.data import Dataset, Loading, Memory, concat, mix, text
-from dew.data.compile import compile
+from dew.data.compile import compile, fitted
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Configured, ObjectiveData, Pipeline, Rejected
 
@@ -525,6 +525,11 @@ def _halves(row) -> list[dict]:
     return [{"i": row["i"] * 10}, {"i": row["i"] * 10 + 1}]
 
 
+def _even(row) -> bool:
+    """Rows whose first value is even."""
+    return int(np.asarray(row["text"] if "text" in row else row["i"]).ravel()[0]) % 2 == 0
+
+
 def _held(batch) -> list[int]:
     """The documents a packed batch holds in order, each document's tokens one value of its own, or each
     row's index."""
@@ -534,36 +539,37 @@ def _held(batch) -> list[int]:
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_stream_repeated_before_its_batch_reads_each_pass_of_its_shuffle_as_its_own(read):
-    """A training read whose chain repeats nowhere, its whole shuffle followed by a step that streams, a pack
-    (which ends each pass with what it holds) or an expansion, repeats that stream before its batch: each
-    pass reads its own pass of the shuffled rows, each row once in an order of its own, as a repeat of
-    indexed rows draws them, and a read restored inside a later pass reads on alike (row 21235: each pass
-    replayed the first's order, Grain's repeat of a stream restoring the pass's start)."""
+def test_a_runs_stream_repeated_before_its_batch_reads_each_pass_of_its_shuffle_as_its_own(read):
+    """A run's read (`fitted`) of a chain that repeats nowhere, cut per share by a filter past its whole
+    shuffle, then a pack (which ends each pass with what it holds) or an expansion, repeats that stream
+    before its batch: each pass reads its own pass of the shuffled rows, each kept row once in an order of
+    its own, as a repeat of indexed rows draws them, and a read restored inside a later pass reads on alike
+    (row 21235: each pass replayed the first's order, Grain's repeat of a stream restoring the pass's
+    start)."""
     from saved_share_reads import whole
 
-    documents = Memory([{"text": np.full(2 + index % 6, 300 + index, np.int32)} for index in range(12)])
-    packed = documents.shuffle(seed=1).pack(16, fields=("text",)).batch(2)
-    halved = Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=1).flat_map(
-        _halves, identity="halves@1").batch(4)
-    for chain, size in ((packed, 12), (halved, 16)):
-        data = compile(chain, read=read, seed=0, loading=READ)
+    documents = Memory([{"text": np.full(2 + index % 3, 10 + index, np.int32)} for index in range(16)])
+    packed = documents.shuffle(seed=7).filter(_even, reason="odd", identity="even@1").pack(8).batch(1)
+    halved = Memory([{"i": np.int64(index)} for index in range(16)]).shuffle(seed=7).filter(
+        _even, reason="odd", identity="even@1").flat_map(_halves, identity="halves@1").batch(2)
+    for chain, size in ((packed, 8), (halved, 16)):
+        data, _ = fitted(chain.read(read).loading(READ), None, objective=ObjectiveData())
         with contextlib.closing(data.train(DataPartition())) as stream:
             batches = list(itertools.islice(stream, 5))
             state = stream.get_state()
-            batches += list(itertools.islice(stream, 7))
+            batches += list(itertools.islice(stream, 19))
         held = [item for batch in batches for item in _held(batch)]
         passes = [held[at:at + size] for at in range(0, 3 * size, size)]
         assert all(len(set(each)) == size == len(set(passes[0]) | set(each)) for each in passes)
         assert passes[0] != passes[1] != passes[2] != passes[0]
         with positioned(data.train, state=state) as reader:
-            resumed = [whole(batch) for batch in itertools.islice(reader, 7)]
+            resumed = [whole(batch) for batch in itertools.islice(reader, 19)]
         assert resumed == [whole(batch) for batch in batches[5:]]
 
 
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
-                                  "renamed_overwritten", "inventoried", "masked_apart"])
+                                  "renamed_overwritten", "inventoried", "masked_apart", "run_packed"])
 def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     """Reads restored exactly to positions an earlier main saved (`saved_share_reads`): a read cut per share,
     whose share that main repeated under its shuffle (`dew.data.plan.PASSES`), and the balanced join of a
@@ -575,9 +581,10 @@ def test_a_read_an_earlier_main_saved_reads_on_as_that_main_read_it(name):
     so naming no rule, as no column of `text` was left by that name (`unmarked_field`); segment ids renamed to
     a later packed field's, which 6d8bbaa51 read as that field's, taking a pack to hold its every field's
     (row 21373), and a mask renamed beside another's segment ids, which main 117412657 read by the name it
-    carried them under (`WorkBalance.PROJECTED`). Each reads on the batches that main read next, whole where
-    it recorded them (`WHOLE`), and a position it saves past the first reads on the rest alike, naming the
-    rule it was read by."""
+    carried them under (`WorkBalance.PROJECTED`); a run's packed stream repeated before its batch, each pass
+    of which main 32634ba0f read in its first's order (`dew.data.plan.STREAM_PASSES`, row 21235). Each reads
+    on the batches that main read next, whole where it recorded them (`WHOLE`), and a position it saves past
+    the first reads on the rest alike, naming the rule it was read by."""
     import saved_share_reads
 
     load, _ = saved_share_reads.SAVED[name]

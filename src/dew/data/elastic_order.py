@@ -15,6 +15,8 @@ import grain.python as pygrain
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows
+from dew.data.mixing import PASS
+from dew.data.ordering import PassRows
 from dew.data.storage import MIRRORS, carried_mirrors
 
 if TYPE_CHECKING:
@@ -67,8 +69,10 @@ class _InputOrder(pygrain.IterDataset):
     order whatever their count: groups of `size` consecutive inputs (`handoff._Grouped`), group k read by
     worker k mod W, which Grain's interleave of the workers hands on in turn, so group after group
     in order. Its position is the input its next group begins at, so a resume opens its workers
-    there (`rows[next:]`) on any count; `size` is the chain's batch, the same on every topology, so
-    a flat map over it (`_Ungrouped`) finds the group it was inside where it left it."""
+    there (`rows[next:]`) on any count, and the pass of the inputs it reads (`PASS`, `PassRows`), which a
+    repeat reading each pass as its own moves on (`dew.data.mixing.rewound`); `size` is the chain's batch,
+    the same on every topology, so a flat map over it (`_Ungrouped`) finds the group it was inside where it
+    left it."""
 
     def __init__(self, rows: pygrain.MapDataset, size: int,
                  read: Callable[[pygrain.MapDataset], pygrain.IterDataset], grouping: Grouping):
@@ -82,14 +86,15 @@ class _InputOrder(pygrain.IterDataset):
 class _InputOrderIterator(pygrain.DatasetIterator):
     def __init__(self, ordered: _InputOrder):
         super().__init__()
-        self._ordered, self._next, self._reads = ordered, 0, None
+        self._ordered, self._next, self._pass, self._reads = ordered, 0, 0, None
 
     def _opened(self) -> pygrain.DatasetIterator:
         if self._reads is None:
             ordered = self._ordered
             # Each group a dataset element of its own, so the workers' slices of them, every W-th,
             # interleave back into the inputs' order.
-            groups = _Gathered(ordered.rows, self._next, ordered.size, ordered.grouping())
+            passed = PassRows(ordered.rows, self._pass)
+            groups = _Gathered(passed, self._next, ordered.size, ordered.grouping())
             self._reads = iter(ordered.read(groups))
             self._reads.start_prefetch()
         return self._reads
@@ -101,11 +106,12 @@ class _InputOrderIterator(pygrain.DatasetIterator):
 
     def get_state(self) -> Mapping[str, object]:
         # Beside the next input, what its workers' mirrors did, which their positions carry (row 4339).
-        return {"next_input": self._next, MIRRORS: _workers_mirrors(self._reads)}
+        return {"next_input": self._next, PASS: self._pass, MIRRORS: _workers_mirrors(self._reads)}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         self.close()
         self._next = integer(state["next_input"], "elastic read's next input")
+        self._pass = integer(state.get(PASS, 0), "a pass of indexed rows")
 
     def close(self) -> None:
         if self._reads is not None:
