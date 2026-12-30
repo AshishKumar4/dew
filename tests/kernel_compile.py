@@ -148,8 +148,10 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
 def adapted_kernel_gradients(program: jax.stages.Compiled, *, rows: int, depth: int, width: int) -> list:
     """The launches of Rime's kernel a compiled `program` runs (its custom call reached: `runs`) at a loop's
     adapted reads (`pass_rules.READ_SITES`, the site JAX traced it at) that form their adapters' up
-    projection's kernel gradient `dB`: a result `[(1,) depth, width]` (or its transpose) of operands the
-    shard's own low-rank rows `[rows', depth]` and output cotangent `[rows', width]`, `rows'` within `rows`.
+    projection's kernel gradient `dB`: a result `[(1,) depth, width]` of operands the shard's own low-rank
+    rows `[rows', depth]` and output cotangent `[rows', width]`, `rows'` within `rows` (the down projection's
+    `dA`, of the same operands' shapes, is `[width, depth]`, and on Rime's dense GEMM whatever the grouped
+    products are named).
     What a compiled step runs, where its lowering's composites state only what it may: a portable product
     left at the site is XLA's, none of these."""
     import math
@@ -165,7 +167,7 @@ def adapted_kernel_gradients(program: jax.stages.Compiled, *, rows: int, depth: 
     return [inst for inst in found.values()
             if inst.target == "__rime$kernel" and inst.runs > 0
             and any(READ_SITES in traced.op_name for traced in inst.traced)
-            and any(shape[-2:] in ((depth, width), (width, depth)) for shape in inst.shapes)
+            and any(shape[-2:] == (depth, width) for shape in inst.shapes)
             and any(local(found[name], depth) for name in inst.operands)
             and any(local(found[name], width) for name in inst.operands)]
 
