@@ -1083,7 +1083,8 @@ class Trainer(Generic[Loss, Effects]):
         (`_planned_afresh`) and a later phase's off the loop (`dew.training.ahead.LaterPlans`): at the
         split the run was given, or the planner's for its own passes; a ramp's batches read whole (`staged`),
         the split given kept for a later fit."""
-        return dataclasses.replace(self._shape, split=1 if self._shape.ramp else self._given_split)
+        return dataclasses.replace(self._shape, split=1 if self._shape.ramp else self._given_split,
+                                   taken=None)
 
     def _update_known(self) -> None:
         """Refuse a state or a step of an update of tokens before a loader states the token batches it pools
@@ -1139,11 +1140,10 @@ class Trainer(Generic[Loss, Effects]):
         return planned
 
     def _took(self, compiled: Compiled) -> Compiled:
-        """Take what a compile found: its result the trainer's last (`plan`, `memory`, `executable`,
-        `step_flops`, `links`), the microbatches it decided the run's from here on, and the state its plan
-        holds between steps its validation where it planned one."""
+        """Take a compile's result as the trainer's last (`plan`, `memory`, `executable`, `step_flops`,
+        `links`; its split `RunShape.taken`), and its plan's validation of the state between steps."""
         self._compiled = compiled
-        self._shape = dataclasses.replace(self._shape, split=compiled.split, laid=None)
+        self._shape = dataclasses.replace(self._shape, taken=compiled.split, laid=None)
         if compiled.validation is not None:
             self.validation = compiled.validation
         return compiled
@@ -1462,7 +1462,7 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
-        run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.split or 1)
+        run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.decided or 1)
         run.rolls_back = self._rolls_back
         if self.checkpoints is not None and initial is not None:
             run.window_handed(state, interval, self.rollout, handed_start(
@@ -1923,7 +1923,7 @@ class Trainer(Generic[Loss, Effects]):
     def _fitting(self, state: TrainState, batch: Batch) -> Validation:
         """The report of the whole state (`_whole_validated`) in the first split its devices hold."""
         refusals = []
-        for split in splits(self._shape.cut, batch, self.device_mesh, self.microbatches, self._shape.split):
+        for split in splits(self._shape.cut, batch, self.device_mesh, self.microbatches, self._shape.decided):
             try:
                 return self._whole_validated(state, batch, split)
             except LayoutRefused as refused:
@@ -2429,12 +2429,13 @@ class Trainer(Generic[Loss, Effects]):
     def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]],
                       state: TrainState, batch: Batch, run: FitRun, interval: Interval,
                       reported: int | None = None) -> tuple[CompiledStep, CountedFlops | None, TrainState]:
-        """Return this signature's step and FLOPs and the state to step. Settle evaluation work
-        before a new signature can change the model or its plan. AutoPGLE may replace the original
-        state with its trial copy, including after a ramp changes the window."""
+        """Return this signature's step (at an open update's split, `FitRun.keyed`) and FLOPs and the state
+        to step. Settle evaluation work before a new signature can change the model or its plan. AutoPGLE
+        may replace the original state with its trial copy, including after a ramp changes the window."""
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
-        if signature not in compiled:
+        key, opened = run.keyed(signature, state, self.accumulation, lambda: self._compiler.plan_of(batch))
+        if key not in compiled:
             run.wait_for_evaluation(interval)
         later = (None if signature in compiled or self._later is None  # its phase's plan off the loop
                  else self._later.waited(self.phase_passes.phase, signature))
@@ -2452,7 +2453,7 @@ class Trainer(Generic[Loss, Effects]):
             self._compiler.settle_with(later)
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
-        if signature not in compiled:
+        if key not in compiled:
             if self.rollout is None or self.phase_passes.device:
                 # Each step the run has not compiled checks its batch against what the objective declares, a
                 # later ramp's, schedule's or cooldown's as the first; rollouts with device steps check
@@ -2463,26 +2464,25 @@ class Trainer(Generic[Loss, Effects]):
             # peers' never meet. Its batch was admitted on the host as its prefetch read it (`_prefetched`).
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
-            with region("compile"), run.held(), _compiler.host_admitted():
-                step = self._compiled_step(state, batch, trials, run.passes_words, run)
-            planned = None if self._compiled is None else self._compiled.planned
-            counted = None if self._compiled is None else self._compiled.counted
-            run.hold_step(signature, (step, counted), self.executable, planned,
-                          self.phase_passes.program)
+            with (region("compile"), run.held(), _compiler.host_admitted(),
+                  self._compiler.plan_kept(batch, key != signature)):
+                step = self._compiled_step(state, batch, trials, run.passes_words, None if opened else run)
+            planned, counted = (made.planned, made.counted) if (made := self._compiled) else (None, None)
+            run.hold_step(key, (step, counted), self.executable, planned, self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
             links = {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
-            run.signatures[signature] = signature_digest(signature)
+            run.signatures[key] = signature_digest(key)
             self._report(StepCompiled(seconds, recompute_record(self.objective), links, self.memory,
-                                      self.plan, run.signatures[signature]),
+                                      self.plan, run.signatures[key]),
                          int(trials.state.step) if reported is None else reported)
             self._unproven = True
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
         # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
         run.placed_ahead()
         # The step compiled for this batch's signature, which a profile window that stops after it names.
-        run.signature = run.signatures.get(signature)
-        return (*self._compiler.drawn(compiled[signature], interval, run.current), trials.state)
+        run.signature = run.signatures.get(key)
+        return (*self._compiler.drawn(compiled[key], interval, run.current), trials.state)
 
     def _report(self, value: Record, step: int, after: Callable[[], None] | None = None) -> None:
         """Hand one record to the tracker on rank zero, then agree with the pool.

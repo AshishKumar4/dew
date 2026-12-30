@@ -2147,7 +2147,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     with t_base._compiler.recording_pretrace():
         t_base.compile(t_base.place()[0], BATCH)
     base_info = t_base._compiler._last_pretrace
-    assert base_info is not None and t_base.executable is not None and t_base._shape.split is not None
+    assert base_info is not None and t_base.executable is not None and t_base._shape.decided is not None
     mesh = t_base.device_mesh
     devs = list(mesh.devices.flat)
     target = gpu_target()
@@ -2156,7 +2156,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
         base_info.digest, target=target, devices=devs, mesh_shape=mesh.shape, links=links,
         gathered=base_info.gathered, inspection=base_info.inspection,
         sampled_passes=base_info.sampled_passes, staging_sites=base_info.staging_sites,
-        split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
+        split=t_base._shape.decided, rung=base_info.rung, examples=base_info.examples,
     )
     ahead1 = AheadOfTime(
         target.generation, len(devs), dict(mesh.shape), "a" * 64,

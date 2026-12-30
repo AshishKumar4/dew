@@ -126,11 +126,13 @@ class RunShape:
     reads hold, each phase's (`rows`, `Loader.batches`), whether a rollout makes each step's batch of the one
     read (`made`), the batches it prefetches (`prefetch`), the examples clock
     it runs on (`examples`, `clocked`), the stages of its batch ramp and the steps each begins at (`ramp`,
-    `stage_starts`), the microbatches a step's batch is read in once decided (`split`: a split the run
-    states, a state's window inside an update, or a plan taken), those a resumed or handed state's closed
-    window was laid out at (`laid`, `dew.training._windows.resumed_stepping`), which bind no plan, and the
-    updates its optimizer was built for (`updates`). A fit holds one, each part replaced as the run decides
-    it; the device steps its batches run are their phases' (`PhasePasses.devices`)."""
+    `stage_starts`), the microbatches a step's batch is read in once decided (`split`: a split the run or its
+    ramp states, or a state's window inside an update), those its last plan took (`taken`,
+    `Trainer._took`), which bind no other layout's plan (row 21277: a resume of two layouts' plans compiled
+    the second at the first's split), those a resumed or handed state's closed window was laid out at
+    (`laid`, `dew.training._windows.resumed_stepping`), which bind no plan, and the updates its optimizer
+    was built for (`updates`). A fit holds one, each part replaced as the run decides it; the device steps
+    its batches run are their phases' (`PhasePasses.devices`)."""
 
     rows: tuple[int, ...] | None = None
     prefetch: int = PREFETCH_DEPTH
@@ -138,15 +140,21 @@ class RunShape:
     ramp: tuple[Stage, ...] = ()
     stage_starts: frozenset[int] = frozenset()
     split: int | None = None
+    taken: int | None = None
     laid: int | None = None
     updates: int | None = None
     made: bool = False
 
     @property
+    def decided(self) -> int | None:
+        """The microbatches the run reads a step's batch in as decided: its split, else its last plan's."""
+        return self.split if self.split is not None else self.taken
+
+    @property
     def windowed(self) -> int | None:
-        """The microbatches of the window the run's state holds before its first plan is taken: its split,
-        else the one its window was laid out at (`laid`)."""
-        return self.split if self.split is not None else self.laid
+        """The microbatches of the window the run's state holds: as decided (`decided`), else, before its
+        first plan is taken, the one its window was laid out at (`laid`)."""
+        return self.decided if self.decided is not None else self.laid
 
     @property
     def cut(self) -> tuple[int, ...] | None:

@@ -666,6 +666,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     remat: Remat = "auto"
     """What the step may recompute (`FitPolicy.remat`): "auto" its whole ladder, "selective" short of each
     module's whole recomputation, "none" and "full" its start's remat alone, its head's rungs above it."""
+    relaid: bool = True
+    """Whether the run's state window is laid out again for a step of another split at an update's end (none
+    of DiLoCo's groups, whose split their first step binds): a challenger of another split hands the state on
+    alike only where it is (`repricing.alike`)."""
     probes: list[Probe] = dataclasses.field(default_factory=list)
     refusals: list[Exception] = dataclasses.field(default_factory=list)
     lowered: dict[tuple[int, str], Candidate] = dataclasses.field(default_factory=dict)
@@ -702,8 +706,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                              Companion | None, Companion | None,
                              Companion | None]] = dataclasses.field(default_factory=dict)
     challenger: Planned | None = None
-    """The first place a reprice on attached GPUs fit at whose screen kept it (`repricing.attempted`): its
-    plan, which only its updates against the fit's tell apart (`dew.training.contest`, row 21134)."""
+    """The first place a reprice on attached GPUs fit at whose screen kept it and that hands the state on as
+    the fit does (`repricing.attempted`): its plan, which only its updates against the fit's tell apart
+    (`dew.training.contest`, row 21134)."""
     sampled: Companion | None = None
     commit: Companion | None = None
     prepare: Companion | None = None
@@ -2459,12 +2464,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def timed(self) -> bool:
         """Whether its devices run steps to time (`dew.training.contest`), none a compile-only GPU's."""
         return not deviceless(self.mesh.devices.flat[0])
-
-    def challenged(self, split: int) -> None:
-        """Hold the plan at `split` on the rung the search stands at (`found`) as its `challenger`, where none
-        is held yet."""
-        if self.challenger is None:
-            self.challenger = self.found(split)
 
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""

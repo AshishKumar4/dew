@@ -63,11 +63,12 @@ class Contestant(NamedTuple):
 
 class Settled(NamedTuple):
     """How a contest settled (its plan record's `contest`): the plan it `taken`, and each plan's median
-    seconds where every update ran (`seconds`), else what settled it before (`by`: a save, the run's end)."""
+    seconds where every update ran (`seconds`), else what settled it (`by`: a save or the run's end before
+    them, or updates another signature's steps shared, which left a plan fewer than `TIMED` timed)."""
 
     taken: Literal["plan", "challenger"]
     seconds: tuple[float, float] | None = None
-    by: Literal["a save", "the run's end"] | None = None
+    by: Literal["a save", "the run's end", "shared updates"] | None = None
 
     def record(self) -> dict[str, JSON]:
         """The plan record's `contest`."""
@@ -85,15 +86,19 @@ Lay = Callable[["TrainState", int], "tuple[TrainState, Accumulation | None]"]
 
 class Contest:
     """The step held for a signature while the run's plan and its challenger (`contestants`) contest it:
-    each update run by one of them (`ORDER`), its calls waited on and timed but the first update of each,
-    the contest moving on at the call that ends it (`update_open`), before the run counts, saves or logs
-    past it. Once all have run, the one of the fewer seconds at its median, the pool's most, is taken
-    (`taken`: the run's plan from there on, `settle`) and runs every call after. Held in the run's steps
-    (`held`), it is the signature's one entry, charged both plans' code and holding the count of the plan
-    whose update is next, which the run reads before the call (`StepCompiler.drawn`): settling holds the
-    one taken there at its own count and code, publishes what it launches, and lets the other go. A save
-    settles it first (`settle_for_save`), on the run's plan unless the contest has ended; a state the plan
-    let go stepped last is laid out for the one taken (`lay`)."""
+    each update it begins at a boundary run by one of them (`ORDER`), its calls waited on and timed but
+    the first update of each, the contest moving on at the call that ends it (`update_open`), before the
+    run counts, saves or logs past it. Only an update every call of which was its own is timed: one another
+    signature's step shared (an update spans several batches, each of its own layout's step) moves it on
+    untimed, and one another step opened it joins at the plan of that update's window (`met`), no update
+    of its own (row 21280: a challenger's window met a step of another split inside an update). Once all
+    have run, the one of the fewer seconds at its median, the pool's most, is taken (`taken`: the run's plan
+    from there on, `settle`) and runs every call after; the run's plan where either ran fewer than `TIMED`
+    whole. Held in the run's steps (`held`), it is the signature's one entry, charged both plans' code and
+    holding the count of the plan its next call runs, which the run reads before the call
+    (`StepCompiler.drawn`): settling holds the one taken there at its own count and code, publishes what it
+    launches, and lets the other go. A save settles it first (`settle_for_save`), on the run's plan unless
+    the contest has ended; a state the plan let go stepped last is laid out for the one taken (`lay`)."""
 
     def __init__(self, contestants: tuple[Contestant, Contestant], settle: Settle, lay: Lay) -> None:
         self.contestants: tuple[Contestant, ...] = contestants
@@ -103,7 +108,13 @@ class Contest:
         self.at = 0
         self.seconds: tuple[list[float], list[float]] = ([], [])
         self.update = 0.0
-        """The seconds the update under way has run so far."""
+        """The seconds the update it began has run so far."""
+        self.begun = self.whole = False
+        """Whether an update it began at a boundary is under way (`ORDER[at]`'s), and whether every call of
+        it so far was its own: only such an update is timed."""
+        self.joining: int | None = None
+        """The plan its calls run inside an update another step opened (`met`), the one of that update's
+        window, till the update ends."""
         self.entry: tuple[weakref.ref[FitRun], Hashable] | None = None
         """Its run, held weakly (the run's steps hold the contest), and the signature it steps."""
         self.ran: tuple[int, jax.Array] | None = None
@@ -113,13 +124,54 @@ class Contest:
         which holds nothing of one it let go."""
 
     @property
+    def turn(self) -> int:
+        """Which plan its next call runs, as `taken` names it: the one taken, else the one joining an update,
+        else the one whose update is next."""
+        if self.taken is not None:
+            return self.taken[0]
+        return ORDER[self.at] if self.joining is None else self.joining
+
+    @property
+    def running(self) -> Contestant:
+        """The plan its next call runs (`turn`)."""
+        return self.contestants[self.turn] if self.taken is None else self.taken[1]
+
+    @property
     def counted(self) -> CountedFlops | None:
-        """The count of the plan the next call runs: the one taken, else the one whose update is next."""
-        return (self.contestants[ORDER[self.at]] if self.taken is None else self.taken[1]).compiled.counted
+        """The count of the plan its next call runs (`running`)."""
+        return self.running.compiled.counted
 
     def held(self, run: FitRun, signature: Hashable) -> None:
-        """Its entry in `run`'s steps (`FitRun.hold_step`), which settling holds the one taken at."""
+        """Its entry in `run`'s steps (`FitRun.hold_step`), which settling holds the one taken at, and what
+        the run's plan launches the run's there, made once (`Contestant.launched`; row 21279: the run's
+        steps made it again, each role's callbacks twice), which settling replaces (`take`)."""
         self.entry = (weakref.ref(run), signature)
+        run.launched[signature] = self.contestants[0].launched
+
+    def met(self, size: int, opened: bool) -> bool:
+        """Whether it runs a state another step laid out last (`dew.training._fit.FitRun.keyed`), its window
+        of `size` microbatches, inside an update where `opened`: at a boundary, the update whose turn is
+        next begun at its call; inside the update it began or joined, which that step shared, untimed; inside
+        one another step opened, at the plan of that update's window (`joining`), till it ends, none of its
+        own. An update it began that another step ended moves it on, untimed. False where neither plan's
+        window is the open update's, nor one it took: a step at that update's split runs the state."""
+        within = opened and size == self.running.window
+        if self.taken is None and self.begun and not within:
+            self.begun = False
+            self._ended(timed=False, active=True)
+        if self.taken is not None:
+            return not opened or size == self.taken[1].window
+        if self.joining is not None and not within:  # The update it joined ended at another step's call.
+            self.joining = None
+            self._entered(sum(each.code for each in self.contestants))
+        if not opened or self.begun or self.joining is not None:
+            self.whole = self.whole and not opened
+            return True
+        windows = [each.window for each in self.contestants]
+        self.joining = ORDER[self.at] if windows[ORDER[self.at]] == size else (
+            windows.index(size) if size in windows else None)
+        self._entered(sum(each.code for each in self.contestants))
+        return self.joining is not None
 
     def __call__(self, state: TrainState, batch: Batch, /, sampled: bool = False) -> tuple:
         if self.taken is not None:
@@ -127,38 +179,49 @@ class Contest:
             stepped = taken.step(state, batch, sampled)
             self.ran = (which, stepped[0].window_size)
             return stepped
-        running = ORDER[self.at]
+        joined, running = self.joining is not None, self.turn
+        if not joined and not self.begun:
+            self.begun, self.whole, self.update = True, True, 0.0
         began = time.perf_counter()
         stepped = jax.block_until_ready(self.contestants[running].step(state, batch, sampled))
-        self.update += time.perf_counter() - began
+        self.update += 0.0 if joined else time.perf_counter() - began
         self.ran = (running, stepped[0].window_size)
         # The update this call ends, none open past it: the contest moves on, or settles, at its boundary,
         # the state it hands on laid out for the plan taken where the one let go ran it.
         if not update_open(stepped[0], "a contest's update boundary"):
-            self._ended()
+            if joined:
+                self.joining = None
+                self._entered(sum(each.code for each in self.contestants))
+            else:
+                self.begun = False
+                self._ended(timed=self.whole, active=True)
             if self.taken is not None and self.taken[0] != running:
                 stepped = (self.laid_for_taken(stepped[0]), *stepped[1:])
         return stepped
 
-    def _ended(self) -> None:
-        """At the boundary of the update just run: that update timed for its plan (its first warm), the
-        contest on to the next, and once every update has run, the faster taken."""
-        if self.at >= 2:  # Past each plan's warming update.
+    def _ended(self, *, timed: bool, active: bool) -> None:
+        """At the end of the update it began: that update timed for its plan where `timed` (every call its
+        own) and past its first warm, the contest on to the next, and once every update has run, the faster
+        taken where each plan ran `TIMED` timed, else the run's plan; `active` where the state the run holds
+        is its own step's."""
+        if timed and self.at >= 2:  # Past each plan's warming update.
             self.seconds[ORDER[self.at]].append(self.update)
         self.at, self.update = self.at + 1, 0.0
-        if self.at == len(ORDER):
+        if self.at < len(ORDER):
+            self._entered(sum(each.code for each in self.contestants))
+        elif any(len(each) < TIMED for each in self.seconds):
+            self.take(0, Settled("plan", by="shared updates"), active=active)
+        else:
             ours, theirs = (max(from_every_process(statistics.median(each))) for each in self.seconds)
             which = int(theirs < ours)
-            self.take(which, Settled(("plan", "challenger")[which], seconds=(ours, theirs)), active=True)
-        else:
-            self._entered(sum(each.code for each in self.contestants))
+            self.take(which, Settled(("plan", "challenger")[which], seconds=(ours, theirs)), active=active)
 
     def take(self, which: int, settled: Settled, *, active: bool) -> None:
         """Take `contestants[which]` from here on: held at the run's steps entry at its own count and code,
         what it launches the run's (`FitRun.launched`), `settle` handed it, the one it lets go, how it
         `settled` and whether it is `active`, the state the run holds its step's."""
         taken, gone = self.contestants[which], self.contestants[1 - which]
-        self.taken, self.contestants = (which, taken), (taken,)
+        self.taken, self.contestants, self.joining = (which, taken), (taken,), None
         self._entered(taken.code)
         if (owner := self.owner()) is not None:
             run, signature = owner
@@ -225,37 +288,16 @@ def window(remaining: int | None) -> bool:
     return remaining is None or remaining >= len(ORDER)
 
 
-def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:
-    """Whether two plans of a step hand the run's state on alike, so an update of one follows an update of
-    the other with the state as it is, its window laid out for the next one's split (`laid_out`):
-    the same companions, the state each prepare takes and each commit makes placed alike, and the step's
-    arguments placed alike too at one split, the window's microbatches the one thing a split shapes; at one
-    split alone where the state's window is never laid out again (`relaid` False: DiLoCo's groups, whose
-    split their first step binds, `_windows.resumed_stepping`)."""
-    pairs = ((plan.prepare, challenger.prepare), (plan.commit, challenger.commit),
-             (plan.sampled, challenger.sampled))
-    if any((ours is None) != (theirs is None) for ours, theirs in pairs):
-        return False
-
-    def placed(executable: jax.stages.Compiled) -> tuple[list, list]:
-        return jax.tree.leaves(executable.input_shardings), jax.tree.leaves(executable.output_shardings)
-
-    held = all(placed(ours.executable) == placed(theirs.executable)
-               for ours, theirs in pairs if ours is not None and theirs is not None)
-    if plan.split != challenger.split:
-        return held and relaid
-    return held and placed(plan.executable) == placed(challenger.executable)
-
-
 def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | None, batch: Batch) -> Compiled:
     """`compiled`, a step for `batch`, its plan the trainer's (`Trainer._took`: its split, memory, FLOPs,
     validation and plan record), held as a contest (`Contest`) of its plan and the plan's challenger
-    (`Planned.challenger`): only in a fit's `run` that resumed no checkpoint (whose plan it replays,
-    `FitRun.checkpointed`), whose stated steps hold a whole contest (`window`) and which draws no pass count
-    a microbatch (whose drawing step is its own), where the two hand the state on alike (`alike`). Else as
-    it is, the challenger let go: its executables let go of where the compiler holds them
-    (`CodeBounded.let_go`). The trainer holds the plan's step, never the contest, which the run's steps
-    own. The plan a contest takes is the one a checkpoint states (`StepCompiler.keep_plan`), and the
+    (`Planned.challenger`): only in a fit's `run` (none for a step at the split of an update another step
+    opened, `FitRun.keyed`) that resumed no checkpoint (whose plan it replays, `FitRun.checkpointed`), whose
+    stated steps hold a whole contest (`window`) and which draws no pass count a microbatch (whose drawing
+    step is its own); the search holds only a challenger that hands the state on as the plan does
+    (`repricing.alike`). Else as it is, the challenger let go: its executables let go of where the compiler
+    holds them (`CodeBounded.let_go`). The trainer holds the plan's step, never the contest, which the run's
+    steps own. The plan a contest takes is the one a checkpoint states (`StepCompiler.keep_plan`), and the
     trainer's where its step made the state the run holds, its record the contest's."""
     planned = compiled.planned
     if planned is None or (challenger := planned.challenger) is None:
@@ -270,8 +312,7 @@ def contested[L, E](trainer: Trainer[L, E], compiled: Compiled, run: FitRun | No
 
     # A run's steps are its batches, `accumulation` of them an update.
     if (run is None or run.checkpointed or trainer.phase_passes.sampled is not None
-            or not window(None if run.steps is None else (run.steps - run.current) // accumulation)
-            or not alike(planned, challenger, relaid=trainer.diloco is None)):
+            or not window(None if run.steps is None else (run.steps - run.current) // accumulation)):
         let_go(challenger, planned)
         return trainer._took(plain)
     runner = compiler.runner(stepping, challenger, mesh)
