@@ -198,3 +198,243 @@ def test_a_split_lowered_beside_a_compile_is_untried_and_a_place_is_screened_by_
     search.folded[8] = None  # Its gathers folded: once an update.
     assert search.cheaper(8, priced) and not search.cheaper(8, tighter)
     assert search.cheaper(4, Priced(target, 1, 0.0, None))
+
+
+_TWO_RANK_BELOW_WORKER = """
+import dataclasses
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import jax
+import numpy as np
+from jax.sharding import Mesh
+
+from dew import _coordination
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_block import REMAT_POLICIES
+from dew.nn.kernels import admission
+from dew.objectives.lm.objective import LMObjective
+from dew.training.planning import FitSearch
+
+rank, coordinator, out_path = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+jax.distributed.initialize(coordinator, num_processes=2, process_id=rank)
+mesh = Mesh(np.array(jax.devices()), ("data",))
+
+
+def run_case(kind: str) -> dict:
+    lowers, taken = [0], [0]
+
+    def lower(*_args):
+        lowers[0] += 1
+        if rank == 0:
+            raise (ValueError("lowering boom") if kind == "ordinary" else KeyboardInterrupt("stop"))
+        return SimpleNamespace(program=None, commit=None, prepare=None)
+
+    class _RankSearch(FitSearch):
+        def _taken(self, key):
+            taken[0] += 1
+            return super()._taken(key)
+
+    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2,
+                              mlp_features=32, max_seq_len=16)
+    obj = LMObjective(model, seq_len=16)
+    search = _RankSearch(lower, lambda _: None, obj, mesh,
+                         xla_defaults=False, narrow=True, ns_group=None, base=None, resumed=None)
+    origin = search.rung_now()
+    plan = dataclasses.replace(origin, modules=(obj.model.clone(remat=REMAT_POLICIES["full"]),))
+    try:
+        with admission.using_slots(admission.CompileSlots(lambda: 2)):
+            search.below([2], origin, plan)
+    except BaseException as failure:
+        heard = vars(failure).get(_coordination.HEARD)
+        return {
+            "kind": type(failure).__name__,
+            "message": str(failure),
+            "peer_rank": getattr(failure, "rank", None),
+            "heard": list(heard) if heard is not None else None,
+            "lowers": lowers[0],
+            "taken": taken[0],
+        }
+    return {"kind": None, "lowers": lowers[0], "taken": taken[0]}
+
+
+report = {"rank": rank, "ordinary": run_case("ordinary"), "cancel": run_case("cancel")}
+out_path.write_text(json.dumps(report))
+jax.distributed.shutdown()
+"""
+
+
+def test_repricing_screens_each_dearer_split_once(tmp_path):
+    """`repricing.lightened` remembers any split screened `DEARER` by the shared `Floor` via `attempted` and
+    skips re-asking that split across non-monotone/offload rungs (`None`, `minimal`, `minimal_offloaded`,
+    `full`); and `_hold_lowered` agrees via real two-process `_coordination.agreed_outcome` so ordinary
+    asymmetric lowering failures defer typed `PeerFailure` with `HEARD` semantics to `fits_here` while
+    one-rank cancellation aborts immediately with `PeerCancelled`."""
+    import sys
+
+    from process_support import run_pool, start_process
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels import generation
+    from dew.training.planning import FitSearch
+    from dew.training.repricing import Floor, Priced, attempted, lightened
+
+    screened: list[int] = []
+
+    class _CountedSearch(FitSearch):
+        @property
+        def timed(self) -> bool:
+            return False
+
+        def cheaper(self, split: int, incumbent: Priced) -> bool:
+            screened.append(split)
+            return super().cheaper(split, incumbent)
+
+    trainer = lm(policy="auto")
+    search = _CountedSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
+                            lambda _: None, trainer.objective, trainer.device_mesh,
+                            xla_defaults=False, narrow=True, ns_group=None, base=None, resumed=None)
+    start = search.rung_now()
+    base_model = trainer.objective.model
+    r_none = dataclasses.replace(start, modules=(base_model.clone(remat=None),))
+    r_min = dataclasses.replace(start, modules=(base_model.clone(remat=REMAT_POLICIES["minimal"]),))
+    r_off = dataclasses.replace(start, modules=(base_model.clone(
+        remat=REMAT_POLICIES["minimal_offloaded"]),))
+    r_full = dataclasses.replace(start, modules=(base_model.clone(remat=REMAT_POLICIES["full"]),))
+
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    priced = Priced(target, 1, 0.5, Floor(1.0, 0.3, 0.1))
+    assert attempted(search, lightened(search, [2, 4], [r_none, r_min, r_off, r_full]), [], priced) is None
+    assert screened == [2], screened
+
+    script = tmp_path / "two_rank_below.py"
+    script.write_text(_TWO_RANK_BELOW_WORKER)
+
+    def launch(mode, out, processes, process_id, coordinator):
+        del processes
+        return start_process([sys.executable, str(mode), str(process_id), coordinator, str(out)], devices=1)
+
+    r0, r1 = run_pool(script, tmp_path / "pool", 2, timeout=120, start=launch)
+    # 1. Ordinary asymmetric exception: deferred with `HEARD` on both ranks and raised cleanly at `fits_here`.
+    assert r0["ordinary"]["kind"] == "ValueError" and r0["ordinary"]["message"] == "lowering boom", r0
+    assert r1["ordinary"]["kind"] == "PeerFailure" and r1["ordinary"]["peer_rank"] == 0, r1
+    assert r0["ordinary"]["heard"] == [0, 1] and r1["ordinary"]["heard"] == [0, 1], (r0, r1)
+    assert r1["ordinary"]["lowers"] == 2 and r1["ordinary"]["taken"] == 0, r1
+
+    # 2. One-rank cancellation (`KeyboardInterrupt`): aborts immediately on rung 0 with `PeerCancelled` on
+    # rank 1 (never delayed past the wave, so rank 1 lowers only 1 rung instead of 2).
+    assert r0["cancel"]["kind"] == "KeyboardInterrupt", r0
+    assert r1["cancel"]["kind"] == "PeerCancelled" and r1["cancel"]["peer_rank"] == 0, r1
+    assert r1["cancel"]["lowers"] == 1 and r1["cancel"]["taken"] == 0, r1
+
+
+def test_loss_shape_reuses_across_remat_and_replays_trunk_across_head_tile():
+    """`StepCompiler.loss_shaped` reuses forward traces across backward-only remat climbs and replays
+    `LMObjective._trunk` via `eval_jaxpr` across `head_tile` changes, while refusing to alias forward-
+    affecting remat transitions (`minimal` -> `None`/`full`) or `repr=False` (`Loop.share_selection`)."""
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from jax.sharding import Mesh
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.looping import Loop
+    from dew.nn.sharding import Schedule
+    from dew.objectives.lm.objective import LMObjective
+    from dew.registry import mixers
+    from dew.training import Trainer
+
+    class _CountingLM(LMObjective):
+        def __init__(self, model, seq_len: int):
+            super().__init__(model, seq_len=seq_len)
+            self.hidden_traces = 0
+
+        def _hidden_states(self, *args, **kwargs):
+            self.hidden_traces += 1
+            return super()._hidden_states(*args, **kwargs)
+
+    small = CausalTransformer(
+        vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32, max_seq_len=16,
+        remat=REMAT_POLICIES["minimal_with_scan_and_conv"], dtype=jnp.bfloat16)
+    obj = _CountingLM(small, seq_len=16)
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    tr = Trainer(obj, optax.sgd(1e-2), key=jax.random.key(0), mesh=mesh, split=1)
+    state = tr.initial_state()
+    batch = {"text": np.zeros((2, 17), np.int32)}
+    jax.clear_caches()
+    stepping = tr._compiler.loss_shaped(tr._stepping(), Schedule(1))
+
+    # 1. Backward-only remat change (`minimal_with_scan_and_conv` -> `minimal`) reuses cached loss trace.
+    _, shapes_a, recs_a, temp_a = stepping.loss_shape(state, batch, 16, 1)
+    assert obj.hidden_traces == 1
+    obj.model = small.clone(remat=REMAT_POLICIES["minimal"])
+    _, shapes_b, recs_b, temp_b = stepping.loss_shape(state, batch, 16, 1)
+    assert obj.hidden_traces == 1
+    assert (shapes_b, recs_b, temp_b) == (shapes_a, recs_a, temp_a)
+
+    # 2. Head-tile change replays `_trunk` via `eval_jaxpr` without retracing `_hidden_states`.
+    obj.head_tile = (8, 32)
+    _, shapes_tiled, recs_tiled, temp_tiled = stepping.loss_shape(state, batch, 16, 1)
+    assert obj.hidden_traces == 1
+    tr._compiler._loss_shapes.clear()
+    tr._compiler._loss_trunks.clear()
+    _, shapes_fresh, recs_fresh, temp_fresh = stepping.loss_shape(state, batch, 16, 1)
+    assert obj.hidden_traces == 2
+    assert (shapes_tiled, recs_tiled, temp_tiled) == (shapes_fresh, recs_fresh, temp_fresh)
+
+    # 3. Forward-affecting remat transition (`minimal` -> `None`) must NOT alias.
+    obj.head_tile = None
+    obj.model = small.clone(remat=REMAT_POLICIES["minimal"])
+    stepping.loss_shape(state, batch, 16, 1)
+    after_minimal = obj.hidden_traces
+    obj.model = small.clone(remat=None)
+    stepping.loss_shape(state, batch, 16, 1)
+    assert obj.hidden_traces == after_minimal + 1
+
+    # 4. `repr=False` field (`Loop.share_selection`) must NOT alias in forward loss or trunk keys.
+    qsa = mixers.build("qsa_attention", indexer_n_heads=2, indexer_head_dim=8, indexer_budget=4,
+                       indexer_compress_ratio=1)
+    looped = CausalTransformer(
+        vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32, max_seq_len=16,
+        mixer=qsa, loop=Loop(steps=2, layers=(0, 1), share_selection=False), dtype=jnp.bfloat16)
+    loop_obj = _CountingLM(looped, seq_len=16)
+    loop_tr = Trainer(loop_obj, optax.sgd(1e-2), key=jax.random.key(0), mesh=mesh, split=1)
+    loop_state = loop_tr.initial_state()
+    loop_step = loop_tr._compiler.loss_shaped(loop_tr._stepping(), Schedule(1))
+    loop_step.loss_shape(loop_state, batch, 16, 1)
+    assert loop_obj.hidden_traces == 1
+    loop_obj.model = looped.clone(loop=Loop(steps=2, layers=(0, 1), share_selection=True))
+    assert repr(loop_obj.model) == repr(looped)
+    loop_step.loss_shape(loop_state, batch, 16, 1)
+    assert loop_obj.hidden_traces == 2
+
+    # 5. Multi-process collective `asked_closest` keeps ordered first-fit without waving fallback defaults.
+    from types import SimpleNamespace
+
+    from dew.training.ladder import Jump
+    from dew.training.planning import FitSearch, Rung
+
+    r_base = Rung((), None, fused=False, xla_defaults=False, narrow=True)
+    d0 = dataclasses.replace(r_base, xla_defaults=True)
+    d1 = dataclasses.replace(r_base, xla_defaults=True, narrow=False)
+    for procs, want_waves in ((2, 0), (1, 1)):
+        waves: list = []
+        asked_places: list = []
+        dev_mesh = SimpleNamespace(devices=SimpleNamespace(
+            flat=[SimpleNamespace(process_index=idx) for idx in range(procs)]))
+        closest_fake = SimpleNamespace(
+            asked=[r_base], mesh=dev_mesh, jump={},
+            at=lambda _r: None, current=dict,
+            release_covers=lambda _n: False, unproven_asked=lambda *_a: None,
+            _precompile_wave=waves.append,
+            asked_jump=lambda j, *_a, seen=asked_places, first=d0: (
+                seen.append(j.rung), 1 if j.rung == first else None)[1],
+        )
+        got = FitSearch.asked_closest(
+            closest_fake,
+            Jump(r_base, 0, 0, 0, closest=True, defaults=(d0, d1)),
+            r_base, (1,), ["start"], lambda *_a: None, lambda *_a, **_kw: None)
+        assert got == 1 and len(waves) == want_waves and d1 not in asked_places, (procs, waves, asked_places)

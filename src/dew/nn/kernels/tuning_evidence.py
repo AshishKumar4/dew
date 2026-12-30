@@ -9,13 +9,21 @@ import jax
 import jax.core
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax.extend import core as jax_core
 
 from dew import _cache
-from dew._keys import equation_configs, opaque, parameter_key
+from dew._keys import StatedFunctions, Unstated, equation_configs
 from dew._records import scoped
 from dew.nn import programs
 from dew.nn.kernels import targets
+
+_FINGERPRINT_DOMAIN = "dew.tuning_evidence.v1"
+
+
+def _opaque_type(value) -> str:
+    kind = type(value)
+    return f"{kind.__module__}.{kind.__qualname__}"
 
 
 def fingerprint(closed) -> str:
@@ -26,9 +34,12 @@ def fingerprint(closed) -> str:
         digest.update(repr(parts).encode())
 
     def read(parameter) -> Hashable:
-        # A parameter as the algebra keys it, an object no structural key reads by its type alone: the
-        # same in every process (`_keys.opaque`).
-        return opaque(parameter_key(parameter))
+        # A parameter canonicalized in Rime, any process-local object named by its type alone: the same in
+        # every process.
+        return _rime.canonical_parameter_key(
+            parameter, domain=_FINGERPRINT_DOMAIN, resolve=_opaque_type,
+            stated_functions=StatedFunctions, unstated=Unstated,
+        )[0]
 
     def constants(values) -> None:
         for constant in values:
@@ -76,7 +87,9 @@ def fingerprint(closed) -> str:
 
     constants(closed.consts)
     walk(closed.jaxpr)
-    return "traced:" + digest.hexdigest()[:16]
+    # Explicit v2 prefix for Rime-canonicalized parameter digests so legacy Python-walker `traced:` entries
+    # in shared pick stores never collide and stay intact for older checkouts (`pick_store._partitioned`).
+    return "traced:v2:" + digest.hexdigest()[:16]
 
 
 def _host(value) -> np.ndarray:

@@ -36,6 +36,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew.mesh import logical_spec
 from dew.nn.dense import (
     Dense,
     _biased,
@@ -66,7 +67,14 @@ from .kernels.projections import (
     shard_placement,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
-from .sharding import launched_whole, on_shards
+from .sharding import (
+    explicit_placement,
+    launched_whole,
+    on_shards,
+    placed_layout,
+    spec_partitions,
+    stored_path,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -696,6 +704,10 @@ class BesideCase:
                        self.projections, self.promotions, self.leaves.stored, strict=True))
 
     @functools.cached_property
+    def same_placement(self) -> bool:
+        return _same_operand_placement(self.leaves.layers, self.leaves.kernels, self.leaves.stored)
+
+    @functools.cached_property
     def candidate(self):
         """Their product side by side as its launches read it (`gemm_route.Beside`, the one candidate their
         route and its price read): its rows (a device's own where a placement maps them), its matrices and
@@ -742,6 +754,9 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
     Requirement('widened', lambda case: case.found.recipe or not case.widened,
                 "a 16-bit product rounds once with its fp32 bias, XLA's widened product", row=INHERENT,
                 kind='handoff'),
+    Requirement('placement', lambda case: not case.found.recipe or case.same_placement,
+                "the projections' kernels or biases carry different mesh placements, which one concatenated "
+                "recipe operand cannot hold", row=INHERENT, kind='handoff'),
     Requirement('grouped',
                 lambda case: (case.found.recipe or not case.named
                               or forced(Choice.GROUPED_MATMUL) in (None, 'rime')),
@@ -775,6 +790,97 @@ BESIDES = {choice: Op(choice, (JOINED, Kernel[BesideCase]('apart', (), generic=T
 """The side-by-side product's selector of each choice a layer runs projections side by side for (an attention
 layer's query, key and value; a gated MLP's gate and up): the projections side by side where every
 requirement holds (a launch taking that product, or one recipe product of them), else each its own call."""
+
+
+def _leaf_placement(layer: Dense, value: jax.Array, name: str, mesh: jax.sharding.AbstractMesh
+                    ) -> tuple[jax.sharding.PartitionSpec | None, object]:
+    """The leaf's `(explicit_spec, auto_column_axis)` so concatenated products never mix differently-sharded
+    kernels or biases along axis -1. Reads Explicit placement from the operand and derives any Auto placement
+    on an Auto-only sub-mesh so `Layout.leaf_spec` is never asked to validate an Explicit parameter axis."""
+    explicit = explicit_placement(jax.typeof(value)) if mesh.explicit_axes else None
+    spec = None if explicit is None else explicit.spec
+    col = None
+    if any(mesh.shape[axis] > 1 for axis in mesh.auto_axes):
+        auto_mesh = (
+            mesh if not mesh.explicit_axes else jax.sharding.AbstractMesh(
+                tuple(mesh.shape[axis] for axis in mesh.auto_axes), mesh.auto_axes,
+                axis_types=(jax.sharding.AxisType.Auto,) * len(mesh.auto_axes)))
+        layout = placed_layout()
+        path = kernel_path(layer)
+        leaf_path = path if name == 'kernel' else (*path[:-1], jax.tree_util.DictKey(name))
+        axes = (layer.kernel_axes if name == 'kernel'
+                else None if layer.kernel_axes is None else layer.kernel_axes[-1:])
+        raw = (layout.leaf_spec(auto_mesh, stored_path(leaf_path), value) if layout is not None
+               else logical_spec(axes, value.shape, mesh=auto_mesh) if axes is not None
+               else jax.sharding.PartitionSpec())
+        col = spec_partitions(raw, value.ndim)[-1]
+    return spec, col
+
+
+def _same_operand_placement(layers: Sequence[Dense], kernels: Sequence[jax.Array],
+                            biases: Sequence[jax.Array | None]) -> bool:
+    """Whether `kernels` and any `biases` can be concatenated along axis -1 without sharding mismatches:
+    Explicit axes must match identically across operands, and Auto axes must agree on axis -1."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if mesh.empty:
+        return True
+    kernel_keys = {_leaf_placement(layer, kernel, 'kernel', mesh)
+                   for layer, kernel in zip(layers, kernels, strict=True)}
+    if len(kernel_keys) > 1:
+        return False
+    bias_keys = {_leaf_placement(layer, bias, 'bias', mesh)
+                 for layer, bias in zip(layers, biases, strict=True) if bias is not None}
+    return len(bias_keys) <= 1
+
+
+def joinable_beside(base: Sequence[nn.Module], extras: Sequence[nn.Module], x: jax.Array
+                    ) -> tuple[nn.Module, ...]:
+    """Extend `base` with each projection in `extras` that agrees with `base` in dtype, bias, precision,
+    promotion, interception, recipe eligibility, and operand placement so adding an extra never disqualifies
+    `base` or triggers a second selector call."""
+    if not extras or not base or base[0].is_initializing() or not plain_denses(base):
+        return tuple(base)
+    base_found = projections_of(base, x.shape[-1])
+    if (not base_found.held or base_found.leaves is None or base_found.intercepted
+            or base_found.observed or base_found.recipe_apart):
+        return tuple(base)
+    kept: list[Dense] = list(base_found.leaves.layers)
+    kernels: list[jax.Array] = list(base_found.leaves.kernels)
+    biases: list[jax.Array | None] = list(base_found.leaves.stored)
+    shapes = [kernel.shape for kernel in kernels]
+    want_recipe = True if base_found.recipe else None
+    for extra in extras:
+        if not plain_denses((extra,)):
+            continue
+        found = projections_of((extra,), x.shape[-1])
+        if (not found.dot_general or found.intercepted or found.observed
+                or not found.held or found.leaves is None):
+            continue
+        layer = found.leaves.layers[0]
+        kernel = found.leaves.kernels[0]
+        bias = found.leaves.stored[0]
+        if not (_agree((*kept, layer), widths=False) and layer.promote_dtype is promote_dtype):
+            continue
+        if recipe_joins((*shapes, kernel.shape)) is not want_recipe:
+            continue
+        if want_recipe is True and not _same_operand_placement(
+                (*kept, layer), (*kernels, kernel), (*biases, bias)):
+            continue
+        kept.append(layer)
+        kernels.append(kernel)
+        biases.append(bias)
+        shapes.append(kernel.shape)
+    return tuple(kept)
+
+
+def side_by_side_group(base: Sequence[nn.Module], extras: Sequence[nn.Module], x: jax.Array,
+                       choice: Choice = Choice.QKV) -> dict[int, jax.Array] | None:
+    """Run `joinable_beside(base, extras, x)` through `side_by_side` once, returning `{id(proj): out}` when
+    joined, else None."""
+    projs = joinable_beside(base, extras, x)
+    if (plan := side_by_side(projs, x, choice)) is None:
+        return None
+    return {id(proj): out for proj, out in zip(projs, plan(), strict=True)}
 
 
 def side_by_side(projections: Sequence[nn.Module], x: jax.Array, choice: Choice = Choice.QKV

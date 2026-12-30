@@ -2296,8 +2296,9 @@ def _assert_explicit_blend_row_splits():
     lanes_spec = PartitionSpec(None, None, "sequence", None)
 
     def blend_fn(ln, mx, rt, tot):
-        assert norm_swiglu.blend_kernel("rime", ln, mx, rt, tot) == "rime"
-        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_)
+        chosen_b, plan_b = norm_swiglu.blend_kernel("rime", ln, mx, rt, tot)
+        assert chosen_b == "rime", chosen_b
+        out = norm_swiglu.memory_blend(ln, mx, rt, tot, lambda l_, m_, r_, t_: l_, plan=plan_b)
         return jnp.sum(out.astype(jnp.float32)), out
 
     for count in (1, 2):

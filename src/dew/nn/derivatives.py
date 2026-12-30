@@ -33,6 +33,7 @@ import functools
 import inspect
 import logging
 import math
+import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -959,6 +960,29 @@ class _Context:
     carried: _cache.Carried
 
 
+@jax_util.weakref_lru_cache
+def _fast_arity(primal: Callable) -> tuple[int, bool] | None:
+    """`(required_positional, accepts_varargs)` when positional-only calls without kwargs pass through
+    `resolve_kwargs` unchanged, else None."""
+    try:
+        params = inspect.signature(primal).parameters.values()
+    except (TypeError, ValueError) as error:
+        _log.debug("cannot inspect signature of %r: %s", primal, str(error))
+        return None
+    required = 0
+    has_default = False
+    for param in params:
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            if param.default is not inspect.Parameter.empty:
+                has_default = True
+            required += 1
+        elif param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return None if has_default else (required, True)
+        else:
+            return None
+    return required, False
+
+
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class _Calling:
     """A declared derivative as its callers call it (`declared_derivative`, `declared_tangent`, `surrogate`):
@@ -984,6 +1008,9 @@ class _Calling:
             context = _Context(_cache.captured())
         calling = _CALLING.set(context)
         try:
+            if (not kwargs and (arity := _fast_arity(self.primal)) is not None
+                    and ((len(args) >= arity[0]) if arity[1] else (len(args) == arity[0]))):
+                return self.rule(context, *args)
             return self.rule(context, *resolve_kwargs(self.primal, args, kwargs))
         finally:
             _CALLING.reset(calling)
@@ -1168,6 +1195,77 @@ def _evaluating() -> bool:
 SPANS_HELD = 4096
 """The most marked spans' programs a process holds (`_SPANS`), the least recently used dropped first."""
 
+_KERNEL_RECORD_DEPS = None
+_SPAN_KEY_DEPS = None
+_SEALED_SPANS: weakref.WeakKeyDictionary[types.FunctionType, tuple[types.FunctionType, ...]] = (
+    weakref.WeakKeyDictionary()
+)
+"""Weak mapping from private composite wrapper closures (`_declared_composite`) to their pure zero-closure
+library dependencies; values hold no reference back to the key."""
+
+
+def _kernel_record_deps():
+    global _KERNEL_RECORD_DEPS
+    if _KERNEL_RECORD_DEPS is None:
+        from dew.nn.kernels import generation
+        from dew.nn.kernels.tuning import noted, seen as launched
+
+        _KERNEL_RECORD_DEPS = (generation, noted, launched)
+    return _KERNEL_RECORD_DEPS
+
+
+def _span_key_deps():
+    global _SPAN_KEY_DEPS
+    if _SPAN_KEY_DEPS is None:
+        from dew._stated import Unestablished, library_function, stated
+        from dew.nn.kernels import options, refusals
+
+        _SPAN_KEY_DEPS = (Unestablished, library_function, stated, options, refusals)
+    return _SPAN_KEY_DEPS
+
+
+def _pure_function_guard(
+    function: Callable, library_fn: Callable[[types.FunctionType], bool],
+) -> tuple[str, str, types.CodeType] | None:
+    """Return `(module, qualname, code)` iff `function` is a zero-closure library function with no defaults
+    or `__wrapped__` attribute whose canonical `_stated.stated` digest cannot silently mutate."""
+    if (isinstance(function, types.FunctionType) and type(function) is types.FunctionType
+            and library_fn(function) and function.__closure__ is None
+            and function.__defaults__ is None and function.__kwdefaults__ is None
+            and "__wrapped__" not in function.__dict__):
+        return (function.__module__, function.__qualname__, function.__code__)
+    return None
+
+
+def seal_span(function: types.FunctionType, dependencies: tuple[Callable, ...]) -> None:
+    """Register a private composite wrapper whose own closures are immutable and depend only on pure
+    zero-closure library `dependencies`, holding no strong reference to `function`."""
+    _, library_fn, _, _, _ = _span_key_deps()
+    pure_deps: list[types.FunctionType] = []
+    for dep in dependencies:
+        if not isinstance(dep, types.FunctionType) or _pure_function_guard(dep, library_fn) is None:
+            return
+        pure_deps.append(dep)
+    _SEALED_SPANS[function] = tuple(pure_deps)
+
+
+@jax_util.weakref_lru_cache(maxsize=SPANS_HELD, trace_context_in_key=False)
+def _cached_span_statement(
+    function: types.FunctionType,
+    kind_name: str,
+    guard: Hashable,
+) -> str | None:
+    """Bounded weak-keyed cache mapping a pure library or sealed composite span function to its canonical
+    `_stated.stated` digest string alone (zero strong reference to `function` or any closure)."""
+    del guard
+    unestablished, _, stated, _, _ = _span_key_deps()
+    try:
+        return stated(function, f"a marked span of {kind_name}", {})
+    except unestablished as unstated:
+        _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
+        return None
+
+
 class Recorded(NamedTuple):
     """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (`tuning.Observed`) and
     what it collected for a block around it (`_cache.collected_apart`). A program written from that trace
@@ -1179,9 +1277,7 @@ class Recorded(NamedTuple):
 
     def replay(self) -> None:
         """The trace's routes, launches and collections reported where its program is written."""
-        from dew.nn.kernels import generation
-        from dew.nn.kernels.tuning import noted
-
+        generation, noted, _ = _kernel_record_deps()
         generation.reported(self.routes)
         noted(self.launches)
         _cache.collect_again(self.collected)
@@ -1193,10 +1289,7 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     (`qwix_rules.qwix_entry`, as `kernels.options._read_by`'s): where Qwix's dispatch intercepts a product of
     it no fact of Dew's reads (a raw `jax.lax.dot_general`), the program holds under the providers and module
     it began in, never taken by a sibling their rules dispatch otherwise."""
-    # Imported where used: the kernels' selectors import this module.
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.tuning import seen as launched
-
+    generation, _, launched = _kernel_record_deps()
     with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
         qwix_entry()
         made = make()
@@ -1224,6 +1317,7 @@ class _Spans:
 
     def cache_clear(self) -> None:
         _cache.cleared(self.held)
+        _cached_span_statement.cache_clear()
 
     def cache_info(self) -> int:
         return len(self.held)
@@ -1316,9 +1410,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     pullback of JAX's the call holds by its program's identity
     (`_pullbacks`). None for a function no statement holds (a value of the
     enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
-    from dew._stated import Unestablished, stated
-    from dew.nn.kernels import options, refusals
-
+    unestablished, library_fn, stated, options, refusals = _span_key_deps()
     if refusals.launch_tracing() or any(variable.get() is not None for variable in _cache.UNHELD):
         # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
         # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
@@ -1331,19 +1423,36 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     # A program that has saved no pullbacks need not walk the span's trees looking for them.
     pullbacks = (tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
                  if _HELD_PULLBACKS else ())
-    known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
-    try:
-        statement = stated(function, f"a marked span of {type(kind).__name__}", known)
-    except Unestablished as unstated:
-        _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
-        derivations.record_span("unkeyed")
-        return None
+    statement: str | None = None
+    if not pullbacks and isinstance(function, types.FunctionType) and type(function) is types.FunctionType:
+        guard: Hashable | None = _pure_function_guard(function, library_fn)
+        if guard is None and (
+            (deps := _SEALED_SPANS.get(function)) is not None and function.__defaults__ is None
+            and function.__kwdefaults__ is None and "__wrapped__" not in function.__dict__
+        ):
+            dep_guards = tuple(_pure_function_guard(dep, library_fn) for dep in deps)
+            if all(dep_guard is not None for dep_guard in dep_guards):
+                guard = (function.__code__, dep_guards)
+        if guard is not None:
+            statement = _cached_span_statement(function, type(kind).__name__, guard)
+            if statement is None:
+                derivations.record_span("unkeyed")
+                return None
+    if statement is None:
+        known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
+        try:
+            statement = stated(function, f"a marked span of {type(kind).__name__}", known)
+        except unestablished as unstated:
+            _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
+            derivations.record_span("unkeyed")
+            return None
     # Whether a block around it collects what its trace selects or prices, never which collection: a held
     # trace collects again where taken (`_cache.collecting`), each weighing of a region a collection apart.
-    with _cache.collecting_as_stated():
-        context = options.trace_context(facts_apart=True)
+    context = options.trace_context(facts_apart=True, collecting_stated=True)
+    err = np.geterr()
+    np_err = (err["divide"], err["invalid"], err["over"], err["under"])
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
-            _cache.collectors_key(), tuple(sorted(np.geterr().items())), pullbacks)
+            _cache.collectors_key(), np_err, pullbacks)
 
 
 def _pullbacks(*held) -> tuple[Callable, ...]:

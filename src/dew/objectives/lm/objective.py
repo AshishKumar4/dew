@@ -1244,12 +1244,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
                       whole, inspected, moved, passes, recorded, walked, distilled)
 
-    def _trunk(self, params, prepared, inputs, *, train: bool, rngs, opened: list[str], packing, layers,
-               progress: Progress, model, depths: bool, watched: bool):
-        """The trunk's forward over `inputs` (`_hidden_states`): the final states each target is scored
-        from, a target's its predecessor's state where forks give them (`_predecessors`), the collections
-        it gathered, the states of `layers` and the predecessors; the one forward a token's scores and a
-        frozen teacher's states (`final_states`) read."""
+    def _trunk_raw(self, params, prepared, inputs, *, train: bool, rngs, opened: list[str], packing, layers,
+                   progress: Progress, model, depths: bool, watched: bool):
+        """Un-cached trunk forward (`_trunk`)."""
         with self._watched(prepared, watched):
             hidden, gathered = self._hidden_states(params, inputs, train, rngs, opened, packing, layers,
                                                    progress, model)
@@ -1259,6 +1256,19 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             hidden = _predicted(hidden, before)
         kept = tuple(self._layer_states().layer_state(gathered, index) for index in layers)
         return hidden, gathered, kept, before
+
+    def _trunk(self, params, prepared, inputs, *, train: bool, rngs, opened: list[str], packing, layers,
+               progress: Progress, model, depths: bool, watched: bool):
+        """The trunk's forward over `inputs` (`_hidden_states`): the final states each target is scored
+        from, a target's its predecessor's state where forks give them (`_predecessors`), the collections
+        it gathered, the states of `layers` and the predecessors; the one forward a token's scores and a
+        frozen teacher's states (`final_states`) read. Inside `caching_trunks` (shape-only loss traces across
+        head-tile changes), traces the trunk once into a closed jaxpr and replays it via `eval_jaxpr`."""
+        from dew.objectives.lm.chunked import cached_trunk
+
+        return cached_trunk(self, params, prepared, inputs, train=train, rngs=rngs, opened=opened,
+                            packing=packing, layers=layers, progress=progress, model=model, depths=depths,
+                            watched=watched)
 
     def _predecessors(self, prepared, depths: bool) -> jax.Array | None:
         """Each target's predecessor's slot among the inputs where the rows' coordinates carry forks or a
