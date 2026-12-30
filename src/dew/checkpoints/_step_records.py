@@ -127,20 +127,29 @@ class Selected:
 @contextlib.contextmanager
 def selecting(checkpoints: Checkpoints | None, prepared: Selected | None = None
               ) -> Iterator[contextlib.ExitStack]:
-    """One lifetime from choosing a step through placing its arrays, its local saves standing as they were
-    chosen (`Checkpoints.standing`). Nested readers borrow that scope."""
+    """One lifetime from choosing a step (`Selected.of`, checking again the generation a build `prepared`)
+    through placing its arrays, its local saves standing as they were chosen (`Checkpoints.standing`) until
+    the scope closes, as a fit closes it once placed (`Trainer._started_fit`). Nested readers borrow that
+    scope."""
     if checkpoints is not None and checkpoints._reading_resume is not None:
         yield checkpoints._reading_resume[1]
         return
     with contextlib.ExitStack() as scope:
         if checkpoints is not None:
             scope.enter_context(checkpoints.standing())
-            checkpoints._reading_resume = (prepared or Selected.of(checkpoints), scope)
+            checkpoints._reading_resume = (Selected.of(checkpoints, prepared), scope)
 
             @scope.callback
             def released() -> None:
                 checkpoints._reading_resume = None
         yield scope
+
+
+def chosen(checkpoints: Checkpoints) -> Selected:
+    """The choice the resume scope open on `checkpoints` made (`selecting`)."""
+    if checkpoints._reading_resume is None:
+        raise ValueError(f"no resume of {checkpoints.directory} is being read")
+    return checkpoints._reading_resume[0]
 
 
 def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:

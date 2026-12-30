@@ -49,6 +49,7 @@ from test_multiprocess import (
 from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._room import MARGIN, need
 from dew.checkpoints._step_records import selecting, step_header
+from dew.config import RunConfig, TrainerConfig
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointSkipped
 from dew.training import Layout, Trainer, TrainerAdvanced
@@ -433,6 +434,39 @@ def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp
     writer.wait()
     assert outcome == [True, int(state.step)], outcome
     assert (writer.local_save(2) not in (None, first)) if moved == "set_aside" else writer.latest == 4
+
+
+def test_a_configured_resumes_after_hook_waits_on_a_second_handles_local_save_of_its_last_step(tmp_path):
+    """A configured run resuming from its local save holds its saves still from its choice of that step until
+    its state is placed (`selecting`, closed by the fit): its `after` hook, run once it has trained, waits
+    for a second handle's local save of the step the run ended at, which sets the run's own copy of that
+    step aside, and that save lands (Code-12's review: the configured run held its read through its whole
+    fit and its hook, where that save waited on it for ever)."""
+    def config(steps: int) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(checkpoint_dir=str(tmp_path / "runs"), steps=steps,
+                                               checkpoint_every=1, local_directory=str(tmp_path / "local"),
+                                               local_every=1, log_every=1, eval_every=None))
+
+    def data() -> Loader:
+        return Loader(lambda partition: Counting(), None, None, BATCH)
+
+    config(2).train(Regression(), data(), name="run")
+    outcome = []
+
+    def after(state, name: str) -> None:
+        def copied() -> None:
+            with config(3).trainer.checkpoints(name) as second:
+                second.save_local(int(state.step), state, None)
+                second.wait()
+                outcome.append(second.local_save(int(state.step)) is not None)
+
+        thread = threading.Thread(target=copied)
+        thread.start()
+        thread.join(60)
+        outcome.append(thread.is_alive())
+
+    state = config(3).train(Regression(), data(), name="run", after=after)
+    assert (int(state.step), outcome) == (3, [True, False]), outcome
 
 
 @pytest.mark.parametrize("faults", ["continue", "raise"])
