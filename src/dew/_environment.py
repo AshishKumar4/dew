@@ -17,7 +17,7 @@ VARIABLES = frozenset({
     "DEW_RUNG_RECORDS",  # dew.training.rungs (dew._cache.kept_beside)
     "DEW_XLA_POLICY_APPLIED",  # dew._devices.APPLIED
     "DEW_POOL_WRITTEN",  # dew._devices.WRITTEN
-    "DEW_DERIVED_DIR",  # dew.algebra.extract.directory
+    "DEW_DERIVED_DIR",  # tools.algebra.generate's kept text (dew._cache.kept_beside)
     "DEW_PROCESS_COUNT",  # dew.clusters.PROCESS_COUNT
     "DEW_PROCESS_ID",  # dew.clusters.PROCESS_ID
     "DEW_STALL_SOCKET",  # dew._pool.STALLS
@@ -34,7 +34,7 @@ LOCATIONS = frozenset({
     "DEW_HUB_ANSWERS", "DEW_XLA_CACHE_ROOT", "DEW_CODE_DIR", "DEW_CODE_ID", "DEW_RUNG_RECORDS",
     "DEW_DERIVED_DIR", "DEW_DATA_CACHE"})
 """Of `VARIABLES`, those naming where Dew keeps records: stores whose entries are keyed by their own inputs
-(compiled programs, closures, extraction verdicts, rung records, a data chain's fills), and the Hub's answers,
+(compiled programs, closures, generated text, rung records, a data chain's fills), and the Hub's answers,
 which data loading alone reads; and what a run calls Dew's code in its records (`dew._code.whole_digest`). A
 store's location changes no value a trace or a price computes, so their keys hold none of these (`KEYED`):
 the suite gives each test its own, and every trace, kernel identity and stored rewrite keyed by them was

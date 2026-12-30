@@ -353,7 +353,7 @@ def _spread(value, shape, out_sharding):
                  if size == 1 and total != 1)
     placed = explicit_spec(value)
     parts = () if placed is None else spec_partitions(placed.spec, value.ndim)
-    if (_cache.INLINE_DEFAULT.value or not axes
+    if (not axes
             or (placed is not None and any(parts[axis] is not None for axis in axes))
             or not _float32_products(value)):
         return broadcast(value)
@@ -868,7 +868,7 @@ def widened_reduction(reduction: Callable[..., Sequence[jax.Array]],
     The widened path is a protected span of its own (`_protected`), whatever span its caller is in: a
     rewrite that moved its casts or reordered its sum would undo the widening. The plain reduction is the
     caller's math, rewritten as any other."""
-    if (_cache.INLINE_DEFAULT.value or not wide_cpu_arithmetic()
+    if (not wide_cpu_arithmetic()
             or not any(operand.dtype == jnp.float32 for operand in operands)):
         return tuple(reduction(*operands))
 
@@ -944,7 +944,7 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     operand of partial sums (`holds_partial`)."""
     from dew.nn.kernels.generation import backend
 
-    if (parameter != 1 or _cache.INLINE_DEFAULT.value or backend() != "cpu"
+    if (parameter != 1 or backend() != "cpu"
             or not _float32_products(*operands)):
         return None
     if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
@@ -1048,8 +1048,6 @@ def _read_as_placed(cotangent: jax.Array, read: tuple) -> jax.Array:
 def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) -> jax.Array:
     """`_summed_wide` of `product`, a contraction of JAX's traced once for its operands' types
     (`_traced_once`), any other product traced here: `accumulated`'s and `float64_summed`'s wide sum."""
-    if _cache.INLINE_DEFAULT.value:
-        return product(*operands, preferred_element_type=preferred_element_type)
     if (key := _contraction(product, preferred_element_type)) is not None:
         return _traced_once(key)(*operands)
     return _summed_wide(product, preferred_element_type, *operands)
@@ -1075,7 +1073,7 @@ def ragged(product: Callable[..., jax.Array], *operands, preferred_element_type:
             *operands)
         if _counts_groups(traced, product):
             return _no_groups(traced, operands)
-    if summed_wide and not _cache.INLINE_DEFAULT.value and sums_in_float64(*multiplied):
+    if summed_wide and sums_in_float64(*multiplied):
         return _summed_wide(product, preferred_element_type, *operands, counts=1, traced=traced,
                             narrow=narrow)
     return (narrow or product)(*operands, preferred_element_type=preferred_element_type)
@@ -1754,14 +1752,12 @@ def _two_product(left, right, *, bit_split: bool, subtract: bool,
     return (product, residual) if scale is None else (product * scale, residual * scale)
 
 
-def vanishing(dtype, base2: bool = False) -> float:
-    """The exponent at and below which a decay (`exp`, or `exp2` with `base2`) is zero in `dtype`, whatever
-    exponents join it (each at most zero): below the base's logarithm of its least subnormal (`exp(-105)` and
-    `exp2(-151)` are zero in fp32). A prefix summing one with the others loses them (two of -2**127 are
-    -inf; one of -2**70 loses a later -1 to its rounding), so a chunk's decays restart past it
-    (`dew.algebra.scan`'s decays)."""
-    least = math.log(float(jnp.finfo(dtype).smallest_subnormal))
-    return math.floor(least / (math.log(2.0) if base2 else 1.0)) - 1
+def vanishing(dtype) -> float:
+    """The exponent at and below which a decay `exp` is zero in `dtype`, whatever exponents join it (each at
+    most zero): below the logarithm of its least subnormal (`exp(-105)` is zero in fp32). A prefix summing one
+    with the others loses them (two of -2**127 are -inf; one of -2**70 loses a later -1 to its rounding), so a
+    chunk's decays restart past it (`dew.nn.kernels.decays`)."""
+    return math.floor(math.log(float(jnp.finfo(dtype).smallest_subnormal))) - 1
 
 
 def twice_scaled(product: jax.Array, first: jax.Array, second: jax.Array) -> jax.Array:
@@ -1816,7 +1812,7 @@ def renormalized_add(left, right):
     """`compensated_add`'s arithmetic over pairs whose his no multiply makes in the same fusion (each read as
     one value, `uncontracted`, or a compensated reduction's or scan's accumulator, made by additions alone):
     `renormalized_sum`, as one span the algebra keeps (`_protected`). The combine of a compensated
-    reduction (`summed_pairs`) and a compensated scan (`dew.algebra.scan.compensated`)."""
+    reduction (`summed_pairs`) and a compensated scan (`dew.nn.kernels.decays.compensated`)."""
     return renormalized_sum(left, right)
 
 

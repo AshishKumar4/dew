@@ -248,12 +248,11 @@ class Waiting(NamedTuple):
     lost: Callable[[int, int], float] | None = None
 
     def lasting(self, size: AdmittedSize) -> AdmittedSize:
-        """The admission of `size`'s rows and width that every later piece of their prompts can run in too:
-        what a server compiles that has nothing compiled for them (`stand_in`), so their first tokens wait
-        for one compile."""
-        if self.ending:
-            return size
-        return size._replace(piece=self.on._replace(width=size.piece.width), alone=False)
+        """The admission of `size`'s rows and width that every later piece of their prompts can run in too,
+        and prompts that come beside rows that draw: what a server compiles that has nothing compiled for
+        them (`stand_in`), so their first tokens wait for one compile."""
+        held = size._replace(alone=False)
+        return held if self.ending else held._replace(piece=self.on._replace(width=size.piece.width))
 
 
 class Lacking(NamedTuple):
@@ -278,11 +277,12 @@ def stand_in(size: AdmittedSize, waiting: Waiting, compiled: Iterable[AdmittedSi
                 and held.piece.width >= waiting.least and held.piece.slots >= piece.slots
                 and held.piece.continues >= piece.continues)
 
-    def computes(held: AdmittedSize) -> tuple[float, int, AdmittedSize]:
+    def computes(held: AdmittedSize) -> tuple[float, int, bool, AdmittedSize]:
         steps = -(-size.rows // held.rows) * -(-waiting.tokens // held.piece.width)
+        # Of two alike, the one that runs the prompts alone where they may: it feeds no row a token.
         if waiting.lost is not None:
-            return waiting.lost(held.rows, held.piece.width), steps, held
-        return steps * held.rows * held.piece.width, steps, held
+            return waiting.lost(held.rows, held.piece.width), steps, not held.alone, held
+        return steps * held.rows * held.piece.width, steps, not held.alone, held
 
     return min(filter(takes, compiled), key=computes, default=None)
 

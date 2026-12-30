@@ -27,7 +27,8 @@ from flax.typing import Dtype, PrecisionLike
 from dew import _cache
 from dew.mesh import LogicalAxes
 
-from .expert_low_rank import LowRank, LowRankSite
+from .copies import WideCopy
+from .expert_low_rank import Factor, LowRank, LowRankSite
 from .expert_parameters import Layered, recipe_takes_experts
 from .expert_routes import Gathered, Groups, RowRun, Variants, _rows_at, _scattered
 from .kernels import formats, projections
@@ -82,11 +83,13 @@ class ExpertBank(StackedLeaf, Protocol):
     def variants(self) -> Variants | None: ...
 
 
-def with_slices(stack: jax.Array, rows, values: jax.Array) -> jax.Array:
+def with_slices(stack: Factor, rows, values: Factor) -> jax.Array:
     """`stack` with `values` its slices at `rows`, in its dtype, a row past its last set nowhere: a frozen
     leaf composed with the slices an adapter trains of it, as a layer multiplies by it and a merge writes
     it."""
-    return jnp.asarray(stack).at[jnp.asarray(rows)].set(jnp.asarray(values, stack.dtype), mode='drop')
+    base = stack.read_wide() if isinstance(stack, WideCopy) else stack
+    updates = values.read_wide() if isinstance(values, WideCopy) else values
+    return jnp.asarray(base).at[jnp.asarray(rows)].set(jnp.asarray(updates, base.dtype), mode='drop')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -128,10 +131,10 @@ class KeptSite:
             return jax.tree.map(lambda stack: stack[bank.layer, expert], bank.stack)
         return jax.tree.map(lambda stack: stack[expert], bank)
 
-    def composed(self, banks: Sequence, matrices: Sequence[jax.Array], own: int) -> tuple:
+    def composed(self, banks: Sequence, matrices: Sequence[Factor], own: int) -> tuple:
         """Each projection's bank (of `own` experts) with the adapter's `matrices` its rows for the experts
         it trains: the layer's whole bank, one read in place taken out of its stack."""
-        def whole(bank, trained: tuple[int, ...], values: jax.Array | None):
+        def whole(bank, trained: tuple[int, ...], values: Factor | None):
             if isinstance(bank, Layered):
                 bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
             if values is None:
@@ -142,10 +145,10 @@ class KeptSite:
 
         return self._each(whole, banks, matrices)
 
-    def banks(self, banks: Sequence, matrices: Sequence[jax.Array], own: int) -> tuple:
+    def banks(self, banks: Sequence, matrices: Sequence[Factor], own: int) -> tuple:
         """Each projection's matrices of `experts` in its bank's dtype: `matrices`, the adapter's own, and
         its bank's (of the caller's `own` groups' experts) where the adapter trains none."""
-        def alone(bank, trained: tuple[int, ...], values: jax.Array | None):
+        def alone(bank, trained: tuple[int, ...], values: Factor | None):
             if values is not None and trained == self.experts:
                 return values.astype(bank.dtype)
             frozen = self.selected(bank, own)
@@ -154,11 +157,11 @@ class KeptSite:
 
         return self._each(alone, banks, matrices)
 
-    def variant_banks(self, banks: Sequence, matrices: Sequence[jax.Array], own: int, variant: int) -> tuple:
+    def variant_banks(self, banks: Sequence, matrices: Sequence[Factor], own: int, variant: int) -> tuple:
         """Each projection's bank (of the caller's `own` groups' experts) as an adapter set's `variant` holds
         it: the rows of the experts that adapter trains its own matrices, in its bank's dtype, the bank's
         every other row, each adapter's bank whole as a merge of it alone writes it."""
-        def held(bank, trained: tuple[int, ...], values: jax.Array | None):
+        def held(bank, trained: tuple[int, ...], values: Factor | None):
             if isinstance(bank, Layered):
                 bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
             mine = [index for index, group in enumerate(trained) if group % self.variants == variant]
@@ -170,7 +173,7 @@ class KeptSite:
 
         return self._each(held, banks, matrices)
 
-    def _each(self, made: Callable, banks: Sequence, matrices: Sequence[jax.Array]) -> tuple:
+    def _each(self, made: Callable, banks: Sequence, matrices: Sequence[Factor]) -> tuple:
         """`made` of each projection's bank, its trained experts and their matrices (None where it trains
         none), each of `matrices` its next such projection's."""
         held = iter(matrices)
@@ -208,6 +211,7 @@ class BankProjection:
     variants: int = 1
     """The groups an expert its dispatch counts: an adapter set's, one an adapter (`Variants`)."""
     accepts_mxfp8: ClassVar[bool] = True
+    accepts_wide_copy: ClassVar[bool] = True
 
     def __call__(self, tokens, sizes: jax.Array, expert_ids: jax.Array, parameters: tuple
                  ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
@@ -310,7 +314,7 @@ def stated_updates(sites: tuple[LowRankSite | None, ...]) -> tuple[LowRankSite |
     return sites if any(site is not None for site in sites) else ()
 
 
-def _scaled_whole(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool:
+def _scaled_whole(matrix: Factor | formats.NvFp4 | formats.MxFp8Bank) -> bool:
     """Whether the run's recipe takes experts of `matrix`'s widths under one scale a tensor
     (`projections.Recipe.tensor_scaled`: NVFP4's), which every expert's values and every row's share."""
     held = recipe_role()
@@ -364,7 +368,7 @@ class BankReads:
         """The experts kept apart and each projection's own of them (`KeptSite.of`); None for none."""
         return KeptSite.of(self.kept, self.count, self.each)
 
-    def leaves(self) -> tuple[jax.Array, ...]:
+    def leaves(self) -> tuple[Factor, ...]:
         """The dispatch's parameters after the kernels and their scales: each update's factors, then the kept
         experts' matrices."""
         return (*(leaf for update in self.updates if update is not None for leaf in update.leaves()),

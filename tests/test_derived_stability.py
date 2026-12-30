@@ -3,8 +3,8 @@ derived chunk at its decays' edges both ways (none, every token vanishing, a liv
 the reverse), each through its value, its gradient and its gradient's tangent (every order the derived forms
 hold); the template suite's every site and regime is the portable route's own suite's
 (`test_recurrence_stability`, the plain-JAX mainloop's). A drawn input's check 1 is each derived form's own
-suite's (tests/test_algebra_derive.py, tests/test_algebra_scan.py); the families here are adversarial, where
-the fast class owes finiteness and exact zeros (docs/design/testing.md)."""
+suite's (tests/test_recurrence_chunk.py, tests/test_recurrence_forms.py); the families here are adversarial,
+where the fast class owes finiteness and exact zeros (docs/design/testing.md)."""
 
 import contextlib
 import dataclasses

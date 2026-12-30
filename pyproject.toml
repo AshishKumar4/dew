@@ -29,12 +29,12 @@ dependencies = [
     # take an input whose sharding names reduced axes.
     "flax>=0.12.10.post3,<0.12.11",
     # Dew's JAX fork and its native wheels come from pypi.dewml.dev (docs/installation.md).
-    "jax>=0.12.2.post56,<0.12.3",
+    "jax>=0.12.2.post57,<0.12.3",
     # Keep each machine's jaxlib and plugins on the same release as its Python package.
-    "jaxlib==0.12.2.post56",
+    "jaxlib==0.12.2.post57",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64 by Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.23rc16,<0.3",
+    "rime>=0.2.23rc17,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -131,11 +131,11 @@ dew = "dew._cli.main:main"
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
 # built with jaxlib from the same release on both Linux architectures. Each GPU lock resolves
 # for every machine at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post56",
-          "jax-cuda12-pjrt==0.12.2.post56",
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post57",
+          "jax-cuda12-pjrt==0.12.2.post57",
           "dew-flash-attn-cu12~=0.3.12"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post56",
-          "jax-cuda13-pjrt==0.12.2.post56",
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post57",
+          "jax-cuda13-pjrt==0.12.2.post57",
           "dew-flash-attn-cu13~=0.3.12",
           # The SASS rules' disassembler (`sass.disassembler`) on a GPU host installed from the extra
           # alone, as on one the locks build (the `ci` extra's): a host's older toolkit on the PATH, CUDA 12.8's
@@ -311,8 +311,8 @@ torchax = ["torch>=2.14,<2.15", "torchax==0.0.14.dev20260922", "accelerate>=1.15
 # cuda12 lock's, through which the plugin's XLA links a Pallas-Triton kernel as the GPU's does: without it,
 # ptxas alone assembled SwigluBackward's (4096, 4) kernel at 80 registers and an 8-byte frame where the GPUs'
 # held 124 (row 15155, FS-CERT-LINK-a100).
-kernel-compile = ["jax-cuda12-plugin==0.12.2.post56; platform_machine == 'x86_64'",
-                  "jax-cuda12-pjrt==0.12.2.post56; platform_machine == 'x86_64'",
+kernel-compile = ["jax-cuda12-plugin==0.12.2.post57; platform_machine == 'x86_64'",
+                  "jax-cuda12-pjrt==0.12.2.post57; platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc-cu12~=12.9; platform_machine == 'x86_64'",
                   "nvidia-nvjitlink-cu12~=12.9; platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc==13.4.92; platform_machine == 'x86_64'",
@@ -420,7 +420,6 @@ markers = [
     "cpu(reason): tests only the CPU lane runs (an eager dispatch, a way the CPU lane alone takes); tests/conftest.py skips them on a GPU or TPU tier, a GPU part's prepare among them",
     "compiles_at_run(reason): a behavioral GPU test with no check-1 site whose programs its run compiles as it reaches them (values its own steps compute steer what it compiles next); a GPU part's prepare skips it (tests/conftest.py), its run runs it",
     "torchax: tests whose code imports torchax, which renames torch's privateuse1 backend process-wide; CI runs these files in tasks of their own (tools/armada/ci.py)",
-    "greedy_extraction: a module or test whose template derivations extract greedily, as a run's do (`dew._cache.Passes.checked` off, tests/conftest.py's `exact_oracle`): fitting and memory, whose derivations the template tests and tests/test_algebra_laws.py hold to the exact optimum",
     "check1_shards(seeds, per_task, conditioning, conditioning_per_task): a check-1 site too long for one task, which CI runs as armada's map and judge: its (1 + REDRAW) times seeds draws sharded across map tasks of per_task each, a weighed check's (1 + REDRAW) times conditioning units in later map tasks of conditioning_per_task each (both declared where the site weighs, neither otherwise), and one judge that pools them and reports the site's row; written on the test's own decorator, of literal counts, as the plan reads it (tools/armada/ci.py `sites`)",
     "shards(units, per_task): a test's work of units too long for one task, split as check1_shards splits a check-1 site: its units 0 to units sharded across map tasks of per_task each, given them by the same environment (DEW_CHECK1_DRAWS, DEW_CHECK1_RECORDS, DEW_CHECK1_POOL), and one judge that pools them and reports the test's row; written on the test's own decorator, of literal counts, as the plan reads it (tools/armada/ci.py `sites`)",
     "shared_setup(name, by=None): tests sharing one expensive setup (a module- or class-scoped fixture's making; with by, an ASCII regular expression whose spelling holds no \\N and no inline flag, the one their parameter ids' first non-empty match keys, across tests: an id beyond ASCII, or with no match, shares nothing), kept in one group where CI splits their file; on each test's own decorator, of literals (tools/armada/session.py `shared_setups`)",

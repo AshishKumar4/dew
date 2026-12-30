@@ -4,6 +4,7 @@ on one device and on a mesh, and compiled for the Blackwell GPUs a looped model'
 
 import contextlib
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -652,13 +653,38 @@ def test_an_adapted_reads_reverse_over_a_b300s_tokens_walks_them_in_a_few_trips(
         shares, normed = mixed_sources.adapter_inputs(values, at, queries, starts=starts, bias=bias,
                                                       known=known, norm_eps=1e-6, scaled=True,
                                                       dtype=jnp.bfloat16)
-        return jnp.sum(shares) + jnp.sum(normed.astype(jnp.float32))
+        return jnp.sum(jnp.sin(shares)) + jnp.sum(normed.astype(jnp.float32))
 
     with generation.assumed("sm103"), refusals.scope():
         executable = lowered_for(jax.grad(read, argnums=(0, 2, 3, 4, 5)), specs, "sm103").compile()
+    walked = hlo.walk(hlo_module(executable))
+    by_id = {inst.id: inst for comp in walked.computations for inst in comp.instructions}
+    ops = list(hlo.instructions(walked))
     loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
-             for op in hlo.instructions(hlo_module(executable)) if op.opcode == "while"]
-    assert loops and all(trips is not None and trips.steps <= 3 for _, trips in loops), loops
+             for op in ops if op.opcode == "while"]
+    assert all(trips is not None and trips.steps <= 3 for _, trips in loops), loops
+    stats = hlo.memory_analysis(executable)
+    source_bytes = sources * math.prod(lead) * width * 2
+    assert stats is not None and stats.temp_size_in_bytes <= source_bytes, (stats, source_bytes)
+    # Count reverse `[rows, tile] @ [tile, width] -> [rows, width]` query-gradient GEMMs separately from
+    # forward `[tile, width] @ [width, rows]` score GEMMs, and confirm the tiny-K `[tile, rows] @ [rows,
+    # width]` query-mix GEMM is fused elementwise (`knot_mix`).
+    rev_q_dots = [
+        (op.name, _dot_output_shape(op.proto))
+        for op in ops
+        if _is_knot_width_dot(op.proto, by_id, rows, width)
+        and len(_dot_output_shape(op.proto)) == 2
+        and set(_dot_output_shape(op.proto)) == {rows, width}
+    ]
+    assert 1 <= len(rev_q_dots) <= 2, rev_q_dots
+    q_mix_dots = [
+        (op.name, _dot_output_shape(op.proto))
+        for op in ops
+        if _is_knot_width_dot(op.proto, by_id, rows, width)
+        and len(_dot_output_shape(op.proto)) == 2
+        and width in _dot_output_shape(op.proto) and rows not in _dot_output_shape(op.proto)
+    ]
+    assert not q_mix_dots, q_mix_dots
 
 
 @pytest.mark.parametrize("sources", [6, 17], ids=["six sources", "a core read's seventeen"])
@@ -1254,6 +1280,8 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
     formed, shifted = (np.asarray(bf16_read(epilogue), np.float64) for epilogue in (True, False))
     assert_rows_near(formed.reshape(-1, formed.shape[-1]), shifted.reshape(-1, shifted.shape[-1]),
                      "bf16 scalar read formed in XLA", scaled=2.0 ** -12)
+    _check_bf16_adapted_shift_grads(vals_np, anchor_np, at_forms, starts_np, queries_np, bias_np,
+                                    identities_np, keys_np, a_np, b_np, valid_np)
 
     def scalar_obj(st, anc, a_m, b_m, *, interpret):
         values = (*(jnp.asarray(v) for v in vals_np[:-1]), mixed_sources.Partial(st, anc))
@@ -1281,6 +1309,44 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
         ga, ta = np.asarray(g, np.float64), np.asarray(t, np.float64)
         assert_rows_near(ga.reshape(-1, ga.shape[-1]), ta.reshape(-1, ta.shape[-1]),
                          "unified _adapted_shift HVP", scaled=5e-5)
+
+
+def _check_bf16_adapted_shift_grads(vals_np, anchor_np, at_forms, starts_np, queries_np, bias_np,
+                                    identities_np, keys_np, a_np, b_np, valid_np) -> None:
+    """Verify BF16 `d_at`, `d_queries`, and `dA` parity across grouped (`batch`) and per-token (`token`)
+    weight forms against the portable forward `_formed_departure` (canonical `_normalized_stream`)."""
+    from dew.nn import attention_residuals
+
+    for form_name in ("batch", "token"):
+        def bf16_loss(at_in, q_in, a_in, *, interpret):
+            given = tuple(jnp.asarray(v, jnp.bfloat16) for v in vals_np[:-1])
+            st = jnp.asarray(vals_np[-1], jnp.bfloat16)
+            anc = jnp.asarray(anchor_np, jnp.bfloat16)
+            values = (*given, mixed_sources.Partial(st, anc))
+            tables = attention_residuals.ReadTables(
+                queries=q_in, bias=jnp.asarray(bias_np), adapter_a=a_in, adapter_b=jnp.asarray(b_np),
+                identities=jnp.asarray(identities_np), keys=jnp.asarray(keys_np))
+            if interpret:
+                out = attention_residuals._adapted_shift(
+                    values, at_in, None, jnp.asarray(starts_np), tables, valid_np, norm_eps=1e-6,
+                    scaled=True, shifted_partial=True, interpret=True)
+            else:
+                formed_v = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v
+                                 for v in values)
+                dep = attention_residuals._formed_departure(
+                    formed_v, jnp.asarray(starts_np), at_in, tables, norm_eps=1e-6, scaled=True,
+                    valid=valid_np)
+                out = (st.astype(dep.dtype) + dep).astype(st.dtype)
+            return jnp.sum(jnp.sin(out.astype(jnp.float32)))
+
+        bf16_args = (jnp.asarray(at_forms[form_name]), jnp.asarray(queries_np), jnp.asarray(a_np))
+        with jax.default_matmul_precision("highest"), rime_routes("sm100"):
+            got_grads = jax.grad(functools.partial(bf16_loss, interpret=True), argnums=(0, 1, 2))(*bf16_args)
+            ref_grads = jax.grad(functools.partial(bf16_loss, interpret=False), argnums=(0, 1, 2))(*bf16_args)
+        for label, g_got, g_ref in zip(("d_at", "d_queries", "dA"), got_grads, ref_grads, strict=True):
+            ga, ta = np.asarray(g_got, np.float64), np.asarray(g_ref, np.float64)
+            assert_rows_near(ga.reshape(-1, ga.shape[-1]), ta.reshape(-1, ta.shape[-1]),
+                             f"bf16 _adapted_shift {form_name} {label}", scaled=2.0 ** -5)
 
 
 def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
@@ -1315,3 +1381,141 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
                                            identities_np, keys_np, valid_np)
     _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
                                         bias_np, identities_np, keys_np, a_np, b_np, valid_np)
+
+
+def _dot_output_shape(inst) -> tuple[int, ...]:
+    """Matrix output shape of a `dot` or tuple-returning `__cublas*` HLO proto."""
+    shape = inst.shape.tuple_shapes[0] if inst.shape.tuple_shapes else inst.shape
+    return tuple(shape.dimensions)
+
+
+def _is_knot_width_dot(inst, by_id: dict, knots: int, width: int) -> bool:
+    """Whether HLO proto `inst` is a dot/cuBLAS contraction whose output or operand shapes carry both
+    `knots` and `width`."""
+    target = inst.custom_call_target if inst.opcode == "custom-call" else ""
+    if not (inst.opcode == "dot" or target.startswith("__cublas")):
+        return False
+    dims = {d for shape in (_dot_output_shape(inst),
+                            *(tuple(by_id[oid].shape.dimensions) for oid in inst.operand_ids
+                              if oid in by_id)) for d in shape}
+    return knots in dims and width in dims
+
+
+def _innermost_while_bodies(walked) -> list[list]:
+    """Instructions inside each innermost `while` body (expanding non-`while` calls such as fusions), or the
+    entry computation when no `while` loop exists."""
+    comps = {comp.id: comp for comp in walked.computations}
+
+    def expand(comp_id: int) -> list:
+        found, seen = [], {comp_id}
+        stack = [comp_id]
+        while stack:
+            for inst in comps[stack.pop()].instructions:
+                found.append(inst)
+                if inst.opcode != "while":
+                    for cid in inst.called_computation_ids:
+                        if cid in comps and cid not in seen:
+                            seen.add(cid)
+                            stack.append(cid)
+        return found
+
+    bodies = []
+    for comp in walked.computations:
+        for inst in comp.instructions:
+            if inst.opcode == "while" and inst.called_computation_ids:
+                body = expand(inst.called_computation_ids[0])
+                if not any(sub.opcode == "while" for sub in body):
+                    bodies.append(body)
+    return bodies or [expand(walked.entry_computation_id)]
+
+
+def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
+    """Compile `attention_residuals._adapted_shift` forward and value+grad on a compile-only B300 (`sm103`)
+    at production widths (`T=8192, D=2048, N=6, knots=3, rank=16, bf16`, across `B=1` grouped, `B=2`
+    batch-row grouped, and `B=2` per-token weights): forward takes the native `rime_gemm_` shift-epilogue
+    binary (checked directly on the forward executable and `generation.routes()`, not an unrelated reverse
+    binary), every adapter contraction lowers as a 2D GEMM (checking both dot outputs and operands), no
+    non-contiguous `(0, 2)` `[T, knots, rank]` reduction is emitted, grouped pullbacks collapse `N`
+    per-source `q_part` column reductions into 1 (`<= sources + 1` `[tile, D] -> [D]` column reductions per
+    innermost loop body), per-token pullbacks collapse `1 + 2N` query/weight GEMMs into 2 (`<= 2 * sources
+    + 2` `(knots, width)` GEMMs per innermost loop body), zero registers spill, and every loop has a concrete
+    trip count `<= 4`."""
+    from dew.nn import attention_residuals
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import declined_launches, hlo_module
+
+    width, sources, knots, rank = 2048, 6, 3, 16
+    for b, s, at_shape in ((1, 8192, (1, 1, knots)), (2, 4096, (2, 1, knots)), (2, 4096, (2, 4096, knots))):
+        specs = (
+            tuple(jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16) for _ in range(sources - 1)),
+            jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16),
+            jax.ShapeDtypeStruct(at_shape, jnp.float32),
+            jax.ShapeDtypeStruct((sources,), jnp.float32),
+            jax.ShapeDtypeStruct((knots, width), jnp.float32),
+            jax.ShapeDtypeStruct((knots, sources, width), jnp.float32),
+            jax.ShapeDtypeStruct((knots, width, rank), jnp.bfloat16),
+            jax.ShapeDtypeStruct((knots, rank, width), jnp.bfloat16),
+        )
+
+        def forward_out(given, state, anchor, at, starts, queries, bias, adapter_a, adapter_b):
+            values = (*given, mixed_sources.Partial(state, anchor))
+            tables = attention_residuals.ReadTables(
+                queries=queries, bias=bias, adapter_a=adapter_a, adapter_b=adapter_b)
+            return attention_residuals._adapted_shift(
+                values, at, None, starts, tables, None, norm_eps=1e-6, scaled=True, shifted_partial=True)
+
+        def loss(*args):
+            return jnp.sum(forward_out(*args).astype(jnp.float32))
+
+        with generation.assumed("sm103"), generation.routes() as fwd_routes, refusals.scope():
+            fwd_exe = lowered_for(forward_out, specs, "sm103").compile()
+            fwd_bins = assembled.binaries(fwd_exe)
+        assert not declined_launches(fwd_exe), declined_launches(fwd_exe)
+        assert any(r.choice is generation.Choice.GROUPED_MATMUL and r.kernel == "rime"
+                   for r in fwd_routes), fwd_routes
+        fwd_rime = [bin_info for bin_info in fwd_bins if bin_info.kind == "rime"]
+        assert any(bin_info.kernel.startswith("rime_gemm_") for bin_info in fwd_rime), fwd_rime
+        assert all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in fwd_rime), fwd_rime
+
+        with generation.assumed("sm103"), refusals.scope():
+            vg_exe = lowered_for(
+                jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 5, 6, 7, 8)), specs, "sm103").compile()
+            vg_bins = assembled.binaries(vg_exe)
+        assert not declined_launches(vg_exe), declined_launches(vg_exe)
+        vg_rime = [bin_info for bin_info in vg_bins if bin_info.kind == "rime"]
+        assert any(bin_info.kernel.startswith("rime_gemm_") for bin_info in vg_rime), vg_rime
+        assert all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in vg_rime), vg_rime
+        walked = hlo.walk(hlo_module(vg_exe))
+        by_id = {inst.id: inst for comp in walked.computations for inst in comp.instructions}
+        ops = list(hlo.instructions(walked))
+        non_minor_reduces = [
+            (op.name, tuple(op.proto.dimensions), tuple(op.proto.shape.dimensions))
+            for op in ops if op.opcode == "reduce" and tuple(op.proto.dimensions) == (0, 2)
+        ]
+        assert not non_minor_reduces, non_minor_reduces
+        rank3_adapter_dots = []
+        for op in ops:
+            if not (op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas")):
+                continue
+            shapes = [tuple(op.proto.shape.dimensions),
+                      *(tuple(by_id[oid].shape.dimensions) for oid in op.proto.operand_ids if oid in by_id)]
+            if any(len(dims) >= 3 and (set(dims) & {knots, rank}) and width in dims for dims in shapes):
+                rank3_adapter_dots.append((op.name, op.opcode, op.custom_call_target, shapes))
+        assert not rank3_adapter_dots, rank3_adapter_dots
+        loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
+                 for op in ops if op.opcode == "while"]
+        assert all(trips is not None and trips.steps <= 4 for _, trips in loops), loops
+        bodies = _innermost_while_bodies(walked)
+        if at_shape[1] == 1:
+            col_counts = [
+                sum(1 for inst in body
+                    if inst.opcode == "reduce" and tuple(inst.dimensions) == (0,)
+                    and tuple(inst.shape.dimensions) == (width,))
+                for body in bodies
+            ]
+            assert 1 <= max(col_counts) <= sources + 1, (b, s, col_counts)
+        else:
+            knot_counts = [sum(1 for inst in body if _is_knot_width_dot(inst, by_id, knots, width))
+                           for body in bodies]
+            assert sources <= max(knot_counts) <= 2 * sources + 2, (b, s, knot_counts)

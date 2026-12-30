@@ -799,20 +799,44 @@ class HloInstruction:
     """The hardware FLOPs are an upper bound, as for a group of rows of data-dependent size."""
 
 
-def _issue(op: _Instruction, elements: Mapping[str, str]) -> tuple[str | None, str | None]:
-    """Identify the product actually issued. A quantized weight can be decoded before multiplication."""
-    if op.target == _RIME_KERNEL:
-        import rime
+class _RimePlan(NamedTuple):
+    """What a launch of Rime's kernel says of its installed plan (`rime.describe_custom_call_attributes`)."""
 
-        try:
-            config = json.loads(op.config or "{}")
-        except json.JSONDecodeError:
-            # A truncated profile has no trustworthy plan. Keep the launch explicitly unpriced.
-            return "rime", None
-        call = config.get("custom_call_backend_config") if isinstance(config, dict) else None
-        attrs = call.get("attributes") if isinstance(call, dict) else None
-        plan = rime.describe_custom_call_attributes(attrs) if isinstance(attrs, str) else None
-        return ("rime", None) if plan is None else (plan["family"], plan["arithmetic"])
+    family: str
+    arithmetic: str | None
+    fused: bool | None
+    """Whether it computes more than its product; None where the plan states neither."""
+
+
+_UNPLANNED = _RimePlan("rime", None, None)
+"""A launch of Rime's kernel whose config states no plan: its family Rime's alone, its arithmetic and its
+fusion unread, the launch explicitly unpriced (`_issue`)."""
+
+
+def _rime_plan(op: _Instruction) -> _RimePlan | None:
+    """The installed kernel plan a launch of Rime's kernel states (`_RimePlan`), `_UNPLANNED` where its
+    config states none; None for any other instruction."""
+    if op.target != _RIME_KERNEL:
+        return None
+    import rime
+
+    try:
+        config = json.loads(op.config or "{}")
+    except json.JSONDecodeError:
+        # A truncated profile has no trustworthy plan. Keep the launch explicitly unpriced.
+        return _UNPLANNED
+    call = config.get("custom_call_backend_config") if isinstance(config, dict) else None
+    attrs = call.get("attributes") if isinstance(call, dict) else None
+    plan = rime.describe_custom_call_attributes(attrs) if isinstance(attrs, str) else None
+    return _UNPLANNED if plan is None else _RimePlan(plan["family"], plan["arithmetic"], plan["fused"])
+
+
+def _issue(op: _Instruction, elements: Mapping[str, str], plan: _RimePlan | None
+           ) -> tuple[str | None, str | None]:
+    """Identify the product actually issued, a Rime launch's by its `plan` (`_rime_plan`). A quantized weight
+    can be decoded before multiplication."""
+    if plan is not None:
+        return plan.family, plan.arithmetic
     if op.op not in ("dot", "convolution") and not (
             op.target and custom_call_kind(op.target) in ("gemm", "convolution", "attention")):
         return None, None
@@ -902,7 +926,7 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
             work = _instruction_flops(instruction, computation.shapes)
             flops = _summed([_hardware(work), *(body.flops for body in called)])
             bounded = (work is not None and work.bounded) or any(body.bounded for body in called)
-            family, arithmetic = _issue(instruction, computation.elements)
+            family, arithmetic = _issue(instruction, computation.elements, _rime_plan(instruction))
             model = None if work is None or work.bounded or called else (
                 0.0 if instruction.recomputed else work.model)
             found[name] = HloInstruction(instruction.op, instruction.target,
@@ -1118,6 +1142,17 @@ class Launched(NamedTuple):
     """The launch its frontend attributes name (`LAUNCH`)."""
     runs: float
     """The times one call of the module runs it: a loop's body its trips, a conditional's branches once."""
+    site: str | None = None
+    """Where JAX traced it, below the function compiled, whichever composite it was traced within
+    (`traced_site`); None where its traced name is unread."""
+    reads: tuple[str, ...] = ()
+    """The element type of each array it reads (`bf16`, `s32`), in the order it reads them: a launch's
+    operands are arrays, as JAX traces the composite or the product it runs, of arrays alone."""
+    writes: tuple[str, ...] = ()
+    """The element type of each array its custom call writes; none for XLA's own matmul."""
+    fused: bool | None = None
+    """Whether a Rime launch's installed plan says it computes more than its product (`_rime_plan`); None
+    for any other launch, or one whose plan states neither."""
 
 
 def launched_calls(source: _Source) -> list[Launched]:
@@ -1204,11 +1239,15 @@ def _launch(kind: str | None, target: str, launching: _Instruction,
     hardware = _summed(_hardware(flops) for flops, _ in counted)
     model = None if hardware is None else sum(
         0.0 if recomputed else flops.model for flops, recomputed in counted if flops is not None)
-    family, arithmetic = _issue(launching, elements)
+    plan = _rime_plan(launching)
+    family, arithmetic = _issue(launching, elements, plan)
     return Launched(kind, target, launching.config if launching.op == 'custom-call' else '', hardware, model,
                     any(flops is not None and flops.bounded for flops, _ in counted),
                     _planned((launching, *(each for each, _ in work))), family, arithmetic,
-                    launching.frontend.get(LAUNCH), runs)
+                    launching.frontend.get(LAUNCH), runs,
+                    traced_site(launching.traced[0].op_name).partition("/")[2] if launching.traced else None,
+                    tuple(elements[each] for each in launching.operands), launching.arrays,
+                    None if plan is None else plan.fused)
 
 
 def _planned(instructions: Iterable[_Instruction]) -> str | None:

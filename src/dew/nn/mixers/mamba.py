@@ -48,6 +48,7 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, sequence_blocks
+from dew.nn.joined import projected_output
 from dew.nn.kernels import (
     chunked_launch,
     generation,
@@ -68,7 +69,7 @@ from dew.nn.linear import (
     sequence_split,
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
-from dew.nn.norms import RMSNorm
+from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.precision import accumulated, accurate_exp, at_least_fp32, broadcast_summed, float32_dot_general
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.sharding import (
@@ -373,8 +374,13 @@ class Mamba(nn.Module):
         return scan_cache(rows, self.conv_kernel, self.intermediate_size, 'ssm_state',
                           (self.intermediate_size, self.state_size), wide, wide)
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is Mamba.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: RmsRead | None = None):
         decode = call.decode
         batch = x.shape[0]
         # A server's mixed call runs its rows' conv and scan apart, its projections on its one row.
@@ -420,7 +426,7 @@ class Mamba(nn.Module):
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
         gated = out * silu(gate.astype(wide))
-        return self.out_proj(gated.astype(gate.dtype))
+        return projected_output(self.out_proj, gated.astype(gate.dtype), None, _squares)
 
     def _scan(self, projected, *, starts, valid, held, sides=None, forked=None):
         """The selective scan of the convolved `[B, S, D]` inner channels, `projected` the channels, the step,

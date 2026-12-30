@@ -62,9 +62,12 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     assert site_first['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
 
 
-@pytest.mark.parametrize("key_heads,per_key", [(16, False), (32, True)])
-def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key):
-    """Only H100 training follows the reference measurement. An explicit kernel owns both products."""
+@pytest.mark.parametrize(("key_heads", "per_key", "measured"),
+                         [(16, False, set()), (32, True, {("fla", "reference")})])
+def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key, measured):
+    """Only an H100's forward and training of a decay a key dimension's (Kimi delta attention's) follow the
+    reference measurement, fla's port; a decay a head's runs on Rime there (measurements.md M-REC-H100-2).
+    An explicit kernel owns both products."""
     args = _delta_operands(key_heads, 32, per_key)
 
     def choices(device, run):
@@ -72,37 +75,14 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
 
     hopper = generation.gpu_target("NVIDIA H100 80GB HBM3")
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    assert choices(hopper, _gated_delta) == {("rime", None)}
-    assert choices(hopper, _delta_gradients) == {("rime", None), ("fla", "reference")}
+    for call in (_gated_delta, _delta_gradients):
+        assert choices(hopper, call) == (measured or {("rime", None)})
     for call in (_gated_delta, _delta_gradients):
         assert choices("sm86", call) == choices(gh200, call) == {("rime", None)}
         with generation.chosen(gated_delta_rule="fla"):
             assert choices("sm86", call) == {("fla", None)}
         with generation.chosen(gated_delta_rule="rime"):
             assert choices(hopper, call) == {("rime", None)}
-
-
-def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
-    """The document bound sizes the port's grid. Only measured training grids take the port."""
-    tokens = S((2, 1024, 16, 128), BF)
-    operands = (tokens, tokens, tokens, S(tokens.shape[:-1], F32), S(tokens.shape[:-1], BF))
-
-    def routes(bound, train=True):
-        def loss(q, k, v, g, beta, starts):
-            y, _ = recurrence_chunk.chunk_gated_delta_rule(q, k, v, g, beta, starts=starts,
-                                                           max_segments=bound)
-            return y.astype(F32).sum()
-
-        target = generation.gpu_target("NVIDIA H100 80GB HBM3")
-        run = jax.grad(loss) if train else loss
-        starts = None if bound is None else S(tokens.shape[:2], jnp.bool_)
-        return set(_measured_routes(Choice.GATED_DELTA_RULE, target, run, *operands, starts))
-
-    # A trace selects the primal before asking for its training realization.
-    assert routes(7, train=False) == routes(None, train=False) == routes(1024) == {("rime", None)}
-    assert routes(None) == routes(7) == {("rime", None), ("fla", "reference")}
-    with generation.chosen(gated_delta_rule="rime"):
-        assert routes(None) == routes(7) == {("rime", None)}
 
 
 def test_a_named_handoff_does_not_force_a_tpu_scan_on_a_gpu():
@@ -191,7 +171,7 @@ ROUTES = {
     "gated delta net, rime": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "rime"),
     "gated delta net, port": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "fla"),
     "rated scan, rime": (_rated_narrow, RATED, Choice.SSD, "rime"),
-    "rated scan, port": (_rated, RATED, Choice.SSD, "pallas"),
+    "rated scan read wide, rime": (_rated, RATED, Choice.SSD, "rime"),
     "selective scan": (_selective, CHANNELS, Choice.SELECTIVE_SCAN, "rime"),
     "diagonal scan": (_diagonal, ((S((1, 256, 256), BF), S((1, 256, 256), F32)), (ROWS, ROWS)),
                       Choice.DIAGONAL_SCAN, "rime"),
@@ -254,13 +234,13 @@ def test_an_interpreted_checked_maps_call_refuses_rime_named():
     assert refused.value.first.code == "varying", refused.value
 
 
-@pytest.mark.parametrize(("name", "choice", "kernel"), [
-    ("nemotron-h-4b-ssd", Choice.SSD, "pallas"),
-    ("nemotron-h-30b-ssd", Choice.SSD, "pallas"),
-    ("kimi-linear-kda", Choice.GATED_DELTA_RULE, "fla"),
-    ("qwen3-next-gdn", Choice.GATED_DELTA_RULE, "fla"),
+@pytest.mark.parametrize(("name", "arm", "choice", "kernel"), [
+    ("nemotron-h-4b-ssd", "dew", Choice.SSD, "rime"),
+    ("nemotron-h-30b-ssd", "dew", Choice.SSD, "rime"),
+    ("kimi-linear-kda", "hand", Choice.GATED_DELTA_RULE, "fla"),
+    ("qwen3-next-gdn", "hand", Choice.GATED_DELTA_RULE, "fla"),
 ])
-def test_the_benchmark_runs_the_layer_port_from_host_operands(name, choice, kernel):
+def test_the_benchmark_runs_the_layers_kernel_from_host_operands(name, arm, choice, kernel):
     import dataclasses
 
     bench = load("benchmark_recurrence")
@@ -269,10 +249,10 @@ def test_the_benchmark_runs_the_layer_port_from_host_operands(name, choice, kern
     with generation.assumed("sm90"):
         with jax.transfer_guard_host_to_device("disallow_explicit"):
             arms, refusals, inputs, cotangents = bench.jax_parts(shape, host=True)
-        assert not refusals.get("hand")
+        assert not refusals.get(arm)
         with generation.routes() as routes:
             program, (outputs, grads) = jax.make_jaxpr(
-                bench.forward_backward(arms["hand"]), return_shape=True)(cotangents, *inputs)
+                bench.forward_backward(arms[arm]), return_shape=True)(cotangents, *inputs)
         assert (choice, kernel) in _routes(routes)
         if shape.kind == "kda":
             # Kimi's lower bound avoids a mask the size of all key decays,

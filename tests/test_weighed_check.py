@@ -91,6 +91,21 @@ def test_the_weighed_check_passes_the_reference_against_its_reformulation():
     assert len(weighed) >= WEIGHED_DECIDED, (len(weighed), verdicts)
 
 
+def test_a_null_run_both_checks_leave_undecided_on_one_leaf_stays_undecided():
+    """The null control's runs at a weighed check of 8 seeds, too few to decide its heavy class: a run the
+    unweighted check leaves undecided and the weighed check leaves undecided on that same leaf (the output, by
+    its classes) is undecided, its findings the weighed check's own, named under its label
+    (`parity.conditioned`), which the unweighted check's undecided leaves are read against
+    (`parity.still_undecided`); named under the site's own label, they read as no leaf of it."""
+    label = "the reference against its reformulation, a weighed check of 8 seeds"
+    verdicts = null_runs(jax.jit(reference), draw, label, seeds=WEIGHED_SEEDS, runs=4,
+                         dew_fn=jax.jit(reformulated), paired=True, conditioning=8)
+    undecided = [findings for verdict, _, findings in verdicts if verdict == "inconclusive, conditioned"]
+    assert undecided, verdicts
+    named = parity.conditioned(label)
+    assert all(finding.startswith(named) for found in undecided for finding in found), verdicts
+
+
 def judged_on_its_own(dew, label: str) -> None:
     """dew.parity's `judge` of `dew` against the reference weighed, as a caller of its own draws (the
     library's load-time check) runs it: each draw's two arms, its float64 truth and its inputs, the

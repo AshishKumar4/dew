@@ -111,8 +111,7 @@ assert any(Path(jax.config.jax_compilation_cache_dir).glob("dew-program-*")), "n
 # A real native Rime e-graph saturation + exact in-process HiGHS MILP solve inside the installed wheel.
 import rime as _rime
 from dew._rime import cost as _alg_cost, pricing as _alg_pricing, terms as _alg_terms
-from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import extract as _alg_extract
+from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
 from dew.nn.kernels import setting as _alg_setting
 _closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
     *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
@@ -127,7 +126,7 @@ _outcome = _rime.native_algebra_saturate_and_extract(
     oracle_options=[("mip_rel_gap", 0.0), ("presolve", False)],
 )
 assert _outcome["verdict_telemetry"]["solved"] >= 1, _outcome["verdict_telemetry"]
-_form, _levels, *_ = _alg_extract.resolve_native_outcome(_outcome)
+_form, _levels = decode_checked_dag(_outcome["dag"]), _outcome["total_cost"]
 assert _form is not None and float(_levels[0]["valued"]) > 0.0, _levels
 print("milp solved", _outcome["verdict_telemetry"], "cost", float(_levels[0]["valued"]))
 from dew._rime import facts as _rime_facts

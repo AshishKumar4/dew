@@ -12,7 +12,10 @@ import jax
 from dew.mesh import explicit_placement, merged_partitions, mesh_axes, whole_along_placement
 from dew.nn.sharding import explicit_spec, placed_on_mesh, spec_partitions, split_axes, typed_mesh
 
-type PeerOperand = tuple[jax.Array | jax.ShapeDtypeStruct | None, int]
+type PeerOperand = (
+    tuple[jax.Array | jax.ShapeDtypeStruct | None, int]
+    | tuple[jax.Array | jax.ShapeDtypeStruct | None, int, int]
+)
 
 
 def mesh_anchor(*operands):
@@ -42,7 +45,9 @@ def _joint_explicit(first, peers: tuple[PeerOperand, ...]) -> jax.sharding.Named
     ndim = first.ndim
     all_entries: list[tuple[tuple[str, ...], ...]] = []
     any_explicit = False
-    for op, offset in ((first, 0), *peers):
+    for peer in ((first, 0), *peers):
+        op, offset = peer[0], peer[1]
+        limit = ndim if len(peer) < 3 else peer[2]
         if op is None:
             continue
         placed = explicit_placement(jax.typeof(op))
@@ -50,10 +55,10 @@ def _joint_explicit(first, peers: tuple[PeerOperand, ...]) -> jax.sharding.Named
             all_entries.append(((),) * ndim)
             continue
         raw = spec_partitions(placed.spec, op.ndim)
-        row_part = raw[offset:offset + ndim]
+        row_part = raw[offset:offset + limit]
         aligned = tuple(
             tuple(axis for axis in mesh_axes(entry) if axis in explicit)
-            if (offset + dim < op.ndim and op.shape[offset + dim] == first.shape[dim]) else ()
+            if (dim < limit and offset + dim < op.ndim and op.shape[offset + dim] == first.shape[dim]) else ()
             for dim, entry in enumerate((*row_part, *(None,) * ndim)[:ndim])
         )
         any_explicit = any_explicit or any(aligned)
@@ -96,12 +101,15 @@ def whole_rows(first, axes, whole: int, *others, peers: tuple[PeerOperand, ...] 
     return first, entries, placed
 
 
-def whole_rows_plan(first, axes, whole: int, *others, peers: tuple[PeerOperand, ...] = ()) -> tuple:
+def whole_rows_plan(first, axes, whole: int, *others, peers: tuple[PeerOperand, ...] = (),
+                    keep_trailing: int = 0) -> tuple:
     """`(typed, entries, placed)`, read from `first` and tokenwise `peers` without moving operands: computes
     the joint Explicit placement across `(first, *peers)`, moves or gathers any whole-dimension Explicit split
-    into leading row dims, and keeps any gathered or secondary unit Explicit axis in `carried` so replicated
-    rows remain planned for `manual_map`."""
+    in `[ndim - whole, ndim - keep_trailing)` into leading row dims (keeping the last `keep_trailing` dims
+    local), and keeps any gathered or secondary unit Explicit axis in `carried` so replicated rows remain
+    planned for `manual_map`."""
     lead = first.ndim - whole
+    stop = first.ndim - keep_trailing
     carried = (first, *others)
     with typed_mesh(mesh_anchor(*carried)):
         joint = _joint_explicit(first, peers) if peers else explicit_spec(first)
@@ -109,7 +117,7 @@ def whole_rows_plan(first, axes, whole: int, *others, peers: tuple[PeerOperand, 
     typed = jax.ShapeDtypeStruct(first.shape, first.dtype,
                                  sharding=jax.typeof(first).sharding if joint is None else joint)
     if placed is not None:
-        for axis in reversed(range(lead, first.ndim)):
+        for axis in reversed(range(lead, stop)):
             now = spec_partitions(jax.typeof(typed).sharding.spec, first.ndim)
             moving = mesh_axes(now[axis])
             if moving:
@@ -124,7 +132,9 @@ def whole_rows_plan(first, axes, whole: int, *others, peers: tuple[PeerOperand, 
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
-    return typed, spec_partitions(spec, first.ndim)[:lead], placed
+    parts = spec_partitions(spec, first.ndim)
+    kept = parts[:lead] + (parts[stop:] if keep_trailing else ())
+    return typed, kept, placed
 
 
 def placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,

@@ -343,7 +343,13 @@ def test_automatic_loading_keeps_its_workers_to_its_first_real_workers_bytes(mai
     records = pygrain.MapDataset.source(np.ones((64, 2**18), np.float32)).to_iter_dataset()
     host = Host(8, 64 * 2**30, worker_start=1e-6)
     before = len(psutil.Process().children(recursive=True))
-    sized = Loading(workers="auto", host=host, ram_budget_mb=1024).resolved(records, reads=1, batches=10**6)
+    # Room for two real workers and more of the least, whose bytes are the kernel's count: gVisor's takes the
+    # pages a library is mapped in for the worker's own, 520 MiB of them where Linux counts 120.
+    automatic = Loading(workers="auto", host=host, ram_budget_mb=1024)
+    least = automatic.resolved(records, reads=1, batches=10**6).sized
+    assert least is not None
+    room = dataclasses.replace(automatic, ram_budget_mb=2 * (least.worker_bytes // 2**20 + 512))
+    sized = room.resolved(records, reads=1, batches=10**6)
     assert len(psutil.Process().children(recursive=True)) == before
     assert sized.worker_count > 0 and sized.sized is not None and not sized.sized.stated
     held, _ = first_worker_bytes(records)

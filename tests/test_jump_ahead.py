@@ -25,9 +25,6 @@ from dew.telemetry.compiles import BACKEND, EVENTS, Compiles
 from dew.training import MeshSpec, Trainer
 from dew.training.planning import PlanRefused
 
-pytestmark = pytest.mark.greedy_extraction
-"""A fit search's jumps, its kernels' derivations extracted greedily as a run's are."""
-
 SEQ, ROWS, VOCAB, ROOMY = 512, 32, 32768, 2**36
 TEXT = {"text": (np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7 % VOCAB).astype(np.int32)}
 """A batch whose whole logits (16384 tokens by 32768 columns, 2 GiB) and whose four layers' activations each
@@ -52,6 +49,22 @@ class Untiled(LMObjective):
 
     def unfuse_head(self) -> str | None:
         return None
+
+
+def test_a_flax_modules_class_states_its_identity_whatever_flax_wraps_its_annotations_in():
+    """A user's Flax module whose field's hint is a generic alias (`Sourced.sources: list[str]`) states the
+    same identity for equal configurations on Python 3.14 as on 3.12. Flax wraps each callable its class
+    holds (`wrap_method_once`), on 3.14 the compiler's scope of its annotations (`__annotate_func__`) among
+    them, which reads as that scope, the class's machinery (`dew._sources.members`): read as a provider of
+    the user's, its closure's class namespace was stated, whose annotations' cache holds the `list[str]` no
+    identity states, so no step of the module kept a rung record on 3.14."""
+    from dew._stated import stated
+
+    def made() -> Sourced:
+        return Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
+                       max_seq_len=SEQ)
+
+    assert stated(made(), "a user's module") == stated(made(), "a user's module")
 
 
 def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
@@ -712,14 +725,13 @@ def test_a_step_lowered_beside_a_compile_raises_what_its_lowering_raised_only_wh
     finer split no kernel admits): the compile beside it never raises that, a start that fits never reads it,
     and the ask of that step raises it; a step lowered whole owes its work to its first ask alone, and its
     lowering, which asks its step itself, reads nothing held for it until it settles."""
-    from dew.telemetry.derivations import Recorded
     from dew.training.candidate import ProbeCosts
     from dew.training.ladder import Beside
 
-    beside, work = Beside(), (ProbeCosts(), Recorded())
+    beside, work = Beside(), ProbeCosts()
     refused = ValueError("no kernel admits the split's shape")
 
-    def refusing() -> tuple[ProbeCosts, Recorded]:
+    def refusing() -> ProbeCosts:
         raise refused
 
     assert (beside.hold((2, "finer"), refusing), beside.hold((4, "finest"), lambda: work)) == (False, True)

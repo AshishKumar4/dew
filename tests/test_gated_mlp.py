@@ -231,6 +231,14 @@ def _output_norms_skipped(next_fun, args, kwargs, context):
 
 @pytest.mark.parametrize(("gpu", "named", "around", "fields", "expected"), [
     ("sm103", {"gemm_epilogue": "fused"}, None, {}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "gdn"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "kda"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "mla"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "mamba"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "mamba2"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "mamba3"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "short_conv"}, "stored"),
+    ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "lightning"}, "stored"),
     ("sm90", {"gemm_epilogue": "fused"}, None, {}, ["rime_plan"]),
     ("sm103", {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, None, {}, ["stage"]),
     ("sm103", {"gemm_epilogue": "fused"}, "captured", {}, ["observed"]),
@@ -282,11 +290,41 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
     from dew.nn.programs import equations
 
     depth, tokens = 2048, 4096
+    overrides = dict(fields)
+    if (mixer_kind := overrides.pop("mixer_kind", None)) is not None:
+        from dew.nn.kda import KimiDeltaAttentionMixer
+        from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+        from dew.nn.mixers.lightning import LightningAttentionMixer
+        from dew.nn.mixers.mamba import MambaMixer
+        from dew.nn.mixers.mamba2 import Mamba2Mixer
+        from dew.nn.mixers.mamba3 import Mamba3Mixer
+        from dew.nn.mixers.short_conv import ShortConvMixer
+        from dew.nn.mla import MLAMixer
+
+        mixers = {
+            "gdn": GatedDeltaNetMixer(linear_num_key_heads=8, linear_num_value_heads=16,
+                                      linear_key_head_dim=128, linear_value_head_dim=128),
+            "kda": KimiDeltaAttentionMixer(linear_num_heads=16, linear_head_dim=128),
+            "mla": MLAMixer(q_lora_rank=256, kv_lora_rank=256, qk_nope_head_dim=64,
+                            qk_rope_head_dim=64, v_head_dim=128),
+            "mamba": MambaMixer(intermediate_size=2048, state_size=16, time_step_rank=64, conv_kernel=4),
+            "mamba2": Mamba2Mixer(num_heads=32, head_dim=64, state_size=64, n_groups=1, chunk_size=64),
+            "mamba3": Mamba3Mixer(expand=1, head_dim=64, state_size=64, n_groups=1, chunk_size=64),
+            "short_conv": ShortConvMixer(conv_L_cache=4),
+            "lightning": LightningAttentionMixer(num_hidden_layers=2),
+        }
+        overrides["kinds"] = {mixer_kind: LayerKind(mixer=mixers[mixer_kind])}
+        overrides["layer_types"] = (mixer_kind,)
     model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=4096,
                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
-                              dtype=jnp.bfloat16, sandwich_norms=True).clone(**fields)
+                              dtype=jnp.bfloat16, sandwich_norms=True).clone(**overrides)
     block, = model.counted_blocks()
     x = jax.ShapeDtypeStruct((1, tokens, model.emb_features), model.dtype)
+    layer_inputs = None
+    if mixer_kind == "lightning":
+        from dew.nn.inputs import LayerInputs
+
+        layer_inputs = LayerInputs(depth=jnp.zeros((1, tokens), jnp.int32))
 
     def around_block():
         if around == "intercepted":
@@ -297,14 +335,15 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
         return contextlib.nullcontext()
 
     with around_block():
-        params = jax.eval_shape(block.init, jax.random.key(0), x)
+        params = jax.eval_shape(block.init, jax.random.key(0), x, per_layer_input=layer_inputs)
     assert (NormSite.ATTENTION_OUTPUT in params["params"]) == (around != "intercepted")
 
     def applied(p, rows):
         if around == "captured":
-            return block.apply(p, rows, train=True, capture_intermediates=True, mutable=["intermediates"])[0]
+            return block.apply(p, rows, train=True, per_layer_input=layer_inputs,
+                               capture_intermediates=True, mutable=["intermediates"])[0]
         with around_block():
-            return block.apply(p, rows, train=True)
+            return block.apply(p, rows, train=True, per_layer_input=layer_inputs)
 
     def train(params, x, dy):
         y, pull = jax.vjp(applied, params, x)
@@ -334,6 +373,122 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
         assert not storing, storing
         return
     assert {((tokens, 16 * 128), "bf16"), ((tokens, 4096), "bf16")} <= storing, storing
+    if "mixer_kind" in fields:
+        from dew.nn.kernels import assembled
+        from dew.telemetry.instrumentation import declined_launches
+
+        compiled = lowered.compile()
+        assert not declined_launches(compiled), declined_launches(compiled)
+        rime_bins = [bin_info for bin_info in assembled.binaries(compiled) if bin_info.kind == "rime"]
+        assert rime_bins and all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in rime_bins), (
+            rime_bins)
+
+
+def test_sandwich_hybrid_row_sharded_epilogue_and_overridden_mla_output():
+    """A 2-device FSDP row-sharded 2-layer `GatedDeltaNet` + `CausalSelfAttention` hybrid sandwich step
+    on `sm103` stores fused output-projection squares on both layers with zero stack spills; a
+    `MultiHeadLatentAttention` subclass overriding legacy `_output(self, attention, gating)` opts out of
+    `writes_squares` and executes without unexpected keyword errors."""
+    import functools
+
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    from dew import kernels
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import WritesSquares
+    from dew.nn.kernels import assembled, refusals
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.nn.mla import MLAMixer, MultiHeadLatentAttention
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.telemetry.instrumentation import declined_launches
+    from dew.training import MeshSpec
+
+    # 1. 2x sm103 FSDP row-sharded (`fsdp=2`) 2-layer GDN + Attention hybrid sandwich step.
+    depth, tokens = 2048, 4096
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
+    layout = Layout(min_shard=1)
+    gdn = GatedDeltaNetMixer(linear_num_key_heads=8, linear_num_value_heads=16,
+                             linear_key_head_dim=128, linear_value_head_dim=128)
+    hybrid = CausalTransformer(vocab_size=1024, num_layers=2, emb_features=depth, mlp_features=4096,
+                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
+                               dtype=jnp.bfloat16, sandwich_norms=True,
+                               kinds={"gdn": LayerKind(mixer=gdn)},
+                               layer_types=("gdn", "full_attention"))
+    ids = jax.ShapeDtypeStruct((2, tokens), jnp.int32)
+    raw_vars = jax.eval_shape(hybrid.init, jax.random.key(0), ids)
+    axes_table = boxed_axes(raw_vars)
+    h_vars = nn.unbox(raw_vars)
+
+    def hybrid_loss(params, tok):
+        logits = hybrid.apply(params, tok, train=True)
+        assert isinstance(logits, jax.Array)
+        return jnp.sum(logits.astype(jnp.float32))
+
+    with (compiling_for("sm103", mesh), jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          placing(layout), boxed(axes_table),
+          kernels.use(kernels.Kernels(gemm_epilogue="fused")), jax.default_matmul_precision("tensorfloat32"),
+          refusals.scope()):
+        placed_vars = jax.tree.map(
+            lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding),
+            h_vars, layout.shardings(mesh, raw_vars))
+        placed_ids = jax.ShapeDtypeStruct(ids.shape, ids.dtype, sharding=NamedSharding(mesh, P("fsdp", None)))
+        lowered = jax.jit(jax.value_and_grad(hybrid_loss)).trace(placed_vars, placed_ids).lower()
+        compiled = lowered.compile()
+    assert not declined_launches(compiled), declined_launches(compiled)
+    summed = ((depth // fused_gemm.SUMMED.divisor, tokens), "f32")
+    stored = [call.signature[0][0] for call, _ in kernel_launches(lowered) if summed in call.signature[1]]
+    assert stored.count(((tokens, 16 * 128), "bf16")) >= 2 and stored.count(((tokens, 4096), "bf16")) >= 2, (
+        stored)
+    rime_bins = [bin_info for bin_info in assembled.binaries(compiled) if bin_info.kind == "rime"]
+    assert rime_bins and all(bin_info.frame == 0 and bin_info.registers > 0 for bin_info in rime_bins), (
+        rime_bins)
+
+    # 2. Subclass overriding legacy `_output(self, attention, gating)` opts out without `TypeError`.
+    class _ScaledMLA(MultiHeadLatentAttention):
+        def _output(self, attention, gating):
+            return 2.0 * super()._output(attention, gating)
+
+    @dataclasses.dataclass(frozen=True)
+    class _ScaledMLAMixer(MLAMixer):
+        def build(self, ctx):
+            factory = super().build(ctx)
+            return functools.partial(_ScaledMLA, **factory.keywords)
+
+    base_mla = MLAMixer(q_lora_rank=16, kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8,
+                        v_head_dim=8)
+    scaled_mla = _ScaledMLAMixer(q_lora_rank=16, kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8,
+                                 v_head_dim=8)
+    m_base = CausalTransformer(vocab_size=64, num_layers=1, emb_features=32, mlp_features=64,
+                               num_heads=4, num_kv_heads=4, head_dim=16, max_seq_len=8,
+                               dtype=jnp.bfloat16, sandwich_norms=True,
+                               kinds={"mla": LayerKind(mixer=base_mla)}, layer_types=("mla",))
+    m_scaled = m_base.clone(kinds={"mla": LayerKind(mixer=scaled_mla)})
+    b_base, = m_base.counted_blocks()
+    b_scaled, = m_scaled.counted_blocks()
+    rng = np.random.default_rng(20922)
+    x_s = jnp.asarray(rng.normal(size=(1, 8, 32)).astype(np.float32), jnp.bfloat16)
+    v_s = nn.unbox(b_base.init(jax.random.key(1), x_s))
+    def _writes(block):
+        return isinstance(block.self_attn, WritesSquares) and block.self_attn.writes_squares
+
+    assert b_base.apply(v_s, method=_writes)
+    assert not b_scaled.apply(v_s, method=_writes)
+    y_base = b_base.apply(v_s, x_s, method=lambda block, rows: block.self_attn(rows))
+    y_scaled = b_scaled.apply(v_s, x_s, method=lambda block, rows: block.self_attn(rows))
+    assert isinstance(y_base, jax.Array) and isinstance(y_scaled, jax.Array)
+    assert_rows_near(np.asarray(y_scaled, np.float64).reshape(-1, 32),
+                     np.asarray(2.0 * y_base, np.float64).reshape(-1, 32),
+                     "overridden MLA _output observable", scaled=1e-5)
+    # Full sandwich block executes cleanly without passing `squares` to legacy `_output`.
+    out_block = b_scaled.apply(v_s, x_s, train=True)
+    assert isinstance(out_block, jax.Array) and out_block.shape == x_s.shape
 
 
 def test_the_gated_mlp_retains_the_named_down_input():

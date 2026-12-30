@@ -30,8 +30,8 @@ second's read until its sixth."""
 SEEDS = 16
 """Each site's declared seeds."""
 
-TIED = recurrence.Hooks(decay='scalar', coupled='momentum', write_bound=1.0, scale=KEYS ** -0.5)
-UNTIED = recurrence.Hooks(decay='scalar', coupled='momentum', write_bound=1.0, scale=KEYS ** -0.5,
+TIED = recurrence.Hooks(decay='scalar', coupled='momentum', scale=KEYS ** -0.5)
+UNTIED = recurrence.Hooks(decay='scalar', coupled='momentum', scale=KEYS ** -0.5,
                           erase='untied')
 
 
@@ -136,7 +136,7 @@ def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
     gate: the chunked op's and the decode step's output is the token recurrence's 2^127 and their final
     memory 2^126, each finite, where the query's read of the entering memory before its decay passed float32's
     largest."""
-    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', write_bound=1.0, scale=1.0)
+    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', scale=1.0)
     query = jnp.full((1, 1, 1, 4), 0.5, jnp.float32)
     key = jnp.zeros((1, 1, 1, 4), jnp.float32).at[..., 0].set(1.0)
     value = jnp.full((1, 1, 1, 1), 2.0 ** 126, jnp.float32)
@@ -160,7 +160,7 @@ def test_a_momentum_cancelling_past_float32s_range_carries_finite():
     entering 2^127 there: the chunked op's outputs and final pair are the decode step's, finite, where the
     entering momentum weighed by the tokens' summed write gates, -2^128, overflowed before the memory's term
     joined it."""
-    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', write_bound=1.0, scale=1.0)
+    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', scale=1.0)
     along = jnp.zeros((1, 2, 1, 2), jnp.float32).at[..., 0].set(1.0)
     value = jnp.zeros((1, 2, 1, 2), jnp.float32).at[..., 0].set(2.0 ** 127)
     zero, one = jnp.zeros((1, 2, 1), jnp.float32), jnp.ones((1, 2, 1), jnp.float32)
@@ -191,7 +191,7 @@ def test_a_coupled_momentum_runs_in_a_shard_map_that_checks_varying_axes():
 def assert_chunks_are_the_decode_steps(query, key, erase, value, beta, momentum_decay, state):
     """The chunked op's outputs and final pair the decode step's a token at a time, bit for bit, each finite,
     a row and head of tokens `[1, S, 1, ...]` under unit memory decays and the erase keys their own."""
-    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', erase='untied', write_bound=1.0, scale=1.0)
+    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', erase='untied', scale=1.0)
     zero = jnp.zeros(beta.shape, jnp.float32)
     given = Chunk(query, key, value, log_decay=zero, beta=beta, momentum_decay=momentum_decay,
                   erase_key=erase, state=state)
@@ -308,3 +308,24 @@ def test_an_exact_zero_decay_is_differentiated_finite():
     np.testing.assert_array_equal(np.asarray(grads[3][:, [3, 7, 11]]), 0.0)
 
 
+def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():
+    """A float32 pair replayed and differentiated over float64 tokens (`recurrence_coupled.forms`' `replay`
+    and `backward`) carries the pair in float64; its first token starting a document, no gradient reaches the
+    pair entering it."""
+    from dew.nn.kernels import recurrence_coupled
+    from dew.nn.kernels.recurrence_forms import RESET, Transition
+
+    rng = np.random.default_rng(1454)
+    shapes = {"q": (CHUNK, KEYS), "k": (CHUNK, KEYS), "v": (CHUNK, VALUES), "g": (CHUNK,), "beta": (CHUNK,),
+              "p": (CHUNK, KEYS), "mu": (CHUNK,)}
+    with jax.enable_x64(new_val=True):
+        chunk = {name: jnp.asarray(rng.standard_normal(shape) / (8 if name in "qkp" else 1), jnp.float64)
+                 for name, shape in shapes.items()}
+        chunk.update(g=-jnp.abs(chunk["g"]), mu=-jnp.abs(chunk["mu"]), beta=jax.nn.sigmoid(chunk["beta"]),
+                     **{RESET: jnp.arange(CHUNK) % 7 == 0})
+        walk = recurrence_coupled.forms(Transition.of(chunk, delta=True, scale=1.0))
+        entering = jnp.zeros((2, KEYS, VALUES), jnp.float32)
+        outputs, leaving = walk.replay(chunk, entering)
+        d_entering, _ = walk.backward(chunk, entering, jnp.ones_like(leaving), jnp.ones_like(outputs))
+    assert (outputs.dtype, leaving.dtype, d_entering.dtype) == (jnp.float64, jnp.float64, jnp.float32)
+    np.testing.assert_array_equal(d_entering, np.zeros(entering.shape, np.float32))

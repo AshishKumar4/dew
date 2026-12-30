@@ -82,6 +82,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "memory_blend": {
         "generation": ("sm90", "sm80"),
+        "op": ("memory_blend", "stream_mix"),
         "dtype": ("bfloat16", "float32"),
         "width": ("64", "2048"),
     },
@@ -120,7 +121,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "recurrence": {
         "generation": ("sm90", "sm80"),
         "form": ("gated delta net", "kimi delta attention", "write gate", "rated scan"),
-        "kernel": ("xla", "fla", "pallas", "rime"),
+        "kernel": ("xla", "fla", "rime"),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },
@@ -252,9 +253,8 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (5415, ("sm90", "128", "1", "float32", "none")),
     ),
     "recurrence": (
-        (5330, ("sm90", "rated scan", "pallas", "bfloat16", "packed")),
+        (5330, ("sm90", "rated scan", "rime", "bfloat16", "packed")),
         (5409, ("sm80", "gated delta net", "fla", "bfloat16", "packed")),
-        (5409, ("sm80", "rated scan", "pallas", "bfloat16", "one")),
     ),
     "short_conv": (
         (5411, ("sm80", "0.8b", "bfloat16", "packed")),

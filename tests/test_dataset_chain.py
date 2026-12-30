@@ -11,7 +11,7 @@ import pytest
 from data_support import Questioned, WideDraw
 from resumed_support import positioned
 
-from dew.data import Dataset, Loading, Memory, mix, text
+from dew.data import Dataset, Loading, Memory, concat, mix, text
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Configured, ObjectiveData, Pipeline, Rejected
@@ -462,6 +462,61 @@ def test_a_batched_map_that_keeps_its_rows_makes_each_group_once_however_its_row
     with pytest.raises(ValueError):
         compile(drawn.shuffle(seed=1).batch(2), read="memory", loading=READ)
     compile(grouped.shuffle(seed=1).batch(2), read="memory", loading=READ)
+
+
+@pytest.mark.parametrize("join", [mix, concat], ids=["mix", "concat"])
+def test_a_join_whose_members_leave_no_order_over_its_rows_is_refused_as_it_compiles(join):
+    """A global shuffle over two corpora, one filtered: a memory read filters it over the whole source, and
+    shuffles what the two hold; an indexed read filters it as it reads, so no order over both is known, and
+    the chain is refused as it compiles, not at its first batch. A memory read of a mix by tokens measures
+    its members' targets and shuffles it whole."""
+    joined = join([Memory(rows("a", 6)).filter(lambda row: row["i"] % 2 == 0), Memory(rows("b", 3))])
+    held = compile(joined.shuffle(seed=1).batch(6), read="memory", loading=READ)
+    assert len(next(iter(held.train(DataPartition())))["i"]) == 6
+    compile(joined.batch(6), read="indexed", loading=READ)
+    with pytest.raises(ValueError):
+        compile(joined.shuffle(seed=1).batch(6), read="indexed", loading=READ)
+    if join is mix:
+        tokens = [Memory([{"text": np.full(4, 3, np.int32)} for _ in range(6)]) for _ in "ab"]
+        weighed = compile(mix(tokens, by="tokens").shuffle(seed=1).batch(2), read="memory", loading=READ)
+        assert len(next(iter(weighed.train(DataPartition())))["text"]) == 2
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_of_its_own(read):
+    """A training read cut per share (a filter after its shuffle) whose chain repeats nowhere repeats each
+    share past the whole shuffle it begins with: each pass draws each of the share's rows once, in an order
+    of its own, as `shuffle(seed).repeat()` reads them; so does each shuffled member of a mix, and a
+    concatenation shuffled whole. A shuffle of the share's endless repeat drew them with replacement, 24
+    to 28 of 40 rows a pass."""
+    def corpus(origin: int, count: int) -> Memory:
+        return Memory([{"i": np.int64(100 * origin + index)} for index in range(count)])
+
+    one, two = DataPartition(), DataPartition(1, 2)
+    chains = ((corpus(0, 12).shuffle(seed=1), {0: 12}, (one, two)),
+              (concat([corpus(0, 12), corpus(1, 12)]).shuffle(seed=1), {0: 12, 1: 12}, (one, two)),
+              (mix([corpus(0, 12).shuffle(seed=1), corpus(1, 12).shuffle(seed=2)]), {0: 12, 1: 12}, (one,)))
+    for chain, held, partitions in chains:
+        data = compile(chain.filter(_kept).batch(4), read=read, loading=READ)
+        for partition in partitions:
+            seen = collections.defaultdict(list)
+            with contextlib.closing(data.train(partition)) as stream:
+                for batch in itertools.islice(stream, 18):
+                    for index in np.asarray(batch["i"]).tolist():
+                        seen[index // 100].append(index)
+            for origin, count in held.items():
+                size = count // partition.count
+                passes = [seen[origin][at:at + size] for at in range(0, 3 * size, size)]
+                assert all(len(set(each)) == size for each in passes)
+                assert len({*passes[0], *passes[2]}) == size and passes[0] != passes[1] != passes[2]
+    # Rows a stream before the shuffle, which then shuffles in its window, repeat at their root and read on
+    # past their first pass: made so by a step on a pool of its own, or joined from a mix cut per share.
+    pooled = corpus(0, 12).map(_same, identity="same@1", pool="threads")
+    nested = concat([mix([corpus(0, 4), corpus(1, 4)]), corpus(2, 4)])
+    for streamed in (pooled, nested):
+        data = compile(streamed.shuffle(seed=1, streamed=4).filter(_kept).batch(4), read=read, loading=READ)
+        with contextlib.closing(data.train(one)) as stream:
+            assert len(list(itertools.islice(stream, 9))) == 9
 
 
 def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():

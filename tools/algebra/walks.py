@@ -1,6 +1,6 @@
 """An extracted form's terms evaluated over a region's values as Dew computes them (`evaluator`: Dew's
-products, `float32_dot_general`, or a mainloop's own; every other term the engine's, `value_of`): a scan's
-carry split's forms (`dew.algebra.carry`) and a dev-time candidate's (`tools.algebra.error`)."""
+products, `float32_dot_general`, or a caller's own; every other term the engine's, `value_of`): a dev-time
+candidate's (`tools.algebra.error`)."""
 
 from __future__ import annotations
 

@@ -100,7 +100,7 @@ def _check_tangent_case(qualified, form, policy, primals, *, wide):
     if wide:
         # At float64 the truth has the same precision. The generator checks range and normal outputs.
         case = generate._TangentCase.of(qualified, form, primals, {})
-        with generate._generating(policy, tangents.TARGET):
+        with generate._generating(policy):
             assert case.strict(emitted), (qualified, policy)
         return
 
@@ -116,7 +116,7 @@ def _check_tangent_case(qualified, form, policy, primals, *, wide):
     pulled = (*operands, *results)
     truth = tangents.with_transpose(tangents.true_tangent(form.meaning, count, form.truth), count,
                                     len(values))
-    with generate._generating(policy, tangents.TARGET):
+    with generate._generating(policy):
         ours = jax.jit(tangents.with_transpose(emitted, count, len(values)))
         reference = jax.jit(tangents.with_transpose(written, count, len(values)))
         for family, drawn in (("drawn", form.cases.draw), *form.cases.families.items()):

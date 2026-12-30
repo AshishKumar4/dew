@@ -11,6 +11,7 @@ from arm_arithmetic import ahead_on_the_host
 from arm_store import ShapedAlike
 from attention_oracle import attention_on_par
 from contract_support import normal_drawn
+from flax import linen as nn
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from sharded import assert_runs_per_shard
 
@@ -19,6 +20,7 @@ from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import selection
 from dew.nn.kernels.generation import assumed, chosen, compile_only_gpus, gpu_mesh, gpu_target, unplaced
+from dew.nn.kv_cache import KVCache, KVSpec, KVStore
 from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 BLOCK = 32
@@ -296,6 +298,56 @@ def test_a_split_decode_fills_the_multiprocessors_of_the_gpu_it_is_placed_on():
     (eight, few), (whole, many) = placed(8), placed(card.multiprocessors)
     assert (eight, whole) == ((8, card.shared_limit), (card.multiprocessors, card.shared_limit))
     assert 1 < few < many
+
+
+class WindowedStep(nn.Module):
+    """A decode step over a paged store of `key` and `value` `[B, S, H, D]`, each row's query reading the last
+    `window` slots before its length, every one where None, by the device's paged kernel."""
+
+    window: int | None
+
+    @nn.compact
+    def __call__(self, query, key, value, lengths):
+        rows, capacity, kv_heads, width = key.shape
+        store = KVStore.open(self, KVSpec(KVCache(page_size=64), rows, capacity, kv_heads, width, key.dtype))
+        if not self.has_variable("cache", "written"):
+            self.variable("cache", "written", lambda: True)
+            return None
+        store.write(key, value, jnp.broadcast_to(jnp.arange(capacity), (rows, capacity)))
+        starts = None if self.window is None else jnp.maximum(lengths - self.window, 0)
+        kernel = store.paged_kernel(query, softcap=None, arithmetic=False, named="auto", sinks=None,
+                                    windowed=starts is not None, window=self.window)
+        assert kernel == "rime"
+        return store.decode(query, lengths, kernel, None, starts, window=self.window)
+
+
+def test_a_windowed_decode_step_splits_the_keys_its_window_holds():
+    """A windowed layer's decode step over a long cache on a B300 takes its keys in as many splits as one over
+    a cache no longer than its window, fewer than one that walks every slot takes: planned over the slots
+    its cache lends it, each split walked a sliver of the window and left a part to merge. What it attends
+    is the reference's over the window's keys, on par in float64 (check 1)."""
+    from test_contracts_attention import _composites
+
+    slots, window = 4096, 256
+    draw = normal_drawn(29, (1, 4, 64), (1, slots, 2, 64), (1, slots, 2, 64), dtype=jnp.bfloat16)
+
+    def attended(query, key, value, *, window=window):
+        step, lengths = WindowedStep(window), jnp.full((1,), key.shape[1], jnp.int32)
+        with assumed("sm103"):
+            cache = step.init(jax.random.key(0), query, key, value, lengths)["cache"]
+            return step.apply({"cache": cache}, query, key, value, lengths, mutable=["cache"])[0]
+
+    def splits(window, slots):
+        query, key, value = draw(0)
+        call, = [call for call in _composites(jax.make_jaxpr(functools.partial(attended, window=window))(
+            query, key[:, :slots], value[:, :slots]), include_decode=True)
+                 if call["name"] == "rime.attention_decode_split_kv"]
+        return call["requested_splits"]
+
+    assert 1 < splits(window, slots) == splits(None, window) < splits(None, slots)
+    assert_as_exact(attended, lambda query, key, value: scaled_dot_product_attention(
+        query[:, None], key[:, -window:], value[:, -window:], implementation="reference")[:, 0], draw,
+                    "a windowed decode step", seeds=8)
 
 
 @pytest.mark.mesh(devices=2)

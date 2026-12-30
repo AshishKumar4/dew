@@ -480,12 +480,14 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
                     value_dim: int, dtype: str, page_size: int, *, value_dtype: str, softcap: bool,
                     sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
-                    precision: str, band_width: int | None = None, carried: bool = False) -> str | None:
+                    precision: str, band_width: int | None = None, walks: int | None = None,
+                    carried: bool = False) -> str | None:
     """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
     keys' leading columns where `in_key`, or codes and their scales in a cache's `quantized` format; its
-    `sinks` a head's, or each query's own (`query_sinks`); from a `carried` state of keys read elsewhere.
+    `sinks` a head's, or each query's own (`query_sinks`); from a `carried` state of keys read elsewhere; of
+    whose keys a row walks at most `walks`, which its split is planned over (`planned_keys`).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
     themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
@@ -493,7 +495,8 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
     another. None where it takes them."""
     return _decode_declined(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim,
                             dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
-                            spans, sources, in_key, quantized, query_sinks, precision, band_width, carried)
+                            spans, sources, in_key, quantized, query_sinks, precision, band_width, walks,
+                            carried)
 
 
 @on_device
@@ -502,11 +505,12 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                      page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
                      in_key: bool,
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
-                     band_width: int | None, carried: bool) -> str | None:
+                     band_width: int | None, walks: int | None, carried: bool) -> str | None:
     """`decode_declined`'s verdict on the device whose `facts` its launches' plans read (`decode_plans`,
     `composites.common._plan_of`), in the run's forms (`accurate`) its launches state."""
-    _, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype, page_size,
-                             softcap=softcap, sinks=sinks, ids=False, accurate=accurate)
+    _, reason = decode_plans(sm, rows, queries, planned_keys(keys, walks), heads, kv_heads, head_dim,
+                             value_dim, dtype, page_size, softcap=softcap, sinks=sinks, ids=False,
+                             accurate=accurate)
     if reason is not None:
         return reason
     if page_size:
@@ -521,15 +525,15 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
             (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
+    state = () if not carried else (*(held((rows, heads, queries), jnp.float32),) * 2,
+                                    held((rows, queries, heads, value_dim), jnp.float32))
     stored = (dtype,) if in_key else (dtype, value_dtype)
     operands = (held((rows, queries, heads, head_dim), dtype),
                 tuple(held(pool, kind if form is None else form.code_dtype)
                       for pool, kind in zip(pools, stored, strict=True)),
                 whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
-                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band,
-                (held((rows, heads, queries), jnp.float32), held((rows, heads, queries), jnp.float32),
-                 held((rows, queries, heads, value_dim), jnp.float32)) if carried else ())
+                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band, state)
 
     def launch(query, pools, owner, start, end, lengths, sink, scales, band, state):
         bias = None if not band else composites.Bias("band", (band[0],), band[1])
@@ -538,10 +542,18 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
                                        value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
-                        softcap=1.0 if softcap else None, scale=None, precision=precision,
+                        softcap=1.0 if softcap else None, scale=None, precision=precision, walks=walks,
                         carried=composites.Carried(*state) if state else None)
 
     return generation.unplaced(lambda: composites.declined(sm, launch, *operands))
+
+
+def planned_keys(keys: int, walks: int | None) -> int:
+    """The keys a decode step's split is planned over (`decode_plans`): the most a row of it walks (`walks`),
+    of the `keys` its cache lends it, or all of those where no bound is known. The launch divides the span a
+    row walks between its splits, so one planned over keys no query sees took more of them, each a launch's
+    threads and a part to merge, than its walk fills."""
+    return keys if walks is None else min(keys, walks)
 
 
 def furthest(ends: jax.Array) -> jax.Array:
@@ -553,32 +565,35 @@ def furthest(ends: jax.Array) -> jax.Array:
 def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
            reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
            scale: float | None = None, precision: jax.lax.PrecisionLike = None,
-           bias: composites.Bias | None = None, carried: composites.Carried | None = None) -> jax.Array:
+           bias: composites.Bias | None = None, walks: int | None = None,
+           carried: composites.Carried | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
     (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
     each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
     own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads those; any
     other its spans, to their furthest key: each row's `reach` `[B]` where its caller made it beside the spans
-    (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its split
-    (`decode_splits`): one runs `attention_decode_direct`, more `attention_decode_split` (its launches at
-    that count and their merge, which folds the sinks; its derivative the direct walk's); a host targeting
-    no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its products at
-    the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
+    (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its split over the
+    keys a row walks at most, `walks` where its caller bounds them (`decode_splits`, `planned_keys`): one runs
+    `attention_decode_direct`, more `attention_decode_split` (its launches at that count and their merge,
+    which folds the sinks and a carried state; its derivative the direct walk's); a host targeting no GPU runs
+    the direct launch's meaning, which walks the keys once whatever the count. Its products at the call's
+    `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
     `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
     and its planner's probe alike. A `carried` state (`composites.Carried`: `[B, H, T]` natural statistics,
-    `[B, T, H, Dv]` values) is the softmax's before the cache's first key, which the direct launch starts from
-    and a split's merge folds: keys read elsewhere, as a loop's later pass reads its own window's beside its
-    first pass's store (`pass_keys.carried`)."""
+    `[B, T, H, Dv]` values) is the softmax's before the cache's first key, the output rounded once after both:
+    keys read elsewhere, as a loop's later pass reads its own window's beside its first pass's store
+    (`pass_keys.carried`) and a block drafter its block's beside its context (`block_draft.block_state`)."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
-                    scale=scale, precision=products_precision(query.dtype, precision), carried=carried)
+                    scale=scale, precision=products_precision(query.dtype, precision), walks=walks,
+                    carried=carried)
 
 
 def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
              sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
              reach: jax.Array | None = None, bias: composites.Bias | None = None,
-             carried: composites.Carried | None = None) -> jax.Array:
+             walks: int | None = None, carried: composites.Carried | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in the run's forms, their products at
     `precision`."""
     held = spans.per_query()
@@ -593,7 +608,7 @@ def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, sp
     scale = float(head_dim ** -0.5 if scale is None else scale)
     sinks = None if sinks is None else sinks.astype(jnp.float32)
     splits = 1 if sm is None else decode_splits(
-        sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
+        sm, rows, queries, planned_keys(cache.length, walks), heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
         ids=visible is not None and visible.query_ids is not None)
     given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,

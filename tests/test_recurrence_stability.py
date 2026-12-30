@@ -58,14 +58,13 @@ from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.numerics import Numerics
 from dew.parity_stages import staged_units
 
-SITES = {'scalar delta': recurrence.Hooks(decay='scalar', scale=KEY_WIDTH ** -0.5, write_bound=1.0),
-         'vector delta': recurrence.Hooks(decay='vector', scale=KEY_WIDTH ** -0.5, write_bound=1.0),
+SITES = {'scalar delta': recurrence.Hooks(decay='scalar', scale=KEY_WIDTH ** -0.5),
+         'vector delta': recurrence.Hooks(decay='vector', scale=KEY_WIDTH ** -0.5),
          'scalar write': recurrence.Hooks(decay='scalar', delta=False, write_gate=True),
          'gated': recurrence.Hooks(decay='scalar', gates=recurrence.Gates(), l2norm=True),
          'rated': recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)}
-"""The template's families as hooks: the gated delta rule's decay a head and a key dimension (its draws'
-sigmoid write gates of unit keys declared, `write_bound`), a decay with a write gate and no delta rule, the
-gated delta net's formed gates, and Mamba2's rated decay."""
+"""The template's families as hooks: the gated delta rule's decay a head and a key dimension, a decay with a
+write gate and no delta rule, the gated delta net's formed gates, and Mamba2's rated decay."""
 
 PORTABLE_SITES = {**SITES, 'turned': TURNED, 'mamba3': dataclasses.replace(TURNED, reads='apart')}
 """The portable math's sites: the template's families, and a state turning its key pairs (`Hooks.turns`)
@@ -291,9 +290,9 @@ GRADIENT_HEADS = 16
 head each, which two heads do not resolve within 512 seeds."""
 
 RATED_HEADS = 64
-"""A rated decay's value heads, in its gradient arms and the SSD port's: its rate, a head's one factor of
+"""A rated decay's value heads, in its gradient arms and its GPU kernel's: its rate, a head's one factor of
 every token's decay, did not resolve within 512 seeds at 16 heads under aligned keys, decays near zero, the
-decay bound and steep then mild, and the port's final memory, every element of a head's a sum over the
+decay bound and steep then mild, and the kernel's final memory, every element of a head's a sum over the
 same few steps, not at 2 heads under resets on chunk edges and spread gates (A100, receipt
 gate-1341-ssd-port-sizing)."""
 
@@ -307,11 +306,11 @@ def restarting(fn, regime: str):
 
 
 @functools.cache
-def _scan_arms(name, regime, *, port=False, gradients=True):
+def _scan_arms(name, regime, *, rime=False, gradients=True):
     """Same program for all draws with the same layout. Only the reset layout binds a document
     bound and reinstates starts outside the differentiable operands. Length is an input shape."""
     hooks = PORTABLE_SITES[name]
-    scan = ssd_port if port else functools.partial(chunk_on, 'xla')
+    scan = rime_scan if rime else functools.partial(chunk_on, 'xla')
     arms = (functools.partial(scan, hooks, chunk_size=CHUNK, **bounded(regime)),
             functools.partial(token_by_token, hooks))
     return tuple(with_gradients(restarting(fn, regime)) for fn in arms) if gradients else arms
@@ -382,32 +381,32 @@ def the_accurate_portable_gradient_is_as_exact_as_the_recurrences(name, regime):
         test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime)
 
 
-def ssd_port(hooks, *args, **kwargs):
-    """`chunk` with its rated scan on mamba_ssm's kernels (`recurrence_chunk.SCAN`'s 'pallas', the SSD
-    port), interpreted off a GPU as the CPU suite runs a port a call names, at the default product
-    precision its fp32 products are declared at (`recurrence_chunk._port_precision`; the suite's lanes
-    configure 'highest')."""
-    with row_names_port("ssd", "pallas"):
+def rime_scan(hooks, *args, **kwargs):
+    """`chunk` with its rated scan on Rime's linear rule (`recurrence_chunk.SCAN`'s 'rime'), at the default
+    product precision its fp32 products are declared at (`recurrence_chunk._port_precision`; the suite's
+    lanes configure 'highest')."""
+    with row_names_port("ssd", "rime"):
         return chunk(hooks, *args, **kwargs)
 
 
-PORT_SEEDS = {
+SCAN_SEEDS = {
     'decays near one': (8, 16), 'decays near zero': (8, 256), 'the decay bound': (8, 512),
     'aligned keys': (8, 32), 'resets on chunk edges': (8, 8), 'saturated gates': (8, 16),
     'spread gates': (32, 128), 'a long sequence': (8, 8), 'a fading memory': (8, 256),
     'steep then mild': (8, 128),
 }
-"""Forward and gradient counts for the SSD port at RATED_HEADS, sized against mamba_ssm on A100."""
+"""Forward and gradient counts for the rated scan's GPU kernel at RATED_HEADS, sized against mamba_ssm on an
+A100 (for the Pallas port of its kernels Rime's linear rule replaced)."""
 
 
 def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
-    """mamba_ssm's own scan (`ssd_support.mamba_side`) on the regime's draws in the port's chunks, the SSD
-    port's reference: a port is held to its upstream's own code at its dtype (testing.md), whose fp32
-    products are one TF32 as the port's are (`fla_gdn._dot`); an arm the gate runs as given
+    """mamba_ssm's own scan (`ssd_support.mamba_side`) on the regime's draws in the scan's chunks, the rated
+    scan's upstream reference: a kernel is held to its upstream's own code at its dtype (testing.md), whose
+    fp32 products are one TF32 as Rime's are; an arm the gate runs as given
     (`upstream_support.upstream_arm`), its declared seeds a block and their redraw in later blocks: a
     block's draws are one call's heads (`mamba_side`), whose state passing launches a program each head on
     CUDA's grid z, at most 65,535 (a 512-seed block of `RATED_HEADS` 32,768; the staged 2,560 seeds' 163,840
-    exceeded it). Its results are the port's tree: the output and final memory, and where `gradients`
+    exceeded it). Its results are the scan's tree: the output and final memory, and where `gradients`
     every operand's gradient, on the host: a block's every seed's held on a GPU filled a tier process's share
     (a fading memory's 256 seeds, row 6755's theme). With it the
     draw its check takes (`upstream_arm`'s): `(arm, drawn)`."""
@@ -439,27 +438,28 @@ def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
                         keyed=lambda operands, *cotangents: operands)
 
 
-def _port_case(regime, *, gradients):
-    """Check each output, final memory and (for training) cotangent against live mamba_ssm.
-    The token recurrence supplies float64 truth. The GPU prepare needs only the first draw's shapes."""
+def _scan_case(regime, *, gradients):
+    """Check each output, final memory and (for training) cotangent of the rated scan on Rime's linear rule
+    against live mamba_ssm. The token recurrence supplies float64 truth. The GPU prepare needs only the first
+    draw's shapes."""
     hooks = SITES['rated']
-    forward, backward = PORT_SEEDS[regime]
+    forward, backward = SCAN_SEEDS[regime]
     seeds = backward if gradients else forward
     draws = (functools.partial(cotangents, hooks, regime) if gradients else
              functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS))
     upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=gradients)
-    port, truth = _scan_arms('rated', layout(regime), port=True, gradients=gradients)
-    label = "the SSD port's gradient" if gradients else "the SSD port"
-    assert_as_exact(port, upstream, ShapedAlike(drawn), f"{label} under {regime}",
+    scan, truth = _scan_arms('rated', layout(regime), rime=True, gradients=gradients)
+    label = "the Rime SSD scan's gradient" if gradients else "the Rime SSD scan"
+    assert_as_exact(scan, upstream, ShapedAlike(drawn), f"{label} under {regime}",
                     seeds=seeds, truth_fn=truth)
 
 
-def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
-    _port_case(regime, gradients=False)
+def the_rime_ssd_scan_stays_finite_and_exact_where_chunked_forms_break(regime):
+    _scan_case(regime, gradients=False)
 
 
-def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
-    _port_case(regime, gradients=True)
+def the_rime_ssd_scans_gradient_is_as_exact_as_the_recurrences(regime):
+    _scan_case(regime, gradients=True)
 
 
 def bf16(operands: Chunk, hooks) -> Chunk:

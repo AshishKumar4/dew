@@ -226,18 +226,20 @@ def _tuning_run(tmp_path, name, kernels, **model):
 
 
 def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
-    """Read the measured timings of the LM's Mamba-2 launches back through the tuning store."""
+    """Read the measured timings of the LM's gated delta rule launches (fla's port) back through the tuning
+    store."""
     from process_support import dew_train
 
-    from dew.nn.kernels import mamba_ssd, pick_store
+    from dew.nn.kernels import fla_gdn, pick_store
 
-    mixer = {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 32, "n_groups": 2,
-                                         "state_size": 32, "chunk_size": 32}}
-    run, environment, path = _tuning_run(tmp_path, "tuned", {"ssd": "pallas"},
+    mixer = {"class": "gated_delta_net", "fields": {"linear_num_key_heads": 2, "linear_num_value_heads": 4,
+                                                  "linear_key_head_dim": 32, "linear_value_head_dim": 32,
+                                                  "linear_conv_kernel_dim": 4}}
+    run, environment, path = _tuning_run(tmp_path, "tuned", {"gated_delta_rule": "fla"},
                                           dtype="bfloat16", emb_features=64, mixer=mixer)
     dew_train(tmp_path, environment, run)
     picks, _ = pick_store._read(path)
-    assert any(isinstance(op, mamba_ssd.ChunkState) and pick.timings for (op, _), pick in picks.items())
+    assert any(isinstance(op, fla_gdn.ChunkFwdH) and pick.timings for (op, _), pick in picks.items())
 
 
 def an_lm_run_whose_launches_are_tokamaxs_refuses_to_tune(tmp_path):
