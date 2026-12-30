@@ -342,61 +342,85 @@ def test_a_whole_sequence_calls_query_side_ids_stay_on_the_queries_it_keeps(read
     assert not queries_own & set(gathered), gathered
 
 
+_EXPLICIT_READS = {"documents every row shares beside each row's bits along data": "data",
+                   "causal cross documents along sequence beside their runs": "sequence",
+                   "windowed places beside documents along sequence": "sequence",
+                   "windowed places every row's beside rows along data by their lengths": "data"}
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("read", ["documents every row shares beside each row's bits along data",
-                                  "causal cross documents along sequence beside their runs"])
+@pytest.mark.parametrize("read", list(_EXPLICIT_READS))
 def test_an_explicit_calls_documents_are_read_on_each_devices_own_rows_as_off_any_mesh(read):
-    """An xla attention call on an Explicit mesh of two devices: 64 queries of four rows split along data,
-    over documents `[1, K]` every row shares and each row's own packed bits `[B, W, Q]` (a window of
-    8 (r + 1) keys behind each query of row r) beside them, which each device reads at its own rows, the
-    shared documents laid out to them there (`attention_masks._on_shards`); or 32 queries of one head over
-    64 keys split along sequence, causal, of cross documents (`segment_ids` beside `key_segment_ids`) and
-    runs of keys `[B, Q, R, 2]` split alike, whose keys' documents are sorted and searched whole over the
-    keys at the queries' rows (`attention_masks._sides_laid`). It computes what the call off any mesh does,
-    forward and back."""
+    """An xla attention call on an Explicit mesh of two devices, its ids split as its tokens are or given
+    whole: 64 queries of four rows along data, over documents `[1, K]` every row shares beside each row's
+    own packed bits `[B, W, Q]` (a window of 8 (r + 1) keys behind each query of row r), which each device
+    reads at its own rows, the shared documents laid out to them there (`attention_masks._each_rows`); 32
+    queries of one head over 64 keys along sequence, causal, of cross documents (`segment_ids` beside
+    `key_segment_ids`) and runs of keys `[B, Q, R, 2]`; a causal window over places `[B, S]` beside
+    documents along sequence; and one over places given whole beside rows along data by their key lengths.
+    A call's key side, its documents, its places and its keys' order without documents, is read whole over
+    the keys at the queries' rows, where its sorts, searches and gathers in document order read along it
+    (`attention_masks._sides_laid`, `_runs`). It computes what the call off any mesh does, forward and
+    back."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(21466)
-    shared = read.startswith("documents")
-    rows, queries, keys, heads = (4, 64, 64, 2) if shared else (2, 32, 64, 1)
+    axis = _EXPLICIT_READS[read]
+    rows, queries, keys, heads = ((2, 32, 64, 1) if read.startswith("causal") else
+                                  (4 if axis == "data" else 2, 64, 64, 2))
     query = jnp.asarray(rng.normal(size=(rows, queries, heads, 16)), jnp.float32)
     key, value = (jnp.asarray(rng.normal(size=(rows, keys, heads, 16)), jnp.float32) for _ in range(2))
     places = np.arange(keys)
-    key_documents = np.where(places < 40, 1, 2)[None]
-    if shared:
+    key_documents = np.where(places < 40, 1, 2)
+    laid, whole = PartitionSpec(axis) if axis == "data" else PartitionSpec(None, axis), PartitionSpec()
+    named = {"causal": True}
+    if read.startswith("documents"):
         # Bit b of word w of row r whether query q sees key 32 w + b: its own and the 8 (r + 1) - 1 before.
         behind = places[:, None] - places[None, :]
         seen = np.stack([(behind >= 0) & (behind < 8 * (r + 1)) for r in range(rows)])
         bits = np.sum(seen.reshape(rows, queries, 2, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64),
                       axis=-1)
-        ids = (key_documents, np.swapaxes(bits, 1, 2).astype(np.uint32).view(np.int32))
-    else:
+        ids = {"segment_ids": (key_documents[None], whole),
+               "key_runs": (np.swapaxes(bits, 1, 2).astype(np.uint32).view(np.int32), laid)}
+        named = {}
+    elif read.startswith("causal"):
         query_documents = np.where(np.arange(queries) < 20, 1, 2)
-        bounds = np.where(query_documents == 1, 0, 40), np.where(query_documents == 1, 40, keys)
-        runs = np.broadcast_to(np.stack(bounds, -1)[None, :, None], (rows, queries, 1, 2))
-        ids = (np.broadcast_to(query_documents, (rows, queries)),
-               np.broadcast_to(key_documents, (rows, keys)), runs)
-    ids = tuple(jnp.asarray(each, jnp.int32) for each in ids)
+        first = query_documents == 1
+        bounds = np.stack([np.where(first, 0, 40), np.where(first, 40, keys)], -1)
+        ids = {"segment_ids": (np.broadcast_to(query_documents, (rows, queries)), laid),
+               "key_segment_ids": (np.broadcast_to(key_documents, (rows, keys)), laid),
+               "key_runs": (np.broadcast_to(bounds[None, :, None], (rows, queries, 1, 2)), laid)}
+    elif read.startswith("windowed places beside"):
+        # Places two apart, so a window of eight places holds a query's own key and the three before it.
+        ids = {"segment_ids": (np.broadcast_to(key_documents, (rows, keys)), laid),
+               "query_places": (np.broadcast_to(2 * places, (rows, keys)), laid),
+               "key_places": (np.broadcast_to(2 * places, (rows, keys)), laid)}
+        named["sliding_window"] = 8
+    else:
+        # A window of 16 places past each row's last key still holds a key of it.
+        ids = {"key_value_seq_lengths": (np.asarray([64, 62, 60, 58]), laid),
+               "query_places": (np.broadcast_to(100 + places, (rows, keys)), whole),
+               "key_places": (np.broadcast_to(100 + places, (rows, keys)), whole)}
+        named["sliding_window"] = 16
+    names = tuple(ids)
 
-    def attended(query, key, value, *ids):
-        if shared:
-            documents, words = ids
-            return attention.scaled_dot_product_attention(
-                query, key, value, segment_ids=documents, key_runs=attention_masks.KeyBits(words),
-                implementation="xla")
-        query_documents, key_documents, runs = ids
-        return attention.scaled_dot_product_attention(
-            query, key, value, segment_ids=query_documents, key_segment_ids=key_documents, key_runs=runs,
-            causal=True, implementation="xla")
+    def attended(query, key, value, *given):
+        given = dict(zip(names, given, strict=True))
+        if read.startswith("documents"):
+            given["key_runs"] = attention_masks.KeyBits(given["key_runs"])
+        if "query_places" in given:
+            given["places"] = given.pop("query_places"), given.pop("key_places")
+        return attention.scaled_dot_product_attention(query, key, value, **given, **named,
+                                                      implementation="xla")
 
     pulled = _pulled_back(attended)
-    alone = jax.jit(pulled)(query, key, value, *ids)
-    axis = "data" if shared else "sequence"
+    arrays = tuple(jnp.asarray(each, jnp.int32) for each, _ in ids.values())
+    alone = jax.jit(pulled)(query, key, value, *arrays)
     mesh = Mesh(np.asarray(jax.devices()[:2]), (axis,), axis_types=(AxisType.Explicit,))
-    laid = PartitionSpec("data") if shared else PartitionSpec(None, "sequence")
     with jax.set_mesh(mesh):
-        held = tuple(jax.device_put(each, NamedSharding(mesh, laid if each.shape[0] > 1 else PartitionSpec()))
-                     for each in (query, key, value, *ids))
+        held = (*(jax.device_put(each, NamedSharding(mesh, laid)) for each in (query, key, value)),
+                *(jax.device_put(each, NamedSharding(mesh, spec))
+                  for each, (_, spec) in zip(arrays, ids.values(), strict=True)))
         found = jax.jit(pulled)(*held)
     for got, expected in zip(found, alone, strict=True):
         assert_rows_near(got, expected, read, scaled=2e-6)

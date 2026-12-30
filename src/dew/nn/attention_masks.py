@@ -301,12 +301,13 @@ def _on_shards(local: Callable[..., jax.Array], spans: KeySpans, *whole: jax.Arr
                        for each in whole))
 
 
-def _each_rows(spans: KeySpans) -> KeySpans:
-    """`spans` with each array of one row every row shares (a call's documents `[1, K]` beside its rows' own
-    packed words) laid out to the rows the others hold: its readers walk each row's arrays together. On a
-    device's own rows (`_on_shards`), those rows alone, never a copy of the call's."""
-    rows = max(leaf.shape[0] for leaf in jax.tree.leaves(spans))
-    return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *leaf.shape[1:])), spans)
+def _each_rows[Rowed](arrays: Rowed) -> Rowed:
+    """`arrays`, a tree of a call's arrays each of its rows first (`KeySpans`, `_per_query`'s operands), with
+    each of one row every row shares (a call's documents `[1, K]` beside its rows' own packed words) laid out
+    to the rows the others hold: their readers walk each row's arrays together. On a device's own rows
+    (`_on_shards`), those rows alone, never a copy of the call's."""
+    rows = max(jnp.shape(leaf)[0] for leaf in jax.tree.leaves(arrays))
+    return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *jnp.shape(leaf)[1:])), arrays)
 
 
 def _reads(spans: KeySpans) -> jax.Array:
@@ -353,16 +354,18 @@ def _reads_words(queries, keys, words):
     return jax.lax.scan(visit, live, blocks)[0]
 
 
-def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int,
-          keys: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int, keys: int,
+          plan: jax.sharding.NamedSharding | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Each row's key indices in document order `[B, K]`, and where each query's document runs in it,
     `[lo, hi)` `[B, Q]` int32: a stable sort of the keys' ids (in any order), so a document's keys keep
-    their index order; without ids, every key in index order, one run."""
+    their index order; without ids, every key in index order, one run, laid as a call's key and query sides
+    are at its `plan` (`_sides_laid`), as its ids' would lie."""
     from .kernels import generation
 
     if key_ids is None:
         order = jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys))
-        return order, jnp.zeros((batch, queries), jnp.int32), jnp.full((batch, queries), keys, jnp.int32)
+        return (_laid(plan, order, ("rows", None)), _laid(plan, jnp.zeros((batch, queries), jnp.int32)),
+                _laid(plan, jnp.full((batch, queries), keys, jnp.int32)))
 
     order = jnp.argsort(key_ids, axis=1, stable=True)
     ordered = jnp.take_along_axis(key_ids, order, axis=1)
@@ -397,9 +400,7 @@ def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
 
     from .sharding import manual_map, typed_mesh
 
-    rows = np.broadcast_shapes(keyed.shape[:1], *(x.shape[:1] for x in wanted))
-    keyed = jnp.broadcast_to(keyed, rows + keyed.shape[1:])
-    wanted = tuple(jnp.broadcast_to(x, rows + x.shape[1:]) for x in wanted)
+    keyed, *wanted = _each_rows((keyed, *wanted))
     found = named_partitions(((keyed, ("rows", None)), *((x, ("rows", "queries")) for x in wanted)),
                              ("rows", "queries"))
     if found is None:
@@ -494,7 +495,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     floor, bound = start, end
     query_ids, key_ids = (None, None) if segment_ids is None else _sides_laid(plan, document_ids(segment_ids))
     positions = None if positions is None else _sides_laid(plan, positions)
-    order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys)
+    order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys, plan)
     present = run_hi > run_lo
     if segment_ids is not None:
         # A document's first and last keys in document order are its smallest and largest key index.
@@ -545,7 +546,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         # Without places a chunk counts a query by its own key's index (`slots`, a cross call's aligned
         # place, else its own index).
         query_places, key_places = (
-            (place, jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)))
+            (place, _laid(plan, jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)),
+                          ("rows", None)))
             if positions is None else positions)
         wanted = chunk_of(query_places, chunk)
         by_places.append((chunk_of(key_places, chunk), wanted, wanted))
