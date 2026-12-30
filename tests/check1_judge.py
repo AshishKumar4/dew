@@ -231,17 +231,15 @@ def _hard_past(label: str, verdict: Verdict, drawn_for, held: int, past: list) -
     for index, (named, power) in enumerate(zip(verdict.labels, verdict.powers, strict=True) if past else ()):
         every = functools.reduce(_Draws.joined, (payload["draws"][index] for _, _, payload in past),
                                  drawn_for(index)(0, held))
-        over, unresolved = _judgement(every, named, site_tails(verdict.seeds), ratio_rule=_no_ratio,
-                                      power=power, deferring=verdict.defers_to is not None)
+        # No leaf's ratio left to find: the pool's own judgement reads each seed's once.
+        over, unresolved = _judgement(every, named, site_tails(verdict.seeds), power=power,
+                                      deferring=verdict.defers_to is not None,
+                                      ratios=dict.fromkeys(range(len(every.names))))
         found += over
         deferred += unresolved
     if found:
         raise GateFailure(found)
     return deferred
-
-
-def _no_ratio(*_, **__) -> None:
-    """No ratio's finding (`_hard_past`): the pool's own judgement reads each seed's ratio once."""
 
 
 def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Callable, int]]:

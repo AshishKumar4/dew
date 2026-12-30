@@ -1022,13 +1022,14 @@ dimension's decay, its own write weighed (RWKV6's), apart from its own write und
 the delta rule before the update."""
 
 RIME_FORWARD = {"primal": ("primal",)}
-"""The order Rime's launches hold of the linear rule written at a gate under a decay a head (the cells' linear
-rule's, Mamba-3's): its forward alone, its training refused until its launches give each step's decay
-gradient its own (ledger 21335, `recurrence_chunk._trains_written`)."""
+"""The order Rime's launches hold of the linear rule under a decay a head (the cells' linear rule's,
+Mamba-3's): its forward alone, its decay's training refused until its launches give each step's decay
+gradient its own (ledger 21335, `recurrence_chunk._trains_decay`)."""
 
 
 def _rime_orders(delta: bool, per_key: bool) -> dict:
-    """The order sets Rime's launches hold of a cell's rule (`RIME_FORWARD` for a head's written decay)."""
+    """The order sets Rime's launches hold of a cell's rule (`RIME_FORWARD` for the linear rule's decay a
+    head)."""
     return PRODUCT_ORDER_SETS if delta or per_key else RIME_FORWARD
 
 
@@ -1039,7 +1040,7 @@ RIME_DELTA_UNITS = (
     + tuple((*cell, taken) for cell in RIME_READOUTS for taken in _rime_orders(*cell[:2])))
 """The Rime chunked rules' cells: the delta rule or the linear rule, a head's decay or a key dimension's, a
 row whole or packed documents, read after each update or in `RIME_READOUTS`' readouts, over the order sets a
-rule bound per product runs (`PRODUCT_ORDER_SETS`), a head's written decay its forward alone."""
+rule bound per product runs (`PRODUCT_ORDER_SETS`), the linear rule's decay a head its forward alone."""
 
 RIME_DELTA_CUTS = (0, 30, 101)
 """The packed cells' documents' first tokens over 130: a tail alone, a chunk and a tail, a tail; the row's

@@ -789,6 +789,36 @@ def test_a_pipeline_of_layers_reading_their_depth_trains_the_loss_of_the_plain_l
                     seeds=PIPELINE_SEEDS["depth"], truth_fn=stepped_twin(model, variables, 16))
 
 
+LIGHTNING_RIME = {"layer_types": ("lightning",) * 2, "kinds": {"lightning": {"mixer": {
+    "class": "lightning_attention", "fields": {"num_hidden_layers": 2, "block_size": 64}}}}}
+"""Two of MiniMax's lightning layers in Rime's chunks of 64."""
+
+
+def test_a_lightning_stacks_training_step_takes_rimes_backward_launches():
+    """Two bf16 lightning layers of two heads 64 wide (`LIGHTNING_RIME`) as the stack stages them for an H100:
+    one scanned run under a remat policy recomputing each block (`RematPolicy()`), its training step traced.
+    Its heads' decays are constants of each layer's place in the stack (`lightning.LightningAttention`'s
+    slopes), which no derivative reaches through the scan or the remat, so Rime's refusal of a decay a head's
+    gradient (`recurrence_chunk._trains_decay`, ledger 21335) leaves the step on Rime's backward launches."""
+    from dew.nn import programs
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.kernels import generation
+
+    model = tiny(num_layers=2, emb_features=128, num_heads=2, num_kv_heads=2, max_seq_len=128,
+                 dtype="bfloat16", remat=RematPolicy(), **LIGHTNING_RIME)
+    ids = jnp.zeros((2, 128), jnp.int32)
+    params = nn.unbox(jax.eval_shape(lambda: model.init(jax.random.key(0), ids)))["params"]
+
+    def loss(params, ids):
+        return jnp.mean(jnp.asarray(model.apply({"params": params}, ids), jnp.float32))
+
+    with generation.assumed("sm90"), generation.chosen(layer_scan="scanned"):
+        program = jax.make_jaxpr(jax.grad(loss))(params, jax.ShapeDtypeStruct(ids.shape, ids.dtype))
+    launched = {each.params["name"] for each in programs.equations(program.jaxpr)
+                if each.primitive.name == "composite" and each.params["name"].startswith("rime.")}
+    assert {"rime.recurrence_chunk_bwd_dq_dh", "rime.recurrence_chunk_bwd_wy_key"} <= launched, launched
+
+
 GLM5_SCAN_SEEDS = 8
 """GLM-5-Next's scanned forward's declared draws of tokens for check 1 against the unrolled one's, sized by
 `seeds_for` paired with the unrolled forward on the CPU."""

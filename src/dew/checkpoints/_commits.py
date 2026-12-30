@@ -7,10 +7,14 @@ there for Orbax's twenty minutes, to end on a timeout that names neither the pro
 
 Here a commit ends once every write of its process has (`_failures`), and a pool's persistent saves meet at
 agreements in place of the barriers, as each is submitted, written and committed (`Commits`): a failure ends
-the save on every process, each on its own or on a `PeerFailure` naming the first that met one."""
+the save on every process, each on its own or on a `PeerFailure` naming the first that met one. Process 0
+commits between the two agreements, both inside the wait Orbax's thread begins with, and the writes keep the
+save's deadline (`OPTIONS`) where Orbax kept its own past the first agreement, which ended process 0's thread
+before its commit while its peers waited at the second for it."""
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
@@ -18,11 +22,20 @@ from typing import NamedTuple
 import jax
 import orbax.checkpoint as ocp
 from etils import epath
-from orbax.checkpoint._src.futures import future
+from orbax.checkpoint._src.futures import future, synchronization
 
 from dew._cleanup import attempted
-from dew._coordination import PeerFailure, agreed, agreeing_apart, by_rank, every_process, from_every_process
+from dew._coordination import (
+    PeerFailure,
+    agreed,
+    agreed_values,
+    agreeing_apart,
+    by_rank,
+    every_process,
+    from_every_process,
+)
 from dew._interrupts import HEARD
+from dew._records import integers
 from dew.checkpoints._published import generation
 from dew.checkpoints._room import says_full
 
@@ -86,13 +99,18 @@ def _raised(own: Sequence[BaseException]) -> None:
 
 class _Writes:
     """This process's writes of a save as the one future its commit thread waits for: every one of them ended,
-    then `settled` with what they failed on, which raises it."""
+    by `until` (`time.monotonic`) where it is given, else by the timeout the thread waits with, then `settled`
+    with what they failed on, which raises it."""
 
-    def __init__(self, writes: Sequence[future.Future], settled: Callable[[Sequence[_Failure]], None]):
-        self._writes, self._settled = writes, settled
+    def __init__(self, writes: Sequence[future.Future], settled: Callable[[Sequence[_Failure]], None],
+                 until: float | None = None):
+        self._writes, self._settled, self._until = writes, settled, until
 
     def result(self, timeout: float | None = None) -> None:
-        self._settled(_failures(self._writes, None if timeout is None else time.monotonic() + timeout))
+        until = self._until
+        if until is None and timeout is not None:
+            until = time.monotonic() + timeout
+        self._settled(_failures(self._writes, until))
 
     def cancel(self) -> None:
         for write in self._writes:
@@ -146,7 +164,38 @@ def _agreed_already(*, key: str, timeout_ms: int) -> None:
 
 
 OPTIONS = ocp.AsyncOptions(barrier_sync_fn=_agreed_already)
-"""The options of a checkpointer whose saves `Commits.over` joins, with `FILES`."""
+"""The options of the saves `Commits.over` joins, with `FILES`: its `timeout_secs` the deadline each process's
+writes of a save keep, counted from its commit's start (`Commits`); Orbax's checkpointer takes them
+`untimed`."""
+
+UNTIMED = 100 * 365 * 24 * 3600
+"""Orbax's own deadline of a commit `Commits` joins, past any run (a century): Orbax checks it past the
+agreements, where it would end process 0's commit thread with every peer waiting for that commit."""
+
+
+def operations_aligned() -> None:
+    """Bring this process's count of Orbax's saves to the furthest any process of the pool reached, every
+    process at one meeting, as each of the pool's own saves begins (`Checkpoints._submit`, `_store`). Orbax
+    numbers each save of a process's writers by one count, the pool's and its disk's alike, and a save of the
+    pool's names the barriers its processes meet at by that number (`AsyncCheckpointer.save`): a local save
+    one process never began (its writer unopened, a failure raised before Orbax counts it, a run that ended
+    there and a handle the pool saves through after) leaves that process's count behind the others', and the
+    pool's save waiting at barriers no other process names."""
+    counted = synchronization.OperationIdGenerator
+
+    def count() -> int:
+        return int(counted.get_current_operation_id())
+
+    _, told = agreed_values("the pool's count of Orbax saves", count, lambda reached: reached)
+    furthest = max(integers(told, "each process's count of Orbax saves"))
+    while count() < furthest:
+        counted.next_operation_id()
+
+
+def untimed() -> ocp.AsyncOptions:
+    """`OPTIONS` as Orbax's checkpointer of the saves `Commits.over` joins takes them: no deadline of its own
+    (`UNTIMED`), the writes keeping theirs."""
+    return dataclasses.replace(OPTIONS, timeout_secs=UNTIMED)
 
 FILES = ocp.options.FileOptions(skip_sync_file_validations=True)
 """A save's destination checked and cleared by the write that makes its directory, whose failure the others
@@ -161,31 +210,31 @@ class Commits:
         self._stream: str | None = None
 
     def over(self, writer: ocp.AsyncCheckpointer) -> ocp.AsyncCheckpointer:
-        """`writer`, each of its saves submitted, written and committed on every process or on none."""
+        """`writer` (of `untimed` options), each of its saves submitted, written and committed on every
+        process or on none."""
         commits, submit = writer._async_manager, writer.save
         begin, begun = commits.start_async_commit, [False]
-
-        def written(stream: str, failures: Sequence[_Failure]) -> None:
-            _met(stream, "checkpoint write", failures)
-            if jax.process_index() != 0:
-                # Process 0 commits the step next, and says whether it did.
-                _met(stream, "checkpoint commit", ())
 
         def start_async_commit(directory: epath.Path, commit_futures: Sequence[future.Future],
                                on_commit_callback: Callable[[], None]) -> None:
             stream = self._stream
             assert stream is not None, "a commit begins in its save"
 
-            def commit() -> None:
-                failures = []
-                try:
-                    on_commit_callback()
-                except Exception as failed:
-                    failures = [_Failure(failed)]
-                _met(stream, "checkpoint commit", failures)
+            def committed(failures: Sequence[_Failure]) -> None:
+                """Every process's writes agreed, then process 0's commit, which it makes here, so no
+                deadline of Orbax's stands between the two and every process leaves with the one outcome."""
+                _met(stream, "checkpoint write", failures)
+                commit = []
+                if jax.process_index() == 0:
+                    try:
+                        on_commit_callback()
+                    except Exception as failed:
+                        commit = [_Failure(failed)]
+                _met(stream, "checkpoint commit", commit)
 
             begun[0] = True
-            begin(directory, [_Writes(commit_futures, lambda failures: written(stream, failures))], commit)
+            until = time.monotonic() + OPTIONS.timeout_secs
+            begin(directory, [_Writes(commit_futures, committed, until)], lambda: None)
 
         def save(*args, **options) -> None:
             if self._stream is None:

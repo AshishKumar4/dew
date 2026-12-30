@@ -99,7 +99,7 @@ final step: 10 latest: 10
 |---|---|
 | `directory` | Where the persistent checkpoints go: a path on a filesystem every process shares, or a bucket (`gs://...`). One numbered subdirectory per step. |
 | `keep` | Latest full states to retain, unioned with best-K and post-hoc snapshots. An int is latest-N; `Keep` also adds periodic, wall-time-spaced and predicate-selected checkpoints. |
-| `local_directory`, `local_every` | A path on every host's own disk where `fit` also writes the latest checkpoint every `local_every` steps, keeping the one before it until the next is written. Both or neither. |
+| `local_directory`, `local_every` | A path on every host's own disk where `fit` also writes the latest checkpoint every `local_every` steps, keeping the one before it until the next is written. A step written there again keeps its earlier copy, which a resume reads until every host's part of the new one has landed. Both or neither. |
 
 | Member | Meaning |
 |---|---|
@@ -299,7 +299,7 @@ When the disk fills up, the run keeps training by default (`Checkpoints(director
 - A save in the middle of the run is skipped. The tracker receives `CheckpointSkipped` with the step, and `Checkpoints.skipped` lists it.
 - The run's last save waits for room, for up to `wait` seconds (3600 by default). It tries again when space appears, and otherwise after 15 seconds, then twice as long each time, up to 10 minutes. After you free space you can make it try at once: press Enter at its terminal, or send SIGUSR1 to process 0 with the `kill` command it prints. Windows has no SIGUSR1. With `wait=0` the save raises instead.
 
-A full disk or quota is an `OSError` with `ENOSPC` or `EDQUOT`, or a storage error while the directory has less room than the save needs plus 64 MiB. Any other failure, such as a missing permission or a read-only filesystem, is raised at once. When one process of a pool runs out of room, all of them recover together. A quota that the free space does not show deletes nothing.
+A full disk or quota is an `OSError` with `ENOSPC` or `EDQUOT`, or a storage error while the directory has less room than the save needs plus 64 MiB. A host's local copies are judged by the same rule, on that host's own disk. Any other failure, such as a missing permission or a read-only filesystem, is raised at once. When one process of a pool runs out of room, all of them recover together. A quota that the free space does not show deletes nothing.
 
 `faults="raise"` ends the run at the first save that is short of room and deletes nothing.
 
