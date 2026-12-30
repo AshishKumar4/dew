@@ -27,7 +27,7 @@ from orbax.checkpoint.checkpoint_manager import MultiprocessingOptions
 
 from dew._coordination import agreed, agreed_values, by_rank
 from dew._files import locked, unlocked
-from dew._interrupts import interrupts_let
+from dew._interrupts import interrupts_held, interrupts_let
 from dew._records import JSON, integer, integers, json_value, listed, record, text
 from dew.checkpoints._handlers import _handler, _local_types
 from dew.checkpoints._replicas import Grid, _covered
@@ -144,16 +144,28 @@ def kept() -> Iterator[None]:
     step through the chosen step's last read, reads the saves it listed as it listed them, listed once
     (`latest`). It takes no lock itself: the first is taken where the pool lists its local saves together
     (`held`), inside that agreement, so a process refused it fails there with its peers told."""
-    _HOLDS.keeping += 1
+    # Its count taken and given back each whole under a hold, inside the block whose exit gives it back, so an
+    # interrupt lands with none half taken nor kept past its read (the review of the swept reads: one landing
+    # as a kept read began left its count taken and its listing standing, and the process's next read of a
+    # handle at the same address took that listing for its own, entering no agreement of the pool's listing
+    # where its peers did).
+    depth: int | None = None
     try:
+        with interrupts_held():
+            depth = _HOLDS.keeping
+            if not depth:
+                _HOLDS.listed.clear()
+            _HOLDS.keeping = depth + 1
         yield
     finally:
-        _HOLDS.keeping -= 1
-        if not _HOLDS.keeping:
-            _HOLDS.listed.clear()
-            for key, hold in list(_HOLDS.held.items()):
-                if not (hold.reads or hold.moves):
-                    _let_go(key, hold)
+        if depth is not None:
+            with interrupts_held():
+                _HOLDS.keeping = depth
+                if not depth:
+                    _HOLDS.listed.clear()
+                    for key, hold in list(_HOLDS.held.items()):
+                        if not (hold.reads or hold.moves):
+                            _let_go(key, hold)
 
 
 class Published(ocp.path.atomicity.AtomicRenameTemporaryPath):
@@ -187,16 +199,28 @@ def _standing(directory: str, *, moving: bool = False) -> Iterator[None]:
     opened the step's place after the writer set that save aside). Each is taken inside the agreement of
     the pool's work it is part of, on this process alone. A read where no directory stands takes no lock
     and makes none."""
+    stood: tuple[tuple[int, int], _Hold] | None = None
+    try:
+        # Taken whole or not at all, and given back whole: an interrupt lands with no hold half counted (the
+        # review of the swept reads), the wait for another's move alone let in.
+        with interrupts_held():
+            stood = _stood(directory, moving)
+        yield
+    finally:
+        if stood is not None:
+            with interrupts_held():
+                _unstood(*stood, moving)
+
+
+def _stood(directory: str, moving: bool) -> tuple[tuple[int, int], _Hold] | None:
+    """This thread's hold of `directory` (`_standing`) taken and counted; None where no directory stands."""
     held = _HOLDS.held
     try:
-        fd: int | None = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     except FileNotFoundError:
         if moving:
             raise
-        fd = None
-    if fd is None:
-        yield
-        return
+        return None
     stat = os.fstat(fd)
     key = (stat.st_dev, stat.st_ino)
     if (hold := held.get(key)) is None:
@@ -207,7 +231,7 @@ def _standing(directory: str, *, moving: bool = False) -> Iterator[None]:
         unheld = False
     if moving or unheld:
         try:
-            locked(hold.fd, shared=not moving)
+            interrupts_let(lambda: locked(hold.fd, shared=not moving))
         except BaseException:
             if unheld:  # This scope's descriptor, held by none.
                 os.close(hold.fd)
@@ -215,16 +239,19 @@ def _standing(directory: str, *, moving: bool = False) -> Iterator[None]:
             raise
     hold.moves += moving
     hold.reads += not moving
-    try:
-        yield
-    finally:
-        hold.moves -= moving
-        hold.reads -= not moving
-        if not hold.moves and (hold.reads or _HOLDS.keeping):
-            if moving:
-                locked(hold.fd, shared=True)  # The reads it was taken inside hold it shared again.
-        elif not hold.moves:
-            _let_go(key, hold)
+    return key, hold
+
+
+def _unstood(key: tuple[int, int], hold: _Hold, moving: bool) -> None:
+    """`_stood`'s hold given back: its read or move uncounted, shared again where reads stand in it, else let
+    go."""
+    hold.moves -= moving
+    hold.reads -= not moving
+    if not hold.moves and (hold.reads or _HOLDS.keeping):
+        if moving:
+            locked(hold.fd, shared=True)  # The reads it was taken inside hold it shared again.
+    elif not hold.moves:
+        _let_go(key, hold)
 
 
 def _copy_at(path: epath.Path) -> Copy | None:
@@ -295,7 +322,7 @@ def latest(checkpoints: Checkpoints, pinned: tuple[int, object] | None = None) -
 
     if pinned is not None:
         return listed()
-    if (kept := _HOLDS.listed.get(id(checkpoints))) is not None:
+    if _HOLDS.keeping and (kept := _HOLDS.listed.get(id(checkpoints))) is not None:
         return kept
     found = listed()
     if _HOLDS.keeping:
