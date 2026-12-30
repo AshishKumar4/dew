@@ -234,7 +234,7 @@ HANDED_SPLITS = {(1, 2): 1, (2, 2): 2, ("auto", 2): 2, ("auto", 1): 4}
 def test_a_run_at_its_cap_rolls_back_a_handed_update_whatever_it_accumulates(tmp_path, grouped, split,
                                                                              accumulation, taken):
     """A state a run of two steps an update returned one step into one, handed to a run at its cap already:
-    the run reads its window as a resume reads a checkpoint's (`compiler.resumed_stepping`), before anything
+    the run reads its window as a resume reads a checkpoint's (`_windows.resumed_stepping`), before anything
     is written. Where it reads it (`HANDED_SPLITS`: the handed split inherited where the run's is "auto"), it
     rolls back to the weights the handed update's start left, admitted by the state's own window
     (`FitRun.window_handed`), its count of accepted microbatches kept (one where the update before closed
