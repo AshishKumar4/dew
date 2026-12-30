@@ -1701,11 +1701,17 @@ RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('form', lambda case: not case.forked or case.slots is not None,
                 "documents entering more than one slot each (an entry write, an added slot or a turn): "
                 "Rime's linear rule computes those each entering one", row=INHERENT, kind='handoff'),
+    Requirement('gradient', lambda case: case.product != 'training',
+                "its decay's gradient on Rime's linear rule sums the chunk's cumulative exponents' terms "
+                "back to a step's, which cancel to their products' rounding: never qualified against "
+                "mamba_ssm's", row='ledger 21335', kind='measured'),
 )
 """What Rime's linear rule needs of a rated scan (`RIME_SUPPORTS`' of the delta rule's call): products at the
-run's declared precision under its fast forms and a forked call's documents each entering one slot; Rime's own
-planner admits the rest at the scan's shard (`_rime_scan_declined`), its output fp32 where its caller reads it
-wide."""
+run's declared precision under its fast forms, a forked call's documents each entering one slot, and, chosen
+by the selector, a forward alone: its training's decay gradient unqualified until the rule's launch gives
+each step's own (ledger 21335), the portable math's where the selector chooses and Rime's where a run
+names it; Rime's own planner admits the rest at the scan's shard (`_rime_scan_declined`), its output fp32
+where its caller reads it wide."""
 
 RIME_SCAN = rime_kernel(RIME_SCAN_SUPPORTS, _rime_scan_declined, "rated scan")
 """Rime's chunked launches of the linear rule for the rated scan (`rime_delta.rule` without the delta rule:

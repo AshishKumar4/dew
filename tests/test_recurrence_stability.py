@@ -357,6 +357,47 @@ def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
                     seeds=GRADIENT_SEEDS[name, regime])
 
 
+DECAY_REGIMES = ('decays near zero', 'saturated gates', 'the decay bound', 'spread gates', 'aligned keys')
+"""The regimes whose rated decay's gradient Rime's linear rule summed back from the chunk's cumulative
+exponents, cancelling to their products' rounding (row 21335: on an A10G its rate's error 2.8e12, 7.5e13,
+1038, 164 and 8.9 times mamba_ssm's, its step's 34, 33 and 5.5 times under the first three)."""
+
+
+def _decay_gradients(fn):
+    """`fn`'s gradients (`with_gradients`') of the rate and the step alone, which the decay's reads."""
+    def run(*inputs):
+        _, gradients = fn(*inputs)
+        return gradients.rate, gradients.beta
+    return run
+
+
+@pytest.mark.parametrize('regime', DECAY_REGIMES)
+def test_the_rated_scans_16_bit_decay_gradient_at_an_h100s_facts_is_as_exact_as_the_portable_maths(regime):
+    """A bf16 rated scan's gradients of its rate and step on the kernels its selector takes at an H100's
+    facts (`recurrence_chunk.SCAN`, Rime's launches lowered to their meaning off a GPU), their errors from the
+    token recurrence's float64 on par with the portable math's (check 1) (`DECAY_REGIMES`, row 21335): its
+    queries' and keys' gradients rounded to bf16 as the launches give them, a sum of their products back to a
+    step's cancels to that rounding, as an fp32 call's TF32 products do on a GPU."""
+    from generation_support import rime_routes
+
+    kind = layout(regime)
+    scan = with_gradients(restarting(
+        functools.partial(chunk, SITES['rated'], chunk_size=CHUNK, **bounded(kind)), kind))
+
+    def selected(*inputs):
+        with rime_routes("sm90"):
+            return scan(*inputs)
+
+    portable, truth = _scan_arms('rated', kind)
+    def drawn(seed):
+        operands, (output, final) = cotangents(SITES['rated'], regime, seed)
+        return bf16(operands, SITES['rated']), (output.astype(jnp.bfloat16), final)
+
+    assert_as_exact(_decay_gradients(selected), _decay_gradients(portable), drawn,
+                    f"the rated scan's decay gradient at an H100's facts under {regime}",
+                    seeds=GRADIENT_SEEDS['rated', regime], truth_fn=_decay_gradients(truth))
+
+
 def the_portable_gradient_is_as_exact_as_flas_port(name, regime):
     """The portable math's gradient as a user's process computes it on a GPU, its state products at the run's
     precision (`recurrence_algebra.state_precision`: TF32 under the fast forms), held from the recurrence's
