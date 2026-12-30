@@ -176,19 +176,23 @@ def _launched(target: str, program, operands) -> set[str]:
             for equation in programs.equations(traced.jaxpr) if equation.primitive in programs.NATIVE_KERNELS}
 
 
-def test_a_bf16_layer_trains_on_rimes_launches():
-    """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward and its gradient each on Rime's launches
-    (`generation.routes`), its op's output in bf16 as mamba_ssm's `y`. Asked in fp32, its gradient fell to
-    the portable math (row 16681)."""
+def test_a_bf16_layers_forward_runs_on_rimes_launches_and_its_training_on_none():
+    """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward on Rime's launches (`generation.routes`),
+    its op's output in bf16 as mamba_ssm's `y`; its differentiated program, read as it runs, on none of them,
+    Rime's linear rule refusing a head's written decay's training until its launches give each step's decay
+    gradient its own (ledger 21335, `recurrence_chunk._trains_written`)."""
+    from dew.nn import programs
     from dew.nn.kernels import generation
 
     sites = mamba3_sites
     loss, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, sites.STATE, sites.CHUNK)
-    for product in (loss, trained):
-        with generation.assumed("sm90"), generation.routes() as found:
-            jax.eval_shape(product, *operands)
-        kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
-        assert kernels == {"rime"}, found
+    with generation.assumed("sm90"), generation.routes() as found:
+        jax.eval_shape(loss, *operands)
+        program = jax.make_jaxpr(trained)(*operands)
+    assert {route.kernel for route in found if route.choice == "gated_delta_rule"} == {"rime"}, found
+    launched = {each.params["name"] for each in programs.equations(program.jaxpr)
+                if each.primitive.name == "composite" and each.params["name"].startswith("rime.")}
+    assert not launched, launched
 
 
 def test_a_tpus_automatic_route_forwards_and_trains_a_layer_on_its_scan():
