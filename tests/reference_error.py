@@ -942,7 +942,7 @@ def _truth_and_terms(truth_fn, terms_fn, inputs):
     """The float64 truth of `inputs` (`truth_fn` on them widened, unrewritten, as every truth the gate runs:
     one taken from a reference of Dew's own path, `dew_path`, which runs under the rewrite, included) and,
     with `terms_fn`, its terms (else None): a site's own terms program's (`_SiteTerms`), or both by one
-    program, the site's (`TruthAndTerms`) or the truth's own evaluated op by op (`float64_terms`)."""
+    walk, of a truth that sizes its own rows (`SizedTruth`) or of the truth op by op (`float64_terms`)."""
     truth_fn = unrewritten(truth_fn)
     if terms_fn is None or isinstance(terms_fn, _SiteTerms):
         with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
@@ -1152,16 +1152,24 @@ def _assembled(drawn: list, library_fn, library_leaves: Sequence[str], library_a
 
 
 @dataclasses.dataclass(frozen=True)
-class TruthAndTerms:
-    """A site's one program of its truth and that truth's terms (`assert_as_exact`'s `terms`): `fn` on a
-    draw's inputs widened to float64, both as `float64_terms` returns them, for a site whose terms read values
-    inside its truth, which a program of its terms alone would compute, trace and compile again. The site
-    still names the truth (`truth_fn`), whose program its first draw is held by (`_of_float64`)."""
+class SizedTruth:
+    """A site's float64 truth that sizes its own rows (`assert_as_exact`'s `truth_fn`), for terms that read
+    values inside the truth, which a program of the terms alone would compute, trace and compile again:
+    `program`, of a draw's inputs, gives the truth and those values beside it, and `sized`, of the truth's
+    terms as `float64_terms` walks them, those values and the inputs, gives its terms. One walk of `program`
+    is a draw's truth and terms (`of`); called, it is the truth alone, so whatever reads a site's truth (its
+    float64 check, `_of_float64`, its weighed check, a store's prepare) reads the program its rows come of."""
 
-    fn: Callable
+    program: Callable
+    sized: Callable
 
     def __call__(self, *inputs):
-        return self.fn(*inputs)
+        return self.program(*inputs)[0]
+
+    def of(self, *inputs):
+        """The truth at a draw's widened `inputs` and its terms."""
+        (truth, beside), (walked, _) = float64_terms(self.program, *inputs)
+        return truth, _own_terms(unrewritten(self.sized), truth, (walked, beside, *inputs))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1172,19 +1180,23 @@ class _SiteTerms:
     fn: Callable
 
     def of(self, truth, *inputs):
-        """The terms of `truth`, the draw's at `inputs`, held to its leaves, paths and shapes: by the program
-        a store compiled ahead where a run reads one (`truths_ahead.running`)."""
-        ran = running()
-        terms = jax.device_get(self.fn(*inputs) if ran is None
-                               else ran[0].called(ran[1], "site terms", inputs))
-        if _leaf_paths(terms) != _leaf_paths(truth):
-            raise ValueError(f"the site's terms are {_leaf_paths(terms)}, the truth's {_leaf_paths(truth)}")
-        for path, term, true in zip(_leaf_paths(truth), jax.tree.leaves(terms), jax.tree.leaves(truth),
-                                    strict=True):
-            if np.shape(term) != np.shape(true):
-                raise ValueError(f"{path}: the site's terms' shape is {np.shape(term)}, the truth's "
-                                 f"{np.shape(true)}")
-        return terms
+        """The terms of `truth`, the draw's at `inputs`."""
+        return _own_terms(self.fn, truth, inputs)
+
+
+def _own_terms(fn, truth, given: tuple):
+    """The terms of `truth` by a site's own program `fn` of `given`, held to the truth's leaves, paths and
+    shapes: by the program a store compiled ahead where a run reads one (`truths_ahead.running`)."""
+    ran = running()
+    terms = jax.device_get(fn(*given) if ran is None else ran[0].called(ran[1], "site terms", given))
+    if _leaf_paths(terms) != _leaf_paths(truth):
+        raise ValueError(f"the site's terms are {_leaf_paths(terms)}, the truth's {_leaf_paths(truth)}")
+    for path, term, true in zip(_leaf_paths(truth), jax.tree.leaves(terms), jax.tree.leaves(truth),
+                                strict=True):
+        if np.shape(term) != np.shape(true):
+            raise ValueError(f"{path}: the site's terms' shape is {np.shape(term)}, the truth's "
+                             f"{np.shape(true)}")
+    return terms
 
 
 def _cancelling_terms(draw, truth, program=None):
@@ -1259,10 +1271,10 @@ def _site(dew_fn, reference_fn, label: str, *, seeds: int, truth_fn, library_fn,
     traced truth (refused run as given or recorded), and its further references; refused below
     `FEWEST_SEEDS`, or with a library arm not named by its row and leaves."""
     terms_fn = None
-    if isinstance(terms, TruthAndTerms):
-        terms_fn = terms
-    elif callable(terms):
+    if callable(terms):
         terms_fn = _SiteTerms(unrewritten(terms))
+    elif terms is not False and isinstance(truth_fn, SizedTruth):
+        terms_fn = truth_fn
     elif terms:
         terms_fn = truth_fn if truth_fn is not None else reference_fn
         terms_fn = terms_fn.fn if isinstance(terms_fn, _Windowed) else terms_fn
@@ -1309,7 +1321,7 @@ def _prepare_site(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_f
     """Validate `assert_as_exact` options and handle `store.prepare`; return `(plain, done)`."""
     # A plain site has no library arm, further reference, custom terms program, or weighed check beside Dew
     # and its reference (`arm_store.compile_site`, row 9044).
-    plain = not (library_fn or also or callable(terms) or conditioning)
+    plain = not (library_fn or also or callable(terms) or isinstance(truth_fn, SizedTruth) or conditioning)
     refuse_rounded(label, reference_fn, *(also or {}).values(), truth_fn=truth_fn, followed=followed,
                    conditioning=conditioning)
     if returns and (conditioning is not None or followed is not None
@@ -1350,8 +1362,8 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     for the worst row, while pooling and sizing use the original order. `examples` marks the first
     axis of each leaf as independent examples. `terms` sizes cancelling rows by the RMS of what
     they sum, automatically for a zero row on the first draw, always for True and never for False.
-    A callable supplies those terms from widened inputs for cancellations behind the final sum, a
-    `TruthAndTerms` the truth beside them.
+    A callable supplies those terms from widened inputs for cancellations behind the final sum, as a
+    `truth_fn` that sizes its own rows does (`SizedTruth`), unless terms is False.
 
     The approved `library_row` exception uses the larger of the reference and `library_fn` errors
     on `library_leaves` alone. `conditioning` is the separately sized count for a still-undecided
@@ -1622,9 +1634,9 @@ def _site_terms(terms_fn, terms, draw, truth, truth_program):
     signature, its static runs compiled once for the site's every draw (`float64_terms`)."""
     if terms is not False and not judging() and terms_fn is None:
         terms_fn = _cancelling_terms(draw, truth, truth_program)
-    if terms_fn is None or isinstance(terms_fn, _SiteTerms | TruthAndTerms):
+    if terms_fn is None or isinstance(terms_fn, _SiteTerms):
         return terms_fn
-    return functools.partial(float64_terms, terms_fn)
+    return terms_fn.of if isinstance(terms_fn, SizedTruth) else functools.partial(float64_terms, terms_fn)
 
 
 def _moved(draws: _Draws, stage: int) -> tuple[list[str], list[str], bool]:
