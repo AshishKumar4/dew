@@ -1676,7 +1676,9 @@ def test_an_adapted_reads_kernel_gradient_is_rimes_launch_on_each_shards_rows_wh
                         nn.unbox(drawn))
 
     def loss(params, tokens):
-        return jnp.mean(jnp.square(model.apply({**tree, "params": params}, tokens).astype(jnp.float32)))
+        out = model.apply({**tree, "params": params}, tokens)
+        logits = out[0] if isinstance(out, tuple) else out
+        return jnp.mean(jnp.square(jnp.asarray(logits, jnp.float32)))
 
     with (compiling_for("sm103", built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1)), generation.chosen(grouped_matmul=grouped, attention="rime")):
