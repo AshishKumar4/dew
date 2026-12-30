@@ -233,6 +233,32 @@ def _output_norms_skipped(next_fun, args, kwargs, context):
     return next_fun(*args, **kwargs)
 
 
+def _sandwich_mixer(kind: str) -> dict:
+    """The decoder fields that make a sandwich block's one layer a `kind` mixer's (a case's `mixer_kind`)."""
+    from dew.nn.kda import KimiDeltaAttentionMixer
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.nn.mixers.lightning import LightningAttentionMixer
+    from dew.nn.mixers.mamba import MambaMixer
+    from dew.nn.mixers.mamba2 import Mamba2Mixer
+    from dew.nn.mixers.mamba3 import Mamba3Mixer
+    from dew.nn.mixers.short_conv import ShortConvMixer
+    from dew.nn.mla import MLAMixer
+
+    mixers = {
+        "gdn": GatedDeltaNetMixer(linear_num_key_heads=8, linear_num_value_heads=16,
+                                  linear_key_head_dim=128, linear_value_head_dim=128),
+        "kda": KimiDeltaAttentionMixer(linear_num_heads=16, linear_head_dim=128),
+        "mla": MLAMixer(q_lora_rank=256, kv_lora_rank=256, qk_nope_head_dim=64,
+                        qk_rope_head_dim=64, v_head_dim=128),
+        "mamba": MambaMixer(intermediate_size=2048, state_size=16, time_step_rank=64, conv_kernel=4),
+        "mamba2": Mamba2Mixer(num_heads=32, head_dim=64, state_size=64, n_groups=1, chunk_size=64),
+        "mamba3": Mamba3Mixer(expand=1, head_dim=64, state_size=64, n_groups=1, chunk_size=64),
+        "short_conv": ShortConvMixer(conv_L_cache=4),
+        "lightning": LightningAttentionMixer(num_hidden_layers=2),
+    }
+    return {"kinds": {kind: LayerKind(mixer=mixers[kind])}, "layer_types": (kind,)}
+
+
 @pytest.mark.parametrize(("gpu", "named", "around", "fields", "expected"), [
     ("sm103", {"gemm_epilogue": "fused"}, None, {}, "stored"),
     ("sm103", {"gemm_epilogue": "fused"}, None, {"mixer_kind": "gdn"}, "stored"),
@@ -296,29 +322,7 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
     depth, tokens = 2048, 4096
     overrides = dict(fields)
     if (mixer_kind := overrides.pop("mixer_kind", None)) is not None:
-        from dew.nn.kda import KimiDeltaAttentionMixer
-        from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-        from dew.nn.mixers.lightning import LightningAttentionMixer
-        from dew.nn.mixers.mamba import MambaMixer
-        from dew.nn.mixers.mamba2 import Mamba2Mixer
-        from dew.nn.mixers.mamba3 import Mamba3Mixer
-        from dew.nn.mixers.short_conv import ShortConvMixer
-        from dew.nn.mla import MLAMixer
-
-        mixers = {
-            "gdn": GatedDeltaNetMixer(linear_num_key_heads=8, linear_num_value_heads=16,
-                                      linear_key_head_dim=128, linear_value_head_dim=128),
-            "kda": KimiDeltaAttentionMixer(linear_num_heads=16, linear_head_dim=128),
-            "mla": MLAMixer(q_lora_rank=256, kv_lora_rank=256, qk_nope_head_dim=64,
-                            qk_rope_head_dim=64, v_head_dim=128),
-            "mamba": MambaMixer(intermediate_size=2048, state_size=16, time_step_rank=64, conv_kernel=4),
-            "mamba2": Mamba2Mixer(num_heads=32, head_dim=64, state_size=64, n_groups=1, chunk_size=64),
-            "mamba3": Mamba3Mixer(expand=1, head_dim=64, state_size=64, n_groups=1, chunk_size=64),
-            "short_conv": ShortConvMixer(conv_L_cache=4),
-            "lightning": LightningAttentionMixer(num_hidden_layers=2),
-        }
-        overrides["kinds"] = {mixer_kind: LayerKind(mixer=mixers[mixer_kind])}
-        overrides["layer_types"] = (mixer_kind,)
+        overrides.update(_sandwich_mixer(mixer_kind))
     model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=4096,
                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
                               dtype=jnp.bfloat16, sandwich_norms=True).clone(**overrides)
@@ -353,12 +357,9 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
         y, pull = jax.vjp(applied, params, x)
         return y, pull(dy)
 
-    # A GPU's bf16 decoder names Rime's attention: a B300's bf16 default is cuDNN's, which a host whose cuDNN
-    # plans with no device alone lowers (an fp32 one's is none of cuDNN's), and the projections' epilogues are
-    # this witness's.
-    bf16 = gpu is not None and "dtype" not in fields
-    held = kernels.Kernels(**named, **({"attention": "rime"} if bf16 else {}))
-    with kernels.use(held), jax.default_matmul_precision("tensorfloat32"):
+    # A GPU's bf16 decoder names Rime's attention: a B300's default is cuDNN's (an fp32 one's is none of it).
+    rime = {"attention": "rime"} if gpu is not None and "dtype" not in fields else {}
+    with kernels.use(kernels.Kernels(**named, **rime)), jax.default_matmul_precision("tensorfloat32"):
         if isinstance(expected, list):
             target = generation.assumed(gpu) if gpu else on_the_host()
             with target, pytest.raises(KernelRefused) as refused:
@@ -442,8 +443,8 @@ def test_sandwich_hybrid_row_sharded_epilogue_and_overridden_mla_output():
 
     with (compiling_for("sm103", mesh), jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
           placing(layout), boxed(axes_table),
-          kernels.use(kernels.Kernels(gemm_epilogue="fused")), jax.default_matmul_precision("tensorfloat32"),
-          refusals.scope()):
+          kernels.use(kernels.Kernels(gemm_epilogue="fused", attention="rime")),
+          jax.default_matmul_precision("tensorfloat32"), refusals.scope()):
         placed_vars = jax.tree.map(
             lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding),
             h_vars, layout.shardings(mesh, raw_vars))
