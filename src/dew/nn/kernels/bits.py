@@ -84,11 +84,11 @@ E2M1 = Minifloat(exponent=2, mantissa=1, bias=1, largest=0x7, nan=None)
 """FP4 e2m1 (NVFP4's code): its largest 6 (0x7), no NaN."""
 
 
-def decoded(codes: jax.Array, minifloat: Minifloat) -> jax.Array:
-    """`minifloat` codes (uint32 a code) as float32, exactly, by integer arithmetic: a normal code's exponent
-    (rebiased to fp32's) and mantissa moved into an fp32 pattern, a subnormal code's mantissa times its
-    place (2^(1 - bias - mantissa bits)), its sign kept, and non-finite codes mapped to +-inf or NaN from
-    the format's own `nan`/`largest` fields (bitwise XLA's cast on every code, row 8549). No conversion
+def decoded(codes: jax.Array, minifloat: Minifloat, dtype: jax.typing.DTypeLike = jnp.float32) -> jax.Array:
+    """`minifloat` codes (uint32 a code) in `dtype`, fp32 or wider, exactly, by integer arithmetic: a normal
+    code's exponent (rebiased to fp32's) and mantissa moved into an fp32 pattern, a subnormal code's mantissa
+    times its place (2^(1 - bias - mantissa bits)), its sign kept, and non-finite codes mapped to +-inf or NaN
+    from the format's own `nan`/`largest` fields (bitwise XLA's cast on every code, row 8549). No conversion
     instruction, which an older family lacks (an A100's ptxas refused the FP8 cvt, sm89's
     `cvt ... .e4m3x2`)."""
     word = jnp.uint32
@@ -97,17 +97,17 @@ def decoded(codes: jax.Array, minifloat: Minifloat) -> jax.Array:
     sign = (codes >> word(minifloat.exponent + minifloat.mantissa)) << word(31)
     raised = (exponent + word(127 - minifloat.bias)) << word(23)
     normal = jax.lax.bitcast_convert_type(sign | raised | (mantissa << word(23 - minifloat.mantissa)),
-                                          jnp.float32)
-    subnormal = mantissa.astype(jnp.float32) * jnp.float32(2.0 ** (1 - minifloat.bias - minifloat.mantissa))
+                                          jnp.float32).astype(dtype)
+    subnormal = mantissa.astype(dtype) * jnp.asarray(2.0 ** (1 - minifloat.bias - minifloat.mantissa), dtype)
     value = jnp.where(exponent == 0, jnp.where(sign != 0, -subnormal, subnormal), normal)
     if minifloat.nan is not None:
         magnitude = codes & word((1 << (minifloat.width - 1)) - 1)
         inf_code = ((1 << minifloat.exponent) - 1) << minifloat.mantissa
         if inf_code > minifloat.largest:
             inf = jax.lax.bitcast_convert_type(sign | word(0x7F800000), jnp.float32)
-            value = jnp.where(magnitude == word(inf_code), inf, value)
+            value = jnp.where(magnitude == word(inf_code), inf.astype(dtype), value)
         nan = magnitude > word(max(minifloat.largest, inf_code))
-        value = jnp.where(nan, quiet_nan(sign != 0, jnp.float32), value)
+        value = jnp.where(nan, quiet_nan(sign != 0, jnp.float32).astype(dtype), value)
     return value
 
 
@@ -323,17 +323,19 @@ times a block scale of 256, so a row's largest block takes a scale E4M3 holds wi
 
 
 def nvfp4_rows_coded(rows: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """fp32 `rows` `[..., depth]` in NVFP4, each row at a scale of its own: the codes (uint32 a code), the
-    E4M3 scale of each sixteen `[..., depth / 16]` and the rows' fp32 scales `[...]`, whose product with a
-    code's value and its block's scale is the rounded value. As vLLM rounds a quantized expert's inputs
-    (`models/inkling2/nvidia/ops/nvfp4.py` `_quantize_block` at 627372b04): a row's scale is its largest
-    magnitude over `NVFP4_ROW_SPAN`; each sixteen are coded twice, their largest taken to six and to four, and
-    keep the second where its absolute error sums to less. A row of zeros has a scale of zero."""
+    """`rows` `[..., depth]`, fp32 or wider, in NVFP4, each row at a scale of its own: the codes (uint32 a
+    code) and the E4M3 scale of each sixteen `[..., depth / 16]`, decided in fp32, and the rows' scales
+    `[...]` in their own dtype, whose product with a code's value and its block's scale is the rounded value.
+    As vLLM rounds a quantized expert's inputs (`models/inkling2/nvidia/ops/nvfp4.py` `_quantize_block` at
+    627372b04): a row's scale is its largest magnitude over `NVFP4_ROW_SPAN`; each sixteen are coded twice,
+    their largest taken to six and to four, and keep the second where its absolute error sums to less. A row
+    of zeros has a scale of zero."""
     largest = np.float32(np.finfo(np.float32).max)
     peak = jnp.max(jnp.abs(rows), axis=-1, keepdims=True)
+    scaled = peak * np.float32(1 / NVFP4_ROW_SPAN)
+    rows, peak, outer = (each.astype(jnp.float32) for each in (rows, peak, scaled))
     encode = jnp.minimum(correctly_rounded_divide(np.float32(NVFP4_ROW_SPAN), peak), largest)
     decode = correctly_rounded_divide(np.float32(1), encode)
-    outer = peak * np.float32(1 / NVFP4_ROW_SPAN)
     blocks = rows.reshape(*rows.shape[:-1], -1, NVFP4.depth)
     tallest = jnp.max(jnp.abs(blocks), axis=-1)
 
@@ -351,7 +353,7 @@ def nvfp4_rows_coded(rows: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     kept = lower_error < error
     codes = jnp.where(kept[..., None], lower, codes).reshape(rows.shape)
     scales = jax.lax.bitcast_convert_type(jnp.where(kept, lower_scales, scales), jnp.float8_e4m3fn)
-    return codes, scales, outer[..., 0]
+    return codes, scales, scaled[..., 0]
 
 
 def nvfp4_encode_scale(tensor: jax.Array) -> jax.Array:

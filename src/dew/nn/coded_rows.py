@@ -85,13 +85,13 @@ def _coded(x: jax.Array, form: str, compute: jnp.dtype) -> CodedRows:
         return _fp8(x, fp8_row_format(32, power_of_two=True), compute, floor=_LEAST)
     if form.startswith("fp8"):
         return _fp8(x, form, compute)
-    # The codec's own codes and scales, decided in fp32 as the format is: a code times its block's is exact.
-    codes, blocks, scales = bits.nvfp4_rows_coded(x.astype(jnp.float32))
-    each = jnp.repeat(blocks.astype(jnp.float32), x.shape[-1] // blocks.shape[-1], axis=-1)
+    wide = at_least_fp32(x.dtype)
+    codes, blocks, scales = bits.nvfp4_rows_coded(x.astype(wide))
+    each = jnp.repeat(blocks.astype(wide), x.shape[-1] // blocks.shape[-1], axis=-1)
     # A row the format scales to zero is one of zeros at a scale of one, whose derivative its product keeps.
     live = scales > 0
-    values = jnp.where(live[..., None], bits.decoded(codes, bits.E2M1) * each, 0)
-    return CodedRows(values.astype(compute), jnp.where(live, scales, 1).astype(at_least_fp32(x.dtype)))
+    values = jnp.where(live[..., None], bits.decoded(codes, bits.E2M1, wide) * each, 0)
+    return CodedRows(values.astype(compute), jnp.where(live, scales, 1))
 
 
 _LEAST = 448 * 2.0**-120
