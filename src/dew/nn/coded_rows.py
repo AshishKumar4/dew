@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax.typing import Dtype, PrecisionLike
 from jax.sharding import PartitionSpec as P
 
@@ -224,11 +225,11 @@ def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tupl
     splits the inputs over `axes`: `x` `[rows, share]` and `bank` its share of the codes, under its share of
     the scales or, of a split that cuts a 128-deep step (`Shares.cut`), all of them. Such a share is laid
     where it lies in the whole steps it spans, zeros beside it, which add nothing to the device's sums. A
-    block of the rows several devices hold takes its scale from its largest magnitude over all of them."""
+    block of the rows several devices hold takes its scale from its largest magnitude over all of them, the
+    one value a row each exchanges of it; every other block's stays its device's own."""
     share, size = x.shape[-1], math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in axes)
-    every = -(-share * size // SCALE_DEPTH)
-    block, _ = fp8_row_blocks(form, every * SCALE_DEPTH)
-    if share * size == share or share % block == 0:
+    block, _ = fp8_row_blocks(form, -(-share * size // SCALE_DEPTH) * SCALE_DEPTH)
+    if size == 1 or share % block == 0:
         return x, fp8_row_codes(x.astype(compute), form), bank
     start = jax.lax.axis_index(axes) * share
     first, steps = start // SCALE_DEPTH, share // SCALE_DEPTH
@@ -244,16 +245,25 @@ def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tupl
         x, bank = laid(x), dataclasses.replace(
             bank, codes=laid(bank.codes), scales=_steps_from(bank.scales, first, steps, axis=-2))
 
+    # The blocks a boundary between two shares cuts, and each step's block, counted from the device's first.
+    cut = np.unique([at // block for at in range(share, share * size, share) if at % block])
+    spanned, blocks = block // SCALE_DEPTH, -(-share * size // block)
+    of = (first + jnp.arange(steps)) // spanned - first // spanned
+    held = min((steps + spanned - 2) // spanned + 1, blocks)
+
     def agreed(peaks: jax.Array) -> jax.Array:
-        # Every step's largest magnitude over the devices, then each block's over its steps.
-        held = jnp.zeros((*peaks.shape[:-2], every + steps), peaks.dtype)
-        held = jax.lax.dynamic_update_slice_in_dim(held, peaks[..., 0], first, axis=-1)
-        held = jax.lax.pmax(held[..., :every], axes)
-        if (spanned := block // SCALE_DEPTH) > 1:
-            of = jnp.pad(held, [(0, 0)] * (held.ndim - 1) + [(0, -every % spanned)])
-            largest = jnp.max(of.reshape(*of.shape[:-1], -1, spanned), axis=-1)
-            held = jnp.repeat(largest, spanned, axis=-1)[..., :every]
-        return _steps_from(held, first, steps, axis=-1)[..., None]
+        own = peaks[..., 0] if spanned > 1 else peaks[..., :held, 0]
+        if spanned > 1:
+            own = jnp.stack([jnp.max(jnp.where(of == at, own, 0), axis=-1) for at in range(held)], axis=-1)
+        at = cut - first // spanned
+        mine = jnp.where((at >= 0) & (at < held), own[..., jnp.clip(at, 0, held - 1)], 0)
+        shared = jax.lax.pmax(mine, axes)
+        # Each held block's place among the cut ones, none for a device's own.
+        places = np.full(blocks + held, -1)
+        places[cut] = np.arange(len(cut))
+        place = jnp.asarray(places)[first // spanned + jnp.arange(held)]
+        own = jnp.where(place >= 0, shared[..., jnp.maximum(place, 0)], own)
+        return own[..., jnp.minimum(of, held - 1)][..., None]
 
     return x, fp8_row_codes(jax.lax.stop_gradient(x).astype(compute), form, agreed=agreed), bank
 

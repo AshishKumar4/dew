@@ -740,9 +740,11 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     operands are promoted whole, its kernel placed as its whole product places it (`projections.dot_general`'s
     `columns`), its product the recipe's or the template's over the columns, a delayed recipe's rows at the
     layer's history's scale, this call's amax recorded once (`history_scale`, `recorded`), as its whole call
-    records it. None elsewhere: its caller then takes its whole call (row 15047). What a packed group's member
-    reads of its own input (`dew.nn.joined.members_apart`)."""
-    if type(layer) is not Dense or jnp.size(inputs) == 0 or intercepting(layer) or observed(layer):
+    records it. None elsewhere, and of a layer whose source rounds its rows (`INPUT_ROWS`), whose whole call
+    owns that rounding and its codes: its caller then takes its whole call (row 15047). What a packed group's
+    member reads of its own input (`dew.nn.joined.members_apart`)."""
+    if (type(layer) is not Dense or jnp.size(inputs) == 0 or intercepting(layer) or observed(layer)
+            or INPUT_ROWS.value is not None):
         return None
     depth = jnp.shape(inputs)[-1]
     width = sum(end - start for start, end in spans)
