@@ -25,7 +25,7 @@ type Rows = tuple[jax.Array, jax.Array, jax.Array | None]
 """Coded rows as a launch reads them: their codes (two a byte in NVFP4), their blocks' scales, and NVFP4's
 rows' own fp32 scales."""
 
-STORED = {'nvfp4': formats.NvFp4, 'mxfp8': formats.MxFp8Bank}
+STORED = {'nvfp4': formats.NvFp4}
 """The packed bank a format's rows multiply as codes."""
 
 

@@ -16,11 +16,13 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.derivatives import contracted, surrogate
-from dew.nn.fake_quant import FP8_ROWS, fp8_row_blocks, fp8_rows
-from dew.nn.kernels import bits, mx_quantize
+from dew.nn.fake_quant import AMAX_FLOOR, FP8_ROWS, fp8_row_blocks, fp8_row_format, fp8_rows
+from dew.nn.float_bits import largest_magnitude
+from dew.nn.kernels import bits
 from dew.nn.kernels.product import SCALE_DEPTH
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
@@ -30,8 +32,9 @@ if TYPE_CHECKING:
 
 def row_format(name: str) -> str:
     """`name`, a format input rows round to: 'nvfp4', each row at a scale of its own
-    (`bits.nvfp4_rows_coded`); 'mxfp8', a power of two for each 32 channels (`mx_quantize.coded`); or one of
-    FP8 rows ('fp8_128', `fake_quant.FP8_ROWS`). Any other name is refused."""
+    (`bits.nvfp4_rows_coded`); 'mxfp8', E4M3 at a power of two for each 32 channels, the one at or above
+    their largest's 448th, so none saturates (vLLM's Inkling 2 experts, `ops/mxfp8.py` at 627372b04); or one
+    of FP8 rows ('fp8_128', `fake_quant.FP8_ROWS`). Any other name is refused."""
     if name in ("nvfp4", "mxfp8") or FP8_ROWS.fullmatch(name):
         return name
     raise ValueError(f"input rows round to 'nvfp4', 'mxfp8' or an FP8 format ('fp8', 'fp8_128', "
@@ -56,23 +59,38 @@ def coded_rows(x: jax.Array, form: str, compute: Dtype) -> CodedRows:
 
 
 def _coded(x: jax.Array, form: str) -> CodedRows:
+    if form == "mxfp8":
+        return _fp8(x, fp8_row_format(32, power_of_two=True), floor=_LEAST)
     if form.startswith("fp8"):
         return _fp8(x, form)
-    wide = x.astype(jnp.float32)
-    if form == "mxfp8":
-        return CodedRows(mx_quantize.decoded(wide, dtype=x.dtype))
-    codes, blocks, scales = bits.nvfp4_rows_coded(wide)
-    each = jnp.repeat(blocks.astype(jnp.float32), x.shape[-1] // blocks.shape[-1], axis=-1)
+    # The codes decided in fp32, as the format is; their values and the rows' scales as wide as the rows.
+    codes, blocks, _ = bits.nvfp4_rows_coded(x.astype(jnp.float32))
+    wide = at_least_fp32(x.dtype)
+    scales = largest_magnitude(x, axis=-1).astype(wide) * np.float32(1 / bits.NVFP4_ROW_SPAN)
+    each = jnp.repeat(blocks.astype(wide), x.shape[-1] // blocks.shape[-1], axis=-1)
     # A row the format scales to zero is one of zeros at a scale of one, whose derivative its product keeps.
     live = scales > 0
-    values = jnp.where(live[..., None], bits.decoded(codes, bits.E2M1) * each, 0)
+    values = jnp.where(live[..., None], _e2m1(codes, wide) * each, 0)
     return CodedRows(values.astype(x.dtype), jnp.where(live, scales, 1))
 
 
-def _fp8(x: jax.Array, form: str) -> CodedRows:
+def _e2m1(codes: jax.Array, dtype) -> jax.Array:
+    """The values of E2M1 `codes` (uint32 a code) in `dtype`, each a whole count of halves."""
+    exponent, mantissa = codes >> 1 & 3, codes & 1
+    halves = jnp.where(exponent == 0, mantissa, (2 + mantissa) << (jnp.maximum(exponent, 1) - 1))
+    values = halves.astype(dtype) / 2
+    return jnp.where(codes & 8 != 0, -values, values)
+
+
+_LEAST = 448 * 2.0**-120
+"""The least a block's largest magnitude counts as where its release states no floor: no real row's, and a
+block of zeros divides by a scale."""
+
+
+def _fp8(x: jax.Array, form: str, floor: float = AMAX_FLOOR) -> CodedRows:
     depth = x.shape[-1]
     block, power = fp8_row_blocks(form, depth)
-    codes, scales = fp8_rows(x, block, power_of_two=power)
+    codes, scales = fp8_rows(x, block, power_of_two=power, floor=floor)
     if block == depth and not power:
         return CodedRows(codes.astype(x.dtype), scales[..., 0])
     wide = codes * jnp.repeat(scales, block, axis=-1)[..., :depth]
