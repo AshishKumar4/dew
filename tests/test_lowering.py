@@ -1426,6 +1426,99 @@ def _check_sm103_ple_remap() -> None:
     p4_ags = [shape for inst in p4_insts if inst.op in ("all-gather", "all-gather-start")
               for shape in inst.shapes]
     assert all(shape not in ((2, 128, 256), (2, 128, 2, 128)) for shape in p4_ags), p4_ags
+    # Unpacked `key_proj` (512) + `value_proj` (256) concatenate into one 768-wide GEMM and one `fsdp`
+    # `all-reduce` over `(2, 128, 768)` instead of two separate collectives over `(2, 128, 512)` and
+    # `(2, 128, 256)`.
+    ar_shapes = [tuple(shape) for inst in p4_insts if inst.op in ("all-reduce", "all-reduce-start")
+                 for shape in inst.shapes]
+    assert (2, 128, 768) in ar_shapes, ar_shapes
+    assert (2, 128, 512) not in ar_shapes and (2, 128, 256) not in ar_shapes, ar_shapes
+
+
+def test_ple_layer_concatenates_kv_with_parity_and_preserves_lora():
+    """`PLELayer` concatenates unpacked `(key_proj, value_proj)` matching packed `kv_proj` outputs and
+    gradients, and keeps a nonzero `LoRA` adapter on `value_proj` active (matching `Adapter.merge`)."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.nn.engram import PLELayer
+
+    rng = np.random.default_rng(20922)
+    ids_s = jnp.asarray(rng.integers(0, 32, size=(2, 6, 2), dtype=np.int32))
+    ple = PLELayer(rows=32, head_dim=8, hc_mult=2, emb_features=16, norm_eps=1e-6,
+                   kernel_size=3, dilation=1, parts=1, dtype=jnp.bfloat16)
+    s_p = jnp.asarray(rng.normal(size=(2, 6, 2, 16)).astype(np.float32), jnp.bfloat16)
+    v_p = nn.unbox(ple.init(jax.random.key(2), s_p, ids_s))
+    packed_params = dict(v_p["params"])
+    k_ker = packed_params.pop("key_proj")["kernel"]
+    v_ker = packed_params.pop("value_proj")["kernel"]
+    packed_params["kv_proj"] = {"kernel": jnp.concatenate([k_ker, v_ker], axis=-1)}
+    v_packed = {**v_p, "params": packed_params}
+
+    def ple_loss(module, p, x):
+        out = module.apply(p, x, ids_s)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
+
+    (got_u, _), g_u = jax.value_and_grad(
+        lambda p, x: ple_loss(ple, p, x), argnums=(0, 1), has_aux=True)(v_p, s_p)
+    (got_p, _), g_p = jax.value_and_grad(
+        lambda p, x: ple_loss(ple, p, x), argnums=(0, 1), has_aux=True)(v_packed, s_p)
+    assert_rows_near(np.asarray([[got_u]], np.float64), np.asarray([[got_p]], np.float64),
+                     "PLELayer concat vs packed loss", scaled=1e-5)
+    assert_rows_near(np.asarray(g_u[1], np.float64).reshape(-1, 16),
+                     np.asarray(g_p[1], np.float64).reshape(-1, 16),
+                     "PLELayer concat vs packed dx", scaled=1e-4)
+
+    # Join-eligible BF16 `PLELayer` with `LoRA` on `value_proj`: `lora_B=0` matches unadapted output/dx,
+    # nonzero `lora_B` changes output and gets nonzero `lora_B` gradients (proving the join stays off).
+    adapted_bf16 = LoRA(rank=2, modules=("value_proj",)).apply(ple, v_p, key=jax.random.key(3))
+    (_, out_bf16_base), _ = jax.value_and_grad(
+        lambda p, x: ple_loss(ple, p, x), argnums=1, has_aux=True)(v_p, s_p)
+    (_, out_bf16_zero), (g_bf16_zero, dx_bf16_zero) = jax.value_and_grad(
+        lambda p, x: ple_loss(adapted_bf16.model, p, x), argnums=(0, 1), has_aux=True)(
+            adapted_bf16.variables, s_p)
+    assert_rows_near(np.asarray(out_bf16_zero, np.float64).reshape(-1, 16),
+                     np.asarray(out_bf16_base, np.float64).reshape(-1, 16),
+                     "PLELayer BF16 LoRA zero vs unadapted", scaled=1e-5)
+    assert_rows_near(np.asarray(dx_bf16_zero, np.float64).reshape(-1, 16),
+                     np.asarray(g_u[1], np.float64).reshape(-1, 16),
+                     "PLELayer BF16 LoRA zero dx vs unadapted", scaled=1e-4)
+    assert np.any(np.asarray(g_bf16_zero["params"]["value_proj"]["lora_B"]) != 0)
+    bf16_params = {k: dict(v) for k, v in adapted_bf16.variables["params"].items()}
+    bf16_b = bf16_params["value_proj"]["lora_B"]
+    bf16_params["value_proj"]["lora_B"] = jnp.asarray(
+        rng.normal(size=bf16_b.shape).astype(np.float32), bf16_b.dtype)
+    adapted_bf16_nz = {**adapted_bf16.variables, "params": bf16_params}
+    (_, out_bf16_nz), (g_bf16_nz, _) = jax.value_and_grad(
+        lambda p, x: ple_loss(adapted_bf16.model, p, x), argnums=(0, 1), has_aux=True)(
+            adapted_bf16_nz, s_p)
+    assert not np.array_equal(np.asarray(out_bf16_nz), np.asarray(out_bf16_zero))
+    assert np.any(np.asarray(g_bf16_nz["params"]["value_proj"]["lora_B"]) != 0)
+
+    # Exact FP32 `LoRA` vs `Adapter.merge` forward and gradient parity on `value_proj`.
+    ple_f32 = PLELayer(rows=32, head_dim=8, hc_mult=2, emb_features=16, norm_eps=1e-6,
+                       kernel_size=3, dilation=1, parts=1, dtype=jnp.float32)
+    s_f32 = jnp.asarray(s_p, jnp.float32)
+    v_f32 = nn.unbox(ple_f32.init(jax.random.key(2), s_f32, ids_s))
+    adapted = LoRA(rank=2, modules=("value_proj",)).apply(ple_f32, v_f32, key=jax.random.key(3))
+    lora_params = {k: dict(v) for k, v in adapted.variables["params"].items()}
+    lora_b = lora_params["value_proj"]["lora_B"]
+    lora_params["value_proj"]["lora_B"] = jnp.asarray(
+        rng.normal(size=lora_b.shape).astype(np.float32), lora_b.dtype)
+    adapted_vars = {**adapted.variables, "params": lora_params}
+    merged_vars = adapted.merge(adapted_vars)
+    (_, out_lora), dx_lora = jax.value_and_grad(
+        lambda p, x: ple_loss(adapted.model, p, x), argnums=1, has_aux=True)(adapted_vars, s_f32)
+    (_, out_merged), dx_merged = jax.value_and_grad(
+        lambda p, x: ple_loss(ple_f32, p, x), argnums=1, has_aux=True)(merged_vars, s_f32)
+    assert_rows_near(np.asarray(out_lora, np.float64).reshape(-1, 16),
+                     np.asarray(out_merged, np.float64).reshape(-1, 16),
+                     "PLELayer LoRA vs merged output", scaled=1e-5)
+    assert_rows_near(np.asarray(dx_lora, np.float64).reshape(-1, 16),
+                     np.asarray(dx_merged, np.float64).reshape(-1, 16),
+                     "PLELayer LoRA vs merged dx", scaled=1e-5)
 
 
 def _topology_trainer(topology: str, checkpoints=None):

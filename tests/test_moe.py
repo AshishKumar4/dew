@@ -33,8 +33,9 @@ pytestmark = pytest.mark.kernel
 def test_a_decode_steps_router_reads_each_devices_tokens():
     """A router's logits over a decode step's 16 tokens that an Explicit data axis splits into two devices'
     8, fewer than a warp's product's rows each (`targets.WARP_PRODUCT_ROWS`), stay their reduction, a plain
-    pass's change of the kernel too (`moe.pass_kernel`), where the step's 16 made them a padded product (row
-    19845), and so do two rows of 8 an Auto data axis splits by their logical axes (row 19859)."""
+    pass's change of the kernel too (`xla_products.weighed_small_product`), where the step's 16 made them a
+    padded product (row 19845), and so do two rows of 8 an Auto data axis splits by their logical axes (row
+    19859)."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -430,3 +431,419 @@ def test_experts_a_tensor_axis_splits_read_their_packed_nvfp4_shares_where_they_
             shape((tokens, 2), jnp.int32)).lower(lowering_platforms=("cuda",))
     packed = {route.kernel for route in routes if route.choice is generation.Choice.NVFP4}
     assert packed == {gemm.PACKED.name}, packed
+
+
+def test_router_pass_change_sm103_hlo_eliminates_knot_buffers_and_extra_gemms() -> None:
+    """Verify production `sm103` HLO: batch-row `[B, 1, r]` `Router.logits` keeps 1x router GEMM FLOPs and
+    zero `[B, S, r, E]` FP32 live buffers, and per-token `[B, S, r]` `pass_change` emits zero batched `k=r`
+    `dot_general`."""
+    import math
+
+    from cold_compiles import uncached
+    from kernel_compile import lowered_for
+
+    from dew.nn import moe
+    from dew.nn.precision import exact_float32
+    from dew.telemetry.instrumentation import hlo_flops, hlo_instructions
+    from dew.training.live_buffers import assignment_of
+
+    batch_p, seq_p, width_p, experts_p, rows_p = 4, 2048, 2048, 256, 5
+    big_router = moe.Router(num_experts=experts_p, in_features=width_p, top_k=8, pass_rows=rows_p)
+    x_spec = jax.ShapeDtypeStruct((batch_p, seq_p, width_p), jnp.bfloat16)
+    kernel_spec = jax.ShapeDtypeStruct((width_p, experts_p), jnp.float32)
+    delta_spec = jax.ShapeDtypeStruct((rows_p, width_p, experts_p), jnp.float32)
+    batch_w_spec = jax.ShapeDtypeStruct((batch_p, 1, rows_p), jnp.float32)
+    token_w_spec = jax.ShapeDtypeStruct((batch_p, seq_p, rows_p), jnp.float32)
+
+    def big_loss(x_in, kernel_in, delta_in, weight_in):
+        with moe.passed_with(weight_in):
+            out = big_router.apply({"params": {"kernel": kernel_in, "pass_delta": delta_in}}, x_in,
+                                   method=moe.Router.logits)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(jnp.sin(out))
+
+    with uncached():
+        comp_batch = lowered_for(jax.value_and_grad(big_loss, argnums=(0, 1, 2, 3)),
+                                 (x_spec, kernel_spec, delta_spec, batch_w_spec), "sm103").compile()
+        comp_tok = lowered_for(
+            lambda x_in, delta_in, weight_in: moe.pass_change(
+                x_in.astype(jnp.float32), delta_in, weight_in, precision=exact_float32(None)),
+            (x_spec, delta_spec, token_w_spec), "sm103").compile()
+    intervals = assignment_of(comp_batch).intervals()
+    assert intervals is not None
+    expanded_elems = batch_p * seq_p * rows_p * experts_p
+    huge_knot_bufs = [iv for iv in intervals if iv.dtype == "f32" and math.prod(iv.shape) == expanded_elems]
+    assert not huge_knot_bufs, huge_knot_bufs
+    batch_flops = hlo_flops(comp_batch)
+    assert batch_flops is not None and not batch_flops.unsized
+    single_vg_flops = 3 * 2 * batch_p * seq_p * width_p * experts_p
+    assert batch_flops.hardware < 1.5 * single_vg_flops, (batch_flops.hardware, single_vg_flops)
+    tok_dots = [(name, inst.target or inst.op) for name, inst in hlo_instructions(comp_tok).items()
+                if inst.op == "dot" or "cublas" in inst.target]
+    assert len(tok_dots) == 1, tok_dots
+
+
+def _check_router_pass_change_precision_and_promotion(
+    router, x_np, kernel_np, delta_np, cot_np, rng, ref_logits, router_loss, f64,
+) -> None:
+    """Verify narrowing `DotAlgorithmPreset.BF16_BF16_F32` preserves the separate-product rounding boundary
+    (against canonical `float32_einsum`), fast `Precision.HIGH` batch-row matches 1D per-row folding, and
+    mixed `float64` weights with `float32` activations/parameters promote to `float64`."""
+    from reference_error import assert_rows_near
+
+    from dew.nn import moe
+    from dew.nn.precision import exact_float32, float32_einsum
+
+    batch, seq, width = x_np.shape
+    experts, rows = kernel_np.shape[1], delta_np.shape[0]
+    bf16_preset = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+    bf16_router = moe.Router(num_experts=experts, in_features=width, top_k=2, pass_rows=rows,
+                             precision=bf16_preset)
+    unit_x = jnp.ones((batch, seq, width), jnp.float32)
+    unit_k = jnp.ones((width, experts), jnp.float32)
+    tiny_d = jnp.full((rows, width, experts), 1.0 / 256.0, jnp.float32)
+
+    def _bf16_got(x_in, k_in, d_in, w_in):
+        with moe.passed_with(w_in):
+            out = bf16_router.apply({"params": {"kernel": k_in, "pass_delta": d_in}}, x_in,
+                                    method=moe.Router.logits)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(out * jnp.asarray(cot_np, jnp.float32)), out
+
+    def _bf16_ref(x_in, k_in, d_in, w_in):
+        base_o = float32_einsum('...d,de->...e', x_in, k_in, precision=bf16_preset)
+        ch_o = float32_einsum('...d,rde->...re', x_in, d_in, precision=bf16_preset)
+        out = base_o + jnp.sum(ch_o * w_in[..., None], axis=-2)
+        return jnp.sum(out * jnp.asarray(cot_np, jnp.float32)), out
+
+    for w_shape in ((1, 1, rows), (batch, 1, rows)):
+        sel_w = jnp.zeros(w_shape, jnp.float32).at[..., 0].set(1.0)
+        (got_v, got_o), got_g = jax.value_and_grad(_bf16_got, argnums=(0, 1, 2, 3), has_aux=True)(
+            unit_x, unit_k, tiny_d, sel_w)
+        (ref_v, ref_o), ref_g = jax.value_and_grad(_bf16_ref, argnums=(0, 1, 2, 3), has_aux=True)(
+            unit_x, unit_k, tiny_d, sel_w)
+        assert_rows_near(np.asarray(got_o, np.float64).reshape(-1, experts),
+                         np.asarray(ref_o, np.float64).reshape(-1, experts),
+                         f"bf16_preset out {w_shape}", scaled=1e-6)
+        assert np.all(np.asarray(got_o) > width), (w_shape, np.asarray(got_o).min())
+        for g_leaf, r_leaf in zip((got_v, *got_g), (ref_v, *ref_g), strict=True):
+            assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                             np.asarray(r_leaf, np.float64).reshape(-1, 1),
+                             f"bf16_preset {w_shape}", scaled=1e-5)
+
+    # Fast GPU default precision (`Precision.HIGH`): batch-row `[B, 1, r]` matches per-row 1D `[r]` folding.
+    fast_router = moe.Router(num_experts=experts, in_features=width, top_k=2, pass_rows=rows,
+                             precision=jax.lax.Precision.HIGH)
+    w_batch = jnp.asarray(rng.uniform(size=(batch, 1, rows)).astype(np.float32))
+    params = {"params": {"kernel": jnp.asarray(kernel_np), "pass_delta": jnp.asarray(delta_np)}}
+    with moe.passed_with(w_batch):
+        fast_batch = fast_router.apply(params, jnp.asarray(x_np), method=moe.Router.logits)
+    assert isinstance(fast_batch, jax.Array)
+    for row_idx in range(batch):
+        with moe.passed_with(w_batch[row_idx, 0]):
+            fast_one = fast_router.apply(params, jnp.asarray(x_np[row_idx:row_idx + 1]),
+                                         method=moe.Router.logits)
+        assert isinstance(fast_one, jax.Array)
+        assert_rows_near(np.asarray(fast_batch[row_idx], np.float64),
+                         np.asarray(fast_one[0], np.float64),
+                         f"fast Precision.HIGH row={row_idx}", scaled=1e-6)
+
+    with jax.enable_x64(new_val=True):
+        x32, k32, d32 = jnp.asarray(x_np), jnp.asarray(kernel_np), jnp.asarray(delta_np)
+        for w_shape in ((1, 1, rows), (batch, 1, rows), (batch, seq, rows)):
+            w64 = jnp.asarray(rng.uniform(size=w_shape), jnp.float64)
+            with moe.passed_with(w64):
+                out_r = router.apply({"params": {"kernel": k32, "pass_delta": d32}}, x32,
+                                     method=moe.Router.logits)
+            assert isinstance(out_r, jax.Array) and out_r.dtype == jnp.float64
+            out_c = moe.pass_change(x32, d32, w64, precision=exact_float32(None))
+            assert out_c.dtype == jnp.float64
+            got_m = jax.value_and_grad(router_loss, argnums=(0, 1, 2, 3))(x32, k32, d32, w64)
+            ref_m = jax.value_and_grad(
+                lambda x_in, k_in, d_in, w_in: jnp.sum(ref_logits(x_in, k_in, d_in, w_in) * f64(cot_np)),
+                argnums=(0, 1, 2, 3),
+            )(x32, k32, d32, w64)
+            for g_leaf, r_leaf in zip(jax.tree.leaves(got_m), jax.tree.leaves(ref_m), strict=True):
+                assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                                 np.asarray(r_leaf, np.float64).reshape(-1, 1),
+                                 f"mixed f64 weights {w_shape}", scaled=1e-5)
+
+
+def _check_router_pass_change_explicit_ep_decode(
+    router, kernel_np, delta_np, cot_np, rng, ref_logits, f64,
+) -> None:
+    """Verify under-a-tile decode with batch-row weights on Explicit `('data', 'expert')` 2x2 mesh keeps
+    both reductions shard-local (zero `dot_general`) with exact value and gradient parity."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.nn import moe, programs
+    from dew.nn.kernels import generation
+
+    width, rows = kernel_np.shape[0], delta_np.shape[0]
+    explicit_ep = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "expert"),
+                       axis_types=(AxisType.Explicit, AxisType.Explicit))
+    x_ep_np = rng.normal(size=(4, 2, width)).astype(np.float32)
+    w_ep_np = rng.uniform(size=(4, 1, rows)).astype(np.float32)
+    with jax.set_mesh(explicit_ep), generation.assumed("sm80"):
+        x_dec = jax.device_put(jnp.asarray(x_ep_np), NamedSharding(explicit_ep, P("data", None, None)))
+        w_dec = jax.device_put(jnp.asarray(w_ep_np), NamedSharding(explicit_ep, P("data", None, None)))
+        k_dec = jax.device_put(jnp.asarray(kernel_np), NamedSharding(explicit_ep, P(None, "expert")))
+        d_dec = jax.device_put(jnp.asarray(delta_np), NamedSharding(explicit_ep, P(None, None, "expert")))
+
+        def dec_fn(x_in, k_in, d_in, w_in):
+            with moe.passed_with(w_in):
+                out = router.apply({"params": {"kernel": k_in, "pass_delta": d_in}}, x_in,
+                                   method=moe.Router.logits)
+            assert isinstance(out, jax.Array)
+            return out
+
+        traced_dec = jax.make_jaxpr(dec_fn)(x_dec, k_dec, d_dec, w_dec)
+        got_ep = jax.jit(jax.value_and_grad(
+            lambda x_in, k_in, d_in, w_in: jnp.sum(dec_fn(x_in, k_in, d_in, w_in) * jnp.asarray(
+                cot_np[:, :2, :])),
+            argnums=(0, 1, 2, 3),
+        ))(x_dec, k_dec, d_dec, w_dec)
+    assert not any(eq.primitive.name == "dot_general" for eq in programs.equations(traced_dec.jaxpr))
+    with jax.enable_x64(new_val=True):
+        ref_ep = jax.value_and_grad(
+            lambda x_in, k_in, d_in, w_in: jnp.sum(ref_logits(x_in, k_in, d_in, w_in)
+                                                   * f64(cot_np[:, :2, :])),
+            argnums=(0, 1, 2, 3),
+        )(f64(x_ep_np), f64(kernel_np), f64(delta_np), f64(w_ep_np))
+    for g_leaf, r_leaf in zip(jax.tree.leaves(got_ep), jax.tree.leaves(ref_ep), strict=True):
+        assert_rows_near(np.asarray(g_leaf, np.float64).reshape(-1, 1),
+                         np.asarray(r_leaf, np.float64).reshape(-1, 1),
+                         "explicit EP under_a_tile decode", scaled=1e-4)
+
+
+@pytest.mark.mesh(devices=4)
+def test_router_pass_change_factors_batch_kernels_and_avoids_batched_knot_dots():
+    """MFU03: `Router.logits` and `moe.pass_change` fold per-batch `[B, 1, r]` and singleton `[1, 1, r]`
+    weights into the router kernel before the token GEMM (1 batched GEMM instead of `1 + r` and zero
+    `[B, S, r, E]` FP32 buffer on `sm103`), reduce per-token `[B, S, r]` weights elementwise without a
+    batched `k=r` `dot_general`, keep decode `under_a_tile` reductions, and preserve float64/Explicit/Auto/
+    mixed-mesh value-and-gradient parity."""
+    import functools
+
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.precision import exact_float32
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(20922)
+    batch, seq, width, experts, rows = 4, 6, 16, 8, 5
+    router = moe.Router(num_experts=experts, in_features=width, top_k=2, pass_rows=rows)
+    x_np = rng.normal(size=(batch, seq, width)).astype(np.float32)
+    kernel_np = rng.normal(size=(width, experts)).astype(np.float32) * 0.2
+    delta_np = rng.normal(size=(rows, width, experts)).astype(np.float32) * 0.1
+    cot_np = rng.normal(size=(batch, seq, experts)).astype(np.float32)
+
+    def ref_logits(x, kernel, delta, weights):
+        base = jnp.einsum('...d,de->...e', x, kernel)
+        if weights.ndim == 1:
+            return base + jnp.einsum('...d,de->...e', x, jnp.einsum('r,rde->de', weights, delta))
+        changes = jnp.einsum('...d,rde->...re', x, delta)
+        w_full = jnp.broadcast_to(weights, (*changes.shape[:-2], weights.shape[-1]))
+        return base + jnp.einsum('...r,...re->...e', w_full, changes)
+
+    def router_loss(x, kernel, delta, weights):
+        with moe.passed_with(weights):
+            out = router.apply({"params": {"kernel": kernel, "pass_delta": delta}}, x,
+                               method=moe.Router.logits)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(out * jnp.asarray(cot_np, out.dtype))
+
+    def change_loss(x, delta, weights):
+        out = moe.pass_change(x, delta, weights, precision=exact_float32(None))
+        return jnp.sum(out * jnp.asarray(cot_np, out.dtype))
+
+    explicit_data = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    auto_fsdp = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    mixed_mesh = MeshSpec(fsdp=2, explicit=("data",)).build(jax.devices()[:4])
+    f64 = functools.partial(jnp.asarray, dtype=jnp.float64)
+
+    for mode, w_shape in (("1d", (rows,)), ("singleton", (1, 1, rows)),
+                          ("batch", (batch, 1, rows)), ("token", (batch, seq, rows))):
+        w_np = rng.uniform(size=w_shape).astype(np.float32)
+        with jax.enable_x64(new_val=True):
+            ref_vg = jax.value_and_grad(
+                lambda x, k, d, w: jnp.sum(ref_logits(x, k, d, w) * f64(cot_np)), argnums=(0, 1, 2, 3)
+            )(f64(x_np), f64(kernel_np), f64(delta_np), f64(w_np))
+            got_f64 = jax.value_and_grad(router_loss, argnums=(0, 1, 2, 3))(
+                f64(x_np), f64(kernel_np), f64(delta_np), f64(w_np))
+            ref_ch = jax.value_and_grad(
+                lambda x, d, w: jnp.sum((ref_logits(x, jnp.zeros((width, experts), jnp.float64), d, w))
+                                        * f64(cot_np)),
+                argnums=(0, 1, 2),
+            )(f64(x_np), f64(delta_np), f64(w_np))
+            got_ch = jax.value_and_grad(change_loss, argnums=(0, 1, 2))(f64(x_np), f64(delta_np), f64(w_np))
+        for got_leaf, ref_leaf in zip(jax.tree.leaves(got_f64), jax.tree.leaves(ref_vg), strict=True):
+            assert_rows_near(np.asarray(got_leaf, np.float64).reshape(-1, 1),
+                             np.asarray(ref_leaf, np.float64).reshape(-1, 1),
+                             f"router logits f64 {mode}", scaled=1e-11)
+        for got_leaf, ref_leaf in zip(jax.tree.leaves(got_ch), jax.tree.leaves(ref_ch), strict=True):
+            assert_rows_near(np.asarray(got_leaf, np.float64).reshape(-1, 1),
+                             np.asarray(ref_leaf, np.float64).reshape(-1, 1),
+                             f"pass_change f64 {mode}", scaled=1e-11)
+
+        mesh_cases = [
+            ("explicit_sharded", explicit_data, P("data"), P() if mode in ("1d", "singleton") else P("data")),
+            ("explicit_rep_w", explicit_data, P("data"), P()),
+            ("auto_fsdp", auto_fsdp, P("fsdp"), P() if mode in ("1d", "singleton") else P("fsdp")),
+            ("mixed", mixed_mesh, P("data"), P() if mode in ("1d", "singleton") else P("data")),
+        ]
+        for label, mesh, x_spec, w_spec in mesh_cases:
+            with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+                got_sh = jax.jit(jax.value_and_grad(router_loss, argnums=(0, 1, 2, 3)))(
+                    jax.device_put(jnp.asarray(x_np), NamedSharding(mesh, x_spec)),
+                    jax.device_put(jnp.asarray(kernel_np), NamedSharding(mesh, P())),
+                    jax.device_put(jnp.asarray(delta_np), NamedSharding(mesh, P())),
+                    jax.device_put(jnp.asarray(w_np), NamedSharding(mesh, w_spec)),
+                )
+            for got_leaf, ref_leaf in zip(jax.tree.leaves(got_sh), jax.tree.leaves(ref_vg), strict=True):
+                assert_rows_near(np.asarray(got_leaf, np.float64).reshape(-1, 1),
+                                 np.asarray(ref_leaf, np.float64).reshape(-1, 1),
+                                 f"router {label} {mode}", scaled=1e-4)
+
+    _check_router_pass_change_explicit_ep_decode(router, kernel_np, delta_np, cot_np, rng, ref_logits, f64)
+    _check_router_pass_change_precision_and_promotion(
+        router, x_np, kernel_np, delta_np, cot_np, rng, ref_logits, router_loss, f64)
+
+
+def _tf32_rna(x: jax.Array) -> jax.Array:
+    """Round fp32 values to hardware TF32 (`cvt.rna.tf32.f32`: 10-bit mantissa, ties away from zero)."""
+    bits = jax.lax.bitcast_convert_type(x.astype(jnp.float32), jnp.uint32)
+    rounded = (bits + jnp.uint32(0x1000)) & jnp.uint32(0xFFFFE000)
+    return jnp.where(jnp.isfinite(x), jax.lax.bitcast_convert_type(rounded, jnp.float32), x)
+
+
+@jax.custom_vjp
+def _tf32_matmul(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
+    """FP32 matmul whose forward and backward operands round to TF32 (`_tf32_rna`) as Tensor Cores do."""
+    return jnp.matmul(_tf32_rna(lhs), _tf32_rna(rhs))
+
+
+def _tf32_matmul_fwd(lhs: jax.Array, rhs: jax.Array):
+    return _tf32_matmul(lhs, rhs), (lhs, rhs)
+
+
+def _tf32_matmul_bwd(saved, d_out: jax.Array):
+    lhs, rhs = saved
+    dl = jnp.matmul(_tf32_rna(d_out), _tf32_rna(jnp.swapaxes(rhs, -1, -2)))
+    dr = jnp.matmul(_tf32_rna(jnp.swapaxes(lhs, -1, -2)), _tf32_rna(d_out))
+    return dl, dr
+
+
+_tf32_matmul.defvjp(_tf32_matmul_fwd, _tf32_matmul_bwd)
+
+
+def test_router_pass_change_holds_check_1_under_fast_precision():
+    """Check 1 (`assert_as_exact`) for batch-row `[B, 1, r]` `Router.logits` under fast `Precision.HIGH`
+    and hardware-exact TF32 operand rounding (`op_certificates.tf32_operand` / `cvt.rna.tf32.f32`) against
+    the independent separate-product reference and float64 truth across forward logits, all four gradients,
+    and top-k routing selection at `selection_margins.NARROW_MARGIN`."""
+    import op_certificates
+    import selection_margins
+    from reference_error import assert_as_exact
+
+    from dew.nn import moe
+
+    batch, seq, width, experts, rows, top_k = 4, 32, 256, 32, 5, 4
+    fast_router = moe.Router(num_experts=experts, in_features=width, top_k=top_k, pass_rows=rows,
+                             precision=jax.lax.Precision.HIGH)
+
+    def draw(seed: int):
+        rng = np.random.default_rng(20922 + seed)
+        scale = width ** -0.5
+        return (
+            jnp.asarray(rng.normal(size=(batch, seq, width)).astype(np.float32)),
+            jnp.asarray((rng.normal(size=(width, experts)) * scale).astype(np.float32)),
+            jnp.asarray((rng.normal(size=(rows, width, experts)) * (0.5 * scale)).astype(np.float32)),
+            jnp.asarray(rng.uniform(0.1, 1.0, size=(batch, 1, rows)).astype(np.float32)),
+            jnp.asarray(rng.normal(size=(batch, seq, experts)).astype(np.float32)),
+        )
+
+    def _dew_high(x_in, k_in, d_in, w_in, cot_in):
+        def loss(x_a, k_a, d_a, w_a):
+            with moe.passed_with(w_a):
+                out = fast_router.apply({"params": {"kernel": k_a, "pass_delta": d_a}}, x_a,
+                                        method=moe.Router.logits)
+            assert isinstance(out, jax.Array)
+            return jnp.sum(out * cot_in), out
+
+        (_, out), grads = jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)(x_in, k_in, d_in, w_in)
+        return (out, *grads)
+
+    def _sep_high(x_in, k_in, d_in, w_in, cot_in):
+        def loss(x_a, k_a, d_a, w_a):
+            base = jnp.einsum('...d,de->...e', x_a, k_a, precision=jax.lax.Precision.HIGH)
+            changes = jnp.einsum('...d,rde->...re', x_a, d_a, precision=jax.lax.Precision.HIGH)
+            out = base + jnp.sum(changes * w_a[..., None], axis=-2)
+            return jnp.sum(out * cot_in), out
+
+        (_, out), grads = jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)(x_in, k_in, d_in, w_in)
+        return (out, *grads)
+
+    def _truth_f64(x_in, k_in, d_in, w_in, cot_in):
+        def loss(x_a, k_a, d_a, w_a):
+            base = jnp.einsum('...d,de->...e', x_a, k_a)
+            changes = jnp.einsum('...d,rde->...re', x_a, d_a)
+            out = base + jnp.sum(changes * w_a[..., None], axis=-2)
+            return jnp.sum(out * cot_in.astype(jnp.float64)), out
+
+        (_, out), grads = jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)(
+            x_in.astype(jnp.float64), k_in.astype(jnp.float64), d_in.astype(jnp.float64),
+            w_in.astype(jnp.float64))
+        return (out, *grads)
+
+    assert_as_exact(jax.jit(_dew_high), jax.jit(_sep_high), draw,
+                    "router batch-row Precision.HIGH vs separate products", seeds=8,
+                    truth_fn=jax.jit(_truth_f64))
+
+    probe = draw(0)[0][:1, :4, :]
+    np.testing.assert_array_equal(np.asarray(_tf32_rna(probe)),
+                                  op_certificates.tf32_operand(np.asarray(probe)).astype(np.float32))
+    assert float(_tf32_rna(jnp.asarray(1.0 + 1.0 / 4096.0, jnp.float32))) == 1.0
+
+    def _folded_tf32(x_in, k_in, d_in, w_in, cot_in):
+        def loss(x_a, k_a, d_a, w_a):
+            kernel_b = k_a[None, ...] + jnp.einsum('br,rde->bde', w_a[:, 0, :], d_a)
+            out = _tf32_matmul(x_a, kernel_b)
+            return jnp.sum(out * cot_in), out
+
+        (_, out), grads = jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)(x_in, k_in, d_in, w_in)
+        return (out, *grads)
+
+    def _sep_tf32(x_in, k_in, d_in, w_in, cot_in):
+        def loss(x_a, k_a, d_a, w_a):
+            base = _tf32_matmul(x_a.reshape(-1, width), k_a).reshape(batch, seq, experts)
+            changes = _tf32_matmul(
+                x_a.reshape(-1, width), jnp.swapaxes(d_a, 0, 1).reshape(width, rows * experts),
+            ).reshape(batch, seq, rows, experts)
+            out = base + jnp.sum(changes * w_a[..., None], axis=-2)
+            return jnp.sum(out * cot_in), out
+
+        (_, out), grads = jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)(x_in, k_in, d_in, w_in)
+        return (out, *grads)
+
+    assert_as_exact(jax.jit(_folded_tf32), jax.jit(_sep_tf32), draw,
+                    "router batch-row TF32 folded vs separate products", seeds=8,
+                    truth_fn=jax.jit(_truth_f64))
+
+    with jax.enable_x64(new_val=True):
+        truth_jitted = jax.jit(_truth_f64)
+        folded_jitted = jax.jit(_folded_tf32)
+        for seed in range(4):
+            sample = draw(seed)
+            truth_out = np.asarray(truth_jitted(*sample)[0])
+            got_out = np.asarray(folded_jitted(*sample)[0])
+            clear = selection_margins.top_margin(truth_out, top_k) > selection_margins.NARROW_MARGIN
+            assert np.any(clear)
+            top_t = np.sort(np.argsort(-truth_out, axis=-1)[..., :top_k], axis=-1)
+            top_g = np.sort(np.argsort(-got_out, axis=-1)[..., :top_k], axis=-1)
+            np.testing.assert_array_equal(top_g[clear], top_t[clear])

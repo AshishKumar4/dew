@@ -454,8 +454,10 @@ def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
                               mlp_features=128, max_seq_len=length, dtype="bfloat16",
                               hyper_connections=HyperConnections(hc_mult=streams))
     calls = kernel_calls(lowered_for(*_decoder_step(model, batch, length)), unrun=True)
-    collapsing = [call for call in calls if (batch * length, streams) in call.operands]
-    assert {call.name for call in collapsing} == {"mhc_collapsed_norm"}, sorted(call.name for call in calls)
+    mhc_calls = [call for call in calls if (batch * length, streams) in call.operands]
+    assert {call.name for call in mhc_calls} == {"mhc_collapsed_norm", "mhc_stream_mix"}, sorted(
+        call.name for call in calls)
+    collapsing = [call for call in mhc_calls if call.name == "mhc_collapsed_norm"]
     directions = {any(shape[-1] == streams * model.emb_features for shape, _ in call.signature[1])
                   for call in collapsing}
     assert directions == {False, True}, collapsing

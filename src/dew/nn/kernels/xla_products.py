@@ -35,7 +35,7 @@ from ..precision import (
     stated_algorithm,
     twice_scaled,
 )
-from ..sharding import explicit_spec
+from ..sharding import explicit_spec, spec_partitions
 from . import generation, targets
 
 
@@ -701,3 +701,93 @@ def small_product(subscripts: str, rows: jax.Array, matrix: jax.Array, *, precis
         return functools.reduce(jnp.add, map(jnp.multiply, *(
             jnp.moveaxis(each, axes[0], 0) for each in (rows, matrix))))
     return fp32_sum(rows * matrix, axes)
+
+
+def _flat_1d_weights(weights: jax.Array, wide: jax.Array) -> jax.Array | None:
+    if weights.ndim == 1:
+        return weights
+    if (weights.ndim <= wide.ndim and all(extent == 1 for extent in weights.shape[:-1])
+            and explicit_spec(weights) is None):
+        return weights.reshape(-1)
+    return None
+
+
+def _batch_row_weights(weights: jax.Array, wide: jax.Array) -> jax.Array | None:
+    if not (weights.ndim == wide.ndim and wide.ndim >= 3 and weights.shape[0] == wide.shape[0]
+            and math.prod(wide.shape[1:-1]) > 1 and all(extent == 1 for extent in weights.shape[1:-1])):
+        return None
+    if (weight_spec := explicit_spec(weights)) is not None and any(
+            spec_partitions(weight_spec.spec, weights.ndim)[1:-1]):
+        return None
+    return weights.reshape(weights.shape[0], weights.shape[-1])
+
+
+def _batch_pass_kernel(batch_weights: jax.Array, delta: jax.Array, wide: jax.Array) -> jax.Array:
+    from dew.mesh import mesh_axes
+
+    b_part = None
+    if (wide_spec := explicit_spec(wide)) is not None:
+        b_part = spec_partitions(wide_spec.spec, wide.ndim)[0]
+        want = jax.sharding.PartitionSpec(b_part, None)
+        weight_spec = explicit_spec(batch_weights)
+        if weight_spec is None or spec_partitions(weight_spec.spec, 2) != spec_partitions(want, 2):
+            batch_weights = jax.sharding.reshard(
+                batch_weights, jax.sharding.NamedSharding(wide_spec.mesh, want))
+    work = at_least_fp32(jnp.result_type(wide.dtype, delta.dtype, batch_weights.dtype))
+    delta_spec = explicit_spec(delta)
+    delta_parts = None if delta_spec is None else spec_partitions(delta_spec.spec, 3)
+    b_axes = set(mesh_axes(b_part))
+    local_r = delta_parts is None or (
+        delta_parts[0] is None
+        and not (b_axes & (set(mesh_axes(delta_parts[1])) | set(mesh_axes(delta_parts[2])))))
+    if under_a_tile(token_rows(wide, 1)) and local_r:
+        return fp32_sum(batch_weights[:, :, None, None].astype(work) * delta[None, ...].astype(work), (1,))
+    return float32_einsum('br,rde->bde', batch_weights.astype(work), delta.astype(work))
+
+
+def _batched_router_product(wide: jax.Array, batch_kernel: jax.Array,
+                            precision: PrecisionLike) -> jax.Array:
+    from dew.mesh import mesh_axes
+
+    wide_spec, kernel_spec = explicit_spec(wide), explicit_spec(batch_kernel)
+    wide_parts = None if wide_spec is None else spec_partitions(wide_spec.spec, wide.ndim)
+    kernel_parts = None if kernel_spec is None else spec_partitions(kernel_spec.spec, 3)
+    unsplit_d = ((wide_parts is None or wide_parts[-1] is None)
+                 and (kernel_parts is None or kernel_parts[1] is None))
+    e_axes = set() if kernel_parts is None else set(mesh_axes(kernel_parts[2]))
+    wide_lead_axes = (set() if wide_parts is None
+                      else {ax for part in wide_parts[:-1] for ax in mesh_axes(part)})
+    work = at_least_fp32(jnp.result_type(wide.dtype, batch_kernel.dtype))
+    if (under_a_tile(token_rows(wide, 1)) and exact_products(precision, work)
+            and unsplit_d and not (e_axes & wide_lead_axes)):
+        expanded = batch_kernel[(slice(None), *(None,) * (wide.ndim - 2), slice(None), slice(None))]
+        return fp32_sum(wide.astype(work)[..., None] * expanded.astype(work), (-2,))
+    return float32_einsum('b...d,bde->b...e', wide.astype(work), batch_kernel.astype(work),
+                          precision=precision)
+
+
+def weighed_small_product(wide: jax.Array, delta: jax.Array, weights: jax.Array, *,
+                          base: jax.Array | None = None, precision: PrecisionLike = None) -> jax.Array:
+    """Contract tokens `wide` `[..., D]` against a weighted combination of row matrices `delta` `[r, D, E]`
+    (and optional `base` `[D, E]`): folds 1D `[r]` weights, and under non-narrowing operand precision
+    (`exact_products`) folds singleton `[1, ..., r]` and per-batch `[B, 1, ..., r]` weights into the kernel
+    before multiplying `wide`; otherwise reduces per-row projections elementwise in the promoted wide dtype
+    without a batched small-k dot."""
+    work = at_least_fp32(jnp.result_type(wide.dtype, delta.dtype, weights.dtype,
+                                         *(() if base is None else (base.dtype,))))
+    distributive = exact_products(precision, work)
+    if weights.ndim == 1 or (distributive and _flat_1d_weights(weights, wide) is not None):
+        pass_delta = small_product('r,rde->de', weights.reshape(-1), delta, tokens=token_rows(wide, 1))
+        kernel = pass_delta if base is None else base + pass_delta
+        return small_product('...d,de->...e', wide, kernel, precision=precision)
+    if (distributive and (batch_weights := _batch_row_weights(weights, wide)) is not None
+            and (base is not None or delta.shape[0] > 1)):
+        pass_delta = _batch_pass_kernel(batch_weights, delta, wide)
+        batch_kernel = pass_delta if base is None else base[None, ...] + pass_delta
+        return _batched_router_product(wide, batch_kernel, precision)
+    changes = small_product('...d,rde->...re', wide, delta, precision=precision)
+    reduce_dtype = at_least_fp32(jnp.result_type(changes.dtype, weights.dtype))
+    change = fp32_sum(changes.astype(reduce_dtype) * weights.astype(reduce_dtype)[..., None], (-2,))
+    if base is None:
+        return change
+    return small_product('...d,de->...e', wide, base, precision=precision) + change
