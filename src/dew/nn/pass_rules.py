@@ -696,7 +696,11 @@ def _transition_features(summary: jax.Array, delta: jax.Array, weights: RowWeigh
         hidden = accumulated(jnp.matmul, joined.astype(compute), wp.astype(compute)).astype(wide)
     else:
         w_s = over_streams(w_arr, joined.ndim)
-        hidden = jnp.einsum('...i,kio,...k->...o', joined, p_rows.astype(wide), w_s)
+        p_w = p_rows.astype(wide)
+        knots, in_dim, out_dim = p_w.shape
+        p_flat = jnp.swapaxes(p_w, 0, 1).reshape(in_dim, knots * out_dim)
+        proj_k = jnp.matmul(joined, p_flat).reshape(*joined.shape[:-1], knots, out_dim)
+        hidden = jnp.sum(proj_k * w_s[..., :, None], axis=-2)
     q, k, v, c, beta_logit = jnp.split(hidden, 5, axis=-1)
     beta = logistic(beta_logit)
     return beta * (silu(q) * v) + (1.0 - beta) * k + c
@@ -716,8 +720,11 @@ def _transition_decode(features: jax.Array, weights: RowWeights, scale_out: jax.
     else:
         w_s = over_streams(w_arr, features.ndim)
         feat_w = features.astype(wide)
-        dg = jnp.einsum('...r,krd,...k->...d', feat_w, s_rows.astype(wide), w_s)
-        shift = jnp.einsum('...r,krd,...k->...d', feat_w, u_rows.astype(wide), w_s)
+        knots, rank_dim, width = s_rows.shape
+        weighed = feat_w[..., None, :] * w_s[..., :, None]
+        feat_k = weighed.reshape(*weighed.shape[:-2], knots * rank_dim)
+        dg = jnp.matmul(feat_k, s_rows.astype(wide).reshape(knots * rank_dim, width))
+        shift = jnp.matmul(feat_k, u_rows.astype(wide).reshape(knots * rank_dim, width))
     return jnp.tanh(dg), shift
 
 
@@ -967,8 +974,8 @@ def _write_controlled(context: jax.Array, prior: jax.Array, tables: WriteTables,
     w_gate_out = t.w_gate_out.astype(wide).reshape(t.w_gate_out.shape[0], -1, heads, head_dim)
     b_gate_out = t.b_gate_out.astype(wide).reshape(t.b_gate_out.shape[0], heads, head_dim)
     beta = jnp.einsum('bsi,kih->bskh', feat, t.w_beta.astype(wide)) + t.b_beta.astype(wide)
-    beta = jnp.tanh(jnp.einsum('bskh,bsk->bsh', beta, knots))[..., None]
-    s_val = jnp.tanh(jnp.einsum('bsk,k->bs', knots, t.s_logit.astype(wide)[..., 0]))[..., None, None]
+    beta = jnp.tanh(jnp.sum(beta * knots[..., None], axis=-2))[..., None]
+    s_val = jnp.tanh(jnp.matmul(knots, t.s_logit.astype(wide)))[..., None]
     rows = None
     placed = explicit_placement(jax.typeof(c))
     entries = None if placed is None else spec_partitions(placed.spec, c.ndim)
@@ -996,9 +1003,14 @@ def _write_controlled(context: jax.Array, prior: jax.Array, tables: WriteTables,
     u_delta = u_base - beta * proj * p_hat
     hidden = (jnp.einsum('bshd,khdr->bskr', u_delta, w_gate_u, out_sharding=rows)
               + jnp.einsum('bsf,kfr->bskr', feat, t.w_gate_f.astype(wide)) + t.b_gate_1.astype(wide))
-    gate = silu(jnp.einsum('bskr,bsk->bsr', hidden, knots))
-    dg = jnp.einsum('bsr,krhd->bskhd', gate, w_gate_out) + b_gate_out
-    dg = jnp.tanh(jnp.einsum('bskhd,bsk->bshd', dg, knots))
+    gate = silu(jnp.sum(hidden * knots[..., None], axis=-2))
+    k_count, rank_dim = w_gate_out.shape[:2]
+    weighed_gate = gate[:, :, None, :] * knots[:, :, :, None]
+    gate_k = weighed_gate.reshape(*weighed_gate.shape[:-2], k_count * rank_dim)
+    w_out_k = w_gate_out.reshape(k_count * rank_dim, heads, head_dim)
+    bias_k = functools.reduce(
+        jnp.add, (knots[:, :, idx:idx + 1, None] * b_gate_out[idx][None, None] for idx in range(k_count)))
+    dg = jnp.tanh(jnp.einsum('bsm,mhd->bshd', gate_k, w_out_k) + bias_k)
     return (u_delta + dg * u_delta).astype(context.dtype)
 
 

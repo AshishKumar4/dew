@@ -996,3 +996,198 @@ def test_write_control_over_explicit_tensor_parallel_heads_is_its_one_device_cal
                         functools.partial(draw, by_token=by_token),
                         f"write control over tensor-parallel heads, by {'token' if by_token else 'scalar'}",
                         seeds=SEEDS)
+
+
+def _hlo_knot_shapes(walked, required: tuple[int, ...], token_dims: tuple[int, ...]) -> list:
+    """Return HLO ops whose output (or tuple-0) shape holds every dimension in `required` plus one in
+    `token_dims`."""
+    from dew.telemetry import hlo
+
+    found = []
+    for op in hlo.instructions(walked):
+        shapes = op.proto.shape.tuple_shapes or (op.proto.shape,)
+        for shape in shapes:
+            dims = tuple(shape.dimensions)
+            if dims and all(d in dims for d in required) and any(t in dims for t in token_dims):
+                found.append((op.name, op.opcode, dims))
+    return found
+
+
+def _assert_tree_near(got, ref, label: str) -> None:
+    """Assert every leaf of `got` matches float64 `ref` within `assert_rows_near` scaled tolerance."""
+    from reference_error import assert_rows_near
+
+    for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True):
+        ga, ta = np.asarray(g, np.float64), np.asarray(t)
+        assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
+                         ta.reshape(-1, ta.shape[-1] if ta.ndim else 1), label, scaled=5e-5)
+
+
+def _check_shared_decode_parity(tr_small: PassTransition, tr_p, rng, batch_wt, knots: int) -> None:
+    """Shared bottleneck features `[1, S, R]` decoded with independent batch-row weights `[B, 1, K]`."""
+    f64 = functools.partial(np.asarray, dtype=np.float64)
+    shared_feat = rng.normal(size=(1, 6, 6)).astype(np.float32) * 0.3
+
+    def decode_got(feat, params, weights):
+        dg, shift = tr_small.apply({"params": params}, feat, weights, method=tr_small.decode)
+        return jnp.sum(jnp.sin(dg) + jnp.cos(shift)), (dg, shift)
+
+    def decode_naive_f64(feat, params, weights):
+        dg = jnp.tanh(jnp.einsum("...r,krd,...k->...d", feat, params["scale_out"], weights))
+        shift = jnp.einsum("...r,krd,...k->...d", feat, params["shift_out"], weights)
+        return jnp.sum(jnp.sin(dg) + jnp.cos(shift)), (dg, shift)
+
+    with jax.default_matmul_precision("highest"):
+        got_dec = jax.value_and_grad(decode_got, argnums=(0, 1, 2), has_aux=True)(
+            jnp.asarray(shared_feat), jax.tree.map(jnp.asarray, tr_p), jnp.asarray(batch_wt))
+    with jax.enable_x64(new_val=True):
+        ref_dec = jax.value_and_grad(decode_naive_f64, argnums=(0, 1, 2), has_aux=True)(
+            f64(shared_feat), jax.tree.map(f64, tr_p), f64(batch_wt))
+    _assert_tree_near(got_dec, ref_dec, f"PassTransition.decode shared features K={knots}")
+
+
+def _check_per_token_transition_and_write_parity(knots: int) -> None:
+    """Verify factored per-token and batch-row `PassTransition` and `WriteController` (`K=5`) match
+    independent unfactored float64 formulas in forward and backward."""
+    rng = np.random.default_rng(20922)
+    f64 = functools.partial(np.asarray, dtype=np.float64)
+    tr_small = PassTransition(rows=knots, features=16, rank=6)
+    sum_np = rng.normal(size=(2, 6, 16)).astype(np.float32) * 0.3
+    del_np = rng.normal(size=(2, 6, 16)).astype(np.float32) * 0.3
+    tr_p = jax.tree.map(
+        lambda leaf: 0.15 * rng.normal(size=np.shape(leaf)).astype(np.float32),
+        unboxed(tr_small.init(
+            jax.random.key(3), sum_np, del_np, np.ones((2, 6, knots), np.float32)))["params"],
+    )
+
+    def tr_got_fn(summary, delta, params, weights):
+        dg, shift = tr_small.apply({"params": params}, summary, delta, weights)
+        return jnp.sum(jnp.sin(dg) + jnp.cos(shift)), (dg, shift)
+
+    def tr_naive_f64(summary, delta, params, weights):
+        s_n = summary * jax.lax.rsqrt(jnp.mean(summary * summary, axis=-1, keepdims=True) + 1e-6)
+        d_n = delta * jax.lax.rsqrt(jnp.mean(delta * delta, axis=-1, keepdims=True) + 1e-6)
+        joined = jnp.concatenate([s_n, d_n], axis=-1)
+        hidden = jnp.einsum("...i,kio,...k->...o", joined, params["proj"], weights)
+        q, k, v, c, b_log = jnp.split(hidden, 5, axis=-1)
+        beta = jax.nn.sigmoid(b_log)
+        feat = beta * (jax.nn.silu(q) * v) + (1.0 - beta) * k + c
+        dg = jnp.tanh(jnp.einsum("...r,krd,...k->...d", feat, params["scale_out"], weights))
+        shift = jnp.einsum("...r,krd,...k->...d", feat, params["shift_out"], weights)
+        return jnp.sum(jnp.sin(dg) + jnp.cos(shift)), (dg, shift)
+
+    wc_small = WriteController(rows=knots, num_heads=4, head_dim=8)
+    ctx_np = rng.normal(size=(2, 6, 4, 8)).astype(np.float32) * 0.3
+    pri_np = rng.normal(size=(2, 6, 4, 8)).astype(np.float32) * 0.3
+    wc_p = jax.tree.map(
+        lambda leaf: 0.15 * rng.normal(size=np.shape(leaf)).astype(np.float32),
+        unboxed(wc_small.init(
+            jax.random.key(4), ctx_np, pri_np, np.ones((2, 6, knots), np.float32)))["params"],
+    )
+
+    def wc_got_fn(context, prior, params, weights):
+        tables = wc_small.apply({"params": params}, method=wc_small.read_parameters)
+        out, _ = control_attention_write(context, WriteSlot((prior,), (tables,), weights))
+        return jnp.sum(jnp.sin(out)), out
+
+    def wc_naive_f64(context, prior, params, weights):
+        w_b = jnp.broadcast_to(weights, (context.shape[0], context.shape[1], knots))
+        ms_c = jnp.mean(context * context, axis=-1, keepdims=True)
+        ms_p = jnp.mean(prior * prior, axis=-1, keepdims=True)
+        n_c, n_p = jnp.sqrt(ms_c + 1e-6), jnp.sqrt(ms_p + 1e-6)
+        p_hat = prior / n_p
+        cos_cp = jnp.mean(context * p_hat, axis=-1, keepdims=True) / n_c
+        rho_c = jnp.sqrt(jnp.mean(ms_c[..., 0], axis=-1, keepdims=True) + 1e-6)[..., None]
+        rho_p = jnp.sqrt(jnp.mean(ms_p[..., 0], axis=-1, keepdims=True) + 1e-6)[..., None]
+        feat = jnp.concatenate([jnp.log(n_c[..., 0]), jnp.log(n_p[..., 0]), cos_cp[..., 0]], axis=-1)
+        beta = jnp.einsum("bsi,kih->bskh", feat, params["w_beta"]) + params["b_beta"]
+        beta = jnp.tanh(jnp.einsum("bskh,bsk->bsh", beta, w_b))[..., None]
+        s_val = jnp.tanh(jnp.einsum("bsk,k->bs", w_b, params["s_logit"][..., 0]))[..., None, None]
+        u_base = jnp.exp(s_val * jnp.clip(jnp.log(rho_p) - jnp.log(rho_c), -6.0, 6.0)) * context
+        u_delta = u_base - beta * jnp.mean(u_base * p_hat, axis=-1, keepdims=True) * p_hat
+        w_u = params["w_gate_u"].reshape(knots, 4, 8, -1)
+        w_o = params["w_gate_out"].reshape(knots, -1, 4, 8)
+        b_o = params["b_gate_out"].reshape(knots, 4, 8)
+        hid = (jnp.einsum("bshd,khdr->bskr", u_delta, w_u)
+               + jnp.einsum("bsf,kfr->bskr", feat, params["w_gate_f"]) + params["b_gate_1"])
+        gate = jax.nn.silu(jnp.einsum("bskr,bsk->bsr", hid, w_b))
+        dg = jnp.tanh(jnp.einsum("bskhd,bsk->bshd", jnp.einsum("bsr,krhd->bskhd", gate, w_o) + b_o, w_b))
+        out = u_delta + dg * u_delta
+        return jnp.sum(jnp.sin(out)), out
+
+    weight_forms = (
+        ("token", np.asarray(jax.nn.softmax(rng.normal(size=(2, 6, knots)).astype(np.float32), axis=-1))),
+        ("batch", np.asarray(jax.nn.softmax(rng.normal(size=(2, 1, knots)).astype(np.float32), axis=-1))),
+    )
+    for label, wt_np in weight_forms:
+        for name, got_fn, ref_fn, a_np, b_np, p_np in (
+            ("PassTransition", tr_got_fn, tr_naive_f64, sum_np, del_np, tr_p),
+            ("WriteController", wc_got_fn, wc_naive_f64, ctx_np, pri_np, wc_p),
+        ):
+            with jax.default_matmul_precision("highest"):
+                got = jax.value_and_grad(got_fn, argnums=(0, 1, 2, 3), has_aux=True)(
+                    jnp.asarray(a_np), jnp.asarray(b_np), jax.tree.map(jnp.asarray, p_np), jnp.asarray(wt_np))
+            with jax.enable_x64(new_val=True):
+                ref = jax.value_and_grad(ref_fn, argnums=(0, 1, 2, 3), has_aux=True)(
+                    f64(a_np), f64(b_np), jax.tree.map(f64, p_np), f64(wt_np))
+            _assert_tree_near(got, ref, f"{name} K={knots} {label}")
+    _check_shared_decode_parity(tr_small, tr_p, rng, weight_forms[1][1], knots)
+
+
+def test_per_token_write_control_and_pass_transition_avoid_knot_width_intermediates_on_sm103():
+    """Compile per-token (`K=5`) `control_attention_write` and `PassTransition` value+grad on a compile-only
+    B300 (`sm103`) at production widths (`B=2, S=4096, H=32, d_h=128` / `D=2048`): neither materializes a
+    `K`-multiplied `[B, S, K, H, d_h]` or `[B, S, K, D]` intermediate, and both match independent float64
+    unfactored formulas in forward and backward."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation, refusals
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import hlo_module
+
+    b, s, knots, heads, head_dim, width, rank = 2, 4096, 5, 32, 128, 2048, 64
+    wc_controller = WriteController(rows=knots, num_heads=heads, head_dim=head_dim)
+    wc_specs = (
+        jax.ShapeDtypeStruct((b, s, heads, head_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, heads, head_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, knots), jnp.float32),
+    )
+    wc_params = unboxed(jax.eval_shape(wc_controller.init, jax.random.key(0), *wc_specs))["params"]
+
+    def wc_loss(context, prior, params, weights):
+        tables = wc_controller.apply({"params": params}, method=wc_controller.read_parameters)
+        out, _ = control_attention_write(context, WriteSlot((prior,), (tables,), weights))
+        return jnp.sum(jnp.sin(out.astype(jnp.float32)))
+
+    with generation.assumed("sm103"), refusals.scope():
+        wc_exe = lowered_for(
+            jax.value_and_grad(wc_loss, argnums=(0, 1, 2, 3)),
+            (wc_specs[0], wc_specs[1], wc_params, wc_specs[2]), "sm103").compile()
+    wc_walked = hlo.walk(hlo_module(wc_exe))
+    knot_head_ops = _hlo_knot_shapes(wc_walked, (knots, heads, head_dim), (s, b * s))
+    assert not knot_head_ops, knot_head_ops
+    wc_mem = hlo.memory_analysis(wc_exe)
+    assert wc_mem is not None and wc_mem.temp_size_in_bytes < b * s * knots * heads * head_dim * 4, wc_mem
+
+    transition = PassTransition(rows=knots, features=width, rank=rank)
+    tr_specs = (
+        jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, knots), jnp.float32),
+    )
+    tr_params = unboxed(jax.eval_shape(transition.init, jax.random.key(1), *tr_specs))["params"]
+
+    def tr_loss(summary, delta, params, weights):
+        dg, shift = transition.apply({"params": params}, summary, delta, weights)
+        return jnp.sum(jnp.sin(dg) + jnp.cos(shift))
+
+    with generation.assumed("sm103"), refusals.scope():
+        tr_exe = lowered_for(
+            jax.value_and_grad(tr_loss, argnums=(0, 1, 2, 3)),
+            (tr_specs[0], tr_specs[1], tr_params, tr_specs[2]), "sm103").compile()
+    tr_walked = hlo.walk(hlo_module(tr_exe))
+    knot_width_ops = _hlo_knot_shapes(tr_walked, (knots, width), (s, b * s))
+    assert not knot_width_ops, knot_width_ops
+    tr_mem = hlo.memory_analysis(tr_exe)
+    assert tr_mem is not None and tr_mem.temp_size_in_bytes < 7 * b * s * width * 4, tr_mem
+    _check_per_token_transition_and_write_parity(knots)
