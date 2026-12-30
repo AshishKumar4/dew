@@ -39,7 +39,14 @@ from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
 from dew.nn.kernels import bits, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
-from dew.nn.moe import ExpertMLP, ExpertProjection, expert_dispatch, expert_projection, inference_exchanges
+from dew.nn.moe import (
+    EXPERT_PRODUCTS,
+    ExpertMLP,
+    ExpertProjection,
+    expert_dispatch,
+    expert_projection,
+    inference_exchanges,
+)
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
 from dew.nn.precision import fp32_result_dot_general
 from dew.nn.protocols import OutputTable
@@ -747,6 +754,39 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
                            shape((tokens, 2), jnp.int32)).lower(lowering_platforms=('cuda',))
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
     assert len(taken) >= 3 and {route.kernel for route in taken} == {'rime'}, taken
+
+
+@pytest.mark.parametrize('form, target', [('fp8_128', 'sm103'), ('mxfp8', 'sm103'), ('nvfp4', 'sm90')])
+def test_an_expert_layer_that_names_xla_runs_no_launch_over_its_packed_banks(form, target):
+    """`implementation='xla'` names every product of an expert layer, whichever choice decides its banks'
+    format: each of the three is XLA's, where the layer left to its selectors launches over the codes."""
+    experts, width, inner, tokens, shape = 8, 1024, 2048, 16, jax.ShapeDtypeStruct
+
+    def bank(depth, out):
+        if form == 'nvfp4':
+            return jax.eval_shape(formats.NvFp4.of, shape((experts, depth, out), jnp.uint8),
+                                  shape((experts, depth // 16, out), jnp.float8_e4m3fn),
+                                  shape((experts,), jnp.float32))
+        codes = shape((experts, out, depth), jnp.float8_e4m3fn)
+        if form == 'mxfp8':
+            return formats.MxFp8Bank(codes, shape((experts, out, depth // 32), jnp.float8_e8m0fnu))
+        return formats.Fp8Bank(codes, shape((experts, depth // 128, out), jnp.float32))
+
+    banks = {name: {'kernel': bank(*sides)} for name, sides in (
+        ('gate_proj', (width, inner)), ('up_proj', (width, inner)), ('down_proj', (inner, width)))}
+
+    def kernels(implementation):
+        layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, dtype=jnp.bfloat16,
+                          input_format=form if form == 'fp8_128' else None, implementation=implementation)
+        with (generation.assumed(target), nn.logical_axis_rules(DEFAULT_RULES),
+              generation.routes() as routes):
+            jax.make_jaxpr(lambda banks, *call: layer.apply({QUANTIZATION: banks}, *call))(
+                banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
+                shape((tokens, 2), jnp.int32))
+        return {route.kernel for route in routes if route.choice in EXPERT_PRODUCTS}
+
+    assert kernels('xla') == {'xla'}
+    assert 'xla' not in kernels('auto')
 
 
 def _next_in_fp8(directory):

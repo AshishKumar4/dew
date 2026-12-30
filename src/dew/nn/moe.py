@@ -166,6 +166,10 @@ SCORE_FUNCTIONS = ('softmax', 'sigmoid', 'sqrtsoftplus')
 # (`expert_projection`, through the GEMM template).
 GROUPED_MATMULS = ('auto', 'xla', 'pallas')
 
+# The choices that decide an expert product's kernel: a dense bank's and an MXFP8 one's, an NVFP4 one's, and
+# an FP8 release's over its codes.
+EXPERT_PRODUCTS = (generation.Choice.GROUPED_MATMUL, generation.Choice.NVFP4, generation.Choice.BLOCKWISE_FP8)
+
 # What a router writes and reads, by name. Its choices, scores and log partitions are sown under
 # `ROUTER_COLLECTION` where a caller opens it, and its balancing bias is a variable of
 # `EXPERT_BIAS_COLLECTION`, which the step that balances the load rewrites (`dew.objectives.routing`).
@@ -1238,13 +1242,14 @@ def rows_wire(first: _ExpertKernel | Layered, compute: Dtype, rows: Dtype) -> st
 
 
 def _named(implementation: str) -> contextlib.AbstractContextManager:
-    """The launch choice an expert projection's `implementation` names: XLA's ragged dot for 'xla', the
-    template's own for 'auto' and 'pallas' (`expert_projection`); any other name is refused."""
+    """The launches an expert projection's `implementation` names: XLA's for 'xla', whichever choice decides
+    its bank's product (`EXPERT_PRODUCTS`), each choice's own for 'auto' and 'pallas'
+    (`expert_projection`); any other name is refused."""
     if implementation not in GROUPED_MATMULS:
         raise ValueError(f"implementation must be one of {list(GROUPED_MATMULS)}, got {implementation!r}")
     if implementation != 'xla':
         return contextlib.nullcontext()
-    return generation.chosen(**{generation.Choice.GROUPED_MATMUL: 'xla'})
+    return generation.chosen(**dict.fromkeys(EXPERT_PRODUCTS, 'xla'))
 
 
 

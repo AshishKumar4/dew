@@ -1237,8 +1237,13 @@ def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping
         # A table's own codes kept with its scale, so its write-back keeps each code left as loaded.
         return (name, *partners(name)) if scale_of(name) is not None else rest.grid(name)
 
+    def packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight | str:
+        if scale_of(name, tensors) is None:
+            return rest.as_packed(tensors, name)
+        return "its rows are looked up, and no product multiplies them as codes"
+
     return replace(rest, names=names, partners=partners, decode=decode, encode=encode, grid=kept_parts,
-                   decode_kept=kept_decoded)
+                   decode_kept=kept_decoded, as_packed=packed)
 
 
 # --------------------------------------------------------------------------

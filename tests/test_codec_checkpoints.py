@@ -645,11 +645,11 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
     decodes as transformers' module reads it (`rows.to(scale.dtype) * scale`, unscaled where it stores no
     scale), a linear of the same name ending its block format's, as transformers keeps it an FP8Linear; its
     write-back is the stored bytes (`requantize`), under a zero scale too, and a change under a zero scale,
-    which no code holds, is refused."""
+    which no code holds, is refused. A load that serves the release's codes packs the linear alone."""
     import ml_dtypes
     import torch
 
-    from dew.interop import codecs
+    from dew.interop import codecs, quantized_loads
 
     rng = np.random.default_rng(15635)
     table = "model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -663,11 +663,13 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
     blocks = dict(zip((f"{linear}.weight", f"{linear}.weight_scale_inv"), codecs.quantize_fp8_blocks(weight),
                       strict=True))
     config = {"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128],
+                                      "activation_scheme": "dynamic",
                                       "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]}}
     for scale in (np.asarray([1.0078125], ml_dtypes.bfloat16), np.asarray([0.0], ml_dtypes.bfloat16), None):
         stored = {**shards, **({} if scale is None else {f"{table}.weight_scale": scale}), **blocks}
         codec = codecs.source_quantization(config)
         assert codec is not None and set(codec.names(stored)) == {*shards, f"{linear}.weight"}
+        assert set(quantized_loads.packed_banks(stored, codec, slots=None)[1]) == {f"{linear}.weight"}
         multiplier = None if scale is None else torch.from_numpy(scale.view(np.uint16)).view(torch.bfloat16)
         for name, shard in shards.items():
             rows = torch.from_numpy(shard.view(np.uint8)).view(torch.float8_e4m3fn)
