@@ -69,8 +69,12 @@ def test_a_count_whose_read_failed_is_let_go_alone_and_a_traffic_asked_apart_liv
     class Unready(type(compiled)):
         """`compiled`, its first read of its placements, once `reading`, held till `asked` and then failed."""
 
-        def __init__(self):  # Not the stage's own: `compiled`'s, read as it is.
-            self.__dict__.update(compiled.__dict__)
+        def __init__(self):  # Not the stage's own: `compiled`'s, every field it holds read as it is.
+            for owner in type(compiled).__mro__:
+                for name in getattr(owner, "__slots__", ()):
+                    if name != "__weakref__" and hasattr(compiled, name):
+                        object.__setattr__(self, name, getattr(compiled, name))
+            self.__dict__.update(getattr(compiled, "__dict__", {}))
             self.reads = itertools.count()
 
         @property
