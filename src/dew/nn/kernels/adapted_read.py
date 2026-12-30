@@ -29,7 +29,7 @@ import numpy as np
 
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.precision import at_least_fp32, computed_einsum
+from dew.nn.precision import at_least_fp32, computed_dot, float32_dot_general, operand_precision
 
 from . import gemm
 from ._gemm.hooks import ColumnLocal
@@ -283,6 +283,8 @@ class _ShiftTileConfig:
     """Typed static configuration for `_shift_tile_pullback`."""
 
     width: int
+    knots: int
+    rank: int
     pre: int
     scaled: bool
     compute: jnp.dtype
@@ -293,6 +295,13 @@ class _ShiftTileConfig:
     need_bias: bool
     need_starts: bool
     weighed: bool
+
+
+def _flat_adapter_a(adapter_a: jax.Array) -> jax.Array:
+    """Pack `[knots, width, rank]` adapter-A weights to contiguous 2D `[width, knots * rank]` once outside
+    row-tile loops so every forward/backward contraction runs as a 2D GEMM with contiguous axes."""
+    knots, width, rank = adapter_a.shape
+    return jnp.swapaxes(adapter_a, 0, 1).reshape(width, knots * rank)
 
 
 def _shift_epilogue_tile(
@@ -334,21 +343,52 @@ def _shift_epilogue_tile(
 
 def _bias_rows(w_c: jax.Array, bias_w: jax.Array, beta_group: jax.Array | None, pos: int) -> jax.Array:
     """Source `pos`'s bias at a tile's rows: its group's `[1, D]` row where the rows share their weights
-    (`beta_group`), else each row's mix of the bias's table by its weights `w_c` (`[rows, knots]`), a sum of
-    the table's few rows elementwise, which each use's fusion forms where it reads it: no product
-    (`tr,rd->td`, a `[rows, D]` output of depth `knots`) and no `[rows, D]` panel held between the epilogue
-    and the sources' cotangents."""
+    (`beta_group`), else each row's elementwise mix (`mixed_sources.knot_mix`) of the bias's table by its
+    weights `w_c` (`[rows, knots]`)."""
+    from . import mixed_sources
+
     if beta_group is not None:
         return beta_group[pos][None, :]
-    table = bias_w[:, pos, :]
-    return functools.reduce(jnp.add, (w_c[:, knot:knot + 1] * table[knot][None, :]
-                                      for knot in range(table.shape[0])))
+    return mixed_sources.knot_mix(w_c, bias_w[:, pos, :])
+
+
+def _shift_adapter_tile(
+    vals: list[jax.Array], d_low_c: jax.Array | None, starts_row: jax.Array, sri_c: jax.Array,
+    a_flat: jax.Array, *, w_c: jax.Array, grouped: bool, cfg: _ShiftTileConfig,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
+    """Per-tile adapter-A and stream-norm pullback `(a_part, d_stream_c, w_part)` using canonical
+    `mixed_sources._weighed_normed` reconstruction so forward and recomputation round identically."""
+    from . import mixed_sources
+
+    if d_low_c is None:
+        return None, None, (jnp.zeros_like(w_c) if cfg.weighed else None)
+    starts_list = [starts_row[0, pos] for pos in range(len(vals))]
+    stream_c = mixed_sources._weighed(starts_list, vals)
+    normed_c = mixed_sources._weighed_normed(vals, starts_list, sri_c[:, None], cfg.wide, dtype=cfg.compute)
+    d_low_w = d_low_c.astype(cfg.compute).astype(cfg.wide)
+    d_low_raw_c = (d_low_w * (w_c[None, :, None] if grouped else w_c[..., None])).astype(cfg.compute)
+    d_low_flat = d_low_raw_c.reshape(d_low_raw_c.shape[0], -1)
+    a_flat_c = a_flat.astype(cfg.compute)
+    prec = operand_precision(cfg.compute)
+    a_part = (float32_dot_general(normed_c, d_low_flat, (((0,), (0,)), ((), ())),
+                                  precision=prec, preferred_element_type=cfg.wide)
+              if cfg.need_a else None)
+    d_normed_c = float32_dot_general(
+        d_low_flat, a_flat_c, (((1,), (1,)), ((), ())),
+        precision=prec, preferred_element_type=cfg.wide).astype(cfg.compute).astype(cfg.wide)
+    d_stream_c = mixed_sources._stream_pullback(d_normed_c, stream_c, sri_c)
+    if not cfg.weighed:
+        return a_part, d_stream_c, None
+    low_raw_c = computed_dot(normed_c, a_flat_c, dtype=cfg.compute).reshape(
+        normed_c.shape[0], cfg.knots, cfg.rank)
+    w_per_tok = jnp.sum(d_low_w * low_raw_c, axis=-1)
+    return a_part, d_stream_c, (jnp.sum(w_per_tok, axis=0) if grouped else w_per_tok)
 
 
 def _shift_tile_pullback(
     sources: Sequence, d_out_c: jax.Array, shares_c: jax.Array,
     dots_c: jax.Array, rms_inv_c: jax.Array, sri_c: jax.Array, d_low_c: jax.Array | None,
-    starts_row: jax.Array, a_mat: jax.Array, valid_w: jax.Array | None, *,
+    starts_row: jax.Array, a_flat: jax.Array, valid_w: jax.Array | None, *,
     w_c: jax.Array, queries_w: jax.Array, bias_w: jax.Array | None, known_w: jax.Array | None,
     q_group: jax.Array | None, beta_group: jax.Array | None, cfg: _ShiftTileConfig,
 ) -> tuple:
@@ -361,26 +401,8 @@ def _shift_tile_pullback(
     n, grouped = len(sources), q_group is not None
     d_out_w = d_out_c.astype(cfg.wide)
     vals = [mixed_sources.wide_source(src, cfg.wide) for src in sources]
-    stream_c = mixed_sources._weighed([starts_row[0, pos] for pos in range(n)], vals)
-    normed_c = mixed_sources._weighed(
-        [starts_row[0, pos] * sri_c[:, None] for pos in range(n)], vals).astype(cfg.compute)
-
-    if d_low_c is not None:
-        d_low_w = d_low_c.astype(cfg.compute).astype(cfg.wide)
-        d_low_raw_c = (d_low_w * (w_c[None, :, None] if grouped else w_c[..., None])).astype(cfg.compute)
-        a_part = (computed_einsum("td,trk->rdk", normed_c, d_low_raw_c, dtype=cfg.compute)
-                  if cfg.need_a else None)
-        d_normed_c = computed_einsum(
-            "trk,rdk->td", d_low_raw_c, a_mat, dtype=cfg.compute).astype(cfg.compute).astype(cfg.wide)
-        d_stream_c = mixed_sources._stream_pullback(d_normed_c, stream_c, sri_c)
-        if cfg.weighed:
-            low_raw_c = computed_einsum("td,rdk->trk", normed_c, a_mat, dtype=cfg.compute)
-            w_part = jnp.sum(d_low_w * low_raw_c, axis=(0, 2) if grouped else -1)
-        else:
-            w_part = None
-    else:
-        a_part = d_stream_c = None
-        w_part = jnp.zeros_like(w_c) if cfg.weighed else None
+    a_part, d_stream_c, w_part = _shift_adapter_tile(
+        vals, d_low_c, starts_row, sri_c, a_flat, w_c=w_c, grouped=grouped, cfg=cfg)
 
     d_shares_c, st_parts, b_parts, w_part = _shift_epilogue_tile(
         vals, d_out_w, shares_c, starts_row, w_c=w_c, bias_w=bias_w, beta_group=beta_group,
@@ -398,16 +420,18 @@ def _shift_tile_pullback(
 
     if grouped:
         assert q_group is not None
-        q_part = jnp.zeros((cfg.width,), cfg.wide) if (cfg.need_queries or cfg.weighed) else None
+        need_q = cfg.need_queries or cfg.weighed
         k_part = jnp.sum(d_scores_c, axis=0) if (known_w is not None or cfg.weighed) else None
         q_rows_c = q_group[None, :]
     else:
-        q_part = jnp.zeros_like(queries_w) if cfg.need_queries else None
+        need_q = cfg.need_queries
         k_part = w_c.T @ d_scores_c if known_w is not None else None
         if w_part is not None and known_w is not None:
             w_part = w_part + d_scores_c @ known_w.T
-        q_rows_c = jnp.einsum("tr,rd->td", w_c, queries_w, preferred_element_type=cfg.wide)
+        q_rows_c = mixed_sources.knot_mix(w_c, queries_w)
 
+    need_q_acc = need_q or (not grouped and w_part is not None)
+    q_acc: jax.Array | None = None
     out_sources = []
     for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
         beta_s = None if bias_w is None else _bias_rows(w_c, bias_w, beta_group, pos)
@@ -422,22 +446,25 @@ def _shift_tile_pullback(
             t_idx = pos - cfg.pre
             c_dot = cd_c[:, t_idx:t_idx + 1]
             dv = dv + c_dot * q_rows_c + cr_c[:, t_idx:t_idx + 1] * v_c
-            if grouped:
-                if q_part is not None:
-                    q_part = q_part + jnp.sum(c_dot * v_c, axis=0)
-            else:
-                if q_part is not None:
-                    q_part = q_part + jnp.einsum("tr,td->rd", c_dot * w_c, v_c,
-                                                 preferred_element_type=cfg.wide)
-                if w_part is not None:
-                    w_part = w_part + c_dot * jnp.einsum("td,rd->tr", v_c, queries_w,
-                                                         preferred_element_type=cfg.wide)
+            if need_q_acc:
+                term = c_dot * v_c
+                q_acc = term if q_acc is None else q_acc + term
         if cfg.shifted_partial and pos == n - 1:
             assert isinstance(src, mixed_sources.Partial)
             out_sources.append(mixed_sources.Partial((dv + d_out_w).astype(src.state.dtype),
                                                      (-dv).astype(src.anchor.dtype)))
         else:
             out_sources.append(mixed_sources.cast_source_bar(src, dv))
+
+    if grouped:
+        q_part = (None if not need_q else
+                  jnp.zeros((cfg.width,), cfg.wide) if q_acc is None else jnp.sum(q_acc, axis=0))
+    else:
+        q_part = (None if not need_q else
+                  jnp.zeros_like(queries_w) if q_acc is None
+                  else jnp.matmul(w_c.T, q_acc, preferred_element_type=cfg.wide))
+        if w_part is not None and q_acc is not None:
+            w_part = w_part + jnp.matmul(q_acc, queries_w.T, preferred_element_type=cfg.wide)
 
     b_out = jnp.stack(b_parts, axis=0 if grouped else 1) if b_parts else None
     st_out = jnp.stack(st_parts) if st_parts else None
@@ -598,15 +625,17 @@ def _adapted_shift_pulled(
         leaves_g = jax.tree.leaves(found)
         return tuple(leaves_g[i] for i in live)
 
-    cfg = _ShiftTileConfig(width, pre, scaled, compute, wide, shifted_partial,
+    cfg = _ShiftTileConfig(width, knots, rank, pre, scaled, compute, wide, shifted_partial,
                            need_a, need_queries, need_bias, need_starts, weighed)
     pull = (functools.partial(_pull_grouped_shift, per=per, knots=knots, rank=rank) if per > 1
             else _pull_token_shift)
+    a_flat = _flat_adapter_a(a_m)
     s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = pull(
-        srcs, ws, st_arr, qs, bs, kn, va, a_m, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
+        srcs, ws, st_arr, qs, bs, kn, va, a_flat, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
         tokens=tokens, cfg=cfg)
 
-    a_bar = jnp.zeros_like(a_m) if a_bar_w is None else a_bar_w.astype(compute).astype(a_m.dtype)
+    a_bar = (jnp.zeros_like(a_m) if a_bar_w is None
+             else a_bar_w.reshape(width, knots, rank).swapaxes(0, 1).astype(compute).astype(a_m.dtype))
     starts_out = (jnp.zeros_like(st_arr) if starts_bar is None
                   else starts_bar.reshape(1, len(srcs)).astype(st_arr.dtype))
     found = (
@@ -662,9 +691,10 @@ def adapted_shift_bound(
         vals = [mixed_sources._whole(s) for s in srcs]
         departed = mixed_sources._portable_departure_from_shares(
             vals, st_arr[0], shares, mixed_sources._flat_mixer(ws, per, wide, prep.device_rows), bias=bs)
-        low_raw = computed_einsum("td,rdk->trk", normed, a_m, dtype=compute)
+        low_raw = computed_dot(normed, _flat_adapter_a(a_m), dtype=compute).reshape(tokens, knots, rank)
         low = low_raw * mixed_sources._expanded_rows(per, ws)[..., None]
-        departed = departed + computed_einsum("trk,rkd->td", low, b_m, dtype=compute)
+        departed = departed + computed_dot(low.reshape(tokens, knots * rank),
+                                           b_m.reshape(knots * rank, width), dtype=compute)
         held = srcs[-1].state if shifted_partial else st_f
         return ((held.astype(wide) + departed) if held is not None else departed).astype(out_dtype)
 
@@ -674,7 +704,7 @@ def adapted_shift_bound(
             srcs, ws, per, qs, starts=st_arr[0], known=kn, valid=va, norm_eps=norm_eps,
             scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx, device_rows=prep.device_rows)
         assert normed is not None and stream_rms_inv is not None
-        low_raw = computed_einsum("td,rdk->trk", normed, a_m, dtype=compute)
+        low_raw = computed_dot(normed, _flat_adapter_a(a_m), dtype=compute).reshape(tokens, knots, rank)
         low = (low_raw * mixed_sources._expanded_rows(per, ws)[..., None]).astype(compute)
         held = srcs[-1].state if shifted_partial else st_f
         if xla_epilogue:
@@ -684,7 +714,8 @@ def adapted_shift_bound(
             departed = mixed_sources._portable_departure_from_shares(
                 formed, st_arr[0], shares,
                 mixed_sources._flat_mixer(ws, per, wide, prep.device_rows), bias=bs)
-            departed = departed + computed_einsum("trk,rkd->td", low, b_m, dtype=compute)
+            departed = departed + computed_dot(low.reshape(tokens, knots * rank),
+                                               b_m.reshape(knots * rank, width), dtype=compute)
             out = ((held.astype(wide) + departed) if held is not None else departed).astype(out_dtype)
         elif use_shifted:
             formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v for v in srcs)
