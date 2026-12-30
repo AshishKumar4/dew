@@ -703,20 +703,24 @@ def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every
     worker deletes the payloads a step kept for its weights alone no longer holds, as it starts that worker,
     or as it deletes an older step for a save's room (row 21409: Orbax's own deletion left process 1 at its
     barrier): every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
-    left waiting for a process 0 that never came to their meeting. As `unlockable_local`, process 0's lock
+    left waiting for a process 0 that never came to their meeting. Where process 0 deleted it and process 1
+    cannot list the steps standing past it, process 1 ends on its own failure and process 0 on a
+    `PeerFailure`. As `unlockable_local`, process 0's lock
     of its local directory, as its local save's room deletes a save there, is refused (`_local.standing`):
     the agreement on that room ends both alike; as `unlockable_resume`, its shared lock, as a resume lists
     the pool's local saves: the agreement on that listing ends both alike (Code-12's review: the lock was
     taken before any agreement, and process 1 waited in the listing for a process 0 that had left)."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     modes = ("unclearable_projection", "unclearable_save", "undeletable_projection", "unstartable_projection",
-             "untransported_projection", "unlockable_local", "unlockable_resume", "unprunable_save")
+             "untransported_projection", "unlockable_local", "unlockable_resume", "unprunable_save",
+             "unlistable_save")
     owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError",
               "unlockable_local": "OSError"}
     pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)
     for mode, reports in zip(modes, pools, strict=True):
-        owner = owners.get(mode, "PermissionError")
-        assert [report["raised"] for report in reports] == [owner, "PeerFailure"], (mode, reports)
+        raised = (["PeerFailure", "PermissionError"] if mode == "unlistable_save"
+                  else [owners.get(mode, "PermissionError"), "PeerFailure"])
+        assert [report["raised"] for report in reports] == raised, (mode, reports)
 
 
 @pytest.mark.distributed

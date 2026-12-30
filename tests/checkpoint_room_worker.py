@@ -312,12 +312,14 @@ def unclearable(args) -> dict:
     projection's worker deletes the payloads a step kept for its weights alone no longer holds
     (`undeletable_projection`), or a bucket's transport failing as it deletes them, which raises no `OSError`
     (`untransported_projection`), or as that worker cannot start (`unstartable_projection`), or as it deletes
-    step 1 for the room step 3's save, refused once, needs (`unprunable_save`). Reports the failure each
-    process raised."""
+    step 1 for the room step 3's save, refused once, needs (`unprunable_save`); or, that deletion done,
+    process 1 cannot list the steps standing past it (`unlistable_save`). Reports the failure each process
+    raised."""
     import threading
     import types
 
     import jax
+    import orbax.checkpoint as ocp
     from affine_run import Regression
     from etils import epath
     from room_support import Quota, Quoted, nospace, scheduled
@@ -333,7 +335,8 @@ def unclearable(args) -> dict:
                     "undeletable_projection": ("_rmtrees", checkpointing),
                     "unstartable_projection": ("threading", checkpointing),
                     "untransported_projection": ("rmtree", type(epath.Path(run))),
-                    "unprunable_save": ("rmtree", type(epath.Path(run)))}[args.mode]
+                    "unprunable_save": ("rmtree", type(epath.Path(run))),
+                    "unlistable_save": ("reload", ocp.CheckpointManager)}[args.mode]
     held = getattr(module, name)
 
     class Unstarted(threading.Thread):
@@ -346,6 +349,11 @@ def unclearable(args) -> dict:
         """A bucket's transport failing, which no backend raises as an `OSError`."""
 
     def refused(*options) -> None:
+        if name == "reload":
+            if jax.process_index() == 1:
+                raise PermissionError(13, f"Permission denied listing {run}")
+            held(*options)
+            return
         if name == "rmtree":
             pruned = args.mode == "unprunable_save" and options[0].name.isdigit()
             if jax.process_index() == 0 and pruned:
@@ -365,7 +373,7 @@ def unclearable(args) -> dict:
         refused = types.SimpleNamespace(**{**vars(threading), "Thread": Unstarted if jax.process_index() == 0
                                            else threading.Thread})
 
-    if args.mode in ("unclearable_save", "unprunable_save"):
+    if args.mode in ("unclearable_save", "unprunable_save", "unlistable_save"):
         refusals = {2: 1 << 30} if args.mode == "unclearable_save" else {3: 1}
         checkpoints = Quoted(run, scheduled(refusals), nospace, room=Quota(0), keep=10)
     else:
@@ -649,7 +657,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "undeletable_projection": unclearable, "unstartable_projection": unclearable,
          "local_backend_full": local_backend_full, "local_open_refused": local_backend_full,
          "untransported_projection": unclearable, "unlockable_local": unclearable,
-         "unlockable_resume": unclearable, "unprunable_save": unclearable,
+         "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}

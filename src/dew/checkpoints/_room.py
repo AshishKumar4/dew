@@ -303,8 +303,9 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
     while the directory's stated room lacks a save of `size` bytes beside `MARGIN` (deleting nothing where it
     holds them already, the save short for another cause): what the save stores, encoded, only its write
     states, so the caller tries it after each deletion (`written`). Never that step or a newer one, nor the
-    frozen store the steps share. Process 0 decides, and deletes each by its owner (`by_owner`), every
-    process's writer then listing what stands."""
+    frozen store the steps share. Process 0 decides, and deletes each by its owner (`by_owner`); every
+    process's writer then lists what stands, agreed, so a listing one process fails ends every process
+    alike, none going on to a save its peer never meets."""
     checkpoints._deleted()
     good = checkpoints._newest(RESUME, None)
     for step in older_steps(checkpoints):
@@ -312,7 +313,7 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> I
         if broadcast_from_process_zero(known and holds(checkpoints, size)):
             return
         by_owner("a step deleted for room", epath.Path(checkpoints.path(step)).rmtree)
-        checkpoints._open().reload()
+        agreed("the steps standing past a deletion for room", checkpoints._open().reload)
         checkpoints._committed.pop(step, None)
         checkpoints._metadata = None
         say(f"The checkpoint of step {step}, older than the last known-good step {good}, is deleted for room "
