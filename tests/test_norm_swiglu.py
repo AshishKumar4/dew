@@ -1552,7 +1552,7 @@ def _check_mhc_stream_mix_explicit(rng) -> None:
                              pa.reshape(-1, pa.shape[-1] if pa.ndim else 1),
                              f"mhc_stream_mix explicit {want_spec}", scaled=1e-5)
 
-    # `H == D == 4` `memory_blend` with `rate[..., H]` split must NOT invent a feature split on `total[..., D]`.
+    # `H == D == 4` `memory_blend` with `rate[..., H]` split must not invent a feature split on `total`.
     from dew.nn.kernels.norm_swiglu import blend_kernel, memory_blend
     from dew.nn.sharding import RESIDUAL
 
