@@ -706,8 +706,9 @@ def _attention_preferred(case: AttentionCase) -> str:
     if backend == 'gpu':
         found = generation.lowering_capability()
         reference = None if found is None else MEASURED_REFERENCES.get(found[0])
-        taken = reference is not None and reference.refused(case) is None
-        return reference.name if taken and _held_to_one_gpu(reference.name) is None else RIME.name
+        if reference is None or reference.refused(case) is not None or _held_to_one_gpu(reference.name):
+            return RIME.name
+        return reference.name
     if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
