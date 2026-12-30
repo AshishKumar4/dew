@@ -843,12 +843,14 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
         from dew.nn.kernels import bits, formats, nvfp4_quantize
 
         raw, blocks, by_row = bits.nvfp4_rows_coded(src)
-        return nvfp4_quantize.packed(raw), formats.scales_tiled(blocks) if tiled_scales else blocks, by_row
+        return (nvfp4_quantize.packed(raw), formats.scales_tiled(blocks) if tiled_scales else blocks, by_row,
+                *(() if kept is None else (kept,)))
     if decoded_dtype is not None:
         from dew.nn.kernels import mx_quantize
 
         # Blocked along the rows where `transpose`, laid back as the source lies.
-        decoded = functools.partial(mx_quantize.decoded, dtype=_dtype_from_tag(decoded_dtype))
+        decoded = functools.partial(mx_quantize.decoded, dtype=_dtype_from_tag(decoded_dtype),
+                                    raised=ceil_pow2_scale)
         return ((jnp.swapaxes(decoded(jnp.swapaxes(src, -2, -1)), -2, -1) if transpose else decoded(src)),)
     codes, scales = quantize(jnp.swapaxes(src, -2, -1) if transpose else src, tiled_scales=tiled_scales)
     return (codes, scales, kept) if kept is not None else (codes, scales)
