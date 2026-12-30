@@ -344,6 +344,8 @@ class Server:
         rows sample a token a step."""
         self._seats = 0
         """Rows seated so far, each row's place among them its `Row.seat`."""
+        self._seatings = 0
+        """The rounds of seating so far (`_seated`), which every process of the server makes together."""
         self.sizes = StepSizes(rows, capacity, self.admission // self.groups, decode_steps,
                                reaches=reads_to_reach(model, rows), apart=prefill_mesh is not None,
                                group=slots // self.groups, repeatable=repeatable,
@@ -1791,6 +1793,7 @@ class Server:
         Before it seats, each drawing row takes the pages its next call's draws reach (`_grown`), the rows
         seated last preempted where the pool lacks them. `reach` is the most slots one of its rows holds once
         the call runs, which a decoding step reads to (`Dense.reach`)."""
+        self._seatings += 1
         retired, self._unseated = [*self._unseated, *self._retired()], []
         self._waiting.check()
         if isinstance(self.rows, PagedRows):
@@ -1817,7 +1820,7 @@ class Server:
             if row.ticket.admitted is None:
                 row.ticket.admitted = now
             self._seats += 1
-            row.seat, row.turn, row.slot = self._seats, (self.steps, place), slot
+            row.seat, row.turn, row.slot = self._seats, (self._seatings, place), slot
             self._rows[slot] = row
             if row.restore is not None:
                 self._restores.append((slot, row.restore))

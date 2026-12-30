@@ -641,8 +641,8 @@ def test_a_row_past_its_own_draft_draws_as_an_active_row_beside_one_that_drafts_
 def test_a_greedy_block_judges_its_verified_logits_where_they_lie(shards):
     """At zero temperature a block of a served batch, 256 rows of 8 candidates over 151,936 tokens, judges
     the target's bf16 logits in the walks of its reductions: compiled for an sm103 it holds no fp32 copy of
-    them, of one slot's at most, and where two devices split the vocabulary none of a row's scores cross
-    between them, only what each device's share comes to."""
+    any slot of them, where a point mass a slot and its scores were two at a time, and where two devices split
+    the vocabulary none of a row's scores cross between them, only what each device's share comes to."""
     rows, block, vocab = 256, 8, 151936
     chain, finishing, plan = Sampling(temperature=0.0, strategy=Speculative(block=block)).components()
 
@@ -670,8 +670,8 @@ def test_a_greedy_block_judges_its_verified_logits_where_they_lie(shards):
         Expected(axes=(("tensor", shards),), specs=(
             PartitionSpec(None, split), PartitionSpec(None, None, split), PartitionSpec(None, split)),
             launches=frozenset())).compile()
-    # Two slots' in fp32: one the target opens the block by, one its draft proposes by.
-    assert program.memory_analysis().temp_size_in_bytes < 2.5 * 4 * rows * vocab // shards
+    # One slot in fp32, the draft's own, which its chain reads.
+    assert program.memory_analysis().temp_size_in_bytes < 1.5 * 4 * rows * vocab // shards
     crossed = [(op.op, op.shapes) for op in hlo_instructions(program).values()
                if op.op.startswith(("all-", "collective-", "reduce-scatter"))]
     assert bool(crossed) == (shards > 1)

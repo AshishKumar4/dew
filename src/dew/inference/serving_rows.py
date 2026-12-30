@@ -327,8 +327,9 @@ class Row:
     seat: int = 0
     """The row's place in its server's seating order: a full pool preempts the row seated last first."""
     turn: tuple[int, int] = (0, 0)
-    """When the row was seated, as every process of its server counts it: the iterations the server had run,
-    which they step together, and its place among those its own process seated then."""
+    """When the row was seated, as every process of its server counts it: the round of seating, which they
+    make together, whatever the steps between them drew, and its place among those its own process seated
+    in it."""
     slot: int = -1
     """The slot the row is seated in, which a server moves it down from as rows below it end
     (`Server._compacted`)."""

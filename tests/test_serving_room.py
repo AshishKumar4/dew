@@ -1105,7 +1105,9 @@ def test_the_prompt_seated_first_sets_a_steps_width_whichever_process_seated_it(
     """Each process of a server counts the rows it seats itself, so the seats of one that seated few are low.
     The step takes the width of the prompt that has waited longest by the count the processes share: a long
     one of a busy process goes before a short one an idle process seated after it, which rides along where
-    rows are left over, and is not passed over by every such prompt the idle process seats."""
+    rows are left over, and is not passed over by every such prompt the idle process seats. The count is of
+    the rounds they seat in: a step that reads part of a long prompt and draws nothing is one, so a prompt
+    seated after it comes after."""
     sizes = Server.from_task(flow_task("biased"), slots=2, capacity=128, cache=DenseKV()).sizes
 
     def waits(tokens: int, seat: int, turn: tuple[int, int]) -> list[NextPiece]:
@@ -1113,8 +1115,18 @@ def test_the_prompt_seated_first_sets_a_steps_width_whichever_process_seated_it(
 
     idle, busy = waits(3, seat=2, turn=(9, 0)), waits(70, seat=500, turn=(4, 1))
     assert sizes.bucketed({0: idle, 1: busy}) == ({0: idle, 1: busy}, {0: 0, 1: 1})
-    # Seated at one iteration, each the first its process seated then: the lower group's goes first.
+    # Seated in one round, each the first its process seated in it: the lower group's goes first.
     assert sizes.bucketed({0: waits(3, 2, (4, 0)), 1: waits(70, 500, (4, 0))})[1] == {0: 1}
+
+    server = Server.from_task(flow_task("depths"), slots=2, capacity=128, chunk=16, repeatable=True,
+                              cache=DenseKV())
+    submitted(server, [(tuple(1 + at % 9 for at in range(60)), 2)])
+    server.step()
+    assert server.steps == 0
+    submitted(server, [((1, 2, 3), 2)], first=1)
+    server.step()
+    long, short = sorted(server._rows.values(), key=lambda row: len(row.prompt), reverse=True)
+    assert long.prefilled < len(long.prompt) and long.turn < short.turn
 
 
 def test_a_policy_that_reads_its_rows_tokens_beside_others_alone_is_handed_their_prompts():
