@@ -97,6 +97,13 @@ def _file(site: str) -> str:
     return hashlib.sha256(site.encode()).hexdigest()[:16]
 
 
+def own_units(offset: int = 0, upto: int | None = None) -> range:
+    """The units of a site a map task draws: the plan's range (DRAWS) read from `offset`, where the site's
+    units start in the plan's, and cut at `upto`, the most it takes; none where the range holds none."""
+    start, stop = (max(int(part) - offset, 0) for part in os.environ[DRAWS].split(":"))
+    return range(start, stop if upto is None else min(stop, upto))
+
+
 def record_units(label: str, payload: Callable[[int, int], object], upto: int | None = None,
                  phases: Callable[[], dict] | None = None, offset: int = 0,
                  verdict: "Verdict | None" = None) -> bool:
@@ -121,11 +128,10 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     if not span:
         return False
     REACHED.append((label, verdict))
-    # The site's units sit at `offset` in the plan's (a weighed check's past its unweighted one's).
-    start, stop = (max(int(part) - offset, 0) for part in span.split(":"))
-    stop = stop if upto is None else min(stop, upto)
-    if start >= stop:
+    units = own_units(offset, upto)
+    if not units:
         return True
+    start, stop = units.start, units.stop
     records = os.environ.get(RECORDS)
     if not records:
         raise ValueError(f"{label}: a map task ({DRAWS}={span}) writes its records to {RECORDS}, which is "

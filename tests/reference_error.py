@@ -68,7 +68,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import arm_arithmetic
@@ -131,7 +131,7 @@ from check1_judge import (
 )
 from check1_wire import QUALIFY
 from float64_terms import PRODUCTS, evaluated_on, float64_terms, lowered, scan_groups
-from map_judge import drawing, host_class, judging, record_units
+from map_judge import drawing, host_class, judging, own_units, record_units
 from store_wire import COMPILED, judged, reading, running
 from truth_sketch import SKETCH_DEVIATIONS, sketch_rounding, truth_sketch
 
@@ -914,6 +914,22 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
     return Conditioning(scale_of, modelled_heavy_masks(modelled()))
 
 
+def _read_again(scale, seeds: Iterable[int]):
+    """A site's own `scale(inputs, seed)`, a walk at each read, walked once at each of `seeds`, which its
+    weighing reads twice, to class its draw and to judge it: held from the first read to the second alone."""
+    again, held = set(seeds), {}
+
+    def read(inputs, seed):
+        if seed in held:
+            return held.pop(seed)
+        found = scale(inputs, seed)
+        if seed in again:
+            again.remove(seed)
+            held[seed] = found
+        return found
+    return read
+
+
 def _classing(conditioning: int, base: int = 0) -> range:
     """The draws a weighed check of `conditioning` declared seeds classes its heavy elements over
     (`_conditioning`), from `base`: its first look's (`looks`), so every map task, the judge and a null run
@@ -1384,10 +1400,14 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
 
     # Map tasks for the weighed check start after all possible ordinary draws. Every task
     # classifies the same heavy elements, independent of the range assigned to it.
-    weighing = functools.partial(_conditioning, draw=draw, seeds=_classing(conditioning), scale=scale)
+    classing, offset = _classing(conditioning), staged_units(seeds)
+    if callable(scale):
+        # A map task judges its own range's draws, any other run every one it classes.
+        scale = _read_again(scale, set(classing).intersection(own_units(offset) if drawing() else classing))
+    weighing = functools.partial(_conditioning, draw=draw, seeds=classing, scale=scale)
     try:
         weighed = functools.partial(measure, deferred, seeds=conditioning, terms=False, weighing=weighing,
-                                    offset=staged_units(seeds))
+                                    offset=offset)
         judged_weighed(undecided, label, weighed)
     finally:
         released_scales()

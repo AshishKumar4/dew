@@ -204,16 +204,9 @@ def _rounded(reference: CausalTransformer):
     """The rounding scale of `reference`'s training call at a draw (`assert_as_exact`'s
     `conditioning_scale`), every pass run, as its truth's: a program a traced count steers branches on it,
     so its rounding walk was traced again at every draw (`rounding_bound.rounding_scale`), two thirds of a
-    weighed draw's ten seconds; one every pass runs is static, its walk compiled once a task. Held by its
-    seed, one draw's (`_routed_draw`): a process that classes a draw and then judges it walks it once."""
+    weighed draw's ten seconds; one every pass runs is static, its walk compiled once a task, a draw 0.7 s."""
     program = _trained(reference, "plain", counted=False)
-    held = {}
-
-    def scale(inputs, seed):
-        if seed not in held:
-            held[seed] = rounding_scale(program, *inputs, seed=seed)[1]
-        return held[seed]
-    return scale
+    return lambda inputs, seed: rounding_scale(program, *inputs, seed=seed)[1]
 
 
 def _with_loop(model: CausalTransformer, **changes) -> CausalTransformer:
