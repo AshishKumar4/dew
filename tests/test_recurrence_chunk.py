@@ -48,20 +48,19 @@ norm magnifies every rounding before it, and the reference compared with itself 
 resolve (Mamba2's SSD with its norm over packed documents, at 512 seeds)."""
 
 HOOKS = [recurrence.Hooks(decay=decay, delta=delta, write_gate=not delta, skip=skip,
-                          scale=KEY_WIDTH ** -0.5 if delta else None, write_bound=1.0 if delta else None)
+                          scale=KEY_WIDTH ** -0.5 if delta else None)
          for decay, delta, skip in itertools.product(('none', 'scalar', 'vector'), (True, False),
                                                      (False, True))]
 """The decay kinds, the delta rule or a write gate alone (R = 0, Mamba2's SSD and the gated linear
-attentions), with and without the skip; the delta rule's declaring its draws' sigmoid write gates of unit
-keys (`write_bound`)."""
+attentions), with and without the skip."""
 
 FORMED = [
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(), l2norm=True),
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(write='step', limit=(0.0, 0.5)), delta=False,
                      skip=True),
-    recurrence.Hooks(decay='vector', l2norm=True, output=norms.OutputNorm(1e-6), write_bound=1.0),
+    recurrence.Hooks(decay='vector', l2norm=True, output=norms.OutputNorm(1e-6)),
     recurrence.Hooks(decay='scalar', scale=KEY_WIDTH ** -0.5,
-                     output=norms.OutputNorm(1e-5, 'sigmoid'), write_bound=1.0),
+                     output=norms.OutputNorm(1e-5, 'sigmoid')),
     recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True),
     recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, output=norms.OutputNorm(1e-5)),
     recurrence.Hooks(decay='scalar', rated=True, l2norm=True),
@@ -69,7 +68,7 @@ FORMED = [
                      output=norms.OutputNorm(1e-6, 'sigmoid')),
     recurrence.Hooks(decay='scalar', delta=False),
     recurrence.Hooks(decay='vector', delta=False, reads='before', own_weight=True),
-    recurrence.Hooks(decay='scalar', reads='before', scale=KEY_WIDTH ** -0.5, write_bound=1.0),
+    recurrence.Hooks(decay='scalar', reads='before', scale=KEY_WIDTH ** -0.5),
     recurrence.Hooks(decay='vector', delta=False, write_gate=True, own_weight=True),
     recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='apart'),
     recurrence.Hooks(decay='vector', delta=False, reads='apart'),
@@ -402,7 +401,7 @@ RWKV7_FLOOR = -math.exp(-0.5)
 
 ADDITIVE = recurrence.Hooks(decay='vector', erase='additive', scale=KEY_WIDTH ** -0.5)
 """RWKV7's additive diagonal plus low rank, a token erasing along its own vector the state it enters beside
-its write (`recurrence_chunk._erases_laid`, `linear_scan.Affine.erased_before`)."""
+its write (`recurrence_chunk._erases_laid`, `recurrence_forms.Transition.erased`)."""
 
 UNTIED = recurrence.Hooks(decay='vector', erase='untied', scale=KEY_WIDTH ** -0.5)
 """GDN-2's and Comba's erase vectors of their own under a decay a key dimension's, which laid tokens take."""
@@ -418,13 +417,16 @@ three) and an untied erase's two."""
 
 @pytest.mark.parametrize('stride', [2, 4])
 @pytest.mark.parametrize('delta', [True, False], ids=['delta rule', 'plain write'])
-def test_a_strided_walk_reads_every_strided_update_alone(stride, delta):
+@pytest.mark.parametrize(('decay', 'width'), [('scalar', KEY_WIDTH), ('vector', 1)],
+                         ids=["a head's decay", "a key dimension's decay over one key"])
+def test_a_strided_walk_reads_every_strided_update_alone(stride, delta, decay, width):
     """The portable walk reading every `stride`-th update alone (`xla_mainloop`'s `readout_stride`, row
     15159): given only those updates' queries, `[B, S / stride, H, Dk]`, its outputs are the full walk's at
     those updates bit for bit and its final memory the full walk's, a strided call's tokens read without the
-    others' work formed and dropped."""
-    hooks = recurrence.Hooks(decay='scalar', delta=delta, write_gate=not delta, scale=KEY_WIDTH ** -0.5)
-    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK)
+    others' work formed and dropped; a decay a key dimension's over keys one wide too, whose pairs the forms
+    take a head's way (`decays.paired`, row 21291)."""
+    hooks = recurrence.Hooks(decay=decay, delta=delta, write_gate=not delta, scale=width ** -0.5)
+    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK, key_width=width)
 
     def walked(query, readout_stride):
         return recurrence_mainloop.xla_mainloop(
@@ -478,7 +480,7 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     memory theirs; Rime's launches read every update, the op dropping the rest."""
     from generation_support import interprets
 
-    hooks = recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5, write_bound=1.0)
+    hooks = recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5)
     # Values 16 wide, the narrowest Rime's launches lay; 16-bit tokens, as a layer hands them over.
     (given,) = draw(hooks, packed=False, seed=8281, value_width=16)
     (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=8282, value_width=16,
@@ -690,7 +692,7 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
     """RWKV7's additive erase (`Hooks.erase` 'additive', `S' = D S - a (b^T S)`) through the chunked op, one
     token of no decay (`g = 0`) and no write over a memory `(1, 2^-27)`, erase vectors `b = (1, 0)` and `a =
     (0, 1/2)`: its final memory's second key's gradient by the decay exactly 2^-27, the decay's alone, the
-    erase reading the memory before its decay independent of it (`linear_scan.Affine.erased_before`, row
+    erase reading the memory before its decay independent of it (`recurrence_forms.Transition.erased`, row
     9670). Laid as the delta rule's correction of the decayed memory (`b exp(-g)` read through `D S`), its
     decay entered twice, the second key's `2^-27 - 1/2` rounded to `-1/2` before its decay, and the two
     cancelled to zero (row 9029)."""
@@ -1565,26 +1567,28 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
 
 
 def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
-    """A token's read through the portable scan's scalar replay (`scan._replay_step`) where the reader times
-    its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
-    (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
-    (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
-    the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log 2` (its stated
-    range, no write) on par with the recurrence a token at a time (check 1, each row by its own size)."""
+    """A token's read through the portable forms' scalar replay (`recurrence_forms._replay_step`) where the
+    reader times its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the
+    state rescues it (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128
+    times fp32's e^-80 (every product a power of two times it), as a read of the decayed state forms them (a
+    decay moved onto the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log
+    2` (its stated range, no write) on par with the recurrence a token at a time (check 1, each row by its own
+    size)."""
     from types import SimpleNamespace
 
-    from dew.algebra import scan
+    from dew.nn.kernels import recurrence_forms
 
     q = jnp.full((16,), 2. ** -100, jnp.float32)
     state = jnp.full((16, 8), 2. ** 100, jnp.float32)
     d_out = jnp.ones((8,), jnp.float32)
     zero_k, zero_v = jnp.zeros_like(q), jnp.zeros_like(d_out)
-    affine = SimpleNamespace(before=False, per_key=False, values_read=False, reader_scale=1., correction=None)
+    form = SimpleNamespace(erased=False, per_key=False, values_read=False, corrected=False)
 
     def read(g):
         factor = jnp.broadcast_to(jnp.exp(g), q.shape)
-        _, out = scan._replay_step(state, zero_k, zero_v, jnp.asarray(0., state.dtype), zero_k, None, None,
-                                   factor, factor[:, None], affine, readout=(q, zero_v))
+        _, out = recurrence_forms._replay_step(form, state, zero_k, zero_v, jnp.asarray(0., state.dtype),
+                                               zero_k, None, None, factor, factor[:, None], 1.,
+                                               readout=(q, zero_v))
         return out
 
     out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))

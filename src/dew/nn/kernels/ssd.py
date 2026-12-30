@@ -431,7 +431,8 @@ def _segment_after(loads_ref, origin, count: int):
 
 def _windowed(x, b, c, a, origin, through):
     """A chunk's operands with every token outside `[origin, through]` the identity step: no input, read or
-    write, a unit decay (`a` zero), as the portable math's window (`scan.Derived.prepare`'s `window`)."""
+    write, a unit decay (`a` zero), as the portable math's window (`recurrence_forms.Forms.prepare`'s
+    `window`)."""
     rows = jax.lax.broadcasted_iota(jnp.int32, (x.shape[0], 1), 0)
     steps = jax.lax.broadcasted_iota(jnp.int32, a.shape, a.ndim - 1)
     inside = (rows >= origin) & (rows <= through)
@@ -878,8 +879,8 @@ def _tpu_operands(x, b, c, a, chunk_size: int, starts=None):
     """Shared TPU SSD operand preparation: expand key/query groups over value heads, pad time to whole chunks
     of `chunk_size`, apply packed `starts` resets, and clamp vanishing decays (`<= RESET_DECAY`, `-inf` among
     them) to `RESET_DECAY` so `_segment_sums` never multiplies `-inf` by structural zeros."""
-    from dew.algebra.scan import RESET_DECAY
     from dew.nn.attention_masks import repeat_kv_heads
+    from dew.nn.kernels.decays import RESET_DECAY
 
     heads, length = x.shape[2], x.shape[1]
     b, c = repeat_kv_heads(b, heads), repeat_kv_heads(c, heads)

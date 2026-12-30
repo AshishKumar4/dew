@@ -108,6 +108,7 @@ if TYPE_CHECKING:
 
     from dew.nn.kernels.begun import Compiling
     from dew.training._candidates import RunShape, StepSettings
+    from dew.training.compiler import Plan
     from dew.training.distributed import StartBuild
     from dew.training.phase_passes import PhasePasses
     from dew.training.planning import Planned
@@ -746,6 +747,11 @@ class FitRun:
     compiled: CodeBounded[Hashable, tuple] = dataclasses.field(default_factory=CodeBounded[Hashable, tuple])
     """Compiled steps by signature, pass count and data phase. Charge the largest device program of each
     rank so a pool evicts the same entry everywhere. The caller retains a step during dispatch."""
+    splits: dict[Hashable, int | None] = dataclasses.field(default_factory=dict)
+    """The split each step it compiled runs at (`hold_step`, its plan's), by its key; none a host step's,
+    whose window no runner lays out, nor a contest's (`dew.training.contest.Contest.met`)."""
+    keyed_last: Hashable | None = None
+    """The key of the step the run handed its latest state (`keyed`)."""
     programs: set[Hashable] = dataclasses.field(default_factory=set)
     """What each step it compiled runs beside its batch (`PhasePasses.program`: its pass count and device
     steps), which a step of a phase no step ran begins afresh by (`PhasePasses.begins`), whatever steps
@@ -993,9 +999,10 @@ class FitRun:
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
         """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
-        code of every retained executable in `planned.inventory()` (step, prepare, sampled, commit; 19023); a
-        contest's (`dew.training.contest.Contest`) charged both its plans' code, its entry its own, which
-        settling holds the one taken at."""
+        code of every retained executable in `planned.inventory()` (step, prepare, sampled, commit; 19023), at
+        its plan's split (`splits`) and what it launches (`launched`); a contest's
+        (`dew.training.contest.Contest`) charged both its plans' code, its entry and its launches its own,
+        which settling holds the one taken at."""
         if isinstance(step[0], Contest):
             step[0].held(self, signature)
             charge = sum(each.code for each in step[0].contestants)
@@ -1003,10 +1010,48 @@ class FitRun:
             executables = ((executable,) if planned is None
                            else tuple(exe for _, exe in planned.inventory()))
             charge = max(from_every_process(code_bytes(*executables)))
+            self.splits[signature] = None if planned is None else planned.split
+            if executable is not None:
+                self.launched[signature] = launched_step(planned, executable)
         self.compiled.hold(signature, step, charge)
         self.programs.add(program)
-        if executable is not None:
-            self.launched[signature] = launched_step(planned, executable)
+
+    def keyed(self, signature: Hashable, state: TrainState, accumulation: int,
+              plan: Callable[[], Plan | None]) -> tuple[Hashable, bool]:
+        """The key of the step that runs `state` for `signature`, and whether `state` stands inside an update
+        another step opened (`dew.state.update_open`), where a step compiled for it contests nothing
+        (`dew.training.contest.contested`): its own (`hold_step`), unless that update's window is laid out at
+        another split than its own, where a step compiled at that update's split runs it (`(signature,
+        split)`, row 21280): every call of an update runs at the split its first laid its window out at, an
+        attempt it rejected among them, whose window holds nothing (`_windows.laid_out` would lay it out
+        again). Its own split is its held step's (`splits`; a contest's asked first, `Contest.met`, which
+        joins the update at its plan of that window where it holds one), else, none held (a resumed or let
+        go step's), its layout's plan's (`plan`: a checkpoint's or this process's search's), else none: a
+        layout's first step is planned at the update's split. Read only where another step ran last or none
+        is held: the window's size, which a step's runner reads there too, and the pool's read of whether an
+        update is open only where that size is not its own. A DiLoCo group's state binds its split at its
+        first step (`_windows.resumed_stepping`): none is read."""
+        held = None if state.inner is not None else self.compiled.get(signature)
+        step = None if held is None else held[0]
+        key, opened = signature, False
+        if state.inner is not None or (held is not None and self.keyed_last == signature):
+            pass  # The state the step it runs returned, or a DiLoCo group's.
+        elif isinstance(step, Contest) and step.taken is None:
+            size = int(state.window_size)
+            opened = bool(update_open(state, "a contest's next update"))
+            key = signature if step.met(size, opened) else (signature, size // accumulation)
+        else:
+            split = (None if (stated := plan()) is None else stated.split) if held is None else (
+                step.running.planned.split if isinstance(step, Contest) else self.splits.get(signature))
+            if held is None or split is not None:
+                size = int(state.window_size)
+                bound = split is not None and size != split * accumulation
+                # A step held at the window's split runs it whatever the update: the pool's read only past it.
+                if ((held is None or bound) and (opened := bool(update_open(state, "a step's open update")))
+                        and bound):
+                    key = (signature, size // accumulation)
+        self.keyed_last = key
+        return key, opened
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch

@@ -2,8 +2,7 @@
 (docs/design/algebra.md §6.6): each region's terms and facts emitted once via iterative O(V+E) postorder
 `TypedJobBuilder`, priced under XLA's fused schedule natively in Rust (`rime-facts`, `rime-algebra`'s
 pricing) with no rewrite run (`price_fused_unsaturated`, `priced`), the one path every XLA program a launch
-is weighed against is priced by (a GEMM's epilogue consumers, a tuner's non-native work). The algebra's
-saturation and extraction emit their regions through it (`dew.algebra.engine`)."""
+is weighed against is priced by (a GEMM's epilogue consumers, a tuner's non-native work)."""
 
 from __future__ import annotations
 

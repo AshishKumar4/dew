@@ -1583,8 +1583,7 @@ def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None =
     its own context; `params` in place of its own where given. Under a manual map's abstract mesh where one
     holds the operands and the equation was traced under another (a region a map runs on each device's rows,
     its program traced outside the map), its other configs and metadata its own (`meshed_context`). Its
-    results as a list: each evaluator of a program's equations binds them here (`dew.nn.widening`,
-    `dew.algebra.forms`)."""
+    results as a list: each evaluator of a program's equations binds them here (`dew.nn.widening`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
     held = jax.sharding.get_abstract_mesh()

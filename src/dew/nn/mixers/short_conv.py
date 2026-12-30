@@ -16,9 +16,11 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
+from dew.nn.joined import projected_output
 from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import DepthwiseConv1d, forked_conv, held_conv1d
 from dew.nn.mixer_base import MixerBase, MixerContext
+from dew.nn.norms import RmsRead, Squared
 from dew.nn.precision import at_least_fp32, float32_dot_general
 from dew.nn.residuals import Residual
 from dew.nn.scatter import gather_positions
@@ -82,8 +84,14 @@ class GatedShortConv(nn.Module):
             spec["conv_started"] = Opened((rows,), bool)
         return spec
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is GatedShortConv.__call__
+
     @nn.compact
-    def __call__(self, x: jax.Array, call: MixerCall = PLAIN_CALL) -> jax.Array:
+    def __call__(self, x: jax.Array, call: MixerCall = PLAIN_CALL, *,
+                 _squares: RmsRead | None = None) -> jax.Array | Squared:
         batch, length, width = x.shape
         tokens = coordinates_of(call.metadata, batch, length)
         valid = tokens.valid
@@ -129,7 +137,8 @@ class GatedShortConv(nn.Module):
             # cache left as it was.
             convolved = forked_conv(mixed, taps, tokens, history=None if held is None else held.value,
                                     bias=bias, dtype=mixed.dtype, activation=False)
-            return self.out_proj(gate_out * checkpoint_name(convolved, Residual.CONV))
+            return projected_output(self.out_proj, gate_out * checkpoint_name(convolved, Residual.CONV),
+                                    None, _squares)
         if started is not None:
             real = jnp.ones((batch, length), bool) if valid is None else jnp.asarray(valid, bool)
             # A staged call's after each token it feeds (`kv_cache.staged`), every other's after the call.
@@ -150,7 +159,8 @@ class GatedShortConv(nn.Module):
         if held is not None:
             # The history kept in the cache's dtype, as it always was.
             kept(held, history.astype(held.value.dtype), "conv_state")
-        return self.out_proj(gate_out * checkpoint_name(convolved, Residual.CONV))
+        return projected_output(self.out_proj, gate_out * checkpoint_name(convolved, Residual.CONV),
+                                None, _squares)
 
 
 class _GridTaps(nn.Module):

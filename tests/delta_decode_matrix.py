@@ -40,7 +40,8 @@ KERNELS = {DELTA_DECODE.choice: frozenset(kernel.name for kernel in DELTA_DECODE
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the fused step and the step, both Rime's."""
 
-REFERENCES = {"grouped_matmul": "xla", "rms_norm": "xla", "short_conv": "xla", "delta_gates": "apart"}
+REFERENCES = {"grouped_matmul": "xla", "rms_norm": "xla", "short_conv": "xla", "delta_gates": "apart",
+              "qkv": "apart"}
 """The other choices a layer's decode token reaches, each at its generic kernel: its projections, its
 norm, its conv and its gates' join."""
 

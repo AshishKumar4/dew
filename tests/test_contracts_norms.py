@@ -620,7 +620,7 @@ def test_a_protected_spans_statics_are_its_calls_whatever_the_caller_does_after(
     """A protected span's statics (`Protected.statics`) are its call's as traced: a list the caller mutates
     past the trace changes neither them nor their key; and a call whose statics no statement holds, or whose
     arrays sit in a tree (a pair), traces as before, its span declaring no statement a reader could not
-    rebuild the call from, the first counted where the algebra's records are read (`derivations.spans`)."""
+    rebuild the call from, the first counted where the spans' records are read (`derivations.spans`)."""
     import threading
 
     from dew.nn.derivative_kinds import Protected

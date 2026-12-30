@@ -18,10 +18,9 @@ import rime as _rime
 
 from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
-from dew.algebra import engine, extract, walks
 from dew.nn import programs
 from dew.nn.kernels import setting
-from tools.algebra import factored, printed
+from tools.algebra import factored, printed, walks
 
 _log = logging.getLogger(__name__)
 
@@ -66,7 +65,8 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
            admits: Callable[[Callable, Callable], bool],
            in_range: Callable[[Callable], bool] | None = None, baseline: Callable | None = None,
            equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
-           laws: Sequence[tuple[str, Callable]] = (), variants: int = VARIANTS) -> Choice:
+           laws: Sequence[tuple[str, Callable]] = (), variants: int = VARIANTS,
+           target: str | None = None) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole), then each
@@ -89,29 +89,38 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     meaning states, each `(name, form)` over the same operands, exact over the reals (a unit norm's tangent
     through its outputs, `unit_norm.laws`): proposed beside the extractions, each at its own price. `variants`
     is each root's count of forms proposed (`VARIANTS`; a range filter's choice reads more, among forms one
-    price apart, one ordering of a product in range where another is not)."""
+    price apart, one ordering of a product in range where another is not). `target` names the device the
+    candidates are priced for (`setting.target`'s names; the process's where None)."""
     written, candidates = proposed(function, operands, equal=equal, linear=linear, laws=laws,
-                                   variants=variants)
+                                   variants=variants, target=target)
     return select(written, candidates, admits=admits, accurate=accurate, in_range=in_range, baseline=baseline)
 
 
 @functools.cache
 def term_sets() -> tuple[str, ...]:
     """Every term rule set Rime holds (`rime.algebra_rulesets_ast`), its dev-time ones among them, which a
-    candidate's saturation runs: all but the carried split's (`dew.algebra.carry`) and the undifferentiated
-    extrema's, which no form a candidate proposes reads."""
+    candidate's saturation runs: all but Rime's carried-state split's and the undifferentiated extrema's,
+    which no form a candidate proposes reads."""
     return tuple(spec["name"] for spec in _rime.algebra_rulesets_ast()
                  if spec["name"] not in ("carrying", "carried", "undifferentiated extrema"))
 
 
+def _bundled(node) -> list[terms.Term]:
+    """An extraction's bundle of a program's roots (a `Term.bundle`, as `pricing.emit_bundle` roots the job),
+    its root terms in order."""
+    (roots,) = node.args
+    return list(roots)
+
+
 def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *,
              equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
-             laws: Sequence[tuple[str, Callable]] = (),
-             variants: int = VARIANTS) -> tuple[Candidate, list[Candidate]]:
-    """`choose`'s proposal: the form as written and every candidate (`choose`), in order of price."""
+             laws: Sequence[tuple[str, Callable]] = (), variants: int = VARIANTS,
+             target: str | None = None) -> tuple[Candidate, list[Candidate]]:
+    """`choose`'s proposal: the form as written and every candidate (`choose`), in order of price, each
+    priced for `target` (`choose`'s)."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
-    facts = setting.target()
+    facts = setting.target(target)
     tree = jax.tree.structure(shaped)
     builder = TypedJobBuilder()
     _, roots = pricing.emit_bundle(builder, region)
@@ -128,11 +137,10 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *,
     if before_cost is None:
         raise RuntimeError("compute_before=True returned no before_cost")
     written_seconds = float(before_cost[0]["valued"])
-    cheapest_bundle, *_ = extract.resolve_native_outcome(outcome)
-    cheapest = engine.extract_bundle_forms(cheapest_bundle)
+    cheapest = _bundled(decode_checked_dag(outcome["dag"]))
     proposed_forms: dict[str, list[terms.Term]] = {"cheapest": cheapest}
     if (stable_pair := outcome["stable"]) is not None:
-        proposed_forms["stable"] = engine.extract_bundle_forms(decode_checked_dag(stable_pair[0]))
+        proposed_forms["stable"] = _bundled(decode_checked_dag(stable_pair[0]))
     for index, root_forms in enumerate(outcome["per_root_variants"]):
         for number, (form_dag, _form_cost) in enumerate(root_forms):
             form = decode_checked_dag(form_dag)

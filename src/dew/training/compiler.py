@@ -1812,14 +1812,15 @@ class StepCompiler[L, E](Ladder[L, E]):
 
     def resolved(self, shape: RunShape, batch: Batch) -> RunShape:
         """`shape` at the split its plan of `batch` takes, which every plan, its signature and a step compiled
-        ahead read alike: the run's own where it states one (stated, a window inside an update's, a plan's
-        taken), else the one a checkpoint states of the step's program (`resume_rung`), else the one the
-        state's closed window was laid out at (`RunShape.laid`), which yields to this process's own plan of
-        the step too, the one its search made before the state was placed (`planned_unplaced`)."""
+        ahead read alike: the run's own where it states one (stated, or a window inside an update's), else the
+        one a checkpoint states of the step's program (`resume_rung`), else the one the state's closed window
+        was laid out at (`RunShape.laid`), which yields to this process's own plan of the step too, the one
+        its search made before the state was placed (`planned_unplaced`), else the run's last plan's
+        (`RunShape.taken`): another layout's plan binds none of these (row 21277)."""
         held = self.plan_of(batch)
         stated = (held.split if held is not None and (held.policy is None or shape.laid is not None)
                   else None)
-        split = shape.split if shape.split is not None else stated if stated is not None else shape.laid
+        split = next((each for each in (shape.split, stated, shape.laid) if each is not None), shape.taken)
         return dataclasses.replace(shape, split=split)
 
     def plan_of(self, batch: Batch) -> Plan | None:
@@ -1884,6 +1885,19 @@ class StepCompiler[L, E](Ladder[L, E]):
 
     def _plan_policy(self, policy: tuple, mesh: Mesh) -> tuple:
         return policy, tuple(sorted(placed_figures(mesh, self._calibrated[mesh]).items()))
+
+    @contextlib.contextmanager
+    def plan_kept(self, batch: Batch, kept: bool) -> Iterator[None]:
+        """Where `kept`, the plans of `batch`'s layout (`_plans`, which a checkpoint states) as they stand
+        through a compile of its step at the split of an update another step opened (row 21280,
+        `dew.training._fit.FitRun.keyed`): a resume replays each layout's plan, as the run stepped it."""
+        layout, _ = self.plan_key(batch)
+        held = {key: plan for key, plan in self._plans.items() if key[0] == layout}
+        try:
+            yield
+        finally:
+            if kept:
+                self._plans = {**{key: plan for key, plan in self._plans.items() if key[0] != layout}, **held}
 
     def keep_plan(self, key: tuple[str, Hashable], rung: dict[str, JSON], split: int, policy: tuple) -> None:
         """Keep this process's plan of the step under `key` (`plan_key`: its batch's layout and program, read
@@ -1987,7 +2001,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 gathered_for(candidate.copies), hosted=stepping.resting(candidate.shardings)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
-            remat=self.remat, ahead=self.ahead,
+            remat=self.remat, relaid=settings.diloco is None, ahead=self.ahead,
             provisional=provisional, stated_remat=stated, executables=self._executables,
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,

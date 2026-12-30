@@ -25,9 +25,10 @@ presence penalties follow vLLM's formula
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import numbers
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -35,7 +36,6 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
-from jax.extend import core
 from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._distributions import wellformed
@@ -1357,6 +1357,11 @@ class LogitsChain:
     def greedy(self) -> bool:
         return bool(self.transforms) and type(self.transforms[-1]) is Greedy
 
+    @property
+    def likeliest(self) -> bool:
+        """Whether the chain is a Greedy alone, whose draw is the argmax of the model's own distribution."""
+        return self.greedy and len(self.transforms) == 1
+
     def kept(self, state: StepState, logits: jax.Array) -> Kept | None:
         """The chain's distribution over `logits` `[rows, vocab]` held as its tokens alone, where the chain
         keeps a few: at most `k` past a `TopK`, the one token a `Greedy` picks. None where it bounds none. A
@@ -1440,28 +1445,30 @@ def finish(stopping: Finishing) -> Callable[[StepState, jax.Array], Finish]:
     return finished
 
 
-def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *, width: int, vocab: int
-                  ) -> bool:
-    """Whether a policy's `transforms` or criteria read the tokens a row holds (`StepState.tokens`, `valid`),
-    as a penalty, a banned n-gram or a stop string does, and not its scores, its counts and its last draw
-    alone: told by a trace of them, a caller's own among them, over a row of `width` slots and `vocab`
-    scores."""
+def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *, rows: Iterable[int],
+                  width: int, vocab: int) -> bool:
+    """Whether a policy's `transforms` or criteria read the tokens a row holds (`StepState.tokens`), as a
+    penalty, a banned n-gram or a stop string does, and not its scores, its counts (`StepState.valid`'s among
+    them) and its last draw alone: told by a trace of them, a caller's own among them, over each count of
+    `rows` a step may draw, of `width` slots and `vocab` scores each. A caller's own may take one path for a
+    row and another for several, so what one count reads says nothing of the rest (row 21231)."""
     def drawn(state: StepState, logits: jax.Array, token: jax.Array) -> tuple[jax.Array, Finish]:
         return chain(transforms)(state, logits), finish(stopping)(state, token)
 
-    def held() -> tuple[StepState, jax.Array, jax.Array]:
-        """What a step hands a policy of one row: its state, its scores and its draw."""
-        count = jnp.zeros(1, jnp.int32)
-        state = StepState(jnp.zeros((1, width), jnp.int32), jnp.zeros((1, width), bool), count,
-                          jnp.zeros(1, bool), jax.random.split(jax.random.key(0), 1),
+    def held(rows: int) -> tuple[StepState, jax.Array, jax.Array]:
+        """What a step hands a policy of `rows` rows: their state, their scores and their draws."""
+        count = jnp.zeros(rows, jnp.int32)
+        state = StepState(jnp.zeros((rows, width), jnp.int32), jnp.zeros((rows, width), bool), count,
+                          jnp.zeros(rows, bool), jax.random.split(jax.random.key(0), rows),
                           prompt_width=width // 2, budget=count)
-        return state, jnp.zeros((1, vocab), jnp.float32), count
+        return state, jnp.zeros((rows, vocab), jnp.float32), count
 
-    program = jax.make_jaxpr(drawn)(*jax.eval_shape(held)).jaxpr
-    read = {operand for equation in program.eqns for operand in equation.invars
-            if not isinstance(operand, core.Literal)}
-    # The state's first two leaves are its tokens and which of them are real.
-    return any(slots in read for slots in program.invars[:2])
+    def read_by(rows: int) -> bool:
+        """Whether a step of `rows` rows reads the first leaf of its state, its rows' tokens."""
+        program = jax.make_jaxpr(drawn)(*jax.eval_shape(functools.partial(held, rows))).jaxpr
+        return any(operand is program.invars[0] for equation in program.eqns for operand in equation.invars)
+
+    return any(map(read_by, rows))
 
 
 def criterion(stopping: Finishing | Sequence[Stopping]) -> Callable[[StepState, jax.Array], jax.Array]:

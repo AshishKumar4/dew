@@ -1371,6 +1371,25 @@ def test_a_refined_evaluations_count_holds_its_routers_changes_by_pass():
     assert three > 0 and 3 * five == 5 * three, (three, five)
 
 
+def test_a_refined_evaluations_count_holds_its_first_passs_keys_as_a_later_pass_does():
+    """A refined evaluation's count (`refined_flops`) of a loop whose later passes read their first pass's
+    keys beside their window's (`Loop.pass_kv_window`) holds the attention past the call's count a later
+    pass of its walk does: with the window less without it, one of the walk's two later passes' share
+    (`later_pass_flops`)."""
+    from dew.nn.backbones.decoder_counts import later_pass_flops
+
+    lengths = np.array([12, 12])
+
+    def looped(window: int | None) -> CausalTransformer:
+        loop = Loop(3, step_norm=False, pass_kv_window=window, rule=ResidualReads(1, TimeReads(3)))
+        return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                    "loop": loop})
+
+    windowed = looped(2)
+    beyond = windowed.refined_flops(lengths) - looped(None).refined_flops(lengths)
+    assert beyond > 0 and 2 * beyond == later_pass_flops(windowed, lengths), beyond
+
+
 def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did():
     """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`), its changes moved off zero:
     its refined query from the walk's first estimate at its later pass's time is that pass's estimate, its

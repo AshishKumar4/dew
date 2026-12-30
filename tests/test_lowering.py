@@ -13,22 +13,24 @@ import pytest
 from jax.sharding import Mesh
 
 from dew.nn.kernels.generation import assumed, device_generation, gpu_mesh, gpu_target, routes, runtime_facts
-from dew.nn.kernels.lowered import custom_calls
 from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
 
-def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
-    """A dense projection lowered for a GPU, where it is one kernel's launch: its roofline is no less than its
-    product takes at the GPU's peak, nor than its weights take to read, which XLA's cost analysis sees
-    neither of (it counts a custom call as -1); and looped, in either branch of a conditional, the launch
-    counts once, as that analysis counts what lies beside it."""
+def test_a_compiled_programs_seconds_take_its_kernels_at_their_work_and_each_loop_at_its_trips():
+    """A dense projection compiled for a GPU, one kernel's launch: its seconds as its compiled module states
+    its work (`repricing.compiled_seconds`) are no less than its product takes at the GPU's peak, nor than
+    its weights take to read (`instrumentation.traffic`); and looped four times, in either branch of a
+    conditional, its launch counts at each trip of the loop, the costlier branch once a trip (row 21183: the
+    uncompiled program's roofline, XLA's analysis of it, counted a loop's body once, whatever its trips)."""
+    from kernel_compile import lowered_for
+
     from dew.nn.dense import Dense
+    from dew.training.repricing import compiled_seconds
 
     layer = Dense(1024, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
     def looped(params, x):
         def either(x, _):
@@ -37,21 +39,61 @@ def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
 
         return jax.lax.scan(either, x, length=4)[0]
 
+    target = gpu_target("sm90")
+
     def seconds(function, rows: int) -> float:
         x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
         params = jax.eval_shape(layer.init, jax.random.key(0), x)
-        with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-            lowered = jax.jit(function).trace(params, x).lower(lowering_platforms=("cuda",))
-            taken = instrumentation.roofline(lowered, gpu_target())
-        assert taken is not None and custom_calls(lowered)
+        taken = compiled_seconds(lowered_for(function, (params, x), "sm90").compile(), target)
+        assert taken is not None
         return taken
 
-    target = gpu_target("sm90")
     many, few = 1 << 16, 64
     product = 2 * many * 1024 * 1024 / target.bf16_peak
-    for function in (layer.apply, looped):
-        assert product <= seconds(function, many) < 2 * product
+    assert product <= seconds(layer.apply, many) < 2 * product
+    assert 4 * product <= seconds(looped, many) < 8 * product
     assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
+
+
+def test_a_count_whose_read_failed_is_let_go_alone_and_a_traffic_asked_apart_lives_on():
+    """A program whose first read of its module fails, as a plugin's can, while its count reads it, and a
+    reprice asks its traffic meanwhile, read apart (`instrumentation.traffic`): the count fails and is let
+    go, so a later ask counts it again; the traffic, held apart, is read and kept (row 21183: the traffic
+    shared the count's entry, which its failure left holding the failed count for every later ask)."""
+    import itertools
+    import threading
+
+    compiled = jax.jit(lambda x: x @ x).lower(jax.ShapeDtypeStruct((64, 64), jnp.float32)).compile()
+    reading, asked = threading.Event(), threading.Event()
+
+    class Unready(type(compiled)):
+        """`compiled`, its first read of its placements, once `reading`, held till `asked` and then failed."""
+
+        def __init__(self):  # Not the stage's own: `compiled`'s, every field it holds read as it is.
+            for owner in type(compiled).__mro__:
+                for name in getattr(owner, "__slots__", ()):
+                    if name != "__weakref__" and hasattr(compiled, name):
+                        object.__setattr__(self, name, getattr(compiled, name))
+            self.__dict__.update(getattr(compiled, "__dict__", {}))
+            self.reads = itertools.count()
+
+        @property
+        def input_shardings(self):
+            if next(self.reads) == 0:
+                reading.set()
+                asked.wait(60)
+                raise RuntimeError("the plugin has not stated its module yet")
+            return compiled.input_shardings
+
+    unready = Unready()
+    count = instrumentation.counting(unready)
+    assert reading.wait(60)
+    moved = instrumentation.traffic(unready)
+    asked.set()
+    assert isinstance(count.exception(timeout=60), RuntimeError)
+    assert moved.result(timeout=60) >= 2 * 64 * 64 * 4 and instrumentation.traffic(unready) is moved
+    again = instrumentation.counting(unready)
+    assert again is not count and again.result(timeout=60) == instrumentation.counting(compiled).result()
 
 
 def _stated_doubled():
@@ -1426,6 +1468,99 @@ def _check_sm103_ple_remap() -> None:
     p4_ags = [shape for inst in p4_insts if inst.op in ("all-gather", "all-gather-start")
               for shape in inst.shapes]
     assert all(shape not in ((2, 128, 256), (2, 128, 2, 128)) for shape in p4_ags), p4_ags
+    # Unpacked `key_proj` (512) + `value_proj` (256) concatenate into one 768-wide GEMM and one `fsdp`
+    # `all-reduce` over `(2, 128, 768)` instead of two separate collectives over `(2, 128, 512)` and
+    # `(2, 128, 256)`.
+    ar_shapes = [tuple(shape) for inst in p4_insts if inst.op in ("all-reduce", "all-reduce-start")
+                 for shape in inst.shapes]
+    assert (2, 128, 768) in ar_shapes, ar_shapes
+    assert (2, 128, 512) not in ar_shapes and (2, 128, 256) not in ar_shapes, ar_shapes
+
+
+def test_ple_layer_concatenates_kv_with_parity_and_preserves_lora():
+    """`PLELayer` concatenates unpacked `(key_proj, value_proj)` matching packed `kv_proj` outputs and
+    gradients, and keeps a nonzero `LoRA` adapter on `value_proj` active (matching `Adapter.merge`)."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.nn.engram import PLELayer
+
+    rng = np.random.default_rng(20922)
+    ids_s = jnp.asarray(rng.integers(0, 32, size=(2, 6, 2), dtype=np.int32))
+    ple = PLELayer(rows=32, head_dim=8, hc_mult=2, emb_features=16, norm_eps=1e-6,
+                   kernel_size=3, dilation=1, parts=1, dtype=jnp.bfloat16)
+    s_p = jnp.asarray(rng.normal(size=(2, 6, 2, 16)).astype(np.float32), jnp.bfloat16)
+    v_p = nn.unbox(ple.init(jax.random.key(2), s_p, ids_s))
+    packed_params = dict(v_p["params"])
+    k_ker = packed_params.pop("key_proj")["kernel"]
+    v_ker = packed_params.pop("value_proj")["kernel"]
+    packed_params["kv_proj"] = {"kernel": jnp.concatenate([k_ker, v_ker], axis=-1)}
+    v_packed = {**v_p, "params": packed_params}
+
+    def ple_loss(module, p, x):
+        out = module.apply(p, x, ids_s)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
+
+    (got_u, _), g_u = jax.value_and_grad(
+        lambda p, x: ple_loss(ple, p, x), argnums=(0, 1), has_aux=True)(v_p, s_p)
+    (got_p, _), g_p = jax.value_and_grad(
+        lambda p, x: ple_loss(ple, p, x), argnums=(0, 1), has_aux=True)(v_packed, s_p)
+    assert_rows_near(np.asarray([[got_u]], np.float64), np.asarray([[got_p]], np.float64),
+                     "PLELayer concat vs packed loss", scaled=1e-5)
+    assert_rows_near(np.asarray(g_u[1], np.float64).reshape(-1, 16),
+                     np.asarray(g_p[1], np.float64).reshape(-1, 16),
+                     "PLELayer concat vs packed dx", scaled=1e-4)
+
+    # Join-eligible BF16 `PLELayer` with `LoRA` on `value_proj`: `lora_B=0` matches unadapted output/dx,
+    # nonzero `lora_B` changes output and gets nonzero `lora_B` gradients (proving the join stays off).
+    adapted_bf16 = LoRA(rank=2, modules=("value_proj",)).apply(ple, v_p, key=jax.random.key(3))
+    (_, out_bf16_base), _ = jax.value_and_grad(
+        lambda p, x: ple_loss(ple, p, x), argnums=1, has_aux=True)(v_p, s_p)
+    (_, out_bf16_zero), (g_bf16_zero, dx_bf16_zero) = jax.value_and_grad(
+        lambda p, x: ple_loss(adapted_bf16.model, p, x), argnums=(0, 1), has_aux=True)(
+            adapted_bf16.variables, s_p)
+    assert_rows_near(np.asarray(out_bf16_zero, np.float64).reshape(-1, 16),
+                     np.asarray(out_bf16_base, np.float64).reshape(-1, 16),
+                     "PLELayer BF16 LoRA zero vs unadapted", scaled=1e-5)
+    assert_rows_near(np.asarray(dx_bf16_zero, np.float64).reshape(-1, 16),
+                     np.asarray(g_u[1], np.float64).reshape(-1, 16),
+                     "PLELayer BF16 LoRA zero dx vs unadapted", scaled=1e-4)
+    assert np.any(np.asarray(g_bf16_zero["params"]["value_proj"]["lora_B"]) != 0)
+    bf16_params = {k: dict(v) for k, v in adapted_bf16.variables["params"].items()}
+    bf16_b = bf16_params["value_proj"]["lora_B"]
+    bf16_params["value_proj"]["lora_B"] = jnp.asarray(
+        rng.normal(size=bf16_b.shape).astype(np.float32), bf16_b.dtype)
+    adapted_bf16_nz = {**adapted_bf16.variables, "params": bf16_params}
+    (_, out_bf16_nz), (g_bf16_nz, _) = jax.value_and_grad(
+        lambda p, x: ple_loss(adapted_bf16.model, p, x), argnums=(0, 1), has_aux=True)(
+            adapted_bf16_nz, s_p)
+    assert not np.array_equal(np.asarray(out_bf16_nz), np.asarray(out_bf16_zero))
+    assert np.any(np.asarray(g_bf16_nz["params"]["value_proj"]["lora_B"]) != 0)
+
+    # Exact FP32 `LoRA` vs `Adapter.merge` forward and gradient parity on `value_proj`.
+    ple_f32 = PLELayer(rows=32, head_dim=8, hc_mult=2, emb_features=16, norm_eps=1e-6,
+                       kernel_size=3, dilation=1, parts=1, dtype=jnp.float32)
+    s_f32 = jnp.asarray(s_p, jnp.float32)
+    v_f32 = nn.unbox(ple_f32.init(jax.random.key(2), s_f32, ids_s))
+    adapted = LoRA(rank=2, modules=("value_proj",)).apply(ple_f32, v_f32, key=jax.random.key(3))
+    lora_params = {k: dict(v) for k, v in adapted.variables["params"].items()}
+    lora_b = lora_params["value_proj"]["lora_B"]
+    lora_params["value_proj"]["lora_B"] = jnp.asarray(
+        rng.normal(size=lora_b.shape).astype(np.float32), lora_b.dtype)
+    adapted_vars = {**adapted.variables, "params": lora_params}
+    merged_vars = adapted.merge(adapted_vars)
+    (_, out_lora), dx_lora = jax.value_and_grad(
+        lambda p, x: ple_loss(adapted.model, p, x), argnums=1, has_aux=True)(adapted_vars, s_f32)
+    (_, out_merged), dx_merged = jax.value_and_grad(
+        lambda p, x: ple_loss(ple_f32, p, x), argnums=1, has_aux=True)(merged_vars, s_f32)
+    assert_rows_near(np.asarray(out_lora, np.float64).reshape(-1, 16),
+                     np.asarray(out_merged, np.float64).reshape(-1, 16),
+                     "PLELayer LoRA vs merged output", scaled=1e-5)
+    assert_rows_near(np.asarray(dx_lora, np.float64).reshape(-1, 16),
+                     np.asarray(dx_merged, np.float64).reshape(-1, 16),
+                     "PLELayer LoRA vs merged dx", scaled=1e-5)
 
 
 def _topology_trainer(topology: str, checkpoints=None):

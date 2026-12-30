@@ -445,6 +445,50 @@ def test_the_terms_trained_query_counts_its_rows_own_times_and_its_teachers_the_
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + 3 * own + 2 * shared
 
 
+def test_a_refined_query_reads_the_publications_its_block_imports_from_its_walks_store_alone():
+    """A refined query from the point between a walk's ends is the forward's own estimate there, bit for bit,
+    reading what its block's later passes read from outside it as the walk sowed it: a whole two-layer stack
+    whose second layer reads the first's keys (`kv_shared_layers`) imports nothing, so its query enters an
+    empty store, as each of its passes does, and a term continuing its teacher two passes past the walk
+    trains on it (its query was refused, asking for the store no layer outside the block leaves); a block
+    whose later passes read their first pass's keys (`Loop.pass_kv_window`) imports them, its query
+    refused without the walk's store, or with one missing them or holding no layer's row of them, where it
+    read its layers as a first pass."""
+    tokens = ids(length=6)
+
+    def estimated(model):
+        variables = moved_reads(jax.jit(model.init)(jax.random.key(0), tokens), 5)
+        forward = model.apply(variables, tokens, loop_refining=0.25, mutable=[REFINEMENT])[1][REFINEMENT]
+        walk = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+        at = point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
+
+        def query(store):
+            return model.apply(variables, walk["anchor"][0], at, 0.25, tokens, method="refined", store=store)
+
+        sown = walk["store"][0] if "store" in walk else None
+        np.testing.assert_array_equal(query(sown), forward["estimate"][0])
+        return query, sown
+
+    shared = decoder(LOOP).clone(kv_shared_layers=(1,))
+    estimated(shared)
+    windowed, sown = estimated(decoder(dataclasses.replace(LOOP, pass_kv_window=2)))
+    for store in (None, {}, dict.fromkeys(sown)):
+        with pytest.raises(ValueError):
+            windowed(store)
+
+    objective = LMObjective(shared, 12, pad_id=0, refinement=RefinementLoss(1.0, target_passes=4),
+                            token_accuracy=False)
+    held = moved_reads(objective.init(jax.random.key(0)), 5)
+    batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
+
+    def loss(params):
+        return objective.reduce_loss(objective.loss({**held, "params": params}, batch, step(2))[0])[0]
+
+    value, gradients = jax.value_and_grad(loss)(held["params"])
+    assert np.isfinite(float(value))
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(gradients))
+
+
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
     """Teacher continuations reuse block matrices. Frozen whole matrices never move. The reads' own tables
