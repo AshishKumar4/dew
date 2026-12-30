@@ -722,13 +722,6 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
     return window_module.window_product(lhs, window, group_sizes, **kw)
 
 
-def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, **kw) -> jax.Array:
-    """`converted.fp8_codes_product`: FP8 codes' product, converted in the template's stages where no tensor
-    core multiplies FP8 (row 8548)."""
-    from ._gemm import converted
-    return converted.fp8_codes_product(lhs, rhs, **kw)
-
-
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
            out_dtype, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
            gather: tuple | None = None, epilogue: Callable | Hook | None = None,
@@ -1359,10 +1352,16 @@ NO_PROGRAM: tuple[None, Callable[[tuple], tuple]] = (None, lambda sides: ())
 sums: none."""
 
 
-def _summed_on(route: generation.Route, program: str | None, read: Callable) -> tuple[str | None, Callable]:
-    """A scaled launch's epilogue program and its sides' reads on `route` (`_scaled_program`'s): none where
-    the route stores its fp32 sums for XLA's epilogue (`STEP_SCALED_SUMS`)."""
-    return NO_PROGRAM if route.kernel == STEP_SCALED_SUMS.name else (program, read)
+def _scaled_route(op: selection.Op, launched: Callable, formed: tuple, abstract: tuple, *,
+                  whole: bool = True, choose: Callable = selection.select) -> tuple[generation.Route, tuple]:
+    """A scaled product's route by `op` over its `abstract` operands, and the program and sides' reads its
+    launch `launched(program, read)` runs there: those `formed` of its epilogue (`_scaled_program`'s), or
+    none where the route stores its fp32 sums for XLA's (`STEP_SCALED_SUMS`)."""
+    program, read, untranslated = formed
+    route = choose(op, ScaledCase(
+        _rime_declined(launched(program, read), *abstract), untranslated,
+        None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract), whole))
+    return route, NO_PROGRAM if route.kernel == STEP_SCALED_SUMS.name else (program, read)
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
@@ -1448,7 +1447,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
     shape = ((lhs if gather is None else gather).shape[0], kernel.shape[1])
-    program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms, shape)
+    formed = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms, shape)
     per = kernel.shape[1] // column_scales.shape[-1]
 
     def launched(program, read):
@@ -1482,12 +1481,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, gather, first, *sides)
-    abstract = _abstract(*operands)
-    case = ScaledCase(_rime_declined(launched(program, read), *abstract), untranslated,
-                      None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract), whole)
-    route = selection.select(BLOCKWISE_FP8, case)
-    # The launch its route runs: its epilogue's program in it, or its fp32 sums for XLA's epilogue.
-    return _scaled_run(route, launched(*_summed_on(route, program, read)), portable, *operands)
+    route, ran = _scaled_route(BLOCKWISE_FP8, launched, formed, _abstract(*operands), whole=whole)
+    return _scaled_run(route, launched(*ran), portable, *operands)
 
 
 def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes: tuple,
@@ -1620,10 +1615,8 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
     stored = jnp.dtype(out_dtype)
     mode = _scale_mode(lhs.codes)
     shape = (lhs.codes.shape[0], rhs.codes.shape[0])
-    program, read, untranslated = (
-        (*NO_PROGRAM, None) if epilogue.fn is None
-        else _scaled_program(epilogue.fn, _abstract(*sides), axes, (stored,), None, shape, group_tiles=True)
-    )
+    formed = ((*NO_PROGRAM, None) if epilogue.fn is None else _scaled_program(
+        epilogue.fn, _abstract(*sides), axes, (stored,), None, shape, group_tiles=True))
 
     def finished(summed, values, *, in_kernel: bool):
         out = (summed if epilogue.fn is None or in_kernel else hook_sides.gradient_epilogue(
@@ -1631,20 +1624,19 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
         return out if banks == 1 else tuple(jnp.split(out, banks, axis=-1))
 
     def launched(lhs, rhs, prog, read_sides):
-        summed_dtype = stored if prog is not None or epilogue.fn is None else jnp.dtype(jnp.float32)
-
         def launch(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             from dew._rime import composites as rime
 
             summed = rime.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
                                        *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), *read_sides(values),
-                                       scale_mode=mode, output_dtype=summed_dtype, hook=prog)
+                                       scale_mode=mode, hook=prog,
+                                       output_dtype=_scaled_stored(prog, epilogue.fn, (stored,)))
             return finished(summed, values, in_kernel=prog is not None)
 
         return launch
 
     def portable(lhs, rhs):
-        summed_dtype = stored if epilogue.fn is None else jnp.dtype(jnp.float32)
+        summed_dtype = _scaled_stored(None, epilogue.fn, (stored,))
 
         def decoded_product(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
@@ -1657,11 +1649,8 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
         return marked(Protected(), decoded_product)
 
     abstract = (*_abstract(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks), *_abstract(*sides))
-    summed_refusal = None if program is None else _rime_declined(launched(lhs, rhs, *NO_PROGRAM), *abstract)
-    case = ScaledCase(_rime_declined(launched(lhs, rhs, program, read), *abstract), untranslated,
-                      summed_refusal)
-    route = selection.decided(op, case)
-    ran = _summed_on(route, program, read)
+    route, ran = _scaled_route(op, functools.partial(launched, lhs, rhs), formed, abstract,
+                               choose=selection.decided)
 
     def run(lhs, rhs, group_blocks, *values):
         operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks, *values)
@@ -1776,7 +1765,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         rows, tensor_scaled=tensor_scaled, native_scales=native_scales, epilogue=epilogue,
         scalars=scalars, weight_factors=weight_factors)
     shape = (rows[0], matrices.codes.shape[-2])
-    program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
+    formed = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
     mode = _scale_mode(lhs.codes)
     ep_scale_count = 2 if native_scales else 0
 
@@ -1788,18 +1777,14 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
             ep_scale_args = rest[len(tables):len(tables) + ep_scale_count]
             side_args = rest[len(tables) + ep_scale_count:]
             lhs_sc, mat_sc = _laid_alike(lhs, lhs_scales, matrices, mat_scales)
-            if use_dense:
-                made = rime.gemm(
-                    lhs_codes, mat_codes[0], lhs_sc, mat_sc[0], *ep_scale_args, *read(side_args),
-                    scale_mode=mode, output_dtype=_scaled_stored(program, finish, dtypes),
-                    has_a_tensor_scale=native_scales, has_b_tensor_scale=native_scales, hook=program)
-            else:
-                made = rime.grouped_gmm(
-                    lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                    lhs_sc, mat_sc, *gather_arg, *ep_scale_args, *read(side_args),
-                    scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none',
-                    output_dtype=_scaled_stored(program, finish, dtypes),
-                    has_a_tensor_scale=native_scales, has_b_tensor_scale=native_scales, hook=program)
+            stated: dict = {'scale_mode': mode, 'output_dtype': _scaled_stored(program, finish, dtypes),
+                            'has_a_tensor_scale': native_scales, 'has_b_tensor_scale': native_scales,
+                            'hook': program}
+            made = (rime.gemm(lhs_codes, mat_codes[0], lhs_sc, mat_sc[0], *ep_scale_args, *read(side_args),
+                              **stated) if use_dense else rime.grouped_gmm(
+                lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH), lhs_sc, mat_sc, *gather_arg,
+                *ep_scale_args, *read(side_args), gather_mode='gathered_rows' if gather_arg else 'none',
+                **stated))
             return _scaled_outputs(made, side_args, finish, program, dtypes, out_forms)
 
         return launch
@@ -1829,10 +1814,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     ep_scale_abs = (jax.ShapeDtypeStruct((1,), jnp.float32),) * ep_scale_count
     abstract = _abstract(lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
                          *ep_scale_abs, *sides)
-    summed = None if program is None else _rime_declined(launched(lhs, matrices, *NO_PROGRAM), *abstract)
-    case = ScaledCase(_rime_declined(launched(lhs, matrices, program, read), *abstract), untranslated, summed)
-    route = selection.decided(op, case)
-    ran = _summed_on(route, program, read)
+    route, ran = _scaled_route(op, functools.partial(launched, lhs, matrices), formed, abstract,
+                               choose=selection.decided)
 
     def run(lhs, matrices, group_blocks, *sides):
         ep_scales, hook_side_args = _scaled_epilogue_operands(
