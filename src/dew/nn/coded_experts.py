@@ -68,13 +68,17 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
                        partial=partial)
 
     if coded.rest is None:
-        operands = rounded.x, coded, table, kernel, group_sizes, scatter
         if coded.scales is None or not isinstance(stack, formats.PACKED_BANKS):
-            return scaled(*operands)
+            return scaled(rounded.x, coded, table, kernel, group_sizes, scatter)
         # A frozen bank's product of rounded rows moves as the rows' own does: a rounding passed straight
         # through, the scale it divides by and the sums take again are one, and neither rounds a cotangent.
-        return bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=plain),
-                    Realization(scaled))(*operands)
+        # The combine stays past it, as such a product's does (`_sums_after`): its weights move by the rows
+        # it weighs.
+        combined = isinstance(scatter, Combined)
+        out = bind(Statement("test_an_expert_layer_rounds_its_inputs_as_vllm_does", meaning=plain),
+                   Realization(scaled))(rounded.x, coded, table, kernel, group_sizes,
+                                        None if combined else scatter)
+        return _scattered(out, scatter) if combined else out
     both = jnp.stack([coded.values, coded.rest], axis=1).reshape(-1, coded.values.shape[-1])
     parts = project(both if table is None else Gathered(
         both, (2 * table.rows[:, None] + jnp.arange(2, dtype=table.rows.dtype)).reshape(-1), None),
