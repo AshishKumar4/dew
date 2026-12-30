@@ -233,10 +233,13 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
                     seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 
 
-def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
-    """A cached step uses the bias band at its slot and matches each whole prefix."""
-    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=24)
-    capacity, prefill, length = 2048, 37, 42  # A cache wider than the band (`RelativeBias.extent`).
+@pytest.mark.parametrize(("extent", "capacity"), [(24, 2048), (96, 64)],
+                         ids=["a wider cache", "a wider extent"])
+def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime(extent, capacity):
+    """A cached step uses the bias band at its slot and matches each whole prefix, the band as wide as the
+    bias reaches (`RelativeBias.extent`), or as the cache where its rows hold fewer slots."""
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=extent)
+    prefill, length = 37, 42
     layer = CausalSelfAttention(MixerContext(
         emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
         qk_norm=False, dtype=jnp.float32), nope=True, relative_bias=spec)
@@ -260,9 +263,9 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
         program = jax.make_jaxpr(step)({**params, **wrote}, token)
     staged = {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
               if isinstance(var.aval, ShapedArray)}
-    assert (ROWS, HEADS, 1, spec.extent) in staged
-    assert not {(ROWS, HEADS, 1, capacity), (ROWS, 1, 1, capacity)} & staged, staged
-    _paged_band_steps(spec)
+    assert (ROWS, HEADS, 1, min(extent, capacity)) in staged
+    assert not {(ROWS, HEADS, 1, max(extent, capacity)), (ROWS, 1, 1, max(extent, capacity))} & staged, staged
+    _paged_band_steps(spec if extent < capacity else dataclasses.replace(spec, extent=2048))
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_as_exact(attending("rime")(jax.jit(decoded)),
                     attending("reference")(prefixes_forward(layer, prefill)),
@@ -271,7 +274,8 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
 
 
 def _paged_band_steps(spec):
-    """Both an admitting prompt and a single subsequent token read the page table and band."""
+    """Both an admitting prompt and a single subsequent token read the page table and band, a bf16 layer's
+    band in bf16."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -293,7 +297,8 @@ def _paged_band_steps(spec):
         walks = [call for call in kernel_calls(lowered)
                  if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
         walk, = walks
-        assert (2, 8, queries, spec.extent) in walk.operands
+        # A bf16 step's band in bf16, as Rime's decode reads it (`attention_rime.band_dtype`).
+        assert ((2, 8, queries, min(spec.extent, ctx.max_seq_len)), "bf16") in walk.signature[0], walk
         assert (2, 16) in walk.operands
         lowered.compile()
 

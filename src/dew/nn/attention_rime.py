@@ -476,6 +476,13 @@ def decode_tile(sm: str, facts: tuple[int, int], queries: int, keys: int, heads:
     return min(queries, plan["block_q"] // plan["gqa_group_tile"])
 
 
+def band_dtype(dtype) -> jnp.dtype:
+    """The dtype a decode step's relative band reaches Rime's launch in beside queries of `dtype`: bf16 beside
+    bf16, which the launch reads two bytes a column of (its plan reads the operand's dtype), fp32 beside any
+    other. A step's band is no derivative's: Rime differentiates a band in fp32 alone."""
+    return jnp.dtype(jnp.bfloat16 if jnp.dtype(dtype) == jnp.bfloat16 else jnp.float32)
+
+
 def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
                     value_dim: int, dtype: str, page_size: int, *, value_dtype: str, softcap: bool,
                     sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
@@ -524,7 +531,7 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
     scales = () if form is None else tuple(
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
-            (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
+            (held((rows, heads, queries, band_width), band_dtype(dtype)), whole((rows, queries))))
     state = () if not carried else (*(held((rows, heads, queries), jnp.float32),) * 2,
                                     held((rows, queries, heads, value_dim), jnp.float32))
     stored = (dtype,) if in_key else (dtype, value_dtype)
