@@ -46,7 +46,9 @@ def _coded_projection(rounded: RoundedRows, table: Gathered | None, kernel: _Exp
     reads as two rows of its own, before their one rounding; or, of an FP8 release's own codes, the product
     of the codes (`fp8_bank_product`), each device's over its share where a mesh splits the bank."""
     if isinstance(kernel.stack if isinstance(kernel, Layered) else kernel, formats.Fp8Bank):
-        return _scattered(_fp8_experts(rounded, table, kernel, EXPERT_AXES[name], group_sizes), scatter)
+        with _named(implementation):
+            out = _fp8_experts(rounded, table, kernel, EXPERT_AXES[name], group_sizes)
+        return _scattered(out, scatter)
     coded = rounded.values
     project = functools.partial(expert_projection, kernel=kernel, dtype=compute, precision=precision,
                                 implementation=implementation, weight_axes=EXPERT_AXES[name])

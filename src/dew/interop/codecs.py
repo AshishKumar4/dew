@@ -1001,62 +1001,65 @@ def scaled_names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
 
 def fp8_blocks(block: Block = BLOCK, *, ue8m0: bool = False, grid: Mapping[str, Stored] | None = None,
                loaded: Mapping[str, str | None] | None = None, rows: str | None = None) -> SourceQuantization:
-    """Fine-grained FP8 under `_scale_inv` partners. MXFP8 sources retain both planes
-    so an unedited block exports with its original codes and scale representation, and
-    any other its scales, over which an unedited block's values are its codes again.
-    `rows` is the format its config declares its products' input rows to round to
-    (`SourceQuantization.input_rows`), which a weight packed as its codes multiplies."""
+    """Fine-grained FP8 under `_scale_inv` partners. A load keeps both planes (`grid`), so every block no
+    edit changed exports with its original codes and scale (`_fp8_kept`); one that read no values, or a
+    weight of no source, is cast whole. `rows` is the format its config declares its products' input rows to
+    round to (`SourceQuantization.input_rows`), which a weight packed as its codes multiplies."""
     mxfp8 = ue8m0 and block_sides(block) == (1, GROUP)
 
     def encode(name: str, weight: np.ndarray) -> dict[str, np.ndarray]:
-        partner = name + SCALE_SUFFIX
-        if mxfp8 and grid is not None:
-            original, scales = _gridded(grid, name, (name, partner))
-            decoded = dequantize_fp8_blocks(original, scales, block)
-            same = _as_loaded(decoded, np.asarray(weight), None if loaded is None else loaded[name])
-            if same.all():
-                return {name: original, partner: scales}
-            # Every edited block gets a new power of two. Neither an unrelated
-            # edit nor the fresh scale of a neighbouring block changes a kept byte.
-            retained = np.logical_and.reduceat(same, np.arange(0, same.shape[1], GROUP), axis=1)
-            keep = np.repeat(retained, GROUP, axis=1)[:, :same.shape[1]]
-            codes, powers = quantize_fp8_blocks(np.where(keep, 0, weight), block, ue8m0=True)
-            codes = np.where(keep, original, codes)
-            if scales.dtype in _E8M0_DTYPES:
-                powers = (powers.view(np.uint32) >> 23).astype(np.uint8).view(scales.dtype)
-            return {name: codes, partner: np.where(retained, scales, powers.astype(scales.dtype, copy=False))}
-        codes, scales = quantize_fp8_blocks(weight, block, ue8m0=ue8m0)
-        if grid is None or partner not in grid:
-            return {name: codes, partner: scales}
-        return _fp8_kept(name, np.asarray(weight), codes, scales, np.asarray(grid[partner]), block,
-                         None if loaded is None else loaded[name])
+        parts, held = (name, name + SCALE_SUFFIX), np.asarray(weight)
+        if grid is None:
+            return dict(zip(parts, quantize_fp8_blocks(held, block, ue8m0=ue8m0), strict=True))
+        if (scales := grid.get(parts[1])) is not None and not unread.valued(scales):
+            codes, powers = quantize_fp8_blocks(held, block, ue8m0=ue8m0 or scales.dtype in _E8M0_DTYPES)
+            return dict(zip(parts, (codes, _as_stored(powers, scales.dtype)), strict=True))
+        return dict(zip(parts, _fp8_kept(held, *_gridded(grid, name, parts), block, ue8m0=ue8m0,
+                                         loaded=None if loaded is None else loaded[name]), strict=True))
 
     return SourceQuantization(
         scaled_names, lambda name: (name + SCALE_SUFFIX,),
         lambda tensors, name: dequantize_fp8_blocks(tensors[name], tensors[name + SCALE_SUFFIX], block),
-        encode, grid=lambda name: (name, name + SCALE_SUFFIX) if mxfp8 else (name + SCALE_SUFFIX,),
+        encode, grid=lambda name: (name, name + SCALE_SUFFIX),
         as_packed=_mxfp8_as_packed if mxfp8 else partial(_fp8_as_packed, block=block, rows=rows))
 
 
-def _fp8_kept(name: str, weight: np.ndarray, codes: np.ndarray, scales: np.ndarray, stored: np.ndarray,
-              block: Block, loaded: str | None) -> dict[str, np.ndarray]:
-    """`weight`'s fresh `codes` and `scales` with every block the source's own `stored` scale states exactly
-    as its load kept it (`_as_loaded`) back in the source's codes and scale: a code under its scale is the
-    nearest one to its own value, so the blocks no training edited are the source's bytes."""
+FP8_BAND = 1024
+"""The rows of an FP8 weight an export compares and casts at a time (`_fp8_kept`)."""
+
+
+def _fp8_kept(weight: np.ndarray, codes: np.ndarray, scales: np.ndarray, block: Block, *, ue8m0: bool,
+              loaded: str | None) -> tuple[np.ndarray, np.ndarray]:
+    """`weight` as the codes and scales of its source: the source's own `codes` and `scales` for each block
+    whose every value is its code's as the load kept it (`_as_loaded`), and any other block cast anew, a kept
+    neighbour's values in no fresh scale. A band of whole blocks at a time (`FP8_BAND`), and the source's own
+    arrays where no block changed, so an export holds no second array of the weight's size."""
     rows, cols = block_sides(block)
-    by = np.asarray(_block_scales(stored), np.float32)
-    each = np.repeat(np.repeat(by, rows, axis=0), cols, axis=1)[:weight.shape[0], :weight.shape[1]]
-    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
-        taken = np.divide(weight.astype(np.float32), each).astype(ml_dtypes.float8_e4m3fn)
-        same = _as_loaded(taken.astype(np.float32) * each, weight, loaded)
-    kept = np.logical_and.reduceat(np.logical_and.reduceat(
-        same, np.arange(0, same.shape[0], rows), axis=0), np.arange(0, same.shape[1], cols), axis=1)
-    whole = np.repeat(np.repeat(kept, rows, axis=0), cols, axis=1)[:weight.shape[0], :weight.shape[1]]
-    fresh = scales
-    if stored.dtype in _E8M0_DTYPES:
-        fresh = (scales.view(np.uint32) >> 23).astype(np.uint8).view(stored.dtype)
-    return {name: np.where(whole, taken, codes),
-            name + SCALE_SUFFIX: np.where(kept, stored, fresh.astype(stored.dtype, copy=False))}
+    step, written, stated = rows * math.ceil(FP8_BAND / rows), codes, scales
+    for top in range(0, len(weight), step):
+        at, over = slice(top, top + step), slice(top // rows, (top + step) // rows)
+        given = weight[at]
+        same = _as_loaded(dequantize_fp8_blocks(codes[at], scales[over], block), given, loaded)
+        kept = np.logical_and.reduceat(np.logical_and.reduceat(
+            same, np.arange(0, given.shape[0], rows), axis=0), np.arange(0, given.shape[1], cols), axis=1)
+        if kept.all():
+            continue
+        if written is codes:
+            written, stated = np.array(codes), np.array(scales)
+        own = np.repeat(np.repeat(kept, rows, axis=0), cols, axis=1)[:given.shape[0], :given.shape[1]]
+        fresh, powers = quantize_fp8_blocks(np.where(own, 0, given), block,
+                                            ue8m0=ue8m0 or scales.dtype in _E8M0_DTYPES)
+        written[at] = np.where(own, codes[at], fresh)
+        stated[over] = np.where(kept, scales[over], _as_stored(powers, scales.dtype))
+    return written, stated
+
+
+def _as_stored(scales: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """The float32 `scales` of fresh FP8 blocks in the `dtype` their source stores its own: a float, or an
+    E8M0 exponent's byte, raw or typed, of powers of two."""
+    if dtype in _E8M0_DTYPES:
+        return (scales.view(np.uint32) >> 23).astype(np.uint8).view(dtype)
+    return scales.astype(dtype, copy=False)
 
 
 def _fp8_as_packed(tensors: Mapping[str, Stored], name: str, *, block: Block, rows: str | None
@@ -1162,14 +1165,15 @@ def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping
     def scale_of(name: str, held: Mapping[str, Stored] | None = None) -> str | None:
         """The table scale's name for a table tensor of `modules`', else None: one whose block partners
         `held` holds is a linear's (`rest`); else one `names` found, or whose codes a write-back's `grid`
-        kept (a block-scaled weight keeps none)."""
+        kept with no block scales beside them."""
         table = _table(name)
         if table is None or not table[0].endswith(modules):
             return None
         if held is not None:
             linear = any(part in held for part in rest.partners(name))
         else:
-            linear = name not in claimed and (grid is None or name not in grid)
+            linear = name not in claimed and (grid is None or name not in grid or any(
+                part in grid for part in rest.partners(name)))
         return None if linear else table[0] + TABLE_SCALE
 
     def names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
@@ -1237,8 +1241,13 @@ def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping
         # A table's own codes kept with its scale, so its write-back keeps each code left as loaded.
         return (name, *partners(name)) if scale_of(name) is not None else rest.grid(name)
 
+    def packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight | str:
+        if scale_of(name, tensors) is None:
+            return rest.as_packed(tensors, name)
+        return "its rows are looked up, and no product multiplies them as codes"
+
     return replace(rest, names=names, partners=partners, decode=decode, encode=encode, grid=kept_parts,
-                   decode_kept=kept_decoded)
+                   decode_kept=kept_decoded, as_packed=packed)
 
 
 # --------------------------------------------------------------------------
