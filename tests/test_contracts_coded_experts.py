@@ -270,7 +270,7 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     operands, sums = draw(0)[:3], fp32_result_dot_general()
     for one, other in zip(dew(*operands, owned=('dot_general', _Summed(sums))),
                           dew(*operands, owned=('dot_general', sums)), strict=True):
-        assert one.dtype == jnp.float32
+        assert jnp.asarray(one).dtype == jnp.float32
         np.testing.assert_array_equal(one, other)
     for owned in (('dot_general_cls', lambda: jax.lax.dot_general),
                   ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
