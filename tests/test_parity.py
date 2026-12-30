@@ -132,6 +132,30 @@ def test_a_looks_interval_holds_errors_float64_scales_into_its_subnormals():
     assert look > looks(128)[0], (look, over, unresolved)
 
 
+def test_each_leafs_interval_read_beside_every_others_is_its_own_bootstraps():
+    """The one stream every leaf and reference is resampled by gives each the interval of its own seeds
+    resampled alone, summed by their logs: errors alike, heavy-tailed, exact on some seeds or past float64's
+    range apart, at a count of seeds one chunk of the stream holds and at one it does not."""
+    from reference_error import assert_rows_near
+    from scipy.special import logsumexp
+
+    tails = (parity.LOWER_TAIL, parity.UPPER_TAIL)
+    for count in (24, 700):
+        rng = np.random.default_rng(count)
+        shared = rng.standard_normal((count, 4)) * [0.1, 6.0, 1.0, 1.0]
+        mine, theirs = (shared + rng.standard_normal((count, 4)) for _ in range(2))
+        mine[::3, 2] = theirs[::3, 2] = -np.inf
+        mine[1, 3] = theirs[1, 3] = 900.0
+        picks = np.random.default_rng(0).integers(0, count, (parity.BOOTSTRAP, count))
+        alone = [np.quantile(np.exp((logsumexp(mine[picks, leaf], axis=1)
+                                     - logsumexp(theirs[picks, leaf], axis=1)) / 2),
+                             (tails[0], 1 - tails[1])) for leaf in range(4)]
+        found = parity._shared_intervals([(mine, theirs), (theirs, mine), (mine, theirs)], tails,
+                                         parity.BOOTSTRAP)
+        for part in (found[0], found[2]):
+            assert_rows_near([each[1:] for each in part], alone, f"{count} seeds", scaled=1e-12)
+
+
 def test_an_infinite_value_fails_a_look_not_finite_with_no_ratio_read():
     """A nonfinite leaf fails before its interval can subtract infinity from infinity."""
     errors = np.random.default_rng(10).standard_normal(640)
