@@ -704,25 +704,28 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         hooks = None if prologues is None else tuple(
             _sided(hook, site, prologue_sides) for site, hook in zip(sites, prologues, strict=True))
         gate = None if output is None else _sided(output, "output", prologue_sides)
+        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
+        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
+                         else None)
+        if (quantized or decoding) and hooks is not None:
+            # Neither the quantized launch nor the decode's takes a prologue: their operands prologued here.
+            query = prologued(query, hooks[0].fn, hooks[0].sides)
+            key = prologued(key, hooks[1].fn, hooks[1].sides)
         if quantized:
             from . import attention_quantized
 
             # A quantized model's products on Rime's quantized launch (A3), of its prologued operands.
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap, fill=fill)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         if decoding:
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             keyed = in_key and (hooks is None or hooks[1].fn is None)
             cache = composites.DecodeCache(key, None if keyed else value,
                                            value_dim=value.shape[-1] if keyed else None)
             out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap,
-                                        precision=precision)
-            return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
+                                        precision=precision, gate=launched_gate)
+            if gate is not None and launched_gate is None:
+                out = output_hooked_rows(out, gate.fn, gate.sides)
+            return out.astype(value.dtype)
         fused, keyed = {}, in_key
         if hooks is not None:
             launched = rime_prologues(hooks[0], hooks[1], query, key)
@@ -730,9 +733,6 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             keyed = in_key and _values_kept(launched, value.shape[-1])
             fused = {"prologue": launched.prologue, "key_angles": launched.key_angles,
                      "key_rope": launched.key_rope, "scale": query.shape[-1] ** -0.5 * launched.factor}
-        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
-        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
-                         else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
         if key_sources is not None and spans.bits is None and spans.lengths is None:
