@@ -1484,19 +1484,20 @@ class Trainer(Generic[Loss, Effects]):
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
                 # The step's pass count and device steps, its batch's phase's, which it trains in (`took`).
                 self.phase_passes.took(batch)
-                known, began, before = compiled.made, time.perf_counter(), interval.compiling
+                known, tried = compiled.made, run.challenged
+                began, before = time.perf_counter(), interval.compiling
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
                 if compiled.made > known and self.executable is not None and not self.host_master:
                     sig = batch_signature(device)
                     prep = None if self._compiled is None else self._compiled.prepare_executable
                     run.reads[self.phase_passes.key(sig)] = step_reads(self.executable, sig, prepare=prep)
-                interval.compiles = compiled.made
+                interval.compiles = compiled.made + run.challenged
                 if not known:
                     # Rebound once the step is compiled, so the first tick measures steps, not the compile.
                     interval.last_log_time = time.time()
                     interval.waited, interval.compiling = 0.0, before
-                elif compiled.made > known:
+                elif compiled.made > known or run.challenged > tried:
                     # A shape met later compiles inside the interval, which reports that time apart from
                     # its steps', its first draw's admissions (`DrawingStep.drawn`) among it.
                     interval.compiling = before + time.perf_counter() - began
@@ -2466,7 +2467,7 @@ class Trainer(Generic[Loss, Effects]):
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
             run.signatures[key] = signature_digest(key)
-            self._report(StepCompiled(seconds, recompute_record(self.objective), self._link_records(),
+            self._report(StepCompiled(seconds, recompute_record(self.objective), AxisLink.of(self.links),
                                       self.memory, self.plan, run.signatures[key]),
                          int(trials.state.step) if reported is None else reported)
             self._unproven = True
@@ -2479,10 +2480,6 @@ class Trainer(Generic[Loss, Effects]):
         # The step compiled for this batch's signature, which a profile window that stops after it names.
         run.signature = run.signatures.get(key)
         return (*self._compiler.drawn(compiled[key], interval, run.current), trials.state)
-
-    def _link_records(self) -> dict[str, AxisLink]:
-        """The links of the axes the mesh splits, as a compile's record states them (`StepCompiled.links`)."""
-        return {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
 
     def _report(self, value: Record, step: int, after: Callable[[], None] | None = None) -> None:
         """Hand one record to the tracker on rank zero, then agree with the pool.

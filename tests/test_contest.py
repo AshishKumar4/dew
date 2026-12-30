@@ -29,7 +29,7 @@ from dew.data.dataset import Loader
 from dew.distributed.batches import shard_batch
 from dew.state import Open, TrainState, update_open
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, contest as contests
-from dew.training._fit import FitRun
+from dew.training._fit import FitRun, signature_digest
 from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
 from dew.training.inspection import Inspection
@@ -37,6 +37,7 @@ from dew.training.contest import (
     ALONE,
     ORDER,
     TIMED,
+    Attempted,
     Contest,
     Contestant,
     Deferred,
@@ -46,6 +47,7 @@ from dew.training.contest import (
     settle_for_save,
     window,
 )
+from dew.telemetry.records import StepCompiled
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
 from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
@@ -118,10 +120,11 @@ def _run(contest: Contest, calls: int, state=None) -> tuple[SimpleNamespace, lis
 
 class _Run:
     """A fit's run as a contest reads it (`dew.training._fit.FitRun`): its steps, what each launches and runs
-    beside its batch, and each one's split."""
+    beside its batch, each one's split, and the challengers' compiles it attempted."""
 
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
+        self.challenged = 0
         self.signatures: dict = {}
         self.signature: str | None = None
 
@@ -368,7 +371,7 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
 
         def compile_finer(state, batch, challenger=challenger, compiled=compiled):
             compiled.append(state.window_size)
-            return challenger
+            return Attempted(challenger.compiled, challenger)
 
         contest = Contest((plan,), _noted(settled), faked.lay,
                           Deferred(floor, compile_finer, lambda room=room: room))
@@ -398,16 +401,16 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
 
 def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compile(faked):
     """A deferred challenger decided where the plan's updates alone have run, at the fit's compile boundary
-    before its next call (`contest.challenger_compiled`): its seconds the compile's, its record a compile's
-    (`StepCompiled`) under the challenger's own signature, and an entry made in the run's steps; none at
-    the calls after it (row 21452: compiled inside the step's call, its seconds read as the step's, no
-    compile recorded)."""
+    before its next call (`contest.challenger_compiled`), its compile finding a plan the contest lets go:
+    its seconds the compile's, its record a compile's (`StepCompiled`) under the challenger's own signature,
+    counted among the run's compiles though it made no entry of its steps; none at the calls after it (row
+    21452: compiled inside the step's call, its seconds read as the step's, no compile recorded)."""
     ran, settled = [], []
     challenger = _contestant(faked, 1.0, "challenger", ran, 1, 4)
 
     def compile_finer(state, batch):
         faked.now += 5.0
-        return challenger
+        return Attempted(challenger.compiled, None)
 
     contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
                       Deferred(1.5, compile_finer, lambda: True))
@@ -417,10 +420,40 @@ def test_a_deferred_challengers_compile_is_the_fits_own_and_recorded_as_a_compil
     made = run.compiled.made
     compiled = contests.challenger_compiled(trainer, run, "signature", state, None)
     assert compiled is not None and compiled.seconds == 5.0, compiled
-    assert compiled.signature == run.signatures[("signature", 1)] and run.compiled.made == made + 1
+    assert compiled.signature == signature_digest(("signature", 1)) and run.challenged == 1, compiled
+    assert run.compiled.made == made and settled[0][2].by == "its challenger's compile", settled
     assert contests.challenger_compiled(trainer, run, "signature", state, None) is None
-    _run(contest, len(ORDER), state)
-    assert ran == ["plan"] * len(ALONE) + [("plan", "challenger")[each] for each in ORDER], ran
+
+
+@pytest.mark.parametrize("factor", [1, 2], ids=["its_own", "finer"])
+def test_a_fits_deferred_challenger_compiles_at_its_compile_boundary_recorded_and_timed_as_a_compile(
+        monkeypatch, factor):
+    """A fit holding a deferred challenger (`Deferral`) of a floor of nothing, which its plan's timed updates
+    are always slower than, decides it at the boundary after its plan's updates alone (`ALONE`), at its
+    compile boundary: the search there finds the run's own plan, which the contest lets go (`its_own`), or
+    the finer split, which it contests (`finer`). Either way the compile is one of the run's: a
+    `StepCompiled` under the challenger's signature beside the step's, counted in its compiles, its seconds
+    the interval's compiling (row 21452: a compile the contest let go was read as the step's time and
+    recorded as none)."""
+    admitted = FitSearch.admitted
+
+    def deferring(search, candidates, first, *, cold=False):
+        taken, probes = admitted(search, candidates, first, cold=cold)
+        search.at(taken.at)
+        return dataclasses.replace(taken, deferral=Deferral(taken.split * factor, search.current(), 0.0)), probes
+
+    monkeypatch.setattr(FitSearch, "admitted", deferring)
+    rows, tracker = 4 * jax.device_count(), RecordingTracker()
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker, checkpoints=None)
+    trainer.fit(dataset(functools.partial(Counting, rows), batch=rows), steps=len(ALONE) + len(ORDER),
+                log_every=1)
+    compiled = [value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]
+    assert len(compiled) == 2 and compiled[0].signature != compiled[1].signature, compiled
+    logged = [(step, scalars) for step, scalars in tracker.scalars if "train/compiles" in scalars]
+    assert logged[-1][1]["train/compiles"] == len(compiled), logged[-1]
+    assert any("train/compile_s" in scalars for step, scalars in logged if step > len(ALONE)), logged
+    if factor == 1:
+        assert trainer.plan["contest"]["settled"] == "its challenger's compile", trainer.plan["contest"]
 
 
 def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(faked):
@@ -465,8 +498,8 @@ def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
     with contests.branching():
         assert contests.admitted(trainer, run(None)) == Contests()
 
-    def inspected(every: int) -> Trainer:
-        return Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0),
+    def inspected(every: int, accumulation: int = 1) -> Trainer:
+        return Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
                        advanced=TrainerAdvanced(inspection=Inspection(every=every)))
 
     # Every update sampled, each timed as the one dispatch it is; every second one, the others alone timed,
@@ -474,6 +507,12 @@ def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
     assert contests.admitted(inspected(1), run(len(ORDER))) == Contests(challenged=True)
     assert contests.admitted(inspected(2), run(2 * len(ORDER) - 1)) == Contests()
     assert contests.admitted(inspected(2), run(2 * len(ORDER))) == Contests(challenged=True)
+    # Two batches an update: from the run's start, every second update sampled; from its second batch,
+    # past a short window, every update straddles a sampled window of the inspection's, none timed.
+    updates = 2 * 2 * len(ORDER)
+    assert contests.admitted(inspected(2, 2), run(updates)) == Contests(challenged=True)
+    past = SimpleNamespace(steps=1 + updates, current=1, checkpointed=False)
+    assert contests.admitted(inspected(2, 2), past) == Contests()
 
 
 def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(faked):
