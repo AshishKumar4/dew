@@ -58,10 +58,11 @@ def coded_rows(x: jax.Array, form: str, compute: Dtype) -> CodedRows:
     return _CODED(x, form, jnp.dtype(compute))
 
 
-def coded_from(form: str, compute: Dtype) -> Dtype:
-    """The dtype an expert layer's hidden rows are coded to `form` from: `compute`, as an FP8 release's Linear
-    takes them, or at least fp32, as vLLM forms Inkling 2's and codes them in one kernel (`ops/activation.py`
-    at 627372b04), rounded once."""
+def formed_in(form: str, compute: Dtype) -> Dtype:
+    """The dtype an expert layer's hidden rows are formed in before they round to `compute`, which they are
+    coded to `form` from: `compute`, as an FP8 release's layer takes them, or at least fp32, in which vLLM
+    forms Inkling 2's activation and its routing weight and rounds the two to bfloat16 once
+    (`models/inkling2/nvidia/ops/activation.py` `_situ` at 627372b04)."""
     return compute if form.startswith("fp8") else at_least_fp32(compute)
 
 

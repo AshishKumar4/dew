@@ -286,8 +286,9 @@ def _coded_values(rows, form: str):
 
 def _experts(form: str, x, weights, indices, gate, up, down):
     """vLLM's quantized experts: each token's row rounded once, its gate and up products in its dtype, the
-    gated activation rounded again, and the down rows summed in fp32. Inkling 2's take the routing weight
-    before that rounding, in fp32; an FP8 release's round their hidden rows' dtype and weigh their outputs."""
+    gated activation rounded again, and the down rows summed in fp32. Inkling 2's take the routing weight in
+    fp32, round to the rows' dtype and are coded from that (activation.py's `_situ`, line 79: `(((gate *
+    sigmoid) * up) * gamma).to(tl.bfloat16)`); an FP8 release's weigh their outputs."""
     wide = functools.partial(jnp.asarray, dtype=jnp.promote_types(x.dtype, jnp.float32))
 
     def product(rows, kernels):
@@ -300,9 +301,10 @@ def _experts(form: str, x, weights, indices, gate, up, down):
     gates, ups = product(rows, gate[chosen]), product(rows, up[chosen])
     hidden, landed = jax.nn.silu(wide(gates)) * wide(ups), jnp.ones_like(weight)
     if form.startswith('fp8'):
-        hidden, landed = hidden.astype(x.dtype), weight
+        landed = weight
     else:
         hidden = hidden * weight
+    hidden = hidden.astype(x.dtype)
     out = (wide(product(hidden, down[chosen])) * landed).reshape(*indices.shape, -1)
     return jnp.sum(out, axis=1).astype(x.dtype)
 
@@ -350,9 +352,9 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
 
 
 def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
-    """An activation times its routing weight is coded from fp32, in which vLLM forms it: just below the
-    midpoint of two codes it takes the lower, where a rounding to bf16 on the way lands on the midpoint and
-    takes the higher, 11% above."""
+    """An activation times its routing weight rounds to bfloat16 and is coded from that, as vLLM's `_situ`
+    does (activation.py, line 79): just below the midpoint of two codes in fp32, it lands on the midpoint and
+    takes the even one above, where a coding of the fp32 value takes the one below."""
     layer = ExpertMLP(num_experts=2, hidden_features=32, out_features=32, input_format='mxfp8',
                       dtype=jnp.bfloat16)
     bank = jnp.zeros((2, 32, 32), jnp.bfloat16)
@@ -362,7 +364,7 @@ def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
     weights = jnp.full((2, 1), 0.004633) / jax.nn.silu(1.0)
     out = jnp.asarray(layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}},
                                   x, weights, jnp.zeros((2, 1), jnp.int32)))
-    np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32))[:, 0], 1.125 * 2.0**-8)
+    np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32))[:, 0], 1.25 * 2.0**-8)
 
 
 @pytest.mark.mesh(devices=2)
