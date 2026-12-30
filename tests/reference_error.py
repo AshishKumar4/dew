@@ -175,7 +175,6 @@ from dew.parity import (
     _term_leaves,
     _verdict,
     conditioned,
-    judged_weighed,
     log_errors,
     modelled_heavy_masks,
     recorded_kinds,
@@ -1406,9 +1405,8 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
         scale = _read_again(scale, set(classing).intersection(own_units(offset) if drawing() else classing))
     weighing = functools.partial(_conditioning, draw=draw, seeds=classing, scale=scale)
     try:
-        weighed = functools.partial(measure, deferred, seeds=conditioning, terms=False, weighing=weighing,
-                                    offset=offset)
-        judged_weighed(undecided, label, weighed)
+        measure(deferred, seeds=conditioning, terms=False, weighing=weighing, offset=offset,
+                asked=functools.partial(still_undecided, undecided.findings, label))
     finally:
         released_scales()
 
@@ -1528,12 +1526,13 @@ def _written_pair(store, label: str, dew_fn, reference_fn, draw, arms):
 def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, orders, library_fn,
                  library_row, library_leaves, also, terms, examples: bool, weighing, offset: int = 0,
                  followed=None, defers_to: str | None = None,
-                 captured: dict[int, EvaluatedDraw] | None = None) -> None:
+                 captured: dict[int, EvaluatedDraw] | None = None, asked=list) -> None:
     """`assert_as_exact`'s judgment of one site under `label`, weighed where `weighing` is given (dew.parity's
     `Conditioning`: built of the site's compiled reference and truth where it draws, never in its judge), a
     map task recording its range's draws through the last look, its classes' digest beside them, its
     judge judging its map tasks' pooled draws (`_judged_pooled`), no arm or truth built. Its verdict
-    (`Verdict`) names the weighed check it `defers_to` where it stays undecided (`_measure`)."""
+    (`Verdict`) names the weighed check it `defers_to` where it stays undecided (`_measure`), which decides
+    the undecided findings `asked` of it (`staged_site`)."""
     given = reference_fn
     terms_fn, also = _site(dew_fn, reference_fn, label, seeds=seeds, truth_fn=truth_fn, library_fn=library_fn,
                            library_row=library_row, library_leaves=library_leaves, also=also, terms=terms)
@@ -1546,7 +1545,7 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     verdict = Verdict(seeds, labels, powers, library_fn is not None, defers_to, offset)
     library_also = len(also) if library_fn is not None and written and written[0][0] is None else None
     if judging():
-        _judged_pooled(label, verdict)
+        _judged_pooled(label, verdict, asked)
         return
     truth_program = _truth_program(truth_fn)
     terms_fn = _site_terms(terms_fn, terms, draw, truth_fn if truth_fn is not None else reference_fn,
@@ -1612,7 +1611,7 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     # A map task of the site's draws, or their judge (DRAWS, POOL).
     if _recorded(label, drawn_for, verdict, arms, staged_units(seeds), weighed, offset, first):
         return
-    _verdicts(drawn_for, verdict, narrow_leaves, lambda: _mode_of(arms))
+    _verdicts(drawn_for, verdict, narrow_leaves, lambda: _mode_of(arms), asked=asked)
 
 
 def _site_terms(terms_fn, terms, draw, truth, truth_program):
@@ -1830,7 +1829,7 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
     for run in range(first, first + runs):
         base = run * 2 * span
 
-        def judged(weighing, count, named, base=base):
+        def judged(weighing, count, named, base=base, asked=list):
             def drawn(start, stop):
                 return _drawn(dew_fn or reference_fn, reference_fn, draw, range(base + start, base + stop),
                               truth_fn, orders=orders,
@@ -1838,17 +1837,16 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
                                                                         base + span + stop),
                               library_fn=library_fn, library_leaves=library_leaves, conditioning=weighing,
                               repeats=start == 0)[0]
-            return _staged(drawn, count, named, two_stage=two_stage)
+            return _staged(drawn, count, named, two_stage=two_stage, asked=asked)
 
         over, unresolved, stage = judged(None, seeds, label)
         verdict = _verdict(over, unresolved)
         if conditioning is not None and verdict == "inconclusive":
             weighing = _conditioning(reference_fn, truth_fn, draw, _classing(conditioning, base))
-            undecided = unresolved
-            # Judged under the weighed check's own label, as a site's is (`_measure`): its findings' prefix.
-            over, unresolved, stage = judged(weighing, conditioning, conditioned(label))
-            # The weighed check decides the leaves the unweighted one left undecided, as a site's does.
-            unresolved = still_undecided(undecided, label, unresolved)
+            # Judged as a site's is (`_measure`): under the weighed check's own label, its findings' prefix,
+            # and asked to decide the leaves the unweighted check left undecided.
+            over, unresolved, stage = judged(weighing, conditioning, conditioned(label),
+                                             asked=functools.partial(still_undecided, unresolved, label))
             verdict = f"{_verdict(over, unresolved)}, conditioned"
         verdicts.append((verdict, stage, [str(finding) for finding in over + unresolved]))
     return verdicts
