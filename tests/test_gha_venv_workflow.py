@@ -2,7 +2,6 @@
 exact same-root editable refresh, relocated-workspace rebuild, and mixed hit/miss shard behavior."""
 
 import base64
-import datetime
 import glob
 import gzip
 import json
@@ -165,11 +164,6 @@ def test_an_environment_mounted_from_its_image_is_the_one_it_was_made_of(tmp_pat
     assert held() == {}
 
 
-def said_at(seconds: float) -> str:
-    """The time `seconds` from the epoch, as GitHub says it."""
-    return f"{datetime.datetime.fromtimestamp(seconds, datetime.UTC):%Y-%m-%dT%H:%M:%SZ}"
-
-
 def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_none(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     """Runners take a train's bundles by the steps of .github/actions/bundle, each its own and then the
@@ -197,9 +191,9 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
             "PATH": os.environ["PATH"],
             "INPUT_SHARDS_JSON": base64.b64encode(gzip.compress(json.dumps(window).encode())).decode()})
         assert (runner / "setup").exists() == (left > 0)
-    # `gh api --paginate URL ...`: every artifact, or those of the name asked for; no JAX release is built.
+    # `gh api --paginate URL ...`: every artifact, or those of the name asked for.
     (tmp_path / "gh").write_text(
-        f'#!/bin/sh\n[ ! -e "{silent}" ] || exit 1\ncase "$3" in\n--jq);;\n'
+        f'#!/bin/sh\n[ ! -e "{silent}" ] || exit 1\ncase "$3" in\n'
         f"""*"&name="*) awk -F'\\t' -v name="${{3##*&name=}}" '$3 == name' "{artifacts}";;\n"""
         f'*) cat "{artifacts}";;\nesac\n')
     (tmp_path / "gh").chmod(0o755)
@@ -223,7 +217,7 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
         claim = "" if broken else str(5000 - int(now))
         if claim:
             with artifacts.open("a") as made:
-                made.write(f"{said_at(now)}\t{claim}\ttaken-n-{number}\n")
+                made.write(f"{now:06}\t{claim}\ttaken-n-{number}\n")
         shard_task.main(["claim", "taken-n-", number, claim])
         told = capfd.readouterr()
         assert (told.out == "first=true\n") or f"taken-n-{number}" in told.err
@@ -262,64 +256,6 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
     silent.touch()
     taken = step(6, 0)
     assert taken is not None and len(ran[taken]) == 2
-
-
-@pytest.mark.parametrize(("release", "owner", "claimed", "seconds", "takes"), [
-    ("9", (100, 1), {1: 151}, {}, None),
-    ("", (100, 1), {1: 151}, {}, 3),
-    ("9", None, {1: 151}, {}, 3),
-    ("9", (100, 0), {1: 151}, {}, 3),
-    ("9", (100, 1), {5: 191}, {5: 650, 1: 100, 3: 100}, 1),
-    ("9", (100, 1), {1: 101}, {1: 650, 3: 100}, None),
-    ("9", (100, 1), {1: 101, 3: 199}, {1: 702, 3: 600, 5: 150}, 5),
-    ("9", (100, 1), {}, {1: 702, 3: 100}, 3),
-    ("9", (100, 2), {1: 151}, {}, 3),
-    ("9", (-1800, 1), {1: 151}, {}, 3),
-], ids=["waits", "none waits", "its owner ended", "its owner is starting, one of its own taken",
-        "its owner is late", "its owner's turn was at one another took",
-        "its owner is at its second, the first another's and too long as it picked",
-        "its owner may be at one that nobody else could end now", "its owner's claim on it failed",
-        "its owner's job ends first"])
-def test_a_runner_done_with_its_own_leaves_another_its_bundle_and_a_waiting_release_the_machine(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], release: str,
-        owner: tuple[float, int] | None, claimed: dict[int, float], seconds: dict[int, float],
-        takes: int | None) -> None:
-    """While a job of a JAX release waits for a runner, one that has run its own bundles takes no other's that
-    the runner it was cut for is certain to take and to end in time, by the turns that one has begun: whoever
-    claimed its bundles, it may still be starting, or at the longest of them; it takes one that nobody would,
-    and any where no release waits. Runner 1's are 1 and 3, of 100 s each where not said; it is 200 s, and the
-    train's time ends at 900."""
-    shard_task = load("shard_task", "tools/armada")
-    bundles = {0: 100, **(seconds or {1: 100, 3: 100})}
-    given = {"ends": 900, "runners": 2,
-             "shards": [{"id": number, "seconds": took, "tasks": []} for number, took in bundles.items()]}
-    working = {0: (100, 2), **({1: owner} if owner else {})}
-    laid(tmp_path / "said", {
-        "artifacts": "".join(f"{said_at(at)}\t{number}\ttaken-n-{number}\n"
-                             for number, at in {0: 121, **claimed}.items()),
-        "releases": "7\n", "waiting": release and f"{release}\n",
-        "runners": "".join(f"shards-run ({number})\t{said_at(began)}\t10\t{begun}\n"
-                           for number, (began, begun) in working.items())})
-    laid(tmp_path, {"gh": f"""#!/bin/sh
-cd "{tmp_path / 'said'}"
-case "$*" in
-*/jax/actions/workflows/build-plugin.yml/runs*) cat releases ;;
-*/jax/actions/runs/7/jobs*) cat waiting ;;
-*/o/dew/actions/runs/1/jobs*) cat runners ;;
-*/o/dew/actions/runs/1/artifacts*) cat artifacts ;;
-*) exit 1 ;;
-esac
-"""})
-    (tmp_path / "gh").chmod(0o755)
-    payload = base64.b64encode(gzip.compress(json.dumps(given).encode())).decode()
-    for name, value in (("PATH", f"{tmp_path}:{os.environ['PATH']}"), ("GITHUB_REPOSITORY", "o/dew"),
-                        ("RUNNER_TEMP", str(tmp_path)), ("GITHUB_RUN_ID", "1"), ("GITHUB_JOB", "shards-run"),
-                        ("INPUT_SHARDS_JSON", payload), ("JOB_MINUTES", "35")):
-        monkeypatch.setenv(name, value)
-    monkeypatch.setattr(shard_task.time, "time", lambda: 200.0)
-    laid(tmp_path, {"asked.json": "[0]"})
-    shard_task.main(["pick", "0", "taken-n-"])
-    assert capfd.readouterr().out == f"bundle={'' if takes is None else takes}\n"
 
 
 def acted(steps: list[dict], given: dict[str, str], temp: Path, env: dict[str, str]) -> dict[str, dict]:
