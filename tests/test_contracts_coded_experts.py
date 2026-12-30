@@ -800,7 +800,7 @@ def test_a_split_fp8_linear_launches_on_shares_of_whole_blocks(axes, depth, laun
             jax.make_jaxpr(product)(x, bank)
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
     assert taken and {route.kernel for route in taken} == {'rime' if launched else 'xla'}, taken
-    assert launched or taken[0].refusal is not None and taken[0].refusal.code == 'placement', taken
+    assert launched or (taken[0].refusal is not None and taken[0].refusal.code == 'placement'), taken
 
 
 @pytest.mark.mesh(devices=2)
