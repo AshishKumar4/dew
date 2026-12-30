@@ -799,7 +799,8 @@ def _named_ids(segment_ids, key_value_seq_lengths, key_value_seq_starts, block_g
     queries' alone."""
     documents = tuple(segment_ids) if isinstance(segment_ids, CrossDocuments) else (None, segment_ids)
     pair = places if isinstance(places, tuple) else (None, places)
-    named = [(x, ("rows",)) for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
+    named: list[tuple[jax.Array, tuple[str | None, ...]]] = [
+        (x, ("rows",)) for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
     named.extend((x, ("rows", side, *(None,) * (jnp.ndim(x) - 2)))
                  for x, side in ((documents[0], "queries"), (documents[1], None), (block_groups, None),
                                  (image_groups, None), (key_valid, None), (query_slots, "queries"),
