@@ -115,8 +115,9 @@ def planning_target() -> str | None:
 
 
 @contextlib.contextmanager
-def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
-    """Collect plans for one target, keeping the target fact local to this probe."""
+def plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
+    """Collect the plans of the launches traced in the block for one target, keeping the target fact local
+    to it: what a probe quotes (`quoted`)."""
     planning = _Planning(target_sm)
     with _facts.answering(planning_target), scoped(_PLANNING, planning):
         yield planning.verdicts
@@ -126,15 +127,21 @@ def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
 def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
     """Report each composite's admission after tracing the block under the target's planner."""
     verdicts = []
-    with _plans(target_sm) as calls:
+    with plans(target_sm) as calls:
         yield verdicts
     verdicts.extend((name, plan.reason) for name, plan in calls)
 
 
 def _probe(target_sm: str, launch: Callable, *operands) -> Quote:
-    with _plans(target_sm) as calls:
+    with plans(target_sm) as calls:
         # A fresh wrapper keeps the probe separate from the caller's JIT trace.
         jax.eval_shape(lambda *ops: launch(*ops), *operands)
+    return quoted(calls)
+
+
+def quoted(calls: list[tuple[str, Quote]]) -> Quote:
+    """The verdict and duration of the launches a trace planned (`plans`): none traced, the reasons any
+    refused, no price where any states none, else their seconds summed."""
     if not calls:
         return Quote("no composite", None)
     refused = [f"{name}: {plan.reason}" for name, plan in calls if plan.reason is not None]
@@ -202,23 +209,35 @@ def quote(sm: str, asked, launch: Callable, *operands) -> Quote:
     each answers as it did (`_facts.still`), and those facts read again where it is (`_facts.replay`). The
     probe's routes are its own (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller
     runs. The one cache of the planner's verdicts."""
+    return held_verdict(sm, asked, operands, lambda unplaced: _probe(sm, launch, *unplaced))
+
+
+def held_verdict[Found](sm: str, asked, operands: tuple, compute: Callable[[tuple], Found]) -> Found:
+    """`compute(operands)` (each abstract operand unplaced, `_unplaced`) for every call alike in a process, by
+    its key (`verdict_key`: `sm`, the context a trace reads, `asked` and the operands' types), held beside the
+    facts it read (`_facts.recording`), so it is computed again only where each answers as it did
+    (`_facts.still`), and those facts read again where it is (`_facts.replay`); its trace's routes its own
+    (`generation.routes(alone=True)`): decisions no caller runs. The one cache of what a trace of a call's
+    launches states: a quote of them (`quote`), or of them and the work around them (`dew.nn.kernels.
+    launches.mixed_seconds`)."""
     from dew.nn.kernels import generation
 
     operands = jax.tree.map(_unplaced, operands)
     place, held = verdict_key(sm, (asked, operands))
-    for quoted, reads, _ in _VERDICTS.get(place, ()):
+    for found, reads, _ in _VERDICTS.get(place, ()):
         if _facts.still(reads):
             _facts.replay(reads)
-            return quoted
+            return found
     with _facts.recording() as reads, generation.routes(alone=True):
-        quoted = _probe(sm, launch, *operands)
-    _VERDICTS.setdefault(place, []).append((quoted, _facts.copied(reads), held))
-    return quoted
+        found = compute(operands)
+    _VERDICTS.setdefault(place, []).append((found, _facts.copied(reads), held))
+    return found
 
 
-_VERDICTS: dict[Hashable, list[tuple[Quote, _facts.Facts, tuple]]] = {}
-"""Rime's planner's verdicts by their key (`verdict`), each beside the facts its trace read and the objects
-its key names by identity, which the entry holds so that no other takes their ids."""
+_VERDICTS: dict[Hashable, list[tuple[object, _facts.Facts, tuple]]] = {}
+"""What traces of calls' launches state by their key (`held_verdict`): a quote or a mixed price, each beside
+the facts its trace read and the objects its key names by identity, which the entry holds so that no other
+takes their ids."""
 
 
 def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
