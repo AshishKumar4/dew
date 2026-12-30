@@ -85,17 +85,19 @@ class _Planning:
     """An open planner (`planned`): the target it plans for and the planner's answer on each composite traced
     within it, its prices among them, replayed with the span that asked for them; `apart` where a marked span
     traces within it (`_planning_apart`), whose trace is taken again outside any planner, so each composite in
-    it is its decomposition's value, not a probe's placeholder."""
+    it is its decomposition's value, not a probe's placeholder; `launched` where a price traces within it
+    (`launch_prices`), each composite its launch, its verdict stated on its results."""
 
     target_sm: str
     verdicts: list[tuple[str, Quote]] = dataclasses.field(default_factory=list)
     apart: bool = False
+    launched: bool = False
 
 
 def _planning_apart(planning: _Planning) -> _Planning:
     """A fresh planner for the same target: what a trace collecting apart within one holds (`_PLANNING`), a
     marked span's, which `Recorded.replay` takes again as the program's own."""
-    return _Planning(planning.target_sm, apart=True)
+    return _Planning(planning.target_sm, apart=True, launched=planning.launched)
 
 
 _PLANNING: contextvars.ContextVar[_Planning | None] = _cache.collecting(
@@ -114,9 +116,45 @@ def planning_target() -> str | None:
     return None if planning is None else planning.target_sm
 
 
+@_facts.traced_fact
+def planning_launches() -> bool:
+    """Whether the open planner traces each composite as its launch (`launch_prices`), not as a probe's
+    placeholder: a fact a composite reads as it asks the planner of itself (`_emitted`), so a span held from
+    one's trace is taken for the other's only once traced again there."""
+    planning = _PLANNING.get()
+    return planning is not None and planning.launched
+
+
+@contextlib.contextmanager
+def launch_prices(target_sm: str) -> Iterator[None]:
+    """Within the block, each Rime launch traced for one target as itself, its composite reading and making
+    the program's own values, its planner's verdict on it stated on its results (`PRICED`) where a probe's
+    placeholder (`_plans`) would stand: a price of the launches the program keeps live reads their verdicts
+    off them (`stated_quote`), a launch the planner declines traced all the same, its verdict why."""
+    planning = _Planning(target_sm, launched=True)
+    with _facts.answering(planning_target, planning_launches), scoped(_PLANNING, planning):
+        yield
+
+
+PRICED = "dew_rime_quote"
+"""The frontend attribute a launch traced for a price (`launch_prices`) states its planner's verdict by: its
+name, why the planner declines it (null where it takes it) and its seconds (null where it states none),
+JSON."""
+
+
+def stated_quote(tag: Mapping[str, str]) -> tuple[str, Quote] | None:
+    """The launch and the planner's verdict on it a value's tag states (`PRICED`), None where it states
+    none."""
+    if PRICED not in tag:
+        return None
+    name, reason, seconds = json.loads(tag[PRICED])
+    return name, Quote(reason, seconds)
+
+
 @contextlib.contextmanager
 def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
-    """Collect plans for one target, keeping the target fact local to this probe."""
+    """Collect the plans of the launches traced in the block for one target, keeping the target fact local
+    to it: what a probe quotes (`quoted`), each launch a placeholder of its results' types."""
     planning = _Planning(target_sm)
     with _facts.answering(planning_target), scoped(_PLANNING, planning):
         yield planning.verdicts
@@ -135,6 +173,13 @@ def _probe(target_sm: str, launch: Callable, *operands) -> Quote:
     with _plans(target_sm) as calls:
         # A fresh wrapper keeps the probe separate from the caller's JIT trace.
         jax.eval_shape(lambda *ops: launch(*ops), *operands)
+    return quoted(calls)
+
+
+def quoted(calls: list[tuple[str, Quote]]) -> Quote:
+    """The verdict and duration of the launches a trace planned (`_plans`) or a price's program keeps live
+    (`stated_quote`): none traced, the reasons any refused, no price where any states none, else their
+    seconds summed."""
     if not calls:
         return Quote("no composite", None)
     refused = [f"{name}: {plan.reason}" for name, plan in calls if plan.reason is not None]
@@ -202,23 +247,35 @@ def quote(sm: str, asked, launch: Callable, *operands) -> Quote:
     each answers as it did (`_facts.still`), and those facts read again where it is (`_facts.replay`). The
     probe's routes are its own (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller
     runs. The one cache of the planner's verdicts."""
+    return held_verdict(sm, asked, operands, lambda unplaced: _probe(sm, launch, *unplaced))
+
+
+def held_verdict[Found](sm: str, asked, operands: tuple, compute: Callable[[tuple], Found]) -> Found:
+    """`compute(operands)` (each abstract operand unplaced, `_unplaced`) for every call alike in a process, by
+    its key (`verdict_key`: `sm`, the context a trace reads, `asked` and the operands' types), held beside the
+    facts it read (`_facts.recording`), so it is computed again only where each answers as it did
+    (`_facts.still`), and those facts read again where it is (`_facts.replay`); its trace's routes its own
+    (`generation.routes(alone=True)`): decisions no caller runs. The one cache of what a trace of a call's
+    launches states: a quote of them (`quote`), or of them and the work around them (`dew.nn.kernels.
+    launches.mixed_seconds`)."""
     from dew.nn.kernels import generation
 
     operands = jax.tree.map(_unplaced, operands)
     place, held = verdict_key(sm, (asked, operands))
-    for quoted, reads, _ in _VERDICTS.get(place, ()):
+    for found, reads, _ in _VERDICTS.get(place, ()):
         if _facts.still(reads):
             _facts.replay(reads)
-            return quoted
+            return found
     with _facts.recording() as reads, generation.routes(alone=True):
-        quoted = _probe(sm, launch, *operands)
-    _VERDICTS.setdefault(place, []).append((quoted, _facts.copied(reads), held))
-    return quoted
+        found = compute(operands)
+    _VERDICTS.setdefault(place, []).append((found, _facts.copied(reads), held))
+    return found
 
 
-_VERDICTS: dict[Hashable, list[tuple[Quote, _facts.Facts, tuple]]] = {}
-"""Rime's planner's verdicts by their key (`verdict`), each beside the facts its trace read and the objects
-its key names by identity, which the entry holds so that no other takes their ids."""
+_VERDICTS: dict[Hashable, list[tuple[Any, _facts.Facts, tuple]]] = {}
+"""What traces of calls' launches state by their key (`held_verdict`): a quote or a mixed price, each beside
+the facts its trace read and the objects its key names by identity, which the entry holds so that no other
+takes their ids."""
 
 
 def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
@@ -400,10 +457,8 @@ def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule,
 def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
                 attrs: Mapping[str, AttrInput], *, inlined: Callable[..., T] | None = None) -> T:
     """`_emit_working`'s composite, or `_emit_inlined`'s."""
-    from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
-    from dew.nn.kernels.outputs import OUTPUT_DIMS
 
     clean = {k: v for k, raw in _formed(name, attrs).items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
@@ -412,42 +467,38 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         if planning is not None:
             planning.verdicts.append((name, Quote(None, 0.0)))
         return decomposition(*args, **clean)
-    if planning is not None:
-        # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
+    # A price's launch within Rime's meaning (`meaning`) is its decomposition's work, as the program's is.
+    if planning is not None and not (planning.launched and _MEANING.get()):
+        # Its target and its planner's kind read as the facts a span held with these verdicts keys on.
         planning_target()
+        planning_launches()
         jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
         plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
-        planning.verdicts.append((name, Quote(_verdict(plan), plan["seconds"])))
-        if planning.apart:
+        verdict = Quote(_verdict(plan), plan["seconds"])
+        planning.verdicts.append((name, verdict))
+        if planning.apart and not planning.launched:
             return decomposition(*args, **clean)
-        # Its results as the planner's probe reads them, their types alone: the decomposition traced once
-        # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
-        # Each varying over its operands' manual axes, as the decomposition's own output does (no composite
-        # holds a collective): a carry, branch or pullback in a manual region reads its type.
-        from dew.nn.sharding import varying_like
+        if not planning.launched:
+            # Its results as the planner's probe reads them, their types alone: the decomposition traced
+            # once for every call alike (`_results_of`, as the plan's), never again for each launch a probe
+            # traces. Each varying over its operands' manual axes, as the decomposition's own output does (no
+            # composite holds a collective): a carry, branch or pullback in a manual region reads its type.
+            from dew.nn.sharding import varying_like
 
-        tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
-    if _MEANING.get():
+            tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
+            return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
+        # A price's (`launch_prices`): the launch itself, its verdict stated on its results.
+        sm: str | None = planning.target_sm
+        stated: dict[str, str] = {PRICED: json.dumps([name, verdict.reason, verdict.seconds])}
+    elif _MEANING.get():
         return decomposition(*args, **clean)
+    else:
+        sm, stated = _launch_stated(name, decomposition, work, clean, args)
 
     # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
     def meaning(*operands: jax.Array) -> T:
         return decomposition(*operands, **clean)
 
-    # A program traced for a CUDA target must be admitted by Rime's lowering: silently emitting a declined
-    # composite lets XLA inline its plain-JAX decomposition unnoticed. Raise `CompositeDeclined` outside
-    # probe contexts (`planned`) instead; any non-CUDA trace runs the decomposition XLA inlines.
-    sm = target_sm()
-    if sm is None:
-        stated: dict[str, str] = {}
-    else:
-        plan = composite_plan(sm, name, decomposition, clean, args)
-        if not plan["admitted"]:
-            raise CompositeDeclined(name, sm, plan["reason"] or "declined")
-        dims = _launch_dims(plan)
-        stated = {**({} if dims is None else {OUTPUT_DIMS: dims}),
-                  **_stated_work(work, decomposition, clean, args)}
     composite = lax.composite(decomposition if sm is None or inlined is None else inlined, name=name,
                               version=COMPOSITE_VERSION)
 
@@ -471,6 +522,27 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     declared = contracted("test_silu_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
     return declared(*args)
+
+
+def _launch_stated(name: str, decomposition: Callable, work: WorkRule, attrs: Mapping[str, AttrInput],
+                   args: tuple[jax.Array, ...]) -> tuple[str | None, dict[str, str]]:
+    """The CUDA target a program's launch of `name` is traced for, None off one, and what the launch states
+    on its results there: its outputs' dimensions and its work (`_stated_work`). A program traced for a
+    CUDA target must be admitted by Rime's lowering: silently emitting a declined composite lets XLA inline
+    its plain-JAX decomposition unnoticed, so its decline raises (`CompositeDeclined`) outside a planner's
+    trace (`planned`, `launch_prices`); any non-CUDA trace runs the decomposition XLA inlines."""
+    from dew._rime.rows_dispatch import target_sm
+    from dew.nn.kernels.outputs import OUTPUT_DIMS
+
+    sm = target_sm()
+    if sm is None:
+        return None, {}
+    plan = composite_plan(sm, name, decomposition, attrs, args)
+    if not plan["admitted"]:
+        raise CompositeDeclined(name, sm, plan["reason"] or "declined")
+    dims = _launch_dims(plan)
+    stated = {} if dims is None else {OUTPUT_DIMS: dims}
+    return sm, {**stated, **_stated_work(work, decomposition, attrs, args)}
 
 
 def _stated_work(work: WorkRule, decomposition: Callable, attrs: Mapping[str, AttrInput],

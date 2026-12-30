@@ -1403,32 +1403,96 @@ def _is_knot_width_dot(inst, by_id: dict, knots: int, width: int) -> bool:
     return knots in dims and width in dims
 
 
-def _innermost_while_bodies(walked) -> list[list]:
-    """Instructions inside each innermost `while` body (expanding non-`while` calls such as fusions), or the
-    entry computation when no `while` loop exists."""
-    comps = {comp.id: comp for comp in walked.computations}
+def _walk_jaxpr_eqns(jaxpr):
+    """Yield `(jaxpr, eqn)` pairs recursively across nested sub-jaxprs (scan, pjit, custom_vjp, etc.)."""
+    for eqn in jaxpr.eqns:
+        yield jaxpr, eqn
+        for val in eqn.params.values():
+            if hasattr(val, "jaxpr") and hasattr(val.jaxpr, "eqns"):
+                yield from _walk_jaxpr_eqns(val.jaxpr)
+            elif hasattr(val, "eqns"):
+                yield from _walk_jaxpr_eqns(val)
 
-    def expand(comp_id: int) -> list:
-        found, seen = [], {comp_id}
-        stack = [comp_id]
+
+def _check_adapted_shift_pullback_ir(loss_fn, specs, *, width: int, knots: int, grouped: bool) -> None:
+    """Row 21302: grade `_shift_tile_pullback`'s query and knot-weight cotangent contractions by producer
+    and operand roles in the typed Jaxpr IR rather than heuristic HLO counts."""
+    closed = jax.make_jaxpr(
+        jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 5, 6, 7, 8)))(*specs)
+    tile_bodies = []
+    for _, eqn in _walk_jaxpr_eqns(closed.jaxpr):
+        if eqn.primitive.name != "scan":
+            continue
+        body = eqn.params["jaxpr"].jaxpr
+        carry_n = len(eqn.params["ft_in"].update(eqn.invars).unpack()[1])
+        carry_shapes = [tuple(var.aval.shape) for var in body.outvars[:carry_n]]
+        if (grouped and (width,) in carry_shapes) or (not grouped and (knots, width) in carry_shapes):
+            tile_bodies.append(body)
+    assert tile_bodies, ("missing reverse tile scan body in typed IR", grouped)
+    body = tile_bodies[-1]
+    producers = {var: eqn for eqn in body.eqns for var in eqn.outvars}
+
+    def upstream_matching(roots, predicate):
+        from jax._src import core as jax_core
+
+        matched, seen, stack = set(), set(), list(roots)
         while stack:
-            for inst in comps[stack.pop()].instructions:
-                found.append(inst)
-                if inst.opcode != "while":
-                    for cid in inst.called_computation_ids:
-                        if cid in comps and cid not in seen:
-                            seen.add(cid)
-                            stack.append(cid)
-        return found
+            var = stack.pop()
+            if not isinstance(var, jax_core.Var) or var in seen or var not in producers:
+                continue
+            seen.add(var)
+            eqn = producers[var]
+            if predicate(eqn):
+                matched.add(id(eqn))
+            else:
+                stack.extend(eqn.invars)
+        return matched
 
-    bodies = []
-    for comp in walked.computations:
-        for inst in comp.instructions:
-            if inst.opcode == "while" and inst.called_computation_ids:
-                body = expand(inst.called_computation_ids[0])
-                if not any(sub.opcode == "while" for sub in body):
-                    bodies.append(body)
-    return bodies or [expand(walked.entry_computation_id)]
+    if grouped:
+        q_roots = [var for var in body.outvars if tuple(var.aval.shape) == (width,)]
+        assert q_roots, "missing grouped query carry in reverse tile scan body"
+        q_reduces = upstream_matching(
+            q_roots,
+            lambda eqn: (eqn.primitive.name == "reduce_sum" and tuple(eqn.params.get("axes", ())) == (0,)
+                         and len(eqn.invars[0].aval.shape) == 2 and eqn.invars[0].aval.shape[1] == width))
+        assert len(q_reduces) == 1, ("expected 1 collapsed q_acc column reduction in grouped pullback",
+                                     len(q_reduces))
+        knot_dots = [eqn for eqn in body.eqns if eqn.primitive.name == "dot_general"
+                     and (knots, width) in {tuple(v.aval.shape) for v in (*eqn.invars, *eqn.outvars)}]
+        assert not knot_dots, knot_dots
+    else:
+        q_roots = [var for var in body.outvars if tuple(var.aval.shape) == (knots, width)]
+        assert q_roots, "missing per-token query carry in reverse tile scan body"
+        q_grad_dots = upstream_matching(
+            q_roots,
+            lambda eqn: (eqn.primitive.name == "dot_general"
+                         and tuple(eqn.outvars[0].aval.shape) == (knots, width)
+                         and len(eqn.invars) == 2
+                         and any(len(v.aval.shape) == 2 and knots in v.aval.shape for v in eqn.invars)
+                         and any(len(v.aval.shape) == 2 and width in v.aval.shape for v in eqn.invars)))
+        assert len(q_grad_dots) == 1, ("expected 1 collapsed query-gradient dot feeding queries carry",
+                                       len(q_grad_dots))
+        w_roots = [var for var in body.outvars
+                   if len(var.aval.shape) == 2 and var.aval.shape[1] == knots]
+        assert w_roots, "missing per-token w_part output in reverse tile scan body"
+        # Distinguish `q_acc @ queries_w.T` from per-source `bias_w` dots by operand role: `queries_w`
+        # enters `body` directly as `[knots, width]`, whereas `bias_w` slices `[knots, sources, width]`.
+        q_operand_vars = {var for var in (*body.constvars, *body.invars)
+                          if tuple(var.aval.shape) == (knots, width)}
+        for eqn in body.eqns:
+            if (eqn.primitive.name in ("transpose", "convert_element_type", "copy")
+                    and any(v in q_operand_vars for v in eqn.invars)):
+                q_operand_vars.update(eqn.outvars)
+        w_grad_dots = upstream_matching(
+            w_roots,
+            lambda eqn: (eqn.primitive.name == "dot_general"
+                         and len(eqn.outvars[0].aval.shape) == 2 and eqn.outvars[0].aval.shape[1] == knots
+                         and len(eqn.invars) == 2
+                         and any(v in q_operand_vars for v in eqn.invars)
+                         and any(tuple(v.aval.shape) == (eqn.outvars[0].aval.shape[0], width)
+                                 for v in eqn.invars)))
+        assert len(w_grad_dots) == 1, ("expected 1 collapsed knot-weight dot against queries_w",
+                                       len(w_grad_dots))
 
 
 def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
@@ -1437,11 +1501,10 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
     batch-row grouped, and `B=2` per-token weights): forward takes the native `rime_gemm_` shift-epilogue
     binary (checked directly on the forward executable and `generation.routes()`, not an unrelated reverse
     binary), every adapter contraction lowers as a 2D GEMM (checking both dot outputs and operands), no
-    non-contiguous `(0, 2)` `[T, knots, rank]` reduction is emitted, grouped pullbacks collapse `N`
-    per-source `q_part` column reductions into 1 (`<= sources + 1` `[tile, D] -> [D]` column reductions per
-    innermost loop body), per-token pullbacks collapse `1 + 2N` query/weight GEMMs into 2 (`<= 2 * sources
-    + 2` `(knots, width)` GEMMs per innermost loop body), zero registers spill, and every loop has a concrete
-    trip count `<= 4`."""
+    non-contiguous `(0, 2)` `[T, knots, rank]` reduction is emitted, typed reverse tile IR verifies exactly
+    one collapsed `q_acc` column reduction (grouped) and exactly one `[knots, tile] @ [tile, width]` query
+    dot plus one `[tile, width] @ [width, knots]` knot-weight dot (per-token), zero registers spill, and
+    every loop has a concrete trip count `<= 4`."""
     from dew.nn import attention_residuals
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import declined_launches, hlo_module
@@ -1508,16 +1571,4 @@ def test_adapted_shift_sm103_contracts_2d_without_trk_reductions():
         loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
                  for op in ops if op.opcode == "while"]
         assert all(trips is not None and trips.steps <= 4 for _, trips in loops), loops
-        bodies = _innermost_while_bodies(walked)
-        if at_shape[1] == 1:
-            col_counts = [
-                sum(1 for inst in body
-                    if inst.opcode == "reduce" and tuple(inst.dimensions) == (0,)
-                    and tuple(inst.shape.dimensions) == (width,))
-                for body in bodies
-            ]
-            assert 1 <= max(col_counts) <= sources + 1, (b, s, col_counts)
-        else:
-            knot_counts = [sum(1 for inst in body if _is_knot_width_dot(inst, by_id, knots, width))
-                           for body in bodies]
-            assert sources <= max(knot_counts) <= 2 * sources + 2, (b, s, knot_counts)
+        _check_adapted_shift_pullback_ir(loss, specs, width=width, knots=knots, grouped=(at_shape[1] == 1))
