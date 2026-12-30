@@ -326,8 +326,11 @@ class Stop(NamedTuple):
 
 def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], Stop]:
     """The check-1 sites of `sites` (each its file and test) by the look their judge's last run on a class the
-    tasks run on (`pinned_classes`) passed at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
-    classes', which the plan's first wave then draws to (`costs.waves_of`, `site_entries`): read with the
+    tasks run on (`pinned_classes`) passed at (`STOPPED`), and each cell's (`CELL_STOPS`), the later look of
+    the two classes whose judge ran last (its record's `at`), which the plan's first wave then draws to
+    (`costs.waves_of`, `site_entries`): the latest of every class's kept one's 2,560 of the morning for each
+    of the day's trains, whose judges all passed at 512 on another (over 2,687 judgements of 2026-12-30,
+    168,000 units past the stop and 49 looks short of it, by the two 105,000 and 74). Read with the
     plan's read token from each class's last-run record (`record_key`, whatever inputs it ran on and whatever
     its key), apart from reuse, which it never grants. A red judge's stop says nothing of where its site
     passes once mended (2026-12-30: three sites red at their last look were drawn whole in each train after,
@@ -344,7 +347,8 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
 
     def stop(site: tuple[str, str]) -> tuple[int, dict[str, int]]:
         found = [ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) for each in held]
-        rows = [record["row"] for record in found if record is not None and record["row"]["exitCode"] == 0]
+        green = [record for record in found if record is not None and record["row"]["exitCode"] == 0]
+        rows = [record["row"] for record in sorted(green, key=lambda record: record.get("at", 0.0))[-2:]]
         cells: dict[str, int] = {}
         for row in rows:
             for cell, look in (row.get(ci.CELL_STOPS) or {}).items():
