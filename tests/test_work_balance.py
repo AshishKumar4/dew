@@ -1024,11 +1024,11 @@ class Unpickled(pygrain.MapTransform):
 
 
 def test_a_packed_source_whose_earlier_fields_were_removed_resumes_on_the_field_left():
-    """A source packing three token fields (`PackedSource`), `text`, `ids` and `labels`, the first's column and
-    layout and the second's column removed, `labels` alone reaching its balanced batch: a position its read
-    saves names no rule of the fields, its reading the one a position naming none reads, and a read restored
-    to it reads on alike (row 21470's review: a packed source's resume read the columns an earlier Dew took a
-    pack to make, and the second field's segment ids, which no window held)."""
+    """A source packing three token fields (`PackedSource`), `text`, `ids` and `labels`, the first's
+    column and layout and the second's column removed, `labels` alone reaching its balanced batch: a
+    position its read saves names no rule of the fields, its reading the one a position naming none reads,
+    and a read restored to it reads on alike (row 21470's review: a packed source's resume read the columns
+    an earlier Dew took a pack to make, and the second field's segment ids, which no window held)."""
     from saved_share_reads import whole
 
     from dew.data.packing import PackedSource
