@@ -478,7 +478,9 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
         return b300_model.apply(values, ids, coordinates=coordinates(valid=val, right_padded=True),
                                 mutable=[EXIT_PASSES])
 
-    with compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+    # Rime's attention named, whose launches this witness holds spill-free (a B300's default is cuDNN's).
+    with (compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.chosen(attention="rime")):
         raw_specs = unboxed(jax.eval_shape(init_call, jax.eval_shape(jax.random.key, 0), ids_spec, val_spec))
         var_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=replicated),
                                  raw_specs)
