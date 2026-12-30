@@ -373,35 +373,32 @@ def gradient_cell_splits(
     names = ('rows', 'columns')
     if cell_only and any(len(product[name]) > 1 for name in names):
         return None
-    product_entries = tuple(
-        placed_once((next(iter(product[name]), None),), dim_reserved.get(name, ()))[0]
-        if dim_reserved is not None else next(iter(product[name]), None)
-        for name in names
-    )
-    base_splits: dict[str, MeshAxes] = dict(zip(
-        names,
-        placed_once(product_entries, reserved),
-        strict=True,
-    ))
     mesh = mesh or next((s.mesh for op in operands
                          if op is not None and (s := explicit_spec(op)) is not None), None)
-    # Keep a product operand's base split pinned only when it satisfies the hook's cell unit; when its
-    # full split divides a cell (e.g. 384 cols on 2x4 = 48 < unit 32), release it into subset scoring
-    # alongside side claims so both mapped and portable paths pick the same legal subset (e.g. 4x96).
-    splits: dict[str, MeshAxes] = {}
+    # Apply hook feasibility to each operand's own product claim before cross-dimension `placed_once`, so an
+    # axis rejected by a hook on rows (e.g. a 48-wide shard cutting a 32-wide block-local prologue) is never
+    # stripped from columns; any non-pinned original claim remains eligible for legal-subset scoring.
+    raw_product = {
+        name: placed_once((next(iter(product[name]), None),),
+                          reserved if dim_reserved is None else (*reserved, *dim_reserved.get(name, ())))[0]
+        for name in names
+    }
+    feasible: dict[str, MeshAxes] = {}
+    for name, op_idx in (('rows', 0), ('columns', 1)):
+        entry = raw_product[name]
+        unit = 1 if cell_units is None else cell_units.get(name, 1)
+        prod = 1 if mesh is None else math.prod(mesh.shape[a] for a in mesh_axes(entry))
+        feasible[name] = (entry if entry is not None and unit > 0
+                          and operands[op_idx].shape[1] % (prod * unit) == 0 else None)
+    splits: dict[str, MeshAxes] = dict(zip(
+        names, placed_once((feasible['rows'], feasible['columns']), reserved), strict=True))
     claims: dict[str, dict[MeshAxes, int]] = {name: dict(sided_bytes[name]) for name in names}
     for name, op_idx in (('rows', 0), ('columns', 1)):
-        entry = base_splits[name]
+        entry = raw_product[name]
         unit = 1 if cell_units is None else cell_units.get(name, 1)
-        axes = mesh_axes(entry)
-        prod = 1 if mesh is None else math.prod(mesh.shape[a] for a in axes)
-        if unit > 0 and operands[op_idx].shape[1] % (prod * unit) == 0:
-            splits[name] = entry
-        else:
-            splits[name] = None
-            if unit > 0 and entry is not None:
-                op = operands[op_idx]
-                claims[name][entry] = claims[name].get(entry, 0) + op.size * op.dtype.itemsize
+        if unit > 0 and entry is not None and splits[name] != entry:
+            op = operands[op_idx]
+            claims[name][entry] = claims[name].get(entry, 0) + op.size * op.dtype.itemsize
     used = set(reserved) | {axis for entry in splits.values() for axis in mesh_axes(entry)}
     for name, op_idx in (('rows', 0), ('columns', 1)):
         forbid = used if dim_reserved is None else used | set(dim_reserved.get(name, ()))

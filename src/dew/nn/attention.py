@@ -61,6 +61,7 @@ from .attention_masks import (
     with_key_starts,
 )
 from .attention_parallel import (
+    Placing,
     check_rows,
     four_dimensional,
     launched,
@@ -72,6 +73,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_axes,
     visibility_refused,
+    whole_sequence_operands,
 )
 from .attention_tpu import compact_mask, splash_grid, splash_inputs, tpu_attention, tpu_visibility
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
@@ -201,6 +203,11 @@ class SeparableBias(NamedTuple):
         """The bias written out, `[B or 1, H or 1, Q, K]`."""
         return self.rows[..., :, None] + self.columns[..., None, :]
 
+    def placed(self, queries: Placing, keys: Placing) -> "SeparableBias":
+        """Its query terms' positions placed by `queries` and its key terms' by `keys` (`PlacedBias`), of its
+        own kind."""
+        return self._replace(rows=queries(self.rows, -1), columns=keys(self.columns, -1))
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -227,6 +234,12 @@ class BandBias:
     def dense(self, keys: int) -> jax.Array:
         """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`composites.band_dense`)."""
         return composites.band_dense(self.values, self.origins, jnp.arange(keys, dtype=jnp.int32))
+
+    def placed(self, queries: Placing, keys: Placing) -> "BandBias":
+        """Its values' and origins' queries placed by `queries` (`PlacedBias`), of its own kind; its band's
+        columns are no key's positions, which its origins state."""
+        del keys
+        return dataclasses.replace(self, values=queries(self.values, -2), origins=queries(self.origins, -1))
 
 
 @runtime_checkable
@@ -1419,6 +1432,14 @@ def _scaled_dot_product_attention_body(
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     shards = sequence_shards()
+    if shards == 1:
+        # Whole sequences, which an Explicit mesh may have typed split over its sequence axis: its prologues'
+        # sides too, which a route taking none applies beside its queries and keys.
+        (query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids, key_segment_ids,
+         block_groups, image_groups, key_valid, key_runs, places, query_slots) = whole_sequence_operands(
+            query, key, value, mask, bias, (query_prologue, key_prologue), segment_ids=segment_ids,
+            key_segment_ids=key_segment_ids, block_groups=block_groups, image_groups=image_groups,
+            key_valid=key_valid, key_runs=key_runs, places=places, query_slots=query_slots)
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)

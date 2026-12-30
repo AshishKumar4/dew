@@ -21,11 +21,11 @@ in at least fp32 as the reference casts its operands. The decode step is
 `mamba2_selective_state_update` (192-251, `recurrent_ssd`). tests/test_mamba2.py
 holds both to the reference's numbers.
 
-On a GPU the chunked scan is Rime's linear rule where its planner takes it, else
-mamba_ssm's own kernels (`dew.nn.kernels.mamba_ssd`, `recurrence_chunk.SCAN`),
-which multiply `x`, `B` and `C` in their own dtype into fp32 sums as
-mamba_ssm does; on a TPU whose tiling covers the geometry `dew.nn.kernels.ssd`'s
-Pallas kernel; elsewhere the portable math, chosen at trace time.
+On a GPU the chunked scan is Rime's linear rule where its planner takes it
+(`recurrence_chunk.SCAN`), which multiplies `x`, `B` and `C` in their own dtype
+into fp32 sums as mamba_ssm does; on a TPU whose tiling covers the geometry
+`dew.nn.kernels.ssd`'s Pallas kernel; elsewhere the portable math, chosen at
+trace time.
 Decoding stays on the recurrent form
 either way. The conv sums in at least fp32 and hands the scan its output in
 the model's compute dtype, as mamba_ssm's `causal_conv1d_fn` hands its scan
@@ -109,7 +109,7 @@ def chunk_ssd(x, dt, A, B, C, D, state=None, chunk_size: int = CHUNK_SIZE, start
     `[B, S, G, N]`, `D` `[H]`; returns `(output [B, S, H, P], state [B, H, P, N])` in
     `at_least_fp32` of the operands' common dtype, the output unrounded for what a caller adds to it
     (the earlier shards' state, `_ssd`). `starts` `[B, S]` marks packed documents' first tokens,
-    whose entering state drops. The op runs it on mamba_ssm's kernels where their port takes the
+    whose entering state drops. The op runs it on Rime's linear rule where its planner takes the
     call (`recurrence_chunk.SCAN`), on `x`, `B` and `C` in their common dtype; else in
     `at_least_fp32` of it, on the TPU's Pallas kernel where it takes the geometry, else the portable
     math.

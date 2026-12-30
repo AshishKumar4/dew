@@ -1022,18 +1022,28 @@ class BranchedMixer(Protocol):
 class WriteSite(NamedTuple):
     """An attention a loop's write control steers (`WriteController`): its `layer`, its `name` where its
     layer's mixer holds more than one such site (`site_name`, its branch path below the mixer), None where it
-    holds one, and its heads and their width before its output projection."""
+    holds one, its heads and their width before its output projection, and its controller's module name
+    (`controllers`)."""
 
     layer: int
     name: str | None
     heads: int
     width: int
+    controller: str
 
-    @property
-    def controller(self) -> str:
-        """Its controller's module name: its layer's alone for a layer of one site (`WRITE_SITES`), else its
-        layer's and its branch path's, each branch's name in turn."""
-        return f'{WRITE_SITES}{self.layer}' + ('' if self.name is None else f'_{self.name.replace("/", "_")}')
+
+def controllers(layer: int, paths: Sequence[tuple[str, ...]]) -> list[str]:
+    """The controller module names of a layer's write sites, at their branch `paths` below its mixer
+    (`_write_leaves`): its layer's alone for a layer of one (`WRITE_SITES`); each its layer's and its
+    attention's own name (its path's last) where no two of the layer's share one, the names releases and
+    checkpoints hold them by (`interop.loop_release`); else each its layer's and its whole path, each
+    branch's name after its length (`5-first_9-attention`), so no two paths name one controller, a nested
+    branch's and a sibling's of underscores among them (`left/q`, `left_q`)."""
+    if len(paths) == 1:
+        return [f"{WRITE_SITES}{layer}"]
+    if len({path[-1] for path in paths}) == len(paths):
+        return [f"{WRITE_SITES}{layer}_{path[-1]}" for path in paths]
+    return [f"{WRITE_SITES}{layer}_" + "_".join(f"{len(name)}-{name}" for name in path) for path in paths]
 
 
 def _write_leaves(mixer: nn.Module) -> list[tuple[tuple[str, ...], tuple[int, int]]]:
@@ -1066,8 +1076,9 @@ def write_sites(model: nn.Module, span: tuple[int, int]) -> tuple[WriteSite, ...
     sites = []
     for layer, mixer in zip(range(*span), model.mixers_in(span), strict=True):
         leaves = _write_leaves(mixer)
-        sites += [WriteSite(layer, None if len(leaves) == 1 else site_name(path), *shape)
-                  for path, shape in leaves]
+        named = controllers(layer, [path for path, _ in leaves])
+        sites += [WriteSite(layer, None if len(leaves) == 1 else site_name(path), *shape, controller)
+                  for (path, shape), controller in zip(leaves, named, strict=True)]
     return tuple(sites)
 
 

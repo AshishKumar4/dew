@@ -1,5 +1,5 @@
 """Float-range and nested-derivative contracts of the recurrences' seams: the chunked delta rule and its
-ports, the decode step, the SSD port and the TPU scan, the short convolution, and the chunk forms
+ports, the decode step, the SSD scan on Rime and the TPU, the short convolution, and the chunk forms
 `dew.algebra.scan` derives (ledger 2641; the harness is tests/contract_support.py)."""
 
 
@@ -1143,18 +1143,21 @@ def _skip_draw(salt, seed, fixture):
 
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
-def test_the_ssd_port_holds_its_orders(taken):
-    """Every order of Mamba-2's SSD through the port and its portable derivatives."""
+def test_the_rime_ssd_scan_holds_its_orders(taken):
+    """Every order of Mamba-2's SSD in fp32 on Rime's linear rule (its composites' decompositions off a GPU,
+    lowered for an H100) as the layer reaches it (`mamba2.chunk_ssd`, the route named), the skip added after,
+    against the token recurrence."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
-    assert_drawn_contract(_ported_ssd, draw, 1.0, "the ssd port", truth_fn=plain_ssd,
+    assert_drawn_contract(_rime_ssd, draw, 1.0, "the rime ssd scan", truth_fn=plain_ssd,
                           plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
-@jax.jit
-def _ported_ssd(*operands):
-    with generation.chosen(ssd="pallas"):
+def _rime_ssd(*operands):
+    """The scan on Rime's route, unjitted as the Rime delta rule's arms are (`_rime_delta_arms`): a derivative
+    traces it through its Python, its launches selected within the target it assumes."""
+    with generation.assumed("sm90" if INTERPRETED else None), generation.chosen(ssd="rime"):
         return chunk_ssd(*operands, chunk_size=64)
 
 

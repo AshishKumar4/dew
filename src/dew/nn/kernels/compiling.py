@@ -999,25 +999,34 @@ def _ieee(op: ir.Operation) -> bool:
 type Enter = Callable[[], contextlib.AbstractContextManager[None]]
 
 
+type Meanwhile = Callable[[Callable[[], bool]], None]
+"""Work for the caller's thread while its compiles run on the pool's (`submitted`), told whether any still
+runs, so it starts none of its parts past their end."""
+
+
 def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]],
-             *, contexts: Sequence[Enter] | None = None) -> list[Attempt]:
-    """Compile the programs under the settings each was staged with, returning attempts in order."""
-    return independent(programs, lambda program: attempted(*program), contexts=contexts)
+             *, contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None) -> list[Attempt]:
+    """Compile the programs under the settings each was staged with, returning attempts in order, this
+    thread doing `meanwhile` as they compile."""
+    return independent(programs, lambda program: attempted(*program), contexts=contexts, meanwhile=meanwhile)
 
 
 def independent[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
-                      contexts: Sequence[Enter] | None = None) -> list[R]:
-    """One compile needs no pool. Finish all workers before reading any results."""
-    if len(sources) == 1:
+                      contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None) -> list[R]:
+    """One compile needs no pool, but where this thread works beside it (`meanwhile`). Finish all workers
+    before reading any results."""
+    if len(sources) == 1 and meanwhile is None:
         with contextlib.nullcontext() if contexts is None else contexts[0]():
             return [compile_one(sources[0])]
-    return [each.result() for each in submitted(sources, compile_one, contexts=contexts)]
+    return [each.result() for each in submitted(sources, compile_one, contexts=contexts, meanwhile=meanwhile)]
 
 
 def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
-                    contexts: Sequence[Enter] | None = None) -> list[Produced[R]]:
+                    contexts: Sequence[Enter] | None = None, meanwhile: Meanwhile | None = None
+                    ) -> list[Produced[R]]:
     """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
-    Python context. The tuner reads each candidate's failure separately."""
+    Python context, this thread doing `meanwhile` as they run. The tuner reads each candidate's failure
+    separately."""
     from dew import _cache, _facts
     from dew.nn.kernels.options import pallas_backends_imported
 
@@ -1037,7 +1046,10 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
         return lambda: context.run(compiled)
 
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        return [produced(pool, run(source, enter)) for source, enter in zip(sources, contexts, strict=True)]
+        made = [produced(pool, run(source, enter)) for source, enter in zip(sources, contexts, strict=True)]
+        if meanwhile is not None:
+            meanwhile(lambda: not all(each.done() for each in made))
+        return made
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
