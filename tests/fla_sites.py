@@ -84,24 +84,26 @@ def chunk_of(arrays: dict) -> tuple[Chunk, tuple]:
             (arrays["dy"], arrays["dfinal"]))
 
 
+GRADIENTS = {"dq": "query", "dk": "key", "dv": "value", "dg": "log_decay", "dbeta": "beta", "down": "own",
+             "dh0": "state"}
+"""Each gradient leaf's operand, a `Chunk` field."""
+
+
 def ruled(rule: Callable[[Chunk], tuple], arrays: dict, leaves: tuple[str, ...] = LEAVES) -> dict:
     """`rule`'s leaves on a site's arrays (`LEAVES`, those of `leaves`): its output and final memory, and
-    where asked, each operand's gradient under the drawn cotangents, its documents' starts held fixed."""
+    the gradients of the operands the leaves name (`GRADIENTS`) under the drawn cotangents, the others and
+    its documents' starts held still: a gradient no leaf asks is never taken, so a decay held still is
+    trained as a layer holding it constant trains it (lightning attention's slopes)."""
     operands, cotangents = chunk_of(arrays)
-    starts = operands.starts
+    moving = {GRADIENTS[name]: getattr(operands, GRADIENTS[name]) for name in leaves if name in GRADIENTS}
 
-    def run(given: Chunk):
-        return rule(dataclasses.replace(given, starts=starts))
+    def run(fields: dict):
+        return rule(dataclasses.replace(operands, **fields))
 
-    given = dataclasses.replace(operands, starts=None)
-    if not set(leaves) - {"out", "final"}:
-        out, final = run(given)
-        found = {"out": out, "final": final}
-    else:
-        (out, final), pull = jax.vjp(run, given)
-        (grads,) = pull((cotangents[0].astype(out.dtype), cotangents[1].astype(final.dtype)))
-        found = {"out": out, "final": final, "dq": grads.query, "dk": grads.key, "dv": grads.value,
-                 "dg": grads.log_decay, "dbeta": grads.beta, "down": grads.own, "dh0": grads.state}
+    (out, final), pull = jax.vjp(run, moving)
+    (grads,) = pull((cotangents[0].astype(out.dtype), cotangents[1].astype(final.dtype)))
+    found = {"out": out, "final": final, **{name: grads[field] for name, field in GRADIENTS.items()
+                                             if field in grads}}
     return {name: found[name] for name in leaves}
 
 

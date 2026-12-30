@@ -342,11 +342,6 @@ def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
 
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
-UNDECAYED = recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True)
-"""A linear write gate with its skip under no decay: the form whose launch properties the Rime tests below
-hold, which Rime's launches train while they refuse a head's written decay's training (ledger 21335,
-`recurrence_chunk._trains_written`), the properties none of the decay's. A turned state turns under a head's
-decay alone, so Rime's launches train no turned call until then."""
 """Mamba-3's form: a decay a head's, a write gate, the skip, and the state's first key pairs turned each token
 (`Hooks.turns`), two pairs unturned. Its sites' oracle is the recurrence a token at a time, the spec's own
 where the upstream has no form at the cell's dtype (docs/design/testing.md's recurrence cells): mamba_ssm's
@@ -354,6 +349,12 @@ Mamba-3 (`mamba3_siso_combined`, state-spaces/mamba e9594ce1c) casts its queries
 and angles to bf16 (mamba_ssm/ops/triton/mamba3/mamba3_siso_combined.py:384-392) and turns a token by
 `tanh(angle) pi dt` (angle_dt.py:94, bounded), so an fp32 call's arbitrary turns have none there; its bf16
 layer sites are held to it recorded (row 7923)."""
+
+UNDECAYED = recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True)
+"""A linear write gate with its skip under no decay: the form whose launch properties the Rime tests below
+hold, which Rime's launches train while they refuse the linear rule's training of a decay a head (ledger
+21335, `recurrence_chunk._trains_decay`), the properties none of the decay's. A turned state turns under a
+head's decay alone, so Rime's launches take a turned call's forward alone."""
 
 
 OJA = recurrence.Hooks(decay='vector', erase='values', scale=KEY_WIDTH ** -0.5)
@@ -1036,7 +1037,8 @@ def test_the_runs_accurate_forms_hand_a_16_bit_call_on_from_rimes_launches():
 
 
 def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alone: bool = False,
-                         documents=DOCUMENTS, by_firsts: bool = False, added: bool = False) -> None:
+                         documents=DOCUMENTS, by_firsts: bool = False, added: bool = False,
+                         trained: bool = True) -> None:
     """A forked call on `kernel` (`entering_documents` of `draw`'s operands; `Chunk.loads`: a request's
     questions entering its shared part's final memory, a chain's each its predecessor's): its output, the
     row's last memory and every operand's gradient, the given memories' included, against each document a
@@ -1044,7 +1046,11 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
     `kernel`'s call where `alone`, else the recurrence a token at a time, which in float64 is their truth
     (check 1); `documents` its rows' first tokens (`DOCUMENTS` where not given), given by their first slots
     alone where `by_firsts` (`entering_documents`); where `added`, each document adding its `ADDS` slot
-    (`Chunk.adds`)."""
+    (`Chunk.adds`); its output and the row's last memory alone where not `trained`, the draw's cotangent
+    unread."""
+    def judged(fn):
+        return with_gradients(fn) if trained else lambda operands, cotangent: fn(operands)
+
     def ours(operands):
         out, final = chunk_on(kernel, hooks, entering_documents(operands, documents, by_firsts, added),
                               chunk_size=CHUNK)
@@ -1058,12 +1064,12 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
         out, final = document_by_document(hooks, operands, own if alone else None, documents, added)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
-    wide = jax.jit(with_gradients(lambda operands: document_by_document(hooks, operands, documents=documents,
-                                                                        added=added)))
+    wide = jax.jit(judged(lambda operands: document_by_document(hooks, operands, documents=documents,
+                                                                added=added)))
 
     # The gate widens the truth's inputs (`reference_error._truth_and_terms`).
-    reference = jax.jit(with_gradients(theirs))
-    assert_as_exact(jax.jit(with_gradients(ours)), dew_path(reference) if alone else reference, draw, site,
+    reference = jax.jit(judged(theirs))
+    assert_as_exact(jax.jit(judged(ours)), dew_path(reference) if alone else reference, draw, site,
                     seeds=seeds, truth_fn=wide)
 
 
@@ -1168,14 +1174,17 @@ def test_a_call_in_lanes_leaves_what_each_of_its_documents_does_alone(kernel):
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
                          ids=["slots alone", "entry writes", "by firsts alone"])
-@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8], TURNED],
+                         ids=["a head's decay", "a key dimension's decay", "turned memory"])
 def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries, by_firsts):
     """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
     whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
     H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
     terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
     check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
-    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`)."""
+    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`).
+    A turned child loads a parent into its own basis: its output and the row's last memory alone, Rime's
+    launches refusing the training of its decay a head (`recurrence_chunk._trains_decay`, ledger 21335)."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
@@ -1183,7 +1192,8 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
     with generation.assumed("sm90" if interprets() else None):
         drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries, value_width=16))
         site = f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route"
-        assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True, by_firsts=by_firsts)
+        assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True, by_firsts=by_firsts,
+                             trained=hooks is not TURNED)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)
@@ -1264,23 +1274,27 @@ def documents_alone(hooks, run, documents):
 @pytest.mark.parametrize("name", ["rwkv6/bf16/one sequence", "rwkv6/bf16/packed", "lightning"])
 def test_the_linear_walk_on_rime_is_as_exact_as_fla(name):
     """Lightning attention and RWKV6 on Rime's fast bf16 route. Compare the output, final memory
-    and every gradient with recorded fla-core and the independent float64 token recurrence."""
+    and every gradient with recorded fla-core and the independent float64 token recurrence. Lightning's
+    decay its heads' slopes, constants of its layer (`lightning.lightning_slopes`), is held still: Rime's
+    launches train no decay a head's gradient (`recurrence_chunk._trains_decay`, ledger 21335)."""
     from fla_sites import RECORDED, SIMPLE_RECORDED, ruled, simple_gla, sites
     from generation_support import interprets
     from reference_error import as_given, declared_seeds, indexed_recording, recording
 
     site = sites()[name]
-    source = SIMPLE_RECORDED if simple_gla(site.hooks) else RECORDED
+    simple = simple_gla(site.hooks)
+    source = SIMPLE_RECORDED if simple else RECORDED
     seeds = declared_seeds(source)[name]
+    leaves = tuple(leaf for leaf in site.leaves if not (simple and leaf == "dg"))
     exact = functools.partial(token_by_token, site.hooks)
     inputs, reference, truth = indexed_recording(
-        recording(source), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
-        truth_fn=jax.jit(lambda arrays: ruled(exact, arrays, site.leaves)))
+        recording(source), name, seeds, inputs_of=site.arrays, leaves=leaves,
+        truth_fn=jax.jit(lambda arrays: ruled(exact, arrays, leaves)))
     walk = functools.partial(chunk_on, "rime", site.hooks)
 
     def run(index, arrays):
         del index
-        return ruled(walk, arrays, site.leaves)
+        return ruled(walk, arrays, leaves)
 
     with generation.assumed("sm90" if interprets() else None):
         assert_as_exact(jax.jit(formed("fast", run)), as_given(reference), inputs, name, seeds=seeds,
