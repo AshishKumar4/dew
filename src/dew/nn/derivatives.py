@@ -53,7 +53,6 @@ from jax.extend import core as jax_core
 from dew import _cache, _records
 from dew._facts import Held
 from dew.nn import programs, widening
-from dew.nn.qwix_rules import held_rules, interception_token, qwix_entry
 from dew.nn.derivative_kinds import (
     Algebra,
     KernelGlue,
@@ -65,6 +64,7 @@ from dew.nn.derivative_kinds import (
     marked_call_p,
     undeclared,
 )
+from dew.nn.qwix_rules import held_rules, interception_token, qwix_entry
 from dew.telemetry import derivations
 
 if TYPE_CHECKING:
