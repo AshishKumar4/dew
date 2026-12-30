@@ -642,9 +642,11 @@ jobs:
             echo '[]' > "$RUNNER_TEMP/laid.json"
             echo "::warning::the programs kept for this target could not be laid: the shard compiles its own"
           fi
-      # As many bundles as end by the train's time, one a step: past the last a step takes none.
+      # As many bundles as end by the train's time, one a step: past the last a step takes none. One whose verdicts
+      # could not leave is the fleet's, by the land queue's own clock, and costs the runner none of those after it.
       - &bundle
         if: *runnable
+        continue-on-error: true
         uses: ./.gha-workflow-tools/.github/actions/bundle
         with:
           nonce: ${{ inputs.nonce }}
