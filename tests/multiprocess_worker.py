@@ -781,8 +781,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
             shutil.rmtree(Path(checkpoints.local_path))
         multihost_utils.sync_global_devices("local copy lost")
     with Checkpoints(checkpoints.directory) as persistent:
-        expected = persistent.control(1)
-    assert expected == {**progress, "patience": 3}
+        assert persistent.control(1) == {**progress, "patience": 3}
     checkpoints = config.checkpoints(args.name)
     made = jax.device_put(jnp.arange(3.0), jax.local_devices()[0])
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding),
@@ -792,12 +791,11 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         lone_restore_failures(checkpoints, template, holder=0 if lost else 1)
         restored, _ = checkpoints.restore(template, 1)
         report = {"control": checkpoints.control(1), "window": checkpoints.window_size(1)}
-    newer = dataclasses.replace(state, step=state.step + 1)
 
     def write(value):
         with config.checkpoints(args.name) as writer:
-            writer.save_local(2, dataclasses.replace(newer, microstep=newer.microstep + value), None,
-                              control={"committed_tokens": value})
+            rewritten = dataclasses.replace(state, step=state.step + 1, microstep=state.microstep + value)
+            writer.save_local(2, rewritten, None, control={"committed_tokens": value})
         if lost:
             # Earlier local writers recorded no save identifier.
             path = Path(writer.local_path) / "2" / "_CHECKPOINT_METADATA"
@@ -828,15 +826,13 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         assert unchanged.checkpoints.latest == 2
     write(1)
     if not lost:
-        # The save the build prepared stands set aside beside the newer write of its step, which the reopen
-        # reads, as prepared, until a later save's room deletes it.
+        # The prepared save stands set aside beside the newer write until a later save's room deletes it.
         with config._reading(args.name, prepared) as reopened:
             assert reopened.checkpoints.control(2)["committed_tokens"] == 0
         with config.checkpoints(args.name) as writer:
             writer.save_local(3, dataclasses.replace(state, step=state.step + 2), None)
-    # Saves an earlier Dew named no id of are pinned by their commit time, which the newer misses.
-    failure = PeerFailure if lost and jax.process_index() == 1 else ValueError
-    with pytest.raises(failure) as refused, config._reading(args.name, prepared):
+    with (pytest.raises(PeerFailure if lost and jax.process_index() == 1 else ValueError) as refused,
+          config._reading(args.name, prepared)):
         pytest.fail("reopened a replaced local checkpoint")
     if isinstance(refused.value, PeerFailure):
         assert refused.value.rank == 0 and refused.value.phase == "resume metadata"
