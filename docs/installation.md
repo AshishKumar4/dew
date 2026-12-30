@@ -133,6 +133,8 @@ With post54, a compiled program larger than 2 GiB is read back from the compilat
 
 With post55, a norm or a grouped product you choose to run on XLA keeps that choice for its own operations alone: the products around it still fuse on Rime, and the choice holds where XLA rewrites a grouped product as a loop.
 
+With post56, the warning about composites declined after partitioning names only the ones Rime could not launch. A plain bfloat16 product, which Rime leaves to XLA by design on some GPUs, no longer appears in it.
+
 Each commit on the release branch (`release/<version>`) says what it fixes and why Dew needs it. A fix leaves the build once a JAX release has it.
 
 ## Optional extras

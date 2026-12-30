@@ -28,7 +28,9 @@ from .dense import noted_amax
 from .expert_parameters import VALUE_EXPERT_AXES
 from .expert_routes import Gathered, expert_sizes
 from .kept_slices import BankProjection, BankReads, beside_kept
+from .kernels.combined import Combined
 from .moe import (
+    Adapters,
     ExpertLinear,
     Layered,
     Projected,
@@ -39,7 +41,6 @@ from .moe import (
     expert_compute_dtype,
     expert_dispatch,
     expert_projection,
-    low_rank_added,
 )
 from .precision import at_least_fp32, float32_einsum
 
@@ -78,11 +79,10 @@ class ValueProjection(BankProjection):
         site = self.updates[0] if self.updates else None
         update = None if site is None else site.bound(held)
 
-        def adapted(_, rows, out: jax.Array, landed: jax.Array | None) -> jax.Array:
-            return low_rank_added(out, rows, update, sizes, self.dtype, self.implementation, self.precision,
-                                  landed)
+        adapted = (Adapters((update,), sizes, self.dtype, self.implementation, self.precision)
+                   if update is not None else None)
 
-        def product(landed: jax.Array | None) -> jax.Array:
+        def product(landed: jax.Array | Combined | None) -> jax.Array:
             return jnp.asarray(expert_projection(tokens, kernel, expert_sizes(sizes, self.variants),
                                                  self.dtype, self.implementation, self.precision,
                                                  scatter=landed, tensor_scale=scale,

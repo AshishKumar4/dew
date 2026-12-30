@@ -2168,6 +2168,37 @@ class Conditioning:
         return dict(zip(paths, summaries, strict=True)), dict(zip(paths, leaves, strict=True))
 
 
+def conditioned(label: str) -> str:
+    """The label a site's weighed check judges under, its site's `label` (`assert_as_exact`'s
+    `conditioning`): its findings' leaves' prefix, which `still_undecided` reads them by."""
+    return f"{label}, conditioned"
+
+
+def judged_weighed(undecided: Inconclusive, label: str, judged: Callable[[], None]) -> None:
+    """A weighed site's verdict once its unweighted check under `label` left it `undecided`: its weighed check
+    (`judged`, under `conditioned(label)`) decides the leaves the unweighted check could not, each leaf's
+    classes among its findings (`CLASSES`), and a leaf the unweighted check decided stays decided, so a leaf
+    its terms size there is never left undecided by the weighed check, which sizes no row by terms
+    (testing.md). A decided failure of the weighed check fails the site on any leaf. `undecided` naming the
+    site itself (no leaf of it decided), every leaf is the weighed check's."""
+    try:
+        judged()
+    except Inconclusive as found:
+        if kept := still_undecided(undecided.findings, label, found.findings):
+            raise Inconclusive(kept) from found
+
+
+def still_undecided(undecided: Sequence[Finding], label: str, weighed: Sequence[Finding]) -> list[Finding]:
+    """Of a weighed check's undecided findings (`weighed`), those on leaves the unweighted check under `label`
+    left undecided too (`undecided`), each whole or a class of one (`Weighed.classed`: its path, then its
+    class; no leaf of a tree is another's prefix), every one where either check left the site itself so,
+    and every one not under the weighed check's label (`conditioned`): one it cannot place stays undecided."""
+    left, weighed_label = {finding.leaf.removeprefix(label) for finding in undecided}, conditioned(label)
+    named = [(finding, finding.leaf.removeprefix(weighed_label)) for finding in weighed]
+    return [finding for finding, name in named if "" in left or not name or name == finding.leaf
+            or name in left or any(name.startswith(f"{leaf}['{kind}']") for leaf in left for kind in CLASSES)]
+
+
 def classed_paths(tree) -> list[str]:
     """Each leaf of a weighed arm's classed tree (`Weighed.classed`) by its path, in the tree's leaf order:
     a leaf's name, then where it is split its class and the count of that class's values a row
@@ -2176,15 +2207,19 @@ def classed_paths(tree) -> list[str]:
             for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
 
 
+CLASSES = ("heavy", "light")
+"""A weighed leaf's classes (`Weighed.classed`), each judged as a leaf of its own under the leaf's path."""
+
+
 def _compacted(leaf: np.ndarray, mask: np.ndarray) -> dict:
     """`leaf`'s heavy (`mask`) and light values apart, each class's rows grouped by how many of its values
     a row holds, each group `[its rows, that count]` in row order (`Weighed.classed`); a leaf of rank one
     gives each class's values."""
     if leaf.ndim < 2:
-        return {"heavy": leaf[mask], "light": leaf[~mask]}
+        return dict(zip(CLASSES, (leaf[mask], leaf[~mask]), strict=True))
     rows, chosen = leaf.reshape(-1, leaf.shape[-1]), mask.reshape(-1, mask.shape[-1])
     classes = {}
-    for name, held in (("heavy", chosen), ("light", ~chosen)):
+    for name, held in zip(CLASSES, (chosen, ~chosen), strict=True):
         counts = held.sum(axis=-1)
         classes[name] = {int(count): rows[counts == count][held[counts == count]].reshape(-1, int(count))
                          for count in np.unique(counts[counts > 0])}

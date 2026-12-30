@@ -6,12 +6,24 @@ shard does equal work (`stripe`).
 
 import dataclasses
 import math
+from collections.abc import Callable
+from typing import Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import SEQUENCE_AXIS, LayoutRefused, logical_spec, mesh_axes
+from dew.mesh import (
+    SEQUENCE_AXIS,
+    LayoutRefused,
+    explicit_placement,
+    kept_axes,
+    logical_spec,
+    mesh_axes,
+    sequence_whole,
+    spec_partitions,
+    with_partitions,
+)
 
 from .attention_masks import KeyBits, repeat_kv_heads, structural_mask
 from .sharding import HEADS, KV_HEADS, SCORES, manual_map
@@ -162,6 +174,122 @@ def visibility_axes(name: str, held):
         return ("activation_batch", *heads, *(None,) * (ndim - 1 - len(heads)))
 
     return jax.tree.map(axes, held)
+
+
+def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **ids) -> tuple:
+    """A call of whole sequences' operands (`dew.nn.sharding.sequence_shards` 1), `query`, `key`, `value`,
+    `mask`, `bias`, its queries' and keys' `prologues` (two `hooks.Hook`s or None, whose sides a route
+    taking none applies beside them) and its visibility `ids` in their order, as an Explicit mesh may have
+    typed them: the sequence axis off each (`mesh.sequence_whole`); where queries' and keys' positions share
+    an axis besides, which their logits would hold twice, that axis off the keys' alone, each device still
+    taking its own queries' rows over every axis they split; then every operand read beside their positions
+    placed exactly as they lie (`_placed_dimensions`): the values' positions as the keys', a dense mask or
+    bias as the logits, each prologue's sides' positions as its operand's (`_sides_aligned`), a compact
+    bias's terms by its own statement of their positions (`PlacedBias`), and every id, read at queries and
+    keys alike, with its positions whole, its rows and heads kept (`visibility_axes`)."""
+    # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
+    names = tuple(ids)
+    query, key, value, mask, bias, prologues, held = sequence_whole(
+        (query, key, value, mask, bias, prologues, tuple(ids.values())))
+    queries = _token_entry(query)
+    keys = _without(_token_entry(key), lambda axis: axis not in mesh_axes(queries))
+    key, value = (_placed_dimensions(each, {1: keys}) for each in (key, value))
+    mask, bias = (_logits_aligned(each, queries, keys) for each in (mask, bias))
+    prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
+    held = tuple(
+        each if each is None else jax.tree.map(_rows_and_heads_kept, each, visibility_axes(name, each))
+        for name, each in zip(names, held, strict=True))
+    return query, key, value, mask, bias, prologues, *held
+
+
+def _sides_aligned(hook, positions):
+    """A prologue `hook` (`hooks.Hook`, or None) with its sides' positions (their `queries` or `keys`
+    dimension, `Side.axes`: a rotation's angles name its operand's tokens `queries`, whichever it rotates)
+    placed as its operand's lie (`positions`, their partition entry; `_placed_dimensions`)."""
+    if hook is None:
+        return None
+
+    def aligned(side):
+        named = {index: positions for index, axis in enumerate(side.axes) if axis in ("queries", "keys")}
+        return dataclasses.replace(side, value=_placed_dimensions(side.value, named))
+
+    return dataclasses.replace(hook, sides=tuple(aligned(side) for side in hook.sides))
+
+
+def _repartitioned(x, edit):
+    """`x` resharded to `edit` of its Explicit placement's partitions, one per dimension; itself where it is
+    placed on no Explicit mesh (a value a jit closes over, a mask of another form) or `edit` keeps them."""
+    placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+    if placed is None:
+        return x
+    entries = tuple(spec_partitions(placed.spec, x.ndim))
+    edited = tuple(edit(entries))
+    if edited == entries:
+        return x
+    placement = jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, edited))
+    return jax.sharding.reshard(x, placement)
+
+
+def _without(entry, keep):
+    """Partition `entry` with only the mesh axes `keep` holds (`mesh.kept_axes`)."""
+    return kept_axes(P(entry), keep).partitions[0]
+
+
+def _token_entry(x):
+    """The partition entry an Explicit placement places `x`'s positions `[B, S, ...]` on, None off one."""
+    placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+    return None if placed is None else spec_partitions(placed.spec, x.ndim)[1]
+
+
+type Placing = Callable[[jax.Array, int], jax.Array]
+"""`(x, dimension) -> x` with `x`'s `dimension` placed as the queries' or the keys' positions lie
+(`_logits_aligned`'s, `_placed_dimensions`)."""
+
+
+@runtime_checkable
+class PlacedBias(Protocol):
+    """A compact bias that states its own terms' positions (`dew.nn.attention.SeparableBias`, `BandBias`,
+    `dew.nn.attention_terms.RelativeTerms`): itself with its queries' positions placed by `queries` and its
+    keys' by `keys`, every other placement as it was (`whole_sequence_operands`), before any route writes it
+    out or launches it. A capability apart from the form a route takes it in (`RouteBias`)."""
+
+    def placed(self, queries: Placing, keys: Placing) -> Self: ...
+
+
+def _placed_dimensions(x, placements: dict):
+    """`x` with each dimension `placements` names placed on its partition entry, as the positions it holds
+    lie (a dimension of one, a broadcast, whole: JAX's broadcasting reads no placement of it), every other
+    dimension as it was less the mesh axes those take, in one reshard (`_repartitioned`)."""
+    def edited(entries: tuple) -> tuple:
+        named = {dimension % len(entries): entry for dimension, entry in placements.items()}
+        placed = {index: entry if x.shape[index] != 1 else None for index, entry in named.items()}
+        taken = {axis for entry in placed.values() for axis in mesh_axes(entry)}
+        return tuple(placed[index] if index in placed else _without(entry, lambda axis: axis not in taken)
+                     for index, entry in enumerate(entries))
+
+    return _repartitioned(x, edited)
+
+
+def _logits_aligned(x, queries, keys):
+    """A mask or bias read beside the logits `[..., Q, K]` placed as they lie: a compact bias by its own terms
+    (`PlacedBias`, each term placed on its own dimension); a dense one, broadcast to the logits (a scalar,
+    `[K]`, `[Q, K]` and on), with its queries' positions, where it holds them, placed as the queries' lie
+    (`queries`, their partition entry) and its keys' as the keys' (`keys`), in one reshard; any other form as
+    it is."""
+    if isinstance(x, PlacedBias):
+        return x.placed(lambda term, dimension: _placed_dimensions(term, {dimension: queries}),
+                        lambda term, dimension: _placed_dimensions(term, {dimension: keys}))
+    if not isinstance(x, jax.Array) or x.ndim == 0:
+        return x
+    return _placed_dimensions(x, {-1: keys} if x.ndim == 1 else {-2: queries, -1: keys})
+
+
+def _rows_and_heads_kept(leaf, logical: tuple):
+    """A visibility id's array `leaf` with every dimension whole but those its rows and query heads lie on
+    (its `visibility_axes`, `logical`: a `[K]` validity's one dimension, a `[B, H, K]` validity's keys, a
+    run list's queries and runs, packed bits' words and queries all whole)."""
+    return _repartitioned(leaf, lambda entries: tuple(
+        entry if axis is not None else None for entry, axis in zip(entries, logical, strict=True)))
 
 
 def _row_leading(rank: int, leaf, rows: int) -> bool:

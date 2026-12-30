@@ -183,7 +183,7 @@ def paired(donor: Accumulation | None, window) -> dict[int, int]:
 
 def taken(donor: Accumulation | None, window) -> tuple[list, list]:
     """The leaves of `window` no leaf of `donor` takes the place of (`paired`), which a window built over
-    `donor` allocates afresh, the rest its buffers donated (`dew.training.compiler.laid_out`), and
+    `donor` allocates afresh, the rest its buffers donated (`dew.training._windows.laid_out`), and
     `donor`'s leaves none takes, which it lets go."""
     pairs = paired(donor, window)
     used = set(pairs.values())

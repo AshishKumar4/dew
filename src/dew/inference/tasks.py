@@ -1148,10 +1148,11 @@ def _declared_decoders(name: str, fields: Mapping[str, object]) -> Mapping[str, 
 
 def decoder_fields(name: str, fields: Iterable[str]) -> frozenset[str]:
     """Those of `fields` the component class `name`, by import path or by its alias of any kind (a mixer's
-    `attention`), declares a decoder (`dew.registry.declared_type`: `MultimodalTransformer.language_model`,
+    `attention`), declares a decoder (`dew._members.declared_type`: `MultimodalTransformer.language_model`,
     `DiffusionGemma.text`); none where `name` names no one class."""
+    from dew._members import declared_type
     from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.registry import KINDS, declared_type, imported
+    from dew.registry import KINDS, imported
 
     named = [imported(name)] if ":" in name else [imported(kind.paths[name]) for kind in KINDS
                                                    if name in kind.paths]

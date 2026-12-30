@@ -41,7 +41,7 @@ import re
 import threading
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict
 
 import jax
 
@@ -446,6 +446,45 @@ def computation_held(computation: NativeComputation) -> Computation:
     return Computation(computation.unique_id, computation.name, root_id, protos)
 
 
+_PLAIN = (
+    "Abs", "Add", "And", "Bitcast", "BitcastConvert", "Broadcast", "Clamp", "Compare", "Concatenate",
+    "Constant", "Convert", "Copy", "Cos", "Divide", "DynamicSlice", "DynamicUpdateSlice", "Exp", "Floor",
+    "Gather", "GetTupleElement", "Iota", "IsFinite", "Log", "Logistic", "Maximum", "Minimum", "Multiply",
+    "Negate", "Not", "Or", "Pad", "Parameter", "Power", "Reshape", "Reverse", "Rsqrt", "Select", "Sin",
+    "Slice", "Sqrt", "Subtract", "Tanh", "Transpose", "Tuple", "Xor")
+"""The opcodes, as XLA's bindings name them, whose instructions call no computation and run no product: most
+of a module's, which a count of its work reads no further (`working`)."""
+
+
+@functools.cache
+def _plain() -> frozenset[Hashable]:
+    """`_PLAIN` as the opcodes an instruction of XLA's bindings states."""
+    opcodes = importlib.import_module("jaxlib._hlo").HloOpcode
+    return frozenset(getattr(opcodes, f"k{name}") for name in _PLAIN)
+
+
+class Working(NamedTuple):
+    """An instruction `working` decodes, as XLA's schema states it (`xla.HloInstructionProto`), with its
+    operands by name and shape (`xla.ShapeProto`)."""
+
+    proto: Any
+    operands: tuple[tuple[str, Any], ...]
+
+
+def working(computation: NativeComputation) -> Iterator[Working]:
+    """Each instruction of `computation` that may call a computation or run a product, decoded through XLA's
+    schema (`Working`). The rest, by their opcode alone (`_PLAIN`), are not decoded: a step's module is most
+    of them."""
+    decoded = message_class("xla.HloInstructionProto").FromString
+    shaped, plain = message_class("xla.ShapeProto").FromString, _plain()
+    native: Any = computation
+    for instruction in native.instructions():
+        if instruction.opcode not in plain:
+            yield Working(decoded(instruction.as_serialized_proto()), tuple(
+                (operand.name, shaped(operand.shape.to_serialized_proto()))
+                for operand in instruction.operands()))
+
+
 def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
                  ) -> Iterator[tuple[str, str, str, bytes]]:
     """Classified calls in all computations, with target, first operand type and backend config.
@@ -546,41 +585,89 @@ def compiled_modules(compiled: jax.stages.Compiled) -> tuple[NativeModule, ...]:
     (`walk`). Each read takes them from XLA's client, which hands a module copy of its own to each (a PJRT
     plugin's executable deserializes it), so none is kept beside an executable that lives on; within
     `modules_held`, a program's are read once."""
-    held = _HELD_MODULES.get()
-    if held is not None and compiled in held:
-        return held[compiled]
+    reads = _reads(compiled)
+    if reads is not None and "modules" in reads:
+        return reads["modules"]
     executable = compiled.runtime_executable()
     modules = () if executable is None or rime_compiled(compiled) else tuple(executable.hlo_modules())
-    if held is not None:
-        held[compiled] = modules
+    if reads is not None:
+        reads["modules"] = modules
     return modules
 
 
-type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, tuple[NativeModule, ...]]
+class MemoryStats(Protocol):
+    """XLA's memory analysis of a compiled program (JAX's `Compiled.memory_analysis`, jaxlib's
+    `CompiledMemoryStats`), as its readers read it."""
+
+    argument_size_in_bytes: int
+    output_size_in_bytes: int
+    alias_size_in_bytes: int
+    temp_size_in_bytes: int
+    generated_code_size_in_bytes: int
+    peak_memory_in_bytes: int
+    stopped_at_memory_limit: bool
+    serialized_buffer_assignment_proto: bytes
+
+
+def memory_analysis(compiled: jax.stages.Compiled) -> MemoryStats | None:
+    """`compiled`'s memory as XLA analyses it (JAX's `Compiled.memory_analysis`), None where its backend
+    states none: within `modules_held`, read once a program, however many of its readers ask (its sizes,
+    its outputs' placement, its buffers' walk), as each read serializes its buffer assignment anew."""
+    reads = _reads(compiled)
+    if reads is not None and "memory" in reads:
+        return reads["memory"]
+    analysis = compiled.memory_analysis()
+    if reads is not None:
+        reads["memory"] = analysis
+    return analysis
+
+
+def buffer_assignment(compiled: jax.stages.Compiled) -> bytes | None:
+    """`compiled`'s buffer assignment as its memory analysis states it (`memory_analysis`; JAX's
+    `Compiled.buffer_assignment`), a serialized `xla.BufferAssignmentProto`; None where it states none."""
+    analysis = memory_analysis(compiled)
+    return None if analysis is None else analysis.serialized_buffer_assignment_proto or None
+
+
+class _Reads(TypedDict, total=False):
+    """A program's reads held within `modules_held`, each made once: its modules and its memory analysis."""
+
+    modules: tuple[NativeModule, ...]
+    memory: MemoryStats | None
+
+
+def _reads(compiled: jax.stages.Compiled) -> _Reads | None:
+    """`compiled`'s reads held within `modules_held`, by the program's weak key; None past it."""
+    held = _HELD_MODULES.get()
+    return None if held is None else held.setdefault(compiled, {})
+
+
+type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, _Reads]
 
 _HELD_MODULES: contextvars.ContextVar[_Held | None] = _cache.untraced(
     contextvars.ContextVar("dew_held_modules", default=None))
 
 
 def modules_held() -> contextlib.AbstractContextManager[None]:
-    """Within the block, each compiled program's modules read once (`compiled_modules`), and let go past it,
-    the block's outermost: a plan's and a compile ahead's readers (its FLOP count, its buffers' walk, its
-    kernels' and convolutions' checks) each read the programs it compiles, eight reads of a frontier step
-    compiled ahead for eight sm103 GPUs, 2.1 s of its start (row 16049), while the copies a trainer's or a
-    server's live programs would hold are a module each for as long as they run (row 20292). Held by the
-    program's weak key, so a probe a fit search drops within the block frees its modules with it."""
+    """Within the block, each compiled program's modules and memory analysis read once (`compiled_modules`,
+    `memory_analysis`), and let go past it, the block's outermost: a plan's and a compile ahead's readers
+    (its FLOP count, its buffers' walk, its kernels' and convolutions' checks, its memory's sizes and its
+    outputs' placement) each read the programs it compiles, eight reads of a frontier step compiled ahead
+    for eight sm103 GPUs, 2.1 s of its start (row 16049), and three reads of a live GH200's memory analysis
+    of each step it compiles (row 20727), while the copies a trainer's or a server's live programs would
+    hold are a module each for as long as they run (row 20292). Held by the program's weak key, so a probe
+    a fit search drops within the block frees its reads with it."""
     return (contextlib.nullcontext() if _HELD_MODULES.get() is not None
             else scoped(_HELD_MODULES, weakref.WeakKeyDictionary()))
 
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
     """Whether Rime's PJRT plugin compiled `compiled` (`RIME_PLATFORMS`): to a plan of its own, of which no
-    HLO module is. A program compiled for devices this process has not (`communicators.loaded_program`) XLA
-    compiled."""
-    from dew.communicators import loaded_program
-
-    loaded = loaded_program(compiled)
-    return loaded is not None and any(device.platform in RIME_PLATFORMS for device in loaded.devices)
+    HLO module is. Read off the devices its first sharding places it on, one program's platform, attached or
+    compile-only (`compile_only_gpus`): a program compiled ahead for Rime's GPUs on a host that has none is
+    Rime's too."""
+    shardings = jax.tree.leaves((compiled.input_shardings, compiled.output_shardings))
+    return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:

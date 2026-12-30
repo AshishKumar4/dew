@@ -12,9 +12,9 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -1089,3 +1089,75 @@ class _Made:
 
     def __call__(self, ordinal: int, value: Record) -> Outputs:
         return self.outputs
+
+
+def _fills(rows: grain.MapDataset | grain.IterDataset) -> tuple[_Mapped, ...]:
+    """The cache reads among `rows` and the datasets they read, each once: the fills an iterator
+    of them starts, finishes when it runs out and closes with it. A cache's own parents are the
+    records it reads, which hold none."""
+    found: dict[int, _Mapped] = {}
+    pending: list[grain.MapDataset | grain.IterDataset] = [rows]
+    seen: set[int] = set()
+    while pending:
+        dataset = pending.pop()
+        if id(dataset) in seen:
+            continue
+        seen.add(id(dataset))
+        if isinstance(dataset, _Mapped):
+            found[id(dataset)] = dataset
+            continue
+        pending.extend(dataset.parents)
+    return tuple(found.values())
+
+
+@contextmanager
+def _closing[Read: (grain.MapDataset, grain.IterDataset, grain.MapDataset | grain.IterDataset)](
+        rows: Read) -> Iterator[Read]:
+    """`rows` read by a probe of the order, its cache fills finished and closed when it is done."""
+    fills = _fills(rows)
+    try:
+        yield rows
+        for fill in fills:
+            fill.finish()
+    finally:
+        for fill in fills:
+            fill.close()
+
+
+class _Filled(grain.IterDataset):
+    """An iterator of indexed rows that owns the cache fills they read: it starts them, finishes
+    them when it runs out, so a fill that read every input publishes, and closes them with it."""
+
+    def __init__(self, parent: grain.IterDataset, fills: tuple[_Mapped, ...]):
+        super().__init__(parent)
+        self._rows, self._fills = parent, fills
+
+    def __iter__(self) -> grain.DatasetIterator:
+        for fill in self._fills:
+            fill.start()
+        return _FilledIterator(self._rows.__iter__(), self._fills)
+
+
+class _FilledIterator(grain.DatasetIterator):
+    def __init__(self, parent: grain.DatasetIterator, fills: tuple[_Mapped, ...]):
+        super().__init__(parent)
+        self._rows, self._fills = parent, fills
+
+    def __next__(self):
+        try:
+            return next(self._rows)
+        except StopIteration:
+            for fill in self._fills:
+                fill.finish()
+            raise
+
+    def get_state(self) -> Mapping[str, object]:
+        return self._rows.get_state()
+
+    def set_state(self, state: Mapping[str, object]) -> None:
+        self._rows.set_state(state)
+
+    def close(self) -> None:
+        self._rows.close()
+        for fill in self._fills:
+            fill.close()

@@ -126,10 +126,11 @@ class RunShape:
     reads hold, each phase's (`rows`, `Loader.batches`), whether a rollout makes each step's batch of the one
     read (`made`), the batches it prefetches (`prefetch`), the examples clock
     it runs on (`examples`, `clocked`), the stages of its batch ramp and the steps each begins at (`ramp`,
-    `stage_starts`), the microbatches a step's batch is read in once decided (`split`: a pooling state's
-    window or the first plan), and the updates its optimizer was built for (`updates`). A fit holds one, each
-    part replaced as the run decides it; the device steps its batches run are their phases'
-    (`PhasePasses.devices`)."""
+    `stage_starts`), the microbatches a step's batch is read in once decided (`split`: a split the run
+    states, a state's window inside an update, or a plan taken), those a resumed or handed state's closed
+    window was laid out at (`laid`, `dew.training._windows.resumed_stepping`), which bind no plan, and the
+    updates its optimizer was built for (`updates`). A fit holds one, each part replaced as the run decides
+    it; the device steps its batches run are their phases' (`PhasePasses.devices`)."""
 
     rows: tuple[int, ...] | None = None
     prefetch: int = PREFETCH_DEPTH
@@ -137,8 +138,15 @@ class RunShape:
     ramp: tuple[Stage, ...] = ()
     stage_starts: frozenset[int] = frozenset()
     split: int | None = None
+    laid: int | None = None
     updates: int | None = None
     made: bool = False
+
+    @property
+    def windowed(self) -> int | None:
+        """The microbatches of the window the run's state holds before its first plan is taken: its split,
+        else the one its window was laid out at (`laid`)."""
+        return self.split if self.split is not None else self.laid
 
     @property
     def cut(self) -> tuple[int, ...] | None:
@@ -152,9 +160,9 @@ class RunShape:
         over every data share, which its evaluations score a validation batch a part at a time in
         (`dew.training.evaluation.Evaluator.microbatch`); a rollout's reads whole, which no split cuts; None
         until both are known."""
-        if self.rows is None or not self.split:
+        if self.rows is None or not (split := self.windowed):
             return None
-        return min(self.rows) // (1 if self.made else self.split)
+        return min(self.rows) // (1 if self.made else split)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -683,13 +691,10 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     prep_micro_sharding = prep_admitted_sharding = None
     if prepares_apart:
         prep_prog = prepare_program(stepping, placement, replicated, split)
-        if replicated.mesh.size == 1:
-            prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given, prepared.updates)
-        else:
-            # Over a mesh its lowering says where the parts it makes lie, which the step takes them by, and
-            # is the one it compiles (row 21092: it was lowered again).
-            preparing, (prep_micros_aval, prep_admitted_aval) = laid_lowering(
-                prep_prog.trace(given, prepared.updates), platforms)
+        # Its lowering says where the parts it makes lie, which the step takes them by, and is the one it
+        # compiles, on one device or many (rows 21092, 21157: it was traced and lowered again).
+        preparing, (prep_micros_aval, prep_admitted_aval) = laid_lowering(
+            prep_prog.trace(given, prepared.updates), platforms)
         prep_micro_aval = None if prep_micros_aval is None else prep_micros_aval[0]
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated

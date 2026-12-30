@@ -52,6 +52,7 @@ from ..sharding import (
     whole_along,
     with_partitions,
 )
+from .pass_published import PassPublished
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -412,11 +413,15 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
     beside them (`[B, S, ...]`), as `compacted` gathers and scatters them: a cross-attention's context
     `[B, C, D]`, its lengths `[B]`, a bias over heads `[B, H, S, S]` or a CSA2 layer's compressed entries
     `[B, S // rate, D]` holds the rows alone, and a pass reading or leaving one runs over every row. A
-    selection the passes share (`Kept`) gathers by its queries, whatever holds it."""
-    return all(_coordinates(leaf) or not isinstance(leaf, jax.Array | np.ndarray) or leaf.ndim == 0
-               or leaf.shape[0] != batch or leaf.shape[:2] == (batch, length)
-               for leaf in jax.tree.leaves(tree, is_leaf=lambda node: _coordinates(node) or isinstance(
-                   node, Kept)))
+    selection the passes share (`Kept`) gathers by its queries, whatever holds it, and a first pass's rows of
+    what its later passes read (`PassPublished`) along their rows, their second axis."""
+    def aligned(leaf) -> bool:
+        if isinstance(leaf, PassPublished):
+            return leaf.holds_tokens(batch, length)
+        return (_coordinates(leaf) or not isinstance(leaf, jax.Array | np.ndarray) or leaf.ndim == 0
+                or leaf.shape[0] != batch or leaf.shape[:2] == (batch, length))
+    return all(aligned(leaf) for leaf in jax.tree.leaves(
+        tree, is_leaf=lambda node: _coordinates(node) or isinstance(node, Kept | PassPublished)))
 
 
 def _coordinates(node) -> bool:
@@ -840,8 +845,10 @@ def _row_axis(leaf, rows: tuple[int, int]) -> int | None:
 
 def _taken_whole(node) -> bool:
     """Whether a compacted pass moves `node` along its rows whole (`compacted`): the call's coordinates, a
-    selection, a memory bank, offsets, or what numbers its blocks."""
-    return _coordinates(node) or isinstance(node, (Kept, MemoryBank, SpanOffsets)) or _numbers_blocks(node)
+    selection, a first pass's rows of what its later passes read, a memory bank, offsets, or what numbers
+    its blocks."""
+    return (_coordinates(node) or isinstance(node, (Kept, PassPublished, MemoryBank, SpanOffsets))
+            or _numbers_blocks(node))
 
 
 def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int, whole=None):
@@ -861,15 +868,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     total (`MemoryBank`) gather and scatter by their rows and tokens, their second and third axes."""
     groups, rows, _ = plan.source.shape
     batch = groups * rows
-    slots = jnp.arange(length)
     axis_of = functools.partial(_row_axis, rows=(batch, length))
-
-    def grouped(leaf, axis: int, held: int) -> jax.Array:
-        moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
-        return _placed_groups(moved.reshape(groups, held, length, *moved.shape[2:]), plan.placed)
-
-    def ungrouped(leaf, axis: int) -> jax.Array:
-        return jnp.moveaxis(leaf.reshape(-1, length, *leaf.shape[3:]), (0, 1), (axis, axis + 1))
+    scattered = functools.partial(_scattered, plan, length=length)
 
     def gathered(leaf, size: int, axis: int = 0) -> jax.Array:
         # An activation of the compacted rows, split along their slots as the call's are (`_slots_as`).
@@ -878,26 +878,13 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                  else _slots_as(plan.gathered(moved, size), moved))
         return jnp.moveaxis(taken, (0, 1), (axis, axis + 1))
 
-    def scattered(full, part, size: int, axis: int = 0) -> jax.Array:
-        if plan.heads is None:
-            def back_rows(held, ran, placed):
-                took = _in_bounds(ran, jnp.maximum(placed, 0))
-                return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 1)), took, held)
-
-            with typed_mesh(plan.placed):
-                return ungrouped(jax.vmap(back_rows)(grouped(full, axis, rows), grouped(part, axis, size),
-                                                     plan.placed[:, :, 0]), axis)
-
-        def back(held, ran, placed):
-            took = _in_bounds(ran, (jnp.maximum(placed, 0), slots))
-            return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 2)), took, held)
-
-        # A compacted row's slot read from its rows whole along their slots, as `Repack.gathered` reads them.
-        ran = whole_along(grouped(part, axis, size), 2)
-        with typed_mesh(plan.placed):
-            return ungrouped(jax.vmap(back)(grouped(full, axis, rows), ran, plan.placed), axis)
-
     def taken(tree, size: int, capacity: int | None):
+        held = [leaf for leaf in jax.tree.leaves(tree, is_leaf=_coordinates) if _coordinates(leaf)]
+        published = any(isinstance(leaf, PassPublished)
+                        for leaf in jax.tree.leaves(tree, is_leaf=_taken_whole))
+        segments = (_coordinates_repacked(held[0], plan, size, capacity).segments if held and published
+                    else None)
+
         def take(leaf, axis: int | None):
             # A part along its rows; the transition's weights where they have any (`axis` None).
             if axis is None:
@@ -909,6 +896,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                 return _coordinates_repacked(leaf, plan, size, capacity)
             if isinstance(leaf, Kept):
                 return leaf.gathered(lambda queries: gathered(queries, size))
+            if isinstance(leaf, PassPublished):
+                return leaf.relaid(lambda each: gathered(each, size, 1), batch, segments)
             if (moved := _rowwise(take, axis_of, leaf)) is not None:
                 return moved
             if _numbers_blocks(leaf):
@@ -927,11 +916,13 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
         def placed(full, each):
             if (moved := _rowwise(put_back, axis_of, full, each)) is not None:
                 return moved
-            # A selection stays the first pass's, which no later one makes anew.
-            held = full if isinstance(full, Kept) else each
-            return held if axis_of(full) is None else scattered(full, each, size)
-        return jax.tree.map(placed, full_tree, part,
-                            is_leaf=lambda node: isinstance(node, (Kept, MemoryBank, SpanOffsets)))
+            # A selection, and a first pass's rows its later passes read, stay the first pass's, which no
+            # later one makes anew.
+            if isinstance(full, Kept | PassPublished):
+                return full
+            return each if axis_of(full) is None else scattered(full, each, size)
+        return jax.tree.map(placed, full_tree, part, is_leaf=lambda node: isinstance(
+            node, (Kept, PassPublished, MemoryBank, SpanOffsets)))
 
     def bucket(size: int, capacity: int | None):
         def run(module, carry):
@@ -953,6 +944,43 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     kept = _in_bounds(jnp.asarray([size == rows for size in plan.sizes]), plan.bucket)
     index = _in_bounds(jnp.asarray(offsets), plan.bucket) + jnp.where(kept, 0, plan.fitted)
     return sown_switch(index, tuple(branches), module, carry)
+
+
+def _grouped(plan: Repack, leaf, axis: int, held: int, length: int) -> jax.Array:
+    """`leaf`'s rows and slots along `axis` grouped as `plan` places them, `held` rows a group
+    (`compacted`)."""
+    moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
+    return _placed_groups(moved.reshape(plan.source.shape[0], held, length, *moved.shape[2:]), plan.placed)
+
+
+def _scattered(plan: Repack, full, part, size: int, axis: int = 0, *, length: int) -> jax.Array:
+    """A compacted pass's `part` (`size` rows a group) scattered back into the call's every row (`full`),
+    slot by slot along its rows' `axis` (`compacted`): a row a compacted row's where its rows hold whole
+    ones (`Repack.heads` None), else each slot its compacted row's as `Repack.gathered` read it."""
+    rows = plan.source.shape[1]
+
+    def ungrouped(leaf) -> jax.Array:
+        return jnp.moveaxis(leaf.reshape(-1, length, *leaf.shape[3:]), (0, 1), (axis, axis + 1))
+
+    if plan.heads is None:
+        def back_rows(held, ran, placed):
+            took = _in_bounds(ran, jnp.maximum(placed, 0))
+            return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 1)), took, held)
+
+        with typed_mesh(plan.placed):
+            return ungrouped(jax.vmap(back_rows)(
+                _grouped(plan, full, axis, rows, length), _grouped(plan, part, axis, size, length),
+                plan.placed[:, :, 0]))
+    slots = jnp.arange(length)
+
+    def back(held, ran, placed):
+        took = _in_bounds(ran, (jnp.maximum(placed, 0), slots))
+        return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 2)), took, held)
+
+    # A compacted row's slot read from its rows whole along their slots, as `Repack.gathered` reads them.
+    ran = whole_along(_grouped(plan, part, axis, size, length), 2)
+    with typed_mesh(plan.placed):
+        return ungrouped(jax.vmap(back)(_grouped(plan, full, axis, rows, length), ran, plan.placed))
 
 
 def _runs_begun(plan: Repack, size: int, trimmed: jax.Array | None) -> jax.Array:

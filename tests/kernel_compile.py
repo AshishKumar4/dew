@@ -16,7 +16,6 @@ from typing import NamedTuple
 
 import compile_records
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
@@ -113,59 +112,69 @@ def lowered_for(fn, args, generation: str, expected: Expected | None = None, *, 
         return traced.lower()
 
 
-@functools.cache
-def left_to_xla(generation: str) -> tuple[dict[str, str], ...]:
-    """What XLA's Rime pass records (`instrumentation.declined_launches`, row 20259) of a plain bf16 product
-    Rime leaves to XLA on the CUDA `generation`, compiled for it alone. None where the same product named on
-    Rime (`explicit`) launches no kernel of Rime's either: a GEMM it cannot plan is a declined launch. Rime
-    stating the two apart ends this (row 21017)."""
-    from dew._rime import composites
-    from dew.telemetry.instrumentation import declined_launches
-
-    def alone(explicit: bool) -> jax.stages.Compiled:
-        return lowered_for(lambda x, w: composites.gemm(x, w, output_dtype=jnp.bfloat16, explicit=explicit),
-                           (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2, generation).compile()
-
-    launched = native_kernels(assembled.binaries(alone(explicit=True)))
-    return declined_launches(alone(explicit=False)) if launched else ()
-
-
 FUSED = Path(__file__).with_name("fused_launches.json")
-"""The launches of Rime's GEMMs that compute more than their product (`fused_products`) in each model flow's
+"""The launches of Rime's GEMMs that do more than their product (`fused_products`) in each model flow's
 Dew programs (`model_flows.FLOWS`) and the frontier step, by the flow and its program's kind: the GPU
-generations it was compiled for (`on`), and by where each was traced (`fused`) how many on each, a site named
-on none of them launching none there (`fused_launches.py` writes it)."""
+generations it was compiled for (`on`), and by where each was traced and what it reads and writes (`fused`)
+how many on each, one named on none of them launching none there (`fused_launches.py` writes it)."""
 
 
-def fused_products(program: jax.stages.Compiled) -> Counter[str]:
-    """A compiled program's launches of Rime's GEMMs that compute more than their product, as each plan says
-    (Rime's `describe_custom_call_attributes`), by the whole name JAX traced each under, its module's path in
-    it, below the function compiled (`jit(...)`, which a program's wrapper names). One left plain is missing
-    here, whether its product is then XLA's or a launch of its own (row 21023); one that lost a part of what
-    it computed beside its product, and not all, is not."""
-    import rime
-
+def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
+    """A compiled program's launches of Rime's GEMMs that do more than their product, by the whole name JAX
+    traced each under, its module's path in it, below the function compiled (`jit(...)`, which a program's
+    wrapper names), without the scope of the composite each was planned as (`instrumentation.Launched.site`),
+    and by the arrays each reads, in no order, and writes, by their types
+    (`bf16 bf16 s32 s32 -> f32`). One does more where its plan says it computes more
+    (`Launched.fused`), or where it reads an integer array beside a grouped product's
+    offsets: its rows through a combine's table, which no plan says yet (row 21180; row 21170: a mixture's
+    combine dropped from its down projection's derivative left every launch a plan calls fused). A scaled
+    product's scales are no such array: it is a plain one, as Rime may leave to XLA. What a launch does
+    beside its product it reads, a gate's other rows, a combine's weights and places, a bias, an accumulator,
+    so one that lost a part and kept another is another launch here, and one left plain is none (row 21023),
+    whether its product is then XLA's or a launch of its own. A part that reads nothing (an activation), lost
+    beside one that does, is the one no launch's arrays tell (row 21180)."""
     from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import launched_calls
 
-    found = Counter()
-    for op in (op for module in hlo.compiled_modules(program) for op in hlo.instructions(module)):
-        if op.custom_call_target == "__rime$kernel":
-            config = json.loads(op.proto.backend_config)["custom_call_backend_config"]
-            if rime.describe_custom_call_attributes(config["attributes"])["fused"]:
-                found[op.proto.metadata.op_name.partition("/")[2]] += 1
+    found: dict[str, Counter[str]] = {}
+    for launch in (each for module in hlo.compiled_modules(program) for each in launched_calls(module)):
+        integers = launch.reads.count("s32")
+        if launch.kind == "rime" and (launch.fused or (launch.fused is not None and integers > 1)):
+            launches = found.setdefault(launch.site or "", Counter())
+            launches[f"{' '.join(sorted(launch.reads))} -> {' '.join(launch.writes)}"] += 1
     return found
+
+
+def _short(stated: Mapping[str, int], launched: Mapping[str, int]) -> bool:
+    """Whether a site's `launched` (`fused_products`) lack one of its `stated`: each of those is met by a
+    launch of its own that writes the same and reads all it reads, or more, as one that does more has lost
+    nothing."""
+    left = Counter(launched)
+    for arrays, count in sorted(stated.items(), key=lambda each: -len(each[0].split())):
+        read, _, written = arrays.partition(" -> ")
+        for has in sorted(left, key=lambda each: len(each.split())):
+            also, _, writes = has.partition(" -> ")
+            if writes == written and Counter(read.split()) <= Counter(also.split()):
+                met = min(count, left[has])
+                left[has] -= met
+                count -= met
+        if count:
+            return True
+    return False
 
 
 def held_fusions(flow: str, kind: str, program: jax.stages.Compiled, target: str) -> None:
     """Raise unless the `flow`'s Dew program `kind`, compiled for the GPU generation `target` as it runs
-    there, launches fused all that is stated of it (`FUSED`), and that is stated: one left plain runs at the
-    product's speed, which Rime may leave to XLA by design (`left_to_xla`), so no other check reads it."""
+    there, launches fused all that is stated of it (`FUSED`, `_short`), and that is stated: one left plain
+    runs at the product's speed, which Rime may leave to XLA by design, so no other check reads it."""
     stated, launched = json.loads(FUSED.read_text())[flow][kind], fused_products(program)
     if target not in stated["on"]:
         raise AssertionError(f"{flow}: {FUSED.name} says nothing of its {kind} on {target}, only on "
                              f"{', '.join(stated['on'])}: write it anew (tests/fused_launches.py)")
-    if lost := {site: f"{launched[site]} of {on[target]}" for site, on in stated["fused"].items()
-                if launched[site] < on.get(target, 0)}:
+    wanted = {site: {arrays: on[target] for arrays, on in launches.items() if target in on}
+              for site, launches in stated["fused"].items()}
+    if lost := {site: {"stated": want, "launched": dict(launched.get(site, {}))}
+                for site, want in wanted.items() if _short(want, launched.get(site, {}))}:
         raise AssertionError(f"{flow}: its {kind} launches fewer fused products on {target} than "
                              f"{FUSED.name} states: {lost}")
 

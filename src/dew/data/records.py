@@ -24,6 +24,7 @@ from typing import Literal, TypeGuard, Union
 
 import numpy as np
 
+from dew._members import declared_type, parameter_type
 from dew._records import JSON, boolean, integer, json_value, numbers, record
 from dew.batch import Batch
 from dew.data.dataset import Loading
@@ -34,12 +35,10 @@ from dew.registry import (
     Configured,
     argument_records,
     class_record,
-    declared_type,
     from_record,
     import_path,
     import_trusted,
     imported,
-    parameter_type,
     read_arguments,
     to_record,
 )

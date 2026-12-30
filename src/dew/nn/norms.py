@@ -29,6 +29,7 @@ from .dense import Dense
 from .derivative_kinds import FieldHook
 from .derivatives import Realization, Statement, bind
 from .kernels import norm_swiglu
+from .parameters import stored_param
 from .precision import (
     at_least_fp32,
     float32_dot_general,
@@ -705,8 +706,8 @@ class RMSNorm(nn.Module):
         weightless norm."""
         if not self.with_scale:
             return None
-        return self.param(
-            'scale',
+        return stored_param(
+            self, 'scale',
             declared(nn.initializers.zeros if self.scale_offset else nn.initializers.ones, self.scale_axes),
             (width,), jnp.float32)
 

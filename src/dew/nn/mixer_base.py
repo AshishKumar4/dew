@@ -276,6 +276,12 @@ class MixerBase:
     """Whether the mixer this kind builds publishes its keys on a loop's first pass and reads them on its
     later ones beside its own where the context names them (`MixerContext.pass_kv`, `PassKV`): attention's."""
 
+    def pass_kv_names(self, name: str) -> tuple[str, ...]:
+        """The names the mixer this kind builds publishes its first pass's keys under for its later passes,
+        its layer's being `name` (`MixerContext.pass_kv`): that name where it reads them (`reads_pass_kv`),
+        none else; a parallel layer's each branch's own (`ParallelMixer`)."""
+        return (name,) if self.reads_pass_kv else ()
+
     draws_init_std = False
     """Whether the mixer this kind builds draws its projections at the context's `init_std` and
     `output_init_std` (lm-engine's `initializer_range`), as attention, Mamba-2 and a dense feed-forward

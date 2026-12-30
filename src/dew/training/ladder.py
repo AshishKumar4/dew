@@ -1,12 +1,14 @@
 """The fit ladder's places (`Rung`), the search and compiler that stand the objective at one (`Ladder`), and
 what a place frees of a start's measured schedule (`kept_at`, `priced`, `predicted_short`): the places
-`dew.training.planning.FitSearch` asks, read off their names and measured buffers."""
+`dew.training.planning.FitSearch` asks, read off their names and measured buffers, the splits it asks of one
+(`walked`), and what it says where none fits (`unplanned`)."""
 
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from concurrent.futures import Future
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from flax import linen as nn
 
@@ -20,6 +22,9 @@ from dew.training.memory import Held, LiveProfile, LiveSet, rung_record
 
 if TYPE_CHECKING:
     from dew.objectives.base import Objective
+    from dew.telemetry.derivations import Recorded
+    from dew.training.candidate import Candidate, ProbeCosts
+    from dew.training.planning import Probe
 
 
 @dataclasses.dataclass(frozen=True)
@@ -219,6 +224,69 @@ class Ask(Protocol):
                  once: bool = False) -> int | None: ...
 
 
+type Quotes = dict[tuple[int, int], tuple[int, int, int]]
+"""Places and splits (each by its index among the places and the candidate splits) by a quote of them: what
+the place frees, the split whose profile priced it and what the start was short by there
+(`FitSearch.quoted`)."""
+
+
+class Jump(NamedTuple):
+    """The place a start's schedule reads as fitting (`FitSearch.jumped`): its rung, the index among the
+    candidate splits of the split it reads it at (where its walk begins, `walked`'s `first`), what the
+    schedule prices it to free and what the start fell short by there, which a miss at it is read against
+    (`FitSearch.moved`)."""
+
+    rung: Rung
+    first: int
+    freed: int
+    short: int
+    coarsest: int = 0
+    """Its walk's lowest split past a fit: above the finest below `first` a process priced short."""
+    closest: bool = False
+    """Whether no place cleared its shortfall where the schedule priced every one: this the place priced to
+    free the most, asked once, a miss of it the search's refusal (row 19633)."""
+    defaults: tuple[Rung, ...] = ()
+    """A closest place's own at each other options setting the ladder holds, which no schedule prices
+    (`kept_at`: a pair of compiles measures what options change): XLA's default effort first, then XLA's
+    defaults, each asked where those before it miss, before the search refuses
+    (`FitSearch.asked_closest`)."""
+
+
+class Lower(Protocol):
+    """A search's step at a split, whether it keeps its narrow copies, the Newton-Schulz stacks it joins at a
+    time (`ns_group`) and whether it keeps its gathered weights (`gathered`), at the objective's rung, lowered
+    (`FitSearch.lower`)."""
+
+    def __call__(self, split: int, narrow: bool, ns_group: int | None, gathered: bool = False,
+                 loop_gathered: bool = False) -> Candidate: ...
+
+
+class Beside:
+    """Steps lowered beside a compile (`FitSearch.beside_start`) by their split and rung, each a deferred
+    result owed to the first ask of its step (`owed`): what its lowering took and recorded, or what it raised,
+    which that ask raises and no compile beside it does."""
+
+    def __init__(self) -> None:
+        self.held: dict[tuple[int, str], Future[tuple[ProbeCosts, Recorded] | None]] = {}
+
+    def hold(self, key: tuple[int, str], lower: Callable[[], tuple[ProbeCosts, Recorded] | None]) -> bool:
+        """`lower`'s outcome held for the ask of `key`'s step once settled, `lower` reading none held for it;
+        whether it lowered without raising."""
+        held: Future[tuple[ProbeCosts, Recorded] | None] = Future()
+        try:
+            held.set_result(lower())
+        except Exception as error:  # A step lowered ahead of its ask: raised by that ask alone (`owed`).
+            held.set_exception(error)
+        self.held[key] = held
+        return held.exception() is None
+
+    def owed(self, key: tuple[int, str]) -> tuple[ProbeCosts, Recorded] | None:
+        """What `key`'s step lowered beside a compile owes its first ask, raising what its lowering raised;
+        None where none was."""
+        held = self.held.pop(key, None)
+        return None if held is None else held.result()
+
+
 class Parted(Protocol):
     """A search's ask of a rung's parted Newton-Schulz variant where its last miss leaves it so
     (`FitSearch.climbed`'s `parted`), from `candidates[first]` (`once`: there alone)."""
@@ -302,3 +370,46 @@ def _changed(rung: Rung, undone: Callable[[Rung], Rung]) -> tuple[tuple[str, JSO
     back = undone(rung)
     names = ("tile", "fused", "narrow", "xla_defaults", "pipelined")
     return tuple((name, getattr(rung, name)) for name in names if getattr(rung, name) != getattr(back, name))
+
+
+def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
+           after: Callable[[int], int | None], *, coarsest: int | None = None) -> int | None:
+    """Start at the saved or forecast split and follow each measured miss up the ladder.
+
+    A fit can expose a coarser fit because XLA reschedules each shape. Of the splits past the first
+    measured miss or the start's lower bound, the coarsest is asked first: its fit ends the walk in one
+    compile (a 4B step that fit at 4 was compiled at 2 before the 1 it ran at). Past its miss the walk
+    descends to the first that misses. A jump from another rung has no measured lower bound on this rung
+    and sets `coarsest` to zero.
+    """
+    index, missed = first, (first if coarsest is None else coarsest) - 1
+    while index is not None:
+        if fits(candidates[index]):
+            if (coarser := missed + 1) < index and fits(candidates[coarser]):
+                return candidates[coarser]
+            while index - 1 > coarser and fits(candidates[index - 1]):
+                index -= 1
+            return candidates[index]
+        missed, index = index, after(index)
+    return None
+
+
+def unplanned(probes: Sequence[Probe]) -> str:
+    """Why no candidate fits: every candidate the plan compiled, and the closest, the most headroom, with its
+    numbers; where none read any, the last, as its compiler refused it (`Probe.refusal`, its own words: XLA's
+    or a PJRT plugin's, a compile's limit or an allocation's)."""
+    gib = 1024 ** 3
+    known = [probe for probe in probes if probe.headroom is not None]
+    closest = max(known, key=lambda probe: probe.headroom or 0) if known else probes[-1]
+    if closest.headroom is None or closest.temp is None or closest.argument is None:
+        said = f"the last, {closest.named()}, its compile refused ({closest.refusal})"
+    else:
+        placed = "" if closest.beside is None else (
+            f" and {closest.beside / gib:.2f} GiB more beside them (outputs no donated argument holds, and "
+            "what the loop keeps outside the step)")
+        said = (f"the closest, {closest.named()}, needs {closest.temp / gib:.2f} GiB of temporaries"
+                f"{placed}, with {closest.argument / gib:.2f} GiB of arguments in use, "
+                f"{-closest.headroom / gib:.2f} GiB more than its tightest device has")
+    return (f"the training step fits no plan of its batch: {said}. Tried "
+            f"{'; '.join(probe.named() for probe in probes)}. Shard the state over more devices "
+            "(fsdp), train fewer parameters or shorter rows, or use a device with more memory")

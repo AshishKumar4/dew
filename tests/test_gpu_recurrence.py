@@ -1,8 +1,8 @@
 """The recurrences on the GPU (G14: no unit tests on GPUs): each native recurrence route's
 cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its own file's property:
 
-- The portable backward as a GPU compiles it, and the SSD port's forward and gradient, finite and on par
-  under every regime (test_recurrence_stability).
+- The portable backward as a GPU compiles it, and the rated scan's forward and gradient on Rime's linear
+  rule, finite and on par under every regime (test_recurrence_stability).
 - The selective scan's accurate forms natively, the least-normal states a fast backward rounds away kept
   exact (test_selective_template).
 - Log-linear attention's bf16 fast levels compiled for the GPU against fla-core's own (log_linear_sites).
@@ -243,7 +243,7 @@ def a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis: str
 
 
 STRESS = "a stress regime a model's draws do not reach"
-"""Why a cell keeps its regime on the GPU: the SSD port's stress inputs, where the GPU's own rounding (TF32,
+"""Why a cell keeps its regime on the GPU: the rated scan's stress inputs, where the GPU's own rounding (TF32,
 `ex2.approx`) meets a regime a flow's ordinary draws never show, every one of them."""
 
 USERS_PRODUCTS = "the portable math's state products at a user's process's precision"
@@ -272,15 +272,16 @@ def portable_cells() -> list[Cell]:
             for claim, check in held.items() for name, regime in stability.ACCELERATED]
 
 
-def ssd_port_cells() -> list[Cell]:
-    """The SSD port's forward and gradient under every regime."""
+def rime_ssd_cells() -> list[Cell]:
+    """The rated scan's forward and gradient on Rime's linear rule under every regime, held to mamba_ssm."""
     return [
-        *(Cell(f"the SSD port stays finite and exact where chunked forms break: {regime}",
-               functools.partial(stability.the_ssd_port_stays_finite_and_exact_where_chunked_forms_break,
+        *(Cell(f"the Rime SSD scan stays finite and exact where chunked forms break: {regime}",
+               functools.partial(stability.the_rime_ssd_scan_stays_finite_and_exact_where_chunked_forms_break,
                                  regime), fault=STRESS)
           for regime in stability.REGIMES),
-        *(Cell(f"the SSD port's gradient is as exact as the recurrence's: {regime}",
-               functools.partial(stability.the_ssd_ports_gradient_is_as_exact_as_the_recurrences, regime),
+        *(Cell(f"the Rime SSD scan's gradient is as exact as the recurrence's: {regime}",
+               functools.partial(stability.the_rime_ssd_scans_gradient_is_as_exact_as_the_recurrences,
+                                 regime),
                fault=STRESS)
           for regime in stability.REGIMES),
     ]
@@ -362,7 +363,7 @@ def log_linear_cells() -> list[Cell]:
 
 
 FAMILIES = {"log-linear fast levels": log_linear_cells, "portable": portable_cells,
-            "SSD port": ssd_port_cells, "selective scan": selective_cells,
+            "Rime SSD scan": rime_ssd_cells, "selective scan": selective_cells,
             "port training: gdn": gdn_port_cells, "port training: kda": kda_port_cells,
             "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one

@@ -29,7 +29,6 @@ from dew.nn.kernels import (
     fla_gdn,
     fla_kda,
     generation,
-    mamba_ssd,
     recurrence_chunk,
     refusals,
     tuning,
@@ -205,7 +204,7 @@ def test_dews_fla_rule_takes_wide_keys_up_to_fla_s_256_in_bf16(width):
                     truth_fn=from_zero(recurrence))
 
 
-@pytest.mark.parametrize("module", [fla_gdn, fla_kda, mamba_ssd], ids=["gated delta", "kimi delta", "mamba2"])
+@pytest.mark.parametrize("module", [fla_gdn, fla_kda], ids=["gated delta", "kimi delta"])
 def test_each_of_a_ports_launches_steps_past_each_config_a_compile_refused_then_keeps_its_last(module):
     """Each launch a port's training step makes (`support.rule_launches`), refused at each config its
     derivation offers in turn as a compile finding a kernel of it spilling refuses one

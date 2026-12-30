@@ -21,9 +21,10 @@ from dew.checkpoints._published import generation
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
-from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded
+from dew.telemetry.records import CheckpointRequested, FitEnded, StepLaunched
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
+from dew.training.contest import settle_for_save
 from dew.training.display import goodput
 from dew.training.interval import Closed, Interval, Reading, Taken, logged_scalars, windowed
 from dew.training.phase_passes import numerics_record
@@ -91,9 +92,6 @@ def saved_checkpoint[L, E](
             # room where a step mid-run is skipped, as a save in flight before it that landed short is.
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
-            for skipped in checkpoints.unsaid():
-                skip = CheckpointSkipped(checkpoints.directory, skipped, checkpoints.needed[skipped])
-                trainer._report(skip, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
             if saved == [True] and linked is not None and scores:
@@ -105,8 +103,21 @@ def saved_checkpoint[L, E](
             trainer._report(event, step,
                             functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
             run.last_local_saved = step
+        skips_reported(trainer, checkpoints, step)
     trainer._display.status("")
     return time.perf_counter() - began
+
+
+def skips_reported[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int) -> None:
+    """Each save skipped for room that no report has told yet (`Checkpoints.unsaid`), reported at `step`."""
+    for skipped in checkpoints.unsaid():
+        trainer._report(skipped, step)
+
+
+def saves_landed[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int) -> None:
+    """Every save in flight landed (`Checkpoints.wait`), one short of room, known as it lands, reported."""
+    checkpoints.wait()
+    skips_reported(trainer, checkpoints, step)
 
 
 def saved_programs(state: TrainState) -> None:
@@ -128,6 +139,8 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
     envelope a persistent and a local save submit (row 4126)."""
     control = {**run.stop_control, **interval.token_control}
     share = DataPartition.of(trainer.device_mesh)
+    # The plan the save states is the one the run goes on with, the state laid out for it.
+    state = settle_for_save(run, state)
     # The rung beside the layout's host fields, which a resume lays out alike (`resumed_layout`).
     laid = _Laid(rung={**trainer._compiler.checkpoint_rung(), "host": list(trainer.layout.host)},
                  training={**trainer.phase_passes.training_record(trainer.objective,
@@ -240,6 +253,16 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None, 
 
         try:
             agreed("goodput reporting", report_goodput)
+        except BaseException as failure:
+            error = failure
+    if error is None:
+        try:
+            # What each step it compiled launched, read beside its FLOP count, which its build waited for.
+            # A step whose launches are unread (no module states them) records none: its plan's candidates
+            # stand.
+            for signature, launched in run.launched.items():
+                if (report := launched.report()) is not None:
+                    trainer._report(StepLaunched(run.signatures[signature], report.record()), run.current)
         except BaseException as failure:
             error = failure
     try:

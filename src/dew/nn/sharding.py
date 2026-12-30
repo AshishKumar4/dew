@@ -541,9 +541,11 @@ def _newly_manual_axes(mesh: jax.sharding.AbstractMesh) -> frozenset[str]:
     return frozenset(axis for axis in mesh.axis_names if axis not in mesh.manual_axes and axis not in owned)
 
 
-def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs,
-                                     out_specs) -> Callable[Arguments, Result]:
-    """`local` in a `shard_map` over every axis the context leaves automatic.
+def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs, out_specs, *,
+                                     over: Collection[str] | None = None) -> Callable[Arguments, Result]:
+    """`local` in a `shard_map` over every axis the context leaves automatic, or, given `over`, over those
+    of them it names alone, the others left to the partitioner within it (a channel walk's portable math,
+    `dew.nn.kernels.diagonal.channel_walk`).
 
     Those the specs do not name go manual too, and the operands are
     replicated over them. A Mosaic kernel (splash, the Mamba-2 SSD scan)
@@ -574,7 +576,7 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     against its replicated type).
     """
     mesh = jax.sharding.get_abstract_mesh()
-    manual = _newly_manual_axes(mesh)
+    manual = _newly_manual_axes(mesh) & (frozenset(mesh.axis_names) if over is None else frozenset(over))
     if not manual:
         return local
     mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,

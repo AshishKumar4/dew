@@ -175,7 +175,7 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     equation of the language's parameters a third (`param_key`: as its region interns them,
     `terms.interned_parameters`), so equal equations of the language are priced once, as the region's terms
     are shared. An input read only where a gather or a dynamic slice takes from it (a paged pool, its page
-    table) is read as much as they take (`_read_bytes`), not whole."""
+    table) is read as much as they take (`_leaf_reads`), not whole."""
     jaxpr = closed.jaxpr
     written = terms.written_equations(jaxpr)
     reached = programs.read_by([equation for equation, _ in written], jaxpr.outvars)
@@ -217,28 +217,34 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
             spec["param_key"] = str(parameters.setdefault(interned, len(parameters)))
         equations.append(spec)
     readers = [equation for equation, _ in written if any(var in reached for var in equation.outvars)]
-    leaf_bytes = [_read_bytes(var, readers) for var in (*jaxpr.constvars, *jaxpr.invars) if var in reached]
-    return equations, leaf_bytes
+    leaves = [var for var in (*jaxpr.constvars, *jaxpr.invars) if var in reached]
+    return equations, _leaf_reads(leaves, readers)
 
 
 _TAKING = frozenset((jax.lax.gather_p, jax.lax.dynamic_slice_p))
 """The rearrangements reading of their first operand only what they take: their outputs' elements."""
 
 
-def _read_bytes(var: jcore.Var, readers: Sequence[jcore.JaxprEqn]) -> float:
-    """The bytes a fused region reads of its input `var`: as much as the gathers and dynamic slices that alone
-    read it take from it (`_TAKING`, their outputs' elements of its type), no more than it holds; all of it
-    where any other equation reads it."""
-    shape, _, itemsize = _typed(var)
-    whole = float(math.prod(shape) * (itemsize or 0))
-    taken = 0.0
+def _leaf_reads(leaves: Sequence[jcore.Var], readers: Sequence[jcore.JaxprEqn]) -> list[float]:
+    """The bytes a fused region reads of each of its inputs `leaves`, in their order, over one pass of its
+    equations `readers`: as much as the gathers and dynamic slices that alone read one take from it
+    (`_TAKING`, their outputs' elements of its type), no more than it holds; all of it where any other
+    equation reads it, or a taking one reads it past its first operand."""
+    taken: dict[jcore.Var, float | None] = dict.fromkeys(leaves, 0.0)
     for equation in readers:
-        if not any(atom is var for atom in equation.invars):
-            continue
-        if equation.primitive not in _TAKING or any(atom is var for atom in equation.invars[1:]):
-            return whole
-        taken += math.prod(_typed(equation.outvars[0])[0]) * (itemsize or 0)
-    return min(whole, taken)
+        for at, atom in enumerate(equation.invars):
+            if not isinstance(atom, jcore.Var) or (held := taken.get(atom)) is None:
+                continue
+            if equation.primitive in _TAKING and at == 0:
+                taken[atom] = held + math.prod(_typed(equation.outvars[0])[0]) * (_typed(atom)[2] or 0)
+            else:
+                taken[atom] = None
+
+    def whole(var: jcore.Var) -> float:
+        shape, _, itemsize = _typed(var)
+        return float(math.prod(shape) * (itemsize or 0))
+
+    return [whole(var) if read is None else min(whole(var), read) for var, read in taken.items()]
 
 
 def price_fused_unsaturated(
@@ -433,7 +439,7 @@ _VIEW_PRIMITIVES = frozenset((
 _UNPRICEABLE_REARRANGES = frozenset((jax.lax.sort_p, jax.lax.dynamic_update_slice_p))
 """Data-dependent rearrangements excluded from memory-bound XLA replay pricing: a sort's comparisons, which
 no byte count states, and an update in place, whose output its operand is (a gather and a dynamic slice
-read what they take, `_read_bytes`)."""
+read what they take, `_leaf_reads`)."""
 
 _REDUCE_JAXPR_PRIMITIVES = frozenset((jax.lax.reduce_window_p, jax.lax.reduce_p))
 """Reduction/window primitives carrying an elementwise combine sub-jaxpr (`_entrywise_combine`)."""

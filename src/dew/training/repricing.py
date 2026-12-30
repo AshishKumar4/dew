@@ -4,14 +4,18 @@ compile runs, each on the link its device groups cross."""
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
+from dew._devices import is_gpu
 from dew.telemetry.instrumentation import WeightGather, gathered_weights, roofline
+from dew.training.memory import pipelines
 
 if TYPE_CHECKING:
     import jax
@@ -69,12 +73,13 @@ class Updated(NamedTuple):
         return split * self.exposed[0] + max(self.seconds, split * self.hideable[0])
 
     def most(self, split: int) -> float:
-        """The most seconds it updates in at `split` microbatches: its most gathers, none hidden."""
+        """An estimate of the seconds it updates in at `split` microbatches, its most gathers none hidden:
+        a compile-only search's (`faster`), no bound of its elapsed time."""
         return self.seconds + split * (self.exposed[1] + self.hideable[1])
 
 
-type Crossing = tuple[WeightGather, str | None]
-"""A weight gather and the mesh axis whose devices it lies within (`crossings`), None for no one axis."""
+type Crossing = tuple[WeightGather, tuple[str, ...]]
+"""A weight gather and the mesh axes its device groups span (`crossings`)."""
 
 
 class Staged(NamedTuple):
@@ -84,11 +89,6 @@ class Staged(NamedTuple):
 
     seconds: float
     crossings: list[Crossing]
-
-    @property
-    def axes(self) -> list[str]:
-        """The axes its gathers cross, each once."""
-        return sorted({axis for _, axis in self.crossings if axis is not None})
 
     def updated(self, mesh: Mesh, rates: Mapping[str, float | None]) -> Updated:
         """Its update (`Updated`), each gather on its axis's link at that link's rate of `rates`
@@ -109,58 +109,59 @@ def staged(candidate: Candidate, executable: jax.stages.Compiled, split: int, ta
     return Staged(seconds, crossings(gathered, mesh))
 
 
-def unpriced(axis: str) -> float | None:
-    """No link's rate (`FitSearch.link_rate`'s default): every weight gather unpriced."""
-    del axis
+def reprices(mesh: Mesh, candidates: Sequence[int], pipelined: bool) -> bool:
+    """Whether a search over `mesh` may price a fit against another place (`FitSearch.repriced`,
+    `FitSearch.outpaced`), known before any step compiles: on a GPU, with another split among `candidates`
+    to try, or another effort, its rungs at XLA's effort where its devices pipeline (`pipelined`,
+    `memory.pipelines`)."""
+    tries = len(candidates) > 1 or (pipelined and pipelines(mesh.size))
+    return tries and is_gpu(mesh.devices.flat[0].platform)
 
 
 def crossings(gathered: Sequence[WeightGather], mesh: Mesh) -> list[Crossing]:
-    """Each of `gathered` with the axis of `mesh` whose device groups hold each of its own (`axis_groups`,
-    `within`), None for one over devices of no one axis."""
-    axes = {axis: axis_groups(mesh, axis) for axis, width in mesh.shape.items() if width > 1}
-    return [(each, next((axis for axis, groups in axes.items() if within(each, groups, mesh.size)), None))
-            for each in gathered]
+    """Each of `gathered` with the axes of `mesh` its device groups span, in the mesh's order: those whose
+    place varies among a group's devices (by device index in the mesh's order, an SPMD program's partition
+    ids), over every group, every device's for one that states none. A group's devices share every other
+    axis's place, so the links of its own axes are the ones it crosses: one axis's, or several's (row 21132:
+    a looped block's weights gathered over its FSDP and sequence devices at once)."""
+    shape, everyone = mesh.devices.shape, (tuple(range(mesh.size)),)
+    crossed = []
+    for each in gathered:
+        places = [np.unravel_index(np.asarray(group), shape) for group in each.groups or everyone]
+        spans = {axis for place in places for axis, held in zip(mesh.axis_names, place, strict=True)
+                 if np.ptp(held) > 0}
+        crossed.append((each, tuple(axis for axis in mesh.axis_names if axis in spans)))
+    return crossed
 
 
 def priced_gathers(crossed: Sequence[Crossing], mesh: Mesh, rates: Mapping[str, float | None]
                    ) -> tuple[tuple[float, float], tuple[float, float]]:
     """A microbatch's weight gathers' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`):
-    each gather (`crossings`) at its fewest and most runs over its axis's link, at that link's rate of
-    `rates`, each device taking the shards its group's others hold; one over devices of no one axis, or of
-    an axis of no rate, none at fewest and unbounded at most."""
+    each gather (`crossings`) at its fewest and most runs, each device taking the shards its group's others
+    hold, at fewest over the fastest link of `rates` it crosses and at most over the slowest, one axis's
+    alike; one across a link of no rate none at fewest and unbounded at most."""
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
-    for each, axis in crossed:
+    for each, axes in crossed:
         held = hideable if each.hidden else exposed
-        rate = None if axis is None else rates.get(axis)
-        if not rate:
+        widest = max(map(len, each.groups), default=mesh.size)
+        if widest == 1:  # A group of one device takes nothing.
+            continue
+        figures = [rate for axis in axes if (rate := rates.get(axis))]
+        if len(figures) < len(axes):
             held[1] = math.inf  # A link of no stated or measured rate: none at fewest, unbounded at most.
             continue
-        widest = max(map(len, each.groups), default=mesh.size)
-        if widest > 1:  # Each device takes the shards its group's others hold.
-            moved = each.bytes * (widest - 1) / widest / rate
-            held[0], held[1] = held[0] + moved * each.runs[0], held[1] + moved * each.runs[1]
+        moved = each.bytes * (widest - 1) / widest  # Each device takes the shards its group's others hold.
+        held[0] += moved / max(figures) * each.runs[0]
+        held[1] += moved / min(figures) * each.runs[1]
     return (exposed[0], exposed[1]), (hideable[0], hideable[1])
 
 
-def axis_groups(mesh: Mesh, axis: str) -> list[frozenset[int]]:
-    """The device groups `mesh`'s `axis` gathers over, by device index in the mesh's order (an SPMD
-    program's partition ids): every other axis's place fixed."""
-    places = np.moveaxis(np.arange(mesh.size).reshape(mesh.devices.shape), mesh.axis_names.index(axis), -1)
-    return [frozenset(row.tolist()) for row in places.reshape(-1, mesh.shape[axis])]
-
-
-def within(gather: WeightGather, links: Sequence[frozenset[int]], devices: int) -> bool:
-    """Whether each of `gather`'s device groups (every device where it states none) lies within one of
-    `links`."""
-    groups = gather.groups or (tuple(range(devices)),)
-    return all(any(set(group) <= link for link in links) for group in groups)
-
-
 def faster(search: FitSearch, split: int, priced: Priced) -> bool:
-    """Whether the step that fit at the place `search` stands on, at `split` microbatches, updates in fewer
-    seconds at most, its own compile's gathers each on its link (`FitSearch.update_priced`, `Updated.most`),
-    than the fit it is priced against at fewest (`Priced.fewest`), every process alike: bounds that overlap
-    tell no faster place, a compile-only search timing none, and the fit stands."""
+    """Whether the step that fit at the place `search` stands on, at `split` microbatches, is estimated to
+    update faster, its own compile's gathers each on its links (`FitSearch.update_priced`, `Updated.most`),
+    than the fit it is priced against (`Priced.fewest`), every process alike: the decision of a compile-only
+    search alone, which times nothing. Its figures are estimates at the device's rates, no bound of either's
+    elapsed time; attached GPUs time the two instead (`attempted`, `dew.training.contest`, row 21134)."""
     read = search.update_priced(split, priced.target)
     cost = None if read is None else read.most(split)
     if all(search.gather(cost is not None and cost < priced.fewest)):
@@ -170,33 +171,96 @@ def faster(search: FitSearch, split: int, priced: Priced) -> bool:
     return False
 
 
-def unpipelined(search: FitSearch, lighter: Sequence[Rung], split: int, named: list[str], priced: Priced
-                ) -> int | None:
-    """`split` at the lightest of `lighter`, the places lighter than `search`'s fit at XLA's effort, each at
-    XLA's default effort, that fits and updates surely faster than the fit at its fewest seconds (`priced`,
-    `Updated.least`): asked while its roofline alone is faster (`FitSearch.cheaper`), taken where its most
-    seconds are fewer (`Updated.most`). Bounds that overlap tell no faster place, a compile-only search
-    timing none: the fit stands, as where a gather's link or runs are unread. The lightest
-    first, then the lightest its miss's live set reads as fitting (`FitSearch.by_shortfall`), in the ladder's
-    order where some process's miss prices them not; None, the search put back at the fit, otherwise
-    (`FitSearch.repriced`)."""
-    fit, rungs = search.rung_now(), list(lighter)
-    while rungs:
-        place = rungs.pop(0)
+class Tried(enum.Enum):
+    """How a place a reprice asked fared (`attempted`): its roofline alone no faster than the fit's update
+    (`DEARER`), fit but estimated no faster (`SLOWER`), fit on attached GPUs and held as the fit's
+    challenger (`CHALLENGED`), or missed (`MISSED`)."""
+
+    DEARER = enum.auto()
+    SLOWER = enum.auto()
+    CHALLENGED = enum.auto()
+    MISSED = enum.auto()
+
+
+type Order = Generator[tuple[Rung, int], Tried, None]
+"""The places and splits a reprice asks in turn (`attempted`), each told how the last fared: the one
+statement of what it asks next, past a miss or not."""
+
+
+def attempted(search: FitSearch, order: Order, named: list[str], priced: Priced) -> int | None:
+    """The split of the first place of `order` that fits and updates surely faster than the fit `priced`
+    reads (`faster`), the search left standing there: each asked while its roofline alone is faster
+    (`FitSearch.cheaper`), named the first time, compiled (`FitSearch.fits_here`), and how it fared
+    (`Tried`) handed back to `order`, which names the next or ends; None, the search put back at the fit,
+    where it ends (row 21136: the one walk every reprice takes, its order and its misses its own)."""
+    fit = search.rung_now()
+    asking = next(order, None)
+    while asking is not None:
+        place, split = asking
         search.at(place)
-        if not search.cheaper(split, priced):
-            break
-        if place not in search.asked:
-            search.asked.append(place)
-            named.append(search.rung())
-        if search.fits_here(split):
-            if faster(search, split, priced):
+        tried = Tried.DEARER
+        if search.cheaper(split, priced):
+            if place not in search.asked:
+                search.asked.append(place)
+                named.append(search.rung())
+            if not search.fits_here(split):
+                tried = Tried.MISSED
+            elif search.timed:
+                # Attached GPUs time the two (`dew.training.contest`): no count bounds either's elapsed time.
+                search.challenged(split)
+                tried = Tried.CHALLENGED
+            elif faster(search, split, priced):
                 return split
-            break
+            else:
+                tried = Tried.SLOWER
+        try:
+            asking = order.send(tried)
+        except StopIteration:  # The order ends: none of its places is taken.
+            asking = None
+    search.at(fit)
+    return None
+
+
+def defaulted(search: FitSearch, lighter: Sequence[Rung], split: int) -> Order:
+    """`split` at each of `lighter`, the places lighter than the fit at XLA's effort, each at XLA's default
+    effort, lightest first: past a miss, the lightest its live set reads as fitting
+    (`FitSearch.by_shortfall`), the rest in the ladder's order where its miss prices them not, none where
+    it prices them and reads none fitting; none past a place that fits or is dearer (row 20922)."""
+    rungs = list(lighter)
+    while rungs:
+        if (yield rungs.pop(0), split) is not Tried.MISSED:
+            return
         _, read, measured = search.by_shortfall(rungs, search.short(search.rung()))
         if read is not None:
             rungs = rungs[rungs.index(read):]
         elif measured:
-            break
-    search.at(fit)
-    return None
+            return
+
+
+def coarsened(search: FitSearch, coarse: int, heavier: Sequence[Rung], *, first: bool = False) -> Order:
+    """`coarse`, the next coarser split than the fit's, at each of the `heavier` remats at the fit's head and
+    options: from the one its miss there reads as fitting (`FitSearch.by_shortfall`: the lightest whose
+    named drops cover the shortfall), each heavier in turn past a miss, that one alone where `first`; none
+    where its miss reads none."""
+    fit = search.rung_now()
+    miss, live = search.misses.get((search.rung(), coarse)), search.live.get((search.rung(), coarse))
+    missed = None if miss is None or live is None else (miss.shortfall, live)
+    rungs = [dataclasses.replace(fit, modules=place.modules) for place in heavier]
+    _, read, _ = search.by_shortfall(rungs, missed)
+    if read is None:
+        return
+    for place in rungs[rungs.index(read):][:1 if first else None]:
+        if (yield place, coarse) is not Tried.MISSED:
+            return
+
+
+def lightened(search: FitSearch, finer: Sequence[int], lighter: Sequence[Rung]) -> Order:
+    """Each of the `finer` splits at each of the `lighter` remats, each keeping more of a recurrence's values
+    the fit recomputes (`keeping.RECURRENT`), whose replay reads memory more than it computes: lightest
+    first, at the fit's head and options, over the finer splits from the coarsest, each miss's forecast
+    naming the next (`FitSearch.after`); the next place past one that fits or is dearer."""
+    fit = search.rung_now()
+    for place in (dataclasses.replace(fit, modules=each.modules) for each in lighter):
+        index: int | None = 0
+        while index is not None and (yield place, finer[index]) is Tried.MISSED:
+            index = search.after(finer, index)

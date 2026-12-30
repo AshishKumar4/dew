@@ -56,8 +56,9 @@ from .kernels.formats import (
     TernaryWeights,
 )
 from .numerics import LowPrecision, refuse_recipe
+from .parameters import drawn_types, stored_param
 from .precision import accumulated, biased, exact_products, float32_dot_general
-from .sharding import abstract, contracted_alike, declared
+from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -111,11 +112,11 @@ def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int,
     if module.has_variable("params", name):
         held = meta.unbox(module.get_variable("params", name))
         if np.shape(held) != tuple(shape):
-            box = abstract(lambda: init(jax.random.key(0), shape, dtype))
+            box = drawn_types(init, shape, dtype)
             names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
             if np.shape(held) == vocabulary_held(tuple(shape), names):
                 return held
-    return module.param(name, init, shape, dtype)
+    return stored_param(module, name, init, shape, dtype)
 
 
 def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:
@@ -618,10 +619,10 @@ class Dense(_LinearEnvelope, nn.Dense):
     def _linear(self, inputs: Array) -> jax.Array:
         width = jnp.shape(inputs)[-1]
         axes = self.kernel_axes
-        kernel = packed_matrix(self, 'kernel', lambda: self.param(
-            'kernel', declared(self.kernel_init, axes), (width, self.features), self.param_dtype))
-        bias = (self.param('bias', declared(self.bias_init, None if axes is None else axes[-1:]),
-                           (self.features,), self.param_dtype) if self.use_bias else None)
+        kernel = packed_matrix(self, 'kernel', lambda: stored_param(
+            self, 'kernel', declared(self.kernel_init, axes), (width, self.features), self.param_dtype))
+        bias = (stored_param(self, 'bias', declared(self.bias_init, None if axes is None else axes[-1:]),
+                             (self.features,), self.param_dtype) if self.use_bias else None)
         if isinstance(kernel, PACKED_FORMATS) and tuple(kernel.shape) != (width, self.features):
             # Checked before any route reads it: a window decoded for the run's recipe takes its own shape.
             raise ValueError(f"{self.name}'s packed kernel is {list(kernel.shape)}, its layer "
@@ -835,10 +836,10 @@ class DenseGeneral(_LinearEnvelope, nn.DenseGeneral):
         init = declared(self.kernel_init, axes)
         drawn = _members(init, batched, flat) if batched else _reshaped(init, flat)
         shape = batch_shape + tuple(inputs.shape[dim] for dim in axis) + features
-        kernel = self.param('kernel', drawn, shape, self.param_dtype)
+        kernel = stored_param(self, 'kernel', drawn, shape, self.param_dtype)
         bias_axes = None if axes is None else (*axes[:batched], *axes[len(axes) - len(features):])
-        bias = self.param(
-            'bias', _reshaped(declared(self.bias_init, bias_axes),
+        bias = stored_param(
+            self, 'bias', _reshaped(declared(self.bias_init, bias_axes),
                               lambda shape: (np.prod(shape[:batched]) * np.prod(shape[-len(features):]),)),
             batch_shape + features, self.param_dtype) if self.use_bias else None
         stored = bias

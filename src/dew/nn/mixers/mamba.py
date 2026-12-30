@@ -415,8 +415,8 @@ class Mamba(nn.Module):
                             spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
                             state_dtype=wide, conv_dtype=wide, dtype=operand, between=self._projected,
                             admitted=admitted,
-                            state_spec=recurrence_selective.state_spec(
-                                recurrence_selective.channel_spec(mixed, mixed)) if decode else None)
+                            state_spec=recurrence_selective.state_spec(recurrence_selective.channel_plan(
+                                mixed, mixed, (mixed, ("rows", "time", "channels")))) if decode else None)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
         gated = out * silu(gate.astype(wide))

@@ -453,7 +453,7 @@ def test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_r
             return batch
     state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
     device, apart = jax.devices()[:2]
-    state = jax.device_put(state, jax.sharding.SingleDeviceSharding(apart))
+    state = jax.device_put(state, jax.sharding.make_single_device_sharding(apart))
     assert state.ema is not None
     mesh = jax.sharding.Mesh(np.array([device]), ("data",))
     policy, _, held = on_devices(state, jax.random.key(0), mesh, reference=referenced(rollout, objective))

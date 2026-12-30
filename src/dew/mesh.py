@@ -116,6 +116,12 @@ DEFAULT_RULES: LogicalAxisRules = (
     ("exp", (EXPERT_AXIS, FSDP_AXIS)),
     ("exp", EXPERT_AXIS),
     ("exp", FSDP_AXIS),
+    # Batching and knot-table stack axes that keep every matrix whole on every device: an explicit None rule
+    # lets `sharding.ruled` honor declarations such as compact grouped LoRA `('groups', None, None)` and
+    # write-control `(LOOP_ROWS, None, None)` instead of falling back to FSDP shape sharding, while retaining
+    # the logical axis for Muon (`muon_axes.BATCH_AXES`).
+    ("groups", None),
+    (LOOP_ROWS, None),
     ("vocab", (FSDP_AXIS, TENSOR_AXIS)),
     ("mlp", TENSOR_AXIS),
     ("mlp", FSDP_AXIS),
@@ -299,12 +305,14 @@ def anchor_mesh_scope(
     if not ambient.empty:
         return contextlib.nullcontext(), ambient
     placed = explicit_placement(jax.typeof(anchor))
+    sh = None if isinstance(anchor, jax_core.Tracer) else getattr(anchor, "sharding", None)
+    if isinstance(sh, jax.sharding.NamedSharding) and isinstance(sh.mesh, jax.sharding.Mesh):
+        if jax_core.trace_state_clean():
+            return jax.set_mesh(sh.mesh), sh.mesh
+        abstract = sh.mesh.abstract_mesh
+        return jax.sharding.use_abstract_mesh(abstract), abstract
     if placed is None:
         return contextlib.nullcontext(), None
-    if jax_core.trace_state_clean():
-        sh = getattr(anchor, "sharding", None)
-        if isinstance(sh, jax.sharding.NamedSharding) and isinstance(sh.mesh, jax.sharding.Mesh):
-            return jax.set_mesh(sh.mesh), sh.mesh
     abstract = placed.mesh.abstract_mesh
     return jax.sharding.use_abstract_mesh(abstract), abstract
 
@@ -319,6 +327,22 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
     row 12225), else are gathered."""
     target = whole_along_placement(x, axis, onto)
     return x if target is None else jax.sharding.reshard(x, target)
+
+
+def sequence_whole[T](tree: T) -> T:
+    """`tree`'s arrays with the sequence axis (`SEQUENCE_AXIS`) taken off each dimension it splits, every
+    other axis there kept (a tensor axis beside it on the rows, and its sums): what a call of whole
+    sequences (`dew.nn.sharding.sequence_shards` 1: one device on the axis, or under `whole`) reads where an
+    Explicit mesh typed its operands split over the axis, whose products XLA refuses as typed (queries' and
+    keys' logits split twice over it); free over one device. Each other array as it is."""
+    def whole(x):
+        placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+        if placed is None or SEQUENCE_AXIS not in spec_axes(placed.spec):
+            return x
+        kept = kept_axes(placed.spec, lambda axis: axis != SEQUENCE_AXIS)
+        return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, kept))
+
+    return jax.tree.map(whole, tree)
 
 
 def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding.NamedSharding | None:

@@ -49,7 +49,7 @@ from dew import _cache
 from dew._facts import Held
 from dew._rime.composites import packing as _rime_packing
 from dew.nn import float_bits
-from dew.nn.copies import WideCopy, wide_copy_of
+from dew.nn.copies import WideCopy
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradients_formed, zero_cotangent
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
@@ -302,11 +302,8 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
 
 
 def _grouped_matrices(lhs, rhs, paired, beside: tuple, group_sizes, layer, *, groups_read: bool) -> tuple:
-    """Resolve `WideCopy`/`wide_read` pairs before grouped normalization so shared-bank slicing preserves
-    both leaves, normalize into grouped form, and unpack masters beside stopped narrow copies."""
-    rhs = wide_copy_of(rhs) or rhs
-    paired = None if paired is None else (wide_copy_of(paired) or paired)
-    beside = tuple(wide_copy_of(matrix) or matrix for matrix in beside)
+    """Normalize grouped matrices (preserving explicit `WideCopy` pairs across shared-bank slicing) and
+    unpack masters beside stopped narrow copies."""
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
 
     def split(matrix):
@@ -392,7 +389,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     read_rhs, read_paired, read_beside = _matrices_grouped(
         *_read_matrices(own_rhs, own_paired, own_beside, weight_copies))
     cotangent, saved, read = combined.read(cotangent, saved, scatter, epilogue=epilogue, first=first,
-                                          named=call.named)
+                                           named=call.named, out_dtype=dtypes[0])
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
     wanted = set(live)

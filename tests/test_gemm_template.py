@@ -955,6 +955,7 @@ def _assert_explicit_cross_claim_and_cycle_gemm_t():
     dimensionally but conflicts with base `(fsdp, tensor)` order still extends to `(fsdp, tensor, data)`."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
+    from dew.nn.kernels.lowered import reached_operations
     from dew.telemetry import hlo, instrumentation
 
     gpu_4d = Mesh(
@@ -970,7 +971,7 @@ def _assert_explicit_cross_claim_and_cycle_gemm_t():
     side_bytes = 132 * 192 * 4
     for arm, choices in (("mapped", {}), ("xla", {"grouped_matmul": "xla"})):
         with jax.set_mesh(gpu_4d), generation.assumed("sm103"), generation.chosen(**choices):
-            comp_4d = jax.jit(
+            low_4d = jax.jit(
                 lambda a, b, s1, s2, g: _vjp_with_cotangent(_additive_sides_gemm_t, g, a, b, s1, s2)
             ).lower(
                 jax.ShapeDtypeStruct((256, 132), jnp.float32, sharding=NamedSharding(gpu_4d, repl)),
@@ -978,20 +979,36 @@ def _assert_explicit_cross_claim_and_cycle_gemm_t():
                 jax.ShapeDtypeStruct((1, 132, 192), jnp.float32, sharding=NamedSharding(gpu_4d, ft_spec)),
                 jax.ShapeDtypeStruct((1, 132, 192), jnp.float32, sharding=NamedSharding(gpu_4d, ds_spec)),
                 jax.ShapeDtypeStruct((1, 132, 192), jnp.float32, sharding=NamedSharding(gpu_4d, fd_spec)),
-            ).compile()
+            )
+            manual_ops = reached_operations(
+                low_4d, lambda op: op.name if op.name == "sdy.manual_computation" else None,
+            )
+            if arm == "mapped":
+                assert manual_ops, "automatic mapped arm did not lower through sdy.manual_computation"
+            comp_4d = low_4d.compile()
             (mod_4d,) = hlo.compiled_modules(comp_4d)
             assert hlo.scheduled(mod_4d)
             out_4d, grad_4d = comp_4d.output_shardings
             assert out_4d.spec == fd_spec, (arm, out_4d)
             assert (grad_4d[2].spec, grad_4d[3].spec) == (ft_spec, ds_spec), (arm, grad_4d)
-            if arm == "xla":
-                # Each 4-way side only gathers one 2-device axis (`side_bytes // 2` materialized),
-                # never a full-side gather (`side_bytes`).
-                for idx, mask in (("s1", (False, False, True, False, False)),
-                                  ("s2", (False, False, False, True, False))):
-                    gathers = instrumentation.weight_gathers(
-                        comp_4d, instrumentation.entry_weights(comp_4d, mask))
-                    assert sum(gathers.values()) <= side_bytes // 2, (idx, gathers)
+            if arm == "mapped":
+                dot_shapes = {
+                    tuple(op.proto.shape.dimensions) for op in hlo.instructions(mod_4d)
+                    if op.opcode in ("dot", "custom-call") and not op.proto.shape.tuple_shapes
+                    and len(op.proto.shape.dimensions) >= 2
+                }
+                assert any(set(sh[-2:]) == {33, 192} for sh in dot_shapes), dot_shapes
+                assert not any(set(sh[-2:]) == {132, 192} for sh in dot_shapes), dot_shapes
+            # Each 4-way side only gathers one 2-device axis (`side_bytes // 2` materialized),
+            # never a full-side gather (`side_bytes`), across both mapped and forced-XLA arms.
+            for idx, mask in (("s1", (False, False, True, False, False)),
+                              ("s2", (False, False, False, True, False))):
+                gathers = instrumentation.weight_gathers(
+                    comp_4d, instrumentation.entry_weights(comp_4d, mask))
+                assert sum(gathers.values()) <= side_bytes // 2, (arm, idx, gathers)
+            both = instrumentation.weight_gathers(
+                comp_4d, instrumentation.entry_weights(comp_4d, (False, False, True, True, False)))
+            assert sum(both.values()) <= side_bytes, (arm, both)
 
     mesh_3d = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 2, 2), ("fsdp", "tensor", "data"),
                    axis_types=(AxisType.Explicit,) * 3)
@@ -1107,6 +1124,76 @@ def _assert_explicit_hook_cell_unit_subset_gemm_t():
             comp, instrumentation.entry_weights(comp, (False, False, True)))
         assert sum(rhs_gathers.values()) <= rhs_bytes // 4, rhs_gathers
         assert sum(mom_gathers.values()) <= mom_bytes // 4, mom_gathers
+
+
+def _assert_explicit_released_row_axis_keeps_column_gemm_t():
+    """When `lhs` and `rhs` both claim `tp` (4-way) and a 32-wide block-local prologue rejects 48-wide
+    `lhs` shards (`192 / 4 = 48 % 32 != 0`), releasing `tp` on rows leaves `tp` available for `rhs`
+    (`512 / 4 = 128`), and when `lhs` claims `(dp, tp)` (`192 / 2 = 96 % 32 == 0`) while `rhs` claims
+    `tp`, both keep legal native shards (`(None, 'dp', 'tp')`)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.mesh import spec_partitions
+    from dew.telemetry import hlo, instrumentation
+
+    mesh_2x4 = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("dp", "tp"),
+                    axis_types=(AxisType.Explicit, AxisType.Explicit))
+    gpu_2x4 = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=8)).reshape(2, 4),
+                   ("dp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+    rng = np.random.default_rng(21169)
+    tp_spec = PartitionSpec(None, None, "tp")
+    a192 = jnp.asarray(rng.standard_normal((128, 192)).astype(jnp.float32))
+    b512 = jnp.asarray(rng.standard_normal((128, 512)).astype(jnp.float32))
+    ct192 = jnp.asarray(rng.standard_normal((1, 192, 512)).astype(jnp.float32))
+
+    def pro32(x_):
+        grouped = x_.reshape(*x_.shape[:-1], -1, 32)
+        return (grouped - jnp.mean(grouped, axis=-1, keepdims=True)).reshape(x_.shape).astype(x_.dtype)
+
+    def run_pro32(x_, y_, *, interpret: bool = True):
+        return gemm.gemm_t(
+            x_, y_, None, out_dtype=jnp.float32,
+            prologue=Hook(hooks.ColumnLocal(pro32, rows_local=True, unit=32), ()),
+            interpret_on_cpu=interpret,
+        )
+
+    want_po, want_pg = _vjp_with_cotangent(
+        lambda x_, y_: _kernel_gradient(pro32(x_), y_, None).astype(jnp.float32), ct192, a192, b512)
+    for tag, a_sp, b_sp, out_sp in (
+        ("shared_tp_released", PartitionSpec(None, "tp"), PartitionSpec(None, "tp"), tp_spec),
+        ("dt_lhs_tp_rhs", PartitionSpec(None, ("dp", "tp")), PartitionSpec(None, "tp"),
+         PartitionSpec(None, "dp", "tp")),
+    ):
+        for arm, choices in (("mapped", {}), ("xla", {"grouped_matmul": "xla"})):
+            with jax.set_mesh(mesh_2x4), generation.assumed("sm103"), generation.chosen(**choices):
+                got_o, got_g = jax.jit(
+                    lambda x_, y_, g_: _vjp_with_cotangent(run_pro32, g_, x_, y_)
+                )(
+                    jax.device_put(a192, NamedSharding(mesh_2x4, a_sp)),
+                    jax.device_put(b512, NamedSharding(mesh_2x4, b_sp)),
+                    jax.device_put(ct192, NamedSharding(mesh_2x4, out_sp)),
+                )
+            assert got_o.sharding.spec == out_sp, (tag, arm, got_o.sharding.spec)
+            assert spec_partitions(got_g[0].sharding.spec, 2) == spec_partitions(a_sp, 2), (tag, arm, got_g)
+            assert spec_partitions(got_g[1].sharding.spec, 2) == spec_partitions(b_sp, 2), (tag, arm, got_g)
+            _assert_vjp_parity(got_o, got_g, want_po, want_pg, f"pro32_{tag}_{arm}")
+
+    with jax.set_mesh(gpu_2x4), generation.assumed("sm103"):
+        comp_pro = jax.jit(functools.partial(run_pro32, interpret=False)).lower(
+            jax.ShapeDtypeStruct((256, 192), jnp.bfloat16,
+                                 sharding=NamedSharding(gpu_2x4, PartitionSpec(None, "tp"))),
+            jax.ShapeDtypeStruct((256, 512), jnp.bfloat16,
+                                 sharding=NamedSharding(gpu_2x4, PartitionSpec(None, "tp"))),
+        ).compile()
+        (mod_pro,) = hlo.compiled_modules(comp_pro)
+        assert hlo.scheduled(mod_pro)
+        assert comp_pro.output_shardings.spec == tp_spec, comp_pro.output_shardings
+        rhs_g = instrumentation.weight_gathers(
+            comp_pro, instrumentation.entry_weights(comp_pro, (False, True)))
+        assert sum(rhs_g.values()) == 0.0, rhs_g
+        pro_widths = {tuple(op.proto.shape.dimensions)[-1] for op in hlo.instructions(mod_pro)
+                      if op.opcode in ("dot", "custom-call") and len(op.proto.shape.dimensions) >= 2}
+        assert 128 in pro_widths and 512 not in pro_widths, pro_widths
 
 
 def _assert_explicit_mapped_meaning_parity_gemm_t():
@@ -1273,6 +1360,7 @@ def _assert_explicit_row_sharded_xla_and_bcast_gemm_t(mesh, lhs, rhs, row_gain, 
     _assert_explicit_offmesh_side_and_compound_partial_gemm_t()
     _assert_explicit_cross_claim_and_cycle_gemm_t()
     _assert_explicit_hook_cell_unit_subset_gemm_t()
+    _assert_explicit_released_row_axis_keeps_column_gemm_t()
     _assert_explicit_mapped_meaning_parity_gemm_t()
 
     def bcast_ref(a, b, rg):

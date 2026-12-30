@@ -158,7 +158,6 @@ from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Lacking, cut_piece, shorter
 from dew.inference.serving_rows import (
-    DenseRows,
     NextPiece,
     PagedRows,
     Row,
@@ -379,9 +378,6 @@ class Server:
             """
             if self.mixed_refusal is None:
                 self._mix(shapes.decoder.cache, variables)
-            elif isinstance(rows, DenseRows) and rows.chunk is not None and prefill_mesh is None:
-                raise ValueError(f"chunked prefill over a dense cache runs in the mixed admitting step, "
-                                 f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
             self.programs.open(model, shapes, self._handed)

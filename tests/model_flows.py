@@ -21,7 +21,7 @@ import importlib.metadata
 import json
 import os
 import pickle
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from functools import cached_property
 from pathlib import Path
 
@@ -33,7 +33,7 @@ import numpy as np
 from arm_arithmetic import drawn_on_the_host
 from generation_support import TOPOLOGY, node_target
 from gpu_flow import Cell, run_cells
-from kernel_compile import held_fusions, left_to_xla
+from kernel_compile import held_fusions
 from model_support import float64_twin
 from reference_error import as_given, assert_as_exact
 from tier_wire import TRUTHS, preparing, unit_needs
@@ -544,8 +544,8 @@ FLOWS = (
 cell): each family that takes a distinct default route on a GPU, its bf16 attention flows twice, under the
 lane's deterministic ops (the template on a GPU's own mainloop) and as a user's process runs it (a
 library's fused kernel where one takes the call, FlashAttention among them, which refuses the lane's), the
-dense fp32 flow on XLA's declared fp32 route, and the SSD port in fp32 too, as a user's process runs it (its
-products in TF32 at the default precision, which the lane's whole fp32 products refuse).
+dense fp32 flow on XLA's declared fp32 route, and the SSD scan on Rime's linear rule in fp32 too, as a user's
+process runs it (its products in TF32 at the default precision, which the lane's whole fp32 products refuse).
 Lightning attention's decay without the delta rule takes the recurrence template on a Hopper or an Ampere GPU
 (an A100's once its output launch's phases were stated apart, row 6233), and its training on a Hopper GPU
 (the fast backward's intermediates in fp32's three parts, `mainloop_backward.fast_backward_form`), an A100's
@@ -855,8 +855,7 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
         if programs is not None:
             programs.save(directory / f"{arm}.programs")
     (directory / ON_DEVICE).write_text(json.dumps({
-        "programs": {**on_device, **refused}, "left": left_to_xla(target.generation),
-        "target": target.generation, "stamp": stamp()}))
+        "programs": {**on_device, **refused}, "target": target.generation, "stamp": stamp()}))
     judge(flow, {}, kind, target)
     programs = need(flow, dew, reference, directory / "truths")
     (directory / NEED).write_text(json.dumps(programs))
@@ -943,22 +942,18 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
             truths.unprepared(f"{flow.name} {name}: {why}", AT_RUN, site=f"{flow.name} {name}")
             if name.endswith(" dew"):
                 held_fusions(flow.name, kind, held[name], stated["target"])
-    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")},
-                  stated["left"])
+    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")})
     return {name: as_given(lambda params, *inputs, program=program: jax.device_get(
                 program(*jax.tree.leaves(params), *inputs))) for name, program in held.items()}
 
 
-def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled],
-                  left: Sequence[Mapping[str, str]]) -> None:
+def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled]) -> None:
     """Raise unless each of the flow's Dew programs runs every launch it planned as one: none XLA's Rime pass
-    declined after partitioning (`instrumentation.declined_launches`, row 20259) but the plain products Rime
-    leaves to XLA on this GPU (`left`, as the prepare read them: `kernel_compile.left_to_xla`), its
-    composite's decomposition run in its place, which check 1 passes at the decomposition's speed."""
+    declined after partitioning (`instrumentation.declined_launches`, row 20259), its composite's
+    decomposition run in its place, which check 1 passes at the decomposition's speed."""
     from dew.telemetry.instrumentation import declined_launches
 
-    declined = {name: found for name, program in programs.items()
-                if (found := [each for each in declined_launches(program) if each not in left])}
+    declined = {name: found for name, program in programs.items() if (found := declined_launches(program))}
     if declined:
         raise AssertionError(f"{flow.name}: XLA's Rime pass declined launches its programs planned: "
                              f"{declined}")

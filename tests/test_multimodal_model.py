@@ -11,6 +11,8 @@ addressing.
 """
 
 import dataclasses
+import datetime
+import enum
 import functools
 import json
 from collections.abc import Mapping
@@ -39,6 +41,7 @@ from recorded_runs import assert_arms_as_recorded
 from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, dew_path, widened
 from safetensors.numpy import load_file
 
+from dew._records import JSON
 from dew.batch import VALIDITY_FIELD
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
@@ -182,6 +185,141 @@ def test_two_models_compare_a_mapping_their_field_declares_data_as_data_and_make
         assert computing_differences(_Labelled, ours, {**ours, name: {"class": "negative"}}).keys() == {name}
     assert computing_differences(_Labelled, ours, {**ours, "widths": {"width": 8}}).keys() == {"widths"}
     assert _MADE == []
+
+
+@dataclasses.dataclass(frozen=True)
+class _Listed:
+    """A record holding a mapping or a bare list, a union of data alone."""
+
+    held: Mapping[str, JSON] | list
+
+
+class _Mode(enum.Enum):
+    FAST = "fast"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Moded:
+    """A record holding a mapping or an enum's member, which it records as its value."""
+
+    held: Mapping[str, JSON] | _Mode
+
+
+@dataclasses.dataclass(frozen=True)
+class _Timed:
+    """A record holding a mapping or a duration, which it records as its text."""
+
+    held: Mapping[str, JSON] | datetime.timedelta
+
+
+def test_a_mapping_a_union_of_data_declares_reads_back_as_written_whatever_member_it_spells():
+    """A choice's criteria, a union of data alone (`Mapping[str, JSON] | Sequence[str]`), holds a mapping
+    that spells a shared module's reference or a function's record, which reads back as the data it is and
+    compares as data (row 21128: it was read as a reference to a module none shared, and raised), and a
+    model's fields' schema makes no default (`dew._members.member_schema`, which the flags read the defaults
+    of, made, `member_fields`; row 21129)."""
+    from flax import linen as nn
+
+    from dew._computing import computing_differences
+    from dew.decision.questions import Choice
+    from dew.registry import from_record, record_read, to_record
+
+    for criteria in ({"shared": 1}, {"share": 1, "class": "dew.nn:Dense"}, {"function": "os:getcwd"}):
+        choice = Choice("Pick access", criteria)
+        record = to_record(choice, Choice)
+        assert from_record(Choice, record) == choice, record
+        assert computing_differences(Choice, {"criteria": criteria}, {"criteria": dict(criteria)}) == {}
+        for held in (_Listed(criteria), _Moded(criteria), _Timed(criteria)):
+            assert from_record(type(held), to_record(held, type(held))) == held
+    # A union admitting a member reads its spelling as the member, as before.
+    assert record_read(nn.Module | Mapping[str, int], {"shared": 1}).how == "shared"
+    from dew._members import member_fields, member_schema
+
+    _MADE.clear()
+    assert list(member_schema(_Labelled)) == ["labels", "names", "tags", "widths", "width"] and _MADE == []
+    assert [name for name, *_ in member_fields(_Labelled)] == list(member_schema(_Labelled)) and _MADE
+
+
+def test_a_scalar_a_union_holds_beside_data_reads_back_as_its_one_member_a_record_holds_as_itself():
+    """A union of data and one member a record holds as itself, an enum's member (its value) or a duration
+    (its text), reads a scalar back as that member (row 21177: `Mode.FAST` read back as `"fast"`, a
+    duration as its text); a union of two such members keeps the text as written, which either spells, and
+    a literal of a union is read as written beside its scalar member (a loop's `remat="auto"` and
+    `gathered="sharded"` beside their `bool`)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.registry import from_record, to_record
+
+    loops = (Loop(2, layers=(0, 1), remat="auto", gathered="sharded"), Loop(2, layers=(0, 1), remat=True))
+    for held in (_Moded(_Mode.FAST), _Timed(datetime.timedelta(minutes=5)), _Spelled("fast"), *loops):
+        assert from_record(type(held), to_record(held, type(held))) == held, to_record(held, type(held))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Spelled:
+    """A record holding a text or an enum's member, both spelled by the one text."""
+
+    held: str | _Mode
+
+
+def test_a_factorys_scalar_argument_reads_as_the_member_its_parameter_declares():
+    """A record of a factory function reads each scalar argument as its parameter's annotation reads it, as a
+    field's own does: a union of data and an enum, the enum's member by its value; an enum or a duration
+    declared alone, optional or not, the member (row 21204: a function's text was passed as written but where
+    it declared a duration, `"fast"` handed to a `Mapping[str, JSON] | Mode` parameter as the text), a flag a
+    boolean enum's member where its parameter declares one (row 21220: a flag was passed as written whatever
+    its parameter declared). A union of two members either spells keeps it as written, a flag a plain `bool`
+    parameter's."""
+    from dew._records import recorded_duration
+    from dew.registry import from_record
+
+    five = datetime.timedelta(minutes=5)
+    made = {"_moded_by": (_Moded, "fast", _Mode.FAST), "_mode_by": (_Moded, "fast", _Mode.FAST),
+            "_timed_by": (_Timed, recorded_duration(five), five),
+            "_spelled_by": (_Spelled, "fast", "fast"), "_switched_by": (_Switched, True, _Switch.ON),
+            "_flagged_by": (_Switched, True, True), "_either_by": (_Switched, False, False)}
+    for factory, (built, argument, held) in made.items():
+        record = {"class": f"{__name__}:{factory}", "fields": {"held": argument}}
+        assert from_record(built, record) == built(held), (factory, from_record(built, record))
+
+
+class _Switch(enum.Enum):
+    ON = True
+    OFF = False
+
+
+@dataclasses.dataclass(frozen=True)
+class _Switched:
+    """A record holding a mapping, a flag or a boolean enum's member, which it records as its flag."""
+
+    held: Mapping[str, JSON] | bool | _Switch
+
+
+def _switched_by(held: Mapping[str, JSON] | _Switch) -> _Switched:
+    return _Switched(held)
+
+
+def _flagged_by(held: bool) -> _Switched:
+    return _Switched(held)
+
+
+def _either_by(held: bool | _Switch) -> _Switched:
+    return _Switched(held)
+
+
+def _moded_by(held: Mapping[str, JSON] | _Mode) -> _Moded:
+    return _Moded(held)
+
+
+def _mode_by(held: _Mode | None = None) -> _Moded:
+    return _Moded(held)
+
+
+def _timed_by(held: datetime.timedelta) -> _Timed:
+    return _Timed(held)
+
+
+def _spelled_by(held: str | _Mode) -> _Spelled:
+    return _Spelled(held)
 
 
 def _logits(model):

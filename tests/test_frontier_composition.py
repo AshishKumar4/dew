@@ -366,19 +366,17 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     manual region on a compile-only client); and every route takes the kernel its target prefers
     (`Route.kernel == Route.preferred`), none generic for a refusal no one named, but a derivative handed to
     the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967); and every launch
-    it planned runs as one, none XLA's Rime pass declined after partitioning but the plain products Rime
-    leaves to XLA (`left_to_xla`, row 20259), and those fused with what reads them are launched so: its
-    experts' and its residual streams' reads, forward and back (`held_fusions`, row 21023). Its experts'
-    exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
-    (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
-    from kernel_compile import held_fusions, left_to_xla
+    it planned runs as one, none XLA's Rime pass declined after partitioning (row 20259), and those fused
+    with what reads them are launched so: its experts' and its residual streams' reads, forward and back
+    (`held_fusions`, row 21023). Its experts' exchange and scatter cliffs are the H100 step's, which lowers
+    its dispatch alike (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
+    from kernel_compile import held_fusions
 
     from dew.telemetry.instrumentation import declined_launches
 
     trainer, ahead, taken = sm103_step()
     assert ahead.starts and trainer.executable is not None
-    left = left_to_xla("sm103")
-    assert not [each for each in declined_launches(trainer.executable) if each not in left]
+    assert not declined_launches(trainer.executable)
     held_fusions("the frontier step", "train", trainer.executable, "sm103")
     # A reverse pass's derivative products Rime's GEMMs hand to the ordinary ones are the selector's by design
     # (a handoff); its grouped products whose hooks Rime's element programs do not say (a side read over whole
@@ -737,22 +735,24 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
 
     def _is_a_grad(ops: Sequence[tuple[tuple[int, ...], str]],
                    res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
-        """Unambiguous 3D `dA` `dot_general` (`normed [T, width]` x `d_low [T, knots, rank]` -> 3D
-        permutation of `(knots, width, rank)`), mathematically disjoint from 2D `dB` `grouped_tgmm`."""
-        a_shapes = ((knots, width, rank), (width, knots, rank), (knots, rank, width))
+        """Unambiguous `dA` `dot_general` (`normed [T, width]` x `d_low [T, depth]` -> `(width, depth)` or
+        3D `(knots, width, rank)` permutation), mathematically disjoint from `dB` `grouped_tgmm`."""
+        a_shapes = ((width, depth), (knots, width, rank), (width, knots, rank), (knots, rank, width))
         if not any(sh in a_shapes for sh, _ in res):
             return False
         x_rows = {math.prod(sh[:-1]) for sh, dt in ops
                   if dt == "bf16" and len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows
                   and sh[-1] == width}
-        low_rows = {math.prod(sh[:-2]) for sh, dt in ops
-                    if dt == "bf16" and len(sh) >= 3 and sh[-2:] == (knots, rank)}
+        low_rows = ({math.prod(sh[:-1]) for sh, dt in ops
+                     if dt == "bf16" and len(sh) >= 2 and sh[-1] == depth}
+                    | {math.prod(sh[:-2]) for sh, dt in ops
+                       if dt == "bf16" and len(sh) >= 3 and sh[-2:] == (knots, rank)})
         return bool(x_rows & low_rows)
 
     def _is_b_grad(ops: Sequence[tuple[tuple[int, ...], str]],
                    res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
         """Unambiguous 2D `dB` contraction (`low [local_rows, depth]` x `d_out [local_rows, width]` ->
-        `[(1,) depth, width]`), mathematically disjoint from 3D `dA`."""
+        `[(1,) depth, width]`), mathematically disjoint from `dA`."""
         return (any(sh[-2:] in ((depth, width), (width, depth)) for sh, _ in res)
                 and any(dt == "bf16" and len(sh) >= 2 and sh[-1] == depth
                         and math.prod(sh[:-1]) in valid_rows for sh, dt in ops)
@@ -761,9 +761,13 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
 
     gmm = [c for c in launched_calls if c.kind == "rime" and c.name in ("gemm", "grouped_gmm")]
     tgmm = [c for c in launched_calls if c.kind == "rime" and c.name == "grouped_tgmm"]
-    fwd_a = any(any(sh == (knots, width, rank) and dt == "bf16" for sh, dt in ops)
+    fwd_a = any(any(sh in ((width, depth), (knots, width, rank)) and dt == "bf16" for sh, dt in ops)
                 and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
-                        for sh, dt in ops) for ops, _ in dots)
+                        for sh, dt in ops)
+                and any((len(sh) >= 2 and sh[-1] == depth and math.prod(sh[:-1]) in valid_rows)
+                        or (len(sh) >= 3 and sh[-2:] == (knots, rank) and math.prod(sh[:-2]) in valid_rows)
+                        for sh, _ in res)
+                for ops, res in dots)
     fwd_b = (any(any(_is_b(sh) and dt == "bf16" for sh, dt in ops)
                  and any(_is_low(sh, dt) for sh, dt in ops) for ops, _ in dots)
              or any(any(_is_low(sh, dt) for sh, dt in c.signature[0])
@@ -772,7 +776,8 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
     b_tgmm = [c for c in tgmm if _is_b_grad(c.signature[0], c.signature[1])]
     assert fwd_a and fwd_b and rev_a and b_tgmm, (
         fwd_a, fwd_b, rev_a, [(c.name, c.signature) for c in tgmm],
-        [(ops, res) for ops, res in dots if any(width in sh and rank in sh for sh, _ in (*ops, *res))][:8],
+        [(ops, res) for ops, res in dots
+         if any(width in sh and (rank in sh or depth in sh) for sh, _ in (*ops, *res))][:8],
     )
     for b_call in b_tgmm:
         low_ops = [sh for sh, dt in b_call.signature[0]

@@ -174,8 +174,8 @@ def _check_exit_coda_rng_keys_across_drivers() -> None:
     seen_pass_rngs: list[object] = []
     orig_opened = looping._Passes.opened
 
-    def _spy_opened(self, module, x):
-        out = orig_opened(self, module, x)
+    def _spy_opened(self, module, x, passes=None):
+        out = orig_opened(self, module, x, passes)
         seen_pass_rngs.append(self.pass_rngs)
         return out
 
