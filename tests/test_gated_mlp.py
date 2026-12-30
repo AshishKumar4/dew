@@ -314,10 +314,11 @@ def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refus
         y, pull = jax.vjp(applied, params, x)
         return y, pull(dy)
 
-    # A GPU program lowered names Rime's attention: a B300's default is cuDNN's, which a host whose cuDNN
-    # plans with no device alone lowers, and the projections' epilogues are this witness's.
-    lowers = gpu is not None and not isinstance(expected, list)
-    held = kernels.Kernels(**named, **({"attention": "rime"} if lowers else {}))
+    # A GPU's bf16 decoder names Rime's attention: a B300's bf16 default is cuDNN's, which a host whose cuDNN
+    # plans with no device alone lowers (an fp32 one's is none of cuDNN's), and the projections' epilogues are
+    # this witness's.
+    bf16 = gpu is not None and "dtype" not in fields
+    held = kernels.Kernels(**named, **({"attention": "rime"} if bf16 else {}))
     with kernels.use(held), jax.default_matmul_precision("tensorfloat32"):
         if isinstance(expected, list):
             target = generation.assumed(gpu) if gpu else on_the_host()

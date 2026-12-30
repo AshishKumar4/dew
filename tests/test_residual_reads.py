@@ -1657,7 +1657,6 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     from test_loop import tiny
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.kernels import generation
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.telemetry import hlo
 
@@ -1672,9 +1671,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
         def loss(params):
             return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
 
-        # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
-        with (jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))),
-              generation.chosen(attention="rime")):
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
             compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
         return sum(each.opcode == "fusion" or each.custom_call_target == "__rime$kernel"
                    or "cublas" in (each.custom_call_target or "")
