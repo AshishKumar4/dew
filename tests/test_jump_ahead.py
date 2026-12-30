@@ -619,7 +619,7 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     at four microbatches, not at two, where a remat fits at two: its plan takes the remat at two
     microbatches, whose update its compiled programs read as faster, each microbatch reading every expert's
     weights (row 16509), where the search, which reads memory alone, took four microbatches recomputing
-    nothing. The remat at two compiles first (`FitSearch.outpaced`); on one device, no weight gathered, the
+    nothing. The remat at two compiles first (`repricing.outpaced`); on one device, no weight gathered, the
     four's floor is its model's work alone (`repricing.Floor`), which bounds them under the remat's update,
     so they compile too and are repriced to the remat (row 21183: an uncompiled roofline, no bound, priced
     them slower and left them uncompiled). Its kernels XLA's, which the pricing reads as any program, to
@@ -650,22 +650,24 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
 
 
-def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_fast_fsdp_link(tmp_path, monkeypatch):
+def test_a_two_gpu_hybrids_start_compiles_its_finer_split_and_keeps_each_links_plan_under_its_figure(
+        tmp_path, monkeypatch):
     """The hybrid above over two GPUs' FSDP mesh, its run stating no FSDP link, its gathers priced at the
     figure a resumed run read for the placement they span (`link_topology`), read as its mesh is placed,
     before its search compiles a step (`StepCompiler.calibrated`, row 21131). Its start, missing at two
     microbatches recomputing nothing, compiles the remat at two and prices its update at most against the
-    finer split's floor (`FitSearch.outpaced`, `repricing.Floor`): over a slow link the four calls' gathers
-    at fewest are past the remat's update, and the plan takes the remat at two, the finer split never
-    compiled; over a fast one nothing bounds the finer split above it, which compiles and fits, and its
-    fit, whose gathers at four microbatches outweigh the remat's at two, is repriced to the remat
-    (`FitSearch.repriced`; row 21135). Each plan is kept under the figure that priced it:
-    the fast run searches its own, never the slow run's record, and the slow run again starts at its own
-    (row 21137: records were kept under the run's stated FSDP rate alone, none here). Its devices' room is
-    halfway between what its step at two microbatches holds recomputing nothing and what its remats there
-    hold, each as its search compiles it under a limit (`planned`), which holds more than with room to spare
-    (a routed expert's derivative at 'save_dot_except_mlpwi', 0.89 GiB of temporaries with room to spare,
-    0.93 under a limit that room fit)."""
+    finer split's floor (`repricing.outpaced`, `repricing.Floor`). Every collective of the remat's update
+    priced (row 21332: its expert all-to-alls and its gradients' reductions over the slow link, 7.6 s at
+    most), the four calls' gathers at fewest (2.4 s) bound the finer split above it over neither link: it
+    compiles and fits, and over the slow link its update at fewest (6.5 s) is below the remat's at most, so
+    the plan keeps it; over a fast one its gathers at four microbatches outweigh the remat's at two, and
+    it is repriced to the remat (`FitSearch.repriced`; row 21135). Each plan is kept under the figure that
+    priced it: the fast run searches its own, never the slow run's record, and the slow run again starts at
+    its own (row 21137: records were kept under the run's stated FSDP rate alone, none here). Its devices'
+    room is halfway between what its step at two microbatches holds recomputing nothing and what its remats
+    there hold, each as its search compiles it under a limit (`planned`), which holds more than with room to
+    spare (a routed expert's derivative at 'save_dot_except_mlpwi', 0.89 GiB of temporaries with room to
+    spare, 0.93 under a limit that room fit)."""
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import chosen
@@ -690,9 +692,9 @@ def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_fast_fsdp_
             plans.append((plan["split"], plan["remat"] is not None,
                           [(probe["split"], probe["fits"]) for probe in plan["probes"]]))
     (slow, recomputes, asked), (fast, fast_recomputes, fast_asked), (again, _, again_asked) = plans
-    assert (slow, recomputes, fast, fast_recomputes, again) == (2, True, 2, True, 2), plans
-    assert (4, True) not in asked and (4, True) in fast_asked and (1, False) in fast_asked, plans
-    assert (1, False) not in again_asked, plans
+    assert (slow, recomputes, fast, fast_recomputes, again) == (4, False, 2, True, 4), plans
+    assert (4, True) in asked and (4, True) in fast_asked and (1, False) in fast_asked, plans
+    assert again_asked == [(4, True)], plans
 
 
 @contextlib.contextmanager

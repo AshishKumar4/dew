@@ -1879,9 +1879,9 @@ class StepCompiler[L, E](Ladder[L, E]):
             if kept:
                 self._plans = {**{key: plan for key, plan in self._plans.items() if key[0] != layout}, **held}
 
-    def keep_plan(self, key: tuple[str, Hashable], rung: dict[str, JSON], split: int, policy: tuple) -> None:
-        """Keep this process's plan of the step under `key` (`plan_key`: its batch's layout and program, read
-        where its step was compiled, its phase's, whichever phase the run is in when it is kept)."""
+    def keep_plan(self, key: tuple[str, Hashable], rung: JSON, split: int, policy: tuple | None) -> None:
+        """Keep a plan of the step under `key` (`plan_key`: its batch's layout and program, its phase's): this
+        process's search's, under its `policy`, else (None) one replayed as a checkpoint's (`contest`)."""
         layout, passes = key
         # This process's plan of the step, in place of a resumed checkpoint's rung for its layout.
         self._plans.pop((layout, None), None)
@@ -1981,7 +1981,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 gathered_for(candidate.copies), hosted=stepping.resting(candidate.shardings)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
-            remat=self.remat, relaid=settings.diloco is None, ahead=self.ahead,
+            remat=self.remat, relaid=settings.diloco is None, contests=stepping.contests, ahead=self.ahead,
             provisional=provisional, stated_remat=stated, executables=self._executables,
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,

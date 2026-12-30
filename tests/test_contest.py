@@ -26,16 +26,18 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
 from dew.data.dataset import Loader
-from dew.state import TrainState
+from dew.state import Open, TrainState
 from dew.training import Layout, Trainer, TrainerAdvanced, contest as contests
 from dew.training._fit import FitRun
 from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
 from dew.training.contest import (
+    ALONE,
     ORDER,
     TIMED,
     Contest,
     Contestant,
+    Deferred,
     Settle,
     Settled,
     contests_ended,
@@ -43,8 +45,8 @@ from dew.training.contest import (
     window,
 )
 from dew.training.memory import CodeBounded
-from dew.training.planning import FitSearch
-from dew.training.repricing import Priced, Tried, alike, attempted
+from dew.training.planning import FitSearch, PlanRefused
+from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
 
 
 @pytest.fixture
@@ -53,7 +55,8 @@ def faked(monkeypatch) -> SimpleNamespace:
     boundary, the fake state's own; and the layouts it asks (`lay`), each a new window size."""
     held = SimpleNamespace(now=0.0, laid=[])
     monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: held.now))
-    monkeypatch.setattr(contests, "update_open", lambda state, phase: state.open)
+    monkeypatch.setattr(contests, "update_open",
+                        lambda state, phase: Open(int(state.open), update=state.update))
 
     def lay(state, window):
         held.laid.append(window)
@@ -80,19 +83,24 @@ def _contestant(faked: SimpleNamespace, seconds: float, name: str, ran: list[str
         ran.append(name)
         faked.now += seconds
         within = (state.within + 1) % calls
-        return SimpleNamespace(open=within > 0, within=within, window_size=object()), jnp.zeros(())
+        # An update named by the updates committed before it, one more where this call commits.
+        update = state.update + (within == 0)
+        stepped = SimpleNamespace(open=within > 0, within=within, window_size=object(), update=update)
+        return stepped, jnp.zeros(())
 
     return Contestant(_Compiled(name), step, code, window, name)
 
 
 def _noted(into: list) -> Settle:
-    """A contest's settling noted in `into`: the plan taken, the one let go, how, and whether active."""
-    return lambda taken, gone, settled, active: into.append((taken.planned, gone.planned, settled, active))
+    """A contest's settling noted in `into`: the plan taken, the one let go (none never compiled), how, and
+    whether active."""
+    return lambda taken, gone, settled, active: into.append(
+        (taken.planned, None if gone is None else gone.planned, settled, active))
 
 
 def _run(contest: Contest, calls: int, state=None) -> tuple[SimpleNamespace, list[str]]:
     """`calls` calls of `contest` from `state` (a fresh one), with the count it states before each."""
-    state = SimpleNamespace(open=False, within=0, window_size=object()) if state is None else state
+    state = SimpleNamespace(open=False, within=0, window_size=object(), update=0) if state is None else state
     counted = []
     for _ in range(calls):
         counted.append(contest.counted)
@@ -106,6 +114,8 @@ class _Run:
 
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
+        self.signatures: dict = {}
+        self.signature: str | None = None
 
 
 def _held(contest: Contest, code: int, run: _Run | None = None, signature: str = "signature") -> _Run:
@@ -132,7 +142,9 @@ def test_a_contest_runs_the_two_in_turn_and_holds_the_faster_as_its_signatures_o
     assert ran == [("plan", "challenger")[each] for each in ORDER] == counted + more, ran
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
     assert run.compiled.values() == [(contest, "challenger")] and run.compiled.bytes == 7
-    assert run.launched == {"signature": "challenger"} and faked.laid == []
+    # Each turn held its entry again, no compile made (row 21311).
+    assert run.compiled.made == 1, run.compiled.made
+    assert faked.laid == []
     _run(contest, 2, state)
     assert ran[len(ORDER):] == ["challenger"] * 2, ran
 
@@ -164,7 +176,7 @@ def test_a_save_inside_a_contest_settles_on_the_runs_plan_and_states_that_plans_
     saved = settle_for_save(run, state)
     assert faked.laid == laid and (saved is state) == (not laid), faked.laid
     assert settled == [("plan", "challenger", Settled("plan", by="a save"), True)], settled
-    assert run.launched == {"signature": "plan"} and run.compiled.values() == [(contest, "plan")]
+    assert run.compiled.values() == [(contest, "plan")]
     _run(contest, 2, saved)
     assert ran == [("plan", "challenger")[each] for each in ORDER[:updates]] + ["plan"] * 2, ran
 
@@ -241,10 +253,10 @@ def test_an_update_another_signatures_step_shares_moves_the_contest_on_untimed(f
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _held(contest, 2)
     for _ in ORDER:
-        assert contest.met(0, opened=False)
+        assert contest.met(0, Open())
         state, _ = _run(contest, 1)
         assert state.open
-    assert contest.met(0, opened=False)
+    assert contest.met(0, Open())
     assert ran == [("plan", "challenger")[each] for each in ORDER], ran
     assert settled == [("plan", "challenger", Settled("plan", by="shared updates"), True)], settled
     assert run.compiled.values() == [(contest, "plan")]
@@ -260,10 +272,10 @@ def test_a_contest_joins_an_update_another_step_opened_at_the_plan_of_its_window
                                                                         calls=2))
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _held(contest, 2)
-    assert not contest.met(3, opened=True) and contest.joining is None
-    assert contest.met(4, opened=True)
+    assert not contest.met(3, Open(1, update=0)) and contest.joining is None
+    assert contest.met(4, Open(1, update=0))
     assert run.compiled.values() == [(contest, "challenger")]
-    opened = SimpleNamespace(open=True, within=1, window_size=object())
+    opened = SimpleNamespace(open=True, within=1, window_size=object(), update=0)
     state, _ = _run(contest, 1, opened)
     assert not state.open and contest.at == 0 and contest.joining is None
     assert run.compiled.values() == [(contest, "plan")]
@@ -275,18 +287,181 @@ def test_a_contest_joins_an_update_another_step_opened_at_the_plan_of_its_window
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
 
 
-def test_a_contests_runs_steps_launch_its_plans_record_made_once(faked):
-    """A contest held in a fit's steps (`FitRun.hold_step`) states what its plan launches as the record its
-    plan's contestant made (`Contestant.launched`), none made again for the same plan, whose role callbacks
-    would log each read twice (row 21279); settling states the taken plan's."""
+def test_an_update_another_layout_ends_and_opens_again_at_its_window_moves_the_contest_on(faked):
+    """At two batches an update, layouts A, B, B, A: the contest, A's step, begins an update; B's step ends
+    it and B's next opens another at the same window; A, met inside that one, reads it as another step's by
+    its name (`Open.update`, the updates committed before it), not by its window's size: its own update
+    moves it on untimed, and it joins B's at the plan of its window, none of its own begun (row 21329: read
+    by its size alone, B's update was A's own, timed as one whole, and A's turn never moved on)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2, calls=2),
+             _contestant(faked, 1.0, "challenger", ran, 1, 4, calls=2))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    _held(contest, 2)
+    state, _ = _run(contest, 1)
+    assert state.open and contest.begun and contest.at == 0
+    assert contest.met(2, Open(1, update=1))
+    assert (contest.at, contest.begun, contest.joining, contest.seconds) == (1, False, 0, ([], []))
+    state, _ = _run(contest, 1, SimpleNamespace(open=True, within=1, window_size=object(), update=1))
+    assert not state.open and contest.at == 1 and ran == ["plan", "plan"], ran
+
+
+def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower_than_its_floor(faked):
+    """A start on attached GPUs takes the remat at the coarser split and holds the finer split uncompiled,
+    with its floor (`repricing.outpaced`, `Deferred`): the run's plan updates alone, warmed once and then
+    timed, and at the boundary after them, where its median is no slower than that floor, it is taken and
+    the finer split never compiled; where it is slower, the finer split compiles there, over the state at
+    that boundary, and the two contest as any two plans do, the faster taken (row 21183: a two-GPU start
+    compiled the finer split first, 98 s of its 540, however fast its remat updated)."""
+    for floor, compiles, room in ((3.0, False, True), (1.5, True, True), (1.5, False, False)):
+        ran, settled, compiled = [], [], []
+        plan = _contestant(faked, 2.0, "plan", ran, 1, 2)
+        challenger = _contestant(faked, 1.0, "challenger", ran, 1, 4)
+
+        def compile_finer(state, batch, challenger=challenger, compiled=compiled):
+            compiled.append(state.window_size)
+            return challenger
+
+        contest = Contest((plan,), _noted(settled), faked.lay,
+                          Deferred(floor, compile_finer, lambda room=room: room))
+        run = _held(contest, 1)
+        _run(contest, len(ALONE))
+        assert ran == ["plan"] * len(ALONE) and settled == [] and compiled == [], ran
+        # Undecided, it meets an update another step opened at its plan's window: its plan joins it, and
+        # it decides at the boundary that update's end makes, no compile inside it.
+        assert contest.met(2, Open(1, update=len(ALONE)))
+        joined = SimpleNamespace(open=True, within=0, window_size=object(), update=len(ALONE))
+        state, _ = _run(contest, 1, joined)
+        assert compiled == [] and ran[-1] == "plan" and settled == [], ran
+        boundary = state.window_size
+        _run(contest, 1 if not compiles else 1 + len(ORDER), state)
+        del ran[len(ALONE)]
+        if not compiles:
+            # No slower than its floor, or the run's steps left too few for the contest it would run.
+            by = "its floor" if room else "its remaining updates"
+            assert compiled == [] and ran[len(ALONE):] == ["plan"], ran
+            assert settled == [("plan", None, Settled("plan", by=by, floored=(2.0, floor)), True)], settled
+        else:
+            assert compiled == [boundary], compiled
+            assert ran[len(ALONE):] == [("plan", "challenger")[each] for each in ORDER] + ["challenger"], ran
+            assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)]
+        assert run.compiled.values() == [(contest, settled[0][0])]
+
+
+def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(faked):
+    """A deferred challenger whose compile at the boundary finds no fit, its search refusing it on every
+    process alike (`PlanRefused`), is let go: the run's plan, admitted already, is taken and steps on, the
+    refusal recorded as what settled the contest, none raised into the run."""
+    ran, settled = [], []
+
+    def refused(state, batch):
+        # A search's refusal, its probes, which its message reads, beside the point here.
+        raise PlanRefused.__new__(PlanRefused)
+
+    contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
+                      Deferred(1.5, refused, lambda: True))
+    _held(contest, 1)
+    state, _ = _run(contest, len(ALONE))
+    _run(contest, 2, state)
+    assert ran == ["plan"] * (len(ALONE) + 2), ran
+    missed = Settled("plan", by="its challenger's compile", floored=(2.0, 1.5))
+    assert settled == [("plan", None, missed, True)], settled
+
+
+def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
+    """What a compile's search reads of the contests its fit admits (`contest.admitted`, which
+    `FitSearch.timed` and `repricing.outpaced` read before any challenger compiles): none outside a fit or
+    in one resumed; a challenger's where its steps left hold a whole contest; a deferred one's where they
+    hold its plan's updates alone first too, as a run of unstated steps does (row 21183: a search deferred a
+    finer split a run could never contest, or contest in time, which it let go)."""
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
+
+    def run(steps: int | None, checkpointed: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(steps=steps, current=0, checkpointed=checkpointed)
+
+    assert contests.admitted(trainer, None) == Contests()
+    assert contests.admitted(trainer, run(None, checkpointed=True)) == Contests()
+    assert contests.admitted(trainer, run(len(ORDER) - 1)) == Contests()
+    assert contests.admitted(trainer, run(len(ORDER))) == Contests(challenged=True)
+    both = Contests(challenged=True, deferred=True)
+    assert contests.admitted(trainer, run(len(ALONE) + len(ORDER))) == both
+    assert contests.admitted(trainer, run(None)) == both
+
+
+def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(faked):
+    """A cooldown's branch, whose updates the run discards, steps through the run's steps
+    (`contest.branching`): each runs the run's plan, untimed, the contest's turn, its timings and what it
+    ran as they were, so the run's next update is its challenger's still and the vote is the run's own
+    (row 21305: six discarded cooldown updates finished a contest's vote and switched the run's plan)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 1.0, "challenger", ran, 1, 4))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    run = _held(contest, 2)
+    state, _ = _run(contest, 1)
+    held = (contest.at, contest.ran, contest.seconds, run.compiled.values(), run.signature)
+    with contests.branching():
+        _run(contest, len(ORDER))
+    assert ran == ["plan"] * (1 + len(ORDER)) and settled == [], ran
+    assert (contest.at, contest.ran, contest.seconds, run.compiled.values(), run.signature) == held
+    _run(contest, len(ORDER) - 1, state)
+    assert ran[1 + len(ORDER):] == [("plan", "challenger")[each] for each in ORDER[1:]], ran
+    assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_an_inspected_update_counts_for_neither_plan_and_each_is_timed_over_its_own_dispatch(faked):
+    """A run inspecting every second update (`Inspection`), each sampled: an update a sampled call ran counts
+    for neither plan, the same plan's turn next, so each plan runs a sampled update and then the update it
+    is timed over, of one dispatch, and the contest's vote reads like updates (row 21310: the fixed order
+    timed the challenger's updates sampled and the plan's not)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 1.0, "challenger", ran, 1, 4))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    _held(contest, 2)
+    state = SimpleNamespace(open=False, within=0, window_size=object(), update=0)
+    for update in range(2 * len(ORDER)):
+        state, _ = contest(state, None, sampled=update % 2 == 0)
+    assert ran == [("plan", "challenger")[each] for each in ORDER for _ in range(2)], ran
+    assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_a_search_under_autopgle_holds_no_challenger_beside_the_plan_it_guides():
+    """Under JAX's AutoPGLE a search admits one plan, which it guides (`Planned.guided`): on devices that
+    run steps it times none against another (`FitSearch.timed`), holding no challenger a contest could take
+    unguided (row 21307)."""
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
+    search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
+                       lambda _: None, trainer.objective, trainer.device_mesh, xla_defaults=False,
+                       narrow=True, ns_group=None, base=None, resumed=None,
+                       contests=Contests(challenged=True, deferred=True))
+    assert search.timed
+    enabled = jax.config.jax_enable_pgle
+    jax.config.update("jax_enable_pgle", val=True)
+    try:
+        assert not search.timed
+    finally:
+        jax.config.update("jax_enable_pgle", val=enabled)
+
+
+def test_a_contests_runs_steps_launch_each_plans_record_made_once_by_the_plan_that_ran(faked):
+    """A contest held in a fit's steps (`FitRun.hold_step`) states what each plan launches as the record its
+    contestant made (`Contestant.launched`), none made again for the same plan, whose role callbacks would
+    log each read twice (row 21279), each under a digest of its own, and names each call's plan the run's
+    latest (`FitRun.signature`), which a profile window that stops there records: the plan let go keeps its
+    own, so a window that ran it reads its launches, not the plan taken's (row 21309)."""
     ran, settled = [], []
     plans = (_contestant(faked, 2.0, "plan", ran, 3, 2), _contestant(faked, 1.0, "challenger", ran, 4, 4))
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _Run()
     FitRun.hold_step(run, "signature", (contest, contest.counted), object(), None, "program")
-    assert run.launched == {"signature": "plan"} and run.compiled.bytes == 7 and run.splits == {}
-    _run(contest, len(ORDER))
-    assert run.launched == {"signature": "challenger"}, run.launched
+    plan, challenger = (run.signatures[("signature", which)] for which in (0, 1))
+    assert run.launched == {("signature", 0): "plan", ("signature", 1): "challenger"}, run.launched
+    assert plan != challenger and run.compiled.bytes == 7 and run.splits == {}
+    named = []
+    for _ in ORDER:
+        _run(contest, 1)
+        named.append(run.signature)
+    assert named == [(plan, challenger)[each] for each in ORDER] and settled[0][0] == "challenger", named
+    assert run.launched == {("signature", 0): "plan", ("signature", 1): "challenger"}, run.launched
 
 
 def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_holds():
@@ -305,16 +480,28 @@ def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_hol
     def plan(split: int, prepare: object) -> SimpleNamespace:
         return SimpleNamespace(split=split, prepare=prepare, commit=None, sampled=None)
 
-    search = SimpleNamespace(timed=True, relaid=True, challenger=None, asked=[], current="fit")
-    search.at = lambda place: setattr(search, "current", place)
-    search.rung_now = search.rung = lambda: search.current
-    search.cheaper = lambda split, priced: True
-    search.fits_here = lambda split: compiled.append(search.current) or True
-    search.found = lambda split: plan(split, object() if search.current == "unlike" else None)
-    named: list[str] = []
+    def searched(contests: Contests) -> SimpleNamespace:
+        search = SimpleNamespace(timed=True, relaid=True, challenger=None, deferral=None, asked=[],
+                                 standing="fit", contests=contests, folded={})
+        search.at = lambda place: setattr(search, "standing", place)
+        search.rung_now = search.rung = lambda: search.standing
+        search.current = lambda: {"place": search.standing}
+        search.cheaper = lambda split, priced: True
+        search.fits_here = lambda split: compiled.append(search.standing) or True
+        search.found = lambda split: plan(split, object() if search.standing == "unlike" else None)
+        return search
+
+    search, named = searched(Contests(challenged=True)), []
     assert attempted(search, order(), named, Priced(None, 2, 1.0, None)) == 2
     assert compiled == named == ["unlike", "alike"] and told == [Tried.UNLIKE], (compiled, told)
-    assert search.current == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
+    assert search.standing == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
+    # A run that holds its plan's updates alone first holds the order's first place uncompiled, with the
+    # floor of an update there, which only the plan's timed updates rule out (row 21331).
+    told.clear(), compiled.clear()
+    search = searched(Contests(challenged=True, deferred=True))
+    assert attempted(search, order(), [], Priced(None, 2, 1.0, Floor(1.0, 1.0, 0.0))) == 2
+    assert (compiled, told, search.challenger, search.standing) == ([], [], None, "fit")
+    assert search.deferral == Deferral(4, {"place": "unlike"}, 4.0), search.deferral
 
 
 @pytest.mark.mesh(devices=2)
@@ -322,7 +509,8 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
     """A run whose stated steps are fewer than a contest's holds none; one that states none may. Two plans
     whose prepare takes the state placed otherwise would need it copied between them: no contest; at one
     split their steps' placements must agree too, where a split's own shapes the window alone; and where
-    the state's window is never laid out again (DiLoCo's), only plans of one split hand it on."""
+    the state's window is never laid out again (DiLoCo's), only plans of one split hand it on. Two plans
+    of one placement hand it on alike as the fitted contest's do (`test_a_save_inside_a_contest_...`)."""
     assert window(None) and window(len(ORDER)) and not window(len(ORDER) - 1)
     mesh = jax.make_mesh((2,), ("x",), devices=jax.devices()[:2])
     shaped = jax.ShapeDtypeStruct((8,), np.float32)
@@ -335,7 +523,6 @@ def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_s
         return SimpleNamespace(split=split, executable=compiled(P()), sampled=None, commit=None,
                                prepare=SimpleNamespace(executable=compiled(prepared)))
 
-    assert alike(plan(2, P("x")), plan(4, P("x"))) and alike(plan(2, P("x")), plan(2, P("x")))
     assert not alike(plan(2, P("x")), plan(4, P()))
     assert alike(plan(2, P("x")), plan(2, P("x")), relaid=False)
     assert not alike(plan(2, P("x")), plan(4, P("x")), relaid=False)

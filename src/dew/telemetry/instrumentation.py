@@ -1999,16 +1999,56 @@ class WeightGather(NamedTuple):
     hidden: bool
     groups: tuple[tuple[int, ...], ...]
 
+    @property
+    def kind(self) -> str:
+        """The collective it is (`trace.COLLECTIVES`), as an `Exchange` states its own."""
+        return "all-gather"
+
+
+class Exchange(NamedTuple):
+    """One collective a call of a compiled program runs that is no weight's gather (`exchanged`): an expert
+    dispatch's ragged or dense all-to-all, a gradient's reduce-scatter or all-reduce, a permute, an
+    activation's gather; its kind (`trace.COLLECTIVES`), the bytes of its result a device holds a run (an
+    async pair's completion's), its fewest and most runs, whether its schedule may hide it, and its device
+    groups, every device's where it states none (`WeightGather`'s alike). An exchange a plan states with no
+    kind, runs or groups (Rime's, `_rime_exchanged`) states its kind `exchange`, unbounded runs and groups
+    None: priced at most as unbounded, and none of what a bound reads."""
+
+    kind: str
+    bytes: int
+    runs: tuple[float, float]
+    hidden: bool
+    groups: tuple[tuple[int, ...], ...] | None
+
+
+class Exchanged(NamedTuple):
+    """What one call of a compiled program exchanges between its devices (`exchanged`): its weights'
+    gathers (`gathers`) and every other collective (`others`), each counted once."""
+
+    gathers: list[WeightGather]
+    others: list[Exchange]
+
 
 def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
                      ) -> list[WeightGather] | None:
-    """Each weight operand one call of an optimized module all-gathers (`WeightGather`, `weight_gathers`):
-    read in its entry computation and every computation it runs there, a fusion's, a call's, a generic async
-    op's, a conditional's branches (each bound to its own operand) and a loop's body, whose parameter's
-    elements the loop carries unchanged hold what its operand's do (`_looped`), each gather of a body run as
-    many times as its loops' trips (`_call_counts`, `_bounded_calls`), each hidden where its schedule
-    starts it apart from its completion with a launch between (`_in_flight`): the module read and its
-    instructions walked once for both. None for a module of no entry computation."""
+    """Each weight operand one call of an optimized module all-gathers (`WeightGather`, `weight_gathers`,
+    `exchanged`'s gathers). None for a module of no entry computation."""
+    read = exchanged(source, weights)
+    return None if read is None else read.gathers
+
+
+def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins) -> Exchanged | None:
+    """Every collective one call of an optimized module runs (`Exchanged`), each weight operand a gather
+    reads a `WeightGather` and every other an `Exchange` (row 21332: an expert's ragged all-to-all was
+    priced as none): read in its entry computation and every computation it runs there, a fusion's, a
+    call's, a generic async op's, a conditional's branches (each bound to its own operand) and a loop's
+    body, whose parameter's elements the loop carries unchanged hold what its operand's do (`_looped`), each
+    collective of a body run as many times as its loops' trips (`_call_counts`, `_bounded_calls`), each
+    hidden where its schedule starts it apart from its completion with a launch between (`_in_flight`):
+    the module read and its instructions walked once for all. A Rime compile, which holds no module, its
+    plan's (`_rime_exchanged`). None for a module of no entry computation."""
+    if isinstance(source, jax.stages.Compiled) and hlo.rime_compiled(source):
+        return _rime_exchanged(source)
     module = _walked(source)
     if module is None:
         return None
@@ -2019,6 +2059,7 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
     hidden = {(each.computation, each.name) for each in _in_flight(instructions, hlo.scheduled(module))
               if each.asynchronous and each.launches}
     found: list[WeightGather] = []
+    others: list[Exchange] = []
 
     def phase(names: tuple[str, ...]) -> str:
         return "backward" if any(BACKWARD in each for each in names) else "forward"
@@ -2031,7 +2072,8 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
         unknown origin in neither. `told`: its runs, whether it may be hidden and its groups."""
         for index, (operand, size) in enumerate(zip(operands, gathered.buffers, strict=False)):
             weighed = _reads_arguments(computations, computation, operand, bound)
-            if weighed is False:
+            if weighed is False:  # An activation's gather, or another value's: an exchange of its own.
+                others.append(Exchange("all-gather", size, *told))
                 continue
             said = [user.traced for user in elements if user.tuple_index == index and user.traced]
             found.append(WeightGather(
@@ -2043,7 +2085,7 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
         read = _users(computation)
         # An asynchronous op's result is its `-done`'s, whose tuple elements read it.
         done = {instruction.operands[0]: each for each, instruction in computation.instructions.items()
-                if instruction.op in ("all-gather-done", "async-done") and instruction.operands}
+                if instruction.op.endswith("-done") and instruction.operands}
 
         def elements(each: str) -> list[_Instruction]:
             return [user for user in read.get(done.get(each, each), ()) if user.op == "get-tuple-element"]
@@ -2063,6 +2105,14 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
                     told = (runs, (name, each) in hidden, wrapped.groups)
                     counted(body, wrapped.operands, inner, wrapped, elements(each),
                             instruction.traced or wrapped.traced, told)
+                elif wrapped is not None and (kind := collective(wrapped.op)) is not None:
+                    others.append(Exchange(kind, sum(wrapped.buffers), runs, (name, each) in hidden,
+                                           wrapped.groups))
+            elif (kind := collective(instruction.op)) is not None and not instruction.op.endswith("-done"):
+                # Any other collective, at its completion's result where it runs as an async pair.
+                landed = computation.instructions[done.get(each, each)]
+                others.append(Exchange(kind, sum(landed.buffers), runs, (name, each) in hidden,
+                                       instruction.groups))
             elif instruction.op in ("fusion", "call") and instruction.called:
                 # A fusion that gathers (XLA's collective fusion), or a called computation: its gathers'
                 # operands its own.
@@ -2082,7 +2132,21 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
                      (_times(runs[0], trips if exact else 0.0), _times(runs[1], trips)))
 
     walk(entry, weights, (1.0, 1.0))
-    return found
+    return Exchanged(found, others)
+
+
+def _rime_exchanged(compiled: jax.stages.Compiled) -> Exchanged:
+    """What a Rime compile exchanges, as its plan states it (`rime.memory_plan`): each exchange step's
+    results' bytes, its kind, its runs and its device groups unstated, which no reading of its operands or
+    its loops stands in for (an exchange reading a weight is not thereby a gather), so no weight gather is
+    read and each is an `Exchange` of kind `exchange`, unbounded at most and none of a bound (row 21328)."""
+    import rime
+
+    plan = rime.memory_plan(compiled)
+    tensors = plan.tensors
+    others = [Exchange("exchange", sum(tensors[each].bytes for each in step.writes), (0.0, math.inf),
+                       hidden=False, groups=None) for step in plan.steps if step.kind == "exchange"]
+    return Exchanged([], others)
 
 
 def _times(runs: float, trips: float) -> float:

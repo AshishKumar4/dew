@@ -14,7 +14,6 @@ import contextlib
 import dataclasses
 import datetime
 import functools
-import hashlib
 import logging
 import os
 import time
@@ -129,6 +128,7 @@ from dew.training._fit import (
     read_batch,
     restored,
     settled_heap,
+    signature_digest,
     source_opened,
     stage_reached,
     staged,
@@ -142,7 +142,7 @@ from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
-from dew.training.contest import contested, contests_ended
+from dew.training.contest import admitted, contested, contests_ended
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -212,13 +212,6 @@ Loss = DefaultTypeVar("Loss", default=Ratio | jax.Array | float)
 Effects = DefaultTypeVar("Effects", default=None)
 
 _DEFAULT_MESH = MeshSpec()
-
-
-def signature_digest(signature: Hashable) -> str:
-    """The digest of a step's batch signature (`batch_signature`, keyed by its phase's passes), which names
-    the step compiled for it in a run's records (`StepCompiled.signature`, `ProfileTraced.signature`),
-    computed once a compile."""
-    return hashlib.sha256(repr(signature).encode()).hexdigest()[:16]
 
 
 def _refuse_two_remats[L, E](objective: Objective[L, E], fit: FitPolicy) -> None:
@@ -662,18 +655,19 @@ class Trainer(Generic[Loss, Effects]):
         return key
 
     def _stepping(self, objective: Objective[Loss, Effects] | None = None,
-                  compiler: StepCompiler | None = None) -> Stepping[Loss, Effects]:
+                  compiler: StepCompiler | None = None, run: FitRun | None = None) -> Stepping[Loss, Effects]:
         """What a fit search's candidates read of this trainer beside its public fields, as it stands
         (`dew.training._candidates.Stepping`): its step built from `objective` and climbed on `compiler`,
         the trainer's own where not given (a later phase's off the loop, `dew.training.ahead.LaterPlans`), at
-        the device steps of the step it builds (`PhasePasses.device`, `compiler`'s)."""
+        the device steps of the step it builds (`PhasePasses.device`, `compiler`'s), and the contests the fit
+        `run` admits of its plans (`contest.admitted`; none outside a fit)."""
         objective = self.objective if objective is None else objective
         compiler = self._compiler if compiler is None else compiler
         bound, device = functools.partial, compiler.phase_passes.device
         return Stepping(self._settings(objective), bound(self._step_key, objective, compiler), self.shardings,
                         bound(self._loss_shape, objective=objective, device=device), self._staging,
                         compiler.phase_passes.sampled is not None, device, self._traced_on, self._shape,
-                        self._validation, _cache.carried())
+                        self._validation, _cache.carried(), admitted(self, run))
 
     @functools.cached_property
     @in_trainer_scope
@@ -1115,7 +1109,7 @@ class Trainer(Generic[Loss, Effects]):
         _compiler.admit_batch(self.objective, batch, state.updates,
                               has_device_steps=bool(self.phase_passes.steps(batch)), under=_cache.carried())
         with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
-            compiled = self._compiler.compile(self._stepping(), state, batch, trials)
+            compiled = self._compiler.compile(self._stepping(run=run), state, batch, trials)
             compiled = contested(self, compiled, run, batch)
         return self._compiler.drawing(compiled, words, functools.partial(self._pass_draws.bind, words=words))
 
@@ -1125,7 +1119,7 @@ class Trainer(Generic[Loss, Effects]):
         plan again after placement and search from that rung if the real allocator is tighter."""
         with self.phase_passes.scoped(self, self._compiler):
             run.searched = self._compiler.planned_unplaced(
-                self._stepping(), start.abstract, batch, start.pending(self.device_mesh),
+                self._stepping(run=run), start.abstract, batch, start.pending(self.device_mesh),
                 start.placed_variables)
 
     @ruled
