@@ -24,11 +24,11 @@ from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
 
 from .copies import WideCopy
 from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
-from .expert_routes import Gathered, input_operands, with_row_axes
+from .expert_routes import Gathered, entered_rows, input_operands, with_row_axes
 from .kernels import formats
 from .kernels.combined import Combined
 from .precision import rounded_to, widened
-from .sharding import _newly_manual_axes, automatic_axes, checked, manual_map, varying
+from .sharding import _newly_manual_axes, automatic_axes, manual_map
 
 type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | WideCopy | Layered
 
@@ -136,17 +136,14 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
         """`value` whole on every device: each of its arrays unsplit, its absent fields absent."""
         return jax.tree.map(lambda _: P(), value)
 
+    # The rows' enclosing placement (`entered_rows`), and the map's own change to it: the rows split along the
+    # first bank's depth, and whole along every other axis it makes manual.
     mesh = jax.sharding.get_abstract_mesh()
-    newly = _newly_manual_axes(mesh)
-    outer = frozenset(mesh.manual_axes)
-    outer_var = (varying(*input_operands(x)) & outer) if (outer and checked()) else frozenset()
-    outer_rep = (outer - outer_var) if (outer and checked()) else frozenset()
-    depth_axes = frozenset(shares[0].depth)
-    entry_var = outer_var | depth_axes
-    entry_rep = outer_rep | (newly - depth_axes)
+    entered, depth = entered_rows(input_operands(x), mesh), frozenset(shares[0].depth)
+    newly = _newly_manual_axes(mesh) - depth
 
     def scoped_product(*args):
-        with with_row_axes(entry_var, replicated=entry_rep):
+        with with_row_axes((*entered.varying, *depth), replicated=(*entered.replicated, *newly)):
             return product(*args)
 
     x, banks = _laid_depth(x, banks, shares[0])

@@ -28,7 +28,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import ADDED, JSON, integer, json_value, record, text
-from dew.batch import DOCUMENTS_FIELD, Batch
+from dew.batch import DOCUMENTS_FIELD, POSITIONS_FIELD, SEGMENTS_FIELD, Batch
 from dew.data.concurrent import PoolKind
 from dew.data.dataset import WORKER_BUFFER, Records, closed, phase_ends
 
@@ -957,7 +957,8 @@ class WorkBalance:
     """A packed read's rows dealt so each microbatch of a step holds rows of like attention work on every
     data-parallel rank (`dew.data.balance`), so no rank's long documents hold the others at a microbatch's
     collectives: over each window of `steps` steps' rows, ranked by the sum of their documents' squared
-    lengths along `field` (its segment ids; the pack's first token field where None), every step takes
+    lengths along `field` (its segment ids; where None, the pack's first token field, under the name the rows
+    reach the batch holding it by, `CARRIED`), every step takes
     rows of like work, and each place on a device's rows holds a stratum of like work on every device the
     read's rows are sharded over (its partition's row shards). A device's microbatch is its rows at every
     `split`th place, so every microbatch is balanced at whatever split the trainer runs. A window's rows are
@@ -980,6 +981,22 @@ class WorkBalance:
     the plan of such a balanced read (its `balance_work` rule). A read restored to a saved position naming
     none, which dealt its windows by the earlier work, deals the rest of its order by that work too, and names
     none (`dew.data.plan.SINCE`, `dew.data.balance.earlier_work`)."""
+
+    CARRIED: ClassVar[str] = "projected-names"
+    """How a balance naming no field names the token field it reads its rows' work along: by the name the rows
+    reach the batch holding it, or its layout, under, past every column step, each column projected as the
+    step projects a record (`rename_columns`, `remove_columns`, `select_columns`:
+    `dew.data.balance.arriving_work`), where an earlier Dew read a pack's field by the name it was packed
+    under. Recorded in the plan of such a balanced read wherever it reads otherwise than a position naming
+    no rule would (its `balance_fields` rule): a read restored to a saved position naming none reads as the
+    Dew that saved it did, a pack's field by that earlier name where the rows still hold it, else as
+    `ARRIVING` reads, and names none (`dew.data.plan.SINCE`, `dew.data.balance.unmarked_field`)."""
+
+    ARRIVING: ClassVar[str] = "arriving-names"
+    """`CARRIED`'s reading as the Dew that first recorded it read it, each column projected alone, so a column
+    a rename wrote over kept its origin beside the one that took its name, and a step stating fields other
+    than it was given left every column unknown. A read restored to a position naming it reads on so, and
+    names it (`dew.data.plan.EARLIER`, `dew.data.balance.row_work_of`)."""
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -1080,6 +1097,17 @@ class Pack:
         from dew.data.facts import windowed
 
         return windowed(facts, self.seq_len - 1, self.fields, packed=True, along=self.along)
+
+    def segmented(self) -> tuple[str, ...]:
+        """The fields its windows state segment ids and positions of: the first token field, whose layout
+        the others share, and each `along` field, on an axis of its own (`dew.data.packing.window_fields`)."""
+        return (self.fields[0], *(name for name, _ in self.along))
+
+    def columns(self) -> tuple[str, ...]:
+        """The columns its windows hold: each token field and each `along` field, and the segment ids and
+        positions of those it lays out (`segmented`)."""
+        laid = (f"{field}_{part}" for field in self.segmented() for part in (SEGMENTS_FIELD, POSITIONS_FIELD))
+        return (*self.fields, *(name for name, _ in self.along), *laid)
 
     @property
     def max_length(self) -> int:

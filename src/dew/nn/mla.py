@@ -398,7 +398,7 @@ class MultiHeadLatentAttention(LinearProducts):
 
     The query width `qk_nope_head_dim + qk_rope_head_dim` (192 in the released
     V3 configs, past cudnn's tiles) decides the kernel, values padded to it
-    (`widen_value_heads`). A mask materialized outside decode (packed
+    (`one_head_width`). A mask materialized outside decode (packed
     documents, row validity, the selection) takes 'auto' and 'cudnn' to xla.
     """
 

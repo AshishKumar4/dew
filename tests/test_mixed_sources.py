@@ -1456,24 +1456,15 @@ def _is_knot_width_dot(inst, by_id: dict, knots: int, width: int) -> bool:
     return knots in dims and width in dims
 
 
-def _walk_jaxpr_eqns(jaxpr):
-    """Yield `(jaxpr, eqn)` pairs recursively across nested sub-jaxprs (scan, pjit, custom_vjp, etc.)."""
-    for eqn in jaxpr.eqns:
-        yield jaxpr, eqn
-        for val in eqn.params.values():
-            if hasattr(val, "jaxpr") and hasattr(val.jaxpr, "eqns"):
-                yield from _walk_jaxpr_eqns(val.jaxpr)
-            elif hasattr(val, "eqns"):
-                yield from _walk_jaxpr_eqns(val)
-
-
 def _check_adapted_shift_pullback_ir(loss_fn, specs, *, width: int, knots: int, grouped: bool) -> None:
     """Row 21302: grade `_shift_tile_pullback`'s query and knot-weight cotangent contractions by producer
     and operand roles in the typed Jaxpr IR rather than heuristic HLO counts."""
+    from dew.nn import programs
+
     closed = jax.make_jaxpr(
         jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 5, 6, 7, 8)))(*specs)
     tile_bodies = []
-    for _, eqn in _walk_jaxpr_eqns(closed.jaxpr):
+    for eqn in programs.equations(closed.jaxpr):
         if eqn.primitive.name != "scan":
             continue
         body = eqn.params["jaxpr"].jaxpr

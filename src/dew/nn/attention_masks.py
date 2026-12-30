@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.mesh import mesh_axes
+from dew.mesh import explicit_placement, mesh_axes, spec_partitions
 
 from .documents import CrossDocuments, aligned_places, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
@@ -290,8 +290,11 @@ def _reads(spans: KeySpans) -> jax.Array:
 
 def _reads_words(queries, keys, words):
     """Intersect each packed word with the document predicate, retaining one bit per query."""
-    from .sharding import varying_like
+    from .sharding import placed_alike, varying_like
 
+    # Each query's ids laid where its words' queries lie (words on the queries a call keeps beside a self
+    # call's documents whole), so the scan's carry, read off them, keeps one placement.
+    queries, _ = placed_alike((queries, jnp.any(words != 0, axis=1)))
     batch, count, _ = words.shape
     ids = jnp.pad(keys, ((0, 0), (0, 32 * count - keys.shape[1]))).reshape(batch, count, 32)
     bits = jax.lax.shift_left(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
@@ -337,17 +340,59 @@ def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, qu
     return order.astype(jnp.int32), lo, hi
 
 
-def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
-    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries."""
+def _per_query(here: Callable[..., jax.Array], keyed: jax.Array | np.ndarray,
+               *wanted: jax.Array) -> jax.Array:
+    """`here(keyed, *wanted)`: a key-side `keyed` `[B, K]` read at each query's `wanted` `[B, Q]` entries (one
+    every row shares broadcast to the rows), laid where both lie (`mesh.named_partitions`: the rows as
+    either splits them, a data-split group table beside slots every row shares; the queries as the entries
+    lie, a whole-sequence call's runs, slots and cross documents' query side on the queries it keeps); where
+    an Explicit axis splits them, each device reads its own rows' entries (`manual_map`) beside its rows of
+    `keyed` whole over the keys: a gather of each query's entry at its index, whose placement JAX's Explicit
+    types state for no indices split past their rows."""
+    from dew.mesh import named_partitions
+
+    from .sharding import manual_map, typed_mesh
+
+    rows = np.broadcast_shapes(keyed.shape[:1], *(x.shape[:1] for x in wanted))
+    keyed = jnp.broadcast_to(keyed, rows + keyed.shape[1:])
+    wanted = tuple(jnp.broadcast_to(x, rows + x.shape[1:]) for x in wanted)
+    found = named_partitions(((keyed, ("rows", None)), *((x, ("rows", "queries")) for x in wanted)),
+                             ("rows", "queries"))
+    if found is None or not any(found[1]):
+        return here(keyed, *wanted)
+    mesh, (batch, queries) = found
+    spec, held = jax.sharding.PartitionSpec(batch, queries), jax.sharding.PartitionSpec(batch, None)
+    keyed = jax.sharding.reshard(keyed, jax.sharding.NamedSharding(mesh, held))
+    wanted = tuple(jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, spec)) for x in wanted)
+    with typed_mesh(wanted[0]):
+        return manual_map(here, (held, *(spec,) * len(wanted)), spec)(keyed, *wanted)
+
+
+def _indexed(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:
+    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries, laid as `at` (`_per_query`)."""
+    return _per_query(lambda order, at: _indexed_here(order, at, fill), order, at)
+
+
+def _indexed_here(order: jax.Array | np.ndarray, at: jax.Array, fill: int) -> jax.Array:
+    """`_indexed` of operands placed alike: each device's own where a map runs it."""
     if order.shape[1] == 0:
-        return jnp.full(at.shape, fill, jnp.int32)
+        return jnp.full_like(at, fill, jnp.int32)
     return jnp.take_along_axis(order, jnp.clip(at, 0, order.shape[1] - 1), axis=1)
 
 
 def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
     """`jnp.searchsorted` of each query's `wanted` `[B, Q]` within its own run `[lo, hi)` of `values`
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
-    it (`'right'`), `hi` where none."""
+    it (`'right'`), `hi` where none, laid as the queries' entries (`_per_query`)."""
+    def here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array) -> jax.Array:
+        return _searched_here(values, lo, hi, wanted, side)
+
+    return _per_query(here, values, lo, hi, wanted)
+
+
+def _searched_here(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array,
+                   side: str) -> jax.Array:
+    """`_searched` of operands placed alike: each device's own where a map runs it."""
     from .kernels import generation
     from .sharding import varied_alike
 
@@ -357,7 +402,7 @@ def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array
     def step(_, bounds):
         low, high = bounds
         middle = low + (high - low) // 2
-        value = _indexed(values, middle, 0)
+        value = _indexed_here(values, middle, 0)
         right = (value < wanted) if side == "left" else (value <= wanted)
         live = low < high
         return jnp.where(live & right, middle + 1, low), jnp.where(live & ~right, middle, high)
@@ -391,10 +436,13 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         raise ValueError("a call's keys given as bits (`KeyBits`) take no chunk, window over places or block "
                          "and image groups, whose narrowings read each run of keys")
 
-    index = jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries))
+    rowed = rowed_ids(segment_ids=segment_ids, key_value_seq_lengths=lengths, key_value_seq_starts=starts,
+                      block_groups=block_groups, image_groups=image_groups, key_valid=valid, key_runs=runs,
+                      places=positions, query_slots=slots)
+    index = _on_rows(jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries)), rowed)
     place = index
-    start = jnp.zeros((batch, queries), jnp.int32)
-    end = jnp.full((batch, queries), keys, jnp.int32)
+    start = jnp.zeros_like(index)
+    end = jnp.full_like(index, keys)
     # Each query's document's first key and one past its last, which bound a block's keys; 0 for padding.
     floor, bound = start, end
     query_ids, key_ids = (None, None) if segment_ids is None else document_ids(segment_ids)
@@ -543,15 +591,14 @@ def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
         if groups is None:
             continue
         groups = jnp.asarray(groups)
-        at = jnp.clip(place, 0, groups.shape[1] - 1)
-        inside = own & (jnp.take_along_axis(groups, at, axis=1) >= 0)
-        ends = jnp.take_along_axis(block_ends(groups), at, axis=1)
+        inside = own & (_indexed(groups, place, -1) >= 0)
+        ends = _indexed(block_ends(groups), place, 0)
         if runs is not None:
             inside = (floor <= place[..., None]) & (place[..., None] < bound) & inside[..., None]
             ends = ends[..., None]
         end = jnp.where(inside, jnp.maximum(end, jnp.minimum(ends, bound)), end)
         if from_start:
-            begins = jnp.take_along_axis(block_starts(groups), at, axis=1)
+            begins = _indexed(block_starts(groups), place, 0)
             if runs is not None:
                 begins = begins[..., None]
             start = jnp.where(inside, jnp.minimum(start, jnp.maximum(begins, floor)), start)
@@ -702,21 +749,41 @@ def worded(bits: jax.Array, words: int) -> jax.Array:
     return bits[:, :words] if held > words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
-def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None,
-                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
-                    query_slots=None) -> int:
-    """The batch shared by the visibility coordinates, each side of a pair (`CrossDocuments`, query and key
-    places) at its own rank. Only a rank-four run list has a batch axis."""
+def rowed_ids(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, block_groups=None,
+              image_groups=None, key_valid=None, key_runs=None, places=None, query_slots=None) -> list:
+    """The visibility coordinates whose first dimension is the call's rows, each side of a pair
+    (`CrossDocuments`, query and key places) at its own rank: a row's lengths and starts, every id of rank
+    two or more, and only a rank-four run list's or packed bits' words."""
     documents = tuple(segment_ids) if isinstance(segment_ids, CrossDocuments) else (segment_ids,)
     places = places if isinstance(places, tuple) else (places,)
-    rowed = (*documents, block_groups, image_groups, key_valid, query_slots, *places)
-    batches = [jnp.shape(x)[:1] for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
-    batches.extend(jnp.shape(x)[:1] for x in rowed if x is not None and jnp.ndim(x) >= 2)
+    rowed = [x for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
+    rowed.extend(x for x in (*documents, block_groups, image_groups, key_valid, query_slots, *places)
+                 if x is not None and jnp.ndim(x) >= 2)
     if isinstance(key_runs, KeyBits):
-        batches.append(key_runs.words.shape[:1])
+        rowed.append(key_runs.words)
     elif key_runs is not None and jnp.ndim(key_runs) == 4:
-        batches.append(jnp.shape(key_runs)[:1])
-    return int(np.broadcast_shapes(*batches, (1,))[0])
+        rowed.append(key_runs)
+    return rowed
+
+
+def visibility_rows(**ids) -> int:
+    """The batch shared by the visibility coordinates (`rowed_ids`)."""
+    return int(np.broadcast_shapes(*(jnp.shape(x)[:1] for x in rowed_ids(**ids)), (1,))[0])
+
+
+def _on_rows(x: jax.Array, rowed: list) -> jax.Array:
+    """`x`, of the call's rows first (`spans`' query index), laid with its rows as the `rowed` coordinates
+    (`rowed_ids`) lie (`mesh.named_partitions`): each device's spans of its own rows where an Explicit axis
+    splits them."""
+    from dew.mesh import named_partitions
+
+    found = named_partitions(tuple((each, ("rows", *(None,) * (jnp.ndim(each) - 1))) for each in rowed),
+                             ("rows",))
+    if found is None or found[1][0] is None:
+        return x
+    mesh, (rows,) = found
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(rows, *(None,) * (x.ndim - 1))))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
@@ -889,7 +956,7 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
     split over it on both free dimensions would place the result on it twice, which no sharding holds. The
     attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
     where no Explicit axis splits the queries' sequence."""
-    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions, with_partitions
+    from dew.nn.sharding import explicit_spec, with_partitions
 
     placed = explicit_spec(query)
     if placed is None:

@@ -25,6 +25,7 @@ from dew.nn.kernels import assembled, compiling, refusals, report, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
+from dew.telemetry.instrumentation import HloInstruction
 
 
 def resource_failures(binaries: list[assembled.Binary], shared_limit: int) -> list[str]:
@@ -145,8 +146,10 @@ def fused_products(program: jax.stages.Compiled) -> dict[str, Counter[str]]:
     return found
 
 
-def adapted_kernel_gradients(program: jax.stages.Compiled, *, rows: int, depth: int, width: int) -> list:
-    """The launches of Rime's kernel a compiled `program` runs (its custom call reached: `runs`) at a loop's
+def adapted_kernel_gradients(found: Mapping[str, HloInstruction], *, rows: int, depth: int,
+                             width: int) -> list:
+    """The launches of Rime's kernel a compiled program runs (its custom call reached: `runs`), of its
+    instructions by name `found` (`instrumentation.hlo_instructions`, decoded once by its caller), at a loop's
     adapted reads (`pass_rules.READ_SITES`, the site JAX traced it at) that form their adapters' up
     projection's kernel gradient `dB`: a result `[(1,) depth, width]` of operands the shard's own low-rank
     rows `[rows', depth]` and output cotangent `[rows', width]`, `rows'` within `rows` (the down projection's
@@ -157,9 +160,6 @@ def adapted_kernel_gradients(program: jax.stages.Compiled, *, rows: int, depth: 
     import math
 
     from dew.nn.pass_rules import READ_SITES
-    from dew.telemetry.instrumentation import hlo_instructions
-
-    found = hlo_instructions(program)
 
     def local(inst, last: int) -> bool:
         return len(inst.dims) >= 2 and inst.dims[-1] == last and 0 < math.prod(inst.dims[:-1]) <= rows

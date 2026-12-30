@@ -952,7 +952,7 @@ A call with a window or attention sinks did not reach FlashAttention: sinks ran 
 attention, dense for a full layer, and a window ran cuDNN's where it took the call or XLA's band
 of blocks. dew_flash_attn 0.3.0 passes FlashAttention's window to both kernels, builds
 FlashAttention-3 with sliding windows and 192-wide heads (a narrower value is padded to the
-query's width, `widen_value_heads`: the FA3 port sets the value's strides from the query's
+query's width, `one_head_width`: the FA3 port sets the value's strides from the query's
 width, so its 192-by-128 kernels ran out of bounds and returned NaN on an H100), and composes
 sinks over the kernel's log-sum-exp. A sink adds `e^s` to each row's denominator, so the output
 is the kernel's times the share the keys keep, `sigmoid(lse - s)`; the kernel's own backward
