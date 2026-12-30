@@ -8,8 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernel_matrix import traced_routes
-from model_support import allocated_cache, called_outputs, decode_steps, model_draw
+from model_support import TINY_DECODER, allocated_cache, called_outputs, decode_steps, model_draw
 from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
 from test_cache_opening import assert_opens_as_it_decodes
 from test_loop import VOCAB, tiny
@@ -158,20 +157,99 @@ def test_a_later_passs_cache_holds_its_windows_places_alone():
     assert all(long[name] > short[name] for name in first), (short, long)
 
 
-def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole():
-    """A row `[1, 0, 1]` (its middle token padding): its last token's own keys of a window of one are its
-    own and the row's first token's, the cache's places counting real tokens alone, as its uncached call's
-    windows count them (`pass_keys.real_tokens`): the last token's logits on par (check 1)."""
+PADDED = {"one call": ([(0, 3)], (1, 0, 1)),
+          "after its ring wraps": ([(0, 2), (2, 3), (3, 4), (4, 5), (5, 8)], (1, 1, 1, 1, 1, 1, 0, 1))}
+"""Rows of a padding token (0 in their tokens' validity): their calls `(lo, hi)`, and a ring of two slots
+that a token at a time wraps past before the padded call."""
+
+
+@pytest.mark.parametrize("case", list(PADDED))
+def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole(case):
+    """A row holding a padding token: a later real token's own keys of a window of one are its own and the
+    real token before the padding, the cache's places counting real tokens alone, as its uncached call's
+    windows count them (`pass_keys.real_tokens`), its ring laid oldest first however often it wrapped
+    (`pass_keys.in_window`): every real token's logits on par (check 1)."""
+    calls, valid = PADDED[case]
+    looped, mask = _looped(1), jnp.asarray([valid] * ROWS)
+    # The real tokens' places as 32-bit indices, which index alike in both widths a check's arms trace at.
+    real = np.flatnonzero(valid).astype(np.int32)
+    cached = _calls(looped, calls, sliced={"attention_mask": mask})
+
+    def uncached(model):
+        forward = jax.jit(model.apply)
+        return lambda variables, ids: called_outputs(lambda length: forward(
+            variables, ids[:, :length], attention_mask=mask[:, :length]), calls)[:, real]
+
+    assert_as_exact(lambda variables, ids: cached(variables, ids)[:, real], dew_path(uncached(looped)),
+                    model_draw(looped, (ROWS, len(valid)), VOCAB),
+                    f"a later pass's window across a padding hole, {case}", seeds=FEWEST_SEEDS,
+                    truth_fn=uncached(looped.clone(dtype=jnp.float64)))
+
+
+TREE = (-1, -1, 0)
+"""A tree of three draft nodes after its root (`dew.sampling.trees.TreeShape`'s parents): two children of the
+root and a child of the first, which its sibling lies between."""
+
+
+def test_a_later_passs_cached_tree_reads_each_nodes_window_over_its_own_ancestors():
+    """A cached later pass verifying a tree in one call after a prompt (`dew.sampling.trees.TreeBlock`: each
+    node a document continuing its parent's, the root the row's cache): a node's own keys of its window of one
+    are its own and its parent's, counted over what it sees (`pass_keys.in_window`), never the sibling the
+    call lays between them: each node's logits on par with its own row's uncached forward over the prompt and
+    its ancestors (check 1)."""
+    from dew.sampling.trees import TreeBlock, TreeShape
+
+    looped, prompt = _looped(1), 4
+    shape = TreeShape(TREE)
+    made, step = decode_steps(looped)
+
+    def cached(variables, ids):
+        cache = made(variables, ids.shape[0])
+        _, cache = step(variables, cache, ids[:, :prompt])
+        at = jnp.full((ids.shape[0],), prompt, jnp.int32)
+        laid = TreeBlock(shape, at, at).coordinates(jnp.ones((ids.shape[0], 1 + shape.nodes), bool))
+        return step(variables, cache, ids[:, prompt:], coordinates=laid)[0]
+
+    def own_rows(model):
+        forward = jax.jit(model.apply)
+
+        def run(variables, ids):
+            # The root, then each node at its row's end after its ancestors, the root first among them.
+            rows = [forward(variables, ids[:, :prompt + 1])[:, -1:]]
+            for node in range(shape.nodes):
+                fed = [prompt + 1 + each for each in shape.ancestry(node)]
+                rows.append(forward(variables, jnp.concatenate(
+                    [ids[:, :prompt + 1], ids[:, fed]], axis=1))[:, -1:])
+            return jnp.concatenate(rows, axis=1)
+
+        return run
+
+    draw = model_draw(looped, (ROWS, prompt + 1 + shape.nodes), VOCAB)
+    assert_as_exact(cached, dew_path(own_rows(looped)), draw, "a later pass's cached tree",
+                    seeds=FEWEST_SEEDS, truth_fn=own_rows(looped.clone(dtype=jnp.float64)))
+
+
+STATED = {"a mask": "attention_pairwise_mask", "runs": "attention_key_runs",
+          "key validity": "attention_key_valid"}
+"""A caller's visibility over a cached call's slots, by the field stating it."""
+
+
+@pytest.mark.parametrize("stated", list(STATED))
+def test_a_later_passs_cached_call_stating_visibility_over_its_cache_is_refused(stated):
+    """A cached later pass whose call states a visibility over its cache's slots (`STATED`), which may hide
+    from a query the keys of its window its ring of its row's last places no longer holds: refused by name
+    as it is traced (`pass_keys.sourced`), held or not; the same call stating none compiles."""
     looped = _looped(1)
-    mask = jnp.asarray([[1, 0, 1]] * ROWS)
-    cached = _calls(looped, [(0, 3)], sliced={"attention_mask": mask})
-    forward = jax.jit(lambda variables, ids, model=looped: model.apply(variables, ids, attention_mask=mask))
-    wide = jax.jit(lambda variables, ids: looped.clone(dtype=jnp.float64).apply(variables, ids,
-                                                                                attention_mask=mask))
-    assert_as_exact(lambda variables, ids: cached(variables, ids)[:, -1],
-                    dew_path(lambda variables, ids: forward(variables, ids)[:, -1]),
-                    model_draw(looped, (ROWS, 3), VOCAB), "a later pass's window across a padding hole",
-                    seeds=FEWEST_SEEDS, truth_fn=lambda variables, ids: wide(variables, ids)[:, -1])
+    made, step = decode_steps(looped)
+    variables, ids = model_draw(looped, (ROWS, 4), VOCAB)(0)
+    cache = made(variables, ROWS)
+    places = TINY_DECODER["max_seq_len"]
+    given = {"attention_pairwise_mask": jnp.ones((ROWS, 4, places), bool),
+             "attention_key_runs": jnp.broadcast_to(jnp.asarray([[0, places]]), (ROWS, 4, 1, 2)),
+             "attention_key_valid": jnp.ones((ROWS, places), bool)}[STATED[stated]]
+    step(variables, cache, ids)
+    with pytest.raises(ValueError):
+        step(variables, cache, ids, **{STATED[stated]: given})
 
 
 SHARED = {"a sharer and its provider in the block": {"num_layers": 2, "kv_shared_layers": (1,)},
@@ -250,14 +328,17 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
     Rime decode its later passes launch from the carried state of their own window's keys
     (`pass_keys.carried`) reads the pool's own pages under its rows' table, and no operation of the step
     makes a cache's rows of keys gathered from the pool, so no later pass reads its first pass's keys
-    through a copy of them. On a host its calls' logits are its uncached forward's, which reads both sources
-    (check 1)."""
+    through a copy of them; nor does any count its own keys of its window over the store's length (no scan
+    of a row's slots, `pass_keys.in_window` over its ring and the call alone). On a host its calls' logits
+    are its uncached forward's, which reads both sources (check 1)."""
     from flax import linen as nn
+    from jax.core import ShapedArray
     from jax.extend.mlir import ir
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
+    from dew.nn.programs import equations
 
     rows, capacity, head_dim = 2, 96, 128
     looped = tiny(dtype="bfloat16", emb_features=1024, num_heads=8, num_kv_heads=2, head_dim=head_dim,
@@ -272,6 +353,24 @@ def test_each_later_passs_step_reads_its_first_passs_pool_where_it_lies_at_a_mod
 
     lowered = lowered_for(step, (variables, cache, ids), "sm90",
                           Expected((("data", 2),), (P(), P(), P("data")), frozenset()))
+    for window, slots in ((2, capacity), (999, 4096)):
+        # A step's own window counted over its ring and itself alone: no scan of a row's slots, nor of its
+        # ring's pairs, at a window of a model's width too.
+        wide = looped.clone(max_seq_len=slots, loop=Loop(3, step_norm=False, pass_kv_window=window))
+        drawn = jax.eval_shape(lambda model=wide: nn.unbox(model.init(jax.random.key(0),
+                                                                      jnp.zeros((rows, 1), int))))
+        held = jax.eval_shape(lambda drawn, model=wide: allocated_cache(model, drawn, rows), drawn)
+
+        def wide_step(variables, cache, ids, model=wide):
+            return model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+        traced: list = []
+        lowered_for(wide_step, (drawn, held, ids), "sm90",
+                    Expected((("data", 2),), (P(), P(), P("data")), frozenset()), kept=traced)
+        made = [(equation.primitive.name, var.aval.shape) for equation in equations(traced[0].jaxpr.jaxpr)
+                for var in equation.outvars if isinstance(var.aval, ShapedArray)]
+        assert not [shape for name, shape in made if name.startswith("cum") and slots in shape], window
+        assert not [shape for _, shape in made if shape[-2:] == (window + 1, window + 1)], window
     # A pool's pages, each of its heads' slots, whichever of its axes its rows split.
     pages = {tuple(leaf.shape[-3:]) for leaf in jax.tree.leaves(cache)
              if leaf.shape[-1] == head_dim and 16 in leaf.shape[-3:-1]}
@@ -371,33 +470,46 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning(order):
                     f"Rime's decode from a carried state, {order}", seeds=FEWEST_SEEDS)
 
 
-ROUTED = {"a caller's key validity": ({}, {"attention_key_valid": np.arange(64) != 1}, set()),
-          "a softmax outside fp32": ({"force_fp32_for_softmax": False}, {}, set())}
-"""A later pass's one-token step traced for an H100 that no paged decode takes: the model's fields, the
-step's inputs, and the kernels its paged decode takes (`test_each_later_passs_step_reads_its_first_passs_
-pool_where_it_lies_at_a_models_width` holds a step Rime's decode takes)."""
+def test_a_later_passs_step_outside_fp32_softmax_reads_both_sources_as_its_uncached_call():
+    """A looped decoder whose softmax runs outside fp32 (`force_fp32_for_softmax=False`), which no paged
+    decode takes (`kv_cache.RIME_PAGED`'s requirements): a later pass's one-token step of its attention,
+    traced for an H100 over its first pass's store and its own ring given apart, reads both, each live in
+    its output (no dead code over either's keys); and on a host the model's cached calls a token at a time,
+    past its ring's three slots, are its uncached forward's, which reads both sources (check 1)."""
+    from jax._src.interpreters import partial_eval
+    from jax.sharding import Mesh
 
+    rows, features = 2, 128
+    module = CausalSelfAttention(ctx=MixerContext(
+        emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64, max_seq_len=64, dtype=jnp.bfloat16,
+        force_fp32_for_softmax=False, pass_kv="first", pass_kv_window=2))
+    token = jnp.zeros((rows, 1, features), jnp.bfloat16)
+    params = jax.eval_shape(lambda: module.init(jax.random.key(0), token, MixerCall()))
+    first, own = (jax.eval_shape(lambda later=later: materialized(module.cache_spec(rows, later=later)))
+                  for later in (False, True))
 
-@pytest.mark.parametrize("case", list(ROUTED))
-def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies(case):
-    """A looped decoder's one-token step traced for an H100 whose keys a caller's validity hides, or whose
-    softmax runs outside fp32, which no paged decode takes (`kv_cache.RIME_PAGED`'s requirements): each
-    later pass reads both sources through the layer's attention."""
-    fields, given, kernels = ROUTED[case]
-    looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
+    def later_step(params, first, own, token):
+        with kv_rings.later_pass():
+            return module.apply({**params, "cache": {**own, kv_rings.FIRST_PASS: first}}, token,
+                                MixerCall(decode=True), mutable=["cache"])[0]
+
+    given = (params, first, own, token)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        traced = jax.make_jaxpr(later_step)(*given)
+    _, used = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True)
+    live = [(path[0].idx, jax.tree_util.keystr(path)) for (path, _), kept in
+            zip(jax.tree_util.tree_leaves_with_path(given), used, strict=True) if kept]
+    assert any(source == 1 and "cached_key" in name for source, name in live), live
+    assert any(source == 2 and "ring_key" in name for source, name in live), live
+
+    looped = tiny(dtype="bfloat16", emb_features=features, num_heads=4, num_kv_heads=2, head_dim=64,
                   mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
-                  **fields)
-    variables, ids = model_draw(looped, (ROWS, PROMPT), VOCAB)(0)
-    cache = jax.eval_shape(lambda variables: allocated_cache(looped, variables, ROWS), variables)
-    inputs = {name: jnp.asarray(np.broadcast_to(field, (ROWS, *field.shape)))
-              for name, field in given.items()}
-
-    def step(variables, cache, ids):
-        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"], **inputs)
-
-    routes = traced_routes("sm90", step, variables, cache, ids[:, :1])
-    paged = [route.kernel for route in routes if route.choice is generation.Choice.PAGED_DECODE]
-    assert set(paged) == kernels, routes
+                  force_fp32_for_softmax=False)
+    split = CALLS["a token at a time"]
+    assert_as_exact(_calls(looped, split), dew_path(_uncached(looped, split)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB), "a later pass's step outside fp32 softmax",
+                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
 
 
 @pytest.mark.parametrize("heads", [True, False], ids=["each-head", "every-row"])

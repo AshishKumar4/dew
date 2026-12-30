@@ -40,6 +40,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn import norms
 from dew.nn.activations import logistic
 from dew.nn.dense import Dense, watched_or_owned
+from dew.nn.joined import projected_output, side_by_side
 
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall
@@ -125,9 +126,8 @@ class KimiDeltaAttention(nn.Module):
     @property
     def declared(self) -> dict:
         """What the layer declares of the chunked rule's operands at every call of it (`recurrence.Hooks`):
-        its write gates a sigmoid's, at most one, of keys the conv l2-normalized, each of at most unit norm
-        (`write_bound`), and its least log decay a token (`decay_bound`)."""
-        return {"write_bound": 1.0, "decay_bound": self.lower_bound}
+        its least log decay a token (`decay_bound`)."""
+        return {"decay_bound": self.lower_bound}
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -202,19 +202,31 @@ class KimiDeltaAttention(nn.Module):
         return scan_cache(rows, self.conv_kernel, 3 * self.qkv_features, 'recurrent_state',
                           (self.num_heads, self.head_dim, self.head_dim), wide, wide)
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is KimiDeltaAttention.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: norms.RmsRead | None = None):
         decode = call.decode
         B, S, _ = x.shape
         # The reference zeroes padded rows before projecting them (apply_mask_to_padding_states,
         # modeling_glm5_next.py:361-370); a server's mixed call runs its rows' recurrences apart.
         x, tokens, admitted = held_call(self, x, call, 'conv_state')
         valid = tokens.valid
-        projections = (self.q_proj(x), self.k_proj(x), self.v_proj(x))
-        if decode:
-            # At one row XLA lowers each projection to a reduction and fuses the three into their
-            # concatenate, which ran 34 of an H100's 151 us a step (`held_conv1d`'s barrier, behind it).
-            projections = jax.lax.optimization_barrier(projections)
+        input_projs = ((self.q_proj, self.k_proj, self.v_proj, self.g_proj) if self.full_rank_gate
+                       else (self.q_proj, self.k_proj, self.v_proj))
+        gate_raw = None
+        if (plan := side_by_side(input_projs, x)) is not None:
+            outputs = plan()
+            projections, gate_raw = (outputs[:3], outputs[3]) if self.full_rank_gate else (outputs, None)
+        else:
+            projections = (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            if decode:
+                # At one row XLA lowers each projection to a reduction and fuses the three into their
+                # concatenate, which ran 34 of an H100's 151 us a step (`held_conv1d`'s barrier, behind it).
+                projections = jax.lax.optimization_barrier(projections)
         projected = jnp.concatenate(projections, axis=-1)
         wide = at_least_fp32(projected.dtype)
         taps = jnp.concatenate([conv()[0] for conv in (self.q_conv1d, self.k_conv1d, self.v_conv1d)])
@@ -224,7 +236,8 @@ class KimiDeltaAttention(nn.Module):
             # exp(0) = 1 and beta = 0 preserve the memory across a padded slot.
             g = jnp.where(valid[:, :, None, None], g, 0.0)
             beta = jnp.where(valid[:, :, None], beta, 0.0)
-        gate = self.g_proj(x) if self.full_rank_gate else self.g_b_proj(self.g_a_proj(x))
+        gate = ((gate_raw if gate_raw is not None else self.g_proj(x)) if self.full_rank_gate
+                else self.g_b_proj(self.g_a_proj(x)))
         gate = gate.reshape(B, S, self.num_heads, self.head_dim)
         token = None
         forked = tokens.forks is not None
@@ -309,12 +322,12 @@ class KimiDeltaAttention(nn.Module):
                             named=not normed)
         if fused:
             # The fused step gated and normalized its output (`FUSED`), in its epilogue's dtype.
-            return self.o_proj(out.astype(projected.dtype))
+            return projected_output(self.o_proj, out.astype(projected.dtype), None, _squares)
         if not normed:
             # The scan read back in its projections' dtype, as Kimi's delta attention reads it, a token
             # kernel's a row's token whole (`SteppedToken`) by its heads.
             out = self.o_norm(out.reshape(gate.shape).astype(projected.dtype), gate)
-        return self.o_proj(out.reshape(B, S, self.qkv_features))
+        return projected_output(self.o_proj, out.reshape(B, S, self.qkv_features), None, _squares)
 
     def _chunk_hooks(self, operand, normed: bool) -> recurrence.Hooks:
         """The sequence's chunked op (`chunk`) on the decode token's form (`FUSED`), the conv and the l2 norm

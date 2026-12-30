@@ -52,6 +52,7 @@ from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
 from dew.nn.dense import Dense, lookup_table
+from dew.nn.joined import concatenated_dense, concatenates
 from dew.nn.kernels.formats import CodedRows
 from dew.nn.protocols import ProjectionGroup
 
@@ -616,8 +617,12 @@ class PLELayer(nn.Module):
         if self.has_variable('params', group.packed):
             key, value = group.split(dense(sum(group.widths), name=group.packed)(looked))
         else:
-            key, value = (dense(n, name=name)(looked)
-                          for name, n in zip(group.members, group.widths, strict=True))
+            key_proj, value_proj = (dense(n, name=name)
+                                    for name, n in zip(group.members, group.widths, strict=True))
+            if concatenates((key_proj, value_proj), looked):
+                key, value = concatenated_dense(looked, (key_proj, value_proj))
+            else:
+                key, value = key_proj(looked), value_proj(looked)
         key = norm(name='norm_key')(key, axes=RESIDUAL).reshape(batch, length, hc, width)
         query = norm(name='norm_query')(streams.reshape(batch, length, hc * width), axes=RESIDUAL)
         query = query.reshape(key.shape)

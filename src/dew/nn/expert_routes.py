@@ -6,9 +6,12 @@ dispatch reads them); the rows a dispatch hands its projections, read where they
 rows of some of its groups apart from the others' (`Groups`), a group an expert or, over an adapter set, an
 expert and an adapter (`Variants`)."""
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
+from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
 import jax
@@ -17,14 +20,15 @@ from flax.typing import Dtype
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
+from dew._records import scoped
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
-from .kernels.combined import Combined, weighted
-from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
+from .kernels.combined import Combined, summed_routes, weighted
+from .kernels.routed import gather_dot, routed_kernel, routes_summed
 from .precision import at_least_fp32, widened
-from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
+from .sharding import checked, explicit_placement, mapped_part, spec_partitions, varying, with_partitions
 
 
 def _permutation(*, padded: bool):
@@ -244,14 +248,10 @@ def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array
 
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
                     *initial: jax.Array, wide: bool = False) -> jax.Array:
-    """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
-    (`routed.ROUTED`), from the `initial` term where given."""
-    table = inverse.reshape(weights.shape)
-    init = next(iter(initial), None)
-    out_dtype = at_least_fp32(projected.dtype) if wide else None
-    if routed_kernel(projected, table, weights, initial=init, output=out_dtype) == 'rime':
-        return gather_sum(projected, table, weights, initial=init, dtype=out_dtype)
-    return _combined_meaning(projected, weights, order, inverse, *initial, wide=wide)
+    """`_combined_routes`' value: delegates forward combine routing to `kernels.combined.summed_routes`."""
+    del order
+    return summed_routes(projected, inverse.reshape(weights.shape), weights, next(iter(initial), None),
+                         wide=wide)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
@@ -430,6 +430,64 @@ def exchanged() -> tuple[str, ...]:
     """The mesh axes the expert exchange tracing runs over (`expert_axes`), none outside one: what
     `dew.nn.moe`'s map of it binds (`_cache.EXCHANGED`)."""
     return _cache.EXCHANGED.value
+
+
+class RowPlacement(NamedTuple):
+    """Manual mesh axes classified as input-varying or input-replicated in the enclosing expert scope."""
+
+    varying: tuple[str, ...] = ()
+    replicated: tuple[str, ...] = ()
+
+
+_ROW_PLACEMENT: contextvars.ContextVar[RowPlacement | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_expert_row_placement", default=None))
+"""Manual mesh axes along which the enclosing expert dispatch or share map varies or replicates its input
+rows (`row_placement`, `with_row_axes`), carried across unchecked maps so adapter dropout folds only over
+input-varying axes and never over replicated output-column splits."""
+
+
+def input_operands(x: jax.Array | Gathered | formats.MxFp8) -> tuple:
+    """The input-side tensors of `x`, excluding `Gathered.slots` output landing metadata (`Combined.initial`)
+    so VMA inspection reads only input variance."""
+    return (x.tokens, x.rows, x.scales) if isinstance(x, Gathered) else (x,)
+
+
+def row_placement() -> RowPlacement:
+    """Manual mesh axes classified as input-varying or input-replicated in the enclosing expert scope."""
+    held = _ROW_PLACEMENT.get()
+    return RowPlacement() if held is None else held
+
+
+def entered_rows(operands: tuple, mesh: jax.sharding.AbstractMesh) -> RowPlacement:
+    """The placement of an expert map's input rows over the manual axes enclosing it (`mesh`'s), its
+    `operands` their input tensors (`input_operands`): exact from `sharding.varying` where the map is checked,
+    an axis they vary along varying and the rest replicated; else the enclosing expert scope's
+    (`row_placement`), no unchecked axis guessed. The one classification every expert map's entry reads: the
+    dispatch's and a map over shares of a bank's (`expert_shares.on_shares`), each declaring beside it only
+    the placement it changes."""
+    outer = frozenset(mesh.manual_axes)
+    if not outer:
+        return RowPlacement()
+    if checked():
+        var = varying(*operands) & outer
+        return RowPlacement(tuple(sorted(var)), tuple(sorted(outer - var)))
+    return row_placement()
+
+
+@contextlib.contextmanager
+def with_row_axes(varying: Iterable[str] = (), *, replicated: Iterable[str] = (),
+                  over: Iterable[str] = ()) -> Iterator[None]:
+    """Record input-varying and input-replicated manual axes for the enclosing expert scope."""
+    cur = row_placement()
+    add_var = frozenset(varying)
+    add_rep = (frozenset(replicated) | frozenset(over)) - add_var
+    merged = RowPlacement(tuple(sorted((frozenset(cur.varying) - add_rep) | add_var)),
+                          tuple(sorted((frozenset(cur.replicated) - add_var) | add_rep)))
+    if merged == cur:
+        yield
+        return
+    with scoped(_ROW_PLACEMENT, merged):
+        yield
 
 
 class RowRun(NamedTuple):

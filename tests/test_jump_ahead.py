@@ -2,8 +2,12 @@
 compile-only H100, whose compile states the live intervals of its buffers
 (`dew.training.live_buffers.Assignment.intervals`; a CPU's states none)."""
 
+import contextlib
 import dataclasses
 import json
+import threading
+import time
+from collections.abc import Iterator
 
 import jax
 import jax.numpy as jnp
@@ -17,10 +21,9 @@ from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
+from dew.telemetry.compiles import BACKEND, EVENTS, Compiles
 from dew.training import MeshSpec, Trainer
-
-pytestmark = pytest.mark.greedy_extraction
-"""A fit search's jumps, its kernels' derivations extracted greedily as a run's are."""
+from dew.training.planning import PlanRefused
 
 SEQ, ROWS, VOCAB, ROOMY = 512, 32, 32768, 2**36
 TEXT = {"text": (np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7 % VOCAB).astype(np.int32)}
@@ -46,6 +49,22 @@ class Untiled(LMObjective):
 
     def unfuse_head(self) -> str | None:
         return None
+
+
+def test_a_flax_modules_class_states_its_identity_whatever_flax_wraps_its_annotations_in():
+    """A user's Flax module whose field's hint is a generic alias (`Sourced.sources: list[str]`) states the
+    same identity for equal configurations on Python 3.14 as on 3.12. Flax wraps each callable its class
+    holds (`wrap_method_once`), on 3.14 the compiler's scope of its annotations (`__annotate_func__`) among
+    them, which reads as that scope, the class's machinery (`dew._sources.members`): read as a provider of
+    the user's, its closure's class namespace was stated, whose annotations' cache holds the `list[str]` no
+    identity states, so no step of the module kept a rung record on 3.14."""
+    from dew._stated import stated
+
+    def made() -> Sourced:
+        return Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
+                       max_seq_len=SEQ)
+
+    assert stated(made(), "a user's module") == stated(made(), "a user's module")
 
 
 def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
@@ -119,11 +138,10 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
     model no compile of the release measured. Neither its nearest place nor its climb asks the copy-free twin
     first: the search asks its options (XLA's defaults) with the copies, then the release, last, before it
     refuses (a cold 4B decision run on an H100 compiled the twin and the twin at XLA's defaults first, each
-    0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred,
-    never ruled out). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no
-    jump nor climb asks again (row 14129)."""
-    from dew.telemetry.compiles import Compiles
-    from dew.training.planning import PlanRefused
+    0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred). One
+    short by more than the copies could free, all they hold and as much again, asks no release at all (row
+    20727). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no jump nor
+    climb asks again (row 14129)."""
 
     def stated(limit: int, dtype: str) -> Trainer:
         model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
@@ -131,20 +149,27 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
         return Trainer(Untiled(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                        mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat="full")
 
-    def asked(dtype: str) -> list[tuple[bool, bool, bool]]:
+    def need(dtype: str) -> int:
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"needs-{dtype}"))
-        whole = need_ahead(stated(ROOMY, dtype), HEAVY_TEXT)
-        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"plan-{dtype}"))
+        return need_ahead(stated(ROOMY, dtype), HEAVY_TEXT)
+
+    def asked(dtype: str, limit: int) -> tuple[list[tuple[bool, bool, bool]], int]:
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"plan-{dtype}-{limit}"))
         with Compiles("step") as built, pytest.raises(PlanRefused) as refused:
-            planned(stated(whole * 3 // 4, dtype), HEAVY_TEXT)
+            planned(stated(limit, dtype), HEAVY_TEXT)
         # The split, head and rematerialization are fixed. Only changing the
         # copies changes the trace, even for a user objective with no cache key.
         traces = sum(program.kind == "traced" for program in built.programs)
         assert traces == len({probe.rung["narrow"] for probe in refused.value.probes})
         return [(probe.fits, probe.rung["narrow"], probe.rung["xla_defaults"])
-                for probe in refused.value.probes]
+                for probe in refused.value.probes], refused.value.probes[0].copies
 
-    copied, whole = asked("bfloat16"), asked("float32")
+    needed = need("bfloat16")
+    far, freed = asked("bfloat16", needed * 3 // 4)
+    assert 0 < freed < needed // 4 and all(narrow for _, narrow, _ in far), (far, freed, needed)
+    # Short by less than the bound and by more than the release frees, which measures half of it.
+    copied, _ = asked("bfloat16", needed - freed * 3 // 4)
+    whole, _ = asked("float32", need("float32") * 3 // 4)
     assert copied[0] == (False, True, False) and copied[-1][1] is False, copied
     assert (False, True, True) in copied[1:-1] and all(narrow for _, narrow, _ in copied[:-1]), copied
     assert whole[0] == (False, True, False) and all(narrow for _, narrow, _ in whole), whole
@@ -236,7 +261,6 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
     compile at XLA's effort O1, its split the search's, its devices holding half the temporaries of its least
     place (recomputing everything, a row a microbatch): the closest place is asked once at the split it was
     priced at, and once at each other options setting (row 19658: its walk compiled its further splits)."""
-    from dew.training.planning import PlanRefused
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "one"))
     with pytest.raises(PlanRefused) as refused:
@@ -264,11 +288,11 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
 
 def refused_at_closest(refused) -> None:
     """`refused` (`PlanRefused`) asked last the place its jump priced nearest fitting where none cleared
-    (`Jump.closest`), its narrow copies as the start held them, then that place at each other options setting
-    the ladder holds (`Jump.defaults`, XLA's default effort among them), each at the split it was priced at
-    alone (row 19658), and no compile fit; its jump records the miss. Its second compile is a jump's place at
-    the start's options, an effort change only past a jump's miss (row 19657: the start at XLA's default
-    effort)."""
+    (`Jump.closest`), its narrow copies as the start held them, then without them where they could free what
+    it missed by (`Probe.copies`), then that place at each other options setting the ladder holds
+    (`Jump.defaults`, XLA's default effort among them), each at the split it was priced at alone (row 19658),
+    and no compile fit; its jump records the miss. Its second compile is a jump's place at the start's
+    options, an effort change only past a jump's miss (row 19657: the start at XLA's default effort)."""
     asked, jump = refused.probes, refused.jump
     assert jump["closest"] and "missed_by" in jump and not any(probe.fits for probe in asked), (asked, jump)
     # The start's copy-free twin, where its schedule priced their release at nothing, asked after them, last,
@@ -277,9 +301,11 @@ def refused_at_closest(refused) -> None:
     assert all(asked[1].rung.get(key) == asked[0].rung.get(key)
                for key in ("pipelined", "xla_defaults")), asked
     twins = jump.get("defaults", [])
-    last = asked[-1 - len(twins):]
-    assert last[0].rung == jump["rung"] and last[0].rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
-    assert [probe.rung for probe in last[1:]] == twins, (asked, jump)
+    last = asked[[probe.rung for probe in asked].index(jump["rung"]):]
+    closest = last[0]
+    assert closest.rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
+    released = [{**closest.rung, "narrow": False}] if -closest.headroom <= closest.copies else []
+    assert [probe.rung for probe in last[1:]] == [*released, *twins], (asked, jump)
     assert not any(twin.get("pipelined") for twin in twins[:1]), (asked, jump)
     assert {probe.split for probe in last} == {jump["split"]}, (asked, jump)
 
@@ -329,6 +355,47 @@ def reducing(trainer: Trainer, batch: dict):
         assert held is not None
         ops = hlo_instructions(held.planned.executable)
         return held, sum(bool({"all-reduce", "reduce-scatter"} & {op.op, *op.fused}) for op in ops.values())
+
+
+def test_a_layout_tried_after_a_refused_one_compiles_none_of_what_it_frees_too_little_for(tmp_path,
+                                                                                          monkeypatch):
+    """A start whose devices hold no plan of its step tries it under another layout, which holds less on each
+    device (`dew.training.streaming`): that layout's search reads what the first measured to miss by more than
+    it can free, compiling none of it, and one that frees enough reads none of it (row 20727: a 4B run's
+    second search compiled again a start that missed by 390 GiB, 17 GiB moved)."""
+    from dew.training.ahead import _targeted, step_batch
+    from dew.training.planning import Rung
+    from dew.training.refused import carried
+
+    def small(limit: int, remat: str) -> Trainer:
+        model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
+                                  mlp_features=128, max_seq_len=SEQ)
+        return Trainer(Untiled(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                       mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat=remat)
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    trainer = small(need_ahead(small(ROOMY, "full"), HEAVY_TEXT) * 3 // 4, "auto")
+    compiler, begun = trainer._compiler, Rung.of(trainer.objective, xla_defaults=False, narrow=True)
+    with _targeted(trainer, HEAVY_TEXT, what="step", platforms=(frozenset({"gpu"}),)) as target:
+        start = target.start
+
+        def searched(compiler, directory: str) -> tuple[int, PlanRefused]:
+            monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / directory))
+            begun.put(trainer.objective)
+            rows = step_batch(trainer, HEAVY_TEXT)
+            with Compiles("step") as compiles:
+                compiler.planned_unplaced(trainer._stepping(), start.abstract, rows,
+                                          start.unplaced(trainer.device_mesh), start.placed_variables)
+            refused = compiler.refused_unplaced
+            assert refused is not None
+            return compiles.count, refused
+
+        built, first = searched(compiler, "first")
+        again, second = searched(compiler.anew(1), "second")
+    assert built and not again, (built, again)
+    assert [(probe.split, probe.rung) for probe in second.probes] == [
+        (probe.split, probe.rung) for probe in first.probes]
+    assert carried(first, ROOMY) == {}
 
 
 def read(plan: dict) -> list[tuple[bool, bool]]:
@@ -550,21 +617,32 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
         tmp_path, monkeypatch):
     """A gated delta net and mixture-of-experts hybrid whose device holds its step whole recomputing nothing
     at four microbatches, not at two, where a remat fits at two: its plan takes the remat at two
-    microbatches, whose update its roofline reads as faster, each microbatch reading every expert's weights
-    (`FitSearch.repriced`, row 16509), where the search, which reads memory alone, took four microbatches
-    recomputing nothing. Its kernels XLA's, which the pricing reads as any program, to compile in a group's
-    time."""
+    microbatches, whose update its compiled programs read as faster, each microbatch reading every expert's
+    weights (row 16509), where the search, which reads memory alone, took four microbatches recomputing
+    nothing. The remat at two compiles first (`FitSearch.outpaced`); on one device, no weight gathered, the
+    four's floor is its model's work alone (`repricing.Floor`), which bounds them under the remat's update,
+    so they compile too and are repriced to the remat (row 21183: an uncompiled roofline, no bound, priced
+    them slower and left them uncompiled). Its kernels XLA's, which the pricing reads as any program, to
+    compile in a group's time. While its start compiles, it lowers the step its miss asks next,
+    its next split recomputing nothing (`FitSearch.beside_start`; row 20727: a two-B300 start traced and
+    lowered that step for 47 s after its 80 s miss): its compile ends only once this thread traces beside it
+    (`beside_compile`), however soon XLA finishes it."""
     from dew.nn.kernels.generation import chosen
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
-                         for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
+                         for remat, split in ((None, 4), (CONTEXT, 2)))
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
+        with beside_compile():
+            plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
+    # Lowered beside its start's compile: its next split, at the start's place.
+    assert plan["lowered_beside"]["split"] == 2, (plan["lowered_beside"], asked)
     # Recomputing nothing, the step misses at two microbatches.
     assert (2, None, False) in asked, (whole4, kept2, asked)
+    fitted = [(split, remat is None) for split, remat, fits in asked if fits]
+    assert fitted[:2] == [(2, False), (4, True)], (whole4, kept2, asked)
     # The remat its record names, by name or by its lists, recomputes something.
     remat = plan["remat"]
     lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}
@@ -572,12 +650,22 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
 
 
-def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figure(tmp_path, monkeypatch):
-    """The hybrid above over two GPUs' FSDP mesh, its run stating no FSDP link: as its search prices its fit
-    against the coarser split's remat (`FitSearch.repriced`), it asks the FSDP link's figure for the placement
-    its gathers span (`FitSearch.update_priced` reading `StepCompiler.link_rate`: a resumed run's, by
-    `link_topology`), and not before (row 21108: only a stated rate priced them, every default run's search
-    keeping its incumbent)."""
+def test_a_two_gpu_hybrids_start_compiles_its_finer_split_only_over_a_fast_fsdp_link(tmp_path, monkeypatch):
+    """The hybrid above over two GPUs' FSDP mesh, its run stating no FSDP link, its gathers priced at the
+    figure a resumed run read for the placement they span (`link_topology`), read as its mesh is placed,
+    before its search compiles a step (`StepCompiler.calibrated`, row 21131). Its start, missing at two
+    microbatches recomputing nothing, compiles the remat at two and prices its update at most against the
+    finer split's floor (`FitSearch.outpaced`, `repricing.Floor`): over a slow link the four calls' gathers
+    at fewest are past the remat's update, and the plan takes the remat at two, the finer split never
+    compiled; over a fast one nothing bounds the finer split above it, which compiles and fits, and its
+    fit, whose gathers at four microbatches outweigh the remat's at two, is repriced to the remat
+    (`FitSearch.repriced`; row 21135). Each plan is kept under the figure that priced it:
+    the fast run searches its own, never the slow run's record, and the slow run again starts at its own
+    (row 21137: records were kept under the run's stated FSDP rate alone, none here). Its devices' room is
+    halfway between what its step at two microbatches holds recomputing nothing and what its remats there
+    hold, each as its search compiles it under a limit (`planned`), which holds more than with room to spare
+    (a routed expert's derivative at 'save_dot_except_mlpwi', 0.89 GiB of temporaries with room to spare,
+    0.93 under a limit that room fit)."""
     from dew.distributed.placement import link_topology
     from dew.mesh import FSDP_AXIS
     from dew.nn.kernels.generation import chosen
@@ -586,13 +674,74 @@ def test_a_two_gpu_hybrids_search_prices_its_fsdp_gathers_at_the_placements_figu
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split, devices=2), HYBRID_TEXT)
                          for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
-        trainer = hybrid(max(whole4, kept2), devices=2)
-        compiler, mesh = trainer._compiler, trainer.device_mesh
-        compiler._resumed_links = {link_topology(mesh, FSDP_AXIS): 2.0e9}
-        assert (mesh, FSDP_AXIS) not in compiler._bandwidths
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "limited"))
+        limited = planned(hybrid(max(whole4, kept2), devices=2), HYBRID_TEXT)
+        held = [(probe["remat"] is not None, limited["pool"]["limit"] - probe["headroom"])
+                for probe in limited["probes"] if probe["split"] == 2]
+        recomputing, whole2 = (max(need for remat, need in held if remat),
+                               min(need for remat, need in held if not remat))
+        room = (recomputing + whole2) // 2
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        planned(trainer, HYBRID_TEXT)
-    assert compiler._bandwidths[mesh, FSDP_AXIS] == 2.0e9
+        plans = []
+        for figure in (1.0e7, 1.0e13, 1.0e7):
+            trainer = hybrid(room, devices=2)
+            trainer._compiler._resumed_links = {link_topology(trainer.device_mesh, FSDP_AXIS): figure}
+            plan = planned(trainer, HYBRID_TEXT)
+            plans.append((plan["split"], plan["remat"] is not None,
+                          [(probe["split"], probe["fits"]) for probe in plan["probes"]]))
+    (slow, recomputes, asked), (fast, fast_recomputes, fast_asked), (again, _, again_asked) = plans
+    assert (slow, recomputes, fast, fast_recomputes, again) == (2, True, 2, True, 2), plans
+    assert (4, True) not in asked and (4, True) in fast_asked and (1, False) in fast_asked, plans
+    assert (1, False) not in again_asked, plans
+
+
+@contextlib.contextmanager
+def beside_compile() -> Iterator[None]:
+    """A compile on the compile point's pool (`compiling.submitted`, its threads `dew-compile`) ends only once
+    the main thread has begun a trace after it began (a step lowered beside it, `FitSearch.beside_start`), or
+    two minutes on: what a search lowers beside its start's compile is lowered whatever XLA's pace, the
+    compile still running when the search reads whether it runs. Heard through JAX's events of a trace and of
+    a backend compile, each timed where it ends (`jax.monitoring`), the tests' persistent cache off."""
+    traced: list[float] = []
+
+    def heard(event: str, duration: float, **_) -> None:
+        now = time.monotonic()
+        if threading.current_thread() is threading.main_thread() and EVENTS.get(event) == "traced":
+            traced.append(now - duration)
+        elif threading.current_thread().name.startswith("dew-compile") and event == BACKEND:
+            begun = now - duration
+            while not any(start >= begun for start in traced) and time.monotonic() < now + 120:
+                time.sleep(0.05)
+
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        yield
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
+
+
+def test_a_step_lowered_beside_a_compile_raises_what_its_lowering_raised_only_where_it_is_asked():
+    """A step lowered ahead of its ask, beside a compile (`ladder.Beside`), holds what its lowering raised (a
+    finer split no kernel admits): the compile beside it never raises that, a start that fits never reads it,
+    and the ask of that step raises it; a step lowered whole owes its work to its first ask alone, and its
+    lowering, which asks its step itself, reads nothing held for it until it settles."""
+    from dew.training.candidate import ProbeCosts
+    from dew.training.ladder import Beside
+
+    beside, work = Beside(), ProbeCosts()
+    refused = ValueError("no kernel admits the split's shape")
+
+    def refusing() -> ProbeCosts:
+        raise refused
+
+    assert (beside.hold((2, "finer"), refusing), beside.hold((4, "finest"), lambda: work)) == (False, True)
+    # A lowering that asks its own step (`FitSearch.lowered_here`'s) reads none held for it yet.
+    assert beside.hold((8, "asked"), lambda: beside.owed((8, "asked")) or work)
+    assert beside.owed((8, "asked")) == work
+    with pytest.raises(ValueError) as raised:
+        beside.owed((2, "finer"))
+    assert raised.value is refused
+    assert (beside.owed((4, "finest")), beside.owed((4, "finest")), beside.held) == (work, None, {})
 
 
 CONTEXT = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"
@@ -612,7 +761,6 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     copies, recomputing every expert's products, where the context rung fit with 28 GiB to spare). Two
     devices' effort O1 is the looped decoder's witnesses' (row 19657)."""
     from dew.nn.kernels.generation import chosen
-    from dew.training.planning import PlanRefused
 
     def cut(limit: int, remat: str | None = None) -> Trainer:
         return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)))

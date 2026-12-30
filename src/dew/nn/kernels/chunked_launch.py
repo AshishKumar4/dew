@@ -7,7 +7,7 @@
 documents each its own (`Sequences`, fla's `cu_seqlens`, `chunk_indices` and `chunk_offsets`), a
 chunk's place and its masked loads and stores, the tiles a launch takes (`Tiles`, `_Launch`), and a forked
 call's documents, each token's part in their walk (`Forked.tokens`) and their place on a packed call's
-chunks (`ForkedChunks`). The ported kernels (`fla_gdn`, `fla_kda`, `mamba_ssd`), Rime's chunked launches
+chunks (`ForkedChunks`). The ported kernels (`fla_gdn`, `fla_kda`), Rime's chunked launches
 (`rime_delta`) and the portable walk read them alike.
 """
 

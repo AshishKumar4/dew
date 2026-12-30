@@ -17,10 +17,7 @@ router) sums the two in the master's dtype, where a stack read once at its scan 
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import dataclasses
-from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import jax
@@ -28,7 +25,6 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.core import meta
 
-from dew import _cache
 from dew.nn.derivatives import Realization, Statement, bind, held_together
 from dew.nn.programs import narrower
 from dew.nn.protocols import COPIES, NARROW_READ
@@ -61,11 +57,11 @@ class WideCopy:
         return jnp.dtype(self.copy.dtype)
 
     def __jax_array__(self) -> jax.Array:
-        return compute_read(self.master, self.copy)
+        return self.read_wide()
 
     def read_wide(self) -> jax.Array:
         """`master` read in `copy`'s dtype differentiated directly into `master.dtype` without a barrier."""
-        return _wide_read(self.master, self.copy)
+        return compute_read(self.master, self.copy, barrier=False)
 
     def __getitem__(self, key) -> jax.Array:
         return self.__jax_array__()[key]
@@ -110,50 +106,14 @@ class WideCopy:
         return +self.__jax_array__()
 
 
-_WIDE_READS: contextvars.ContextVar[dict[int, tuple[jax.Array, WideCopy]] | None] = _cache.outside_launch(
-    contextvars.ContextVar("wide_reads", default=None))
-
-
-@contextlib.contextmanager
-def wide_reads() -> Iterator[None]:
-    """Within this block, `wide_read(master, copy)` returns a real `jax.Array` (narrow `copy` bits,
-    unbarriered `master`-dtype derivative) and records its `WideCopy` so `gemm.gemm` and
-    `expert_shares.on_shares` unpack it directly without exposing a non-array wrapper to callers."""
-    token = _WIDE_READS.set({})
-    try:
-        yield
-    finally:
-        _WIDE_READS.reset(token)
-
-
-def wide_read(master: jax.Array, copy: jax.Array) -> jax.Array:
-    """`master` read in `copy`'s dtype as a real `jax.Array` without a narrow barrier, recorded in
-    the active `wide_reads()` scope so `gemm.gemm` differentiates directly into `master.dtype`."""
-    if copy.shape != master.shape:
-        raise ValueError(f"a compute copy of shape {copy.shape} reads no master of shape {master.shape}")
-    value = _wide_read(master, copy)
-    if (table := _WIDE_READS.get()) is not None:
-        table[id(value)] = (value, WideCopy(master, copy))
-    return value
-
-
-def wide_copy_of(matrix) -> WideCopy | None:
-    """The `WideCopy` backing `matrix`, whether passed explicitly or recorded by `wide_read`."""
-    if isinstance(matrix, WideCopy):
-        return matrix
-    if ((table := _WIDE_READS.get()) is not None and (entry := table.get(id(matrix))) is not None
-            and entry[0] is matrix):
-        return entry[1]
-    return None
-
-
-def compute_read(master: jax.Array, copy: jax.Array) -> jax.Array:
+def compute_read(master: jax.Array, copy: jax.Array, *, barrier: bool = True) -> jax.Array:
     """`master` read in `copy`'s dtype as `copy`, the cast `master.astype(copy.dtype)` a step stored ahead:
     its value the copy's bits, its derivative the cast's, the cotangent widened to the master's dtype where it
-    is read. The copy is no operand to differentiate."""
+    is read (or directly without a narrow barrier when `barrier=False`). The copy is no operand to
+    differentiate."""
     if copy.shape != master.shape:
         raise ValueError(f"a compute copy of shape {copy.shape} reads no master of shape {master.shape}")
-    return _compute_read(master, copy)
+    return (_compute_read if barrier else _wide_read)(master, copy)
 
 
 def _cast(master: jax.Array, copy: jax.Array) -> jax.Array:

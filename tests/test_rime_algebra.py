@@ -1,10 +1,9 @@
 """Dew's programs through Rime's algebra engine: traced regions priced and rewritten, their proofs, and the
-store that keeps their derivations. What the engine does with no traced program (its rewrites' proofs, the
-calls it refuses, its verdict files) Rime's own suite holds (`AshishKumar4/rime`, `tests/`)."""
+store command that verifies verdict files. What the engine does with no traced program (its rewrites'
+proofs, the calls it refuses, its verdict files) Rime's own suite holds (`AshishKumar4/rime`, `tests/`)."""
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import json
 import sys
@@ -15,12 +14,9 @@ import numpy as np
 import pytest
 import rime as _rime
 from jax.core import ShapedArray
-from jax.extend.core import Primitive
 
-from dew._cache import ALGEBRA
-from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
-from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import extract, linear_scan
+from dew._rime import cost, op_work, pricing, terms
+from dew._rime.algebra import Term, TypedJobBuilder, decode_checked_dag
 from dew.nn import activations
 from dew.nn.kernels import setting
 
@@ -40,48 +36,6 @@ def _job(region, target, admitted, *, schedule="fused"):
                               region.depth, admitted, *prices, **contract)
     price = functools.partial(_rime.native_algebra_price_traced_region, *nodes, *prices, **contract)
     return solve, price
-
-
-def _exact_sum():
-    from dew.telemetry import derivations
-
-    value = ShapedArray((16,), jnp.float32)
-    closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(value, value, value, value)
-    solve, _ = _job(terms.region(closed), setting.target("sm90"), ["identities"])
-    with derivations.scope():
-        raw = solve(exact=True, exact_step_budget=0, **extract.oracle_inputs())
-        form, levels, *_ = extract.resolve_native_outcome(raw)
-        return [repr(form), float(levels[0]["valued"]), derivations.verdicts()]
-
-
-def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path, monkeypatch):
-    """A verdict replays across hash seeds, including after repair. Changing the oracle or store requires
-    a solve."""
-    from process_support import fresh
-
-    def in_process(seed):
-        return fresh("import json; from test_rime_algebra import _exact_sum; print(json.dumps(_exact_sum()))",
-                     platforms="cpu", variables={"PYTHONHASHSEED": str(seed)})
-
-    store = tmp_path / "shared"
-    monkeypatch.setenv("DEW_DERIVED_DIR", str(store))
-    form, price, cold = in_process(1)
-    records = list((store / "verdicts").glob("*.bin"))
-    assert records and cold == {"solved": len(records)}
-    replay = [form, price, {"held": len(records)}]
-    assert in_process(2) == replay
-    limited = (*ALGEBRA.value.oracle, ("time_limit", 1e6))
-    with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=limited)):
-        assert _exact_sum() == [form, price, cold]
-
-    with monkeypatch.context() as other:
-        other.setenv("DEW_DERIVED_DIR", str(tmp_path / "elsewhere"))
-        assert _exact_sum() == [form, price, cold]
-
-    for record in records:
-        record.write_bytes(b"torn")
-    assert _exact_sum() == [form, price, {"refused": len(records)}]
-    assert in_process(3) == replay
 
 
 def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
@@ -106,19 +60,15 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert milp["verdict_telemetry"]["solved"] >= 1
     assert checked_milp["verdict_telemetry"]["solved"] >= 1
 
-    node_bnb, levels_bnb, work_bnb, *_ = extract.resolve_native_outcome(bnb)
-    node_milp, levels_milp, work_milp, *_ = extract.resolve_native_outcome(milp)
-    node_chk, _, work_chk, *_ = extract.resolve_native_outcome(checked_milp)
-    assert node_bnb is not None and node_milp is not None and node_chk is not None
-    assert levels_bnb[0]["valued"] == levels_milp[0]["valued"]
-    assert work_bnb == work_milp
-    assert work_chk == greedy["total_work"]
+    assert all(decode_checked_dag(outcome["dag"]) is not None for outcome in (bnb, milp, checked_milp))
+    assert bnb["total_cost"][0]["valued"] == milp["total_cost"][0]["valued"]
+    assert bnb["total_work"] == milp["total_work"]
+    assert checked_milp["total_work"] == greedy["total_work"]
 
 
-def test_native_algebra_product_work_sums_and_scan_schedule():
-    """Native product work (incl. 1-byte/4-bit dtypes), sums planning, and scan schedule."""
+def test_native_algebra_product_work_and_sums():
+    """Native product work (incl. 1-byte/4-bit dtypes) and sums planning."""
     target_h100 = setting.target("sm90")
-    target_a100 = setting.target("sm80")
     assert op_work.product_work(64, 128, 64, on=target_h100).operations == 64 * 128 * 64
     assert op_work.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100).flops > 0.0
     assert op_work.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100).kept_bytes == 2.0
@@ -129,17 +79,6 @@ def test_native_algebra_product_work_sums_and_scan_schedule():
     planned = pricing.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert planned.extent == (16, 32, 8) and planned.axes == (1,)
     assert planned.spreads == ((0, 1), (1, 2)) and planned.laid is None
-    # A scan's schedule supplies its target, regardless of the ambient device.
-    def price(target):
-        return linear_scan.derive(
-            linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1), corrects=True,
-            schedule=rime_facts.Fused(target), precision=None, checked=True,
-        ).price.value
-
-    h100, a100 = price(target_h100), price(target_a100)
-    assert 0 < h100 < np.inf and 0 < a100 < np.inf and h100 != a100
-    with pytest.raises(TypeError):
-        cost.schedule_name(object())
 
 
 def _rms_region():
@@ -179,67 +118,6 @@ def _extract_through_pipe(path):
                     overlap += len(chunk)
             assert decode_checked_dag(worker.result()["dag"]) is not None
         assert total > capacity + 256 and overlap > 0, (capacity, total, overlap)
-
-
-def test_proofs_nan_guard_norm_track_and_primitive_identity():
-    """Prove facts through nested calls, keeping invalid roots and foreign primitives opaque."""
-    def proof(fn, shape=(2,), dtype=jnp.float32):
-        graph = jax.make_jaxpr(fn)(ShapedArray(shape, dtype)).jaxpr
-        _, facts = terms.proven(graph, deep=True)
-        return facts[graph.outvars[0]]
-
-    def guarded(op):
-        def select(x):
-            t = op(x)
-            d = t - jnp.float32(1)
-            return jax.lax.select_n(d != d, jnp.ones_like(t), t)
-        return select
-
-    def normalized(x):
-        return x * jax.lax.rsqrt(jnp.sum(x * x, axis=-1, keepdims=True) + jnp.float32(1))
-
-    # A subtraction with NaN on its left cannot establish a number, even through normalization.
-    for op, shape in ((jnp.sqrt, (2,)), (lambda x: normalized(jnp.sqrt(x)), (1, 2))):
-        fn = guarded(op)
-        out = fn(jnp.asarray([-1., 4.], jnp.float32).reshape(shape))
-        assert np.isnan(np.asarray(out).flat[0])
-        facts = proof(fn, shape)
-        assert not facts.number and not facts.finite and not facts.unit_norm
-
-    # The other side of the same guard is finite for exp. A widening normalization stays bounded
-    # through deeper calls than the former inliner would visit.
-    good = proof(guarded(jnp.exp))
-    assert good.number and good.finite
-
-    def normalize(x):
-        wide = x.astype(jnp.float32)
-        denom = jax.lax.rsqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + jnp.float32(1e-6))
-        return (wide * denom).astype(x.dtype)
-
-    nested = normalize
-    for _ in range(8):
-        nested = jax.jit(nested)
-    deep = proof(nested, (2, 4), jnp.bfloat16)
-    assert deep.unit_norm and deep.finite and deep.number
-
-    # Only JAX's slice transfers tanh's facts. Another primitive of the same name can produce NaNs.
-    foreign = Primitive("slice")
-    foreign.def_impl(jnp.sqrt)
-    foreign.def_abstract_eval(lambda x: ShapedArray(x.shape, x.dtype))
-
-    def sliced(x):
-        value = foreign.bind(jnp.tanh(x))
-        return value, -value
-
-    x = jnp.asarray([-1., 4.], jnp.float32)
-    assert all(np.isnan(np.asarray(value)[0]) for value in sliced(x))
-    graph = jax.make_jaxpr(sliced)(x).jaxpr
-    _, facts = terms.proven(graph, deep=True)
-    opaque, negated = graph.outvars
-    assert opaque not in facts
-    assert not facts[negated].number and not facts[negated].finite
-    real = proof(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)), (4,))
-    assert real.finite and real.number
 
 
 def test_typed_prng_key_and_float0_cotangent_boundaries():
@@ -353,53 +231,6 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
     np.testing.assert_array_equal(dy_np[:3], [1.0, 0.0, 0.5])
 
 
-def _assert_native_scan(target) -> None:
-    from dew.nn.precision_values import dtype_lossless_in
-
-    # Scan token affine recognition via `TypedJobBuilder.bind_form_of` (FormOf excluded from CheckedDag).
-    tok_update = Token.scalar(Token.exp(Token.value(0))).times(Token.state()).plus(
-        Token.column(Token.value(1)).times(Token.row(Token.value(2)))
-    )
-    tok_read = Token.read(Token.value(3), Token.state())
-    tb_tok = TypedJobBuilder()
-    tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
-    tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
-    tn, ts, tr = tb_tok.build()
-    tok_res = _rime.native_algebra_derive_scan_token(
-        coupled=False, nodes=tn, seeds=ts, roots=tr, chain_depth=4, root_names=["update", "readout"],
-    )
-    update, readout = tok_res["dags"]
-    for dag in (update, readout):
-        assert dag is not None and isinstance(decode_checked_dag(dag), Affine)
-
-    extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
-    chunk_loop = Chunk.plain(Chunk.token("U"))
-    chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
-    tb_ch = TypedJobBuilder()
-    tb_ch.emit_root("root", chunk_root)
-    for val_node, (rows, cols) in linear_scan._leaf_shapes(extents).items():
-        tb_ch.emit_set("rows_of", (val_node,), rows)
-        tb_ch.emit_set("columns_of", (val_node,), cols)
-    cn, cs, cr = tb_ch.build()
-    ch_res = _rime.native_algebra_derive_scan_chunk(
-        corrects=False, values_read=False, apart=0, across=False, before=False, erased=False,
-        tokens=64, keys=32, values=32, decay_keys=1, readout_stride=1,
-        target=target, schedule="fused", precision_names=["default"], asks_default=True,
-        dot_arith=None, nodes=cn, seeds=cs, roots=cr, root_depth=4,
-    )
-    assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
-    assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
-
-    lossless_cases = (
-        (jnp.bfloat16, jnp.float32, True), (jnp.float16, jnp.bfloat16, False),
-        (jnp.float6_e2m3fn, jnp.float32, True), (jnp.float6_e3m2fn, jnp.float16, True),
-        (jnp.float32, jnp.complex64, True), (jnp.complex64, jnp.float32, False),
-        (jnp.int16, jnp.float32, False), (jnp.int32, jnp.int32, True),
-    )
-    for src_dt, dst_dt, expected in lossless_cases:
-        assert dtype_lossless_in(src_dt, dst_dt) is expected
-
-
 def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     """The three traced workloads keep their root contracts and pay at most their unrevised price.
     An exact RMS extraction leaves other threads free to run while the solver writes its log."""
@@ -436,7 +267,6 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
         *cost.region_payload(reg_eq), literals=cost.region_contract(reg_eq)[0],
     ) == ["reorders", "not_equal"]
 
-    _assert_native_scan(target)
     import subprocess
 
     from process_support import fresh_environment
@@ -486,7 +316,7 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
 
     schema = _rime.algebra_schema_ids()
     assert {"ctors", "ctor_sorts", "funcs", "rels", "node_tags", "seed_tags", "dag_tags"} <= set(schema)
-    ctors = schema["ctors"]
+    ctors, funcs, rels = schema["ctors"], schema["funcs"], schema["rels"]
     node_tags = schema["node_tags"]
     seed_tags = schema["seed_tags"]
 
@@ -494,9 +324,6 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         (Term.leaf, Term.leaf(0)),
         (Term.bundle, Term.bundle((Term.leaf(0),))),
         (Term.reduce, Term.leaf(0).reduce("add", (1,), 0)),
-        (Token.state, Token.state()),
-        (Affine.readout, Affine.readout(Token.state(), Token.zero())),
-        (Chunk.entering, Chunk.entering()),
     ]
     for ctor_fn, node in samples:
         op = rime_algebra.ref_of(ctor_fn)
@@ -535,20 +362,20 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
     with _rime.RimeNativeSession() as sess:
         sess.ingest_delta(nodes, seeds, [])
         assert sess.node_count() > 0
-        assert sess.check_rel(rel_id("local"), [tb.handle_of(red)]) is True
-        assert sess.has_func(func_id("walked"), [tb.handle_of(red)])
-        assert sess.lookup_i64(func_id("walked"), [tb.handle_of(red)]) == 1
+        assert sess.check_rel(rels["local"], [tb.bind(red)]) is True
+        assert sess.has_func(funcs["walked"], [tb.bind(red)])
+        assert sess.lookup_i64(funcs["walked"], [tb.bind(red)]) == 1
         tb.emit_set("walked", (leaf,), 1)
         tb.emit_relation("local", leaf)
         other = red.unary("neg", 0)
         tb.bind(Term.bundle((red, other, red)))
         tb.emit_relation("local", other)
         sess.ingest_delta(*tb.take_delta())
-        assert sess.check_rel(rel_id("local"), [tb.handle_of(other)])
-        assert sess.check_rel(rel_id("local"), [tb.handle_of(leaf)])
-        assert sess.has_func(func_id("walked"), [tb.handle_of(leaf)])
-        assert sess.lookup_i64(func_id("walked"), [tb.handle_of(leaf)]) == 1
-        assert sess.lookup_i64_vec(func_id("shape"), [tb.handle_of(leaf)]) == [16, 32]
+        assert sess.check_rel(rels["local"], [tb.bind(other)])
+        assert sess.check_rel(rels["local"], [tb.bind(leaf)])
+        assert sess.has_func(funcs["walked"], [tb.bind(leaf)])
+        assert sess.lookup_i64(funcs["walked"], [tb.bind(leaf)]) == 1
+        assert sess.lookup_i64_vec(funcs["shape"], [tb.bind(leaf)]) == [16, 32]
 
 
 @pytest.mark.parametrize("written", [False, True], ids=["a broadcast view", "written out"])

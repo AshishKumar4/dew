@@ -112,13 +112,11 @@ Each template is a `Template`, Dew's launch protocol: its `derived(call, target)
 
 *Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `dew._rime.facts`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
 
-## Derived forms
+## Recurrence chunk forms
 
-A recurrence's chunk algebra is derived from its token update by Dew's e-graph engine, which prices its candidates in one cost vocabulary. The e-graph is Rime's (`rime-algebra`, in the `rime` wheel that `pyproject.toml` pins): Dew writes each region's terms and facts out once, and the saturation, the pricing and the extraction all run in Rust. The declarations, the derivation, what is bound and what is still written by hand, and the cost model are [algebra.md](algebra.md)'s (§6.9 Derived scan forms; §1.6 and §6.5, cost).
+A recurrence's portable chunk algebra is the compact WY form written from its token's affine map: nothing is traced, saturated or extracted to find it. The map, the forms, their replayed adjoint and the decay arithmetic they keep are [algebra.md](algebra.md)'s (§6.9 Recurrence chunk forms). Rime's e-graph (`rime-algebra`, in the `rime` wheel that `pyproject.toml` pins) runs at dev time alone, for the derived tangents, and prices XLA programs (§1.6 and §6.5, cost).
 
-*Where it lives: `dew.algebra.scan` (`Scan`, `derive_scan`), `dew.algebra.linear_scan`, `dew.algebra.carry`,
-`dew.algebra.forms` (`Derived`), `dew._rime.cost` (`work`, `fused`), `dew._rime.facts` (`Work`),
-`recurrence_mainloop.xla_mainloop`.*
+*Where it lives: `recurrence_forms` (`Transition`, `forms`), `recurrence_coupled` (a coupled pair's forms), `decays`, `recurrence_mainloop.xla_mainloop`, `dew._rime.cost` (`work`, `fused`), `dew._rime.facts` (`Work`).*
 
 ## Lowering to machine code
 

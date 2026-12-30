@@ -29,7 +29,7 @@ from test_recurrence_chunk import (
     narrowed_draw,
 )
 
-from dew.algebra import scan
+from dew.nn.kernels import decays
 from dew.nn.kernels.recurrence_chunk import Chunk
 
 
@@ -65,7 +65,7 @@ def test_turned_halves_shares_one_pair_score_pass_with_block_isolation(group):
               * jnp.where(kept, scale * b[..., None, :], 0.0))
         d_phi = p[..., :, None, :] - p[..., None, :, :]
         q_exp = jnp.broadcast_to(q[..., :, None, :], (*q.shape[:-2], length, length, keys))
-        q_rot = turned.scan.rotated(q_exp, jnp.cos(d_phi), jnp.sin(d_phi))
+        q_rot = decays.rotated(q_exp, jnp.cos(d_phi), jnp.sin(d_phi))
         crossed = turned._crossed(q_rot, k[..., None, :, :]) * da[..., None]
         idx = jnp.arange(length)
         crosses = (idx[None, None, :] < idx[:, None, None]) & (idx[:, None, None] <= idx[None, :, None])
@@ -239,7 +239,7 @@ def test_a_16_bit_turned_calls_first_turn_turns_the_memory_it_enters(length):
     `turned._frames_turn_gradient`, mamba_ssm's sum of its frames' derivatives) turns its whole first
     document's frames alike, so of its operands only the memory entering, by minus that turn: its gradient
     on par from float64 with the gradient of the memory turned back by an angle before the call (check 1,
-    the angle's derivative JAX's, through `scan.rotated`), where the memory's term left out leaves it zero.
+    the angle's derivative JAX's, through `decays.rotated`), where the memory's term left out leaves it zero.
     Each later token's, its frames' derivatives summed, is held to mamba_ssm's (test_mamba3's bf16 sites); a
     call of one token's, its continuation's, its memory term alone."""
     def drawn(seed):
@@ -251,8 +251,8 @@ def test_a_16_bit_turned_calls_first_turn_turns_the_memory_it_enters(length):
     def gradient(argument):
         def run(operands, d_out, d_final):
             def loss(turn, angle):
-                state = scan.rotated(operands.state, jnp.cos(angle)[:, :, None], -jnp.sin(angle)[:, :, None],
-                                     axis=-2)
+                state = decays.rotated(operands.state, jnp.cos(angle)[:, :, None],
+                                       -jnp.sin(angle)[:, :, None], axis=-2)
                 out, final = chunk_on("xla", TURNED, dataclasses.replace(operands, turn=turn, state=state),
                                       chunk_size=CHUNK)
                 wide = jnp.promote_types(out.dtype, jnp.float32)

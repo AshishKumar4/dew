@@ -69,8 +69,8 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
         run.train.close()
     # The branch draws its pass counts as its run does: a step it compiles is the run's (row 17806).
     branched = FitRun(run.started, run.startup, current=run.current, partition=run.partition,
-                      reads=run.reads, compiled=run.compiled, programs=run.programs, marked=run.marked,
-                      passes_words=run.passes_words)
+                      reads=run.reads, compiled=run.compiled, splits=run.splits, programs=run.programs,
+                      marked=run.marked, passes_words=run.passes_words)
     # The branch's own clock of committed tokens, from the run's (`_scheduled`, `FitPlan.committed`).
     counted = interval.branched()
     branched.clock = TokenClock(*counted.clocked(state.pending_tokens))

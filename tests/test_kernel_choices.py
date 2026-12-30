@@ -486,7 +486,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
 
     from dew.nn import norms
     from dew.nn.kernels import gemm, lowered as lowered_mod, options, xla_products
-    from dew.telemetry import hlo, instrumentation
+    from dew.telemetry import hlo
 
     mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     whole = NamedSharding(mesh, PartitionSpec())
@@ -541,7 +541,6 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
         assert len(calls) == 2, calls
         assert not any(op.opcode == "call" for op in hlo.instructions(mod))
     assert not lowered_mod.reached_operations(inner_lowered, lowered_mod.rime_launch)
-    assert instrumentation._rime_launched(inner_lowered.compiler_ir("stablehlo")) is None
     failures = {
         name: [(op.computation, op.name)
                for op in hlo.instructions(hlo.compiled_modules(compiled)[0])

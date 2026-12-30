@@ -1,8 +1,8 @@
 """The Pallas SSD kernel against the XLA scan in the reference's order.
 
 `dew.nn.kernels.ssd` computes what `xla_chunk_scan`, transformers' `mamba2_chunk_scan` in its order,
-computes. The kernel is written for TPU (a GPU runs mamba_ssm's own kernels,
-`dew.nn.kernels.mamba_ssd`); a host without one runs it through
+computes. The kernel is written for TPU (a GPU runs Rime's linear rule,
+`recurrence_chunk.SCAN`); a host without one runs it through
 `pallas_call(interpret=True)`, which checks shapes, dtypes, resets and state gradients. Check 1 holds
 every geometry's numbers on a TPU, compiled, and the host geometries' on the CPU lane too, interpreted.
 
@@ -53,8 +53,8 @@ from reference_error import (
 )
 from ssd_support import ssd_orbit, stepwise_scan
 
-from dew.algebra.scan import RESET_DECAY
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
+from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kernels.ssd import _chunk_scan, ssd_operands
 from dew.nn.numerics import Numerics
 
@@ -593,8 +593,8 @@ def _stepwise_apart(hooks: recurrence.Hooks, operands: recurrence_chunk.Chunk):
     """Group-by-group stepwise oracle for turned `reads='apart'` calls (Mamba-3 SISO `ranks=1` and MIMO
     `ranks=2`): each group of `ranks` tokens reads the memory before the group, then updates the memory with
     the group's writes and decays in order."""
-    from dew.algebra import scan as alg_scan
     from dew.nn.attention_masks import repeat_kv_heads
+    from dew.nn.kernels import decays
     from dew.nn.precision import accurate_exp, at_least_fp32
 
     dtype = jnp.result_type(operands.query, operands.key, operands.value)
@@ -619,13 +619,13 @@ def _stepwise_apart(hooks: recurrence.Hooks, operands: recurrence_chunk.Chunk):
         # Read each rank against the state entering the group, decayed and rotated through its own token.
         cur = state
         for r in range(ranks):
-            cur = (alg_scan.turned(cur, tg[:, r, :, None, :], axis=-2)
+            cur = (decays.turned(cur, tg[:, r, :, None, :], axis=-2)
                    * accurate_exp(gg[:, r])[:, :, None, None])
             outs.append(scale * jnp.einsum("bhk,bhkv->bhv", qg[:, r], cur))
         # Update the state across the group's tokens in order.
         upd = state
         for r in range(ranks):
-            upd = (alg_scan.turned(upd, tg[:, r, :, None, :], axis=-2)
+            upd = (decays.turned(upd, tg[:, r, :, None, :], axis=-2)
                    * accurate_exp(gg[:, r])[:, :, None, None])
             upd = upd + (bg[:, r, :, None, None] * kg[:, r, :, :, None] * vg[:, r, :, None, :])
         return upd, jnp.stack(outs, axis=1)

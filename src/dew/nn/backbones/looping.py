@@ -130,6 +130,7 @@ from .loop_stopping import (
     traced_once,
 )
 from .loop_window import counted_branch, counted_passes, cut_window, window_taken
+from .pass_published import rows_held
 from .spanned import grouped_pass, offloads, recomputed_pass, recorded_reads, span_reads, sub_block_runs
 
 
@@ -841,15 +842,23 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     """Evaluate the residual block at the given offsets and time. The offsets carry
     a leading block dimension. Times may be global, per row, or per packed document.
     A training query reads the same placement as the pass that produced its anchor, and the publications
-    its block's later passes read (`store`: the prelude's and its first pass's, as the walk sowed them,
-    `REFINEMENT`'s `store`), where its layers read any (`opens_store`)."""
+    its block's later passes read from outside it (`store`: the prelude's and its first pass's, as the walk
+    sowed them, `REFINEMENT`'s `store`), each refused where the store lacks it (`_block_imports`): a later
+    pass's layer missing its first pass's keys would publish its own as a first pass does. A block whose
+    layers read only what they write themselves enters an empty store where none is given, as every pass of
+    it does (`opens_store`)."""
     loop = model.loop
     refuse_refined(loop)
     reads = residual_reads(loop)
     assert reads is not None
-    if model.opens_store and store is None:
-        raise ValueError("a refined query of a block whose layers read publications reads the ones its walk "
-                         "sowed (REFINEMENT's 'store'): pass them as store")
+    if model.opens_store:
+        given = {} if store is None else store
+        missing = sorted(name for name, layers in _block_imports(model, loop.span(model.num_layers)).items()
+                         if name not in given or (layers is not None and not rows_held(given[name], layers)))
+        if missing:
+            raise ValueError(f"a refined query of a block reads {missing} from outside it, the publications "
+                             "its walk sowed (REFINEMENT's 'store'): pass that store")
+        store = given
     held = _block_reader(model, decode=False) if train else None
 
     def query(module, x, inputs, store, tau, segments):
@@ -965,13 +974,40 @@ def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
         return True
     written: dict[str, int] = {}
     for layer in range(first, model.num_layers):
-        mixer = specs[layer].kind.mixer or default_mixer
-        reads, writes = (frozenset(), frozenset()) if mixer is None else mixer.publications(
-            kv_shared=specs[layer].kv_shared)
+        reads, writes = _layer_publications(specs[layer], default_mixer)
         if layer >= end and any(first <= written.get(key, -1) < end for key in reads):
             return True
         written.update(dict.fromkeys(writes, layer))
     return False
+
+
+def _layer_publications(spec, default_mixer) -> tuple[frozenset[str], frozenset[str]]:
+    """The store's keys a layer of `spec` reads and those it writes (`MixerBase.publications`), beside the
+    keys and values a sharing layer reads (`CausalTransformer.kv_sharing`): none for a layer of no mixer."""
+    mixer = spec.kind.mixer or default_mixer
+    return (frozenset(), frozenset()) if mixer is None else mixer.publications(kv_shared=spec.kv_shared)
+
+
+def _block_imports(model, span: tuple[int, int]) -> dict[str, tuple[int, ...] | None]:
+    """The publications a later pass of a looped block's layers `span` reads from outside it, by their store
+    names: what a refined query of the block reads from its walk's store (`refined`). Each its own entry, None
+    beside it: a sharing layer's provider's keys where the provider lies before the block (under their layer
+    type, `kv_store_key`), a key no layer of the block before it writes (`MixerBase.publications`), a layer's
+    first pass's selection (`pass_selection`); or each layer's row of one name (`LayerSpec.pass_names`, a
+    first pass's keys, `PassPublished`), the layers reading it beside it, a row each. A block whose layers
+    read only what they write (a whole stack's provider and the layer sharing its keys) imports none."""
+    first, end = span
+    providers, types = model.kv_sharing, model.per_layer_types
+    written, keyed, rows = set[str](), set[str](), dict[str, list[int]]()
+    for layer in range(first, end):
+        spec = model.specs[layer]
+        reads, writes = _layer_publications(spec, model.mixer)
+        keyed |= {*(reads - written), *(() if spec.pass_selection is None else (spec.pass_selection,)),
+                  *((types[layer],) if providers.get(layer, first) < first else ())}
+        for name in spec.pass_names:
+            rows.setdefault(name, []).append(layer)
+        written |= writes
+    return {**dict.fromkeys(keyed), **{name: tuple(layers) for name, layers in rows.items()}}
 
 
 def _entered(model, x, bank, injected, *, stop: bool, normed=None, theta=None):

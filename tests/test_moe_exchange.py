@@ -1389,10 +1389,15 @@ def test_an_overflowing_exchanges_rounds_add_their_kernel_gradients_as_rimes_lau
 
     shards, count, top_k, width, features, experts = 4, 128, 8, 256, 256, 16
 
-    def project(rows, sizes, ids, banks):
-        up, down = banks
-        hidden = jax.nn.relu(gemm.gemm(rows, up, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16))
-        return gemm.gemm(hidden, down, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16), ()
+    class _WideProject:
+        accepts_wide_copy = True
+
+        def __call__(self, rows, sizes, _ids, banks):
+            up, down = banks
+            hidden = jax.nn.relu(gemm.gemm(rows, up, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16))
+            return gemm.gemm(hidden, down, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16), ()
+
+    project = _WideProject()
 
     def exchanged(x, indices, ups, downs):
         out = _exchange_shard(project, x, indices, (ups, downs), None, num_experts=experts, axes=("expert",),
@@ -1810,3 +1815,182 @@ def test_a_bank_its_mixture_dispatches_globally_weighs_on_a_steps_gathers_where_
     where the run's memory read the placement alone and charged it as the exchange's)."""
     gathered, unsplit = _layer_gathers(axes, 4, dispatch="global")
     assert gathered is not None and unsplit is not None and gathered > unsplit, (gathered, unsplit)
+
+
+def _assert_checked_fsdp_initial_excluded(rng: np.random.Generator, *, varying_banks: bool = False) -> None:
+    """Checked outer `fsdp` around `_gated_on_shares` with `Gathered.slots.initial` sharded on `fsdp`
+    must not pull `fsdp` into the down-LoRA dropout key. A gate and up typed varying along `fsdp`
+    (`varying_banks`, their values alike) make the hidden rows each device's own there: their masks fold over
+    it too, each output column share's at its own device."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.nn.activations import gated_product
+    from dew.nn.dropout import kept
+    from dew.nn.expert_low_rank import LowRank, LowRankSite
+    from dew.nn.expert_routes import Gathered, _inverted, expert_order, slot_tokens
+    from dew.nn.kernels.combined import Combined
+    from dew.nn.moe import Adapters, gated_experts
+
+    mesh_2d = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("tensor", "fsdp"),
+                   axis_types=(AxisType.Explicit, AxisType.Explicit))
+    with jax.enable_x64(new_val=True):
+        t_n, k_n, e_n, d_n, h_n = 4, 2, 4, 8, 8
+        ord_2 = expert_order(jnp.asarray([[0, 2], [1, 3], [0, 3], [2, 1]], jnp.int32).ravel(), e_n)
+        tab_2, sz_2 = _inverted(ord_2.slots).reshape(t_n, k_n), ord_2.runs(e_n)[1]
+        x_2 = jnp.asarray(rng.standard_normal((t_n, d_n)) * 0.25, jnp.float64)
+        gw_2, uw_2 = (jnp.asarray(rng.standard_normal((e_n, d_n, h_n)) * 0.25, jnp.float64) for _ in range(2))
+        dw_2 = jnp.asarray(rng.standard_normal((e_n, h_n, d_n)) * 0.25, jnp.float64)
+        w_2 = jnp.asarray(rng.uniform(0.2, 0.8, (t_n, k_n)), jnp.float64)
+        init_2 = jnp.asarray(rng.standard_normal((t_n, d_n)) * 0.25, jnp.float64)
+        a_2 = jnp.asarray(rng.standard_normal((e_n, h_n, 2)) * 0.25, jnp.float64)
+        b_2 = jnp.asarray(rng.standard_normal((e_n, 2, d_n)) * 0.25, jnp.float64)
+        drop_key, keep = jax.random.key(99), 0.5
+        rows_ref, hi = x_2[slot_tokens(ord_2.slots, k_n)], jax.lax.Precision.HIGHEST
+        hid_ref = gated_product("swiglu")(jax.lax.ragged_dot(rows_ref, gw_2, sz_2, precision=hi),
+                                          jax.lax.ragged_dot(rows_ref, uw_2, sz_2, precision=hi))
+
+        def independent(fold):
+            # The output, each `tensor` share of the hidden rows dropped by a mask folded at `fold(share)`.
+            masks = [kept(jax.random.fold_in(drop_key, fold(s)), keep, (t_n * k_n, h_n // 2)) for s in (0, 1)]
+            drop_ref = jax.lax.select(jnp.concatenate(masks, axis=-1),
+                                      hid_ref / jnp.asarray(keep, hid_ref.dtype), jnp.zeros_like(hid_ref))
+            return init_2 + jnp.sum(
+                (jax.lax.ragged_dot(hid_ref, dw_2, sz_2, precision=hi)
+                 + jax.lax.ragged_dot(jax.lax.ragged_dot(drop_ref, a_2, sz_2, precision=hi) * 0.75,
+                                      b_2, sz_2, precision=hi))[tab_2] * w_2[:, :, None], axis=1)
+
+        # Folded over `tensor` alone, or over (`tensor`, `fsdp`), the device's linear index, each `fsdp`
+        # device's output columns its own masks'.
+        if varying_banks:
+            columns = [independent(lambda s, f=f: 2 * s + f)[:, 4 * f:4 * f + 4] for f in (0, 1)]
+            indep_o = jnp.concatenate(columns, axis=-1)
+        else:
+            indep_o = independent(lambda s: s)
+        drop_site = LowRankSite(0.75, rate=0.5, group_size=1)
+
+        def down_fwd(rx, rg, ru, rd, rwt, rini, ra, rb):
+            if varying_banks:
+                rg, ru = (jax.lax.pcast(bank, ("fsdp",), to="varying") for bank in (rg, ru))
+            comb = Combined(ord_2.slots, tab_2, rwt, jax.lax.stop_gradient(rwt.ravel()[ord_2.slots]), rini)
+            gx = Gathered(rx, slot_tokens(ord_2.slots, k_n), comb, by_token=tab_2)
+            ad = Adapters((None, None, LowRank(drop_site, ra, rb, drop_key)), sz_2,
+                          jnp.float64, "xla", hi)
+            return gated_experts(gx, rg, ru, rd, sz_2, jnp.float64, "xla", hi, "swiglu", None,
+                                 scatter=comb, adapted=ad)
+
+        checked_fsdp_fwd = jax.shard_map(
+            down_fwd, mesh=mesh_2d, axis_names={"fsdp"},
+            in_specs=(P(), P(), P(), P(None, None, "fsdp"), P(), P(None, "fsdp"), P(), P(None, None, "fsdp")),
+            out_specs=P(None, "fsdp"), check_vma=True)
+        vals = (x_2, gw_2, uw_2, dw_2, w_2, init_2, a_2, b_2)
+        specs = (P(), P(None, None, "tensor"), P(None, None, "tensor"), P(None, "tensor", "fsdp"),
+                 P(), P(None, "fsdp"), P(None, "tensor", None), P(None, None, "fsdp"))
+        with jax.set_mesh(mesh_2d):
+            placed = tuple(jax.device_put(v, NamedSharding(mesh_2d, s))
+                           for v, s in zip(vals, specs, strict=True))
+            checked_out = jax.jit(checked_fsdp_fwd)(*placed)
+        assert_rows_near(np.asarray(checked_out, np.float64), np.asarray(indep_o, np.float64),
+                         "checked_fsdp_drop_out", scaled=1e-12)
+
+
+def _assert_sparse_mlp_global_lora_dropout(rng: np.random.Generator) -> None:
+    """`SparseMLP(dispatch="global")` folds authoritative VMA (`check_vma=True`: distinct across `data`,
+    identical across `fsdp`) and never guesses on unclassified external `check_vma=False` axes."""
+    from jax.sharding import Mesh, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.lora import LoRA
+    from dew.nn.moe import SparseMLP
+    from dew.nn.sharding import LOW_RANK_FACTORS
+
+    mesh_data = Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    mesh_df = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"))
+    mlp = SparseMLP(num_experts=4, top_k=2, hidden_features=8, out_features=8,
+                    dispatch="global", implementation="xla")
+    x_one = jnp.asarray(rng.standard_normal((2, 2, 8)) * 0.25, jnp.float32)
+    variables = nn.unbox(mlp.init(jax.random.key(11), x_one))
+    adapter = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"), dropout=0.5).apply(
+        mlp, variables, key=12)
+    filled_b = 0
+
+    def fill_b(path, leaf):
+        nonlocal filled_b
+        if path and getattr(path[-1], "key", None) == LOW_RANK_FACTORS[1]:
+            filled_b += 1
+            return jnp.asarray(rng.standard_normal(leaf.shape) * 0.25, jnp.float32)
+        return leaf
+
+    filled_params = jax.tree_util.tree_map_with_path(fill_b, adapter.variables["params"])
+    assert filled_b == 3, filled_b
+    vars_ad = {**adapter.variables, "params": filled_params}
+    x_all = jnp.concatenate([x_one, x_one], axis=0)
+    ct_all = jnp.asarray(rng.standard_normal(x_all.shape), jnp.float32)
+    drop_key_2 = jax.random.key(37)
+
+    def run_on(mesh_cur, *, check_vma: bool, fold_data: bool = False):
+        def body(params, rx, rk):
+            local_k = jax.random.fold_in(rk, jax.lax.axis_index("data")) if fold_data else rk
+            return adapter.model.apply({**vars_ad, "params": params}, rx, rngs={"dropout": local_k})
+
+        mapped = jax.shard_map(body, mesh=mesh_cur, in_specs=(P(), P("data", None, None), P()),
+                               out_specs=P("data", None, None), check_vma=check_vma)
+        with jax.set_mesh(mesh_cur):
+            out = jax.jit(mapped)(filled_params, x_all, drop_key_2)
+            grads = jax.jit(jax.grad(
+                lambda p: jnp.sum(mapped(p, x_all, drop_key_2) * ct_all)))(filled_params)
+        return out, jax.tree.leaves(grads)
+
+    checked_1d_o, checked_1d_g = run_on(mesh_data, check_vma=True)
+    with pytest.raises(AssertionError):
+        assert_rows_near(np.asarray(checked_1d_o[:2]).reshape(-1, 8),
+                         np.asarray(checked_1d_o[2:]).reshape(-1, 8),
+                         "checked_data_shards_differ", scaled=1e-6)
+    checked_2d_o, checked_2d_g = run_on(mesh_df, check_vma=True)
+    assert_rows_near(np.asarray(checked_2d_o).reshape(-1, 8), np.asarray(checked_1d_o).reshape(-1, 8),
+                     "checked_2d_vs_1d_out", scaled=1e-6)
+    for idx_g, (g2, g1) in enumerate(zip(checked_2d_g, checked_1d_g, strict=True)):
+        assert_rows_near(np.asarray(g2).reshape(-1, g2.shape[-1]),
+                         np.asarray(g1).reshape(-1, g1.shape[-1]), f"checked_2d_g{idx_g}", scaled=1e-6)
+
+    def unchecked_replicas(params, rx, rk, *, fold_data: bool):
+        local_k = jax.random.fold_in(rk, jax.lax.axis_index("data")) if fold_data else rk
+        return adapter.model.apply({**vars_ad, "params": params}, rx, rngs={"dropout": local_k})[:, None]
+
+    with jax.set_mesh(mesh_df):
+        raw_un = jax.jit(jax.shard_map(
+            functools.partial(unchecked_replicas, fold_data=False),
+            mesh=mesh_df, in_specs=(P(), P("data", None, None), P()),
+            out_specs=P("data", "fsdp", None, None), check_vma=False,
+        ))(filled_params, x_all, drop_key_2)
+        raw_folded = jax.jit(jax.shard_map(
+            functools.partial(unchecked_replicas, fold_data=True),
+            mesh=mesh_df, in_specs=(P(), P("data", None, None), P()),
+            out_specs=P("data", "fsdp", None, None), check_vma=False,
+        ))(filled_params, x_all, drop_key_2)
+    assert_rows_near(np.asarray(raw_un[:, 0]).reshape(-1, 8), np.asarray(raw_un[:, 1]).reshape(-1, 8),
+                     "unchecked_fsdp_replicas_equal", scaled=1e-6)
+    assert_rows_near(np.asarray(raw_folded[:, 0]).reshape(-1, 8),
+                     np.asarray(raw_folded[:, 1]).reshape(-1, 8),
+                     "unchecked_folded_fsdp_replicas_equal", scaled=1e-6)
+    with pytest.raises(AssertionError):
+        assert_rows_near(np.asarray(raw_folded[:2, 0]).reshape(-1, 8),
+                         np.asarray(raw_folded[2:, 0]).reshape(-1, 8),
+                         "unchecked_folded_data_shards_differ", scaled=1e-6)
+    folded_1d_o, folded_1d_g = run_on(mesh_data, check_vma=False, fold_data=True)
+    folded_2d_o, folded_2d_g = run_on(mesh_df, check_vma=False, fold_data=True)
+    assert_rows_near(np.asarray(folded_2d_o).reshape(-1, 8), np.asarray(folded_1d_o).reshape(-1, 8),
+                     "unchecked_folded_2d_vs_1d_out", scaled=1e-6)
+    for idx_g, (g2, g1) in enumerate(zip(folded_2d_g, folded_1d_g, strict=True)):
+        assert_rows_near(np.asarray(g2).reshape(-1, g2.shape[-1]),
+                         np.asarray(g1).reshape(-1, g1.shape[-1]), f"folded_2d_g{idx_g}", scaled=1e-6)
+
+
+@pytest.mark.mesh(devices=4)
+def test_expert_lora_dropout_authoritative_vma_and_unchecked_replicas():
+    """Expert LoRA dropout excludes `Gathered.slots.initial` from checked outer VMA, folds authoritative
+    VMA on `SparseMLP(dispatch="global")`, and never guesses on unclassified external `check_vma=False`."""
+    rng = np.random.default_rng(181)
+    _assert_checked_fsdp_initial_excluded(rng)
+    _assert_checked_fsdp_initial_excluded(rng, varying_banks=True)
+    _assert_sparse_mlp_global_lora_dropout(rng)

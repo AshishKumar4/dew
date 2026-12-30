@@ -13,18 +13,19 @@ import hashlib
 import math
 import statistics
 import sys
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, Protocol
+from typing import TYPE_CHECKING, Any, Concatenate, NamedTuple, Protocol
 
 import jax
 import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P, Sharding
 
-from dew import _facts
+from dew import _facts, communicators
 from dew._cache import holding, keep, kept_beside, read_kept
 from dew._coordination import from_every_process
+from dew._devices import device_memory
 from dew._records import JSON, number, record
 from dew.batch import EXAMPLE_ROWS, PHASE, Batch, Variables
 from dew.data.dataset import (
@@ -40,17 +41,28 @@ from dew.data.ramp import RampedStream
 from dew.distributed.batches import Signature
 from dew.distributed.host import transfer, transferred
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
-from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes, bound_rules, mesh_axes, spec_partitions
+from dew.mesh import (
+    FSDP_AXIS,
+    STAGE_AXIS,
+    LayoutRefused,
+    batch_axes,
+    bound_rules,
+    mesh_axes,
+    spec_axes,
+    spec_partitions,
+)
 from dew.nn.backbones.layer_names import over_rows
 from dew.nn.host_memory import bank_row
 from dew.nn.kernels.begun import Compiling, compiling
 from dew.nn.kernels.options import OuterProgram, Placements, owned_program
 from dew.nn.numerics import Numerics
-from dew.nn.sharding import microbatched
+from dew.nn.sharding import Link, microbatched
 from dew.objectives.base import Initializer
 from dew.objectives.drawn import Held, Parts, drawing, drawn_rest, reassembled
 from dew.state import TrainState, apart, together
+from dew.telemetry import room
 from dew.telemetry.benchmark import samples
+from dew.telemetry.instrumentation import GRANULE, compiled_memory
 
 if TYPE_CHECKING:
     from dew.training.rollout import Rollout
@@ -128,56 +140,200 @@ def in_trainer_scope[Owner: Scoped, **Arguments, Result](
     return run
 
 
-def link_bandwidth(mesh: Mesh, axis: str, size: int = 1 << 28) -> float:
+GATHERED = 1 << 28
+"""The bytes of the result an all-gather measuring a link gathers where its devices hold the room
+(`link_probe`): the size of the collectives the link's decisions price where they matter."""
+
+
+class LinkProbe(NamedTuple):
+    """The all-gather a link's figure is measured by (`link_probe`): its `executable`, the one admitted, its
+    `source`, sharded over the link's axis, and the bytes of the whole result it `gathered`."""
+
+    executable: jax.stages.Compiled
+    source: jax.Array
+    gathered: int
+
+
+def _granules(size: int) -> int:
+    """`size` bytes as an allocation of the allocator's takes them, whole granules (`GRANULE`)."""
+    return -(-size // GRANULE) * GRANULE
+
+
+def _admitted(memory: Sequence[Mapping[str, int]], grows: Sequence[int | None], shard: int, gathered: int,
+              temporaries: int) -> bool:
+    """Whether every device, its allocator read as `memory` and `grows` (`room.unclaimed`), gives a gather
+    its `shard`, then the whole array it `gathered`, then the `temporaries` its compile states, each an
+    allocation of its own as room places them in turn (`room.placeable_in_turn`): the two arrays as any
+    array, the gathered one in one piece, and the bytes a device holds for its programs' temporaries
+    (`room.reserved`, Rime's workspace) crediting the temporaries alone, which no array is placed in."""
+    return all(room.placeable_in_turn(
+        held, free, [shard, gathered, max(temporaries - room.reserved(held), 0)])
+        for held, free in zip(memory, grows, strict=True))
+
+
+def probe_size(memory: Sequence[Mapping[str, int]], grows: Sequence[int | None], ways: int,
+               workspace: int = 0) -> int:
+    """The bytes of the result an all-gather measuring a link over `ways` devices gathers (`link_bandwidth`),
+    read off the devices' allocators alone (`memory`, `device_memory`; `grows`, what each pool can still
+    take, `room.unclaimed`), nothing compiled or placed: the most whole elements, `GATHERED` at most, whose
+    shard and result, each whole granules, and a `workspace` of temporaries room gives in turn on every
+    device (`_admitted`), whatever the allocator: a pool of blocks, one that grows, or one that states its
+    free bytes alone; `GATHERED` where no device states its memory."""
+    unit = 4 * ways
+    most = GATHERED // unit
+    if not room.stated(memory):
+        return most * unit
+
+    def fits(units: int) -> bool:
+        size = units * unit
+        return _admitted(memory, grows, _granules(size // ways), _granules(size), workspace)
+
+    low, high = 0, most
+    while low < high:  # The most elements room admits: admitting is monotone in them.
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if fits(middle) else (low, middle - 1)
+    return low * unit
+
+
+def link_probe(mesh: Mesh, axis: str, size: int, memory: Sequence[Mapping[str, int]],
+               grows: Sequence[int | None]) -> LinkProbe | None:
+    """The all-gather of a `size`-byte result (`probe_size`) that measures `mesh`'s `axis`'s link, admitted
+    on the local devices' allocators as `memory` and `grows` read them: compiled, and its argument, outputs
+    and temporaries as its executable states them given in turn (`_admitted`), every process alike. Where
+    they are not, compiled again at the size room gives beside the temporaries it states, and admitted
+    alike. Its communicators are admitted beside XLA's pool as a step's are (`_pooled`; row 21221: a sized
+    pool of several processes gathered without). Its source is placed only once the executable it runs is
+    admitted; None where none is."""
+    ways, sharding = mesh.shape[axis], NamedSharding(mesh, P(axis))
+    program = owned_program(jax.shard_map(
+        lambda shard: jax.lax.all_gather(shard, axis, tiled=True), mesh=mesh,
+        in_specs=P(axis), out_specs=P(), axis_names={axis}, check_vma=False))
+
+    def admitted(count: int) -> tuple[jax.stages.Compiled, bool, int]:
+        """The gather of `count` elements compiled, whether every process gives it room, and the
+        temporaries it states, the pool's most."""
+        executable = program.compiled(jax.ShapeDtypeStruct((count,), np.float32, sharding=sharding))
+        stats = compiled_memory(executable)
+        assert stats is not None, "a device whose allocator states its memory states its programs'"
+        fits = not room.stated(memory) or _admitted(memory, grows, _granules(stats.argument),
+                                                    room.placed_beside(stats, 0), _granules(stats.temp))
+        return executable, all(from_every_process(fits)), max(from_every_process(_granules(stats.temp)))
+
+    count = size // 4
+    executable, fits, workspace = admitted(count)
+    if not fits:
+        count = min(from_every_process(probe_size(memory, grows, ways, workspace))) // 4
+        if not count:
+            return None
+        executable, fits, _ = admitted(count)
+    if not fits or not _pooled(executable, mesh):
+        return None
+    source = jax.make_array_from_callback(
+        (count,), sharding, lambda index: np.zeros(sharding.shard_shape((count,)), np.float32))
+    return LinkProbe(executable, source, count * 4)
+
+
+def _pooled(executable: jax.stages.Compiled, mesh: Mesh) -> bool:
+    """Whether every process admits `executable`'s communicators beside XLA's pool: a sized pool of several
+    processes's inside one agreement, as a step's are (`communicators.admit_pool_program`,
+    `memory.fits_everywhere`), a refusal on any process the pool's; a program a compile admitted already
+    (`communicators.admit`) where the pool is unsized or one process's."""
+    from dew.training.memory import fits_everywhere
+
+    def admit() -> int:
+        communicators.admit_pool_program(executable, mesh)
+        return 0
+
+    return fits_everywhere(admit, [])[0]
+
+
+def link_bandwidth(mesh: Mesh, axis: str) -> float | None:
     """What one device receives a second in an all-gather over `mesh`'s
     `axis` of a `size`-byte result, with every group along the axis
     gathering at once as a step's do: (N - 1) / N of the result over the
     median of five gathers, after two that warm the collective. Every
     process takes the pool's lowest figure, so every process decides from
     the same number and compiles the same program; the slowest group bounds
-    the step anyway.
+    the step anyway. None where no device holds room for the gather or
+    its communicators (`link_probe`), every process alike.
 
     `dew.nn.sharding.down_projection` reads the tensor axis's to decide
     whether a down-projection of the residual runs on each tensor shard's
     own tokens, and `dew.nn.sharding.split_positions` the sequence axis's.
-    The default result, 256 MiB, of which a device receives at least half,
+    The result, 256 MiB (`GATHERED`), of which a device receives at least half,
     is the size of the collectives those decisions price where they matter
     (DeepSeek-V3's residual gradient over 16384 tokens is 235 MB in bf16),
     past the sizes where a collective's latency counts: on 4x RTX 3090 an
     NVLink pair's all-gather moved 8.2 GB/s a device at 4 MiB and 31.0 at
-    128 MiB.
+    128 MiB. A device whose allocator has room for less gathers what its
+    room admits (`probe_size`, `link_probe`): a small share's figure, which
+    latency weighs on, prices its gathers slower, never faster.
 
     A pool keeps its figure beside the persistent compilation cache, by the
     axis and the devices it spans, and a later pool on them takes it, a
     resume among them: the decisions from it shape the step, and a figure
-    measured again moves by noise, across a threshold one time in some."""
-    topology = link_topology(mesh, axis)
+    measured again moves by noise, across a threshold one time in some. A
+    figure kept is taken only where the pool that kept it asked for no
+    less than this pool would (`probe_size`), whatever its admission gathered."""
+    topology, ways = link_topology(mesh, axis), mesh.shape[axis]
+    local = [each for each in mesh.devices.flat if each.process_index == jax.process_index()]
+    memory = [device_memory(device) for device in local]
+    # What each pool can still take, of an allocator that states its limit (`room.stated`); a CPU's none.
+    grows = ([room.unclaimed(device, held) for device, held in zip(local, memory, strict=True)]
+             if room.stated(memory) else [None] * len(local))
+    size = min(from_every_process(probe_size(memory, grows, ways)))
+    if not size:
+        return None
     record = _link_record(topology)
     # Every process gathers, or none does: a pool measures unless each of its processes reads the figure,
     # kept for exactly this placement; a record no process can read (another writer's truncated file) is
     # one it does not see, never an error one process raises while its peers wait in the gather.
     kept = None if record is None else read_kept(record)
-    figure = (kept.get("bytes_per_second")
-              if isinstance(kept, dict) and kept.get("topology") == topology else None)
+    figure = (kept.get("bytes_per_second") if isinstance(kept, dict) and kept.get("topology") == topology
+              and isinstance(asked := kept.get("requested"), int) and asked >= size else None)
     # Compare before converting: JSON integers can exceed the range of a float.
     seen = (float(figure) if isinstance(figure, int | float) and not isinstance(figure, bool)
             and 0 < figure <= sys.float_info.max else None)
     figures = from_every_process(seen)
     if all(each is not None for each in figures):
         return min(each for each in figures if each is not None)
-    ways = mesh.shape[axis]
-    count = size // 4 // ways * ways
-    sharding = NamedSharding(mesh, P(axis))
-    source = jax.make_array_from_callback(
-        (count,), sharding, lambda index: np.zeros(sharding.shard_shape((count,)), np.float32))
-    gather = owned_program(jax.shard_map(
-        lambda shard: jax.lax.all_gather(shard, axis, tiled=True), mesh=mesh,
-        in_specs=P(axis), out_specs=P(), axis_names={axis}, check_vma=False))
-    seconds = samples(gather, source, warmup=2, repeats=5)
-    received = min(from_every_process((ways - 1) / ways * count * 4 / statistics.median(seconds)))
+    probe = link_probe(mesh, axis, size, memory, grows)
+    if probe is None:
+        return None
+
+    def gathered(source: jax.Array) -> jax.Array:
+        """One gather, its first run, whose load and communicators the pool's room is charged, through the
+        boundary every program Dew runs crosses (`communicators.called`), as a step's first run is."""
+        return communicators.called(probe.executable, lambda: probe.executable(source))
+
+    seconds = samples(gathered, probe.source, warmup=2, repeats=5)
+    received = min(from_every_process((ways - 1) / ways * probe.gathered / statistics.median(seconds)))
     if record is not None and jax.process_index() == 0:
-        keep(record, {"topology": topology, "bytes_per_second": received}, "the link's figure")
+        keep(record, {"topology": topology, "bytes_per_second": received, "requested": size,
+                      "bytes": probe.gathered}, "the link's figure")
     return received
+
+
+def link_axes(mesh: Mesh, shardings: TrainState) -> list[str]:
+    """The axes of `mesh` a step's weight gathers may cross, in one order: those its placement of a state
+    (`shardings`, `Stepping.shardings`) shards the variables over, each wider than one device."""
+    axes = {axis for sharding in jax.tree.leaves(shardings.variables) if isinstance(sharding, NamedSharding)
+            for axis in spec_axes(sharding.spec)}
+    return sorted(axis for axis in axes if mesh.shape[axis] > 1)
+
+
+def stated_gathers(links: Mapping[str, Link]) -> dict[str, float | None]:
+    """The bytes a second of the FSDP link of `links`, a run's stated ones, by its axis, none where they
+    state none: what a step kept for a later process and one compiled ahead are known by beside their rung,
+    whatever another process measures of it; a tensor or sequence link's figure, which a step's trace reads,
+    its pretrace key holds apart (`ahead.pretrace_key_for`), an ahead step's own taken over the run's."""
+    return {axis: link.bytes_per_second for axis, link in links.items() if axis == FSDP_AXIS}
+
+
+def placed_figures(mesh: Mesh, rates: Mapping[str, float | None]) -> dict[str, float | None]:
+    """`rates`, the figures of `mesh`'s links by axis, by the placement each spans (`link_topology`): what
+    a plan priced at them is kept under (row 21137)."""
+    return {link_topology(mesh, axis): rate for axis, rate in rates.items()}
 
 
 def link_figures(bandwidths: Mapping[tuple[Mesh, str], float | None]) -> dict[str, JSON]:

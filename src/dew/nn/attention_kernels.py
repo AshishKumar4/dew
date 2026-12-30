@@ -341,8 +341,10 @@ CUDNN_SUPPORTS = (
                 "mean, a dense bias, as it takes an arbitrary mask",
                 row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
     _Need('key_runs', lambda case: not case.runs,
-                "cuDNN reads no runs of keys (a looped block's later pass reads its two sources by them)",
-                row=INHERENT),
+                "cuDNN takes runs of keys (a looped block's later pass's two sources) only as the mask they "
+                "mean, a dense bias (`_attention_kernel` builds it where cuDNN is named), as it takes an "
+                "arbitrary mask",
+                row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
     _Need('key_starts', lambda case: not case.starts,
                 "cuDNN takes key starts only as their mask, a dense bias, where Rime's decode reads "
                 "each row's span of the cache alone (`attention_rime.decode`)",

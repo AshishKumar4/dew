@@ -1494,8 +1494,9 @@ def read_arguments(member: type | Callable[..., Configured], record: Mapping[str
 def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes: bool):
     """One field of the dataclass `member`, walked against its own annotation;
     or one argument of the function or constructor `member`, a record or a
-    JSON list read against its parameter's annotation and a dtype's name the
-    dtype, any other value, a scalar or a value the caller built, as given."""
+    JSON list read against its parameter's annotation, a dtype's name the
+    dtype and a scalar its parameter reads as another member (`_spelled`), any
+    other value, a scalar or a value the caller built, as given."""
     held = record_class(member)
     if held is not None:
         declared = declared_type(held, name)
@@ -1508,28 +1509,38 @@ def _read(member: type | Callable[..., Configured], name: str, value, *, dtypes:
             # scalar or a dtype's name is read as before (`_rebuilt`).
             return value
         return _rebuilt(declared, configured(value), dtypes=dtypes, name=name)
-    if not (isinstance(value, (Mapping, list, str)) or (dtypes and name == "dtype")):
+    dtype = dtypes and name == "dtype"
+    if not dtype and isinstance(value, str | int | float) and not isinstance(value, Enum):
+        # A scalar, a flag among them, is kept as given but where its parameter reads it as another member, as
+        # a field's own annotation reads it (`_rebuilt`): an enum's member by its value, a flag's a boolean
+        # enum's (row 21220), a duration by its text (row 21204).
+        return _spelled(parameters(member)[0], name, value, dtypes=dtypes)
+    if not (isinstance(value, (Mapping, list)) or dtype):
         return value
     named = parameters(member)[0]
-    # A text is kept as given but where its parameter declares a duration, recorded as its text
-    # (`_records.recorded_duration`), optional or not.
-    if isinstance(value, str) and not (dtypes and name == "dtype") and not _declares_duration(named, name):
-        return value
     return _rebuilt(parameter_type(named[name][1], name) if name in named else None, value, dtypes=dtypes,
                     name=name)
 
 
-def _declares_duration(named: Mapping[str, tuple], name: str) -> bool:
-    """Whether parameter `name` of `named` (`parameters`) declares a duration, optional or not; False where
-    its annotation names what its module does not import at runtime, whose text is passed as given."""
+def _spelled(named: Mapping[str, tuple], name: str, value: str | int | float, *, dtypes: bool) -> Configured:
+    """The scalar `value` of parameter `name` of `named` (`parameters`) as it reads, read against its
+    annotation (`_rebuilt`) where that reads a scalar a record holds as a member other than the text or
+    number it is: an enum's member, by its value (`True` a boolean enum's), or a duration, by its text
+    (`_records.recorded_duration`), declared alone, optional or beside data (`_sole_valued`:
+    `Mapping[str, JSON] | Mode` reads `"fast"` as `Mode.FAST`). Any other is the argument as written: a
+    scalar's own parameter (`bool`'s `True`), one undeclared, `str | Mode` or `bool | Switch`, which either
+    spells, or one whose annotation names what its module does not import at runtime."""
     if name not in named:
-        return False
+        return value
     try:
         declared = parameter_type(named[name][1], name)
     except ValueError:
-        # An annotation no record is read against (`parameter_type`): the text is the argument as written.
-        return False
-    return datetime.timedelta in _union_members(declared)
+        # An annotation no record is read against (`parameter_type`): the scalar is the argument as written.
+        return value
+    member = _sole_valued(declared, value)
+    if isinstance(member, type) and issubclass(member, (Enum, datetime.timedelta)):
+        return _rebuilt(declared, value, dtypes=dtypes, name=name)
+    return value
 
 
 def argument_records(member: type | Callable[..., Configured], fields: Mapping[str, object]

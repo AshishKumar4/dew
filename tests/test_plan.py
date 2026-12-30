@@ -51,9 +51,6 @@ from dew.training.guided import Trials
 from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
 from dew.training.planning import SEARCHED, Companion, PlanRefused
 
-pytestmark = pytest.mark.greedy_extraction
-"""A fit search's plans, its kernels' derivations extracted greedily as a run's are."""
-
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
 
@@ -209,7 +206,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     from types import SimpleNamespace
 
     from dew.training.planning import Rung, Shortfall
-    from dew.training.repricing import Priced, Updated, unpipelined
+    from dew.training.repricing import Priced, Updated, attempted, defaulted
 
     model = lm(policy="auto").objective.model
     fit = Rung((model.clone(remat=REMAT_POLICIES["save_dot_except_mlpwi"]),), None, fused=False,
@@ -222,6 +219,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     fake.rung = lambda: remat_record(fake.current.modules[0].remat)
     fake.short = lambda rung: (1, rung)
     fake.gather = lambda value: [value]
+    fake.timed = False  # A compile-only search, which estimates: attached devices time the two instead.
 
     # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s exposed and 0.5 s
     # hideable, at fewest 0.2 s beside the longer of 0.8 s and 1 s.
@@ -243,8 +241,8 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2))
-        return unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
+        priced = Priced(None, 2, fitted.least(2), None)
+        return attempted(fake, defaulted(fake, lighter, 2), named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")
     assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal"], compiled
@@ -268,32 +266,27 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
 @pytest.mark.mesh(devices=8)
 def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     """On a mesh of FSDP and tensor axes, a weight gather's device groups (by device index in the mesh's
-    order) name its link: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the
+    order) name its links: within FSDP's groups (each a tensor place's FSDP devices), whole or in part, the
     FSDP link's; within the tensor axis's, the tensor link's (`StepCompiler.links`, stated or measured);
-    across both, or over every device (no groups stated), no one link's. A microbatch's gathers are priced
-    each on its own link at its rate, at its fewest and most runs, the exposed apart from those a launch may
-    hide; one on no link of a rate none at fewest and unbounded at most (row 21048: the FSDP link alone was
-    priced, every other gather refused)."""
+    across both, or over every device (no groups stated), both links'. A microbatch's gathers are priced
+    each on its links at their rates, at its fewest and most runs, the exposed apart from those a launch may
+    hide: at fewest over the fastest link it crosses, at most over the slowest; one across a link of no rate
+    none at fewest and unbounded at most (row 21048: the FSDP link alone was priced, every other gather
+    refused; row 21132: a gather over two axes' devices was unbounded, both rates known). A group's axes
+    are those its devices' places vary along, no table of every axes' groups built."""
     from dew.mesh import FSDP_AXIS, TENSOR_AXIS
     from dew.telemetry.instrumentation import WeightGather
-    from dew.training.repricing import axis_groups, crossings, priced_gathers, within
+    from dew.training.repricing import crossings, priced_gathers
 
     mesh = jax.make_mesh((4, 2), (FSDP_AXIS, TENSOR_AXIS), devices=jax.devices()[:8])
-    fsdp, tensor = axis_groups(mesh, FSDP_AXIS), axis_groups(mesh, TENSOR_AXIS)
-    assert sorted(map(sorted, fsdp)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
-    assert sorted(map(sorted, tensor)) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    fsdp = [(0, 2, 4, 6), (1, 3, 5, 7)]
+    tensor = [(0, 1), (2, 3), (4, 5), (6, 7)]
 
-    def on(links, *groups: tuple[int, ...]) -> bool:
-        return within(WeightGather("forward", 64, (1.0, 1.0), hidden=False, groups=groups), links, mesh.size)
+    def gather(runs: tuple[float, float], groups, *, hidden: bool = False) -> WeightGather:
+        return WeightGather("forward", 1024, runs, hidden=hidden, groups=tuple(groups))
 
-    assert on(fsdp, (0, 2, 4, 6), (1, 3, 5, 7)) and on(fsdp, (0, 4), (2, 6), (1, 5), (3, 7))
-    assert on(tensor, (0, 1), (2, 3), (4, 5), (6, 7)) and not on(fsdp, (0, 1), (2, 3), (4, 5), (6, 7))
-    assert not any(on(links, (0, 1, 2, 3), (4, 5, 6, 7)) or on(links) for links in (fsdp, tensor))
-
-    def gather(runs: tuple[float, float], groups: list[frozenset[int]], *, hidden: bool = False
-               ) -> WeightGather:
-        return WeightGather("forward", 1024, runs, hidden=hidden,
-                            groups=tuple(tuple(sorted(group)) for group in groups))
+    def spans(*groups: tuple[int, ...]) -> tuple[str, ...]:
+        return crossings([gather((1.0, 1.0), groups)], mesh)[0][1]
 
     # A 1 KiB gather a run: over FSDP's four devices each takes 768 bytes, over the tensor axis's two 512.
     gathered = [gather((1.0, 1.0), fsdp), gather((0.0, 2.0), tensor), gather((3.0, 3.0), fsdp, hidden=True)]
@@ -301,8 +294,82 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert priced_gathers(crossings(gathered, mesh), mesh, rates) == ((3.0, 4.0), (9.0, 9.0))
     assert priced_gathers(crossings(gathered, mesh), mesh, {FSDP_AXIS: 256.0}) == (
         (3.0, math.inf), (9.0, 9.0))
-    across = gather((1.0, 1.0), [frozenset(range(8))], hidden=True)
-    assert priced_gathers(crossings([*gathered, across], mesh), mesh, rates) == ((3.0, 4.0), (9.0, math.inf))
+    # Over all eight devices each takes 896 bytes: at fewest over the tensor link, at most over FSDP's.
+    across = gather((1.0, 1.0), [tuple(range(8))], hidden=True)
+    assert priced_gathers(crossings([*gathered, across], mesh), mesh, rates) == ((3.0, 4.0), (9.875, 12.5))
+    assert priced_gathers(crossings([*gathered, across], mesh), mesh, {FSDP_AXIS: 256.0}) == (
+        (3.0, math.inf), (9.0, math.inf))
+
+    # FSDP's groups, whole or in part, its link; the tensor axis's, its link; across both, or over every
+    # device (no groups stated), both links.
+    assert spans(*fsdp) == spans((0, 4), (2, 6), (1, 5), (3, 7)) == (FSDP_AXIS,)
+    assert spans(*tensor) == (TENSOR_AXIS,)
+    assert spans((0, 1, 2, 3), (4, 5, 6, 7)) == spans() == (FSDP_AXIS, TENSOR_AXIS)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_links_figure_over_devices_of_little_room_is_measured_by_a_gather_their_room_admits(tmp_path):
+    """A link's figure is gathered at 256 MiB where room allows (`GATHERED`), else at the most its devices'
+    allocators give in turn (`room.placeable_in_turn`): the shard, then the result in one piece, each whole
+    granules and each as any array, the bytes held for programs' temporaries (Rime's workspace) none of
+    theirs; read off a pool of blocks, a pool that grows past its small free block into the rest of its
+    limit, or an allocator that states its free bytes alone, nothing compiled (`probe_size`), a workspace of
+    temporaries admitting less; a CPU's, which states none, at the whole gather. Two devices standing in for
+    small GPUs, cold: the gather run is the one compiled and admitted there (`link_probe`); kept beside the
+    compilation cache, the figure is read again with nothing compiled or placed; over devices of room for
+    no element's granules, none is measured (row 21131: the gather allocated its whole result past a small
+    share's budget, and no rung was tried)."""
+    from dew._devices import device_memory
+    from dew.mesh import FSDP_AXIS
+    from dew.telemetry import room
+    from dew.telemetry.compiles import Compiles
+    from dew.telemetry.instrumentation import GRANULE, compiled_memory
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.distributed import GATHERED, link_bandwidth, link_probe, probe_size
+
+    mib = 1 << 20
+    devices = jax.devices()[:2]
+
+    def size(memory, grows=None, workspace=0):
+        return probe_size([memory] * 2, [grows] * 2, 2, workspace)
+
+    # Free bytes alone, 64 MiB: the shard and result, a third and two of it, and no more.
+    alone = size({"bytes_limit": 96 * mib, "bytes_in_use": 32 * mib})
+    assert 0 < alone <= 64 * mib * 2 // 3 and alone + 2 * GRANULE > 64 * mib * 2 // 3 - 8, alone
+    # Of 288 MiB free, 128 MiB held for programs' temporaries (Rime's workspace), which no array takes:
+    # 160 MiB for the shard and result.
+    held = size({"bytes_limit": 320 * mib, "bytes_in_use": 32 * mib, "bytes_reserved": 128 * mib})
+    assert 0 < held <= 160 * mib * 2 // 3 < 192 * mib, held
+    # A pool of 64 MiB, its largest free block 8 MiB, that grows by 400 MiB: the result lands in its growth.
+    grown = size({"bytes_limit": 512 * mib, "bytes_in_use": 32 * mib, "pool_bytes": 64 * mib,
+                  "largest_free_block_bytes": 8 * mib}, 400 * mib)
+    assert 8 * mib < grown < GATHERED, grown
+    assert size({"bytes_limit": 96 * mib, "bytes_in_use": 32 * mib}, workspace=16 * mib) < alone
+    assert size({}) == GATHERED  # A device that states no memory: a CPU's, measured at the whole gather.
+    assert link_bandwidth(MeshSpec(fsdp=2).build(devices), FSDP_AXIS) > 0
+
+    configured = jax.config.jax_compilation_cache_dir
+    jax.config.update("jax_compilation_cache_dir", str(tmp_path))
+    try:
+        with stand_in_gpus(devices, 96 * mib) as stood:
+            mesh = MeshSpec(fsdp=2).build(list(stood))
+            memory = [device_memory(each) for each in stood]
+            asked = probe_size(memory, [None, None], 2)
+            probe = link_probe(mesh, FSDP_AXIS, asked, memory, [None, None])
+            assert probe is not None and 0 < probe.gathered <= asked < GATHERED, (probe, asked)
+            stats = compiled_memory(probe.executable)
+            assert stats is not None
+            placed = [stats.argument, room.placed_beside(stats, 0), stats.temp]
+            assert all(room.placeable_in_turn(each, None, placed) for each in memory), stats
+            figure = link_bandwidth(mesh, FSDP_AXIS)
+            with Compiles(None) as heard:
+                assert link_bandwidth(mesh, FSDP_AXIS) == figure and figure is not None and figure > 0
+            assert heard.count == 0, heard.programs
+        with stand_in_gpus(devices, 64) as stood:
+            mesh = MeshSpec(fsdp=2).build(list(stood))
+            assert link_bandwidth(mesh, FSDP_AXIS) is None
+    finally:
+        jax.config.update("jax_compilation_cache_dir", configured)
 
 
 @pytest.mark.mesh(devices=2)
@@ -385,9 +452,9 @@ def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked
     fake = SimpleNamespace(rung_now=lambda: start, remat_set=True, loop_gathered=False, asked=[],
                            rung=lambda: "start", ruled_out=lambda split: False, said=lambda named: None)
 
-    def start_walked(candidates, first):
+    def start_walked(candidates, first, named):
         fake.folded[2] = gathered  # Asked gathered at two, which missed, as did the block where it lies.
-        return None, None
+        return None, None, False
 
     def climbed(candidates, rung, resumed, named):
         seen.append((list(fake.asked), list(named)))
@@ -1754,7 +1821,8 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     template (a CPU's) starts whole. A search compiled ahead for a GPU, whose forecast lowers its start first
     (`FitSearch.prospective`), starts there alike: a bf16 model's plain head, whose tiled gradients the GPU's
     own selector puts on the template (`linear_ce.takes_head_gradients`), at its tile, an fp32 one's whole.
-    Each step it lowers is a probe's: none lowered to be let go."""
+    Each step it lowers is a probe's, or the one lowered beside its start's compile while it ran
+    (`FitSearch.beside_start`, `lowered_beside`): none other lowered to be let go."""
     from dew.objectives.lm import chunked
     from dew.telemetry.compiles import Ledger
 
@@ -1780,7 +1848,7 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
     assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
     lowered = [program.where for program in steps.programs if program.kind == "lowered"]
-    assert len(lowered) == len(heads), (lowered, heads)
+    assert len(lowered) == len(heads) + ("lowered_beside" in trainer.plan), (lowered, heads)
 
 
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,
@@ -2076,7 +2144,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     with t_base._compiler.recording_pretrace():
         t_base.compile(t_base.place()[0], BATCH)
     base_info = t_base._compiler._last_pretrace
-    assert base_info is not None and t_base.executable is not None and t_base._shape.split is not None
+    assert base_info is not None and t_base.executable is not None and t_base._shape.decided is not None
     mesh = t_base.device_mesh
     devs = list(mesh.devices.flat)
     target = gpu_target()
@@ -2085,7 +2153,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
         base_info.digest, target=target, devices=devs, mesh_shape=mesh.shape, links=links,
         gathered=base_info.gathered, inspection=base_info.inspection,
         sampled_passes=base_info.sampled_passes, staging_sites=base_info.staging_sites,
-        split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
+        split=t_base._shape.decided, rung=base_info.rung, examples=base_info.examples,
     )
     ahead1 = AheadOfTime(
         target.generation, len(devs), dict(mesh.shape), "a" * 64,

@@ -1,6 +1,6 @@
 """Float-range and nested-derivative contracts of the recurrences' seams: the chunked delta rule and its
-ports, the decode step, the SSD port and the TPU scan, the short convolution, and the chunk forms
-`dew.algebra.scan` derives (ledger 2641; the harness is tests/contract_support.py)."""
+ports, the decode step, the SSD scan on Rime and the TPU, the short convolution, and the chunk forms
+the portable route writes (`recurrence_forms`; ledger 2641; the harness is tests/contract_support.py)."""
 
 
 import functools
@@ -31,13 +31,14 @@ from map_judge import marked_seeds, sharded
 from reference_error import assert_as_exact
 from ssd_support import stepwise_scan
 
-from dew.algebra import scan
 from dew.nn.kernels import (
+    decays,
     diagonal,
     generation,
     preconditioned,
     recurrence,
     recurrence_chunk,
+    recurrence_forms,
     recurrence_inner,
     recurrence_mainloop,
     recurrence_selective,
@@ -568,12 +569,13 @@ def _chunks(tree, chunk: int):
 
 @functools.cache
 def _derived_delta(per_key: bool):
-    """One declaration for the forward and the explicit adjoint over the same chunk geometry."""
-    _, _, keys_, values = DERIVED_DELTA_GEOMETRY
-    axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"),
-            "g": ("time", "key") if per_key else ("time",), "beta": ("time",)}
-    return scan.derive_scan(scan.Scan(_gated, _read, axes, walked="time",
-                                      state=((keys_, values), jnp.float32)))
+    """One transition's chunk forms for the forward and the explicit adjoint over the same chunk geometry: the
+    delta rule `_gated` steps, read as `_read` reads."""
+    _, chunk, keys_, values = DERIVED_DELTA_GEOMETRY
+    shapes = {"q": (chunk, keys_), "k": (chunk, keys_), "v": (chunk, values),
+              "g": (chunk, keys_) if per_key else (chunk,), "beta": (chunk,)}
+    operands = {name: jax.ShapeDtypeStruct(shape, jnp.float32) for name, shape in shapes.items()}
+    return recurrence_forms.forms(recurrence_forms.Transition.of(operands, delta=True, scale=1.0))
 
 
 def _tokenwise(q, k, v, g, beta):
@@ -605,7 +607,7 @@ def _derived_delta_arms(per_key: bool, *, adjoint=False):
 
     def derived(q, k, v, g, beta):
         parts = _chunks({"q": q, "k": k, "v": v, "g": g, "beta": beta}, chunk)
-        _, outputs = jax.lax.scan(walked, forms.init({}), parts)
+        _, outputs = jax.lax.scan(walked, jnp.zeros((keys_, values)), parts)
         if not adjoint:
             return outputs.reshape(tokens, values)
         given = (parts, outputs, _chunks(d_out, chunk))
@@ -662,8 +664,8 @@ def _turned_plainly(query, key, value, turn):
     within = (ids[:, :, None] == ids[:, None, :]) & jnp.tril(jnp.ones((ids.shape[1],) * 2, bool))[None]
     angle = jnp.einsum('bsu,buha->bsha', within.astype(turn.dtype), turn)
     cos, sin = jnp.cos(angle), jnp.sin(angle)
-    out, held = _framed_scores(*(scan.rotated(x, cos, sin) for x in (query, key)), value, TURNED_STARTS)
-    return out, scan.rotated(held, cos[:, -1, :, None], -sin[:, -1, :, None], axis=-2)
+    out, held = _framed_scores(*(decays.rotated(x, cos, sin) for x in (query, key)), value, TURNED_STARTS)
+    return out, decays.rotated(held, cos[:, -1, :, None], -sin[:, -1, :, None], axis=-2)
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
@@ -922,13 +924,13 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would():
 
 
 def test_scaled_exp_holds_every_order():
-    """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0, its derivatives JAX's: its orders
-    (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `value * exp(exponent)` is, at
-    decays from 0 to past fp32's least normal."""
+    """`decays.scaled_exp`, a value decayed by `exp` of an exponent at most 0, its derivatives JAX's: its
+    orders (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `value * exp(exponent)`
+    is, at decays from 0 to past fp32's least normal."""
     value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,))
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1708, (6,))
-    assert_contract(scan.scaled_exp, (value, exponent), (direction, rate), cotangent, "scaled exp",
+    assert_contract(decays.scaled_exp, (value, exponent), (direction, rate), cotangent, "scaled exp",
                     plain_fn=lambda value, exponent: value * jnp.exp(exponent), taking=BOUND_ORDERS)
 
 
@@ -1143,18 +1145,21 @@ def _skip_draw(salt, seed, fixture):
 
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
-def test_the_ssd_port_holds_its_orders(taken):
-    """Every order of Mamba-2's SSD through the port and its portable derivatives."""
+def test_the_rime_ssd_scan_holds_its_orders(taken):
+    """Every order of Mamba-2's SSD in fp32 on Rime's linear rule (its composites' decompositions off a GPU,
+    lowered for an H100) as the layer reaches it (`mamba2.chunk_ssd`, the route named), the skip added after,
+    against the token recurrence."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
-    assert_drawn_contract(_ported_ssd, draw, 1.0, "the ssd port", truth_fn=plain_ssd,
+    assert_drawn_contract(_rime_ssd, draw, 1.0, "the rime ssd scan", truth_fn=plain_ssd,
                           plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
-@jax.jit
-def _ported_ssd(*operands):
-    with generation.chosen(ssd="pallas"):
+def _rime_ssd(*operands):
+    """The scan on Rime's route, unjitted as the Rime delta rule's arms are (`_rime_delta_arms`): a derivative
+    traces it through its Python, its launches selected within the target it assumes."""
+    with generation.assumed("sm90" if INTERPRETED else None), generation.chosen(ssd="rime"):
         return chunk_ssd(*operands, chunk_size=64)
 
 

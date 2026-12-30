@@ -14,15 +14,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from recorded_inputs import mamba_cast
-from reference_error import with_gradients
 from tool_support import load
 
 from dew.nn.mixers.mamba2 import Mamba2, chunk_ssd, recurrent_ssd
 
 # By path (`tool_support.load`), as the recorder CLIs run with tools/ on their path and no package of it.
 reference_worker = load("reference_worker")
-_mamba_ssm = load("mamba_ssd_reference")
 
 LAYER_SHAPES = {"in_proj.weight": (72, 12), "conv1d.weight": (44, 1, 4), "conv1d.bias": (44,),
                 "dt_bias": (4,), "A_log": (4,), "D": (4,), "norm.weight": (24,), "out_proj.weight": (12, 24),
@@ -88,12 +85,6 @@ def mamba2_draw(seed, shape=(2, 70, 4, 6, 2, 5)):
     }, seed)
 
 
-def mamba_ssd_draw(seed, shape, dtype, documents):
-    """Regenerate a seeded mamba_ssm recording's native inputs and exact coordinate orbit."""
-    arrays = _mamba_ssm.operands(np.random.default_rng(seed), *shape, mamba_cast(dtype), documents)
-    return ssd_orbit(arrays, seed)
-
-
 def mamba2_run(site, arrays):
     """Dew's scan or selective step on the native inputs recorded for transformers."""
     x, dt, A, B, C, D, bias, state = (jnp.asarray(arrays[name]) for name in
@@ -105,27 +96,6 @@ def mamba2_run(site, arrays):
     else:
         output, final = chunk_ssd(x, dt, A, B, C, D, state if site == "carried" else None, 32)
     return {"output": output, "final": final}
-
-
-def ssd_value_and_grad(scan, operands, dy, dfinal):
-    """A scan's output, final state and all seven operand gradients under both cotangents, each cast to
-    its output's dtype, pulled back through the gate (`reference_error.with_gradients`)."""
-    out, final = jax.eval_shape(scan, *operands)
-    (out, final), *grads = with_gradients(scan)(*operands, (dy.astype(out.dtype), dfinal.astype(final.dtype)))
-    return {"y": out, "final": final, **dict(zip(("x", "dt", "A", "B", "C", "D", "h0"),
-                                               grads, strict=True))}
-
-
-def mamba_ssd_xla(arrays, chunk, dtype=None):
-    """Dew's XLA path over a draw's arrays, the recorder's float64 cross-check of its oracle, with optional
-    native input casts."""
-    operands = tuple(jnp.asarray(arrays[name], dtype if name in ("x", "B", "C") else None)
-                     for name in ("x", "dt", "A", "B", "C", "D", "h0"))
-    seq = arrays.get("seq")
-    starts = (None if seq is None else
-              jnp.concatenate([seq[:, :1] > 0, seq[:, 1:] > seq[:, :-1]], axis=1))
-    return ssd_value_and_grad(lambda *args: chunk_ssd(*args, chunk_size=chunk, starts=starts), operands,
-                              jnp.asarray(arrays["dy"], dtype), jnp.asarray(arrays["dfinal"]))
 
 
 def stepwise_scan(x, b, c, a, state):

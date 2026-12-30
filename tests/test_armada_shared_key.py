@@ -316,6 +316,29 @@ def test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines(ci
     assert seeded() == held == seeded(lambda: ci.reused_rows("3.12", [], "", "", network=False))
 
 
+def test_a_plan_digests_each_file_no_table_holds_once_for_all_its_lookups(ci, tmp_path, monkeypatch):
+    """However many processes the files are dealt to (`digested_once`), each file's digests are this one's as
+    it goes on, which its lookups' processes are forked from: they digest nothing, and a file whose text a
+    table held is not digested again."""
+    digests = ci.digests
+    monkeypatch.setattr(digests, "UNITS", {})
+    monkeypatch.setattr(digests, "CODES", {})
+    (tmp_path / "src/dew").mkdir(parents=True)
+    paths = [f"src/dew/m{at}.py" for at in range(20)]
+    for at, path in enumerate(paths):
+        (tmp_path / path).write_text(f"def f():\n    return {at}\n")
+    made = [(digests.units(path), digests.code_of(path)) for path in paths]
+    digests.UNITS.clear()
+    digests.CODES.clear()
+    text = hashlib.sha256((tmp_path / paths[0]).read_bytes()).digest()
+    digests.UNITS[text], digests.CODES[text] = {"f": b"kept"}, b"kept"
+    ci.planning.digested_once()
+    monkeypatch.setattr(digests, "digested", lambda *_: pytest.fail("digested again"))
+    monkeypatch.setattr(digests, "code_digest", lambda *_: pytest.fail("digested again"))
+    assert [(digests.units(path), digests.code_of(path)) for path in paths] == [({"f": b"kept"}, b"kept"),
+                                                                                *made[1:]]
+
+
 def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(ci, tmp_path, monkeypatch):
     """A task whose earlier lookups digested its modules (its reused rows', before its record) keeps its
     commit's table where its commit had none, though its keys digest nothing more (`digest_table`): only what

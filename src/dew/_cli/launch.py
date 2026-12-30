@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shlex
 import signal
 import socket
@@ -717,19 +718,17 @@ def _listening(path: str) -> socket.socket:
     return listener
 
 
-def _watch_stalls(rank: int, listener: socket.socket, watch: StackWatch, ended: threading.Event) -> None:
+def _watch_stalls(rank: int, listener: socket.socket, watch: StackWatch, running: socket.socket) -> None:
     """Take every connection `rank`'s `listener` is offered while the launch runs, each the stall channel of
     one Dew process of the rank's command (a command of several in turn, a process one starts) or its ssh's
-    forward of one, and read each on a thread of its own (`_read_stalls`). The launch's end (`ended`) shuts
-    the listener, which ends its accept; any other failure of it is raised."""
-    while True:
-        try:
+    forward of one, and read each on a thread of its own (`_read_stalls`). The launch's end closes the other
+    end of `running`: shutting a listener, which ends its accept on Linux, fails under gVisor."""
+    with selectors.DefaultSelector() as offered:
+        offered.register(listener, selectors.EVENT_READ)
+        offered.register(running, selectors.EVENT_READ)
+        while all(key.fileobj is not running for key, _ in offered.select()):
             sock, _ = listener.accept()
-        except OSError:
-            if ended.is_set():
-                return
-            raise
-        threading.Thread(target=_read_stalls, args=(rank, sock, watch), daemon=True).start()
+            threading.Thread(target=_read_stalls, args=(rank, sock, watch), daemon=True).start()
 
 
 def _read_stalls(rank: int, sock: socket.socket, watch: StackWatch) -> None:
@@ -861,8 +860,8 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
     """
     running: list[subprocess.Popen] = []
     relays: list[threading.Thread] = []
-    listeners: list[tuple[str, socket.socket]] = []
-    ended = threading.Event()
+    listeners: list[tuple[str, socket.socket, threading.Thread]] = []
+    watched, launch = socket.socketpair()
     tails = [collections.deque[str](maxlen=TAIL_LINES) for _ in processes]
     watch = StackWatch(processes)
     handlers = {signum: signal.signal(signum, _raise_stopped) for signum in STOP_SIGNALS}
@@ -874,9 +873,11 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
         for process in processes:
             # Listening before the rank starts, whose processes connect as they start
             # (`dew._faults.reports_stalls`), until the launch ends.
-            listeners.append((process.stall, _listening(process.stall)))
-            threading.Thread(target=_watch_stalls, args=(process.rank, listeners[-1][1], watch, ended),
-                             daemon=True).start()
+            listener = _listening(process.stall)
+            watcher = threading.Thread(target=_watch_stalls, args=(process.rank, listener, watch, watched),
+                                       daemon=True)
+            watcher.start()
+            listeners.append((process.stall, listener, watcher))
             child = _start_rank(process, cwd)
             running.append(child)
             stdout = child.stdout
@@ -938,10 +939,9 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
             signal.signal(signum, previous)
         for relay in relays:
             relay.join(timeout=5)
-        ended.set()
-        for path, listener in listeners:
-            # Shut, which ends a blocked accept as closing alone does not, and its name removed, which /tmp's
-            # own cleanup may have removed first.
-            listener.shutdown(socket.SHUT_RDWR)
+        launch.close()
+        for path, listener, watcher in listeners:
+            watcher.join()
             listener.close()
-            Path(path).unlink(missing_ok=True)
+            Path(path).unlink(missing_ok=True)  # /tmp's own cleanup may have removed it first.
+        watched.close()

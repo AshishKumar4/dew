@@ -3,15 +3,12 @@ e-graph proposes, each admitted by the accuracy gate (check 1, `assert_as_exact`
 policy), and the cheapest admitted chosen: the log-sum-exp fold, `log1p` and `expm1` where the form as
 written loses digits."""
 
-import dataclasses
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew import _cache
 from dew.parity import GateFailure
 from tools.algebra.error import choose
 
@@ -100,8 +97,7 @@ def test_a_small_values_digits_are_kept_by_its_stable_form(function, target):
     """`log(1 + x)` and `exp(x) - 1` of a millionth take their stable forms under the accurate policy, priced
     here or for a TPU."""
     admits = gate(function, small)
-    with _cache.ALGEBRA(dataclasses.replace(_cache.ALGEBRA.value, target=target)):
-        choice = choose(function, OPERANDS, accurate=True, admits=admits)
+    choice = choose(function, OPERANDS, accurate=True, admits=admits, target=target)
     assert not admits(function, choice.chosen.function)
 
 
@@ -135,7 +131,7 @@ def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past
             seen.add(key)
             args = terms.args_of(term, terms.Term.binary)
             count += args is not None and terms.text(args[1]) == "div"
-            frontier.extend(terms.arguments(term))
+            frontier.extend(term.args if isinstance(term, terms.Term) else ())
         return count
 
     region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))

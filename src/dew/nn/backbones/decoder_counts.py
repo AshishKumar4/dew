@@ -131,11 +131,13 @@ def stack_exits(decoder: CausalTransformer) -> int:
 
 def refined_flops(decoder: CausalTransformer, lengths, *, own_time: bool = False) -> float:
     """One later evaluation of a residual-read loop's block (`CausalTransformer.refined`): its layers' work
-    and their reads', the prelude and the coda none of it, its time a row's or a token's own where
+    and their reads', and its attention's beyond the call's count where it reads its first pass's keys
+    (`pass_window_flops`), the prelude and the coda none of it, its time a row's or a token's own where
     `own_time`."""
     assert decoder.loop is not None
     first, end = decoder.loop.span(decoder.num_layers)
     return (sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end])
+            + sum(pass_window_flops(decoder, lengths, index) for index in range(first, end))
             + read_flops(decoder, lengths, 1, streams=block_streams(decoder), own_time=own_time)
             + _router_changes(decoder, lengths) + differential_flops(decoder, lengths))
 
@@ -168,17 +170,25 @@ def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> floa
 
 def later_pass_flops(decoder: CausalTransformer, lengths) -> float:
     """What a loop's later passes' attention computes beyond each call's count where it reads its first
-    pass's keys beside its own window's (`Loop.pass_kv_window`, `AttendsPassWindow`): each pass but the
-    first of each layer reading them, its reference's queries as many again under differential attention
-    (`differential_flops`)."""
+    pass's keys beside its own window's: each pass but the first of each layer, one later evaluation's
+    (`pass_window_flops`) a pass."""
+    return sum((layer_passes(decoder, index) - 1) * pass_window_flops(decoder, lengths, index)
+               for index in range(decoder.num_layers))
+
+
+def pass_window_flops(decoder: CausalTransformer, lengths, index: int) -> float:
+    """One later evaluation's attention at layer `index` beyond its call's count where it reads its first
+    pass's keys beside its own window's (`Loop.pass_kv_window`, `AttendsPassWindow`), its reference's queries
+    as many again under differential attention (`differential_flops`): a walk's later pass's and a refined
+    query's alike (`later_pass_flops`, `refined_flops`); none at a layer reading none."""
     loop = decoder.loop
     if loop is None or loop.pass_kv_window is None:
         return 0.0
+    mixer = decoder.mixer_of(index)
+    if not isinstance(mixer, AttendsPassWindow):
+        return 0.0
     reads = residual_reads(loop)
-    queries = 1 + int(reads is not None and reads.differential_attention)
-    return sum((layer_passes(decoder, index) - 1) * queries * mixer.later_pass_flops(lengths)
-               for index in range(decoder.num_layers)
-               if isinstance(mixer := decoder.mixer_of(index), AttendsPassWindow))
+    return (1 + int(reads is not None and reads.differential_attention)) * mixer.later_pass_flops(lengths)
 
 
 def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = False) -> float:

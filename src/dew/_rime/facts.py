@@ -75,7 +75,6 @@ multiplied = _rime.facts_multiplied
 issued = _rime.facts_issued
 nvfp4_product = _rime.facts_nvfp4_product
 units = _rime.facts_units
-path = _rime.facts_path
 chained = _rime.facts_chained
 grouped = _rime.facts_grouped
 overlapped = _rime.facts_overlapped
@@ -86,10 +85,6 @@ sharing = _rime.facts_sharing
 streamed = _rime.facts_streamed
 launch_seconds = _rime.facts_launch_seconds
 fused_unpriced = _rime.facts_fused_unpriced
-walk_pieces = _rime.facts_walk_pieces
-walk_unpriced = _rime.facts_walk_unpriced
-walk_tiebreak = _rime.facts_walk_tiebreak
-cheaper_values = _rime.facts_cheaper_values
 
 IEEE_DIVISION: Work = _rime.facts_ieee_division()
 

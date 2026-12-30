@@ -634,7 +634,7 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
     return {route.kernel for route in routes if route.choice == "nvfp4"}
 
 
-@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (4096, "xla")])
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (65536, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
     """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
@@ -1284,16 +1284,16 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
         assert nv_modes == [("nvfp4_w", "ui8", False, "gathered_rows")], (sm, nv_modes)
         assert mx_modes == [("mxfp8_w", "f8E4M3FN", False, "gathered_rows")], (sm, mx_modes)
     # At 128 rows per matrix the native weight-only tiles win; charging only the weight-only alternative
-    # would decode the entire bank. At 65,536 a 4-bit bank is decoded to bfloat16 once, and an 8-bit one
-    # still in place, by the launch's own prologue.
-    for each, depth, packed in ((128, 512, True), (65536, 256, False)):
-        large, large_values = nvfp4_bank(19, 4, depth, 128)
+    # would decode the entire bank. At 65,536 of a wide matrix a 4-bit bank is decoded to bfloat16 once, and
+    # an 8-bit one still read by the weight-only tiles: both far from where the reads price alike, as they do
+    # within 1% of 128 by 256.
+    for each, depth, width, four_bit in ((128, 512, 128, ("nvfp4_w", "ui8", False)),
+                                         (65536, 4096, 1024, ("none", "bf16", False))):
+        large, large_values = nvfp4_bank(19, 4, depth, width)
         large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
         tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
         with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
-            for matrix, expected in (
-                    (large, ("nvfp4_w", "ui8", False) if packed else ("none", "bf16", False)),
-                    (large_mx, ("mxfp8_w" if packed else "none", "f8E4M3FN", not packed))):
+            for matrix, expected in ((large, four_bit), (large_mx, ("mxfp8_w", "f8E4M3FN", False))):
                 lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
                     tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
                 assert composite_modes(lowered) == [(*expected, "none")]

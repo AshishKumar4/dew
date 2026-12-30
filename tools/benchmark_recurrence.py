@@ -7,8 +7,7 @@ Arms, each on the same operands:
 - `dew`: `recurrence_chunk.chunk`, its route as the GPU's selectors pick it (Rime's launches where its
   planner takes the call; the short conv's is `hand`'s, `linear.causal_conv1d`; log-linear attention's
   `log_linear.log_linear_attention`);
-- `hand`: the layer's route pinned to its port of fla (`fla_gdn` or `fla_kda`) or mamba_ssm
-  (`mamba_ssd.ssd_scan`, a refusal where it does not take the shape), or the short conv's kernel
+- `hand`: the layer's route pinned to its port of fla (`fla_gdn` or `fla_kda`), or the short conv's kernel
   (`linear.causal_conv1d`);
 - `xla`: the portable math in XLA (`chunk` with `generation.chosen`'s 'xla', `short_conv.xla_conv1d`);
 - `native`: the short conv by XLA's own grouped conv (`_grouped_conv`), no kernel of Dew's;
@@ -112,7 +111,7 @@ SHAPES = {
 
 ARMS = {'gdn': ('dew', 'hand', 'xla', 'fla', 'flashqla'),
         'kda': ('dew', 'hand', 'xla', 'fla'),
-        'ssd': ('dew', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
+        'ssd': ('dew', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
         'loglinear': ('dew', 'xla', 'fla'), 'lightning': ('dew', 'xla', 'fla'),
         'mamba3': ('dew', 'xla'),
         'selective': ('dew', 'xla', 'mamba_ssm')}
@@ -308,10 +307,11 @@ def _pinned(routed, **kernels):
 
 
 def _ssd_parts(shape: Shape, given: dict) -> tuple:
-    """An SSD shape's inputs, routed call, hand kernels, refusals and cotangents (`jax_parts`)."""
+    """An SSD shape's inputs, routed call, hand kernels (none: Rime's linear rule is its kernel), refusals and
+    cotangents (`jax_parts`)."""
     import jax.numpy as jnp
 
-    from dew.nn.kernels.recurrence_chunk import SCAN, Chunk, chunk, scan_case
+    from dew.nn.kernels.recurrence_chunk import Chunk, chunk
     from dew.nn.mixers.mamba2 import SSD
 
     x, B, C = (given[key].astype(jnp.bfloat16) for key in ('x', 'B', 'C'))
@@ -323,14 +323,7 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
                            dtype=x.dtype)
         return out, jnp.swapaxes(final, -1, -2)
 
-    hand = _pinned(routed, ssd='pallas')
-
-    # What the kernels take, whatever this GPU's row prefers, the call on one device (its `shard` the whole
-    # call's: rows, tokens, the keys' width, and the key heads beside the values' heads and width).
-    case = scan_case(x, B, shape.chunk, (*x.shape[:2], B.shape[-1], (B.shape[-2], *x.shape[-2:])),
-                     padded=True)
-    refusals = {'hand': '; '.join(refusal.detail for refusal in SCAN.kernel('pallas').refusals(case))}
-    return inputs, routed, {'hand': hand}, refusals, (given['dy'].astype(jnp.bfloat16), given['dfinal'])
+    return inputs, routed, {}, {}, (given['dy'].astype(jnp.bfloat16), given['dfinal'])
 
 
 def _selective_parts(shape: Shape, given: dict) -> tuple:
@@ -416,24 +409,20 @@ def _lightning_parts(shape: Shape, given: dict) -> tuple:
 
 
 def gated_hooks(shape: Shape):
-    """A gated delta rule's or KDA's shape's hooks as its layer declares them (`GatedDeltaNet.declared`,
-    `KimiDeltaAttention.declared`: a sigmoid's write gates; Kimi's unit queries and least log decay a token),
-    so an arm times the program its layer runs.
+    """A gated delta rule's or KDA's shape's hooks as its layer declares them: a gated delta net's nothing
+    beyond its shape, Kimi's its least log decay a token (`KimiDeltaAttention.declared`), so an arm times the
+    program its layer runs.
     Built here, the gated delta nets' arms timed unit queries their layers never declare and Kimi's no
     decay bound, its clamped prefix (row 12263)."""
-    from dew.nn import kda, linear
+    from dew.nn import kda
     from dew.nn.kernels import recurrence
 
-    features = shape.value_heads * shape.value_width
-    if shape.kind == 'kda':
-        layer = kda.KimiDeltaAttention(emb_features=features, num_heads=shape.value_heads,
-                                       head_dim=shape.key_width)
-    else:
-        layer = linear.GatedDeltaNet(emb_features=features, num_k_heads=shape.key_heads,
-                                     num_v_heads=shape.value_heads, head_k_dim=shape.key_width,
-                                     head_v_dim=shape.value_width)
-    return recurrence.Hooks(decay='vector' if shape.kind == 'kda' else 'scalar',
-                            scale=shape.key_width ** -0.5, **layer.declared)
+    scale = shape.key_width ** -0.5
+    if shape.kind != 'kda':
+        return recurrence.Hooks(decay='scalar', scale=scale)
+    layer = kda.KimiDeltaAttention(emb_features=shape.value_heads * shape.value_width,
+                                   num_heads=shape.value_heads, head_dim=shape.key_width)
+    return recurrence.Hooks(decay='vector', scale=scale, **layer.declared)
 
 
 def _gated_parts(shape: Shape, given: dict) -> tuple:

@@ -362,7 +362,10 @@ def qualified(name, calls, reference, meta, key, label=""):
     pipeline over drawn prompts, noise and pixels (check 1, `walk_leaves` against the task's recording),
     each group of its leaves on its own seeds (`groups`, WALK_SEEDS), SDXL's image call from Dew's own
     encoding as clean image latents on par at its start too, and its finish's decision through the public
-    call (`finished`). `label` prefixes each check's name, so two loads report apart. The task call is held
+    call (`finished`), allowing and blocking, on every load it is asked of: a streamed load and the whole
+    one each decide through their own call (row 21318: the whole load's went unchecked beside a streamed
+    one, so a regression of its blocking passed unseen). `label` prefixes each check's name, so two loads
+    report apart. The task call is held
     to the source, not to the bits of another program walking the same steps, which XLA need not round
     alike (docs/design/testing.md; train 1492: a lowering's change regrouped a walk's contractions, 1 ulp
     apart on 83% of its images)."""
