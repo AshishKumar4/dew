@@ -65,7 +65,7 @@ from . import (
 from .chunked_launch import Forked, entry_write, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_mainloop import Tiles, Transition, chunk_operands, grouped, walk_once, xla_mainloop
-from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, refused, select, selected
+from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, select, select_held, selected
 from .ssd import (
     MIN_CHUNK,
     forked_rotations,
@@ -422,13 +422,11 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
          'apart': apart, 'transition': transition, 'chunk_size': chunk_size,
          'varying': bool(jax.typeof(value).mat.varying)})
 
-    def product_kernel(product: str, decay_trained: bool = False) -> str:
-        return select(GATED_DELTA, case_of(product, decay_trained)).kernel
+    def product_kernel(product: str) -> str:
+        return select(GATED_DELTA, case_of(product)).kernel
 
     def training_kernel(decay_trained: bool) -> str | KernelRefused:
-        # The refusal of a kernel the run names, held for reverse mode to raise (`Deferred`).
-        case = case_of('training', decay_trained)
-        return refused(GATED_DELTA, case) or select(GATED_DELTA, case).kernel
+        return select_held(GATED_DELTA, case_of('training', decay_trained))
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, own_weight, *walked):
@@ -1117,8 +1115,8 @@ def _portable_training(kernel_of: Callable[..., str]) -> bool:
 class Deferred(NamedTuple):
     """A call's reverse-mode kernel by whether it takes the gradient of the decay at operand `decay`
     (`_per_product`): `training(trained)` the kernel its selector gives, or the refusal a kernel the run
-    names gives it (`selection.refused`), held for its reverse mode alone to raise, its forward on the named
-    kernel and its forward-mode tangent the portable math's (row 21380)."""
+    names gives it (`selection.select_held`), held for its reverse mode alone to raise, its forward on the
+    named kernel and its forward-mode tangent the portable math's (row 21380)."""
 
     decay: int
     training: Callable[[bool], str | KernelRefused]
@@ -1597,17 +1595,15 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
 
     wide_read = not narrow or hooks.skip
 
-    def product_kernel(product: str, decay_trained: bool = False) -> str:
+    def product_kernel(product: str) -> str:
         return scan_kernel(query, key, value, g, state, starts, chunk_size=chunk_size,
                            max_segments=max_segments, product=product, wide=wide_read, skip=hooks.skip,
-                           forked=forked, decay_trained=decay_trained)
+                           forked=forked)
 
     def training_kernel(decay_trained: bool) -> str | KernelRefused:
-        # The refusal of a kernel the run names, held for reverse mode to raise (`Deferred`).
-        return (_scan_refusal(query, key, value, g, state, starts, chunk_size=chunk_size,
-                              max_segments=max_segments, wide=wide_read, skip=hooks.skip, forked=forked,
-                              decay_trained=decay_trained)
-                or product_kernel('training', decay_trained))
+        return select_held(SCAN, _scan_case_of(query, key, value, g, state, starts, chunk_size=chunk_size,
+                                               max_segments=max_segments, product='training', wide=wide_read,
+                                               skip=hooks.skip, forked=forked, decay_trained=decay_trained))
 
     def run(kernel, query, key, value, g, beta, rate, skip, state, starts, firsts, *walked):
         del firsts  # Each kernel reads a packed row's documents at their starts.
@@ -1752,33 +1748,23 @@ def rwkv6(hooks: recurrence.Hooks) -> bool:
 
 def scan_kernel(query, key, value, g, state=None, starts=None, *, chunk_size: int,
                 max_segments: int | None = None, product: str = 'forward', wide: bool = True,
-                skip: bool = True, forked: Forked | None = None, report: bool = True,
-                decay_trained: bool = False) -> str:
+                skip: bool = True, forked: Forked | None = None, report: bool = True) -> str:
     """The kernel the scan's selector (`SCAN`) gives a rated scan over these operands (`_rated_scan`'s:
     `value` the SSD's `x`, `key` its `B`, `query` its `C`) for `product` ('forward', 'training'), its output
     `wide` or in the operands' dtype, a skip reading its values too where `skip` (Mamba-2's `D x`), on the
     target (`generation`'s, an assumed one's within `assumed`), each shard's as its launches lay it
-    (`_shard_specs`), reported unless `not report`; its training taking its decay's gradient where
-    `decay_trained`."""
+    (`_shard_specs`), reported unless `not report`; a training product's leaving its decay alone (a
+    reverse pass's own, `_rated_scan`'s `Deferred`)."""
     case = _scan_case_of(query, key, value, g, state, starts, chunk_size=chunk_size,
                          max_segments=max_segments, product=product, wide=wide, skip=skip, forked=forked,
-                         decay_trained=decay_trained)
+                         decay_trained=False)
     return select(SCAN, case).kernel if report else selected(SCAN, case).name
-
-
-def _scan_refusal(query, key, value, g, state, starts, *, chunk_size: int, max_segments: int | None,
-                  wide: bool, skip: bool, forked: Forked | None, decay_trained: bool) -> KernelRefused | None:
-    """The refusal a kernel the run names for the scan gives its training (`scan_kernel`'s case, held rather
-    than raised, `selection.refused`), or None where it takes it."""
-    return refused(SCAN, _scan_case_of(query, key, value, g, state, starts, chunk_size=chunk_size,
-                                       max_segments=max_segments, product='training', wide=wide, skip=skip,
-                                       forked=forked, decay_trained=decay_trained))
 
 
 def _scan_case_of(query, key, value, g, state, starts, *, chunk_size: int, max_segments: int | None,
                   product: str, wide: bool, skip: bool, forked: Forked | None,
                   decay_trained: bool) -> ScanCase:
-    """`scan_kernel`'s case."""
+    """`scan_kernel`'s case, its training taking its decay's gradient where `decay_trained`."""
     # The scan launches its operands in their common dtype (`_rated_scan`'s `launched`).
     dtype = jnp.dtype(jnp.result_type(query, key, value))
     tables = (0 if forked is None or state is None
