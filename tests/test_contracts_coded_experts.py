@@ -33,7 +33,7 @@ from dew.nn.coded_rows import coded_rows, fp8_bank_product, fp8_row_codes, rows_
 from dew.nn.dense import Dense, DenseGeneral
 from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
-from dew.nn.kernels import bits, formats, generation
+from dew.nn.kernels import bits, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
 from dew.nn.moe import ExpertMLP, ExpertProjection, expert_projection, inference_exchanges
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
@@ -124,6 +124,25 @@ def test_an_fp8_rows_codes_are_vllms(form, block, power):
             jnp.asarray(rows))
         # Rounded to the rows' dtype twice, over a row's own scale and back.
         assert_rows_near(np.asarray(moved), rows, f'{form} gradient from {dtype}', scaled=512 * apart)
+
+
+def test_an_mxfp8_blocks_raised_scale_is_vllms():
+    """Each 32 channels' E4M3 codes and E8M0 byte are vLLM's `_mxfp8_block`'s (`ops/mxfp8.py`), bit for bit:
+    blocks whose largest lies past 448 of the scale below it, at an exact power of two over 448, of zeros,
+    past the largest byte and holding an infinity or a NaN."""
+    rng = np.random.default_rng(0x3F8)
+    rows = (rng.standard_normal((64, 32)) * np.exp2(rng.integers(-100, 100, (64, 1)))).astype(np.float32)
+    rows[0], rows[1, 0], rows[2, 0], rows[3, 0] = 0, np.float32(448 * 2.0**60), np.inf, np.nan
+    rows[4] = np.finfo(np.float32).max
+    share = np.max(np.abs(rows), axis=1) * np.float32(1 / 448)
+    raised = ((share.view(np.uint32) + 0x007FFFFF) & 0x7F800000) >> 23
+    held = np.where(share <= np.float32(2.0**-127), 0, np.minimum(raised, 254))
+    stored = np.where(np.isnan(share), 255, held)
+    inverse = np.where(stored == 255, 0, np.exp2(127.0 - stored))[:, None]
+    codes = np.clip(rows.astype(np.float64) * inverse, -448, 448).astype(ml_dtypes.float8_e4m3fn)
+    taken, scales = jax.jit(mx_quantize.raised_coded)(rows)
+    np.testing.assert_array_equal(np.asarray(scales)[:, 0], stored)
+    np.testing.assert_array_equal(np.asarray(taken).astype(np.float32), codes.astype(np.float32))
 
 
 def _fp8_product(x, kernel, form: str):
@@ -248,13 +267,14 @@ def _experts(form: str, x, weights, indices, gate, up, down):
 @pytest.mark.parametrize('form, held, routed_by', [
     ('nvfp4', 'dense', 'global'), ('nvfp4', 'packed', 'global'), ('nvfp4', 'launched', 'global'),
     ('fp8_128', 'dense', 'global'), ('mxfp8', 'dense', 'global'), ('mxfp8', 'dense', 'capacity'),
+    ('mxfp8', 'launched', 'global'),
     pytest.param('mxfp8', 'dense', 'exchange', marks=pytest.mark.mesh(devices=2))])
 def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
-    """A layer whose release declares its experts' inputs quantized, its banks dense or packed as NVFP4
-    words, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing weight,
-    which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their rounding,
-    whether the rows stay on their device, under a capacity or none, or are exchanged between two. An FP8 row
-    has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over its rows'
+    """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
+    stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
+    weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
+    rounding, whether the rows stay on their device, under a capacity or none, or are exchanged between two.
+    An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over its rows'
     codes (`coded_launches.CODED`), here as those launches' own meaning."""
     experts, width, inner, tokens, chosen = 6, 256, 256, 48, 2
     layer = ExpertMLP(num_experts=experts, hidden_features=inner, out_features=width, input_format=form,
@@ -268,7 +288,8 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
 
     def draw(seed):
         x, *kernels = drawn(seed)
-        banks = kernels if held == 'dense' else [formats.NvFp4.quantized(each) for each in kernels]
+        pack = {'nvfp4': formats.NvFp4.quantized, 'mxfp8': formats.MxFp8Bank.of}.get(form)
+        banks = kernels if held == 'dense' else [pack(each) for each in kernels]
         return x, banks, kernels if held == 'dense' else [packed_values(bank) for bank in banks]
 
     def dew(x, banks, values):

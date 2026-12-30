@@ -118,9 +118,11 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
     source = source.astype(compute)
 
-    def valued(tokens, table, sizes, first, banks) -> jax.Array:
+    by = x.weights if isinstance(x, Gathered) else None
+
+    def valued(tokens, table, weights, sizes, first, banks) -> jax.Array:
         held = banks if first is None else tuple(Layered(bank, first // bank.shape[1]) for bank in banks)
-        read = tokens if table is None else Gathered(tokens, table, None)
+        read = tokens if table is None else Gathered(tokens, table, None, weights=weights)
         return coded_experts(read, held, sizes, compute, implementation, precision, activation, limit, form,
                              launched=False)
 
@@ -129,7 +131,7 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         layered = isinstance(down, Layered)
         with projection_role("experts"), _named(implementation):
             served = coded_launches.launches(
-                form, gated_hook(activation, limit), source, None if table is None else table.rows,
+                form, gated_hook(activation, limit), source, None if table is None else table.rows, by,
                 group_sizes, down.layer if layered else None,
                 tuple(kernel.stack for kernel in kernels) if layered else kernels, valued)
         if served is not None:
@@ -144,7 +146,6 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
     if adapted is not None:
         made = adapted.paired(x, (made[0], made[1])) if len(made) == 2 else (adapted.added(0, x, made[0]),)
     made = tuple(checkpoint_name(each, name) for each, name in zip(made, names, strict=True))
-    by = x.weights if isinstance(x, Gathered) else None
 
     def activated(*made: jax.Array) -> jax.Array:
         return (relu2(*made) if len(made) == 1

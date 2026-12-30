@@ -13,7 +13,8 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
-from dew._rime import composites, rows_dispatch
+from dew._rime import composites, hooks, rows_dispatch
+from dew._rime.hooks import Program
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import formats, generation, grouped_matmul, mx_quantize, selection
 from dew.nn.kernels._gemm.hooks import Hooks
@@ -25,26 +26,47 @@ type Rows = tuple[jax.Array, jax.Array, jax.Array | None]
 """Coded rows as a launch reads them: their codes (two a byte in NVFP4), their blocks' scales, and NVFP4's
 rows' own fp32 scales."""
 
-STORED = {'nvfp4': formats.NvFp4}
+STORED = {'nvfp4': formats.NvFp4, 'mxfp8': formats.MxFp8Bank}
 """The packed bank a format's rows multiply as codes."""
 
 
 @dataclasses.dataclass(frozen=True)
 class Layer:
-    """What an expert layer's launches are told of it: the `form` of its rows and banks, and its gated
-    activation's element `program` (`mx_quantize.gated_program`)."""
+    """What an expert layer's launches are told of it: the `form` of its rows and banks, and the element
+    program its `hidden` rows are formed by before they are coded (`_hidden_program`)."""
 
     form: str
-    program: str
+    hidden: Program
 
 
-def _coded(x: jax.Array, form: str, **options) -> Rows:
-    """`x`'s rows coded to `form`, an element program of its column halves formed first where `options` state
-    one."""
+WEIGHED = (('rows',),)
+"""The axes of a hidden row's one side, its routing weight."""
+
+
+def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tuple[int, int]) -> Program:
+    """The element program of `shape`'s hidden rows in bfloat16: the gated `activation` of a joined product's
+    halves, or, of rows that take their routing `weights` before they are coded, the activation in fp32 times
+    its row's, rounded once. Raises `hooks.Untranslatable` where Rime's programs state none."""
+    dtype = jnp.dtype(jnp.bfloat16)
+    if weights is None:
+        text = mx_quantize.gated_program(activation, dtype, shape)
+        if isinstance(text, hooks.Untranslatable):
+            raise text
+        return Program(text, ())
+    made = grouped_matmul.epilogue_program(
+        Hooks(epilogue=lambda gate, up, weight: activation(gate, up) * weight, epilogue_axes=WEIGHED,
+              out_dtypes=(dtype.name,)), (weights,), dtype, shape, lanes=2)
+    assert made is not None, "an epilogue has a program"
+    return made
+
+
+def _coded(x: jax.Array, form: str, *sides: jax.Array, **options) -> Rows:
+    """`x`'s rows coded to `form`, an element program of its column halves and `sides` formed first where
+    `options` state one."""
     if form == 'nvfp4':
-        codes, scales, by = composites.block_quantize(x, format=form, per_row_46_mae=True, **options)
+        codes, scales, by = composites.block_quantize(x, *sides, format=form, per_row_46_mae=True, **options)
         return codes, scales, by
-    codes, scales = composites.block_quantize(x, format=form, **options)
+    codes, scales = composites.block_quantize(x, *sides, format=form, ceil_pow2_scale=True, **options)
     return codes, jax.lax.bitcast_convert_type(scales, jnp.float8_e8m0fnu), None
 
 
@@ -117,12 +139,14 @@ def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.A
     return made
 
 
-def _served(tokens: jax.Array, table: jax.Array | None, sizes: jax.Array, first: jax.Array | None,
-            banks: tuple[Bank, Bank, Bank], *, layer: Layer) -> jax.Array:
-    """The down product's rows of the expert-sorted rows `table` reads of `tokens`: four launches."""
+def _served(tokens: jax.Array, table: jax.Array | None, weights: jax.Array | None, sizes: jax.Array,
+            first: jax.Array | None, banks: tuple[Bank, Bank, Bank], *, layer: Layer) -> jax.Array:
+    """The down product's rows of the expert-sorted rows `table` reads of `tokens`, whose hidden rows take
+    their `weights` where given: four launches."""
     gate, up, down = jax.lax.stop_gradient(banks)
     pair = _product(_coded(tokens, layer.form), (gate, up), sizes, first, table)
-    hidden = _coded(pair, layer.form, prologue=layer.program, input_parts=2)
+    sides = () if weights is None else layer.hidden.operands((weights,), axes_of=WEIGHED)
+    hidden = _coded(pair, layer.form, *sides, prologue=layer.hidden.text, input_parts=2)
     return _product(hidden, (down,), sizes, first, None)
 
 
@@ -147,24 +171,26 @@ CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
 rows' values by its own selector (`coded_experts.coded_experts`)."""
 
 
-def launches(form: str, activation: Callable, tokens: jax.Array, table: jax.Array | None, sizes: jax.Array,
-             layer: jax.Array | None, banks: tuple, meaning: Callable[..., jax.Array]
-             ) -> Callable[[], jax.Array] | None:
+def launches(form: str, activation: Callable, tokens: jax.Array, table: jax.Array | None,
+             weights: jax.Array | None, sizes: jax.Array, layer: jax.Array | None, banks: tuple,
+             meaning: Callable[..., jax.Array]) -> Callable[[], jax.Array] | None:
     """The layer's launches bound to its operands where the selector runs them, None where it hands the layer
     to its products apart: `tokens` in bfloat16 through three packed `banks` of the rows' own `form` (a gate,
     an up and a down, read at a stack's `layer` where given), the gated `activation` one Rime's element
-    programs state. Their derivatives are `meaning`'s, the same layer over the rows' values."""
+    programs state, its hidden rows taking their routing `weights` before they are coded where given. Their
+    derivatives are `meaning`'s, the same layer over the rows' values."""
     if (tokens.dtype != jnp.bfloat16
             or not all(isinstance(bank, STORED.get(form, ())) and bank.shape[-3] == sizes.shape[0]
                        and not (isinstance(bank, formats.NvFp4) and bank.columned) for bank in banks)):
         return None
     rows = tokens.shape[0] if table is None else table.shape[0]
-    program = mx_quantize.gated_program(activation, jnp.bfloat16, (rows, banks[0].shape[-1]))
-    if not isinstance(program, str):
+    try:
+        hidden = _hidden_program(activation, weights, (rows, banks[0].shape[-1]))
+    except hooks.Untranslatable:
         return None
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * banks[0].shape[1]
-    operands = (tokens, table, sizes, first, banks)
-    served = functools.partial(_served, layer=Layer(form, program))
+    operands = (tokens, table, weights, sizes, first, banks)
+    served = functools.partial(_served, layer=Layer(form, hidden))
     if selection.select(CODED, Case(composites.launch(served, *operands),
                                     launched_whole(operands))).kernel != 'rime':
         return None
