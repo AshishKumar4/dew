@@ -414,6 +414,7 @@ def test_loss_shape_reuses_across_remat_and_replays_trunk_across_head_tile():
     # 5. Multi-process collective `asked_closest` keeps ordered first-fit without waving fallback defaults.
     from types import SimpleNamespace
 
+    from dew.training.ladder import Jump
     from dew.training.planning import FitSearch, Rung
 
     r_base = Rung((), None, fused=False, xla_defaults=False, narrow=True)
@@ -434,6 +435,6 @@ def test_loss_shape_reuses_across_remat_and_replays_trunk_across_head_tile():
         )
         got = FitSearch.asked_closest(
             closest_fake,
-            SimpleNamespace(rung=r_base, closest=True, defaults=(d0, d1), first=0),
+            Jump(r_base, 0, 0, 0, closest=True, defaults=(d0, d1)),
             r_base, (1,), ["start"], lambda *_a: None, lambda *_a, **_kw: None)
         assert got == 1 and len(waves) == want_waves and d1 not in asked_places, (procs, waves, asked_places)

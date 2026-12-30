@@ -921,8 +921,9 @@ def _ordered_attempts[S](
     handed_to_worker = False
     try:
         if ordered_collective:
-            ticket, owns_ticket, active_admission = admission.acquire_batch_ticket(
-                collective_bytes, peers=collective_peers, tag=collective_tag, agree_all=collective_vote)
+            with interrupts_held():
+                ticket, owns_ticket, active_admission = admission.acquire_batch_ticket(
+                    collective_bytes, peers=collective_peers, tag=collective_tag, agree_all=collective_vote)
 
         def run_collective() -> list[Attempt]:
             settled: list[Attempt] = []
