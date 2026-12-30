@@ -149,10 +149,7 @@ class Programs:
         self.prng, self._made_under = self.rows.placement.prng, _cache.carried()
         self.mesh, self.groups = mesh, row_groups(mesh)
         self._admitted = None if mesh is None else NamedSharding(mesh, P(batch_axes(mesh) or None))
-        self._keyed_on, blank = keyed_on(self._admitted), key_data(self.prng)
-        self._unkeyed = jax.device_put(np.zeros(blank.shape, blank.dtype), self._keyed_on)
-        """The key data a row whose request came with a seed names (`row_keys`), one array for all of them:
-        a blank sent for each row was a transfer a lane of every admission."""
+        self._keyed_on = keyed_on(self._admitted)
         self.local = local_groups(self._admitted, slots, self.groups)
         """The groups of slots on this process's devices, which it seats and reads: every group on one
         process; on a mesh over several, each process its own."""
@@ -254,6 +251,14 @@ class Programs:
     def named(self, local: Mapping[str, np.ndarray]) -> dict[str, jax.Array]:
         """`local`'s arrays placed as an admission's are (`placed`), by their names."""
         return dict(zip(local, self.placed(list(local.values())), strict=True))
+
+    @functools.cached_property
+    def _unkeyed(self) -> jax.Array:
+        """The key data a row whose request came with a seed names (`row_keys`), one array for all of them: a
+        blank sent for each row was a transfer a lane of every admission. Placed as the first admission is
+        keyed, so programs over devices that compile alone, which hold no array, are made as any."""
+        blank = key_data(self.prng)
+        return jax.device_put(np.zeros(blank.shape, blank.dtype), self._keyed_on)
 
     def row_keys(self, keys: Mapping[int, jax.Array], seeds: np.ndarray, *rows: np.ndarray) -> jax.Array:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in

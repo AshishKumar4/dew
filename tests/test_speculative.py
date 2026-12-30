@@ -18,8 +18,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn, struct
+from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from jax.experimental import checkify
+from jax.sharding import PartitionSpec
+from kernel_compile import Expected, lowered_for
 from model_support import attending, decoder, initialized, moved
 from reference_error import as_given, assert_as_exact, assert_rows_near, widened
 from speculative_support import checked, drawn, longrope_drafter, opened
@@ -31,8 +34,9 @@ from dew.nn.kernels import generation
 from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, decoding, generate
 from dew.sampling.decoding import NoRepeatNGram, StepState, TopK, TopP
-from dew.sampling.strategies import Head, block_step, less
+from dew.sampling.strategies import DecodeOps, DecoderState, Head, block_step, less
 from dew.sampling.text import decode_ops, prefill_state
+from dew.telemetry.instrumentation import hlo_instructions
 
 GREEDY = Sampling(temperature=0.0)
 
@@ -630,6 +634,47 @@ def test_a_row_past_its_own_draft_draws_as_an_active_row_beside_one_that_drafts_
     assert kept[0].sum() == 2 and kept[1].sum() >= 2
     for row, own in enumerate(kept):
         np.testing.assert_array_equal(tokens[row][own], walk[row, :own.sum()])
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("shards", [1, 2])
+def test_a_greedy_block_judges_its_verified_logits_where_they_lie(shards):
+    """At zero temperature a block of a served batch, 256 rows of 8 candidates over 151,936 tokens, judges
+    the target's bf16 logits in the walks of its reductions: compiled for an sm103 it holds no fp32 copy of
+    them, and where two devices split the vocabulary none of a row's scores cross between them, only what
+    each device's share comes to."""
+    rows, block, vocab = 256, 8, 151936
+    chain, finishing, plan = Sampling(temperature=0.0, strategy=Speculative(block=block)).components()
+
+    def judged(opening, verified, drafted):
+        def draft(state, token, choose):
+            for at in range(block - 1):
+                choose(at, drafted[:, at])
+
+        ops = DecodeOps(advance=None, reindex=None, draft=draft,
+                        verify=lambda state, *fed, **how: (state, verified, None),
+                        commit=lambda before, after, kept: after)
+        count = jnp.zeros(rows, jnp.int32)
+        step = StepState(jnp.zeros((rows, 64), jnp.int32), jnp.zeros((rows, 64), bool), count,
+                         jnp.ones(rows, bool), jax.random.split(jax.random.key(0), rows),
+                         prompt_width=32, budget=count + 32)
+        made = block_step(DecoderState(cache={}, logits=opening), step, jnp.zeros(rows, bool), plan, ops,
+                          decoding.chain(chain), decoding.finish(finishing), 32)
+        return made.tokens, made.kept, made.raw, made.state.pending
+
+    split = "tensor" if shards > 1 else None
+    program = lowered_for(
+        checkify.checkify(judged, errors=checkify.user_checks),
+        tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in (
+            (rows, vocab), (rows, block, vocab), (rows, block - 1, vocab))), "sm103",
+        Expected(axes=(("tensor", shards),), specs=(
+            PartitionSpec(None, split), *[PartitionSpec(None, None, split)] * 2),
+            launches=frozenset())).compile()
+    assert program.memory_analysis().temp_size_in_bytes < 4 * rows * block * vocab // shards
+    crossed = [(op.op, op.shapes) for op in hlo_instructions(program).values()
+               if op.op.startswith(("all-", "collective-", "reduce-scatter"))]
+    assert bool(crossed) == (shards > 1)
+    assert not [each for each in crossed if any(vocab // shards in shape for shape in each[1])], crossed
 
 
 @pytest.mark.parametrize("top", [None, 5])
