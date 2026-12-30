@@ -15,13 +15,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284]
 - The kernel challenge's lessons in the templates. [5271]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 21224, 21235, 21306]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20729, 20731, 20748, 20749, 20769, 20922, 21100, 21151, 21251, 21302, 21303, 21324]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20390, 20400, 20729, 20731, 20748, 20749, 20769, 20922, 21100, 21151, 21302, 21303, 21324]
 - P0 findings. [16706, 20045, 20046, 20063, 20885]
 - The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20728, 20732, 20753]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829, 21249]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
+- One attention algebra: state, visibility, hooks. [1293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 20983]
@@ -73,7 +74,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- One attention algebra: state, visibility, hooks. [1293, 21255, 21259]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
