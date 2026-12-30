@@ -315,7 +315,7 @@ def mode_pending_local(args) -> dict:
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from orbax.checkpoint._src.futures import future
 
-    from dew.checkpoints import Checkpoints, submesh
+    from dew.checkpoints import Checkpoints, _local, submesh
     from dew.checkpoints.submesh import omitted_replicas
 
     own = [sorted((device for device in jax.devices() if device.process_index == rank), key=lambda d: d.id)
@@ -336,18 +336,24 @@ def mode_pending_local(args) -> dict:
         # The arrays of the save's placement on this process's devices, whoever holds them.
         return sum(1 for array in jax.live_arrays() if array.sharding == placed)
 
-    # Every directory signal a save contracts: each process a pool of one, such a signal would share Orbax's
-    # unprefixed key with the other's (`awaitable_signals_contract_1/step_directory_creation`), one's cleanup
-    # deleting it under the other's wait (train 1666: a 5-minute DEADLINE_EXCEEDED). The local tier contracts
-    # none, its directories made before a save returns.
+    # The namespace of every directory signal a save contracts: each process a pool of one, one shared by
+    # both would key each one's signal alike (`<namespace>_1/step_directory_creation`), one's cleanup
+    # deleting it under the other's wait (a 5-minute DEADLINE_EXCEEDED). The local tier keys its
+    # own by its rank's and its directory's prefix (`_local.prefix`).
+    added, namespaces = future.AwaitableSignalsContract.add_to_awaitable_signals_contract, []
+
+    def contract(signals) -> None:
+        namespaces.append(future.current_signals_namespace())
+        added(signals)
+
     contracting = mock.patch.object(future.AwaitableSignalsContract, "add_to_awaitable_signals_contract",
-                                    wraps=future.AwaitableSignalsContract.add_to_awaitable_signals_contract)
+                                    side_effect=contract)
     # The local tier's own manager (`Checkpoints._open_local`), each process's directory its own.
     kept = Checkpoints(f"{args.local_dir}/run", local_directory=args.local_dir, local_every=1)
     manager = kept._open_local()
     submesh._stored = held
     try:
-        contracted = contracting.start()
+        contracting.start()
         # A key's words placed as the array, each process its own shards, typed by its implementation.
         source = jax.random.split(jax.random.key(7), 8)
         words = np.asarray(jax.random.key_data(source))
@@ -371,7 +377,7 @@ def mode_pending_local(args) -> dict:
         "x": ocp.ArrayRestoreArgs(sharding=placed, global_shape=values.shape, dtype=np.float32),
         "key": ocp.ArrayRestoreArgs(sharding=placed, global_shape=words.shape, dtype=words.dtype)}))
     return {"indexed": indexed, "pending": pending, "before": before, "remaining": remaining,
-            "contracted": [str(call.args) for call in contracted.call_args_list],
+            "contracted": namespaces, "prefix": _local.prefix(kept),
             "held": all(np.array_equal(np.asarray(shard.data), values[shard.index])
                         for shard in restored["x"].addressable_shards),
             "key_held": all(np.array_equal(np.asarray(shard.data), words[shard.index])

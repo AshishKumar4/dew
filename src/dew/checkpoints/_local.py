@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import os
 import threading
@@ -338,15 +339,22 @@ def steps(checkpoints: Checkpoints, directory: str, *, writes: bool) -> ocp.Chec
     # Host arrays are written by rank zero alone, so the position table is replicated on device.
     me = jax.process_index()
     multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
-                                             barrier_sync_key_prefix=f'local{me}')
-    # Each rank's barriers and its directories' signals are keyed by its own prefix (Orbax's signals
-    # namespace is the manager's prefix), so another rank's save releases none of its writers.
+                                             barrier_sync_key_prefix=prefix(checkpoints))
     options = ocp.CheckpointManagerOptions(
         create=False, cleanup_tmp_directories=writes, enable_async_checkpointing=writes,
         multiprocessing_options=multiprocessing, temporary_path_class=Published)
     return ocp.CheckpointManager(directory, options=options, item_handlers=_handler(
         checkpoints.codec, use_ocdbt=True, use_zarr3=True, multiprocessing_options=multiprocessing,
         type_handler_registry=_local_types(checkpoints.codec)))
+
+
+def prefix(checkpoints: Checkpoints) -> str:
+    """The key this process's local managers' barriers and directory signals go by (Orbax's signals namespace
+    is a manager's barrier prefix, `CheckpointManager._signals_namespace`): its rank's and its local
+    directory's, so no save of another rank, nor of another pool the coordination service serves, releases
+    its writers (two pools of one process each once shared a key, one's cleanup deleting it under the other's
+    wait)."""
+    return f"local{jax.process_index()}-{hashlib.sha256(checkpoints.local_path.encode()).hexdigest()[:16]}"
 
 
 def root(checkpoints: Checkpoints, step: int) -> str:
