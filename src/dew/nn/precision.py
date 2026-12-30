@@ -2168,7 +2168,7 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
-def unrounded_head(dtype: Dtype | None, precision: PrecisionLike) -> jnp.dtype:
+def unrounded_head(dtype: Dtype | None, precision: jax.lax.PrecisionLike) -> jnp.dtype:
     """The dtype a head computes in over states its source rounds to FP8: at least fp32, since they are no
     bf16 numbers, and so neither they nor their logits round to it, in the head's own call (`_HeadDotGeneral`)
     as in the output table every other reader of the logits contracts. The bf16 algorithm, stated for the

@@ -39,6 +39,7 @@ from dew.nn.kernels import bits, formats, mx_quantize
 from dew.nn.kernels.generation import run_precision
 from dew.nn.moe import ExpertMLP, ExpertProjection, expert_dispatch, expert_projection, inference_exchanges
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
+from dew.nn.protocols import OutputTable
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
 from dew.training import MeshSpec
 
@@ -183,10 +184,10 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     record = InputQuantization(sites=tuple((f'{owner}_{layer}', 'fp8_rows') for owner in ('dew', 'flax')
                                            for layer in ('grouped', 'plain')), rows=form)
 
-    def dew(x, plain, grouped, model=record.apply(_Linears())):
+    def dew(x, plain, grouped, owned=None):
         kernels = {f'{owner}_{layer}': {'kernel': kernel} for owner in ('dew', 'flax')
                    for layer, kernel in (('plain', plain), ('grouped', grouped))}
-        return model.apply({'params': kernels, QUANTIZATION: record.declared()}, x)
+        return record.apply(_Linears(owned)).apply({'params': kernels, QUANTIZATION: record.declared()}, x)
 
     def stated(x, plain, grouped):
         return 2 * (_fp8_product(x, plain, form).astype(x.dtype),
@@ -203,7 +204,7 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     for owned in (('dot_general_cls', lambda: jax.lax.dot_general),
                   ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
         with pytest.raises(ValueError):
-            dew(*draw(0)[:3], model=record.apply(_Linears(owned)))
+            dew(*draw(0)[:3], owned=owned)
     # Multiplied in bf16 by the layer's dtype, and by the algorithm a layer or its run names.
     for dtype, asked, run in ((jnp.bfloat16, None, None), *((jnp.float32, *each) for each in BF16_ALGORITHM)):
         x = jnp.zeros((1, 256), dtype).at[0, :2].set(jnp.asarray([1, 220 / 2048], dtype))
@@ -226,8 +227,9 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
     variables = initialized(model, jax.random.key(0))
     marked, held = record.apply(model), {**variables, QUANTIZATION: record.declared()}
     hidden = jnp.asarray(np.random.default_rng(0xEAD).standard_normal((3, 5, 256)), jnp.bfloat16)
-    called = marked.apply(held, hidden, method='logits_from_hidden')
+    called = jnp.asarray(marked.apply(held, hidden, method='logits_from_hidden'))
     table = marked.apply(held, method='output_table')
+    assert isinstance(table, OutputTable)
     assert called.dtype == jnp.float32 and np.any(called != called.astype(jnp.bfloat16).astype(jnp.float32))
     stated = _fp8_product(hidden, variables['params']['lm_head']['kernel'], form)
     for scored in (called, table.logits(hidden)):
@@ -236,9 +238,9 @@ def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
     for asked, run in BF16_ALGORITHM:
         named = record.apply(model.clone(precision=asked))
         for operands, method in (((hidden,), 'logits_from_hidden'), ((), 'output_table')):
-            with contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)):
-                with pytest.raises(ValueError):
-                    named.apply(held, *operands, method=method)
+            with (contextlib.nullcontext() if run is None else run_precision(Numerics(matmul=run)),
+                  pytest.raises(ValueError)):
+                named.apply(held, *operands, method=method)
 
 
 def _coded_values(rows, form: str):
@@ -348,8 +350,8 @@ def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
                'up_proj': bank.at[0, 0, :2].set(jnp.asarray([1, 256], jnp.bfloat16))}
     x = jnp.zeros((2, 32), jnp.bfloat16).at[:, 0].set(1)
     weights = jnp.full((2, 1), 0.004633) / jax.nn.silu(1.0)
-    out = layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}}, x, weights,
-                      jnp.zeros((2, 1), jnp.int32))
+    out = jnp.asarray(layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}},
+                                  x, weights, jnp.zeros((2, 1), jnp.int32)))
     np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32))[:, 0], 1.125 * 2.0**-8)
 
 
@@ -372,9 +374,9 @@ def test_rows_exchanged_as_mxfp8_codes_reach_mxfp8_experts_with_their_routing_we
             output_dtype=jnp.bfloat16, input_weights=weights, gathered_project=project, combined=True,
             wire=wire, wire_dtype=jnp.bfloat16)[0])(x, weights, kernels)
 
-    with jax.set_mesh(MeshSpec(expert=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
-        with inference_exchanges():
-            carried, whole = exchanged('mxfp8'), exchanged(None)
+    with (jax.set_mesh(MeshSpec(expert=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES),
+          inference_exchanges()):
+        carried, whole = exchanged('mxfp8'), exchanged(None)
     np.testing.assert_array_equal(*(np.asarray(out.astype(jnp.float32)) for out in (carried, whole)))
 
 
