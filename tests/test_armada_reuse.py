@@ -293,11 +293,11 @@ def test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_m
         log.write_text("")
         entries = planned()
         done = Counter(log.read_text().splitlines())
-        parsed_shared.append(done[f"parsed {shared}"])
+        of_shared.append((done[f"read {shared}"], done[f"parsed {shared}"]))
         return entries, Counter({line: count for line, count in done.items()
                                  if re.fullmatch(r"\w+ (tests/test_\w|src/m\d+)\.py", line)})
 
-    parsed_shared: list[int] = []
+    of_shared: list[tuple[int, int]] = []
     head, tip = "a" * 40, "b" * 40
     names = [*(f"tests/test_{name}.py" for name in "abc"), *(f"src/m{at}.py" for at in range(16))]
     assert plan(head, head) == ([f"tests/test_{name}.py" for name in "abc"],
@@ -308,7 +308,7 @@ def test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_m
     reused = ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
     assert plan(tip, head) == (reused, {**reads, "parsed tests/test_c.py": 1})
     assert plan(tip, head) == (reused, reads)
-    assert parsed_shared == [1, 0, 0]
+    assert of_shared == [(1, 1), (1, 0), (1, 0)]
 
 
 @pytest.mark.parametrize(("store", "width"), [("file:///nowhere", 16), ("http://127.0.0.1:9", 4)],

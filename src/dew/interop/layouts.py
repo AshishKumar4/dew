@@ -1002,12 +1002,16 @@ def unwritten_products(variables: Mapping[str, object],
     from dew.nn.kernels.formats import TernaryWeights
     from dew.quantization import INPUT_SCALES
 
+    # The scales a target of `codec` stores; one that states none may state its input rows rounded, which its
+    # release's config then says (`quantized_loads.released_inputs`).
+    unstored = () if codec is not None and codec.input_scale_dtype is not None else tuple(
+        leaf for kind, leaf in INPUT_SCALES.items() if codec is None or kind != "fp8_rows")
     packed = variables.get(QUANTIZATION)
     if isinstance(packed, Mapping):
         for path, value in flatten_dict(dict(packed)).items():
             if isinstance(value, TernaryWeights):
                 return Unwritable(f"{'/'.join(path)} uses a ternary product with per-token int8 inputs")
-            if path[-1] in INPUT_SCALES.values() and (codec is None or codec.input_scale_dtype is None):
+            if path[-1] in unstored:
                 return Unwritable(f"the target format has no input quantizer for {'/'.join(path[:-1])}")
     return None
 

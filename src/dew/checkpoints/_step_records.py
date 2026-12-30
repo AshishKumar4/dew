@@ -125,19 +125,35 @@ class Selected:
 
 
 @contextlib.contextmanager
-def selecting(checkpoints: Checkpoints | None, prepared: Selected | None = None
-              ) -> Iterator[contextlib.ExitStack]:
-    """One lifetime from choosing a step through placing its arrays. Nested readers borrow that scope."""
-    if checkpoints is not None and checkpoints._reading_resume is not None:
-        yield checkpoints._reading_resume[1]
+def chose(checkpoints: Checkpoints, prepared: Selected | None = None
+          ) -> Iterator[tuple[contextlib.ExitStack, Selected]]:
+    """One lifetime from choosing a step (`Selected.of`, checking again the generation a build `prepared`)
+    through placing its arrays, and the choice: its local saves stand as they were chosen
+    (`Checkpoints.standing`) until the scope closes, as a fit closes it once placed (`Trainer._started_fit`).
+    Nested readers borrow that scope and its choice."""
+    if (reading := checkpoints._reading_resume) is not None:
+        yield reading[1], reading[0]
         return
     with contextlib.ExitStack() as scope:
-        if checkpoints is not None:
-            checkpoints._reading_resume = (prepared or Selected.of(checkpoints), scope)
+        scope.enter_context(checkpoints.standing())
+        selected = Selected.of(checkpoints, prepared)
+        checkpoints._reading_resume = (selected, scope)
 
-            @scope.callback
-            def released() -> None:
-                checkpoints._reading_resume = None
+        @scope.callback
+        def released() -> None:
+            checkpoints._reading_resume = None
+
+        yield scope, selected
+
+
+@contextlib.contextmanager
+def selecting(checkpoints: Checkpoints | None) -> Iterator[contextlib.ExitStack]:
+    """`chose`'s scope, where a run reads `checkpoints`; a scope of its own where it reads none."""
+    if checkpoints is None:
+        with contextlib.ExitStack() as scope:
+            yield scope
+        return
+    with chose(checkpoints) as (scope, _):
         yield scope
 
 

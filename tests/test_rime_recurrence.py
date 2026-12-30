@@ -371,74 +371,135 @@ def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, st
 
 
 _RATED = {"decay": "scalar", "rated": True, "delta": False, "skip": True}
-WRITTEN = {
+CHUNK_FORMS = {
     "a rated scan": _RATED,
     "a rated scan at a unit scale": {**_RATED, "scale": 1.0},
     "a rated scan of normed keys": {**_RATED, "l2norm": True},
     "a linear write gate": {"decay": "scalar", "delta": False, "write_gate": True},
+    "a decay alone": {"decay": "scalar", "delta": False},
 }
-"""The linear rule written at a gate under a decay a head, by the selector each form reaches (ledger 21335):
-Mamba-2's rated scan as its layer hands it over (`recurrence_chunk.SCAN`), the same scan stating its unit
-scale or norming its keys (the delta rule's selector, `recurrence_chunk.GATED_DELTA`, rows 21359 and 21360),
-and a write gate of its own (a gated linear attention's, Mamba-3's)."""
+"""The linear rule under a decay a head, by the selector each form reaches (ledger 21335): Mamba-2's rated
+scan as its layer hands it over (`recurrence_chunk.SCAN`), the same scan stating its unit scale or norming
+its keys (the delta rule's selector, `recurrence_chunk.GATED_DELTA`, rows 21359 and 21360), a write gate of
+its own (a gated linear attention's, Mamba-3's), and a decay with no write gate (row 21379)."""
 
 
-def _written(form: str):
-    """`WRITTEN[form]`'s call over one set of operands (a decay `A dt`, the rated forms' rate `A` and step
-    `dt`, the write gate's log decay their product and its gate the step), its output summed to a loss."""
+def _chunked(form: str):
+    """`CHUNK_FORMS[form]`'s call over one set of operands (a decay `A dt`, the rated forms' rate `A` and step
+    `dt`, the others' log decay their product, a write gate's the step), its output summed to a loss."""
     from dew.nn.kernels.recurrence import Hooks
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 
-    hooks = Hooks(**WRITTEN[form])
+    hooks = Hooks(**CHUNK_FORMS[form])
 
     def run(x, dt, rate, b, c, skip):
         given = (Chunk(c, b, x, beta=dt, rate=rate, skip=skip) if hooks.rated
-                 else Chunk(c, b, x, log_decay=rate * dt, beta=dt))
+                 else Chunk(c, b, x, log_decay=rate * dt, beta=dt if hooks.write_gate else None))
         return chunk(hooks, given, chunk_size=64)[0].astype(jnp.float32).sum()
     return run
 
 
+def _log_linear(query, key, value, g, level_scales):
+    """Log-linear attention's bf16 call over two packed documents of 128 tokens
+    (`log_linear.log_linear_attention`): its level above a chunk the linear rule under its decay a head
+    (row 21379), its output summed to a loss."""
+    from dew.nn.kernels.log_linear import log_linear_attention
+
+    starts = jnp.zeros(query.shape[:2], bool).at[:, jnp.array([0, 77])].set(True)
+    return log_linear_attention(query, key, value, g, level_scales, starts=starts).astype(jnp.float32).sum()
+
+
 _shaped = jax.ShapeDtypeStruct
-WRITTEN_SHAPES = (_shaped((1, 256, 4, 64), jnp.bfloat16), _shaped((1, 256, 4), jnp.float32),
-                  _shaped((4,), jnp.float32), _shaped((1, 256, 1, 64), jnp.bfloat16),
-                  _shaped((1, 256, 1, 64), jnp.bfloat16), _shaped((4,), jnp.float32))
-"""`_written`'s operands: four heads of 64 reading one group's state of 64 over 256 tokens, bf16 `x`, `B` and
+SCAN_SHAPES = (_shaped((1, 256, 4, 64), jnp.bfloat16), _shaped((1, 256, 4), jnp.float32),
+               _shaped((4,), jnp.float32), _shaped((1, 256, 1, 64), jnp.bfloat16),
+               _shaped((1, 256, 1, 64), jnp.bfloat16), _shaped((4,), jnp.float32))
+"""`_chunked`'s operands: four heads of 64 reading one group's state of 64 over 256 tokens, bf16 `x`, `B` and
 `C`, fp32 steps, rates and skip."""
+
+HEAD_DECAYS = {**{form: (_chunked(form), SCAN_SHAPES, (0, 3, 4)) for form in CHUNK_FORMS},
+               "log-linear attention's levels": (_log_linear, (
+                   _shaped((1, 128, 1, 64), jnp.bfloat16), _shaped((1, 128, 1, 64), jnp.bfloat16),
+                   _shaped((1, 128, 2, 64), jnp.bfloat16), _shaped((1, 128, 2), jnp.float32),
+                   _shaped((1, 128, 2, 8), jnp.float32)), (0, 1, 2))}
+"""Each linear rule under a decay a head the layer learns: its loss, its operands' shapes and the operands
+whose gradients leave the decay alone (the values, keys and queries)."""
 
 FORWARD_LAUNCHES = {"recurrence_chunk_h", "recurrence_chunk_o"}
 BACKWARD_LAUNCHES = {"recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"}
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("form", WRITTEN)
-def test_a_written_linear_rule_trains_off_rime_and_a_run_naming_rime_is_refused_its_gradient(form):
-    """A linear rule written at a gate under a decay a head (`WRITTEN`) lowered for an H100 (ledger 21335,
-    rows 21359 to 21361): chosen by its selector, its forward on Rime's launches and its differentiated
-    program on none of them (the portable math's); a run naming Rime for it (`ssd` and `gated_delta_rule`)
-    keeps the forward there and is refused its gradient, a capability (`recurrence_chunk._trains_written`),
-    never handed Rime's known-wrong one; under the run's accurate forms, which Rime's launches hand on, it
-    trains on none of them however it is named."""
+def _rime_launches(fn, shapes) -> set[str]:
+    """The Rime launches `fn` makes over `shapes` lowered for an H100."""
     from kernel_compile import lowered_for
 
+    return {call.name for call in kernel_calls(lowered_for(fn, shapes, "sm90")) if call.kind == "rime"}
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("form", HEAD_DECAYS)
+def test_a_head_decays_gradient_trains_off_rime_and_a_run_naming_rime_is_refused_it(form):
+    """A linear rule under a decay a head (`HEAD_DECAYS`) lowered for an H100 (ledger 21335, rows 21359 to
+    21361 and 21379): chosen by its selector, its forward on Rime's launches, a gradient of its decay on
+    none of them (the portable math's) and one leaving the decay alone on Rime's backward launches; a run
+    naming Rime for it (`ssd` and `gated_delta_rule`) keeps both there and is refused the decay's gradient, a
+    capability (`recurrence_chunk._trains_decay`), never handed Rime's known-wrong one; under the run's
+    accurate forms, which Rime's launches hand on, it trains on none of them however it is named."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.numerics import Numerics
 
-    loss = _written(form)
+    loss, shapes, still = HEAD_DECAYS[form]
+    trained = jax.grad(loss, argnums=tuple(range(len(shapes))))
+    held = jax.grad(loss, argnums=still)
 
     def launches(fn) -> set[str]:
-        lowered = lowered_for(fn, WRITTEN_SHAPES, "sm90")
-        return {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+        return _rime_launches(fn, shapes)
 
-    trained = jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5))
-    assert launches(loss) >= FORWARD_LAUNCHES and not launches(loss) & BACKWARD_LAUNCHES
+    forward = launches(loss)
+    assert forward >= FORWARD_LAUNCHES and not forward & BACKWARD_LAUNCHES, forward
     assert not launches(trained)
+    assert launches(held) >= BACKWARD_LAUNCHES
     with generation.chosen(ssd="rime", gated_delta_rule="rime"):
         assert launches(loss) >= FORWARD_LAUNCHES
+        assert launches(held) >= BACKWARD_LAUNCHES
         with pytest.raises(KernelRefused) as refused:
             launches(trained)
         with generation.run_precision(Numerics(forms="accurate")):
             assert not launches(trained)
+    assert refused.value.first.code == "gradient", refused.value
+
+
+@COMPILES_ON_CPU
+def test_a_run_naming_rime_takes_a_rated_scans_forward_mode_and_is_refused_its_reverse():
+    """Mamba-2's bf16 scan (`mamba2.chunk_ssd`) for an H100 under a run naming Rime's linear rule
+    (`ssd="rime"`), every operand moving (row 21380): forward mode (`jax.jvp`, `jax.linearize`) its primal
+    on Rime's forward launches and its tangent the portable math's, no backward launch of Rime's among them;
+    reverse mode, which takes the decay's gradient Rime's launches give wrong
+    (`recurrence_chunk._trains_decay`, ledger 21335), refused where its pullback runs."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.mixers.mamba2 import chunk_ssd
+
+    def scan(*operands):
+        return chunk_ssd(*operands, chunk_size=64)[0].astype(jnp.float32)
+
+    def pushed(*operands):
+        return jax.jvp(scan, operands, operands)
+
+    def linearized(*operands):
+        out, tangent = jax.linearize(scan, *operands)
+        return out, tangent(*operands)
+
+    def pulled(*operands):
+        out, pull = jax.vjp(scan, *operands)
+        return pull(out)
+
+    with generation.chosen(ssd="rime"):
+        for mode in (pushed, linearized):
+            launched = _rime_launches(mode, SCAN_SHAPES)
+            assert launched >= FORWARD_LAUNCHES and not launched & BACKWARD_LAUNCHES, (mode, launched)
+        with pytest.raises(KernelRefused) as refused:
+            _rime_launches(pulled, SCAN_SHAPES)
     assert refused.value.first.code == "gradient", refused.value
 
 

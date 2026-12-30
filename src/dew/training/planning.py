@@ -101,16 +101,19 @@ from dew.training.memory import (
     unlimited,
 )
 from dew.training.policy import Remat
+from dew.training.profiling import pgle_runs
 from dew.training.repricing import (
+    Contests,
+    Deferral,
     Floor,
     Priced,
     Updated,
     attempted,
     coarsened,
     defaulted,
-    faster,
     floor,
     lightened,
+    outpaced,
     staged,
 )
 from dew.training.rollout import rows_split
@@ -383,6 +386,8 @@ class Planned:
     """The plan at another place a reprice on attached GPUs fit at and its screen kept
     (`FitSearch.challenger`), held beside this one till the two's updates tell them apart
     (`dew.training.contest`, row 21134)."""
+    deferral: Deferral | None = None
+    """The place its search held uncompiled beside it on attached GPUs (`repricing.Deferral`)."""
 
     @property
     def judged(self) -> jax.stages.Compiled:
@@ -604,6 +609,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the run's state window is laid out again for a step of another split at an update's end (none
     of DiLoCo's groups, whose split their first step binds): a challenger of another split hands the state on
     alike only where it is (`repricing.alike`)."""
+    contests: Contests = dataclasses.field(default_factory=Contests)
+    """Which contests of its plans the fit admits (`dew.training.contest.admitted`), none outside a fit."""
     probes: list[Probe] = dataclasses.field(default_factory=list)
     refusals: list[Exception] = dataclasses.field(default_factory=list)
     lowered: dict[tuple[int, str], Candidate] = dataclasses.field(default_factory=dict)
@@ -643,6 +650,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The first place a reprice on attached GPUs fit at whose screen kept it and that hands the state on as
     the fit does (`repricing.attempted`): its plan, which only its updates against the fit's tell apart
     (`dew.training.contest`, row 21134)."""
+    deferral: Deferral | None = None
+    """The place a search on attached GPUs held uncompiled beside the plan it took (`repricing.outpaced`,
+    `repricing.attempted`): compiled where the run's updates read slower than its floor."""
     sampled: Companion | None = None
     commit: Companion | None = None
     prepare: Companion | None = None
@@ -1000,7 +1010,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if candidate is not first:
                 forget_unplanned([first.lowered])
                 early.clear()
-        if any(d.platform == "gpu" and not deviceless(d) for d in local_devices(self.mesh)):
+        if any(is_gpu(d.platform) and not deviceless(d) for d in local_devices(self.mesh)):
             self.beside.quiesce()
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable
@@ -1349,7 +1359,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.asked, named = [start], [self.rung()]
             split, resumed, priced = self.start_walked(candidates, first, named)
         if split is not None:
-            split = split if priced else self.repriced(candidates, start, split, named)
+            # A checkpoint's plan that fits is replayed, as its run stepped it (`resumed`), none repriced.
+            replayed = priced or self.resumed is not None
+            split = split if replayed else self.repriced(candidates, start, split, named)
             return self.gathered_beside(self.rung_now(), split)
         try:
             if self.ruled_out(1):
@@ -1473,7 +1485,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit) is below the fit's update at fewest (`Priced`, `cheaper`), every process alike, the first that
         fits taken only where its own update at most is below the fit's at fewest (`repricing.faster`). A
         GPU's step alone, its compiled programs priced as their modules state their work, its weight gathers
-        read and each on the links it crosses (`repricing.priced_gathers`); after fits."""
+        read and each on the links it crosses (`repricing.priced_exchanges`); after fits."""
 
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
         coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
@@ -1589,7 +1601,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         the fit `priced` reads at fewest (`Priced`): its floor (`Priced.floor`, no place of the step updates
         in less; once a call where its split folds its gathers) below it, every process alike; a place of a
         step no floor is read of may (row 21183: screened by its uncompiled roofline, an estimate, a faster
-        place was never compiled)."""
+        place was never compiled). On attached GPUs every place may: the fit's figure is an estimate, no
+        bound of its update, and only its timed updates rule a place out (row 21331,
+        `dew.training.contest`)."""
+        if self.timed:
+            return True
         bound = None if priced.floor is None else priced.floor.seconds(split, folded=split in self.folded)
         if not all(self.gather(bound is None or bound < priced.fewest)):
             return False
@@ -1597,36 +1613,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   "less than %s s", priced.split, priced.fewest, self.rung(), split,
                   "unread" if bound is None else f"{bound:.3g}")
         return True
-
-    def outpaced(self, coarse: int, split: int, named: list[str]) -> int | None:
-        """`coarse`, the split the start missed at, where the step fits there at the heavier remat its miss
-        reads as fitting (`repricing.coarsened`'s first alone) and its update at most is estimated below the
-        floor of the start's own over `split` microbatches, the walk's next (`repricing.Floor`, read off that
-        compile: no place of the step updates in less): priced before the finer compiles, as `repriced` would
-        once it fit, one compile fewer (row 20727: 98 s of a two-GPU start's 540), a compile-only search's
-        estimate against a bound (row 21183: against the finer's uncompiled roofline, an estimate). None off
-        a GPU, on attached GPUs, which time the two on the run's updates (`repriced`,
-        `dew.training.contest`, row 21134), where the remat misses, or where the walk goes on to the finer."""
-        device, start = self.mesh.devices.flat[0], self.rung_now()
-        if not is_gpu(device.platform) or self.timed:
-            return None
-        asking = next(coarsened(self, coarse, self.recomputing(start, start.narrow, start.ns_group),
-                                first=True), None)
-        if asking is None:
-            return None
-        place, at = asking
-        self.at(place)
-        if place not in self.asked:
-            self.asked.append(place)
-            named.append(self.rung())
-        if self.fits_here(at):
-            target = device_target(device)
-            bound = self.floored(target)
-            fewest = None if bound is None else bound.seconds(split, folded=False)
-            if fewest is not None and faster(self, at, Priced(target, split, fewest, bound)):
-                return at
-        self.at(start)
-        return None
 
     def jumps(self, start: Rung, narrow: bool, group: int | None,
               candidates: Sequence[int], named: list[str], ask: Ask,
@@ -1902,7 +1888,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 self.fold_gathered(candidates[index], candidates[following])
             # A split the walk asks folded first is asked so, its fit `repriced`'s to price.
             if following is not None and candidates[following] not in self.folded and (
-                    found := self.outpaced(candidates[index], candidates[following], named)) is not None:
+                    found := outpaced(self, candidates[index], candidates[following], named)) is not None:
                 return None
             return following
 
@@ -2485,8 +2471,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     @property
     def timed(self) -> bool:
-        """Whether its devices run steps to time (`dew.training.contest`), none a compile-only GPU's."""
-        return not deviceless(self.mesh.devices.flat[0])
+        """Whether its devices run steps to time against each other (`dew.training.contest`): none a
+        compile-only GPU's, nor any under JAX's AutoPGLE, which guides the one plan a search admits
+        (`Planned.guided`), no challenger beside it (row 21307: it guided the plan, and a contest could take
+        the challenger it never guided for the rest of the run), nor any the fit holds no contest of
+        (`contests`), which a search prices by its estimates as a compile-only one does."""
+        return self.contests.challenged and not deviceless(self.mesh.devices.flat[0]) and not pgle_runs()
 
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""
@@ -2494,4 +2484,4 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fitted, (candidate, executable, options), sampled, commit, prepare = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
         return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
-                       commit=commit, prepare=prepare, challenger=self.challenger)
+                       commit=commit, prepare=prepare, challenger=self.challenger, deferral=self.deferral)

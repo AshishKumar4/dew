@@ -35,6 +35,7 @@ from ..attention_residuals import (
     sources,
     zero_read_eps,
 )
+from ..coded_rows import row_format
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites, served_messages
 from ..engram import Engram
@@ -330,6 +331,9 @@ class Mixture:
     `Router.weight_sum_min`). `router_softcap` caps the gate logits (Laguna's,
     `Router.logit_softcap`), and `excluded_group_score` is what an expert outside
     a token's best groups is chosen by (`Router.excluded_group_score`).
+    `expert_inputs` is the format the experts round their input rows to before each product
+    (`coded_rows.row_format`: 'nvfp4', 'fp8_128'), as a release quantized in its inputs declares and its load
+    sets, one for every sparse layer or one a decoder layer by index; None leaves the rows as they are.
     """
 
     experts: int
@@ -361,10 +365,16 @@ class Mixture:
     latent_features: int | None = None
     latent_norm: bool = False
     media_bias: bool = False
+    expert_inputs: str | tuple[str | None, ...] | None = None
 
     def __post_init__(self):
         if self.layers is not None:
             object.__setattr__(self, "layers", tuple(self.layers))
+        if self.expert_inputs is not None and not isinstance(self.expert_inputs, str):
+            object.__setattr__(self, "expert_inputs", tuple(self.expert_inputs))
+        for each in self.expert_inputs if isinstance(self.expert_inputs, tuple) else (self.expert_inputs,):
+            if each is not None:
+                row_format(each)
         if self.hash_layers is not None:
             object.__setattr__(self, "hash_layers", tuple(int(index) for index in self.hash_layers))
             if self.groups != 1 or self.parallel or self.routing_block is not None:
@@ -419,6 +429,10 @@ class Mixture:
         """Whether its routed feed-forward runs beside a layer's dense one, on the same residual,
         rather than in its place: Gemma 4's parallel branch (`build`)."""
         return self.parallel
+
+    def inputs_at(self, index: int) -> str | None:
+        """The format the decoder layer at `index` rounds its experts' inputs to (`expert_inputs`)."""
+        return self.expert_inputs[index] if isinstance(self.expert_inputs, tuple) else self.expert_inputs
 
     def fork_refusal(self) -> str | None:
         """Why the layers this mixture builds would not compute a document over its ancestors
@@ -485,7 +499,7 @@ class Mixture:
                                          'parallel', 'shared_features', 'hash_layers',
                                          'latent_features', 'latent_norm', 'media_bias',
                                          'weight_sum_epsilon', 'weight_sum_min', 'router_softcap',
-                                         'excluded_group_score')
+                                         'excluded_group_score', 'expert_inputs')
                        if getattr(self, name) != getattr(plain, name)]
             ignored += ['swiglu_limit'] if swiglu_limit is not None else []
             if ignored:
@@ -496,10 +510,12 @@ class Mixture:
                 num_local_experts=self.experts, num_experts_per_tok=self.top_k,
                 implementation=self.implementation, dispatch=self.dispatch,
                 capacity_factor=self.capacity_factor, dtype=dtype, precision=precision)
+        inputs = self.expert_inputs if isinstance(self.expert_inputs, str) else None
         if self.parallel:
             return functools.partial(
                 Gemma4Experts, num_experts=self.experts, top_k=self.top_k, hidden_features=width,
                 out_features=out_features, activation=activation, implementation=self.implementation,
+                expert_inputs=inputs,
                 dispatch=self.dispatch, capacity_factor=self.capacity_factor, norm_eps=norm_eps,
                 scale_offset=scale_offset, scale_after_cast=scale_after_cast, dtype=dtype,
                 precision=precision)
@@ -517,6 +533,7 @@ class Mixture:
             media_bias=self.media_bias, routing_block=self.routing_block,
             block_experts=self.block_experts,
             scale_inputs=self.scale_inputs, swiglu_limit=swiglu_limit,
+            expert_inputs=inputs,
             shared=None if not self.shared_features else functools.partial(
                 dense, hidden_features=self.shared_features),
             shared_gate=self.shared_gate, init_std=init_std, output_init_std=output_init_std,

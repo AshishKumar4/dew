@@ -52,6 +52,7 @@ Every layer here routes to two of four experts, and the logits keep the usual `(
 | `implementation` | `'auto'` | Grouped matmul kernel: `'auto'`, `'xla'` or `'pallas'`. |
 | `dispatch` | `'auto'` | `'exchange'` (expert parallelism) where the mesh axes the experts split over (the expert axis, fsdp, or both) hold more than one device, `'global'` otherwise; or either by name. |
 | `capacity_factor` | `None` | Per-expert slot capacity; `None` keeps every selected slot. |
+| `expert_inputs` | `None` | Format the experts round their input rows to: `'nvfp4'`, `'mxfp8'` or an FP8 one (`'fp8_128'`), one for every layer or a tuple with one a layer. A release whose config declares its experts' inputs quantized sets it as it loads ([Inference](inference.md#a-release-quantized-in-its-inputs)). `None` leaves the rows in the compute dtype. |
 | `hash_layers`, `latent_features`, `latent_norm`, `media_bias` | | DeepSeek V4 hash routing, Kimi K3 latent experts, DeepSeek-V4.1's media bias. |
 
 When you load a published checkpoint, its configuration sets these values. Changing them changes the architecture and can make the weights unusable.

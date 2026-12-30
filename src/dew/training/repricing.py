@@ -1,8 +1,8 @@
 """What an update of a fitted step costs (`Updated`, `staged`), which a fit search prices other places
 against (`Priced`, `dew.training.planning.FitSearch.repriced`): its compiled programs' work as their
-partitioned modules state it beside the weight gathers its compile runs, each on the link its device groups
-cross; and the least any place of the step takes an update (`Floor`), which a place not compiled yet is
-screened by (row 21183)."""
+partitioned modules state it beside what its compile exchanges between devices, its weights' gathers and
+every other collective, each on the links its device groups cross; and the least any place of the step
+takes an update (`Floor`), which a place not compiled yet is screened by (row 21183)."""
 
 from __future__ import annotations
 
@@ -10,19 +10,29 @@ import dataclasses
 import enum
 import logging
 import math
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
 
 from dew._devices import is_gpu
-from dew.telemetry.instrumentation import WeightGather, counting, gathered_weights, launching, traffic
+from dew.nn.kernels.generation import device_target
+from dew.telemetry.instrumentation import (
+    Exchange,
+    Exchanged,
+    WeightGather,
+    counting,
+    exchanged,
+    launching,
+    traffic,
+)
 from dew.training.memory import pipelines
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
 
+    from dew._records import JSON
     from dew.nn.kernels.targets import GpuTarget
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch, Planned
@@ -63,7 +73,7 @@ def update_seconds(executable: jax.stages.Compiled, companions: Sequence[jax.sta
 class Floor(NamedTuple):
     """The fewest seconds an update of a step takes a device at any place and split, read off one compile
     of it (`floor`, row 21183): a bound, which a place is screened by before it compiles (`FitSearch.cheaper`)
-    and a finer split priced by before it does (`FitSearch.outpaced`). Each term is work no place of the step
+    and a finer split priced by before it does (`outpaced`). Each term is work no place of the step
     can do less of: its model's FLOPs an update (`flops`: `StepFlops.model`, none of a remat's recomputation
     nor of a loop counted at its bound) at the fastest of the arithmetics its products issue, which its
     split and its remat change none of (`_fastest`); and of each
@@ -83,24 +93,45 @@ class Floor(NamedTuple):
         return max(self.flops, calls * self.read, calls * self.linked)
 
 
+class Contests(NamedTuple):
+    """Which contests of a step's plans its fit admits (`dew.training.contest.admitted`): a challenger's
+    beside the plan (`challenged`), its stated steps holding a whole one (`ORDER`); and one deferred, its
+    plan's updates alone first (`deferred`, `ALONE`), its steps holding those too. Neither outside a fit, in
+    a resumed one, or in one drawing its pass count a microbatch."""
+
+    challenged: bool = False
+    deferred: bool = False
+
+
+class Deferral(NamedTuple):
+    """A place a search on attached GPUs held uncompiled beside its plan (`outpaced`'s finer split, or the
+    first place a reprice asks, `attempted`): its split, the place as a plan's record states it (`rung`) and
+    the fewest seconds an update at it takes (`Floor.seconds`), which a run compiles it at only where its
+    plan's timed updates read slower than (`dew.training.contest`): no estimate rules out a faster place,
+    only a bound beside a timing does (rows 21183, 21331)."""
+
+    split: int
+    rung: Mapping[str, JSON]
+    floor: float
+
+
 def floor(executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
           rates: Mapping[str, float | None]) -> Floor | None:
-    """The `Floor` of the step `executable` runs a microbatch of at `split` microbatches, its weight gathers
-    each on the links of `rates` its groups cross; None where its count, its gathers or `target`'s rates
-    are unread."""
-    from dew.training._candidates import step_weights
-
+    """The `Floor` of the step `executable` runs a microbatch of at `split` microbatches over `mesh`, its
+    weight gathers each on the links of `rates` its groups cross (`_link_range`'s fewest), only those its
+    compile states (`exchanged`: a plan that states no collective's kind, runs or groups bounds nothing
+    here); None where its count, its exchanges or `target`'s rates are unread."""
     peak, rate = _fastest(executable, target), target.memory_rate
     counted = counting(executable).result()
-    gathered = gathered_weights(executable, step_weights(executable))
-    if not peak or not rate or counted is None or gathered is None:
+    read = _exchanged(executable, mesh)
+    if not peak or not rate or counted is None or read is None:
         return None
-    phases: dict[str, list[Crossing]] = {}
-    for each, axes in crossings(gathered, mesh):
+    phases: dict[str, list[tuple[WeightGather, tuple[str, ...]]]] = {}
+    for each, axes in crossings(read.gathers, mesh):
         if each.runs[0] >= 1:
             phases.setdefault(each.phase, []).append((each, axes))
     widest = max((sum(each.bytes for each, _ in crossed) for crossed in phases.values()), default=0)
-    linked = max((sum(_fewest_link(each, axes, mesh, rates) for each, axes in crossed)
+    linked = max((sum(_link_range(each, axes, mesh, rates)[0] for each, axes in crossed)
                   for crossed in phases.values()), default=0.0)
     model = max(counted.model - counted.bounded, 0.0) * split
     return Floor(model / peak, max(widest - (target.l2_bytes or 0), 0) / rate, linked)
@@ -120,15 +151,53 @@ def _fastest(executable: jax.stages.Compiled, target: GpuTarget) -> float | None
     return max(peaks[each.arithmetic] for each in launched if each.arithmetic is not None)
 
 
-def _fewest_link(each: WeightGather, axes: tuple[str, ...], mesh: Mesh, rates: Mapping[str, float | None]
-                 ) -> float:
-    """The fewest seconds one run of the gather `each` takes the links of `axes` (`priced_gathers`' fewest):
-    the shards its group's others hold over the fastest of them; none where a link of them states no rate."""
+def _exchanged(executable: jax.stages.Compiled, mesh: Mesh) -> Exchanged | None:
+    """What a call of `executable` over `mesh` exchanges (`exchanged`): nothing over one device, whose
+    program runs no collective, its module unread (row 21328: a Rime compile, which holds no module, was
+    priced as none and its search repriced nothing)."""
+    from dew.training._candidates import step_weights
+
+    if mesh.size == 1:
+        return Exchanged([], [])
+    return exchanged(executable, step_weights(executable))
+
+
+_PEERS: Mapping[str, Callable[[float, int], float]] = {
+    "all-gather": lambda size, group: size * (group - 1) / group,
+    "reduce-scatter": lambda size, group: size * (group - 1),
+    "all-reduce": lambda size, group: 2 * size * (group - 1) / group,
+    "all-to-all": lambda size, group: size * (group - 1) / group,
+    "ragged-all-to-all": lambda size, group: size * (group - 1) / group,
+    "collective-reduce": lambda size, group: size * (group - 1) / group,
+    "collective-permute": lambda size, group: size,
+    "collective-broadcast": lambda size, group: size,
+    "send": lambda size, group: size,
+    "recv": lambda size, group: size,
+}
+"""The bytes a device sends its group's others in one run of each collective, by the bytes of its result a
+device holds (`Exchange.bytes`) and its group's devices, as a ring runs it: a gather the shards its others
+hold, a reduce-scatter its whole operand's others' shares, an all-reduce both halves, an all-to-all its
+others' rows, a ragged one's as its buffer is sized (an estimate: its rows may fill less of it), a permute,
+a broadcast, a send and a receive its buffer to one peer."""
+
+
+def _link_range(each: WeightGather | Exchange, axes: tuple[str, ...], mesh: Mesh,
+                rates: Mapping[str, float | None]) -> tuple[float, float]:
+    """The fewest and most seconds one run of the collective `each` takes the links of `axes`, what a device
+    sends its group's others (`_PEERS`) over the fastest of them and over the slowest: the one range the
+    floor (its fewest) and the estimate both read (row 21333). None for a group of one device; none at
+    fewest and unbounded at most across a link of no stated or measured rate, or where its kind or its
+    groups are unstated (a plan's exchange, `Exchange.groups` None)."""
+    if each.groups is None or each.kind not in _PEERS:
+        return 0.0, math.inf
     widest = max(map(len, each.groups), default=mesh.size)
+    if widest == 1:  # A group of one device takes nothing.
+        return 0.0, 0.0
     figures = [rate for axis in axes if (rate := rates.get(axis))]
-    if widest == 1 or len(figures) < len(axes):
-        return 0.0
-    return each.bytes * (widest - 1) / widest / max(figures)
+    if len(figures) < len(axes):
+        return 0.0, math.inf
+    sent = _PEERS[each.kind](each.bytes, widest)
+    return sent / max(figures), sent / min(figures)
 
 
 class Priced(NamedTuple):
@@ -145,11 +214,11 @@ class Priced(NamedTuple):
 
 class Updated(NamedTuple):
     """A fitted step's update (`updated`): the seconds its compiled programs update in (`update_seconds`,
-    which prices no link) and a microbatch's weight gathers' seconds, `(fewest, most)` each, those no
-    launch can hide (`exposed`: run as one op, or completed as they start) and those its schedule starts
-    apart from their completion with launches between (`hideable`, `WeightGather.hidden`): a gather at its
-    fewest and most runs (`WeightGather.runs`) over its link, one on a link the run states no rate of none at
-    fewest and unbounded at most."""
+    which prices no link) and a microbatch's exchanges' seconds, its weights' gathers and every other
+    collective (`priced_exchanges`), `(fewest, most)` each, those no launch can hide (`exposed`: run as one
+    op, or completed as they start) and those its schedule starts apart from their completion with launches
+    between (`hideable`): each at its fewest and most runs over its links and through its device's memory,
+    one on a link the run states no rate of none at fewest and unbounded at most."""
 
     seconds: float
     exposed: tuple[float, float]
@@ -167,55 +236,57 @@ class Updated(NamedTuple):
         return self.seconds + split * (self.exposed[1] + self.hideable[1])
 
 
-type Crossing = tuple[WeightGather, tuple[str, ...]]
-"""A weight gather and the mesh axes its device groups span (`crossings`)."""
+type Crossing = tuple[WeightGather | Exchange, tuple[str, ...]]
+"""A collective and the mesh axes its device groups span (`crossings`)."""
 
 
 class Staged(NamedTuple):
     """A fitted step's update as one process reads it before any link is asked (`staged`): its compiled
-    programs' seconds (`update_seconds`) and its weight gathers, each with the axis it crosses
-    (`crossings`), whose links every process asks together (`FitSearch.update_priced`)."""
+    programs' seconds (`update_seconds`) and what it exchanges, each with the axes it crosses
+    (`crossings`), whose links every process asks together (`FitSearch.update_priced`), beside its
+    device's memory rate (`memory`)."""
 
     seconds: float
     crossings: list[Crossing]
+    memory: float
 
     def updated(self, mesh: Mesh, rates: Mapping[str, float | None]) -> Updated:
-        """Its update (`Updated`), each gather on its axis's link at that link's rate of `rates`
-        (`priced_gathers`)."""
-        return Updated(self.seconds, *priced_gathers(self.crossings, mesh, rates))
+        """Its update (`Updated`), each exchange on its axes' links at their rates of `rates`
+        (`priced_exchanges`)."""
+        return Updated(self.seconds, *priced_exchanges(self.crossings, mesh, rates, self.memory))
 
 
 def staged(executable: jax.stages.Compiled, companions: Sequence[jax.stages.Compiled], split: int,
            target: GpuTarget, mesh: Mesh) -> Staged | None:
-    """The update at `split` microbatches of the step compiled to `executable` and its `companions` as its
-    compiles state it (`Staged`), its weight gathers its compile's (`gathered_weights`); None where a
-    program's count or its module is unread."""
-    from dew.training._candidates import step_weights
-
+    """The update at `split` microbatches of the step compiled to `executable` over `mesh` and its
+    `companions` as its compiles state it (`Staged`), what it exchanges its compile's (`_exchanged`); None
+    where a program's count or what it exchanges is unread, or its device states no memory rate."""
     seconds = update_seconds(executable, companions, split, target)
-    gathered = gathered_weights(executable, step_weights(executable))
-    if seconds is None or gathered is None:
+    read = _exchanged(executable, mesh)
+    if seconds is None or read is None or not target.memory_rate:
         return None
-    return Staged(seconds, crossings(gathered, mesh))
+    return Staged(seconds, crossings([*read.gathers, *read.others], mesh), target.memory_rate)
 
 
 def reprices(mesh: Mesh, candidates: Sequence[int], pipelined: bool) -> bool:
     """Whether a search over `mesh` may price a fit against another place (`FitSearch.repriced`,
-    `FitSearch.outpaced`), known before any step compiles: on a GPU, with another split among `candidates`
+    `outpaced`), known before any step compiles: on a GPU, with another split among `candidates`
     to try, or another effort, its rungs at XLA's effort where its devices pipeline (`pipelined`,
     `memory.pipelines`)."""
     tries = len(candidates) > 1 or (pipelined and pipelines(mesh.size))
     return tries and is_gpu(mesh.devices.flat[0].platform)
 
 
-def crossings(gathered: Sequence[WeightGather], mesh: Mesh) -> list[Crossing]:
+def crossings[T: WeightGather | Exchange](gathered: Sequence[T], mesh: Mesh
+                                          ) -> list[tuple[T, tuple[str, ...]]]:
     """Each of `gathered` with the axes of `mesh` its device groups span, in the mesh's order: those whose
     place varies among a group's devices (by device index in the mesh's order, an SPMD program's partition
-    ids), over every group, every device's for one that states none. A group's devices share every other
-    axis's place, so the links of its own axes are the ones it crosses: one axis's, or several's (row 21132:
-    a looped block's weights gathered over its FSDP and sequence devices at once)."""
+    ids), over every group, every device's for one that states none or whose groups are unstated. A group's
+    devices share every other axis's place, so the links of its own axes are the ones it crosses: one
+    axis's, or several's (row 21132: a looped block's weights gathered over its FSDP and sequence devices
+    at once)."""
     shape, everyone = mesh.devices.shape, (tuple(range(mesh.size)),)
-    crossed = []
+    crossed: list[tuple[T, tuple[str, ...]]] = []
     for each in gathered:
         places = [np.unravel_index(np.asarray(group), shape) for group in each.groups or everyone]
         spans = {axis for place in places for axis, held in zip(mesh.axis_names, place, strict=True)
@@ -224,26 +295,26 @@ def crossings(gathered: Sequence[WeightGather], mesh: Mesh) -> list[Crossing]:
     return crossed
 
 
-def priced_gathers(crossed: Sequence[Crossing], mesh: Mesh, rates: Mapping[str, float | None]
-                   ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """A microbatch's weight gathers' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`):
-    each gather (`crossings`) at its fewest and most runs, each device taking the shards its group's others
-    hold, at fewest over the fastest link of `rates` it crosses and at most over the slowest, one axis's
-    alike; one across a link of no rate none at fewest and unbounded at most."""
+def priced_exchanges(crossed: Sequence[Crossing], mesh: Mesh, rates: Mapping[str, float | None],
+                     memory: float) -> tuple[tuple[float, float], tuple[float, float]]:
+    """A microbatch's exchanges' seconds `(exposed, hideable)`, each `(fewest, most)` (`Updated`): each
+    collective (`crossings`), a weight's gather or any other (rows 21332: an expert's ragged all-to-all was
+    priced as none), at its fewest and most runs, a run its links' range (`_link_range`) or the result its
+    device writes at its `memory` rate, the longer; one across a link of no rate, or of unstated groups,
+    none at fewest and unbounded at most."""
     exposed, hideable = [0.0, 0.0], [0.0, 0.0]
     for each, axes in crossed:
         held = hideable if each.hidden else exposed
-        widest = max(map(len, each.groups), default=mesh.size)
-        if widest == 1:  # A group of one device takes nothing.
-            continue
-        figures = [rate for axis in axes if (rate := rates.get(axis))]
-        if len(figures) < len(axes):
-            held[1] = math.inf  # A link of no stated or measured rate: none at fewest, unbounded at most.
-            continue
-        moved = each.bytes * (widest - 1) / widest  # Each device takes the shards its group's others hold.
-        held[0] += moved / max(figures) * each.runs[0]
-        held[1] += moved / min(figures) * each.runs[1]
+        fewest, most = _link_range(each, axes, mesh, rates)
+        written = each.bytes / memory if fewest or most else 0.0  # A group of one device moves nothing.
+        held[0] += _runs(max(fewest, written), each.runs[0])
+        held[1] += _runs(max(most, written), each.runs[1])
     return (exposed[0], exposed[1]), (hideable[0], hideable[1])
+
+
+def _runs(seconds: float, runs: float) -> float:
+    """`seconds` a run over `runs` runs: none where either is none (unbounded runs of nothing none)."""
+    return 0.0 if runs == 0.0 or seconds == 0.0 else seconds * runs
 
 
 def faster(search: FitSearch, split: int, priced: Priced) -> bool:
@@ -284,14 +355,30 @@ def attempted(search: FitSearch, order: Order, named: list[str], priced: Priced)
     (`FitSearch.cheaper`), named the first time, compiled (`FitSearch.fits_here`), and how it fared
     (`Tried`) handed back to `order`, which names the next or ends; None, the search put back at the fit,
     where it ends (row 21136: the one walk every reprice takes, its order and its misses its own). On
-    attached GPUs, where only the two's runs tell (`FitSearch.timed`), the first that fits and hands the
-    state on as the fit does (`alike`) is held as the fit's challenger (`FitSearch.challenger`,
-    `dew.training.contest`), the fit's split returned and the search put back at the fit: no place past it
-    is compiled, none of which a contest could time beside it (row 21278: the walk went on through every
-    order, each a compile, past the one challenger a fit holds)."""
+    attached GPUs, where only the two's runs tell (`FitSearch.timed`), no estimate rules a place out: where
+    the fit admits a deferred contest (`Contests.deferred`), the order's first place is held uncompiled
+    with its floor (`Deferral`), which the run compiles only where the plan's timed updates read slower
+    (row 21331: a lighter place whose floor met the fit's estimate was never compiled, and none past it);
+    else the first that fits and hands the state on as the fit does (`alike`) is held as the fit's
+    challenger (`FitSearch.challenger`, `dew.training.contest`). Either way the fit's split is returned and
+    the search put back at the fit: no place past it is compiled, none of which a contest could time beside
+    it (row 21278: the walk went on through every order, each a compile, past the one challenger a fit
+    holds)."""
     fit = search.rung_now()
-    plan = search.found(priced.split) if search.timed else None
+    deferring = search.timed and search.contests.deferred
+    plan = search.found(priced.split) if search.timed and not deferring else None
     asking = next(order, None)
+    if deferring:
+        if asking is None:
+            return None
+        place, split = asking
+        order.close()
+        search.at(place)
+        bound = None if priced.floor is None else priced.floor.seconds(split, folded=split in search.folded)
+        # A place of a step no floor is read of: no timing rules it out, and it compiles.
+        search.deferral = Deferral(split, search.current(), 0.0 if bound is None else bound)
+        search.at(fit)
+        return priced.split
     while asking is not None:
         place, split = asking
         search.at(place)
@@ -398,3 +485,40 @@ def alike(plan: Planned, challenger: Planned, *, relaid: bool = True) -> bool:
     if plan.split != challenger.split:
         return held and relaid
     return held and placed(plan.executable) == placed(challenger.executable)
+
+
+def outpaced(search: FitSearch, coarse: int, split: int, named: list[str]) -> int | None:
+    """`coarse`, the split the start missed at, where the step fits there at the heavier remat its miss
+    reads as fitting (`coarsened`'s first alone) and its update is below the floor of the start's own over
+    `split` microbatches, the walk's next (`Floor`, read off that compile: no place of the step updates in
+    less): priced before the finer compiles, as `FitSearch.repriced` would once it fit, one compile fewer
+    (row 20727: 98 s of a two-GPU start's 540). A compile-only search takes it where its estimate at most
+    is below that floor (row 21183: against the finer's uncompiled roofline, an estimate); a search on
+    attached GPUs, where only the run's updates time the two (`FitSearch.timed`), takes it where it fits
+    and the fit admits a deferred contest (`FitSearch.contests`), the finer split held beside it uncompiled
+    with its floor (`Deferral`, `FitSearch.deferral`), which the run compiles only where the remat's updates
+    read slower than that (`dew.training.contest`); one it admits none of prices by its estimate. None off a
+    GPU, where the remat misses, where no floor is read, or where the walk goes on to the finer split."""
+    device, start, finer = search.mesh.devices.flat[0], search.rung_now(), search.current()
+    if not is_gpu(device.platform):
+        return None
+    asking = next(coarsened(search, coarse, search.recomputing(start, start.narrow, start.ns_group),
+                            first=True), None)
+    if asking is None:
+        return None
+    place, at = asking
+    search.at(place)
+    if place not in search.asked:
+        search.asked.append(place)
+        named.append(search.rung())
+    if search.fits_here(at):
+        target = device_target(device)
+        bound = search.floored(target)
+        fewest = None if bound is None else bound.seconds(split, folded=False)
+        if fewest is not None and search.timed and search.contests.deferred:
+            search.deferral = Deferral(split, finer, fewest)
+            return at
+        if fewest is not None and faster(search, at, Priced(target, split, fewest, bound)):
+            return at
+    search.at(start)
+    return None

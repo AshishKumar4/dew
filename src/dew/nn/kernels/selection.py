@@ -402,14 +402,41 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
     for kernel in candidates:
         if (found := kernel.refusing(case, forced=kernel is first)) is None:
             return kernel, first.name, refusal, insisted
-        failed, after = found
         if kernel is first:
-            refusal = failed
-            if insisted is not None and failed.kind != "handoff":
-                follow = any(each.asked(forced=True) for each in kernel.requirements[after:])
-                raise KernelRefused(op.choice, kernel.name, failed, functools.partial(
-                    kernel.refusals, case, forced=True, after=after) if follow else None)
+            refusal = found[0]
+            if insisted is not None and (held := _named_refusal(op, kernel, case, found)) is not None:
+                raise held
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
+
+
+def _named_refusal[C](op: Op[C], named: Kernel[C], case: C,
+                      found: tuple[Refusal, int] | None) -> KernelRefused | None:
+    """What `select` raises where the run names `named` for `case`, whose first refusal of it, its measured
+    requirements unasked, is `found` (`Kernel.refusing`'s): that refusal where it hands the call to no other
+    kernel, the requirements past it that a named kernel is asked read on demand; None where it raises
+    none."""
+    if found is None or found[0].kind == "handoff":
+        return None
+    failed, after = found
+    follow = any(each.asked(forced=True) for each in named.requirements[after:])
+    return KernelRefused(op.choice, named.name, failed, functools.partial(
+        named.refusals, case, forced=True, after=after) if follow else None)
+
+
+def select_held[C](op: Op[C], case: C) -> str | KernelRefused:
+    """The kernel `select` reports for `case`, or the refusal it raises held rather than raised: what a
+    caller deferring a named kernel's refusal to the part of a call it concerns reads
+    (`recurrence_chunk._per_product`'s reverse mode, whose forward runs the named kernel)."""
+    from . import generation, tuning
+
+    def held() -> str | KernelRefused:
+        if (insisted := _named(op, None)) is not None and not generation.draws():
+            named = op.kernel(insisted)
+            if (found := _named_refusal(op, named, case, named.refusing(case, forced=True))) is not None:
+                return found
+        return select(op, case).kernel
+
+    return tuning.one_call(held)()
 
 
 def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:

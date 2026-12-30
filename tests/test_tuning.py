@@ -676,11 +676,13 @@ def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
     def failing_place(ordinal: int) -> str | None:
         raise RuntimeError(f"driver error for {ordinal}")
 
-    device = types.SimpleNamespace(platform="gpu", local_hardware_id=2)
-    reader = tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda o: f"0000:1{o}:00.0")
-    assert reader is not None and reader() == 1830 and seen_bus == [b"0000:12:00.0"], seen_bus
-    assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda _: None) is None
-    assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None
+    for platform in ("gpu", "rime_cuda"):
+        seen_bus.clear()
+        device = types.SimpleNamespace(platform=platform, local_hardware_id=2)
+        reader = tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda o: f"0000:1{o}:00.0")
+        assert reader is not None and reader() == 1830 and seen_bus == [b"0000:12:00.0"], (platform, seen_bus)
+        assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda _: None) is None
+        assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None
 
 
 B300 = "NVIDIA B300 SXM6 AC"
@@ -912,6 +914,25 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
         )
         assert fb_ok is not None and fb_ok.clock_scale == 0.5
         assert fb_idle is not None and fb_idle.clock_scale == 1.0
+        # Stage 6 (`rime_cuda`) devices are real GPUs: probe and oracle live-GPU skip recognize
+        # `platform="rime_cuda"` identically to XLA's `platform="gpu"`.
+        fake_rime = types.SimpleNamespace(device_kind=B300, platform="rime_cuda", local_hardware_id=0)
+        rime_probed = silicon_cal.probe_node_silicon(
+            fake_rime, force=True, read_clock=lambda: 1016, bus_id="0000:01:00.0",
+            timing=_held_cupti, use_cache=False,
+        )
+        assert rime_probed is not None and rime_probed.clock_scale == 0.5
+        from jax.extend import backend as jax_backend
+
+        mp.setattr(jax_backend, "get_default_device", lambda: fake_rime)
+        env_sh = tmp_path / "nvgpu" / "env.sh"
+        env_sh.parent.mkdir(parents=True, exist_ok=True)
+        env_sh.write_text("#!/bin/sh\n")
+        from dew._rime import facts as rime_facts
+
+        b300_sku = rime_facts.sku_for_device(B300, pinned_only=True)
+        assert b300_sku is not None
+        assert silicon_cal._should_run_oracle(b300_sku, env_sh.parent, "auto") is False
 
 
 def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():

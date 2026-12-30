@@ -39,6 +39,9 @@ class SourceOptions:
     (`Pretrained.load`'s `packed_weights`): an MXFP4 or NVFP4 source's routed experts and a
     ModelOpt source's W4A16_NVFP4 Linears in about a quarter of bf16's memory, an MXFP8 source's
     routed experts in about half."""
+    unrounded_inputs: bool = False
+    """A source quantized in its products' inputs too, at scales it stores or forms, run on its quantized
+    weights alone (`Pretrained.load`'s `unrounded_inputs`)."""
     param_dtype: str | None = None
     """The dtype the source's parameters are stored in, its checkpoint's own as 'auto'; None stores a
     source the run trains in its numerics' `dtypes.params` and one it keeps frozen as its checkpoint
@@ -64,7 +67,8 @@ class SourceOptions:
         loads under a run's options, on a disk too small for its weights."""
         return {"text_only": self.text_only, "prediction_depths": self.prediction_depths,
                 "modeling_overrides": self.overrides(), "dex": self.dex,
-                "packed_weights": self.packed_weights, "step": self.step, "ema": self.ema}
+                "packed_weights": self.packed_weights, "unrounded_inputs": self.unrounded_inputs,
+                "step": self.step, "ema": self.ema}
 
 
 class SourcePlacement(TypedDict, total=False):
@@ -95,6 +99,7 @@ class SourceBuild(TypedDict, total=False):
     modeling_overrides: Mapping[str, object] | None
     dex: DifferentialExtension | None
     packed_weights: bool | PackedLayout
+    unrounded_inputs: bool
     step: int | str | None
     ema: bool | None
 

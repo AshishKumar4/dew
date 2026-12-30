@@ -1,14 +1,16 @@
 """A quantized source's bindings at load time, beside its weights' decoding (`dew.interop.codecs`): the
-stored input scales its projections compute under (`input_quantization`), and the weights a load serves
-packed (`Pretrained.load`'s `packed_weights`: `packed_banks`, `with_banks`, `bank_axes`), an MXFP4, NVFP4 or
-MXFP8 source's experts and a ModelOpt source's W4A16_NVFP4 Linears."""
+input quantization its products compute under (`input_quantization`) and what a release states of it
+(`released_inputs`), and the weights a load serves packed (`Pretrained.load`'s `packed_weights`:
+`packed_banks`, `with_banks`, `bank_axes`), an MXFP4, NVFP4 or MXFP8 source's experts and a ModelOpt source's
+W4A16_NVFP4 Linears."""
 
 from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -17,11 +19,15 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.typing import DTypeLike
 
+from dew import _records
 from dew.interop import decoder_parts, hf_decoders, unread
-from dew.interop.codecs import PackedWeight, SourceQuantization
+from dew.interop.codecs import QUANTIZATION_CONFIG, PackedWeight, SourceQuantization, inkling2_bank
+from dew.interop.loop_release import decoder_of, with_decoder
 from dew.interop.safetensors_io import LazyTensors
 from dew.interop.streaming import WeightLayout
+from dew.nn.backbones.layer_names import LAYERS
 from dew.nn.kernels.formats import PackedBank
+from dew.nn.protocols import RoundsExperts
 from dew.objectives.base import Variables
 
 if TYPE_CHECKING:
@@ -55,10 +61,11 @@ def _input_bindings(layouts: tuple[WeightLayout, ...], codec: SourceQuantization
 
 
 def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
-                        codec: SourceQuantization | None, grid: Mapping[str, unread.Stored]
-                        ) -> tuple[nn.Module, Variables]:
-    """Write each stored input scale into the `QUANTIZATION` variables of every Linear its source
-    weight binds, and return the model computing under them.
+                        codec: SourceQuantization | None, grid: Mapping[str, unread.Stored],
+                        names: Collection[str]) -> tuple[nn.Module, Variables]:
+    """The model computing under the input quantization its source declares: the rows it rounds at scales
+    formed as it runs (`rounded_inputs`, by the source's stored `names`), and each stored input scale, written
+    into the `QUANTIZATION` variables of every Linear its source weight binds.
 
     A source weight split along its outputs (Phi-3's fused `qkv_proj`, `gate_up_proj`) binds one
     Linear a member, each reading the fused projection's one input, so each takes its scale. An
@@ -69,6 +76,7 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     """
     from dew.quantization import INPUT_SCALES, QUANTIZATION, InputQuantization, InputQuantizer
 
+    model, variables = rounded_inputs(model, variables, layouts, codec, names)
     if codec is None or codec.input_scale_dtype is None:
         return model, variables
     sites: dict[tuple[str, ...], tuple[InputKind, unread.Stored]] = {}
@@ -101,6 +109,137 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
                                tuple(sorted(('/'.join(path), kind) for path, (kind, _) in sites.items())))
     held = unflatten_dict({(*path, INPUT_SCALES[kind]): scale for path, (kind, scale) in sites.items()})
     return scheme.apply(model), {**variables, QUANTIZATION: held}
+
+
+_LAYER = re.compile(r"\.layers\.(\d+)\.")
+"""The decoder layer a stored tensor's name numbers."""
+
+
+class Rounded(NamedTuple):
+    """The input rows a model rounds as it runs, at scales formed of them: the format
+    (`dew.nn.coded_rows.row_format`) of each expert layer's, by its index, and of each Linear's, by its scope
+    in the stored variables, `/`-joined."""
+
+    experts: Mapping[int, str]
+    linears: Mapping[str, str]
+
+
+def declared_rounding(layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
+                      names: Collection[str]) -> Rounded:
+    """The input rows a source's config declares rounded as its model runs (`SourceQuantization.input_rows`):
+    those of each weight it stores quantized, by its stored `names`, a routed expert's in its layer's format.
+    A layer it leaves dense reads its input as it is, whatever the scheme. Inkling 2 stores a layer's experts
+    as banks (`codecs.inkling2_bank`), whose layouts are each expert's, so its layer is the one its name
+    numbers: NVFP4 where it holds a factor an expert, else MXFP8 (vLLM's `Inkling2Experts` at 627372b04)."""
+    experts, linears = {}, {}
+    if codec is None:
+        return Rounded(experts, linears)
+    declared, partners = codec.input_rows, codec.partners
+
+    def form_of(name: str) -> str | None:
+        form = declared(name)
+        return form if form is not None and any(part in names for part in partners(name)) else None
+
+    for name in filter(inkling2_bank, names):
+        if form_of(name) is not None:
+            numbered = _LAYER.search(name)
+            assert numbered is not None, f"{name} is a decoder layer's bank"
+            experts[int(numbered[1])] = "nvfp4" if name + "_amax" in names else "mxfp8"
+    for layout in layouts:
+        if (form := form_of(layout.name)) is None:
+            continue
+        for path in layout.paths:
+            if layout.expert_index is not None:
+                experts.update({int(part.removeprefix(LAYERS)): form for part in path
+                                if part.startswith(LAYERS)})
+            elif path[-1] == "kernel":
+                if layout.concatenate not in (None, -1):
+                    raise ValueError(f"{layout.name} splits its inputs among several Linears, and the blocks "
+                                     "its config rounds them in lie across the split")
+                linears["/".join(path[1:-1])] = form
+    return Rounded(experts, linears)
+
+
+def rounded_inputs(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
+                   codec: SourceQuantization | None, names: Collection[str]) -> tuple[nn.Module, Variables]:
+    """`model` and its variables rounding the input rows its source declares (`declared_rounding`): the
+    experts' by their mixture (`Mixture.expert_inputs`), the Linears' by the marks of their sites
+    (`InputQuantization`). One that declares none leaves both as they are."""
+    from dew.quantization import INPUT_SCALES, QUANTIZATION, InputQuantization
+
+    experts, linears = declared_rounding(layouts, codec, names)
+    if experts:
+        decoder = decoder_of(model)
+        if not isinstance(decoder, RoundsExperts):
+            raise ValueError(f"the source declares its experts' inputs rounded, which a "
+                             f"{type(decoder).__name__} does not compute: load it with unrounded_inputs=True "
+                             "for its weights alone")
+        model = with_decoder(model, decoder.with_expert_inputs(experts))
+    if not linears:
+        return model, variables
+    (form,) = set(linears.values())
+    record = InputQuantization(sites=tuple((site, "fp8_rows") for site in sorted(linears)), rows=form)
+    marks = unflatten_dict({(*site.split("/"), INPUT_SCALES["fp8_rows"]): np.ones((), np.float32)
+                            for site in linears})
+    return record.apply(model), {**variables, QUANTIZATION: marks}
+
+
+def _keeps_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
+                    names: Collection[str]) -> bool:
+    """Whether `model` rounds the input rows its source declares, so its release states what the source's
+    config does; False where it rounds none of them. No config states another rounding: refused."""
+    from dew.quantization import InputQuantization
+    from dew.registry import wrapper_layers
+
+    declared, decoder = declared_rounding(layouts, codec, names), decoder_of(model)
+    records = (layer._dew_wrapper() for layer in wrapper_layers(type(model))[1])
+    linears = {site: record.rows for record in records if isinstance(record, InputQuantization)
+               for site, kind in record.sites if kind == "fp8_rows"}
+    experts = stated = None
+    if isinstance(decoder, RoundsExperts):
+        experts, stated = decoder.expert_inputs, decoder.with_expert_inputs(declared.experts).expert_inputs
+    if (experts, linears) == (stated, declared.linears):
+        return True
+    if experts is None and not linears:
+        return False
+    raise decoder_parts.ExportRefused(
+        f"this model rounds its experts' inputs to {experts} and those of {len(linears)} Linears, and a load "
+        f"of the release it writes rounds them to {stated} and those of {len(declared.linears)}, by its "
+        "quantization_config")
+
+
+def exported_rounding(model: nn.Module, layouts: tuple[WeightLayout, ...], codec: SourceQuantization | None,
+                      names: Collection[str]) -> nn.Module:
+    """`model` as its release's config alone reads back, no expert's inputs rounded: refused where no config
+    states what it rounds (`_keeps_rounding`), which `released_inputs` states beside it."""
+    _keeps_rounding(model, layouts, codec, names)
+    decoder = decoder_of(model)
+    if not isinstance(decoder, RoundsExperts):
+        return model
+    return with_decoder(model, decoder.with_expert_inputs({}))
+
+
+def released_inputs(config: Mapping[str, object], model: nn.Module, layouts: tuple[WeightLayout, ...],
+                    codec: SourceQuantization | None, names: Collection[str]) -> Mapping[str, object]:
+    """The config a release of `model` publishes of its source's `config`: the source's, or, where that
+    declares input rows rounded and the model rounds none, the same weights over inputs left as they are,
+    so a load computes what the model does: ModelOpt's `W4A16_NVFP4`, compressed-tensors groups of no
+    `input_activations`, or an fp8 format of no `activation_scheme`."""
+    if _keeps_rounding(model, layouts, codec, names):
+        return config
+    held = config if config.get(QUANTIZATION_CONFIG) is not None else _records.record(
+        config["text_config"], "text_config")
+    stated = dict(_records.record(held[QUANTIZATION_CONFIG], QUANTIZATION_CONFIG))
+    if stated["quant_method"] == "fp8":
+        del stated["activation_scheme"]
+    elif stated["quant_method"] == "modelopt":
+        stated["quant_algo"] = "W4A16_NVFP4"
+    else:
+        groups = _records.record(stated["config_groups"], "config_groups")
+        stated["config_groups"] = {name: {**_records.record(group, name), "input_activations": None}
+                                   for name, group in groups.items()}
+    held = {**held, QUANTIZATION_CONFIG: stated}
+    return held if config.get(QUANTIZATION_CONFIG) is not None else {**config, "text_config": held}
 
 
 def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], codec: SourceQuantization,

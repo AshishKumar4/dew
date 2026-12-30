@@ -19,6 +19,7 @@ flax's own calls broadcast the bias in its storage dtype, where its gradient
 then sums, and offer no step to widen it.
 """
 
+import contextlib
 import dataclasses
 import functools
 import importlib.util
@@ -26,7 +27,7 @@ import inspect
 import math
 import sys
 import types
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
-from dew._cache import INTERCEPTED
+from dew._cache import INPUT_ROWS, INTERCEPTED
 from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
@@ -283,6 +284,10 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         product = layer.dot_general_cls()
     elif intercepted():
         refuse_recipe("a wrapper's product (an adapter's, a quantizer's)", *extents)
+        if INPUT_ROWS.value is not None:
+            from .coded_rows import rows_dot_general
+
+            product = functools.partial(rows_dot_general, INPUT_ROWS.value, layer.dot_general)
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
@@ -634,7 +639,9 @@ class Dense(_LinearEnvelope, nn.Dense):
             # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
-        if isinstance(kernel, MxFp8Bank):
+        # A product of FP8 rows scales its blocks' sums over a matrix (`coded_rows.rows_dot_general`).
+        rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
+        if rounds or isinstance(kernel, MxFp8Bank):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._packed(inputs, kernel, fetched(bias))
@@ -865,6 +872,30 @@ def _contractions(module: nn.Dense | nn.DenseGeneral, ndim: int
     if isinstance(module, nn.DenseGeneral):
         return _axes(module.axis, ndim), _axes(module.batch_dims, ndim)
     return (ndim - 1,), ()
+
+
+@contextlib.contextmanager
+def rounding_rows(layer: nn.Dense | nn.DenseGeneral, form: str) -> Iterator[None]:
+    """Within the block the Linear `layer` multiplies its input's rows rounded to `form`
+    (`coded_rows.rows_dot_general`). Dew's read the format where they take their product (`_product`); flax's
+    take theirs from their `dot_general`, which holds it for the call, so flax's own arithmetic runs and
+    every other interceptor sees the call. A quantizer's product class beside it is two roundings of one
+    product, which no source states an order for, and is refused."""
+    from .coded_rows import rows_dot_general
+
+    if layer.dot_general_cls is not None:
+        raise ValueError(f"{layer.name} multiplies by a quantizer's product class, and its source rounds its "
+                         f"input rows to {form!r}: one of the two owns the product")
+    with INPUT_ROWS(form):
+        if isinstance(layer, (Dense, DenseGeneral)):
+            yield
+            return
+        held = layer.dot_general
+        object.__setattr__(layer, "dot_general", functools.partial(rows_dot_general, form, held))
+        try:
+            yield
+        finally:
+            object.__setattr__(layer, "dot_general", held)
 
 
 def _plain_dense(module: nn.Module) -> bool:

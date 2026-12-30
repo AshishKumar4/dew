@@ -1,10 +1,12 @@
 """What a staged decode call (`dew.nn.kv_cache.staged`, a speculative block's one verify) keeps of its tokens,
 and the cache it leaves once each row has chosen how many of them it keeps (`committed`).
 
-A leaf the call overwrites is kept after every token it feeds, a leading axis of them (`kv_cache.kept`), or,
-where one launch steps the call's tokens whole, as the record of what each steps (`FoldsSteps`,
-`dew.nn.linear.FusedSteps`; row 19341), kept in place of its leaves after each token (`kept_steps`): a row
-that keeps a part of its tokens has the leaves folded from those before the call (`folded_leaves`)."""
+A leaf the call overwrites is kept after every token it feeds, a leading axis of them (`kv_cache.kept`); a
+convolution's ring is left as the call found it beside the tokens' own entries, of which a row's kept ones are
+then written (`dew.nn.history_ring.settled_ring`); or, where one launch steps the call's tokens whole, as the
+record of what each steps (`FoldsSteps`, `dew.nn.linear.FusedSteps`; row 19341), kept in place of its leaves
+after each token (`kept_steps`): a row that keeps a part of its tokens has the leaves folded from those before
+the call (`folded_leaves`)."""
 
 from __future__ import annotations
 
@@ -16,7 +18,8 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
-from dew.nn.kv_cache import ROW_CURSORS, STAGED, Opening, kept, leaf_name, row_axis
+from dew.nn.history_ring import RING_DOCUMENTS, settled_ring
+from dew.nn.kv_cache import CURSOR, RING, ROW_CURSORS, STAGED, Opening, kept, leaf_name, row_axis
 
 STEPS = "staged_steps"
 """The `STAGED` entry of a module that keeps its tokens' steps (`Folding`) in place of its leaves after
@@ -102,14 +105,15 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     the tokens it fed, from the cache `before` the call, the one `after` it and the states the call kept
     after every token (`steps`, its `STAGED` collection): each cursor (`ROW_CURSORS`) moved on by the kept
     tokens of those the call moved it by (a cursor the call left, a drafter's, as it was); each leaf
-    `steps` holds its value after the row's last kept token, `before`'s where the row keeps none; every
-    other leaf `after`'s: the call wrote it at its tokens' places behind the cursor or keyed by them, or not
-    at all, as `kept` holds a staged call's writes to (a leaf it overwrites keeps a value after each token
-    in `steps`), so a slot past the cursor is read by no call and written again as the row refills it. A row
-    `whole` names (`[rows]`, one whose call rebuilt its caches) keeps `after`'s every leaf. A module that kept
-    its tokens' steps (`STEPS`, `FoldsSteps`) has the leaves they name folded from `before`'s, a scanned run's
-    layer by layer."""
-    stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
+    `steps` holds its value after the row's last kept token, `before`'s where the row keeps none; a ring
+    (`RING`) `after`'s with the row's kept tokens' entries written; every other leaf `after`'s: the call wrote
+    it at its tokens' places behind the cursor or keyed by them, or not at all, as `kept` holds a staged
+    call's writes to (a leaf it overwrites keeps a value after each token in `steps`), so a slot past the
+    cursor is read by no call and written again as the row refills it. A row `whole` names (`[rows]`, one
+    whose call rebuilt its caches) keeps `after`'s every leaf. A module that kept its tokens' steps (`STEPS`,
+    `FoldsSteps`) has the leaves they name folded from `before`'s, a scanned run's layer by layer."""
+    stepped, entered, left_at = (dict(jax.tree_util.tree_flatten_with_path(tree)[0])
+                                 for tree in (steps, before, after))
     folded = folded_leaves(before, after, steps, kept_tokens, whole)
 
     def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
@@ -124,6 +128,15 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
             part, full = folded[path]
             left = jnp.where((kept_tokens == 0).reshape(rows), held,
                              jnp.where(full.reshape(rows), wrote, part.astype(held.dtype)))
+        elif each is not None and leaf_name(path) == RING:
+            # Its row's kept tokens, none of a row whose cursor the call left or whose caches it rebuilt,
+            # written to the ring the call handed on, so the one before it is read no more.
+            cursor = (*path[:-1], jax.tree_util.DictKey(CURSOR))
+            first, last = (leaves[cursor][0] if axis else leaves[cursor] for leaves in (entered, left_at))
+            taken = jnp.minimum(kept_tokens, last - first)
+            documents = stepped.get((*path[:-1], jax.tree_util.DictKey(RING_DOCUMENTS)))
+            return settled_ring(wrote, each, first, taken if whole is None else jnp.where(whole, 0, taken),
+                                documents[0] if axis and documents is not None else documents)
         elif each is not None:
             index = jnp.clip(kept_tokens - 1, 0, each.shape[axis] - 1)
             index = index.reshape((1,) * (axis + 1) + rows[axis:])
