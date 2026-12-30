@@ -338,13 +338,15 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide,
     """Mamba-2's chunked scan as its layer runs it (`mamba2._chunked`: bf16 `x`, `B` and `C`, fp32 steps,
     rates and skip; four heads of `head` reading one group's state of `state` over 256 tokens), its output in
     the tokens' dtype, unsplit, or `wide`, fp32 as a sequence split reads it to add the earlier shards'
-    state, trained as the automatic route gives it on an H100: the scan's selector takes Rime's linear rule
-    (`recurrence_chunk.RIME_SCAN`; a wide output its output launch's fp32, `rime.recurrence_chunk_o`'s
-    `wide`), each of its forward's and backward's launches Rime's native chunked kernel, a head's state
-    smaller than a chunk's score tile among them, none spilling, and no template launch beside them."""
+    state, trained on an H100 on the route a run naming Rime's linear rule gives it (`ssd="rime"`; the
+    automatic route trains it on the portable math until the rule's launch gives each step's decay gradient
+    its own, ledger 21335): `recurrence_chunk.RIME_SCAN`, a wide output its output launch's fp32
+    (`rime.recurrence_chunk_o`'s `wide`), each of its forward's and backward's launches Rime's native
+    chunked kernel, a head's state smaller than a chunk's score tile among them, none spilling, and no
+    template launch beside them."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import assembled
+    from dew.nn.kernels import assembled, generation
     from dew.nn.mixers.mamba2 import _chunked
 
     tokens = jax.ShapeDtypeStruct((1, 256, 4, head), jnp.bfloat16)
@@ -358,7 +360,8 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide,
         outputs, pulled = jax.vjp(scan, x, dt, rate, b, c, skip)
         return pulled(outputs)
 
-    lowered = lowered_for(trained, (tokens, steps, heads, group, group, heads), "sm90")
+    with generation.chosen(ssd="rime"):
+        lowered = lowered_for(trained, (tokens, steps, heads, group, group, heads), "sm90")
     calls = kernel_calls(lowered)
     names = sorted(call.name for call in calls if call.kind == "rime")
     launches = ("h", "o", "bwd_dq_dh", "bwd_wy_key")
