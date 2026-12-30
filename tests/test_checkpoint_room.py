@@ -728,17 +728,21 @@ def test_an_interrupt_landing_as_a_run_waits_for_its_projections_deletion_ends_t
         tmp_path):
     """Two processes saving every step, keeping their older steps' weights alone, process 0's projection's
     first deletion held up until 10 s after an interrupt lands on it as it waits for that deletion, a second
-    landing as it drains: the interrupts end process 0's run once that deletion has ended, none of it left
-    running, and process 1's on the cancellation (row 21411: the run left at
-    once, the deletion running on, which its close no longer waited for; Code-12's review: so it did on the
-    second interrupt)."""
+    landing as it drains: the interrupts end process 0's run once that deletion has deleted all it cut, and
+    process 1's on the cancellation (row 21411: the run left at once, the deletion running on, which its close
+    no longer waited for; Code-12's review: so it did on the second interrupt; row 21473: CPython 3.12's
+    interrupted join read the worker as ended while it deleted on)."""
     reports = run_pool("interrupted_deletion", tmp_path, 2, script=ROOM_WORKER, devices=1, timeout=300)
-    assert reports == [{"raised": "KeyboardInterrupt", "running": False},
-                       {"raised": "PeerCancelled", "running": False}], reports
+    assert reports == [{"raised": "KeyboardInterrupt", "ended": True},
+                       {"raised": "PeerCancelled", "ended": True}], reports
     # Two processes, an interrupt landing on process 0 as it waits at the deletion's settling meeting past
     # its word: its close raises it, the deletion let go on both, and both close again together.
     late = run_pool("late_interrupt", tmp_path / "late", 2, script=ROOM_WORKER, devices=1, timeout=300)
     assert late == [{"raised": "KeyboardInterrupt"}, {"raised": None}], late
+    # One landing as process 0 makes a projection's cut: it lands once the cut is agreed and its deletion held
+    # on every process, which both closes settle together.
+    cut = run_pool("cut_interrupt", tmp_path / "cut", 2, script=ROOM_WORKER, devices=1, timeout=300)
+    assert cut[0]["raised"] == "KeyboardInterrupt" and [each["cut"] for each in cut] == [True, True], cut
 
 
 @pytest.mark.distributed

@@ -394,9 +394,10 @@ def interrupted_deletion(args) -> dict:
     """Two processes saving every step of a fit, process 0's projection's first deletion of what a step kept
     for its weights alone no longer holds held up until 10 s after an interrupt lands on it as it waits for
     that deletion (`_room.deletion_settled`), a second landing 2 s after the first: reports the failure each
-    process's run raised, and whether the deletion still ran as it did (row 21411: the interrupt left the run
-    at once, the deletion running on unjoined, which no close waited for; Code-12's review: so did the
-    second, landing as the first's drain waited)."""
+    process's run raised, and whether the deletion had deleted all it cut as the run raised (row 21411: the
+    interrupt left the run at once, the deletion running on unjoined, which no close waited for; Code-12's
+    review: so did the second, landing as the first's drain waited; row 21473: CPython 3.12's interrupted
+    `Thread.join` read the deletion's worker as ended while it ran on, which its liveness read alike)."""
     import os
     import signal
     import sys
@@ -408,23 +409,24 @@ def interrupted_deletion(args) -> dict:
     import dew.checkpoints as checkpointing
     from dew.checkpoints import Checkpoints, Keep
 
-    held, started, release = checkpointing._rmtrees, threading.Event(), threading.Event()
+    held, started, release, deleted = checkpointing._rmtrees, threading.Event(), threading.Event(), []
 
     def slow(paths, failures) -> None:
-        if not started.is_set():
+        first = not started.is_set()
+        if first:
             started.set()
             release.wait(120)
         held(paths, failures)
+        if first:
+            deleted.append(True)
 
     def waiting() -> bool:
-        """Whether the run's thread is joining the projection's deletion worker."""
-        frame = sys._current_frames().get(threading.main_thread().ident)
+        """Whether the run's thread waits for the projection's deletion to end, settling it."""
+        frame, names = sys._current_frames().get(threading.main_thread().ident), set()
         while frame is not None:
-            joined = frame.f_locals.get("self") if frame.f_code.co_name == "join" else None
-            if isinstance(joined, threading.Thread) and joined.name == "checkpoint projection":
-                return True
+            names.add(frame.f_code.co_name)
             frame = frame.f_back
-        return False
+        return {"deletion_settled", "joined", "wait"} <= names
 
     def interrupting() -> None:
         started.wait(120)
@@ -446,11 +448,10 @@ def interrupted_deletion(args) -> dict:
     except BaseException as failure:  # the interrupt's outcome is the report
         raised = type(failure).__name__
     finally:
-        running = any(thread.name == "checkpoint projection" and thread.is_alive()
-                      for thread in threading.enumerate())
+        ended = bool(deleted) or jax.process_index() != 0
         checkpointing._rmtrees = held
         release.set()
-    return {"raised": raised, "running": running}
+    return {"raised": raised, "ended": ended}
 
 
 def late_interrupt(args) -> dict:
@@ -497,6 +498,53 @@ def late_interrupt(args) -> dict:
         raised = type(failure).__name__
     checkpoints.close()
     return {"raised": raised}
+
+
+def cut_interrupt(args) -> dict:
+    """Two processes saving every step of a fit into one directory, keeping its older steps' weights alone, an
+    interrupt landing on process 0 as it makes its fit's last projection's cut (`Checkpoints._project`), its
+    record of step 3's kept items held until a second after; then both close their checkpoints. Reports the
+    failure each fit raised and whether step 3 stands cut (row 21477: the cut, its agreement and the
+    deletion each process holds were no one hold, and an interrupt landing between them left process 0
+    holding no deletion its peers met it to settle)."""
+    import os
+    import signal
+    import time
+
+    import jax
+    from affine_run import Regression
+
+    import dew.checkpoints as checkpointing
+    from dew.checkpoints import PROJECTED, Checkpoints, Keep
+
+    run = args.out.parent / "run"
+    written, writing, go = checkpointing.write_atomically, threading.Event(), threading.Event()
+
+    def held(path, text) -> None:
+        if path.name == PROJECTED and path.parent.name == "3" and not writing.is_set():
+            writing.set()
+            go.wait(120)
+        written(path, text)
+
+    def interrupting() -> None:
+        writing.wait(120)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(1)
+        go.set()
+
+    if jax.process_index() == 0:  # The cut's maker.
+        checkpointing.write_atomically = held
+        threading.Thread(target=interrupting, daemon=True).start()
+    checkpoints, raised = Checkpoints(str(run), keep=Keep(latest=1, every=1, weights_only=True)), None
+    try:
+        fitted(checkpoints, Regression(), steps=4)
+    except BaseException as failure:  # the interrupt's outcome is the report
+        raised = type(failure).__name__
+    finally:
+        checkpointing.write_atomically = written
+        go.set()
+    checkpoints.close()
+    return {"raised": raised, "cut": (run / "3" / PROJECTED).exists()}
 
 
 def replica_local(args) -> dict:
@@ -714,7 +762,7 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "untransported_projection": unclearable, "unlockable_local": unclearable,
          "unlockable_resume": unclearable, "unprunable_save": unclearable, "unlistable_save": unclearable,
          "interrupted_deletion": interrupted_deletion, "replica_local": replica_local,
-         "late_interrupt": late_interrupt,
+         "late_interrupt": late_interrupt, "cut_interrupt": cut_interrupt,
          "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

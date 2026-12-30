@@ -54,9 +54,9 @@ import contextlib
 import copy
 import dataclasses
 import datetime
+import functools
 import json
 import math
-import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
@@ -72,7 +72,7 @@ from dew import _coordination, _records
 from dew._cleanup import attempted
 from dew._coordination import Admitted, agreed, agreed_values, broadcast_from_process_zero, from_every_process
 from dew._files import is_uri, write_atomically
-from dew._interrupts import interrupts_let
+from dew._interrupts import interrupts_held, interrupts_let
 from dew._records import JSON, duration, json_value, record, share, strings
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _commits, _host, _local, _planes
@@ -140,7 +140,7 @@ from dew.checkpoints._replicas import (
     _written,
     _zeros,
 )
-from dew.checkpoints._room import Room, cleared, deletion_settled, landed, need, need_here, written
+from dew.checkpoints._room import Deletion, Room, cleared, deletion_settled, landed, need, need_here, written
 from dew.checkpoints._state_trees import (
     DELTA_ENCODING,
     TreePath,
@@ -637,10 +637,10 @@ class _RankedSteps(preservation.PreservationPolicy):
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
         # it dispatches the save's write, so what the deletion failed on waits for the run's next join.
-        worker, cut = (None, frozenset()) if deleting is None else (deleting[0], deleting[2])
-        if worker is not None and any(not held[checkpoint.step] and checkpoint.step in cut
-                                      for checkpoint in checkpoints):
-            interrupts_let(worker.join)
+        deletion, cut = (None, frozenset()) if deleting is None else deleting
+        if deletion is not None and any(not held[checkpoint.step] and checkpoint.step in cut
+                                        for checkpoint in checkpoints):
+            interrupts_let(deletion.ended.wait)
         self.checkpoints._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
@@ -718,7 +718,7 @@ class _RankedSteps(preservation.PreservationPolicy):
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
     """Delete each of `paths`, keeping what fails in `failures`, of any kind (a bucket's transport error is no
     `OSError`), which the agreement settling the deletion raises on every process
-    (`_room.deletion_settled`)."""
+    (`_room.deletion_settled`): a projection's deletion's work (`_room.Deletion`)."""
     for path in paths:
         try:
             path.rmtree()
@@ -814,7 +814,7 @@ class Checkpoints:
         self._swept = False
         # Process 0's deletion of the items the last projection cut, run behind the pool (`_project`), and
         # what it failed on.
-        self._deleting: tuple[threading.Thread | None, list[Exception], frozenset[int]] | None = None
+        self._deleting: tuple[Deletion | None, frozenset[int]] | None = None
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
         # Why the run these checkpoints keep has no record that rebuilds it (`python_run`).
@@ -1456,8 +1456,7 @@ class Checkpoints:
         plan, self._plan = self._plan, None
         landed(self)
         newest, roles = plan
-        failures: list[Exception] = []
-        workers: list[threading.Thread] = []
+        deletions: list[Deletion] = []
 
         def cut() -> dict[str, list[str]]:
             """Process 0's cut of the steps (its storage's one writer), what a killed save left cleared first,
@@ -1488,20 +1487,26 @@ class Checkpoints:
                 doomed.extend(root / name for name in ROLES if name not in kept and (root / name).exists())
                 cuts[str(step)] = kept
             if doomed:
-                worker = threading.Thread(target=_rmtrees, args=(doomed, failures),
-                                          name="checkpoint projection")
-                worker.start()
-                workers.append(worker)
+                deletions.append(Deletion(functools.partial(_rmtrees, doomed)))
             return cuts
 
-        _, told = agreed_values("a projection's cut of the steps", cut,
-                                lambda cuts: json_value(cuts, "a projection's cut"))
-        cuts = record(told[0], "a projection's cut")
-        if cuts:
-            # Every process holds the cut's deletion, process 0 its worker, which every one settles at one
-            # meeting (`deletion_settled`).
-            worker = workers[0] if workers else None
-            self._deleting = worker, failures, frozenset(int(step) for step in cuts)
+        # The cut made, agreed and held as one: an interrupt lands once every process holds the cut's
+        # deletion, process 0 its worker, or, the cut agreed by none, once process 0's worker has ended (row
+        # 21477: one landing as the agreement let it go left process 0 holding no deletion its peers met it
+        # to settle).
+        with interrupts_held():
+            try:
+                _, told = agreed_values("a projection's cut of the steps", cut,
+                                        lambda cuts: json_value(cuts, "a projection's cut"))
+            except BaseException:
+                for deletion in deletions:
+                    deletion.ended.wait()
+                raise
+            cuts = record(told[0], "a projection's cut")
+            if cuts:
+                # Every process holds the cut's deletion, process 0 its worker, which every one settles at
+                # one meeting (`deletion_settled`).
+                self._deleting = deletions[0] if deletions else None, frozenset(int(step) for step in cuts)
         self._swept = True
         for step, kept in cuts.items():
             payloads = tuple(strings(kept, "a step's kept items"))

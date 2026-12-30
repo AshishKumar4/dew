@@ -179,6 +179,25 @@ def by_owner(phase: str, delete: Callable[[], None]) -> None:
     agreed(phase, lambda: delete() if jax.process_index() == 0 else None)
 
 
+class Deletion:
+    """Process 0's deletion of what a projection cut (`Checkpoints._project`), run behind the pool on a worker
+    of its own: what it failed on (`failures`), and its end (`ended`), an event the worker sets as it returns,
+    whatever it raised, which every wait for it reads; never the worker's `join`, which CPython 3.12 marks
+    ended while the worker runs on where an interrupt lands in it (row 21473: a settle's drain returned at
+    once, the deletion still deleting)."""
+
+    def __init__(self, delete: Callable[[list[Exception]], None]) -> None:
+        self.failures: list[Exception] = []
+        self.ended = threading.Event()
+        threading.Thread(target=self._deleted, args=(delete,), name="checkpoint projection").start()
+
+    def _deleted(self, delete: Callable[[list[Exception]], None]) -> None:
+        try:
+            delete(self.failures)
+        finally:
+            self.ended.set()
+
+
 def deletion_settled(checkpoints: Checkpoints) -> None:
     """The last projection's deletion (`Checkpoints._project`) joined by its owner, every process at one
     meeting (`by_owner`), raising what it failed on on every one: process 0's own failure, a `PeerFailure`
@@ -192,16 +211,17 @@ def deletion_settled(checkpoints: Checkpoints) -> None:
     process's first projection."""
     if (deleting := checkpoints._deleting) is None:
         return
-    worker, failures, _ = deleting
+    deletion, _ = deleting
 
     def joined() -> None:
-        if worker is not None:
-            try:
-                interrupts_let(worker.join)
-            finally:
-                worker.join()
-        if failures:
-            raise failures[0]
+        if deletion is None:
+            return
+        try:
+            interrupts_let(deletion.ended.wait)
+        finally:
+            deletion.ended.wait()
+        if deletion.failures:
+            raise deletion.failures[0]
 
     with interrupts_held():
         try:
