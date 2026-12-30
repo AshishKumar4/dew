@@ -575,19 +575,39 @@ def test_a_gpu_multiplies_an_fp8_releases_codes_by_its_step_scaled_launch(target
     assert len(taken) >= 3 and {route.kernel for route in taken} == {'rime'}, taken
 
 
+def _next_in_fp8(directory):
+    """Qwen3-Next's release stored as Qwen3-Coder-Next-FP8 stores its: every projection in FP8 blocks but
+    those that release's config leaves, its delta nets' queries, keys, values and gates one fused weight."""
+    shutil.copytree(FIXTURES.parent / 'hf/qwen3-next-tiny', directory)
+    stated = json.loads((FIXTURES.parent / 'hf/qwen3-coder-next-fp8/config.json').read_text())
+    config = json.loads((directory / 'config.json').read_text())
+    config['quantization_config'] = stated['quantization_config']
+    (directory / 'config.json').write_text(json.dumps(config))
+    weights = directory / 'model.safetensors'
+    tensors = load_file(weights)
+    kept = ('.gate.', '.shared_expert_gate.', '.in_proj_ba.', 'embed_tokens', 'lm_head')
+    converted = [name for name, tensor in tensors.items() if tensor.ndim == 2 and name.endswith('.weight')
+                 and not any(part in name for part in kept)]
+    save_file(encoded_form(codecs.fp8_blocks(), tensors, converted), weights)
+    return directory
+
+
 @attending('reference')
-def test_an_fp8_release_serves_its_weights_as_its_own_codes(tmp_path):
-    """Loaded with `packed_weights`, every weight an FP8 release stores quantized is held as its stored codes
-    and computes on par with the release decoded, its inputs rounded alike (check 1); it writes every stored
-    byte back. Loaded on its weights alone, where no product reads FP8 rows, it packs none."""
-    directory = FIXTURES.parent / 'hf/minimax-m2-fp8-tiny'
+@pytest.mark.parametrize('source', ['minimax-m2', 'qwen3-next'])
+def test_an_fp8_release_serves_its_weights_as_its_own_codes(source, tmp_path):
+    """Loaded with `packed_weights`, every weight an FP8 release stores quantized is held as its stored codes,
+    one it stores fused as each Linear's own columns of them, and computes on par with the release decoded,
+    its inputs rounded alike (check 1); it writes every stored byte back. Loaded on its weights alone, where
+    no product reads FP8 rows, it packs none."""
+    directory = (FIXTURES.parent / 'hf/minimax-m2-fp8-tiny' if source == 'minimax-m2'
+                 else _next_in_fp8(tmp_path / 'source'))
     stored = load_shards(directory)
     packed, dense, wide = (Pretrained.load(directory, dtype=dtype, packed_weights=held) for dtype, held in (
         ('bfloat16', True), ('bfloat16', False), ('float32', False)))
     held = [leaf for leaf in jax.tree.leaves(packed.variables[QUANTIZATION], is_leaf=lambda leaf: isinstance(
         leaf, formats.Fp8Bank)) if isinstance(leaf, formats.Fp8Bank)]
-    counted = sum(len(bank.codes) if bank.codes.ndim == 3 else 1 for bank in held)
-    assert counted == sum(name.endswith('_scale_inv') for name in stored) > 0
+    assert sum(bank.codes.size for bank in held) == sum(
+        tensor.size for name, tensor in stored.items() if name + '_scale_inv' in stored) > 0
 
     def scores(loaded):
         return jax.jit(lambda ids: loaded.model.apply(loaded.variables, ids))

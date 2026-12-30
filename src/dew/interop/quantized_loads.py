@@ -461,6 +461,25 @@ def _bind_stacked_bank(bank: PackedBank, stack: decoder_parts.Stacked,
     return True
 
 
+def _bind_fused(bank: PackedBank, layout: WeightLayout, params: dict, held: dict) -> bool:
+    """Bind the packed matrix `[in, out]` of a weight its source stores fused along its outputs (Qwen3-Next's
+    `in_proj_qkvz`): each Linear's kernel its `layout` splits the weight into takes the bank's columns the
+    layout restores of it, so the dense load, this binding and the export read one mapping, no value
+    decoded."""
+    paths = [path[1:] for path in layout.paths]
+    if (len(paths) < 2 or layout.expert_index is not None or layout.padded or len(layout.shape) != 2
+            or any((whole[0], whole[-1]) != ("params", "kernel") for whole in layout.paths)):
+        return False
+    rows = np.broadcast_to(np.arange(layout.shape[0], dtype=np.int32)[:, None], layout.shape)
+    places = layout.restored(rows, [tuple(params[path].shape) for path in paths])
+    if any(place.ndim != 2 or np.any(place != place[:1]) for place in places):
+        return False
+    for path, place in zip(paths, places, strict=True):
+        del params[path]
+        held[path] = _selected_columns(bank, place[0])
+    return True
+
+
 def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, PackedBank], *,
                 stacks: Mapping[str, decoder_parts.Stacked] | None = None) -> Variables:
     """`variables` with each packed bank (`packed_banks`) in `QUANTIZATION` under the path its source name's
@@ -468,7 +487,8 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     layout reads as it stands (gpt-oss's experts, `[experts, in, out]`, which the expert layers read so,
     `dew.nn.dense.packed_matrix`) or a Linear's kernel its layout transposes from the source's
     `[out, in]` (a ModelOpt weight's, packed `[in, out]` already, which the layer reads so,
-    `dew.nn.dense.packed_matrix`); or, for a stack's members each its own matrix (a ModelOpt source's
+    `dew.nn.dense.packed_matrix`), or those of the Linears one weight holds fused, each its own columns
+    (`_bind_fused`); or, for a stack's members each its own matrix (a ModelOpt source's
     `experts.<k>.<projection>`, row 11674), the members stacked in their experts' order into the one bank
     `[experts, in, out]` their stacked leaf's layouts bind (`_stacked_members`), each member's tensor scale
     its own; any other binding is refused, naming the weight, which a load without `packed_weights`
@@ -510,6 +530,8 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
         dense = len(bank.shape) == 2
         if (layout is None and not dense and stack is not None
                 and _bind_stacked_bank(bank, stack, bound, params, held)):
+            continue
+        if layout is not None and dense and _bind_fused(bank, layout, params, held):
             continue
         if layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params" or (
                 layout.concatenate is not None or layout.expert_index is not None or layout.padded
