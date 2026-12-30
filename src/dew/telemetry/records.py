@@ -186,7 +186,8 @@ class StepLaunched:
     """The kernels a step a run compiled launches (`dew.training._lowering.KernelReport.record` of its
     executable, `realized`: each launch by what ran it, and the Rime composite it was planned as), read by
     its FLOP count's own read of its module and recorded once the run ends, by the digest of the batch
-    signature it was compiled for (`StepCompiled.signature`)."""
+    signature it was compiled for (`StepCompiled.signature`), each plan a contest ran by a digest of its own
+    (`dew.training.contest.Contest.launching`), which a profile window that ran it names."""
     signature: str
     kernels: JSON
 

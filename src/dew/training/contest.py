@@ -206,10 +206,30 @@ class Contest:
 
     def held(self, run: FitRun, signature: Hashable) -> None:
         """Its entry in `run`'s steps (`FitRun.hold_step`), which settling holds the one taken at, and what
-        the run's plan launches the run's there, made once (`Contestant.launched`; row 21279: the run's
-        steps made it again, each role's callbacks twice), which settling replaces (`take`)."""
+        each of its plans launches (`launching`), made once (`Contestant.launched`; row 21279: the run's
+        steps made the plan's again, each role's callbacks twice)."""
         self.entry = (weakref.ref(run), signature)
-        run.launched[signature] = self.contestants[0].launched
+        for which, contestant in enumerate(self.contestants):
+            self.launching(which, contestant)
+
+    def launching(self, which: int, contestant: Contestant) -> None:
+        """What `contestant`, the plan `which` names, launches, the run's under a key and a digest of its own
+        (`FitRun.signatures`), by which a profile window that ran it names it (`ran`) and the run's end
+        records it (`StepLaunched`): each plan's its own, whichever the contest takes (row 21309: settling
+        put the taken plan's in the other's place, and a window that ran the plan let go read the taken
+        one's launches)."""
+        from dew.training.trainer import signature_digest
+
+        if (owner := self.owner()) is not None:
+            run, signature = owner
+            run.launched[(signature, which)] = contestant.launched
+            run.signatures[(signature, which)] = signature_digest((signature, which))
+
+    def ran_by(self, which: int) -> None:
+        """The plan `which` names the one the run's latest step ran (`FitRun.signature`, `launching`)."""
+        if (owner := self.owner()) is not None:
+            run, signature = owner
+            run.signature = run.signatures.get((signature, which))
 
     def met(self, size: int, opened: bool) -> bool:
         """Whether it runs a state another step laid out last (`dew.training._fit.FitRun.keyed`), its window
@@ -237,9 +257,11 @@ class Contest:
 
     def __call__(self, state: TrainState, batch: Batch, /, sampled: bool = False) -> tuple:
         if branched():
+            self.ran_by(0 if self.taken is None else self.taken[0])
             return self.plan.step(state, batch, sampled)
         if self.taken is not None:
             which, taken = self.taken
+            self.ran_by(which)
             stepped = taken.step(state, batch, sampled)
             self.ran = (which, stepped[0].window_size)
             return stepped
@@ -251,6 +273,7 @@ class Contest:
         if not joined and not self.begun:
             self.begun, self.whole, self.update, self.inspected = True, True, 0.0, False
         self.inspected = self.inspected or (sampled and not joined)
+        self.ran_by(running)
         began = time.perf_counter()
         stepped = jax.block_until_ready(self.contestants[running].step(state, batch, sampled))
         self.update += 0.0 if joined else time.perf_counter() - began
@@ -310,21 +333,18 @@ class Contest:
             self.take(0, Settled("plan", by=by, floored=floored), active=True)
             return
         self.contestants, self.order = (self.contestants[0], challenger), ORDER
+        self.launching(1, challenger)
         self.at, self.seconds = 0, ([], [])
         self._entered(sum(each.code for each in self.contestants))
 
     def take(self, which: int, settled: Settled, *, active: bool) -> None:
         """Take `contestants[which]` from here on: held at the run's steps entry at its own count and code,
-        what it launches the run's (`FitRun.launched`), `settle` handed it, the one it lets go (none where its
-        challenger was never compiled, `Deferred`), how it `settled` and whether it is `active`, the state the
-        run holds its step's."""
+        `settle` handed it, the one it lets go (none where its challenger was never compiled, `Deferred`),
+        how it `settled` and whether it is `active`, the state the run holds its step's."""
         taken = self.contestants[which]
         gone = self.contestants[1 - which] if len(self.contestants) > 1 else None
         self.taken, self.contestants, self.joining, self.deferred = (which, taken), (taken,), None, None
         self._entered(taken.code)
-        if (owner := self.owner()) is not None:
-            run, signature = owner
-            run.launched[signature] = taken.launched
         self.settle(taken, gone, settled, active)
 
     def owner(self) -> tuple[FitRun, Hashable] | None:

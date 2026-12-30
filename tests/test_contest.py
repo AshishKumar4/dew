@@ -110,6 +110,8 @@ class _Run:
 
     def __init__(self):
         self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
+        self.signatures: dict = {}
+        self.signature: str | None = None
 
 
 def _held(contest: Contest, code: int, run: _Run | None = None, signature: str = "signature") -> _Run:
@@ -138,7 +140,7 @@ def test_a_contest_runs_the_two_in_turn_and_holds_the_faster_as_its_signatures_o
     assert run.compiled.values() == [(contest, "challenger")] and run.compiled.bytes == 7
     # Each turn held its entry again, no compile made (row 21311).
     assert run.compiled.made == 1, run.compiled.made
-    assert run.launched == {"signature": "challenger"} and faked.laid == []
+    assert faked.laid == []
     _run(contest, 2, state)
     assert ran[len(ORDER):] == ["challenger"] * 2, ran
 
@@ -170,7 +172,7 @@ def test_a_save_inside_a_contest_settles_on_the_runs_plan_and_states_that_plans_
     saved = settle_for_save(run, state)
     assert faked.laid == laid and (saved is state) == (not laid), faked.laid
     assert settled == [("plan", "challenger", Settled("plan", by="a save"), True)], settled
-    assert run.launched == {"signature": "plan"} and run.compiled.values() == [(contest, "plan")]
+    assert run.compiled.values() == [(contest, "plan")]
     _run(contest, 2, saved)
     assert ran == [("plan", "challenger")[each] for each in ORDER[:updates]] + ["plan"] * 2, ran
 
@@ -366,18 +368,26 @@ def test_a_search_under_autopgle_holds_no_challenger_beside_the_plan_it_guides()
         jax.config.update("jax_enable_pgle", enabled)
 
 
-def test_a_contests_runs_steps_launch_its_plans_record_made_once(faked):
-    """A contest held in a fit's steps (`FitRun.hold_step`) states what its plan launches as the record its
-    plan's contestant made (`Contestant.launched`), none made again for the same plan, whose role callbacks
-    would log each read twice (row 21279); settling states the taken plan's."""
+def test_a_contests_runs_steps_launch_each_plans_record_made_once_by_the_plan_that_ran(faked):
+    """A contest held in a fit's steps (`FitRun.hold_step`) states what each plan launches as the record its
+    contestant made (`Contestant.launched`), none made again for the same plan, whose role callbacks would
+    log each read twice (row 21279), each under a digest of its own, and names each call's plan the run's
+    latest (`FitRun.signature`), which a profile window that stops there records: the plan let go keeps its
+    own, so a window that ran it reads its launches, not the plan taken's (row 21309)."""
     ran, settled = [], []
     plans = (_contestant(faked, 2.0, "plan", ran, 3, 2), _contestant(faked, 1.0, "challenger", ran, 4, 4))
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _Run()
     FitRun.hold_step(run, "signature", (contest, contest.counted), object(), None, "program")
-    assert run.launched == {"signature": "plan"} and run.compiled.bytes == 7 and run.splits == {}
-    _run(contest, len(ORDER))
-    assert run.launched == {"signature": "challenger"}, run.launched
+    plan, challenger = (run.signatures[("signature", which)] for which in (0, 1))
+    assert run.launched == {("signature", 0): "plan", ("signature", 1): "challenger"}, run.launched
+    assert plan != challenger and run.compiled.bytes == 7 and run.splits == {}
+    named = []
+    for _ in ORDER:
+        _run(contest, 1)
+        named.append(run.signature)
+    assert named == [(plan, challenger)[each] for each in ORDER] and settled[0][0] == "challenger", named
+    assert run.launched == {("signature", 0): "plan", ("signature", 1): "challenger"}, run.launched
 
 
 def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_holds():
