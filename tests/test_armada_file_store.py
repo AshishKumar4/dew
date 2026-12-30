@@ -55,7 +55,7 @@ def test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_pre
 
 
 @pytest.mark.parametrize("body", [bytes(4096), b"one" * 1000, json.dumps(["row"] * 5000).encode()],
-                         ids=["all zero", "kept as it is", "kept compressed"])
+                         ids=["all zero", "stored", "compressed"])
 def test_a_version_is_read_once_all_its_bytes_have_come_and_never_before(tmp_path, body):
     """A mount names a version, its size right, before all its bytes have come, zeros for the rest: a record
     read so ended the task that parsed it. An object of zeros is one as any other."""
@@ -75,14 +75,25 @@ def test_a_version_is_read_once_all_its_bytes_have_come_and_never_before(tmp_pat
     assert store.get("records/a") == body
 
 
-def test_a_version_from_before_digests_is_read_as_it_is(tmp_path):
+@pytest.mark.parametrize("earlier", [b'{"key": "a"}', r2.PACKED + zlib.compress(b'{"key": "a"}', 1)],
+                         ids=["kept as it was", "compressed"])
+def test_a_version_is_its_writers_alone_whichever_client_wrote_it(tmp_path, earlier):
+    """Clients from before a version's digest write beside this one while trains hold both. Of two that would
+    make a version, the first to link it has made it whole, and the other leaves nothing it is read by."""
     store = FileStore(tmp_path)
-    store.put("records/a", b"one")
-    [digest] = store.versions("records/a").glob(f"*{r2.DIGEST}*")
-    digest.unlink()
-    assert store.get("records/a") == b"one"
-    store.put("records/a", b"two")
-    assert store.get("records/a") == b"two"
+    store.put("records/a", b"first")
+    directory = store.versions("records/a")
+    (directory / f"{2:0{r2.WIDTH}d}").write_bytes(earlier)
+    held = sorted(path.name for path in directory.iterdir())
+    assert not store.linked("records/a", 2, b"another")
+    assert store.read("records/a") == (2, b'{"key": "a"}')
+    assert store.linked("records/a", 3, b"third") and not store.linked("records/a", 3, b"another")
+    assert store.read("records/a") == (3, b"third")
+    assert {path.name for path in directory.iterdir()} - {*held} == {
+        f"{3:0{r2.WIDTH}d}", f"{2:0{r2.WIDTH}d}.superseded"}
+    # And an earlier client reads this one's: zlib's stream, whatever follows it.
+    written = (directory / f"{3:0{r2.WIDTH}d}").read_bytes()
+    assert zlib.decompress(written.removeprefix(r2.PACKED)) == b"third"
 
 
 def test_directory_prefixes_do_not_walk_class_contents(tmp_path, monkeypatch):
@@ -165,8 +176,9 @@ def test_racing_writers_in_separate_processes_lose_no_swap_and_take_no_version_t
     assert json.loads(FileStore(tmp_path / "store").get("epochs/row"))["epoch"] == won[-1][1]
     directory = tmp_path / "store" / "epochs" / "row.v"
     kept = os.listdir(directory)
-    for version,winner in won:
-        assert json.loads((directory/f'{version:012d}').read_bytes())['epoch']==winner
+    for version, winner in won:
+        written = (directory / f"{version:0{r2.WIDTH}d}").read_bytes()
+        assert json.loads(zlib.decompress(written.removeprefix(r2.PACKED)))["epoch"] == winner
     assert not [name for name in kept if name.startswith(".")]
 
 
@@ -182,7 +194,7 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
 
 
 def test_a_json_body_is_kept_compressed_and_reads_whole_held_to_the_readers_limit(tmp_path):
-    """A JSON body past a block is kept compressed (`r2.PACKED`), any other as it is; it reads as it was
+    """A JSON body past a block is kept compressed (`r2.PACKED`), any other at its size; it reads as it was
     written, its length and its ETag the whole's, and past the reader's limit it is refused, small as its file
     is."""
     store = FileStore(tmp_path)
@@ -190,12 +202,11 @@ def test_a_json_body_is_kept_compressed_and_reads_whole_held_to_the_readers_limi
     store.put("records/a", whole)
     assert store.read("records/a") == (1, whole)
     kept = {}
-    for name, body in (("json", whole), ("small", b'{"key": "a"}'), ("program", bytes(range(256)) * 64)):
+    for name, body in (("json", whole), ("small", b'{"key": "a"}'), ("program", bytes(range(256)) * 640)):
         store.put(f"records/{name}", body)
-        kept[name] = (tmp_path / f"records/{name}.v/{1:0{r2.WIDTH}d}").read_bytes()
-        assert store.get(f"records/{name}") == body
-    assert kept["json"] == r2.PACKED + zlib.compress(whole, 1) and len(kept["json"]) < len(whole) / 4
-    assert kept["small"] == b'{"key": "a"}' and kept["program"] == bytes(range(256)) * 64
+        kept[name] = (tmp_path / f"records/{name}.v/{1:0{r2.WIDTH}d}").stat().st_size
+        assert store.get(f"records/{name}", limit=len(body)) == body
+    assert kept["json"] < len(whole) / 4 and kept["program"] < 256 * 640 * 1.001
     with store.request("GET", "records/a") as reply:
         assert reply.headers["Content-Length"] == str(len(whole)) and reply.body.whole() == whole
     with pytest.raises(ValueError):
