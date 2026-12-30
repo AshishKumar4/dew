@@ -351,9 +351,9 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     """A layer whose release declares its experts' inputs quantized, its banks dense or packed as the release
     stores them, on par with vLLM's arithmetic (check 1). A scale of a row's own largest follows its routing
     weight, which the combine takes; MXFP8's powers of two do not, so the hidden rows take it before their
-    rounding, whether the rows stay on their device, under a capacity or none, are exchanged between two, or
-    a tensor axis splits the hidden features into shares of whole blocks, their down sums added before one
-    rounding. An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
+    rounding: the rows on their device, under a capacity or none, exchanged between two, or the hidden
+    features split by a tensor axis into shares of whole blocks, whose down sums are added before they round.
+    An FP8 row has two blocks of a scale each. On a Blackwell the packed layer's products are `launched` over
     its rows' codes (`coded_launches.CODED`), here as those launches' own meaning. A packed layer's input and
     routing weights take their gradients either way, each token's routes summed wide and rounded once."""
     # Six routes a token: added in bfloat16, their cotangents' roundings show past the check.
