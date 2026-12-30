@@ -388,7 +388,8 @@ class _SequentialIterator(grain.DatasetIterator):
             row = next(self.rows, _ENDED)
             if row is not _ENDED:
                 return row
-            self._last = self._read()
+            if (passes := reached(self.rows.get_state())) is not None:
+                self._last[str(self.place)] = passes
             self.rows.close()
             self.rows, self.place = None, self.place + 1
         raise StopIteration
@@ -399,7 +400,7 @@ class _SequentialIterator(grain.DatasetIterator):
 
     def _read(self, rows: object = None) -> dict[str, object]:
         """What each place reached when last read (`READ`), the open place's as `rows`, its position, or as it
-        stands, holds it."""
+        stands, holds it: a copy, a position's, of what it keeps (`_last`)."""
         if self.rows is None:
             return dict(self._last)
         passes = reached(self.rows.get_state() if rows is None else rows)
