@@ -4,7 +4,9 @@ and a pool's save that commits on every process or on none, whatever each proces
 (`_commits`)."""
 
 import contextlib
+import dataclasses
 import errno
+import fcntl
 import hashlib
 import os
 import shutil
@@ -46,7 +48,7 @@ from test_multiprocess import (
 
 from dew.checkpoints import Checkpoints, Keep
 from dew.checkpoints._room import MARGIN, need
-from dew.checkpoints._step_records import step_header
+from dew.checkpoints._step_records import selecting, step_header
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointSkipped
 from dew.training import Layout, Trainer, TrainerAdvanced
@@ -385,6 +387,54 @@ def test_a_local_step_written_again_is_read_where_each_of_its_saves_stands(tmp_p
     assert (reader.latest, reader.local_save(2)) == (2, second)
 
 
+@pytest.mark.parametrize("moved", ["set_aside", "deleted"])
+def test_a_local_save_a_second_handle_chose_stands_whole_until_its_read_ends(tmp_path, monkeypatch, moved):
+    """A second handle on a run's directories chooses the local save of step 2 (`selecting`), and the run
+    then moves that save: writing step 2 again, which sets it aside, or making room for step 4, which
+    deletes it. The move waits until the handle's read ends (`Checkpoints.standing`), so the handle
+    restores the save it chose, whole (Code-12's review of the set-aside: a handle listing the save before
+    the rewrite opened it after, its metadata gone, or the new save). Its waiting move is told by the
+    lock the run asks of the step's directory, then the move goes on."""
+    state = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
+        Loader(lambda partition: Counting(), None, None, BATCH), steps=2)
+    local = str(tmp_path / "local")
+    writer = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
+    writer.save_local(2, state, None)
+    writer.wait()
+    first = writer.local_save(2)
+    reader = Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=1)
+    chosen, asked, outcome = threading.Event(), threading.Event(), []
+    flock = fcntl.flock
+
+    def flocking(fd, operation):
+        if operation & fcntl.LOCK_EX and threading.current_thread() is threading.main_thread():
+            asked.set()
+        return flock(fd, operation)
+
+    def reading() -> None:
+        with selecting(reader):
+            chosen.set()
+            outcome.append(asked.wait(30))
+            restored, _ = reader.restore(state, 2)
+            outcome.append(int(restored.step))
+
+    monkeypatch.setattr(fcntl, "flock", flocking)
+    thread = threading.Thread(target=reading)
+    thread.start()
+    assert chosen.wait(30)
+    later = dataclasses.replace(state, step=state.step + 5)
+    if moved == "set_aside":
+        writer.save_local(2, later, None)
+    else:
+        writer.save_local(3, later, None)
+        writer.wait()
+        writer.save_local(4, later, None)
+    thread.join()
+    writer.wait()
+    assert outcome == [True, int(state.step)], outcome
+    assert (writer.local_save(2) not in (None, first)) if moved == "set_aside" else writer.latest == 4
+
+
 @pytest.mark.parametrize("faults", ["continue", "raise"])
 def test_a_local_step_written_again_keeps_its_earlier_copy_until_the_new_one_lands(tmp_path, faults):
     """A step whose copy a host's disk holds, written there again, the new write failing with no space as it
@@ -602,11 +652,14 @@ def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every
     projection clears what a killed save left, as it clears a save that failed for room, as its projection's
     worker deletes the payloads a step kept for its weights alone no longer holds, or as it starts that
     worker: every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
-    left waiting for a process 0 that never came to their meeting."""
+    left waiting for a process 0 that never came to their meeting. As `unlockable_local`, process 0's lock
+    of its local directory, as its local save's room deletes a save there, is refused (`_local.standing`):
+    the agreement on that room ends both alike."""
     flags = {"script": ROOM_WORKER, "devices": 1}
     modes = ("unclearable_projection", "unclearable_save", "undeletable_projection",
-             "unstartable_projection", "untransported_projection")
-    owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError"}
+             "unstartable_projection", "untransported_projection", "unlockable_local")
+    owners = {"unstartable_projection": "RuntimeError", "untransported_projection": "TransportError",
+              "unlockable_local": "OSError"}
     pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)
     for mode, reports in zip(modes, pools, strict=True):
         owner = owners.get(mode, "PermissionError")

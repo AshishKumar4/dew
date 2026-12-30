@@ -493,7 +493,8 @@ class TrainerConfig:
         else:
             read = None
             checkpoints = self.checkpoints(name)
-        with checkpoints:
+        # Its local saves standing from their choice through the last read of the step chosen.
+        with checkpoints, checkpoints.standing():
             selected = Selected.of(checkpoints, None if read is None else read.selected)
             if read is None:
                 read = ResumeRead(checkpoints, selected)

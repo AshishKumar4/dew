@@ -127,12 +127,14 @@ class Selected:
 @contextlib.contextmanager
 def selecting(checkpoints: Checkpoints | None, prepared: Selected | None = None
               ) -> Iterator[contextlib.ExitStack]:
-    """One lifetime from choosing a step through placing its arrays. Nested readers borrow that scope."""
+    """One lifetime from choosing a step through placing its arrays, its local saves standing as they were
+    chosen (`Checkpoints.standing`). Nested readers borrow that scope."""
     if checkpoints is not None and checkpoints._reading_resume is not None:
         yield checkpoints._reading_resume[1]
         return
     with contextlib.ExitStack() as scope:
         if checkpoints is not None:
+            scope.enter_context(checkpoints.standing())
             checkpoints._reading_resume = (prepared or Selected.of(checkpoints), scope)
 
             @scope.callback

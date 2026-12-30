@@ -7,6 +7,7 @@ backend opens.
 
 from __future__ import annotations
 
+import errno
 import threading
 from pathlib import Path
 
@@ -324,6 +325,8 @@ def unclearable(args) -> dict:
     from dew.checkpoints import Checkpoints, Keep, _room
 
     run = str(args.out.parent / "run")
+    if args.mode == "unlockable_local":
+        return unlockable_local(args)
     name, module = {"unclearable_projection": ("cleared", checkpointing),
                     "unclearable_save": ("cleared", _room),
                     "undeletable_projection": ("_rmtrees", checkpointing),
@@ -369,6 +372,36 @@ def unclearable(args) -> dict:
         return {"raised": type(failure).__name__}
     finally:
         setattr(module, name, held)
+    return {"raised": None}
+
+
+def unlockable_local(args) -> dict:
+    """Two processes copying every step of a fit to their own disks, process 0's lock of its local directory
+    refused as the room for its third copy deletes its first (`_local.standing`): reports the failure each
+    process raised."""
+    import fcntl
+    from unittest import mock
+
+    import jax
+    from affine_run import Regression
+
+    from dew.checkpoints import Checkpoints
+
+    flock = fcntl.flock
+
+    def refused(fd, operation):
+        if operation & fcntl.LOCK_EX and jax.process_index() == 0:
+            raise OSError(errno.ENOLCK, "No locks available")
+        return flock(fd, operation)
+
+    checkpoints = Checkpoints(str(args.out.parent / "run"), local_directory=str(args.out.parent / "local"),
+                              local_every=1)
+    try:
+        with mock.patch.object(fcntl, "flock", refused):
+            fitted(checkpoints, Regression(), steps=4)
+        checkpoints.close()
+    except Exception as failure:
+        return {"raised": type(failure).__name__}
     return {"raised": None}
 
 
@@ -514,7 +547,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "unclearable_projection": unclearable, "unclearable_save": unclearable,
          "undeletable_projection": unclearable, "unstartable_projection": unclearable,
          "local_backend_full": local_backend_full, "local_open_refused": local_backend_full,
-         "untransported_projection": unclearable, "skewed_commit": skewed_commit,
+         "untransported_projection": unclearable, "unlockable_local": unclearable,
+         "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 
 

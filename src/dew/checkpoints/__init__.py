@@ -716,9 +716,8 @@ class _RankedSteps(preservation.PreservationPolicy):
 
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[Exception]) -> None:
-    """Delete each of `paths`, keeping what fails in `failures`, whatever its kind (a bucket's transport
-    error is no `OSError`), for the agreement that settles the deletion to raise on every process
-    (`Checkpoints._deleted`): a failure this thread let end it was heard by none."""
+    """Delete each of `paths`, keeping what fails in `failures`, of any kind (a bucket's transport error is no
+    `OSError`), which the agreement settling the deletion raises on every process (`Checkpoints._deleted`)."""
     for path in paths:
         try:
             path.rmtree()
@@ -1182,7 +1181,6 @@ class Checkpoints:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
-
         self._recovery, self._local_place = None, None
         inventory = _local.held(self)
         found = _local.readable(self, inventory,
@@ -1249,9 +1247,12 @@ class Checkpoints:
     def path(self, step: int) -> str:
         return str(epath.Path(self.directory) / str(step))
 
+    def standing(self) -> contextlib.AbstractContextManager[None]:
+        """A scope in which this process's local saves stand as this handle lists them (`_local.standing`)."""
+        return contextlib.nullcontext() if self.local_directory is None else _local.standing(self)
+
     def source(self, step: int) -> str:
-        """The selected tier's directory: of a local save, where it stands (`_local.root`: its step's place,
-        or the copies set aside), naming the surviving replica's for a process that lost its copy."""
+        """The selected tier's directory: a local save's where it stands (`_local.root`), or its replica's."""
         return self._local_source(step) if step == self._local_latest() else self.directory
 
     def _local_source(self, step: int) -> str:
@@ -2494,3 +2495,6 @@ class Checkpoints:
         if self._unlanded is not None and self._unlanded[0] == step:
             self.wait()
         return step in self._lacking
+
+
+_local.stand_reads(Checkpoints)
