@@ -393,6 +393,9 @@ class _KeepAccepted:
 
 COUNTER = "dew.corpus_counts"
 """A corpus counter's key in its Grain position."""
+PASS = "dew.pass"
+"""The pass of indexed rows a stream reads in its position (`dew.data.passes.IndexedStream`): from 0, which a
+position before it was named holds."""
 NUMBERS = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == COUNT)
 BY_KIND = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == KINDS)
 
@@ -1224,33 +1227,38 @@ class _NamedTuple(Protocol):
     def _make(self, iterable: Sequence[object]) -> Sequence[object]: ...
 
 
-def rewound(start: Mapping[str, object], current: Mapping[str, object]) -> Mapping[str, object]:
+def rewound(start: Mapping[str, object], current: Mapping[str, object], *,
+            advancing: bool = False) -> Mapping[str, object]:
     """`start`, the position a repeat rewinds its pass to, with each counter's counts as `current`
     holds them (`COUNTER`: its counts, run of rejections and warning): a pass read again goes on
-    counting the corpus, where a restored position replaces its counts. Every other part of a
-    position is the iterator's own and is left as `start` has it. A mix's corpus the pass had not
-    opened at its start (`_MixRead`'s `_UNOPENED`) is rewound to that, carrying the position it holds
-    now, open or not, whose counters, every one its stages keep, it takes on as it opens again."""
+    counting the corpus, where a restored position replaces its counts. Where the repeat reads each pass
+    as its own (`advancing`), the indexed rows under it read the pass after the one `current` holds
+    (`PASS`). Every other part of a position is the iterator's own and is left as `start` has it. A mix's
+    corpus the pass had not opened at its start (`_MixRead`'s `_UNOPENED`) is rewound to that, carrying
+    the position it holds now, open or not, whose counters, every one its stages keep, it takes on as it
+    opens again."""
     if _UNOPENED in start:
         return {_UNOPENED: current.get("parent", current.get(_UNOPENED))}
     shared = [key for key in start if key in current]
-    parts = _rewound_parts([start[key] for key in shared], [current[key] for key in shared])
+    parts = _rewound_parts([start[key] for key in shared], [current[key] for key in shared], advancing)
     kept = {**start, **dict(zip(shared, parts, strict=True))}
     if COUNTER in start and COUNTER in current:
         kept[COUNTER] = current[COUNTER]
+    if advancing and PASS in start and PASS in current:
+        kept[PASS] = integer(current[PASS], "a pass of indexed rows") + 1
     return kept
 
 
-def _rewound_parts(start: Sequence[object], current: Sequence[object]) -> Sequence[object]:
+def _rewound_parts(start: Sequence[object], current: Sequence[object], advancing: bool) -> Sequence[object]:
     """Each part of a position rewound against its place in `current` (`rewound`): the mappings and
     the lists and tuples of one length are walked, rebuilt as what they were, and anything else
     is the iterator's own and kept."""
     parts: list[object] = []
     for value, now in zip(start, current, strict=True):
         if isinstance(value, Mapping) and isinstance(now, Mapping):
-            parts.append(rewound(value, now))
+            parts.append(rewound(value, now, advancing=advancing))
         elif isinstance(value, (list, tuple)) and isinstance(now, (list, tuple)) and len(value) == len(now):
-            inner = _rewound_parts(value, now)
+            inner = _rewound_parts(value, now, advancing)
             parts.append(list(inner) if isinstance(value, list)
                          else value._make(inner) if isinstance(value, _NamedTuple) else tuple(inner))
         else:

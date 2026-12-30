@@ -520,6 +520,47 @@ def test_a_read_cut_per_share_draws_each_row_of_a_share_once_a_pass_in_an_order_
             assert len(list(itertools.islice(stream, 9))) == 9
 
 
+def _halves(row) -> list[dict]:
+    """Each row's two halves, `10 i` and `10 i + 1`."""
+    return [{"i": row["i"] * 10}, {"i": row["i"] * 10 + 1}]
+
+
+def _held(batch) -> list[int]:
+    """The documents a packed batch holds in order, each document's tokens one value of its own, or each
+    row's index."""
+    if "text" in batch:
+        return [token for row in np.asarray(batch["text"]) for token in dict.fromkeys(row.tolist()) if token]
+    return np.asarray(batch["i"]).tolist()
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_stream_repeated_before_its_batch_reads_each_pass_of_its_shuffle_as_its_own(read):
+    """A training read whose chain repeats nowhere, its whole shuffle followed by a step that streams, a pack
+    (which ends each pass with what it holds) or an expansion, repeats that stream before its batch: each
+    pass reads its own pass of the shuffled rows, each row once in an order of its own, as a repeat of
+    indexed rows draws them, and a read restored inside a later pass reads on alike (row 21235: each pass
+    replayed the first's order, Grain's repeat of a stream restoring the pass's start)."""
+    from saved_share_reads import whole
+
+    documents = Memory([{"text": np.full(2 + index % 6, 300 + index, np.int32)} for index in range(12)])
+    packed = documents.shuffle(seed=1).pack(16, fields=("text",)).batch(2)
+    halved = Memory([{"i": np.int64(index)} for index in range(8)]).shuffle(seed=1).flat_map(
+        _halves, identity="halves@1").batch(4)
+    for chain, size in ((packed, 12), (halved, 16)):
+        data = compile(chain, read=read, seed=0, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            batches = list(itertools.islice(stream, 5))
+            state = stream.get_state()
+            batches += list(itertools.islice(stream, 7))
+        held = [item for batch in batches for item in _held(batch)]
+        passes = [held[at:at + size] for at in range(0, 3 * size, size)]
+        assert all(len(set(each)) == size == len(set(passes[0]) | set(each)) for each in passes)
+        assert passes[0] != passes[1] != passes[2] != passes[0]
+        with positioned(data.train, state=state) as reader:
+            resumed = [whole(batch) for batch in itertools.islice(reader, 7)]
+        assert resumed == [whole(batch) for batch in batches[5:]]
+
+
 @pytest.mark.parametrize("name", ["cut_share", "renamed_packs", "apart_join", "two_fields",
                                   "two_fields_carried", "overwritten", "overwritten_validity",
                                   "renamed_overwritten", "inventoried", "masked_apart"])

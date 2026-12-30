@@ -1,5 +1,6 @@
 """A stream a repeat reads pass after pass (`dew.data.lowering._repeated`), each pass going on counting its
-corpus, a pass that yields no row refused where that is certain to repeat."""
+corpus and reading the indexed rows under it as its own pass of them (`IndexedStream`), a pass that yields
+no row refused where that is certain to repeat."""
 
 from __future__ import annotations
 
@@ -8,9 +9,11 @@ from collections.abc import Sequence
 
 import grain.python as pygrain
 
+from dew._records import integer
 from dew.data.analysis import _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import Streak, rewound
+from dew.data.mixing import PASS, Streak, rewound, sliced
+from dew.data.ordering import Placed
 from dew.data.pipeline import (
     Artifact,
     Configured,
@@ -33,6 +36,22 @@ _log = logging.getLogger("dew.data.lowering")
 def varies(stage: Stage) -> bool:
     return (isinstance(stage, (RandomMap, Native)) or (isinstance(stage, Configured) and stage.random)
             or _volatile(stage))
+
+
+def moving(stages: Sequence[Stage], *, advancing: bool) -> tuple[str, ...]:
+    """The steps of `stages`, those a stream's repeat reads each pass through, that may make another row on a
+    later pass: a step that varies, and where each pass reads its own pass of the indexed rows (`advancing`),
+    a shuffle a cut follows, which keeps other rows each pass."""
+    named: list[str] = []
+    shuffles: list[str] = []
+    for stage in stages:
+        if varies(stage):
+            named.append(_identity(stage).name)
+        elif advancing and isinstance(stage, Shuffle):
+            shuffles.append(_identity(stage).name)
+        elif isinstance(stage, (Slice, Limit)):
+            named.extend(shuffles)
+    return tuple(dict.fromkeys(named))
 
 
 def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: int,
@@ -66,34 +85,97 @@ def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: i
     return Streak(rows, varying, slack)
 
 
+class IndexedStream(pygrain.IterDataset):
+    """Indexed `rows` read in order a pass at a time, the stream every stage that streams them reads
+    (`dew.data.lowering._as_iter`): pass p reads the rows' places from p·len(rows) on, as Grain's repeat of
+    indexed rows reads its later passes, each place past the rows' end a later epoch's (a shuffle's draw, a
+    random step's), on `options`' threads. Its position is Grain's and the pass (`PASS`), which a repeat
+    reading each pass as its own moves on (`dew.data.mixing.rewound`)."""
+
+    def __init__(self, rows: pygrain.MapDataset, options: pygrain.ReadOptions):
+        super().__init__(rows)
+        self._rows, self._options = rows, options
+
+    def set_slice(self, selection: slice, sequential_slice: bool = False) -> None:
+        """A loading worker's copy cut to its `selection`, as Grain cuts its own read of indexed rows
+        (`PrefetchIterDataset.set_slice`): its rows sliced, each pass its slice of theirs, or each source cut
+        in place where `sequential_slice`."""
+        if sequential_slice:
+            sliced(self._rows, selection, sequential_slice)
+        else:
+            self._rows = self._rows.slice(selection)
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        view = _Pass(self._rows)
+        return IndexedStreamIterator(view.to_iter_dataset(self._options).__iter__(), view)
+
+
+class _Pass[Row](Placed[Row]):
+    """`rows` as one pass reads them, its `number` the iterator's (`IndexedStreamIterator`): each place
+    `number` lengths of the rows on."""
+
+    def __init__(self, rows: pygrain.MapDataset[Row]):
+        super().__init__(rows)
+        self._rows, self.number = rows, 0
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def placed(self, index: int) -> int:
+        return self.number * len(self._rows) + index
+
+
+class IndexedStreamIterator(pygrain.DatasetIterator):
+    """Grain's read of a pass of indexed rows (`IndexedStream`) and its pass, which a restore sets before
+    Grain's position, Grain dropping every row it read ahead as it restores."""
+
+    def __init__(self, parent: pygrain.DatasetIterator, view: _Pass):
+        super().__init__(parent)
+        self._rows, self._view = parent, view
+
+    def __next__(self):
+        return next(self._rows)
+
+    def get_state(self):
+        return {**self._rows.get_state(), PASS: self._view.number}
+
+    def set_state(self, state) -> None:
+        self._view.number = integer(state.get(PASS, 0), "a pass of indexed rows")
+        self._rows.set_state(state)
+
+
 class Passes(pygrain.IterDataset):
-    """A stream a repeat reads pass after pass, each going on counting its corpus. Endlessly read
-    (`endless`), a pass that yields no row is refused where that is certain to repeat (`certain`),
-    and said at each empty pass after the first otherwise, naming the steps that may yield another row
-    on a later pass (`varying`)."""
+    """A stream a repeat reads pass after pass, each going on counting its corpus and, where the repeat
+    reads each pass as its own (`advancing`), reading the next pass of the indexed rows under it
+    (`IndexedStream`), as a repeat of those rows reads them; every other step restarts each pass as it
+    started the first.
+    Endlessly read (`endless`), a pass that yields no row is refused where that is certain to repeat
+    (`certain`), and said at each empty pass after the first otherwise, naming the steps that may yield
+    another row on a later pass (`varying`)."""
 
     def __init__(self, parent: pygrain.IterDataset, name: str, *, endless: bool, certain: bool,
-                 barren: bool = False, varying: tuple[str, ...] = ()):
+                 barren: bool = False, varying: tuple[str, ...] = (), advancing: bool = False):
         super().__init__(parent)
         self._rows, self._name, self._endless, self._certain = parent, name, endless, certain
-        self._barren, self._varying = barren, varying
+        self._barren, self._varying, self._advancing = barren, varying, advancing
 
     def __iter__(self) -> pygrain.DatasetIterator:
         return PassesIterator(self._rows.__iter__(), self._name, self._endless, self._certain, self._barren,
-                               self._varying)
+                               self._varying, self._advancing)
 
 
 class PassesIterator(pygrain.DatasetIterator):
     """Its parent's rows and position. The repeat restarts a pass by restoring, right after one
     ends, the very position it took as the first pass's start (Grain's `_parent_starting_state`,
-    the first this iterator gives); any other restore, a checkpoint's even once the last pass
-    ended, lands where its position says, with the counts it holds."""
+    the first this iterator gives), the indexed rows under it on their next pass where it `advancing`;
+    any other restore, a checkpoint's even once the last pass ended, lands where its position says, with
+    the counts and the pass it holds."""
 
     def __init__(self, parent: pygrain.DatasetIterator, name: str, endless: bool, certain: bool,
-                 barren: bool = False, varying: tuple[str, ...] = ()):
+                 barren: bool = False, varying: tuple[str, ...] = (), advancing: bool = False):
         super().__init__(parent)
         self._rows, self._name, self._endless, self._certain = parent, name, endless, certain
-        self._barren, self._varying = barren, varying
+        self._barren, self._varying, self._advancing = barren, varying, advancing
         self._yielded = self._ended = False
         self._empty = 0
         self._opening: object | None = None
@@ -128,5 +210,6 @@ class PassesIterator(pygrain.DatasetIterator):
     def set_state(self, state) -> None:
         # The repeat rewinding the pass that just ended keeps the corpus's counts.
         rewinding = self._ended and state is self._opening
-        self._rows.set_state(rewound(state, self._rows.get_state()) if rewinding else state)
+        self._rows.set_state(rewound(state, self._rows.get_state(), advancing=self._advancing) if rewinding
+                             else state)
         self._yielded, self._ended = not rewinding, False
