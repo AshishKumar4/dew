@@ -241,13 +241,16 @@ NEXT = {
     "masked_apart": [
         {"index": [8, 9, 13, 10]},
         {"index": [11, 15, 12, 14]},
-        {"index": [0, 1, 5, 2]}]}
+        {"index": [0, 1, 5, 2]}],
+    "run_packed": [{"text": [[16, 20, 10]]}, {"text": [[18, 24]]}, {"text": [[22]]}, {"text": [[14, 12]]},
+                   {"text": [[16, 20, 10]]}, {"text": [[18, 24]]}]}
 """The batches a main read next of each read past its position (`seen`): main 07214f13f70 a share it drew
 with replacement under its shuffle's endless repeat, and windows it dealt by their work along `text`; main
 6b3f5b9af the windows of the joined layouts renamed apart and of the two fields, dealt by `text`'s size; main
 6d8bbaa51 the two fields' and the overwritten layouts' windows and rows, dealt by the names it carried, and
 the inventoried layout's by the segment ids it took to be `ids`'; main 117412657 the rows whose masks were
-renamed apart, dealt by the columns named after `x`."""
+renamed apart, dealt by the columns named after `x`; main 32634ba0f a run's packed windows, each pass in the
+first pass's order."""
 
 WHOLE = {
     "apart_join": ["c7cd345f29567c57", "356c8c88fe45270c", "c7cd345f29567c57"],
@@ -257,5 +260,7 @@ WHOLE = {
     "renamed_overwritten": ["4a448cf9a201ef39", "55cb53ac1014abe6", "4a448cf9a201ef39"],
     "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"],
     "inventoried": ["80ab780965578257", "14d3b752eb56734d", "80ab780965578257"],
-    "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"]}
+    "masked_apart": ["8ae450218af01c6e", "414183fd35860480", "af5ae95353564c80"],
+    "run_packed": ["f14c678ebacf4fcf", "61b69582a8a2e6b9", "bcc30df3486d11d8", "120f5700c9ef78a9",
+                   "f14c678ebacf4fcf", "61b69582a8a2e6b9"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
