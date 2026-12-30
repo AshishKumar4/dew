@@ -9,7 +9,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
-- One attention algebra: state, visibility, hooks. [1293, 21387]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 21283, 5284, 5285]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 21300]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
@@ -23,6 +22,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
+- One attention algebra: state, visibility, hooks. [1293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 20983]
@@ -70,7 +70,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [16709]
 - A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21354]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [21393]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
