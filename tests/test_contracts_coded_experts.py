@@ -213,8 +213,8 @@ def _coded_values(rows, form: str):
         values = codes.astype(wide) * scale
         return values, jnp.sum(jnp.abs(values - blocks), axis=-1, keepdims=True)
 
-    (six, error), (four, lower) = taken_to(6), taken_to(4)
-    return jnp.where(lower < error, four, six).reshape(given.shape)
+    (six, by_six), (four, by_four) = taken_to(6), taken_to(4)
+    return jnp.where(by_four < by_six, four, six).reshape(given.shape)
 
 
 def _experts(form: str, x, weights, indices, gate, up, down):
