@@ -192,6 +192,10 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     for equation, operation in written:
         if not any(var in reached for var in equation.outvars):
             continue
+        if programs.metadata_tag(equation) is not None:
+            # A tag hands its operand on as it is: its result the operand's identity, no work of its own.
+            named[equation.outvars[0]] = identity(equation.invars[0])
+            continue
         given, made = list(map(_typed, equation.invars)), list(map(_typed, equation.outvars))
         stated = _rime_proofs.equation_terms(equation.primitive, equation.params)
         spec = {"prim_name": equation.primitive.name, "in_ids": list(map(identity, equation.invars)),

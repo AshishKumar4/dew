@@ -1208,37 +1208,47 @@ def test_a_rankings_pass_is_the_cheapest_its_room_admits_and_no_width_is_priced_
 def test_a_mixed_price_quotes_the_launches_its_program_keeps_beside_the_work_around_them():
     """`launches.mixed_seconds` of a product on Rime's GEMM (bf16 [256, 512] by [384, 512]^T) whose rows XLA
     then sums, for a B200, from one trace held for a call alike: the launch as Rime's planner quotes it
-    beside the sum as Rime prices XLA's work, each priced alone; a launch the program drops quoted nowhere,
-    its price the work it keeps; and where the GPU's facts leave the planner declining the launch (4 KiB of
-    shared memory a block), no price, the planner's reason stated, never the work around it alone."""
-    from dew._rime.composites import gemm
+    (`composites.quote`) beside the sum as Rime prices XLA's work, each priced alone; a launch the program
+    drops quoted nowhere, its price the work it keeps; and where the GPU's facts leave the planner declining
+    the launch (4 KiB of shared memory a block), no price, the planner's reason stated, never the work
+    around it alone."""
+    from dew._rime import composites, rows_dispatch
     from dew.nn.kernels import generation, launches
     from dew.nn.kernels.targets import GpuTarget
 
     traced = []
 
+    def product(a, b) -> jax.Array:
+        made = composites.gemm(a, b)
+        assert isinstance(made, jax.Array), made
+        return made
+
+    def summed_rows(made):
+        return jnp.sum(made.astype(jnp.float32), axis=-1)
+
     def summed(a, b):
         traced.append(None)
-        return jnp.sum(gemm(a, b).astype(jnp.float32), axis=-1)
+        return summed_rows(product(a, b))
 
     def dropped(a, b):
-        gemm(a, b)
-        return jnp.sum(a.astype(jnp.float32), axis=-1)
+        product(a, b)
+        return summed_rows(a)
 
     a = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
     b = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16)
-    rows = jax.eval_shape(gemm, a, b)
     with generation.assumed("sm100"):
-        product = launches.mixed_seconds(("product",), gemm, a, b)
-        around = launches.mixed_seconds(("its rows' sum",), lambda made: jnp.sum(made.astype(jnp.float32),
-                                                                                  axis=-1), rows)
+        sm = rows_dispatch.target_sm()
+        assert sm is not None
+        quoted = composites.quote(sm, ("product",), product, a, b)
+        launched = launches.mixed_seconds(("product",), product, a, b)
+        around = launches.mixed_seconds(("its rows summed",), summed_rows, jax.eval_shape(product, a, b))
         whole = launches.mixed_seconds(("product, summed",), summed, a, b)
         again = launches.mixed_seconds(("product, summed",), summed, a, b)
         kept = launches.mixed_seconds(("product dropped",), dropped, a, b)
-        alone = launches.mixed_seconds(("operand summed",), lambda a, b: jnp.sum(a.astype(jnp.float32),
-                                                                                 axis=-1), a, b)
-    assert product.seconds and around.seconds and len(traced) == 1, (product, around, traced)
-    assert whole == again == launches.Mixed(product.seconds + around.seconds), (whole, product, around)
+        alone = launches.mixed_seconds(("an operand summed",), lambda a, b: summed_rows(a), a, b)
+    assert quoted.seconds and launched == launches.Mixed(quoted.seconds), (quoted, launched)
+    assert around.seconds and len(traced) == 1, (around, traced)
+    assert whole == again == launches.Mixed(quoted.seconds + around.seconds), (whole, quoted, around)
     assert kept == alone and kept.seconds, (kept, alone)
     small = GpuTarget("sm100", "NVIDIA B200", shared_limit=4 * 1024, multiprocessors=148, host_links={})
     with generation.assumed(small):

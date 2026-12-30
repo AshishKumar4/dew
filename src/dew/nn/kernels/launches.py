@@ -220,18 +220,22 @@ def _mixed(sm: str, function: Callable, operands: tuple) -> Mixed:
 
 def _live_launches(flat: jax_core.Jaxpr) -> list:
     """Each Rime launch live in `flat` (a price's trace, `composites.launch_prices`) and the planner's verdict
-    its results state (`composites.stated_quote`), once a launch however many of its results it states it
-    on: a launch the program drops quoted nowhere."""
+    its results state (`composites.stated_quote`), once a launch however many of its results state it: a
+    launch the program drops quoted nowhere, and one whose results state none (traced apart from the
+    price) priced by none."""
     from dew._rime import composites
 
-    made = {var: at for at, equation in enumerate(flat.eqns) if programs.is_rime_composite(equation)
-            for var in equation.outvars}
-    stated = {}
+    tagged = {equation.invars[0]: tag for equation in flat.eqns
+              if (tag := programs.metadata_tag(equation)) is not None and isinstance(equation.invars[0],
+                                                                                     jax_core.Var)}
+    launched = []
     for equation in flat.eqns:
-        if (tag := programs.metadata_tag(equation)) is not None and (
-                verdict := composites.stated_quote(tag)) is not None:
-            stated[made[equation.invars[0]]] = verdict
-    return list(stated.values())
+        if programs.is_rime_composite(equation):
+            stated = [found for var in equation.outvars
+                      if var in tagged and (found := composites.stated_quote(tagged[var])) is not None]
+            name = str(equation.params["name"])
+            launched.append(stated[0] if stated else (name, composites.Quote(None, None)))
+    return launched
 
 
 def _opened_for_pricing(equation: jax_core.JaxprEqn):
