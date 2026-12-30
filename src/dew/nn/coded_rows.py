@@ -208,7 +208,9 @@ def fp8_bank_product(x: jax.Array, rows: Fp8Rows, bank: Fp8Bank, group_sizes: ja
     `wide` (`gemm.blockwise_fp8_product`), as vLLM multiplies an FP8 release. Its derivative passes the
     rows' rounding straight through, `x`'s own product, and the bank, a checkpoint's codes, has none."""
     held = bank.admitted()
-    return _FP8_BANK_PRODUCT(x, rows, (held.codes, held.scales), group_sizes, table, first, wide)
+    # A bank read on the host holds NumPy arrays, which a loop over its steps cannot index.
+    planes = jnp.asarray(held.codes), jnp.asarray(held.scales)
+    return _FP8_BANK_PRODUCT(x, rows, planes, group_sizes, table, first, wide)
 
 
 def _fp8_bank_value(x: jax.Array, rows: Fp8Rows, planes: tuple[jax.Array, jax.Array], group_sizes: jax.Array,
