@@ -53,15 +53,17 @@ class _Weighed:
         return self.activation(gate, up) * weight[:, None]
 
 
-def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tuple[int, int]) -> Program:
+def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tuple[int, int]) -> Program | str:
     """The element program of `shape`'s hidden rows, formed in fp32 and rounded once to bfloat16, which their
     codes are formed from (`coded_rows.formed_in`): the gated `activation` of a joined product's halves,
-    times its row's routing weight where `weights` are given. Raises `hooks.Untranslatable` where Rime's
-    programs state none."""
+    times its row's routing weight where `weights` are given; or why Rime's programs state none."""
     sides, stored = () if weights is None else (weights,), jnp.dtype(jnp.bfloat16)
-    made = grouped_matmul.epilogue_program(
-        Hooks(epilogue=_Weighed(activation) if sides else activation, epilogue_axes=WEIGHED[:len(sides)],
-              out_dtypes=(stored.name,)), sides, stored, shape, lanes=2)
+    try:
+        made = grouped_matmul.epilogue_program(
+            Hooks(epilogue=_Weighed(activation) if sides else activation, epilogue_axes=WEIGHED[:len(sides)],
+                  out_dtypes=(stored.name,)), sides, stored, shape, lanes=2)
+    except hooks.Untranslatable as untranslatable:
+        return str(untranslatable)
     assert made is not None, "an epilogue has a program"
     return made
 
@@ -159,18 +161,24 @@ def _served(tokens: jax.Array, table: jax.Array | None, weights: jax.Array | Non
 @dataclasses.dataclass(frozen=True)
 class Case:
     """A layer's launches as their selector reads them: Rime's planner's answer on all of them together, at
-    their operands' shapes, and whether each operand is whole where it runs."""
+    their operands' shapes, or why no element program forms its hidden rows (`asked`), and whether each
+    operand is whole where it runs."""
 
-    asked: composites.Launch
+    asked: composites.Launch | str
     whole: bool
+
+    def refused(self) -> selection.Refusal | None:
+        if isinstance(self.asked, str):
+            return selection.Refusal('program', f"no element program forms the hidden rows: {self.asked}",
+                                     generation.INHERENT)
+        return rows_dispatch.plan_refused(self.asked.declined, "GEMM")
 
 
 CODED: selection.Op[Case] = selection.Op(generation.Choice.GROUPED_MATMUL, (
     selection.Kernel[Case]('rime', (
         selection.Requirement('placement', lambda case: case.whole, "a mesh axis splits the layer's "
                               "operands, and its launches read whole ones", 'ledger 1306', kind='handoff'),
-        selection.analysed('rime', lambda case: rows_dispatch.plan_refused(case.asked.declined, "GEMM"),
-                           generation.INHERENT, 'handoff')), rime=True),
+        selection.analysed('rime', lambda case: case.refused(), generation.INHERENT, 'handoff')), rime=True),
     selection.Kernel('xla', (), generic=True, portable=True)))
 """An expert layer's products over its rows' codes, the grouped products' choice (an `ExpertMLP`'s
 `implementation`): Rime's launches wherever its planner takes all of them, else each product over the same
@@ -182,20 +190,20 @@ def launches(form: str, activation: Callable, tokens: jax.Array, table: jax.Arra
              meaning: Callable[..., jax.Array]) -> Callable[[], jax.Array] | None:
     """The layer's launches bound to its operands where the selector runs them, None where it hands the layer
     to its products apart: `tokens` in bfloat16 through three packed `banks` of the rows' own `form` (a gate,
-    an up and a down, read at a stack's `layer` where given), the gated `activation` one Rime's element
-    programs state, its hidden rows taking their routing `weights` before they are coded where given. Their
-    derivatives are `meaning`'s, the same layer over the rows' values."""
+    an up and a down, read at a stack's `layer` where given), the gated `activation`'s hidden rows taking
+    their routing `weights` before they are coded where given. Their derivatives are `meaning`'s, the same
+    layer over the rows' values."""
     if (tokens.dtype != jnp.bfloat16
             or not all(isinstance(bank, STORED.get(form, ())) and bank.shape[-3] == sizes.shape[0]
                        and not (isinstance(bank, formats.NvFp4) and bank.columned) for bank in banks)):
         return None
     rows = tokens.shape[0] if table is None else table.shape[0]
-    try:
-        hidden = _hidden_program(activation, weights, (rows, banks[0].shape[-1]))
-    except hooks.Untranslatable:
-        return None
+    hidden = _hidden_program(activation, weights, (rows, banks[0].shape[-1]))
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * banks[0].shape[1]
     operands = (tokens, table, weights, sizes, first, banks)
+    if isinstance(hidden, str):
+        selection.select(CODED, Case(hidden, launched_whole(operands)))
+        return None
     served = functools.partial(_served, layer=Layer(form, hidden))
     if selection.select(CODED, Case(composites.launch(served, *operands),
                                     launched_whole(operands))).kernel != 'rime':
