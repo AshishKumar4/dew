@@ -1439,7 +1439,7 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
                           prediction_depths: int | None = None,
                           modeling_overrides: Mapping[str, object] | None = None,
                           dex: DifferentialExtension | None = None,
-                          packed_weights: bool | PackedLayout = False,
+                          packed_weights: bool | PackedLayout = False, unrounded_inputs: bool = False,
                           step: int | str | None = None,
                           ema: bool | None = None, weights: bool = True) -> PretrainedPipeline | RunPipeline:
     """A published diffusion pipeline, to train from its own weights, or a saved Dew diffusion run
@@ -1463,11 +1463,11 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
     (`TextToImage.prepare(conditions=...)`), and a prompt, training or
     `save`, which read the text encoder, are refused.
 
-    `text_only`, `prediction_depths`, `modeling_overrides`, `dex` and
-    `packed_weights` read as `Pretrained.load`'s do: a pipeline has no
-    wrapper's language model for `text_only` to take, its components hold no
-    prediction depths, so any count keeps them all, and overrides, DEX and
-    packed weights are refused.
+    `text_only`, `prediction_depths`, `modeling_overrides`, `dex`,
+    `packed_weights` and `unrounded_inputs` read as `Pretrained.load`'s do: a
+    pipeline has no wrapper's language model for `text_only` to take, its
+    components hold no prediction depths, so any count keeps them all, and
+    overrides, DEX and a quantized source's options are refused.
     `weights=False` reads a published pipeline's weights' shapes alone, from its files' headers, as
     `Pretrained.load`'s does: a resumed run's start, which its checkpoint's restore fills. A saved run's
     tree is restored either way, its task built over it (`pipeline_of_run`).
@@ -1480,7 +1480,7 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
         dtype, param_dtype,
         lambda variables, model=None, axes=None: place(variables, mesh, layout) if streaming else variables,
         streaming=streaming or not weights, weights=weights, overrides=modeling_overrides,
-        packed_weights=packed_weights, dex=dex)
+        packed_weights=packed_weights, unrounded_inputs=unrounded_inputs, dex=dex)
     options.refuse_unread("a diffusion pipeline")
     if text_only:
         _no_language_model(checkpoint, "diffusion pipeline")
