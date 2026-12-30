@@ -19,7 +19,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from float64_terms import float64_terms
 from map_judge import marked_seeds
 from model_support import assert_forwards_alike, float64_twin, refined_estimate, refined_query
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
+from reference_error import FEWEST_SEEDS, TruthAndTerms, as_given, assert_as_exact, dew_path, with_gradients
 from rounding_bound import rounding_scale
 from selection_margins import MARGIN, clearing, routing_margin
 
@@ -108,13 +108,18 @@ def _fresh(path: tuple[str, ...]) -> bool:
 
 def _drawn_fresh(variables, key):
     """`variables` with the loop's zero-drawn leaves drawn small and nonzero, so each moves the function."""
-    params = flatten_dict(dict(unboxed(variables)["params"]))
-    flat = {path: jnp.asarray(leaf) for path, leaf in params.items()}
-    keys = dict(zip(flat, jax.random.split(key, len(flat)), strict=True))
-    drawn = {path: (0.05 * jax.random.normal(keys[path], leaf.shape, leaf.dtype)
-                    if _fresh(path) and not np.any(np.asarray(leaf)) else leaf)
-             for path, leaf in flat.items()}
-    return {**unboxed(variables), "params": unflatten_dict(drawn)}
+    flat = flatten_dict(dict(unboxed(variables)["params"]))
+    fresh = {path: (index, leaf.shape, leaf.dtype) for index, (path, leaf) in enumerate(flat.items())
+             if _fresh(path) and not np.any(np.asarray(leaf))}
+    normals = _normals(jax.random.split(key, len(flat)), tuple(fresh.values()))
+    drawn = {path: 0.05 * normal for path, normal in zip(fresh, normals, strict=True)}
+    return {**unboxed(variables), "params": unflatten_dict({**flat, **drawn})}
+
+
+@functools.partial(jax.jit, static_argnums=1)
+def _normals(keys, leaves: tuple[tuple[int, tuple[int, ...], np.dtype], ...]) -> list[jax.Array]:
+    """The standard normals of `leaves`, each its key's index, shape and dtype, by one program."""
+    return [jax.random.normal(keys[index], shape, dtype) for index, shape, dtype in leaves]
 
 
 def _drawn_factors(variables, key):
@@ -132,6 +137,11 @@ def _into_loop(stock_vars, loop_vars):
     stock, held = flatten_dict(dict(unboxed(stock_vars)["params"])), unboxed(loop_vars)
     flat = flatten_dict(dict(held["params"]))
     return {**held, "params": unflatten_dict({path: stock.get(path, leaf) for path, leaf in flat.items()})}
+
+
+def _initialized(model: CausalTransformer, seed: int, shape=(ROWS, LENGTH)) -> dict:
+    """`model`'s variables drawn by `seed`, its initialization one program."""
+    return jax.jit(functools.partial(model.init, train=False))(jax.random.key(seed), _tokens(0, shape))
 
 
 def _cotangent(seed: int, salt: int) -> jax.Array:
@@ -213,14 +223,19 @@ def _with_loop(model: CausalTransformer, **changes) -> CausalTransformer:
 @functools.cache
 def _stock() -> tuple[CausalTransformer, dict]:
     stock = _hybrid()
-    return stock, unboxed(stock.init(jax.random.key(2), _tokens(0), train=False))
+    return stock, unboxed(_initialized(stock, 2))
+
+
+def _looping(rule: ResidualReads = RULE) -> CausalTransformer:
+    """The stock decoder looped by `rule`."""
+    return _hybrid(dataclasses.replace(LOOP, rule=rule), remat=REMAT)
 
 
 @functools.cache
 def _looped(rule: ResidualReads = RULE) -> tuple[CausalTransformer, dict]:
-    """The stock decoder looped by `rule`, its stock leaves the stock model's, its loop's fresh."""
-    looped = _hybrid(dataclasses.replace(LOOP, rule=rule), remat=REMAT)
-    return looped, _into_loop(_stock()[1], looped.init(jax.random.key(3), _tokens(0), train=False))
+    """`_looping`'s decoder and its variables, its stock leaves the stock model's, its loop's fresh."""
+    looped = _looping(rule)
+    return looped, _into_loop(_stock()[1], _initialized(looped, 3))
 
 
 @pytest.mark.parametrize("rule", [RULE, dataclasses.replace(RULE, memory_lanes=0)],
@@ -250,7 +265,7 @@ def test_fresh_transitions_and_write_control_leave_a_loop_at_its_stock_model(rul
 def _trained_sites() -> dict[str, tuple[CausalTransformer, str, CausalTransformer]]:
     """The paths a training call of the transitioned loop takes, by label: each model, the layer scan it
     runs under and the model its reference runs plainly."""
-    looped, _ = _looped()
+    looped = _looping()
     eager = dataclasses.replace(_with_loop(looped, remat=False, backprop_steps=None), remat=None)
     cut = dataclasses.replace(_with_loop(looped, remat=False), remat=None)
     chunked = dataclasses.replace(
@@ -276,23 +291,12 @@ def _outside_the_loop(path: tuple[str, ...]) -> bool:
 
 
 @functools.cache
-def _stream_terms(model: CausalTransformer):
-    """Each hyper-connection site's float64 terms of its mapping's gradients through two cancellations inside
-    them, squared, by its layer and site, `fn`'s, `base`'s and `scale`'s alike, none where neither runs: one
-    compiled program of the training call's variables, tokens and cotangent (dispatched an operation at a
-    time, `_comb_terms`' Jacobian traced again at each site, a draw's truth and terms took 0.9 s, not 0.23).
-    A prelude read's pre rows: a pre weight's gradient sums its stream's products with the read's cotangent,
-    which the read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at
-    layer 0, a copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms
-    are theirs, carried through that sum as `float64_terms` carries a sum's terms. And the comb rows of a
-    site outside the loop: each logit's gradient sums the comb's cotangent at each entry times that entry's
-    derivative in the logit through the softmax and Sinkhorn (`_comb_terms`), which at the stack's last site
-    cancel to float64's rounding (its streams leave collapsed by their mean, which no doubly stochastic comb
-    moves, so its cotangent is the same along each row): its terms are those products', which every
-    program's float32 rounding there follows (seed 1137's floats 1e-11 to 2.5e-9, its truth 1e-20 to 1e-17)
-    and a logit the comb barely reads keeps small. Each cotangent is the call's loss's (its logits along the
-    draw's, every pass run) in a probe beside it: one beside each prelude hyper-connection read's streams
-    (`CollapsingNorm.collapsed`) and one on each comb of a site outside the loop (`HyperConnection.comb`)."""
+def _probed(model: CausalTransformer):
+    """`model`'s training call of every pass with its gradients (`_trained`, uncounted) as `run(variables,
+    ids, cotangent)`, and beside them what the terms of its hyper-connections' mappings read
+    (`_mapped_terms`): the cotangents of a probe beside each prelude hyper-connection read's streams
+    (`CollapsingNorm.collapsed`) and of one on each comb of a site outside the loop (`HyperConnection.comb`),
+    and each such site's streams, pre weights and epsilon, each by its layer, site and call."""
     def site_of(context):
         path = context.module.path
         if not _outside_the_loop(path):
@@ -303,7 +307,7 @@ def _stream_terms(model: CausalTransformer):
             return path[:-1], COLLAPSED[path[-1]]
         return None
 
-    def loss(probes, variables, ids, cotangent):
+    def called(variables, probes, ids):
         counted, read = collections.Counter(), {}
 
         def interceptor(next_fun, args, kwargs, context):
@@ -324,43 +328,57 @@ def _stream_terms(model: CausalTransformer):
             return next_fun(streams + probes.get(key, 0.0), *rest, **kwargs)
 
         with nn.intercept_methods(interceptor), generation.chosen(layer_scan="plain"):
-            logits = model.apply(variables, ids, train=True)
-        return jnp.vdot(logits, cotangent), read
+            return model.apply(variables, ids, train=True), read
 
-    def terms(variables, ids, cotangent):
-        shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
+    def run(variables, ids, cotangent):
+        shapes = jax.eval_shape(called, variables, {}, ids)[1]
         probes = {**{key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()
                      if key[0] in PRELUDE},
                   **{(*key, "comb"): jnp.zeros((*streams.shape[:3], streams.shape[2]), pre.dtype)
                      for key, (streams, pre, _) in shapes.items()}}
-        pulled, read = jax.grad(loss, has_aux=True)(probes, variables, ids, cotangent)
-        squares = {}
-        for key, (streams, pre, eps) in read.items():
-            layer, site, _ = key
-            weights = functools.reduce(lambda tree, name: tree[name], layer, variables["params"])[site]
-            hc, flat = streams.shape[-2], streams.reshape(*streams.shape[:2], -1)
-            normed = flat / jnp.sqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
-            mixes = normed @ weights["fn"].T
-            parts = np.repeat(np.arange(3), (hc, hc, mixes.shape[-1] - 2 * hc))
-            scale = weights["scale"][parts] if "scale" in weights else jnp.ones(parts.shape, mixes.dtype)
-            # Each mix's cancelled terms a token: its comb logits' (`_comb_terms`), the pre's products at the
-            # prelude's reads.
-            logits = (mixes * scale + weights["base"])[..., 2 * hc:].reshape(*mixes.shape[:2], hc, hc)
-            combed = _comb_terms(model.hyper_connections, logits, pulled[(*key, "comb")])
-            each = jnp.zeros(mixes.shape, mixes.dtype).at[..., 2 * hc:].set(
-                combed.reshape(*mixes.shape[:2], -1))
-            if key in pulled:
-                products = jnp.sqrt(jnp.sum(jnp.square(pulled[key] * streams / pre[..., None]), -1))
-                slope = jax.nn.sigmoid(mixes[..., :hc] * scale[:hc] + weights["base"][:hc])
-                each = each.at[..., :hc].set(slope * (1 - slope) * products)
-            rows, biases, scales = squares.get((layer, site), (0.0, 0.0, 0.0))
-            squares[(layer, site)] = (
-                rows + jnp.einsum("bts,bti->si", jnp.square(each * scale), jnp.square(normed)),
-                biases + jnp.sum(jnp.square(each), axis=(0, 1)),
-                scales + jax.ops.segment_sum(jnp.sum(jnp.square(each * mixes), axis=(0, 1)), parts, 3))
-        return squares
+        return with_gradients(lambda variables, probes: called(variables, probes, ids), has_aux=True)(
+            variables, probes, cotangent)
+    return run
 
-    return jax.jit(terms)
+
+def _mapped_terms(spec: HyperConnections, params, pulled, read):
+    """Each hyper-connection site's float64 terms of its mapping's gradients through two cancellations inside
+    them, squared, by its layer and site, `fn`'s, `base`'s and `scale`'s alike, none where neither runs, from
+    its training call's `params` and probes (`_probed`: their cotangents `pulled`, and what each site `read`).
+    A prelude read's pre rows: a pre weight's gradient sums its stream's products with the read's cotangent,
+    which the read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at
+    layer 0, a copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms
+    are theirs, carried through that sum as `float64_terms` carries a sum's terms. And the comb rows of a
+    site outside the loop: each logit's gradient sums the comb's cotangent at each entry times that entry's
+    derivative in the logit through the softmax and Sinkhorn (`_comb_terms`), which at the stack's last site
+    cancel to float64's rounding (its streams leave collapsed by their mean, which no doubly stochastic comb
+    moves, so its cotangent is the same along each row): its terms are those products', which every
+    program's float32 rounding there follows (seed 1137's floats 1e-11 to 2.5e-9, its truth 1e-20 to 1e-17)
+    and a logit the comb barely reads keeps small."""
+    squares = {}
+    for key, (streams, pre, eps) in read.items():
+        layer, site, _ = key
+        weights = functools.reduce(lambda tree, name: tree[name], layer, params)[site]
+        hc, flat = streams.shape[-2], streams.reshape(*streams.shape[:2], -1)
+        normed = flat / jnp.sqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
+        mixes = normed @ weights["fn"].T
+        parts = np.repeat(np.arange(3), (hc, hc, mixes.shape[-1] - 2 * hc))
+        scale = weights["scale"][parts] if "scale" in weights else jnp.ones(parts.shape, mixes.dtype)
+        # Each mix's cancelled terms a token: its comb logits' (`_comb_terms`), the pre's products at the
+        # prelude's reads.
+        logits = (mixes * scale + weights["base"])[..., 2 * hc:].reshape(*mixes.shape[:2], hc, hc)
+        combed = _comb_terms(spec, logits, pulled[(*key, "comb")])
+        each = jnp.zeros(mixes.shape, mixes.dtype).at[..., 2 * hc:].set(combed.reshape(*mixes.shape[:2], -1))
+        if key in pulled:
+            products = jnp.sqrt(jnp.sum(jnp.square(pulled[key] * streams / pre[..., None]), -1))
+            slope = jax.nn.sigmoid(mixes[..., :hc] * scale[:hc] + weights["base"][:hc])
+            each = each.at[..., :hc].set(slope * (1 - slope) * products)
+        rows, biases, scales = squares.get((layer, site), (0.0, 0.0, 0.0))
+        squares[(layer, site)] = (
+            rows + jnp.einsum("bts,bti->si", jnp.square(each * scale), jnp.square(normed)),
+            biases + jnp.sum(jnp.square(each), axis=(0, 1)),
+            scales + jax.ops.segment_sum(jnp.sum(jnp.square(each * mixes), axis=(0, 1)), parts, 3))
+    return squares
 
 
 def _comb_terms(spec: HyperConnections, logits, cotangent):
@@ -377,21 +395,24 @@ def _comb_terms(spec: HyperConnections, logits, cotangent):
     return terms.reshape(logits.shape)
 
 
-def _trained_terms(reference: CausalTransformer):
-    """The terms of `reference`'s float64 training call (`float64_terms`), each hyper-connection site's
-    mapping rows at least their terms through the cancellations inside them (`_stream_terms`)."""
+def _trained_terms(reference: CausalTransformer) -> TruthAndTerms:
+    """The float64 truth of `reference`'s training call at a draw and its terms, its hyper-connections'
+    mapping rows at least their terms through the cancellations inside them (`_mapped_terms`), both by one
+    walk of the call (`_probed`): a walk, a truth and those terms by a program each traced and compiled the
+    model's float64 gradient three times a task."""
     model = float64_twin(reference)
-    truth = _trained(model, "plain", counted=False)
+    mapped = jax.jit(functools.partial(_mapped_terms, model.hyper_connections))
 
-    def terms(variables, ids, cotangent):
-        logits, gradients = jax.tree.map(np.array, float64_terms(truth, variables, ids, cotangent)[1])
-        for (layer, site), held in _stream_terms(model)(variables, ids, cotangent).items():
+    def walked(variables, ids, cotangent):
+        (*truth, pulled, read), (*terms, _, _) = float64_terms(_probed(model), variables, ids, cotangent)
+        logits, gradients = jax.tree.map(np.array, terms)
+        for (layer, site), held in mapped(variables["params"], pulled, read).items():
             weights = functools.reduce(lambda tree, name: tree[name], layer, gradients["params"])[site]
             for name, floor in zip(("fn", "base", "scale"), held, strict=True):
                 if name in weights:
                     weights[name] = np.maximum(weights[name], np.sqrt(np.asarray(floor)))
-        return logits, gradients
-    return terms
+        return tuple(truth), (logits, gradients)
+    return TruthAndTerms(walked)
 
 
 # Each path declares 320 seeds, its looks from 64 to 1,600 draws (`parity_stages.looks`), which its draws
@@ -430,9 +451,9 @@ def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     # their tokens' terms, one element ruling a draw's error: their pooled ratios' draws heavy-tailed about
     # parity, which the weighed check judges in units of the reference's rounding there. The last site's comb
     # rows cancel to float64's rounding inside each token's gradient, each sized by its comb's cotangent
-    # (`_stream_terms`; seed 1137's float64 noise sized them as rows on one host, every program 1e8 past).
+    # (`_mapped_terms`; seed 1137's float64 noise sized them as rows on one host, every program 1e8 past).
     assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
-                    _routed_draw(_looped()[0], 0x7E0), label, seeds=marked_seeds(request),
+                    _routed_draw(_looping(), 0x7E0), label, seeds=marked_seeds(request),
                     truth_fn=_trained(float64_twin(reference), "plain", counted=False),
                     terms=_trained_terms(reference), conditioning_scale=_rounded(reference),
                     conditioning=request.node.get_closest_marker("check1_shards").kwargs["conditioning"])
@@ -551,7 +572,7 @@ def test_write_control_reaches_a_parallel_layers_attention_branch(beside):
 def test_a_transitioned_loop_reads_packed_documents_as_it_reads_them_apart():
     """Two documents packed in a row loop as each does alone: no transition, write or memory reads across
     the document boundary."""
-    looped, _ = _looped()
+    looped = _looping()
     eager = dataclasses.replace(_with_loop(looped, remat=False, backprop_steps=None), remat=None)
     half = LENGTH // 2
     positions = jnp.tile(jnp.arange(half, dtype=jnp.int32), 2)[None]
@@ -620,8 +641,7 @@ def test_muon_steps_the_write_and_transition_matrices_and_adamw_their_vectors():
     (`muon_axes.BATCH_AXES`), and AdamW the controls' per-knot bias and scale stacks, vectors."""
     from dew.nn.sharding import boxed, boxed_axes
 
-    looped = _looped()[0]
-    drawn = looped.init(jax.random.key(3), _tokens(0), train=False)
+    drawn = _initialized(_looping(), 3)
     with boxed(boxed_axes(drawn)):
         numbers = flatten_dict(muon_weight_dimension_numbers(unboxed(drawn)["params"]))
     writes = [path for path in numbers if path[0].startswith("loop_write_")]
@@ -690,7 +710,7 @@ def _grouped() -> tuple:
     """A mixture of 8 experts adapted by grouped expert LoRA (2 groups) and by per-expert LoRA, each also
     over the base computing in float64, the truth."""
     base = _experts()
-    base_vars = unboxed(base.init(jax.random.key(32), _tokens(0), train=False))
+    base_vars = unboxed(_initialized(base, 32))
 
     def adapted(model, groups: int | None):
         lora = LoRA(rank=4, modules=("q_proj", "gate_proj", "up_proj"), alpha=8.0, expert_groups=groups)
@@ -791,7 +811,7 @@ def test_grouped_expert_lora_adapts_a_transitioned_loop_drawn_before_it(tmp_path
     stays frozen; saved and loaded, the adapter is the one it was."""
     base_vars = _grouped()[1]
     looped = _experts(dataclasses.replace(LOOP, steps=3, remat=False, backprop_steps=None))
-    loop_vars = _into_loop(base_vars, looped.init(jax.random.key(35), _tokens(0), train=False))
+    loop_vars = _into_loop(base_vars, _initialized(looped, 35))
     trained = tuple(".".join(path) for path in leaves_by_path(loop_vars["params"]) if _fresh(path))
     layouts = _base_layouts(base_vars)
     lora = LoRA(rank=4, modules=("q_proj", "gate_proj", "up_proj", "down_proj"), alpha=8.0, expert_groups=2,
@@ -988,7 +1008,7 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
     device holds whole or in part, a device's experts across groups (6 over 3 devices in 2 groups), and a
     group an expert."""
     base = _experts(experts=experts)
-    base_vars = unboxed(base.init(jax.random.key(42), _tokens(0, EXCHANGED), train=False))
+    base_vars = unboxed(_initialized(base, 42, EXCHANGED))
     lora = LoRA(rank=4, modules=("gate_proj", "up_proj"), alpha=8.0, expert_groups=groups)
     adapted = lora.apply(base, base_vars, key=jax.random.key(43))
     wide = lora.apply(float64_twin(base), base_vars, key=jax.random.key(43)).model

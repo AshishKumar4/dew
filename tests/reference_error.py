@@ -926,8 +926,8 @@ def _classing(conditioning: int, base: int = 0) -> range:
 def _truth_and_terms(truth_fn, terms_fn, inputs):
     """The float64 truth of `inputs` (`truth_fn` on them widened, unrewritten, as every truth the gate runs:
     one taken from a reference of Dew's own path, `dew_path`, which runs under the rewrite, included) and,
-    with `terms_fn`, its terms (else None): a site's own terms program's (`_SiteTerms`), or the truth's own
-    evaluated op by op (`float64_terms`)."""
+    with `terms_fn`, its terms (else None): a site's own terms program's (`_SiteTerms`), or both by one
+    program, the site's (`TruthAndTerms`) or the truth's own evaluated op by op (`float64_terms`)."""
     truth_fn = unrewritten(truth_fn)
     if terms_fn is None or isinstance(terms_fn, _SiteTerms):
         with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
@@ -1137,6 +1137,19 @@ def _assembled(drawn: list, library_fn, library_leaves: Sequence[str], library_a
 
 
 @dataclasses.dataclass(frozen=True)
+class TruthAndTerms:
+    """A site's one program of its truth and that truth's terms (`assert_as_exact`'s `terms`): `fn` on a
+    draw's inputs widened to float64, both as `float64_terms` returns them, for a site whose terms read values
+    inside its truth, which a program of its terms alone would compute, trace and compile again. The site
+    still names the truth (`truth_fn`), whose program its first draw is held by (`_of_float64`)."""
+
+    fn: Callable
+
+    def __call__(self, *inputs):
+        return self.fn(*inputs)
+
+
+@dataclasses.dataclass(frozen=True)
 class _SiteTerms:
     """A site's own program of its truth's terms (`assert_as_exact`'s `terms`): `fn` on a draw's inputs
     widened to float64, the truth's tree of each entry's terms as `float64_terms` sizes them."""
@@ -1231,7 +1244,9 @@ def _site(dew_fn, reference_fn, label: str, *, seeds: int, truth_fn, library_fn,
     traced truth (refused run as given or recorded), and its further references; refused below
     `FEWEST_SEEDS`, or with a library arm not named by its row and leaves."""
     terms_fn = None
-    if callable(terms):
+    if isinstance(terms, TruthAndTerms):
+        terms_fn = terms
+    elif callable(terms):
         terms_fn = _SiteTerms(unrewritten(terms))
     elif terms:
         terms_fn = truth_fn if truth_fn is not None else reference_fn
@@ -1320,7 +1335,8 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     for the worst row, while pooling and sizing use the original order. `examples` marks the first
     axis of each leaf as independent examples. `terms` sizes cancelling rows by the RMS of what
     they sum, automatically for a zero row on the first draw, always for True and never for False.
-    A callable supplies those terms from widened inputs for cancellations behind the final sum.
+    A callable supplies those terms from widened inputs for cancellations behind the final sum, a
+    `TruthAndTerms` the truth beside them.
 
     The approved `library_row` exception uses the larger of the reference and `library_fn` errors
     on `library_leaves` alone. `conditioning` is the separately sized count for a still-undecided
@@ -1587,8 +1603,9 @@ def _site_terms(terms_fn, terms, draw, truth, truth_program):
     signature, its static runs compiled once for the site's every draw (`float64_terms`)."""
     if terms is not False and not judging() and terms_fn is None:
         terms_fn = _cancelling_terms(draw, truth, truth_program)
-    return terms_fn if terms_fn is None or isinstance(terms_fn, _SiteTerms) else functools.partial(
-        float64_terms, terms_fn)
+    if terms_fn is None or isinstance(terms_fn, _SiteTerms | TruthAndTerms):
+        return terms_fn
+    return functools.partial(float64_terms, terms_fn)
 
 
 def _moved(draws: _Draws, stage: int) -> tuple[list[str], list[str], bool]:
