@@ -840,7 +840,8 @@ def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     query = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]), generation.routes() as taken:
         assert generation.device_generation() == generation.lowering_generation() == "sm90"
-        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "rime"
+        # An H100's reference (`attention_kernels.MEASURED_REFERENCES`): FlashAttention-3 takes a bf16 call.
+        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "flash"
         assert attention_kernels.cudnn_max_head_dim() == 256
         jax.eval_shape(lambda q: attention.scaled_dot_product_attention(q, q, q), query)
     assert taken and all(route.target == "sm90" for route in taken), taken
@@ -855,22 +856,28 @@ def _routed(implementation: str, query, key, **facts) -> str:
         return refused.kernel
 
 
-@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width", "taken"), [
-    ("sm90", jnp.bfloat16, 4, 1024, 128, "rime"), ("sm100", jnp.bfloat16, 8, 2048, 128, "rime"),
-    ("sm80", jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", jnp.float32, 4, 1024, 64, "rime"),
-    ("sm90", jnp.float32, 4, 1, 128, "rime"),
-], ids=["h100 bf16", "b200 bf16", "a100 bf16", "a100 fp32", "h100 decode"])
-def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(
-        target, dtype, rows, queries, width, taken):
-    """An auto call's route: Rime's launch, but before sm90 (an A100), where Rime's is measured behind
-    FlashAttention-2 (`attention_kernels._attention_preferred`), FlashAttention's where it takes the call
-    (bf16), Rime's where it refuses it (fp32)."""
+@pytest.mark.parametrize(("target", "portable", "dtype", "rows", "queries", "width", "taken"), [
+    ("sm90", False, jnp.bfloat16, 4, 1024, 128, "flash"),
+    ("sm100", False, jnp.bfloat16, 8, 2048, 128, "cudnn"),
+    ("sm103", False, jnp.bfloat16, 2, 8192, 256, "cudnn"),
+    ("sm103", True, jnp.bfloat16, 2, 8192, 256, "rime"),
+    ("sm80", False, jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", False, jnp.float32, 4, 1024, 64, "rime"),
+    ("sm100", False, jnp.float32, 8, 2048, 128, "rime"), ("sm90", False, jnp.float32, 4, 1, 128, "rime"),
+    ("sm120", False, jnp.bfloat16, 4, 1024, 128, "rime"),
+], ids=["h100 bf16", "b200 bf16", "b300 bf16", "any b300 bf16", "a100 bf16", "a100 fp32", "b200 fp32",
+        "h100 decode", "unmeasured bf16"])
+def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_where_it_takes_the_call(
+        target, portable, dtype, rows, queries, width, taken):
+    """An auto call's route on a GPU (`attention_kernels.MEASURED_REFERENCES`): the reference Rime's launch
+    is measured behind there where it takes the call, FlashAttention on an A100 and an H100 and cuDNN on a
+    B200 and a B300 (bf16); Rime's where it refuses it (fp32), in a program for any GPU of the generation,
+    which holds no cuDNN plan (`portable`), and on a generation no reference is measured against."""
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
     facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
              else {"causal": True})
-    with generation.assumed(target):
+    with generation.assumed(target, portable=portable):
         assert _routed("auto", query, key, **facts) == taken
 
 
@@ -949,18 +956,19 @@ def test_a_mixer_under_a_callers_mask_of_wider_values_takes_a_route_keeping_them
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
-    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic."""
+    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic: Rime's launches,
+    named where a reference is these GPUs' default (`attention_kernels.MEASURED_REFERENCES`)."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common
     from dew.nn.numerics import Numerics
 
     def packed(query, key, value, gate, qw, kw, cos, sin, segments, dout):
-        return _gated_attention("auto", cos, sin, segment_ids=segments, max_segments=17)(
+        return _gated_attention("rime", cos, sin, segment_ids=segments, max_segments=17)(
             query, key, value, gate, qw, kw, dout)
 
     def step(query, key, value):
-        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True),
-                            query, key, value)
+        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True,
+                                              implementation="rime"), query, key, value)
         return pull(out)
 
     shape = jax.ShapeDtypeStruct

@@ -684,24 +684,47 @@ def primal_alone(kernel: str) -> tuple[str, str] | None:
     return None
 
 
+MEASURED_REFERENCES: dict[int, Kernel[AttentionCase]] = {8: FLASH, 9: FLASH, 10: CUDNN}
+"""The one reference Rime's attention launches are measured behind on each CUDA generation (its compute
+capability's major), which a call there prefers where it takes it, the best reference staying the default
+where Rime's is slower: FlashAttention-2 on an A100 (bf16 forward and backward at five training shapes,
+Rime's 4.4 to 7.5 times its device time); FlashAttention-3 on an H100 (causal bf16, 32 heads over 8 at
+1 x 4096 and 2 x 8192, widths 64 to 256, against its recorded medians: Rime's 1.33 to 2.26 times its
+forward, 1.41 to 2.35 its training); cuDNN on a B200 and a B300 (the same calls, both on one B300: Rime's
+1.37 to 2.90 times its forward, 2.31 to 3.86 its training). Rime's takes every other generation,
+unmeasured, and every call its reference refuses."""
+
+
 def _attention_preferred(case: AttentionCase) -> str:
-    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU before
-    sm90 (its `mma.sync` generations) FlashAttention-2 where it takes the call, the best reference Rime's
-    launches are measured behind there (an A100's: bf16 forward and backward at five training shapes, Rime's
-    4.4 to 7.5 times its device time; row 21025, Rime's to close), else Rime's, its launches the default
-    until measured against the references natively (row 20185); on another host Rime's meaning where XLA's
-    dense step would not fit, else XLA's."""
+    """The attention kernel a call prefers: a quantized model's rule's; a TPU's Pallas kernel; on a GPU the
+    reference Rime's launches are measured behind there where it takes the call and the program may hold it
+    (`MEASURED_REFERENCES`; a program for any GPU of the generation holds no cuDNN plan, `_held_to_one_gpu`),
+    else Rime's; on another host Rime's meaning where XLA's dense step would not fit, else XLA's."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
     if backend == 'tpu' and _flash_case(case):
         return 'tpu'
     if backend == 'gpu':
-        behind = not generation.cuda_at_least(9, 0) and FLASH.refused(case) is None
-        return FLASH.name if behind else RIME.name
+        found = generation.lowering_capability()
+        reference = None if found is None else MEASURED_REFERENCES.get(found[0])
+        taken = reference is not None and reference.refused(case) is None
+        return reference.name if taken and _held_to_one_gpu(reference.name) is None else RIME.name
     if backend != 'tpu' and not _dense_fits(case):
         return RIME.name
     return 'xla' if backend != 'tpu' else 'tpu'
+
+
+def _held_to_one_gpu(kernel: str) -> str | None:
+    """Why a program compiled for any GPU of its generation (`generation.assumed`'s `portable`) holds no
+    launch of `kernel`, None where it may: a target's fact, never a host's. A cuDNN plan compiled with no
+    device holds to its GPU's model alone."""
+    found = generation.assumption()
+    if kernel != 'cudnn' or found is None or not found.portable:
+        return None
+    return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
+            f"compiled for any {found.generation}: compile it for the run host's own GPUs "
+            "(`dew.training.ahead.host_gpus`)")
 
 
 def unlowered(kernel: str) -> str | None:
@@ -709,11 +732,8 @@ def unlowered(kernel: str) -> str | None:
     a compile-only device it is placed on: `generation.lowering_capability`), or None."""
     if gpu_placed() or kernel != 'cudnn' or generation.lowering_capability() is None:
         return None
-    found = generation.assumption()
-    if found is not None and found.portable:
-        return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
-                f"compiled for any {found.generation}: compile it for the run host's own GPUs "
-                "(`dew.training.ahead.host_gpus`)")
+    if (held := _held_to_one_gpu(kernel)) is not None:
+        return held
     loaded = dict(_cache.cuda_libraries()).get("cudnn") is not None
     return None if loaded else "this host loads no cuDNN library"
 
