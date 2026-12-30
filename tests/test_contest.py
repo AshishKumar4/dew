@@ -16,7 +16,7 @@ import numpy as np
 import optax
 import phase_device_worker
 import pytest
-from affine_run import Counting, Regression, dataset
+from affine_run import FEATURES, Counting, Regression, Replaying, dataset
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 from test_step_phases import _Holds
@@ -24,23 +24,26 @@ from test_step_phases import _Holds
 from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
+from dew.data.dataset import Loader
 from dew.state import TrainState
 from dew.training import Layout, Trainer, TrainerAdvanced, contest as contests
 from dew.training.budget import Pause
 from dew.training.compiler import StepCompiler
+from dew.training._fit import FitRun
 from dew.training.contest import (
     ORDER,
+    TIMED,
     Contest,
     Contestant,
     Settle,
     Settled,
-    alike,
     contests_ended,
     settle_for_save,
     window,
 )
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch
+from dew.training.repricing import Priced, Tried, alike, attempted
 
 
 @pytest.fixture
@@ -225,6 +228,93 @@ def test_a_run_that_ends_inside_a_contest_lets_its_challenger_go_and_the_run_wit
     assert ended() is None and contest.owner() is None
 
 
+def test_an_update_another_signatures_step_shares_moves_the_contest_on_untimed(faked):
+    """A bucketing fit whose updates span two batches, each of its own layout's step: every update the
+    contest begins at a boundary another signature's step ends, which the contest meets at its next call
+    (`Contest.met`, as the run's steps ask it, `FitRun.keyed`): each moves the contest on, untimed, so
+    neither plan ran a whole update and the run's plan is taken, nothing timed (row 21280)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2, calls=2),
+             _contestant(faked, 1.0, "challenger", ran, 1, 4, calls=2))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    run = _held(contest, 2)
+    for _ in ORDER:
+        assert contest.met(0, opened=False)
+        state, _ = _run(contest, 1)
+        assert state.open
+    assert contest.met(0, opened=False)
+    assert ran == [("plan", "challenger")[each] for each in ORDER], ran
+    assert settled == [("plan", "challenger", Settled("plan", by="shared updates"), True)], settled
+    assert run.compiled.values() == [(contest, "plan")]
+
+
+def test_a_contest_joins_an_update_another_step_opened_at_the_plan_of_its_window(faked):
+    """Inside an update another signature's step opened at the challenger's window, the contest runs the
+    challenger, holding its count, till that update ends, none of its own begun or timed; at the plan's
+    turn after it, the plan's update is its own and timed. An update open at neither plan's window is not
+    the contest's to run: the run's step at that update's split runs it (`FitRun.keyed`)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 0.5, "challenger", ran, 1, 4,
+                                                                        calls=2))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    run = _held(contest, 2)
+    assert not contest.met(3, opened=True) and contest.joining is None
+    assert contest.met(4, opened=True)
+    assert run.compiled.values() == [(contest, "challenger")]
+    opened = SimpleNamespace(open=True, within=1, window_size=object())
+    state, _ = _run(contest, 1, opened)
+    assert not state.open and contest.at == 0 and contest.joining is None
+    assert run.compiled.values() == [(contest, "plan")]
+    _run(contest, 1, state)
+    assert ran == ["challenger", "plan"] and contest.at == 1 and contest.seconds == ([], []), ran
+    calls = sum(2 if each else 1 for each in ORDER[1:])
+    _run(contest, calls)
+    assert [len(each) for each in contest.seconds] == [TIMED, TIMED], contest.seconds
+    assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_a_contests_runs_steps_launch_its_plans_record_made_once(faked):
+    """A contest held in a fit's steps (`FitRun.hold_step`) states what its plan launches as the record its
+    plan's contestant made (`Contestant.launched`), none made again for the same plan, whose role callbacks
+    would log each read twice (row 21279); settling states the taken plan's."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 3, 2), _contestant(faked, 1.0, "challenger", ran, 4, 4))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    run = _Run()
+    run.splits, run.programs = {}, set()
+    FitRun.hold_step(run, "signature", (contest, contest.counted), object(), None, "program")
+    assert run.launched == {"signature": "plan"} and run.compiled.bytes == 7 and run.splits == {}
+    _run(contest, len(ORDER))
+    assert run.launched == {"signature": "challenger"}, run.launched
+
+
+def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_holds():
+    """On attached GPUs a reprice holds the first place that fits and hands the state on as the fit does
+    (`repricing.alike`) as the fit's challenger, the search back at the fit, its split the fit's: no place
+    past it is compiled (row 21278: every order was walked on, a compile each). A place that fits but hands
+    it on otherwise, its prepare's state placed apart from the fit's, is none a contest could time: its
+    order is told so (`Tried.UNLIKE`) and asks the next."""
+    told, compiled = [], []
+
+    def order():
+        for place in ("unlike", "alike", "past"):
+            told.append((yield place, 4))
+
+    def plan(split: int, prepare: object) -> SimpleNamespace:
+        return SimpleNamespace(split=split, prepare=prepare, commit=None, sampled=None)
+
+    search = SimpleNamespace(timed=True, relaid=True, challenger=None, asked=[], current="fit")
+    search.at = lambda place: setattr(search, "current", place)
+    search.rung_now = search.rung = lambda: search.current
+    search.cheaper = lambda split, priced: True
+    search.fits_here = lambda split: compiled.append(search.current) or True
+    search.found = lambda split: plan(split, object() if search.current == "unlike" else None)
+    named: list[str] = []
+    assert attempted(search, order(), named, Priced(None, 2, 1.0)) == 2
+    assert compiled == named == ["unlike", "alike"] and told == [Tried.UNLIKE], (compiled, told)
+    assert search.current == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
+
+
 @pytest.mark.mesh(devices=2)
 def test_two_plans_are_contested_only_where_the_run_holds_it_and_they_hand_the_state_on_alike():
     """A run whose stated steps are fewer than a contest's holds none; one that states none may. Two plans
@@ -264,7 +354,7 @@ def test_a_save_inside_a_contest_states_the_runs_plan_and_a_resume_replays_it_ex
         # the state on alike: the same companions and placements, the window the one thing a split shapes.
         search.at(taken.at)
         assert search.fits_here(4)
-        search.challenged(4)
+        search.challenger = search.found(4)
         assert search.fits_here(2)
         planned = search.found(2)
         assert alike(planned, planned.challenger)
@@ -324,7 +414,7 @@ def test_a_phased_runs_contest_settled_in_another_phase_keeps_its_own_plan_and_a
         ours, theirs = (4, 2) if planning.shifted else (2, 4)
         search.at(taken.at)
         assert search.fits_here(theirs)
-        search.challenged(theirs)
+        search.challenger = search.found(theirs)
         assert search.fits_here(ours)
         return search.found(ours), tuple(search.probes)
 
@@ -367,6 +457,95 @@ def test_a_phased_runs_contest_settled_in_another_phase_keeps_its_own_plan_and_a
     assert resumed.plan["split"] == (4 if turned else 2) and "contest" not in resumed.plan, resumed.plan
     assert int(resumed_end.step) == int(ended.step) == steps
     jax.tree.map(np.testing.assert_array_equal, resumed_end.variables, ended.variables)
+
+
+class _Bucketed:
+    """A fit over two batch layouts of one program, a wide batch and then a narrow one in turn, updating
+    every `accumulation` of them, each layout's plan the split `splits` names (wide, narrow), the wide's
+    beside a challenger at `challenger` microbatches where named; and the plans each of its saves states
+    (`StepCompiler.checkpoint_rung`)."""
+
+    def __init__(self, monkeypatch, splits: tuple[int, int], accumulation: int = 1,
+                 challenger: int | None = None):
+        self.wide, self.narrow = 8 * jax.device_count(), 4 * jax.device_count()
+        self.splits, self.accumulation, self.challenger, self.saved = splits, accumulation, challenger, []
+        self.planning = threading.local()
+        planned_for, admitted = StepCompiler._planned, FitSearch.admitted
+        rung_for = StepCompiler.checkpoint_rung
+
+        def planned(compiler, stepping, state, batch, *args, **kwargs):
+            self.planning.wide = batch["x"].shape[0] == self.wide
+            return planned_for(compiler, stepping, state, batch, *args, **kwargs)
+
+        def taken(search, candidates, first, *, cold=False):
+            fit, _ = admitted(search, candidates, first, cold=cold)
+            search.at(fit.at)
+            # Updating every step, no update another layout opened binds a split; else the split an open one
+            # binds (`FitRun.keyed`) is the one candidate there is.
+            ours = self.splits[not self.planning.wide]
+            ours = ours if ours in candidates or self.accumulation == 1 else candidates[0]
+            if self.planning.wide and self.challenger in candidates:
+                assert search.fits_here(self.challenger)
+                search.challenger = search.found(self.challenger)
+            assert search.fits_here(ours)
+            return search.found(ours), tuple(search.probes)
+
+        def rung(compiler):
+            self.saved.append(rung_for(compiler))
+            return self.saved[-1]
+
+        monkeypatch.setattr(StepCompiler, "_planned", planned)
+        monkeypatch.setattr(FitSearch, "admitted", taken)
+        monkeypatch.setattr(StepCompiler, "checkpoint_rung", rung)
+
+    def batch_at(self, position: int) -> dict[str, np.ndarray]:
+        rows = self.wide if position % 2 == 0 else self.narrow
+        x = np.random.default_rng(position).normal(size=(rows, FEATURES)).astype(np.float32)
+        return {"x": x, "y": 2 * x[:, :2]}
+
+    def fitted(self, directory: str, steps: int, **fit) -> tuple[Trainer, TrainState]:
+        trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), accumulation=self.accumulation,
+                          checkpoints=Checkpoints(str(directory)))
+        loader = Loader(lambda partition: Replaying(self.batch_at), None, batch=self.wide, records=None,
+                        batches=(self.wide, self.narrow))
+        return trainer, trainer.fit(loader, steps=steps, log_every=100, **fit)
+
+    def stated(self) -> list[int]:
+        """The splits the last save states, each layout's."""
+        return sorted(split for _, _, split in self.saved[-1]["splits"])
+
+
+def test_a_bucketed_resume_compiles_each_layout_at_the_split_its_checkpoint_states(tmp_path, monkeypatch):
+    """Two batch layouts of one program, the wide one's plan at four microbatches and the narrow one's at
+    two, an update a step: resumed, each layout compiles at the split the checkpoint states of it, as the
+    run straight through stepped it, and the run ends on that run's weights (row 21277: the first layout's
+    compile made its split the run's, and the second compiled at four)."""
+    with monkeypatch.context() as patched:
+        bucketed = _Bucketed(patched, (4, 2))
+        _, ended = bucketed.fitted(tmp_path / "straight", 8, checkpoint_every=4)
+        bucketed.fitted(tmp_path / "resumed", 8, checkpoint_every=4, stop=Pause(0.5))
+    saved, rung_for = [], StepCompiler.checkpoint_rung
+    with monkeypatch.context() as patched:
+        patched.setattr(StepCompiler, "checkpoint_rung",
+                        lambda compiler: saved.append(rung_for(compiler)) or saved[-1])
+        _, resumed = bucketed.fitted(tmp_path / "resumed", 8, checkpoint_every=4, resume="require")
+    assert sorted(split for _, _, split in saved[-1]["splits"]) == [2, 4], saved[-1]
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, ended.variables)
+
+
+def test_a_bucketed_contest_steps_each_update_at_the_split_its_first_step_laid_it_out(tmp_path, monkeypatch):
+    """A bucketing fit updating every two batches, a wide one's and a narrow one's: the wide layout's plan
+    at two microbatches contests its challenger at four, the narrow one's plan at two. In each update the
+    challenger opens, the narrow batch steps at four, its step at that split compiled once (`FitRun.keyed`)
+    and its layout's plan kept at two, which the run's save states; every update the narrow step shared is
+    untimed, so the contest settles on the wide layout's plan, none timed whole (row 21280: the narrow
+    step at two refused the challenger's open window at four)."""
+    with monkeypatch.context() as patched:
+        bucketed = _Bucketed(patched, (2, 2), accumulation=2, challenger=4)
+        steps = 2 * (len(ORDER) + 2)
+        trainer, _ = bucketed.fitted(tmp_path / "run", steps, checkpoint_every=steps)
+    assert trainer.plan["contest"] == {"taken": "plan", "settled": "shared updates"}, trainer.plan
+    assert bucketed.stated() == [2, 2], bucketed.saved[-1]
 
 
 def test_a_resumed_lowering_lowers_the_step_at_the_split_its_checkpoint_states(tmp_path):
