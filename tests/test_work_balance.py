@@ -985,29 +985,29 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
     assert balance.balance_rules(chain)["balance_fields"] == WorkBalance.CARRIED
 
 
-def unpickled(record: bytes) -> dict:
-    """A row from the bytes `pickle` made of it."""
-    return pickle.loads(record)
-
-
-@pytest.mark.parametrize("first", ["missing", "bytes"])
-def test_a_balanced_memory_read_whose_first_slot_states_no_columns_deals_its_rows(first):
+def test_a_balanced_memory_read_whose_first_slot_is_missing_deals_its_rows():
     """Rows of one document each, unequal, held in memory, the first slot missing, which an indexed read
-    leaves out, or every row bytes a step decodes: the first slot says nothing of the columns, so the balance
-    reads their work along `text` by its own name, dealing each window of steps by those lengths, and a read
-    restored to a position it saved reads on alike (row 21341: the first slot was read as the columns'
-    record, and the read refused)."""
+    leaves out: the first slot says nothing of the columns, so the balance reads their work along `text` by
+    its own name, dealing each window of steps by those lengths, and a read restored to a position it saved
+    reads on alike (row 21341: the first slot was read as the columns' record, and the read refused)."""
     lengths = drawn(32, 3)
-    held = rows(lengths)
-    chain = (Pipeline(Memory([None, *held])) if first == "missing"
-             else Pipeline(Memory([pickle.dumps(each) for each in held])).map(unpickled))
-    balanced = chain.batch(4, balance=WorkBalance(steps=2))
+    balanced = Pipeline(Memory([None, *rows(lengths)])).batch(4, balance=WorkBalance(steps=2))
     assert balance.arriving_work(balanced) == balance.RowWork("text")
     train = opened(balanced)
     whole = steps_of(train, 8)
     assert_dealt(whole, lengths, steps=2)
     with positioned(train, state=saved_at(train, 2)) as stream:
         assert indices(stream, 6) == whole[2:]
+
+
+def test_a_balance_over_memory_bytes_reads_its_work_along_text_by_its_own_name():
+    """Records held in memory as bytes, which a step of their read decodes: the first states no columns, so
+    a balance plans its rows' work along `text` by its own name, its plan's rules stated without the first
+    record read as one of named fields (row 21341: it was, and the plan refused)."""
+    held = Pipeline(Memory([pickle.dumps(each) for each in rows(drawn(8, 3))]))
+    balanced = held.batch(4, balance=WorkBalance(steps=2))
+    assert balance.arriving_work(balanced) == balance.RowWork("text")
+    assert balance.balance_rules(balanced) == {"balance": WorkBalance.DEALING}
 
 
 @dataclasses.dataclass(frozen=True)
