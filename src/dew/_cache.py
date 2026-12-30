@@ -1478,11 +1478,13 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
     return held
 
 
-def as_carried[**Arguments, Result](function: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+def as_carried[**Arguments, Result](function: Callable[Arguments, Result], *,
+                                     suspended: bool = False) -> Callable[Arguments, Result]:
     """`function` as the states it runs in stood (`Carried.restored`): with Qwix's dispatch suspended
     (`unintercepted`) where they stood suspended (`QWIX_SUSPENDED`), a rule JAX traces past a call made so,
-    whose products are no model's for a rule to quantize, as the call's own were not."""
-    return unintercepted(function) if QWIX_SUSPENDED.value else function
+    whose products are no model's for a rule to quantize, as the call's own were not; or wherever it runs,
+    `suspended` (a declared derivative's backward, `dew.nn.derivatives._InContext`)."""
+    return unintercepted(function) if suspended or QWIX_SUSPENDED.value else function
 
 
 INTERCEPTED = _context(default_value=False)
