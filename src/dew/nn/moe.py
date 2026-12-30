@@ -2002,7 +2002,6 @@ def _exchange_combined[Parameters](
                         landed.sent, landed.received, axes=axes)
         weight = _exchanged(cur_weights, jnp.zeros((held,), cur_weights.dtype), landed.sent, landed.received,
                             axes=axes)
-        grouped = landed.grouped.astype(experts.dtype)
         real = jnp.arange(held, dtype=jnp.int32) < jnp.sum(landed.groups)
         # Each landed row's slots, sorted by row, at most `reach` a row: a row past its slots reads the
         # padding slot past the round's (`held`), whose projection no sum reads and which weighs nothing.
@@ -2012,7 +2011,7 @@ def _exchange_combined[Parameters](
         within = jnp.where(rank < taken[:, None],
                            by_row.slots[jnp.minimum(first[:, None] + rank, held - 1)], held)
         slot_index = jnp.append(jnp.where(real, place, 0), 0)
-        expert_ids = jnp.append(grouped, per_shard)
+        expert_ids = jnp.append(landed.grouped.astype(experts.dtype), per_shard)
         by, summing = weighed_by(project, jnp.append(weight, jnp.zeros((), weight.dtype)))
         if isinstance(rows, formats.MxFp8):
             assert isinstance(project, AcceptsMxFp8)
