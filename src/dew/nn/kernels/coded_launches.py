@@ -50,7 +50,7 @@ class _Weighed:
     activation: Callable
 
     def __call__(self, gate: jax.Array, up: jax.Array, weight: jax.Array) -> jax.Array:
-        return self.activation(gate, up) * weight
+        return self.activation(gate, up) * weight[:, None]
 
 
 def _hidden_program(activation: Callable, weights: jax.Array | None, shape: tuple[int, int]) -> Program:
@@ -105,15 +105,15 @@ def _factors(banks: tuple[Bank, ...], first: jax.Array | None, groups: int) -> l
 
 
 def _scaled(sums: jax.Array, row: jax.Array, factor: jax.Array) -> jax.Array:
-    """A product's sums times their row's scale and their group's factor."""
-    return sums * (row * factor)
+    """A product's sums `[rows, columns]` times their row's scale and their group's factor, one a row each."""
+    return sums * (row * factor)[:, None]
 
 
 def _halves_scaled(sums: jax.Array, row: jax.Array, first: jax.Array, second: jax.Array,
                    later: jax.Array) -> jax.Array:
     """`_scaled` of two banks' sums side by side, each half's its own bank's factor (`later`, one over the
     second's columns)."""
-    return sums * (row * jnp.where(later > 0, second, first))
+    return sums * jnp.where(later > 0, row[:, None] * second[:, None], row[:, None] * first[:, None])
 
 
 def _product(rows: Rows, banks: tuple[Bank, ...], sizes: jax.Array, first: jax.Array | None,
