@@ -130,7 +130,7 @@ from .loop_stopping import (
     traced_once,
 )
 from .loop_window import counted_branch, counted_passes, cut_window, window_taken
-from .pass_published import PassPublished
+from .pass_published import rows_held
 from .spanned import grouped_pass, offloads, recomputed_pass, recorded_reads, span_reads, sub_block_runs
 
 
@@ -854,8 +854,7 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     if model.opens_store:
         given = {} if store is None else store
         missing = sorted(name for name, layers in _block_imports(model, loop.span(model.num_layers)).items()
-                         if name not in given or (layers is not None and not (
-                             isinstance(given[name], PassPublished) and given[name].holds(layers))))
+                         if name not in given or (layers is not None and not rows_held(given[name], layers)))
         if missing:
             raise ValueError(f"a refined query of a block reads {missing} from outside it, the publications "
                              "its walk sowed (REFINEMENT's 'store'): pass that store")

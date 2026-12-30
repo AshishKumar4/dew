@@ -90,6 +90,15 @@ class PassPublished:
             for indices, rows in moved.pieces))
 
 
+def rows_held(value, layers: tuple[int, ...]) -> bool:
+    """Whether `value`, a store's entry under the name a first pass publishes its layers' rows under
+    (`LayerSpec.pass_names`), holds a row of every layer of `layers` (`PassPublished.holds`): what a later
+    pass's run reads, its layer's own row of it (`decoder_stack.layer_store`), and a refined query's store
+    holds for each layer reading it (`looping.refined`); none else, any other value no publication of
+    rows."""
+    return isinstance(value, PassPublished) and value.holds(layers)
+
+
 def run_layers(first: int, repeats: int, period: int, positions: tuple[int, ...]) -> tuple[int, ...]:
     """The layers of a run from layer `first` of `repeats` repeats of `period` layers at `positions` of the
     period, in the order its scan stacks their rows: repeat by repeat."""
