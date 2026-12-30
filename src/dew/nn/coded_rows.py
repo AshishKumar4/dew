@@ -22,7 +22,7 @@ from dew.nn.derivatives import contracted, surrogate
 from dew.nn.fake_quant import AMAX_FLOOR, FP8_ROWS, fp8_row_blocks, fp8_row_format, fp8_rows
 from dew.nn.float_bits import largest_magnitude
 from dew.nn.kernels import bits
-from dew.nn.precision import SumsWide, at_least_fp32, float32_dot_general, rounds_to_bf16
+from dew.nn.precision import SumsWide, asks_bf16, at_least_fp32, float32_dot_general
 
 
 def row_format(name: str) -> str:
@@ -132,16 +132,17 @@ def sums_of(product: Callable[..., jax.Array] | None, form: str, dtype: jnp.dtyp
     `dtype`, its rows rounded to `form`: rounded to `dtype`, or left as they are of a product that states them
     unrounded (`SumsWide`: a head's, an fp32 result's), at its own precision. Any other callable's arithmetic
     is its own, which no sums here stand in for, and is refused."""
-    wide = at_least_fp32(dtype)
+    wide, narrow = at_least_fp32(dtype), jnp.dtype(jnp.bfloat16)
     if isinstance(product, SumsWide):
-        summed, asked, rounded_to = product.unrounded(), product.asked, wide
-    elif product in (None, jax.lax.dot_general, float32_dot_general):
-        summed, asked, rounded_to = functools.partial(
-            float32_dot_general, precision=precision, preferred_element_type=wide), precision, dtype
-    else:
+        return Sums(product.unrounded(), narrow if asks_bf16(product.asked) else dtype, wide)
+    if product not in (None, jax.lax.dot_general, float32_dot_general):
         raise ValueError(f"a source rounds a Linear's input rows to {form!r}, and the layer's dot_general, "
                          f"{product}, states no sums of its own to scale (dew.nn.precision.SumsWide)")
-    return Sums(summed, jnp.dtype(jnp.bfloat16) if rounds_to_bf16(dtype, asked) else dtype, rounded_to)
+    summed = functools.partial(float32_dot_general, preferred_element_type=wide)
+    if asks_bf16(precision):
+        algorithm = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+        return Sums(functools.partial(summed, precision=algorithm), narrow, dtype)
+    return Sums(functools.partial(summed, precision=precision), dtype, dtype)
 
 
 def rows_dot_general(form: str, product: Callable[..., jax.Array] | None, lhs: jax.Array, rhs: jax.Array,
