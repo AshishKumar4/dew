@@ -33,7 +33,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture, remat_policy
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
-from dew.nn.hyper_connections import HyperConnection, HyperConnections
+from dew.nn.hyper_connections import HyperConnection, HyperConnections, sinkhorn
 from dew.nn.kernels import generation
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
@@ -318,11 +318,12 @@ def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
     which the read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at
     layer 0, a copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms
     are theirs, carried through that sum as `float64_terms` carries a sum's terms. And the comb rows of a
-    site outside the loop: their logits' gradient is the comb's cotangent through its softmax and Sinkhorn,
-    which at the stack's last site cancels to float64's rounding (its streams leave collapsed by their mean,
-    which no doubly stochastic comb moves, so its cotangent is the same along each row): its terms are the
-    comb cotangent's, which every program's float32 rounding there follows (seed 1137's floats 1e-11 to
-    2.5e-9, its truth 1e-20 to 1e-17)."""
+    site outside the loop: each logit's gradient sums the comb's cotangent at each entry times that entry's
+    derivative in the logit through the softmax and Sinkhorn (`_comb_terms`), which at the stack's last site
+    cancel to float64's rounding (its streams leave collapsed by their mean, which no doubly stochastic comb
+    moves, so its cotangent is the same along each row): its terms are those products', which every
+    program's float32 rounding there follows (seed 1137's floats 1e-11 to 2.5e-9, its truth 1e-20 to 1e-17)
+    and a logit the comb barely reads keeps small."""
     loss, pulled_by = _read_cotangents(model)
     shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
     probes = {**{key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()
@@ -339,10 +340,11 @@ def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
         mixes = normed @ weights["fn"].T
         parts = np.repeat(np.arange(3), (hc, hc, mixes.shape[-1] - 2 * hc))
         scale = weights["scale"][parts] if "scale" in weights else jnp.ones(parts.shape, mixes.dtype)
-        # Each mix's cancelled terms a token: the comb's cotangent at its logits, the pre's products at the
+        # Each mix's cancelled terms a token: its comb logits' (`_comb_terms`), the pre's products at the
         # prelude's reads.
-        each = jnp.zeros(mixes.shape, mixes.dtype).at[..., 2 * hc:].set(
-            jnp.abs(pulled[(*key, "comb")]).reshape(*mixes.shape[:2], -1))
+        logits = (mixes * scale + weights["base"])[..., 2 * hc:].reshape(*mixes.shape[:2], hc, hc)
+        combed = _comb_terms(model.hyper_connections, logits, pulled[(*key, "comb")])
+        each = jnp.zeros(mixes.shape, mixes.dtype).at[..., 2 * hc:].set(combed.reshape(*mixes.shape[:2], -1))
         if key in pulled:
             products = jnp.sqrt(jnp.sum(jnp.square(pulled[key] * streams / pre[..., None]), -1))
             slope = jax.nn.sigmoid(mixes[..., :hc] * scale[:hc] + weights["base"][:hc])
@@ -353,6 +355,20 @@ def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
             biases + jnp.sum(jnp.square(each), axis=(0, 1)),
             scales + jax.ops.segment_sum(jnp.sum(jnp.square(each * mixes), axis=(0, 1)), parts, 3))
     return squares
+
+
+def _comb_terms(spec: HyperConnections, logits, cotangent):
+    """The terms of each comb logit's gradient `[..., H, H]`: the comb's `cotangent` at each entry times that
+    entry's derivative in the logit through the row softmax and Sinkhorn (`HyperConnection.comb`), each a
+    term of the sum the gradient is, summed in magnitude: a logit's gradient whatever cancels in that sum."""
+    def comb(logits):
+        iters = max(spec.hc_sinkhorn_iters, 1)
+        return sinkhorn(jax.nn.softmax(logits, axis=-1) + spec.hc_eps, iters, spec.hc_eps)
+
+    flat = logits.reshape(-1, *logits.shape[-2:])
+    jacobians = jax.vmap(jax.jacrev(comb))(flat)
+    terms = jnp.einsum("njkab,njk->nab", jnp.abs(jacobians), jnp.abs(cotangent.reshape(flat.shape)))
+    return terms.reshape(logits.shape)
 
 
 def _trained_terms(reference: CausalTransformer):
