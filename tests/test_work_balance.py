@@ -28,7 +28,7 @@ from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
 from dew.data.pipeline import LAID_DOCUMENTS, Mixture, Phases, Pipeline, Rejected
-from dew.data.plan import PlanChanged, earlier
+from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
 from dew.data.sources.base import Provider, _indexed_manifest
@@ -937,6 +937,8 @@ def test_a_balance_reads_packed_rows_work_by_the_names_they_reach_the_batch_hold
     # Segment ids renamed over another field's are that field's alone: `text`, whose own were overwritten, is
     # read by its size, no rule stated, or by its validity, renamed, the projected rule stated; a position
     # naming the carried names as the Dew that first recorded them read them reads `x`, as that Dew did.
+    from dew.data.plan import earlier
+
     landed = frozenset({earlier("balance_fields", WorkBalance.ARRIVING)})
     for chain, field in ((overwritten(), "text"), (overwritten_validity(), "v")):
         assert balance.arriving_work(chain) == balance.RowWork(field)
