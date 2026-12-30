@@ -283,10 +283,10 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     """A site's map tasks hold as many units as two targets hold at its measured rate (`costs.SITE_TARGETS`),
     more or fewer than declared, every task paying the setup again (56 of 167 task-hours were setups); its
     setup and draws are told apart by tasks of two sizes or by their records, never task seconds over units
-    (a draw a task: 565 tasks became 1,344); a setup past two targets keeps the declared cut, and one past a
-    target alone cuts none finer; no task's estimate passes the wall cap's budget (`WALL_FILL`) and light
-    files pack within the target; an
-    unmeasured map task weighs its units at the measured ones' rate, never the judge's seconds."""
+    (a draw a task: 565 tasks became 1,344); a setup past a target alone cuts none finer than declared, but
+    where the wall cap's budget (`WALL_FILL`) asks it, which no task's estimate passes; light files pack
+    within the target; an unmeasured map task weighs its units at the measured ones' rate, never the judge's
+    seconds."""
     site_checkout(tmp_path)
     site, first = site_task(ci), site_task(ci, span=(0, 4))
 
@@ -320,9 +320,9 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     # 480 s of setup, told either way: the 16 fill two targets.
     assert measured({(0, 4): 488.0, (4, 12): 496.0}) == draw_tasks(ci, 256.0, recorded(480.0, 2.0)) == [
         ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
-    # 600 s of setup, past two targets alone: the declared cut stands.
+    # 600 s of setup, past two targets alone, and 60 s a draw: the declared 8 pass the wall cap, one is held.
     assert measured({(0, 4): 840.0, (4, 12): 1080.0}) == [
-        ("test_site.draws-0-4", 840.0), ("test_site.draws-4-12", 1080.0), ("test_site.draws-12-20", 1080.0)]
+        (f"test_site.draws-{unit}-{unit + 1}", 660.0) for unit in range(20)]
     # 50 s of setup and 2 s a draw, of two targets' 60 s: the declared 8 a task, not the 5 that fit.
     assert draw_tasks(ci, 30.0, recorded(50.0, 2.0)) == [
         ("test_site.draws-0-4", 58.0), ("test_site.draws-4-12", 66.0), ("test_site.draws-12-20", 66.0)]
@@ -793,16 +793,29 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     swung = ci.costs.recorded("site", {"site.setup": 10.0, "site.unit": 60.0, "site.unit-0-2": 125.0,
                                        "site.unit-2-3": 60.0}, weighed=False)
     assert swung.cut(0, 3, 6, 240.0) == [(0, 1), (1, 2), (2, 3)]
-    # A setup that nearly fills the target: the declared 128 a task, though its span's two units pass that
-    # beside it, and fewer where the slowest class would take such a task past the wall cap's budget.
-    mostly_setup = ci.costs.Cost(setup=372.0, unit=2.0, spans=((0, 1280, 2.0),))
-    budget = ci.session.WALL_CAP * ci.session.WALL_FILL
-    assert mostly_setup.cut(0, 1280, 128, 374.0, ceiling=budget) == ci.costs.evenly(0, 1280, 128)
-    slower = mostly_setup.cut(0, 1280, 128, 374.0, pace=1.5, ceiling=budget)
-    assert {stop - start for start, stop in slower[:-1]} == {39}
-    assert 1.5 * max(mostly_setup.seconds(*span) for span in slower) <= budget
     weighed = ci.costs.recorded("site", {**timings, "site.weighed_unit": 30.0}, weighed=True)
     assert weighed is not None and weighed.spans == ()
+
+
+def test_no_task_passes_the_wall_caps_budget_on_the_slowest_class_that_a_cut_can_hold_to_it(ci):
+    """A setup over half of what a task's targets hold is paid by as few tasks as the wall cap's budget allows
+    on the slowest class: the declared 128 draws each, though two of them pass the targets beside it, and
+    fewer where that class would take such a task past the budget; a light setup's declared count too."""
+    evenly, budget = ci.costs.evenly, ci.session.WALL_CAP * ci.session.WALL_FILL
+    mostly_setup = ci.costs.Cost(setup=372.0, unit=2.0, spans=((0, 1280, 2.0),))
+    # The setup past the targets, at them, and between their half and the whole.
+    for most in (240.0, 372.0, 374.0, 480.0):
+        assert mostly_setup.cut(0, 1280, 128, most, ceiling=budget) == evenly(0, 1280, 128)
+        slower = mostly_setup.cut(0, 1280, 128, most, pace=1.5, ceiling=budget)
+        assert 1.5 * max(mostly_setup.seconds(*span) for span in slower) <= budget
+        assert {stop - start for start, stop in slower[:-1]} == {39}
+    light = ci.costs.Cost(setup=100.0, unit=2.5)
+    assert light.cut(0, 1280, 128, 480.0, ceiling=budget)[0] == (0, 152)
+    assert light.cut(0, 1280, 128, 480.0, pace=1.5, ceiling=budget)[0] == (0, 128)
+    assert light.cut(0, 1280, 128, 480.0, pace=2.0, ceiling=budget)[0] == (0, 95)
+    # A setup that passes the budget there alone, which no cut holds.
+    assert ci.costs.Cost(setup=460.0, unit=2.0).cut(0, 1280, 128, 480.0, pace=1.5, ceiling=budget) == evenly(
+        0, 1280, 128)
 
 
 def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares(ci):
@@ -825,8 +838,8 @@ def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_decla
     mark = ci.costs.Mark(units=128, per_task=8, line=1, timed=128)
     assert cut(tasks(1, 27.0, 466.0, 466.0, 37.0)) == {8}
     assert cut(tasks(8, 27.0, 488.0, 466.0, 37.0)) == {8}
-    assert max(cut(tasks(8, 10.0, 244.0, 223.0, 37.0))) == 3
-    assert max(cut(tasks(3, 10.0, 229.0, 223.0, 37.0))) == 3
+    # 230 s of setup and 3 s a draw, whichever width measured them: none finer than declared.
+    assert cut(tasks(8, 10.0, 244.0, 223.0, 37.0)) == cut(tasks(3, 10.0, 229.0, 223.0, 37.0)) == {8}
     assert cut(tasks(8, 10.0, 460.0, 40.0, 30.0)) == {4}
     assert cut(ci.costs.fitted([(1, 493.0)] * 16)) == {8}
     assert max(cut({"site.setup": 10.0, "site.unit": 60.0})) == 3
@@ -834,8 +847,8 @@ def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_decla
 
 def test_a_told_sites_tasks_draw_past_their_declared_count_what_the_slowest_class_fits(ci):
     """A told site draws past its declared count what fits two targets on the slowest class serving it,
-    `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone,
-    never finer for a slower class."""
+    `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone, where
+    no budget is given."""
     mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
     light, most = ci.costs.Cost(10.0, 5.0), 120.0 * ci.costs.SITE_TARGETS
     for pace in (1.0, 2.0):

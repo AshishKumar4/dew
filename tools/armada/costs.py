@@ -7,6 +7,7 @@ library alone, loaded by ci.py by its path."""
 import collections
 import dataclasses
 import json
+import math
 import re
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
@@ -90,13 +91,8 @@ class Cost:
         """A task's seconds drawing units `start` to `stop`."""
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
 
-    def within(self, most: float, pace: float, ceiling: float) -> float:
-        """The seconds, at the measured rate, that a task of no more than its declared units may take: `most`,
-        or, where its setup is over half of that, what `ceiling` holds on the slowest serving class."""
-        return max(most, ceiling / pace) if 2 * self.setup > most else most
-
     def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0,
-            ceiling: float = 0.0) -> list[tuple[int, int]]:
+            ceiling: float | None = None) -> list[tuple[int, int]]:
         """Units `first` to `stop` in tasks of at least `least` each (the last may be less), each as many as
         fit within `most` seconds by each unit's own seconds (`unit_at`), so a heavy span is a task alone and
         light ones merge; past its mark's `declared` count, as many as fit `most` on the slowest CPU class
@@ -105,11 +101,12 @@ class Cost:
         fraction of what fit, recurrence_chunk's 4 seeds of 68, each paying its setup again; cut so, check
         1's draws took 8.2 fewer task-hours of 34.9 by its records, and on its tasks' own placements no
         site's chain grew, where filled by the common class's seconds alone chains of 843 to 1,033 s passed
-        its 671 s). Where its setup alone fills `most`, the declared cut, as a finer task pays the setup
-        again and a coarser one passes `most`; where it takes over half, up to the declared count past `most`
-        too (`within`), as a finer cut spends more on setups than on draws (2026-12-30: 372 s of a 450 s task
-        left 28 to 40 draws of its declared 128, and 1,280 took 17,352 CPU-seconds in 33 tasks, 7,802 in
-        10); and where no task of two units or more measured a unit
+        its 671 s). No task passes `ceiling`, where given, on that class, whatever its count (2026-12-30: a
+        setup of 372 s and 128 draws of 2 s took 942 s there, past the wall cap's 900): only where the setup
+        alone does, so that no cut holds it, the declared one, the cheapest. Where the setup takes over half
+        of `most`, up to the declared count past `most`, as a finer cut spends more on setups than on draws
+        (the same day: 372 s of a 450 s task left 28 to 40 draws of its declared 128, and 1,280 took 17,352
+        CPU-seconds in 33 tasks, 7,802 in 10); and where no task of two units or more measured a unit
         (`told`), the declared cut too: a cut of one unit a task measures no later draw, its first draw's
         once-paid seconds read as its unit's, and stays there (train 1598: test_attention_mosaic's hook
         site, declared 8 seeds a task, ran 128 tasks of one, 8.8 of check 1's 38 task-hours; one seed a task
@@ -119,9 +116,10 @@ class Cost:
         by itself next. A span whose two units fit beside the setup holds no unit that heavy: past it
         only for its count, it is cut by its rate, never to units alone, which measure no later draw and
         would be cut at the declared again, swinging between the two."""
-        if self.setup >= most or not self.told:
+        held = math.inf if ceiling is None else ceiling / pace
+        if self.setup >= held or not self.told:
             return evenly(first, stop, declared)
-        within = self.within(most, pace, ceiling)
+        within = held if 2 * self.setup > most else min(most, held)
         # A span whose two units do not fit beside the setup either (`min` of its count and two).
         alone = {index for start, stop_, rate in self.spans
                  if self.setup + rate * min(stop_ - start, 2) > within for index in range(start, stop_)}
@@ -494,7 +492,8 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
     each task paying the site's setup again. Its tasks' spans are among what the cost measures, so a cut
     converges on the one that fills them. A cut that would pass what its judges' job takes (`MAX_INPUTS`, the
     two kinds' tasks together) keeps the finest within it, its tasks at least so many units each. No task
-    fills more than `ceiling` seconds, where given (the wall cap's budget, planning.py's `wall_budget`)."""
+    fills more than `ceiling` seconds on that class, where given (the wall cap's budget, planning.py's
+    `wall_budget`)."""
     most = site_most(target, ceiling)
     stages = stages_of(mark, stop)
 
@@ -503,7 +502,7 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
         for first, end, weighed in stages:
             declared = mark.weighed_per_task if weighed else mark.per_task
             cost = rates[weighed]
-            found += (cost.cut(first, end, declared, most, min(least, declared), pace, ceiling or 0.0)
+            found += (cost.cut(first, end, declared, most, min(least, declared), pace, ceiling)
                       if cost is not None else evenly(first, end, declared))
         return found
 
