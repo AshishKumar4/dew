@@ -243,7 +243,8 @@ def fp8_share(x: jax.Array, form: str, compute: Dtype, bank: Fp8Bank, axes: tupl
             return jax.lax.dynamic_update_slice_in_dim(held, plane, start % SCALE_DEPTH, axis=-1)
 
         x, bank = laid(x), dataclasses.replace(
-            bank, codes=laid(bank.codes), scales=_steps_from(bank.scales, first, steps, axis=-2))
+            bank, codes=laid(jnp.asarray(bank.codes)),
+            scales=_steps_from(jnp.asarray(bank.scales), first, steps, axis=-2))
 
     # The blocks a boundary between two shares cuts, and each step's block, counted from the device's first.
     cut = np.unique([at // block for at in range(share, share * size, share) if at % block])
