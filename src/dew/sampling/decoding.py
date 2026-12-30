@@ -25,6 +25,7 @@ presence penalties follow vLLM's formula
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import numbers
 from collections.abc import Callable, Iterable, Sequence
