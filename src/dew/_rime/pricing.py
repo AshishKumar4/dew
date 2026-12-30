@@ -192,6 +192,10 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     for equation, operation in written:
         if not any(var in reached for var in equation.outvars):
             continue
+        if programs.metadata_tag(equation) is not None:
+            # A tag hands its operand on as it is: its result the operand's identity, no work of its own.
+            named[equation.outvars[0]] = identity(equation.invars[0])
+            continue
         given, made = list(map(_typed, equation.invars)), list(map(_typed, equation.outvars))
         stated = _rime_proofs.equation_terms(equation.primitive, equation.params)
         spec = {"prim_name": equation.primitive.name, "in_ids": list(map(identity, equation.invars)),
@@ -478,7 +482,8 @@ def _aval_elements(atom: jcore.Var | jcore.Literal) -> int:
 def _zero_cost_xla(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` is a zero-cost view, metadata op, identity op, or host-folded scalar constant."""
     prim = equation.primitive
-    if prim in _VIEW_PRIMITIVES or prim.name in programs.MOVES or programs.ordered_reshape(equation):
+    if (prim in _VIEW_PRIMITIVES or prim.name in programs.MOVES or programs.ordered_reshape(equation)
+            or programs.metadata_tag(equation) is not None):
         return True
     if (all(_aval_elements(out) <= 1 for out in equation.outvars)
             and all(isinstance(atom, jcore.Literal) or _aval_elements(atom) <= 1
