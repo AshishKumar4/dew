@@ -100,20 +100,21 @@ def renamed_overwritten() -> Pipeline:
 
 
 def overwritten_validity() -> Pipeline:
-    """Rows of one document each, unequal, held in memory with `text`'s segment ids and validity beside
-    another layout's segment ids: `text`'s validity renamed to `v_validity`, its segment ids to
-    `x_segment_ids`, and the other's renamed over them, in batches of four balanced by their work. Main
-    6d8bbaa51 read `x`, the other layout's, and named the carried rule; read as records are projected, `text`
-    is read by its validity, as `v`, and the carried rule is named too: one rule's name over two readings."""
+    """Rows of one document each, unequal, held in memory with `text`'s segment ids and validity (its
+    attention mask) beside another layout's segment ids: `text`'s mask renamed to `v_attention_mask`, its
+    segment ids to `x_segment_ids`, and the other's renamed over them, in batches of four balanced by their
+    work. Main 6d8bbaa51 read `x`, the other layout's, and named the carried rule; read as records are
+    projected, `text` is read by its mask, as `v`, the carried rule named too: one name over two readings."""
     def row(index: int) -> dict:
         length, other = 1 + index % 8, 1 + (index * 5) % 8
         return {"index": np.asarray(index), "text": np.ones(8, np.int32),
                 "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32),
-                "text_validity": np.asarray([True] * length + [False] * (8 - length)),
+                "text_attention_mask": np.asarray([True] * length + [False] * (8 - length)),
                 "other_segment_ids": np.asarray([1] * other + [0] * (8 - other), np.int32)}
 
     rows = Pipeline(Memory([row(index) for index in range(16)]))
-    renamed = rows.rename_columns({"text_validity": "v_validity", "text_segment_ids": "x_segment_ids"})
+    renamed = rows.rename_columns({"text_attention_mask": "v_attention_mask",
+                                   "text_segment_ids": "x_segment_ids"})
     overwritten = renamed.rename_columns({"other_segment_ids": "x_segment_ids"})
     return overwritten.batch(4, balance=WorkBalance(steps=2))
 
@@ -170,6 +171,10 @@ NEXT = {
         {"text": [[211], [211], [208, 209, 210], [208, 209, 210]]},
         {"text": [[200, 201, 202, 203, 206], [200, 201, 202, 203, 206], [204, 205, 207], [204, 205, 207]]},
         {"text": [[211], [211], [208, 209, 210], [208, 209, 210]]}],
+    "renamed_overwritten": [
+        {"tokens": [[211], [211], [208, 209, 210], [208, 209, 210]]},
+        {"tokens": [[200, 201, 202, 203, 206], [200, 201, 202, 203, 206], [204, 205, 207], [204, 205, 207]]},
+        {"tokens": [[211], [211], [208, 209, 210], [208, 209, 210]]}],
     "overwritten_validity": [
         {"index": [8, 13, 10, 15]},
         {"index": [12, 9, 14, 11]},
@@ -184,5 +189,6 @@ WHOLE = {
     "two_fields": ["e3903fdd2c5422ca", "e3903fdd2c5422ca", "e3903fdd2c5422ca"],
     "two_fields_carried": ["6d51f9db7cbe9f07", "9fc45596a91db97b", "6d51f9db7cbe9f07"],
     "overwritten": ["dfa617aff9fcef51", "1a67790bbc7abac5", "dfa617aff9fcef51"],
-    "overwritten_validity": ["9b85b056e876a5c0", "75d63bcc8d2b8213", "7d4f5317bfd548b7"]}
+    "renamed_overwritten": ["4a448cf9a201ef39", "55cb53ac1014abe6", "4a448cf9a201ef39"],
+    "overwritten_validity": ["a7d327ff5939dbf0", "4b81f71cf07b0acc", "95c09bd33c7fd6fe"]}
 """The digests (`whole`) of every leaf of the batches those mains read next, where recorded."""
