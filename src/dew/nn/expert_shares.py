@@ -40,6 +40,9 @@ class Shares(NamedTuple):
 
     depth: tuple[str, ...]
     width: tuple[str, ...]
+    cut: bool = False
+    """Whether a device's share of the depth ends within one of the bank's blocks, whose scales each device
+    then reads whole along it (`block_shares`)."""
 
     def placed(self, bank: Bank) -> P | Layered | formats.PackedBank | WideCopy:
         """`bank` as the map takes it, a stack's at its layer where it is one: a packed bank's each leaf split
@@ -53,23 +56,25 @@ class Shares(NamedTuple):
         elif isinstance(stack, formats.PACKED_BANKS):
             # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names.
             mesh = {None: None, "depth": self.depth or None, "width": self.width or None}
+            whole = {**mesh, "depth": None} if self.cut else mesh
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
-            specs = {name: P(*(mesh[axis] for axis in axes)) for name, axes in leaves.items()}
+            specs = {name: P(*((whole if name == "scales" else mesh)[axis] for axis in axes))
+                     for name, axes in leaves.items()}
             placed = dataclasses.replace(stack, **specs)
         else:
             placed = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
         return bank.replace(stack=placed, layer=P()) if isinstance(bank, Layered) else placed
 
 
-def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
+def bank_shares(bank: Bank, axes: LogicalAxes, *, blocks: bool = False) -> Shares | None:
     """How the mesh axes left to the partitioner split `bank`, of logical `axes`, where a map over them can
     hand each device its share: as its type places it on an Explicit mesh, else as the rule table does
     (`_parameter_specs`); a packed bank's as each of its leaves lies (`leaf_axes`), its codes and block scales
     split alike, so each device's share is a packed bank of its own (a matrix padded past its own depth,
     `NvFp4.depth`, split along its codes' whole depth, `on_shares`). None where no axis is left, so a launch
     reads the bank whole already; where one splits its experts, which a launch reads together; where a packed
-    bank's codes and scales split apart; and for a bank a run's recipe takes, whose products map
-    themselves."""
+    bank's codes and scales split apart (but along the depth for a caller that reads its scales' `blocks`
+    themselves, `block_shares`); and for a bank a run's recipe takes, whose products map themselves."""
     automatic = set(automatic_axes())
     stack = bank.stack if isinstance(bank, Layered) else bank
     # A copy read beside its master (`copies.WideCopy`) lies as its copy, both of one shape and placement.
@@ -88,7 +93,7 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
                             strict=True))
 
         codes, scales = map(split, list(leaves)[:2])
-        if codes != scales:
+        if codes != ({**scales, "depth": codes["depth"]} if blocks else scales):
             return None
         experts, depth, width = (codes[each] for each in ("experts", "depth", "width"))
     else:
@@ -98,10 +103,10 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
 
 
 def block_shares(bank: Bank, axes: LogicalAxes, block: int) -> Shares | None:
-    """`bank_shares` where each device's share of the depth is whole `block`s of inputs, each under scales of
-    its own whatever the others hold; None where a split cuts one."""
-    shares, stack = bank_shares(bank, axes), bank.stack if isinstance(bank, Layered) else bank
-    return shares if shares is not None and whole_blocks(shares, stack.shape[-2], block) else None
+    """`bank_shares` of a bank whose scales lie in `block`s of inputs, whether a split cuts one stated
+    (`Shares.cut`): no axis divides the scales of such a split evenly, so they lie, and are read, whole."""
+    shares, stack = bank_shares(bank, axes, blocks=True), bank.stack if isinstance(bank, Layered) else bank
+    return None if shares is None else shares._replace(cut=not whole_blocks(shares, stack.shape[-2], block))
 
 
 def whole_blocks(shares: Shares, depth: int, block: int) -> bool:

@@ -25,7 +25,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Pretrained.load(packed_weights=True)` serves an FP8 release (DeepSeek V3's form, Qwen3's and MiniMax M2's) as
   its own codes: its experts and Linears hold the stored E4M3 blocks and their fp32 scales, and their products
   multiply codes by codes. Decoded, each weight of theirs rounds to bfloat16, and each input row is multiplied
-  as two in it. An FP8 release saves every block no edit changed in the codes and scales it was read in.
+  as two in it. Under a mesh each device multiplies its own share of the codes, wherever the split falls in a
+  block. An FP8 release saves every block no edit changed in the codes and scales it was read in. A Linear
+  held as packed codes is refused under a low-precision recipe that takes its role.
 - A decoder with short convolutions over its keys, values and outputs (Inkling 2's) keeps each site's decode
   history as a ring in the cache. A step writes its own token's entry and convolves in one pass over the ring.
   It copied each history out of the cache, shifted it and wrote it back, four times a layer.
