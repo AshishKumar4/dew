@@ -342,6 +342,11 @@ def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
 
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
+UNDECAYED = recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True)
+"""A linear write gate with its skip under no decay: the form whose launch properties the Rime tests below
+hold, which Rime's launches train while they refuse a head's written decay's training (ledger 21335,
+`recurrence_chunk._trains_written`), the properties none of the decay's. A turned state turns under a head's
+decay alone, so Rime's launches train no turned call until then."""
 """Mamba-3's form: a decay a head's, a write gate, the skip, and the state's first key pairs turned each token
 (`Hooks.turns`), two pairs unturned. Its sites' oracle is the recurrence a token at a time, the spec's own
 where the upstream has no form at the cell's dtype (docs/design/testing.md's recurrence cells): mamba_ssm's
@@ -570,13 +575,13 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, UNTIED))))
 
 
-@pytest.mark.parametrize("hooks", [TURNED, FORMED[4]], ids=["turned", "rated"])
-def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot(hooks):
+def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot():
     """All documents enter the same slots in both calls. Unused table capacity must not grow
     the tape by a copy of those slots per chunk."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
+    hooks = UNDECAYED
     operands, _ = narrowed_draw(hooks, 0, value_width=16)
     fork = entering_documents(operands, by_firsts=True)
 
@@ -617,7 +622,6 @@ def test_a_linear_writes_reset_cuts_the_earlier_states_gradient_through_the_skip
     launches: each token's write takes the readout's whole gradient, and a reset cuts the earlier state's."""
     from generation_support import interprets
 
-    hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, skip=True)
     x = jnp.ones((1, CHUNK + 1, 1, 16), jnp.bfloat16)
     basis = jnp.zeros_like(x).at[..., 0].set(1)
     gate = jnp.zeros(x.shape[:-1], jnp.float32).at[:, -1].set(1.0 + 2 ** -10)
@@ -625,9 +629,9 @@ def test_a_linear_writes_reset_cuts_the_earlier_states_gradient_through_the_skip
     starts = (jnp.arange(x.shape[1])[None] == CHUNK) if packed else None
 
     def loss(memory, writes):
-        call = Chunk(basis, basis, x, log_decay=jnp.zeros_like(writes), beta=writes,
-                     state=memory, skip=-jnp.ones((1,), jnp.float32), starts=starts)
-        out, final = chunk_on("rime", hooks, call)
+        call = Chunk(basis, basis, x, beta=writes, state=memory, skip=-jnp.ones((1,), jnp.float32),
+                     starts=starts)
+        out, final = chunk_on("rime", UNDECAYED, call)
         return out[0, -1, 0, 0].astype(jnp.float32), final[0, 0, 0, 0]
 
     with generation.assumed("sm90" if interprets() else None):
@@ -1164,16 +1168,14 @@ def test_a_call_in_lanes_leaves_what_each_of_its_documents_does_alone(kernel):
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
                          ids=["slots alone", "entry writes", "by firsts alone"])
-@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8], TURNED],
-                         ids=["a head's decay", "a key dimension's decay", "turned memory"])
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries, by_firsts):
     """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
     whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
     H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
     terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
     check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
-    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`).
-    A turned child loads a parent into its own basis and sends gradients back in the parent's."""
+    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`)."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
@@ -1381,7 +1383,7 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
-@pytest.mark.parametrize("hooks", [FORMED[0], WHOLE], ids=["delta rule", "write gate and skip"])
+@pytest.mark.parametrize("hooks", [FORMED[0], UNDECAYED], ids=["delta rule", "write gate and skip"])
 def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dtype(hooks):
     """A call of bf16 queries and keys and fp32 values on Rime's launches, at an H100's facts and lowered to
     their composites' meaning off a GPU: its launches take the operands' common dtype, fp32, the one its
@@ -1408,7 +1410,7 @@ def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dty
 
 
 def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
-    """A bf16 step write gate with a skip, its forward and gradient compiled for an H100
+    """A bf16 write gate with a skip (`UNDECAYED`), its forward and gradient compiled for an H100
     (`kernel_compile.lowered_for`), read at the launches XLA makes of Rime's recurrence composites: its
     backward emits its values' gradient `dV_new` fp32 (`bwd_dq_dh`'s `wide`), which the skip's adds to before
     it rounds, no fallback to the portable math among them."""
@@ -1417,7 +1419,7 @@ def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
 
-    (given,) = draw(WHOLE, packed=False, seed=0, value_width=16)
+    (given,) = draw(UNDECAYED, packed=False, seed=0, value_width=16)
     given = dataclasses.replace(given, **{name: jnp.asarray(getattr(given, name), jnp.bfloat16)
                                           for name in ('query', 'key', 'value')})
     shaped = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (given, cotangents(given, 0)))
@@ -1432,7 +1434,7 @@ def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
 
     with generation.routes() as found:
         launches = reached_operations(lowered_for(jax.jit(with_gradients(
-            lambda given: chunk(WHOLE, given, chunk_size=CHUNK))), shaped, "sm90"), launch)
+            lambda given: chunk(UNDECAYED, given, chunk_size=CHUNK))), shaped, "sm90"), launch)
     assert {route.kernel for route in found if route.choice in ("ssd", "gated_delta_rule")} == {"rime"}, found
     backward = [results for results, wide in launches if wide]
     assert backward and all(results[2][1] == "f32" for results in backward), launches
@@ -1501,10 +1503,9 @@ def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round
     `dV_new`'s own rounding, not a wide cotangent's."""
     from generation_support import rime_routes
 
-    hooks = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True)
+    hooks = UNDECAYED
     unit = jnp.zeros((1, 1, 1, 16), jnp.bfloat16).at[..., 0].set(1)
     operands = Chunk(query=unit * 1.0078125, key=unit, value=jnp.ones((1, 1, 1, 16), jnp.bfloat16),
-                     log_decay=jnp.zeros((1, 1, 1), jnp.float32),
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 16, 16), jnp.float32))
 

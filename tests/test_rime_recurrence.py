@@ -334,20 +334,19 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
 @pytest.mark.parametrize("wide", [False, True], ids=["unsplit", "read wide"])
 @pytest.mark.parametrize("head, state", [(64, 64), (8, 16)],
                          ids=["heads of 64 over a state of 64", "a state smaller than a chunk's scores"])
-def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide, head, state):
-    """Mamba-2's chunked scan as its layer runs it (`mamba2._chunked`: bf16 `x`, `B` and `C`, fp32 steps,
-    rates and skip; four heads of `head` reading one group's state of `state` over 256 tokens), its output in
-    the tokens' dtype, unsplit, or `wide`, fp32 as a sequence split reads it to add the earlier shards'
-    state, trained on an H100 on the route a run naming Rime's linear rule gives it (`ssd="rime"`; the
-    automatic route trains it on the portable math until the rule's launch gives each step's decay gradient
-    its own, ledger 21335): `recurrence_chunk.RIME_SCAN`, a wide output its output launch's fp32
-    (`rime.recurrence_chunk_o`'s `wide`), each of its forward's and backward's launches Rime's native
-    chunked kernel, a head's state smaller than a chunk's score tile among them, none spilling, and no
-    template launch beside them."""
+def test_rimes_linear_rule_trains_a_rated_scans_launches_natively(wide, head, state):
+    """Mamba-2's chunked scan's operands as its layer hands them over (bf16 `x`, `B` and `C`, fp32 steps,
+    rates and skip; four heads of `head` reading one group's state of `state` over 256 tokens) at Rime's
+    linear rule's kernel boundary (`ssd_support.rime_rated_scan`, as the scan's selector launches it), its
+    output in the tokens' dtype, unsplit, or `wide`, fp32 as a sequence split reads it to add the earlier
+    shards' state, trained for an H100: the native path, whose training the selector refuses until the
+    rule's launches give each step's decay gradient its own (ledger 21335), each of its forward's and
+    backward's launches Rime's native chunked kernel, a head's state smaller than a chunk's score tile among
+    them, none spilling, and no template launch beside them."""
     from kernel_compile import lowered_for
+    from ssd_support import rime_rated_scan
 
-    from dew.nn.kernels import assembled, generation
-    from dew.nn.mixers.mamba2 import _chunked
+    from dew.nn.kernels import assembled
 
     tokens = jax.ShapeDtypeStruct((1, 256, 4, head), jnp.bfloat16)
     steps = jax.ShapeDtypeStruct((1, 256, 4), jnp.float32)
@@ -356,12 +355,11 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide,
 
     def trained(x, dt, rate, b, c, skip):
         def scan(*operands):
-            return _chunked(*operands, chunk_size=64, dtype=jnp.float32 if wide else jnp.bfloat16)
+            return rime_rated_scan(*operands, wide=wide)
         outputs, pulled = jax.vjp(scan, x, dt, rate, b, c, skip)
         return pulled(outputs)
 
-    with generation.chosen(ssd="rime"):
-        lowered = lowered_for(trained, (tokens, steps, heads, group, group, heads), "sm90")
+    lowered = lowered_for(trained, (tokens, steps, heads, group, group, heads), "sm90")
     calls = kernel_calls(lowered)
     names = sorted(call.name for call in calls if call.kind == "rime")
     launches = ("h", "o", "bwd_dq_dh", "bwd_wy_key")
@@ -370,6 +368,78 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide,
     assert not [call for call in calls if call.kind == "mosaic_gpu"]
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
+
+
+_RATED = {"decay": "scalar", "rated": True, "delta": False, "skip": True}
+WRITTEN = {
+    "a rated scan": _RATED,
+    "a rated scan at a unit scale": {**_RATED, "scale": 1.0},
+    "a rated scan of normed keys": {**_RATED, "l2norm": True},
+    "a linear write gate": {"decay": "scalar", "delta": False, "write_gate": True},
+}
+"""The linear rule written at a gate under a decay a head, by the selector each form reaches (ledger 21335):
+Mamba-2's rated scan as its layer hands it over (`recurrence_chunk.SCAN`), the same scan stating its unit
+scale or norming its keys (the delta rule's selector, `recurrence_chunk.GATED_DELTA`, rows 21359 and 21360),
+and a write gate of its own (a gated linear attention's, Mamba-3's)."""
+
+
+def _written(form: str):
+    """`WRITTEN[form]`'s call over one set of operands (a decay `A dt`, the rated forms' rate `A` and step
+    `dt`, the write gate's log decay their product and its gate the step), its output summed to a loss."""
+    from dew.nn.kernels.recurrence import Hooks
+    from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+
+    hooks = Hooks(**WRITTEN[form])
+
+    def run(x, dt, rate, b, c, skip):
+        given = (Chunk(c, b, x, beta=dt, rate=rate, skip=skip) if hooks.rated
+                 else Chunk(c, b, x, log_decay=rate * dt, beta=dt))
+        return chunk(hooks, given, chunk_size=64)[0].astype(jnp.float32).sum()
+    return run
+
+
+_shaped = jax.ShapeDtypeStruct
+WRITTEN_SHAPES = (_shaped((1, 256, 4, 64), jnp.bfloat16), _shaped((1, 256, 4), jnp.float32),
+                  _shaped((4,), jnp.float32), _shaped((1, 256, 1, 64), jnp.bfloat16),
+                  _shaped((1, 256, 1, 64), jnp.bfloat16), _shaped((4,), jnp.float32))
+"""`_written`'s operands: four heads of 64 reading one group's state of 64 over 256 tokens, bf16 `x`, `B` and
+`C`, fp32 steps, rates and skip."""
+
+FORWARD_LAUNCHES = {"recurrence_chunk_h", "recurrence_chunk_o"}
+BACKWARD_LAUNCHES = {"recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"}
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("form", WRITTEN)
+def test_a_written_linear_rule_trains_off_rime_and_a_run_naming_rime_is_refused_its_gradient(form):
+    """A linear rule written at a gate under a decay a head (`WRITTEN`) lowered for an H100 (ledger 21335,
+    rows 21359 to 21361): chosen by its selector, its forward on Rime's launches and its differentiated
+    program on none of them (the portable math's); a run naming Rime for it (`ssd` and `gated_delta_rule`)
+    keeps the forward there and is refused its gradient, a capability (`recurrence_chunk._trains_written`),
+    never handed Rime's known-wrong one; under the run's accurate forms, which Rime's launches hand on, it
+    trains on none of them however it is named."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.numerics import Numerics
+
+    loss = _written(form)
+
+    def launches(fn) -> set[str]:
+        lowered = lowered_for(fn, WRITTEN_SHAPES, "sm90")
+        return {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+
+    trained = jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5))
+    assert launches(loss) >= FORWARD_LAUNCHES and not launches(loss) & BACKWARD_LAUNCHES
+    assert not launches(trained)
+    with generation.chosen(ssd="rime", gated_delta_rule="rime"):
+        assert launches(loss) >= FORWARD_LAUNCHES
+        with pytest.raises(KernelRefused) as refused:
+            launches(trained)
+        with generation.run_precision(Numerics(forms="accurate")):
+            assert not launches(trained)
+    assert refused.value.first.code == "gradient", refused.value
 
 
 def _compiled_selective(lowered, *, forked: bool):
