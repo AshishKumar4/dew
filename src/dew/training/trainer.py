@@ -142,7 +142,7 @@ from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
-from dew.training.contest import admitted, contested, contests_ended
+from dew.training.contest import admitted, challenger_compiled, contested, contests_ended
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -2465,11 +2465,13 @@ class Trainer(Generic[Loss, Effects]):
             run.hold_step(key, (step, counted), self.executable, planned, self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
-            links = {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
             run.signatures[key] = signature_digest(key)
-            self._report(StepCompiled(seconds, recompute_record(self.objective), links, self.memory,
-                                      self.plan, run.signatures[key]),
+            self._report(StepCompiled(seconds, recompute_record(self.objective), self._link_records(),
+                                      self.memory, self.plan, run.signatures[key]),
                          int(trials.state.step) if reported is None else reported)
+            self._unproven = True
+        elif (decided := challenger_compiled(self, run, key, state, batch)) is not None:
+            self._report(decided, int(trials.state.step) if reported is None else reported)
             self._unproven = True
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
         # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
@@ -2477,6 +2479,10 @@ class Trainer(Generic[Loss, Effects]):
         # The step compiled for this batch's signature, which a profile window that stops after it names.
         run.signature = run.signatures.get(key)
         return (*self._compiler.drawn(compiled[key], interval, run.current), trials.state)
+
+    def _link_records(self) -> dict[str, AxisLink]:
+        """The links of the axes the mesh splits, as a compile's record states them (`StepCompiled.links`)."""
+        return {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
 
     def _report(self, value: Record, step: int, after: Callable[[], None] | None = None) -> None:
         """Hand one record to the tracker on rank zero, then agree with the pool.

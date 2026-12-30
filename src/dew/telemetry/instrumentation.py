@@ -2022,10 +2022,13 @@ class Exchange(NamedTuple):
 
 class Exchanged(NamedTuple):
     """What one call of a compiled program exchanges between its devices (`exchanged`): its weights'
-    gathers (`gathers`) and every other collective (`others`), each counted once."""
+    gathers (`gathers`), every other collective (`others`) and the gathers of operands whose origin is
+    unknown (`unweighed`, phase `unknown`: a weight's or not, which an estimate of its exchanges prices and
+    a bound of its weights' reads none of; row 21453), each counted once."""
 
     gathers: list[WeightGather]
     others: list[Exchange]
+    unweighed: list[WeightGather]
 
 
 def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
@@ -2033,7 +2036,7 @@ def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights:
     """Each weight operand one call of an optimized module all-gathers (`WeightGather`, `weight_gathers`,
     `exchanged`'s gathers). None for a module of no entry computation."""
     read = exchanged(source, weights)
-    return None if read is None else read.gathers
+    return None if read is None else [*read.gathers, *read.unweighed]
 
 
 def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins) -> Exchanged | None:
@@ -2058,6 +2061,7 @@ def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origin
     hidden = {(each.computation, each.name) for each in _in_flight(instructions, hlo.scheduled(module))
               if each.asynchronous and each.launches}
     found: list[WeightGather] = []
+    unweighed: list[WeightGather] = []
     others: list[Exchange] = []
 
     def phase(names: tuple[str, ...]) -> str:
@@ -2071,13 +2075,15 @@ def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origin
         unknown origin in neither. `told`: its runs, whether it may be hidden and its groups."""
         for index, (operand, size) in enumerate(zip(operands, gathered.buffers, strict=False)):
             weighed = _reads_arguments(computations, computation, operand, bound)
+            if weighed is None:  # Of unknown origin: no weight's for certain, which a floor reads none of.
+                unweighed.append(WeightGather("unknown", size, *told))
+                continue
             if weighed is False:  # An activation's gather, or another value's: an exchange of its own.
                 others.append(Exchange("all-gather", size, *told))
                 continue
             said = [user.traced for user in elements if user.tuple_index == index and user.traced]
-            found.append(WeightGather(
-                "unknown" if weighed is None else phase(named) if len(operands) == 1
-                else phase(said[0]) if said else "unknown", size, *told))
+            found.append(WeightGather(phase(named) if len(operands) == 1
+                                      else phase(said[0]) if said else "unknown", size, *told))
 
     def walk(name: str, bound: Origins, runs: tuple[float, float]) -> None:
         computation = computations[name]
@@ -2131,7 +2137,7 @@ def exchanged(source: str | Iterable[str] | jax.stages.Compiled, weights: Origin
                      (_times(runs[0], trips if exact else 0.0), _times(runs[1], trips)))
 
     walk(entry, weights, (1.0, 1.0))
-    return Exchanged(found, others)
+    return Exchanged(found, others, unweighed)
 
 
 def _rime_exchanged(compiled: jax.stages.Compiled) -> Exchanged:
@@ -2145,7 +2151,7 @@ def _rime_exchanged(compiled: jax.stages.Compiled) -> Exchanged:
     tensors = plan.tensors
     others = [Exchange("exchange", sum(tensors[each].bytes for each in step.writes), (0.0, math.inf),
                        hidden=False, groups=None) for step in plan.steps if step.kind == "exchange"]
-    return Exchanged([], others)
+    return Exchanged([], others, [])
 
 
 def _times(runs: float, trips: float) -> float:

@@ -863,13 +863,15 @@ class CodeBounded[K: Hashable, V]:
             gone = self._holding(key, value, charge)
         self._gone(gone)
 
-    def held_again(self, key: K, value: V, charge: int, holds: Callable[[V], bool]) -> None:
+    def held_again(self, key: K, value: V, charge: int, holds: Callable[[V], bool], *,
+                   anew: bool = False) -> None:
         """Hold `value` at `key` charged `charge`, as `hold`, only where `key` still holds what `holds` names:
         an entry let go past the budget is not held again (a contest that settles, `dew.training.contest`).
-        No entry is made (`made`): the one held is its key's still (row 21311: each of a contest's turns
-        counted a compile its run never made)."""
+        An entry made (`made`) where `anew` alone, a program compiled into the one held (a contest's deferred
+        challenger, row 21452); else none: the one held is its key's still (row 21311: each of a contest's
+        turns counted a compile its run never made)."""
         with interrupts_held(), self._lock:
-            gone = (self._holding(key, value, charge, anew=False)
+            gone = (self._holding(key, value, charge, anew=anew)
                     if key in self._held and holds(self._held[key][0]) else [])
         self._gone(gone)
 
