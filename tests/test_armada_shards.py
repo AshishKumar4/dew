@@ -793,6 +793,14 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     swung = ci.costs.recorded("site", {"site.setup": 10.0, "site.unit": 60.0, "site.unit-0-2": 125.0,
                                        "site.unit-2-3": 60.0}, weighed=False)
     assert swung.cut(0, 3, 6, 240.0) == [(0, 1), (1, 2), (2, 3)]
+    # A setup that nearly fills the target: the declared 128 a task, though its span's two units pass that
+    # beside it, and fewer where the slowest class would take such a task past the wall cap's budget.
+    mostly_setup = ci.costs.Cost(setup=372.0, unit=2.0, spans=((0, 1280, 2.0),))
+    budget = ci.session.WALL_CAP * ci.session.WALL_FILL
+    assert mostly_setup.cut(0, 1280, 128, 374.0, ceiling=budget) == ci.costs.evenly(0, 1280, 128)
+    slower = mostly_setup.cut(0, 1280, 128, 374.0, pace=1.5, ceiling=budget)
+    assert {stop - start for start, stop in slower[:-1]} == {39}
+    assert 1.5 * max(mostly_setup.seconds(*span) for span in slower) <= budget
     weighed = ci.costs.recorded("site", {**timings, "site.weighed_unit": 30.0}, weighed=True)
     assert weighed is not None and weighed.spans == ()
 

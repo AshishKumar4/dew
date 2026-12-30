@@ -90,13 +90,10 @@ class Cost:
         """A task's seconds drawing units `start` to `stop`."""
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
 
-    def _fits(self, draws: float, count: int, declared: int, most: float, pace: float,
-              ceiling: float) -> bool:
-        """Whether a task of `count` units drawing `draws` seconds fits `most`: within `declared` at the
-        measured rate, or `ceiling` where its setup is over half of `most`; past `declared` on the slowest
-        serving class (`pace`)."""
-        within = max(most, ceiling) if 2 * self.setup > most else most
-        return self.setup + draws <= (within if count <= declared else most / pace)
+    def within(self, most: float, pace: float, ceiling: float) -> float:
+        """The seconds, at the measured rate, that a task of no more than its declared units may take: `most`,
+        or, where its setup is over half of that, what `ceiling` holds on the slowest serving class."""
+        return max(most, ceiling / pace) if 2 * self.setup > most else most
 
     def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0,
             ceiling: float = 0.0) -> list[tuple[int, int]]:
@@ -109,32 +106,33 @@ class Cost:
         1's draws took 8.2 fewer task-hours of 34.9 by its records, and on its tasks' own placements no
         site's chain grew, where filled by the common class's seconds alone chains of 843 to 1,033 s passed
         its 671 s). Where its setup alone fills `most`, the declared cut, as a finer task pays the setup
-        again and a coarser one passes `most`; where it takes over half, up to the declared count within
-        `ceiling` too, as a finer cut spends more on setups than on draws (2026-12-30: 372 s of a 450 s task
+        again and a coarser one passes `most`; where it takes over half, up to the declared count past `most`
+        too (`within`), as a finer cut spends more on setups than on draws (2026-12-30: 372 s of a 450 s task
         left 28 to 40 draws of its declared 128, and 1,280 took 17,352 CPU-seconds in 33 tasks, 7,802 in
         10); and where no task of two units or more measured a unit
         (`told`), the declared cut too: a cut of one unit a task measures no later draw, its first draw's
         once-paid seconds read as its unit's, and stays there (train 1598: test_attention_mosaic's hook
         site, declared 8 seeds a task, ran 128 tasks of one, 8.8 of check 1's 38 task-hours; one seed a task
-        took 493 s, eight 515 s). A unit of a span measured past `most` is a task alone: its span's rate is
-        its units' mean, which a heavy unit beside light ones hides, so a cut that moved one of them into a
-        neighbour's task could swing back and forth past `most` run after run; alone, each is measured by
-        itself next. A span whose two units fit `most` beside the setup holds no unit that heavy: past it
+        took 493 s, eight 515 s). A unit of a span measured past what a task may take is a task alone: its
+        span's rate is its units' mean, which a heavy unit beside light ones hides, so a cut that moved one of
+        them into a neighbour's task could swing back and forth past it run after run; alone, each is measured
+        by itself next. A span whose two units fit beside the setup holds no unit that heavy: past it
         only for its count, it is cut by its rate, never to units alone, which measure no later draw and
         would be cut at the declared again, swinging between the two."""
         if self.setup >= most or not self.told:
             return evenly(first, stop, declared)
-        # A span past `most` whose two units do not fit beside the setup either (`min` of its count and two).
+        within = self.within(most, pace, ceiling)
+        # A span whose two units do not fit beside the setup either (`min` of its count and two).
         alone = {index for start, stop_, rate in self.spans
-                 if self.setup + rate * min(stop_ - start, 2) > most for index in range(start, stop_)}
+                 if self.setup + rate * min(stop_ - start, 2) > within for index in range(start, stop_)}
         # Each unit's seconds once: a task grows a unit at a time, and each step weighs all its units again.
         rates = [self.unit_at(index) for index in range(first, stop)]
         spans, start = [], first
         while start < stop:
             end = start + 1
             while end < stop and (end - start < least or (
-                    self._fits(sum(rates[start - first:end + 1 - first]), end + 1 - start,
-                               declared, most, pace, ceiling)
+                    self.setup + sum(rates[start - first:end + 1 - first])
+                    <= (within if end + 1 - start <= declared else most / pace)
                     and not {start, end} & alone)):
                 end += 1
             spans.append((start, end))

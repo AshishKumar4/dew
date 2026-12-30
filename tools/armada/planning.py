@@ -1038,7 +1038,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             if group.unresolved_deadline is not None
         }
         impact = {} if key_impact is not None else None
-        common = ci.shared(python) if cache != "off" else None
+        common = ci.shared(python, reading=reading) if cache != "off" else None
         found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved,
                             reading) if common is not None else {}
         laps.append(f"{python}'s rows {time.monotonic() - began:.0f}")
