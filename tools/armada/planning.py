@@ -9,17 +9,18 @@ import functools
 import hashlib
 import json
 import math
-import multiprocessing
 import os
-import resource
+import pickle
+import signal
 import sys
+import tempfile
 import threading
 import time
+import traceback
 from collections import Counter
 from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
-from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeGuard
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -125,38 +126,49 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple], rows: list[t
     `EACH_AT_ONCE` of them at least: a row's key is hashed in Python, a thread
     at a time however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy
     for 80 of its 115 s). Each is forked from this one as it stands, which runs no other thread then, and
-    sends back what its share came to, in Python's own types: no import finds this module's, which `ci` loads
-    by its path. Rows enough for one process stay in this one."""
+    leaves what its share came to in a file, in Python's own types: no import finds this module's, which `ci`
+    loads by its path. A pipe to each is more than the 1,024 files a process may open where a machine has 360
+    CPUs. Rows enough for one process stay in this one."""
     host = ci.digests.host()
     count = int(min(host.cgroups().usable_cpus(root=host.cgroup_root()), most,
                     math.ceil(len(rows) / EACH_AT_ONCE)))
     if count <= 1:
         return [work(rows)]
-    forked = multiprocessing.get_context("fork")
-    # Three descriptors a process: 341 of them are past the 1,024 that most shells give, and a machine has 360 CPUs.
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-
-    def answered(some: list[tuple[str, str]], sends: Connection) -> None:
-        sends.send(work(some))
-
-    asked = []
-    for at in range(count):
-        receives, sends = forked.Pipe(duplex=False)
-        child = forked.Process(target=answered, args=(rows[at::count], sends), daemon=True)
-        child.start()
-        sends.close()
-        asked.append((child, receives))
-    answers = []
-    for child, receives in asked:
+    with tempfile.TemporaryDirectory() as shares:
+        answers = [Path(shares, str(at)) for at in range(count)]
+        running = []
         try:
-            answers.append(receives.recv())
-        except EOFError:
-            child.join()
-            raise RuntimeError(f"a process of the plan's lookups exited {child.exitcode} with no answer: its "
-                               "error is above") from None
-        child.join()
-    return answers
+            for at, answer in enumerate(answers):
+                if child := os.fork():
+                    running.append(child)
+                else:
+                    _answered(work, rows[at::count], answer)
+            exits = []
+            while running:
+                exits.append(os.waitstatus_to_exitcode(os.waitpid(running[0], 0)[1]))
+                del running[0]
+        finally:
+            for child in running:
+                os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+        if any(exits):
+            raise RuntimeError(f"processes of the plan's lookups exited {sorted(set(exits) - {0})} with no "
+                               "answer: their errors are above")
+        return [pickle.loads(answer.read_bytes()) for answer in answers]
+
+
+def _answered(work: Callable[[list[tuple[str, str]]], tuple], some: list[tuple[str, str]],
+              answer: Path) -> NoReturn:
+    """A forked process's whole life: `work` over `some`, pickled at `answer`; its error told where it raised."""
+    code = 1
+    try:
+        answer.write_bytes(pickle.dumps(work(some)))
+        code = 0
+    finally:
+        if code:
+            traceback.print_exc()
+        sys.stderr.flush()
+        os._exit(code)
 
 
 def looking(token: str) -> tuple[float, int]:

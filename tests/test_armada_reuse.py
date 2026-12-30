@@ -311,6 +311,27 @@ def test_a_plan_reads_and_parses_each_python_file_once_and_none_its_commits_or_m
     assert of_shared == [(1, 1), (1, 0), (1, 0)]
 
 
+def test_a_plans_processes_need_no_descriptor_each_and_one_that_fails_fails_the_plan():
+    """A machine has 360 CPUs, and a process may open 1,024 files: three each were past that."""
+    script = f"""import resource, sys
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import ci
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+ci.digests.host().cgroups().usable_cpus = lambda **_: 360
+rows = [(str(row), "") for row in range(1440)]
+print(sum(len(some) for some, in ci.planning._over_processes(lambda some: (some,), rows)))
+def failing(some):
+    assert ("7", "") not in some
+    return (some,)
+try:
+    ci.planning._over_processes(failing, rows)
+except RuntimeError:
+    print("refused")
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+    assert ran.stdout.split() == ["1440", "refused"], ran.stderr
+
+
 @pytest.mark.parametrize(("store", "width"), [("file:///nowhere", 16), ("http://127.0.0.1:9", 4)],
                          ids=["files", "the Worker"])
 def test_a_plan_looks_as_many_rows_up_at_once_as_its_store_answers_best(ci, monkeypatch, store, width):
