@@ -1630,7 +1630,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
             values, tokens = _read_once(value, work)
             out, final = rime_rule(query, key, values if hooks.skip else tokens, g, beta, state,
                                    starts=starts, scale=1.0, forked=documents, delta=False, wide=wide_read,
-                                   dtype=operand)
+                                   dtype=rime_launched(operand))
             return recurrence.skipped(hooks, out, values, {'skip': skip}, work).astype(output_dtype), final
         if kernel == 'tpu':
             x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
@@ -1791,30 +1791,67 @@ def _scan_case_of(query, key, value, g, state, starts, *, chunk_size: int, max_s
                      slots=_slots_entered(forked, state), wide=wide, skip=skip, decay_trained=decay_trained)
 
 
+def rime_launched(dtype) -> jnp.dtype:
+    """The dtype Rime's linear rule takes a rated scan of `dtype` in (`_rated_scan`): its own under the run's
+    fast forms, whose numbers its launches compute at mamba_ssm's points, and at least fp32 under its
+    accurate forms, whose launches multiply in IEEE fp32 (the run's `accurate`,
+    `composites.common.formed_accurate`; CUDA cores' `fma.rn`), so no tape, written value or gradient between
+    them rounds and the scan's output and gradients round once to its dtype, as the portable math's accurate
+    forms do (row 21206)."""
+    return jnp.dtype(at_least_fp32(dtype) if generation.numerics().accurate else dtype)
+
+
+def _rime_scan_precision() -> Requirement[ScanCase]:
+    """What Rime's linear rule needs of the run's declared precision for a rated scan: the port's
+    (`_port_precision`) under its fast forms; under its accurate forms, whose products its launches multiply
+    in IEEE fp32 (`rime_launched`), a declaration those compute (`exact_products`), never a dot algorithm
+    that narrows or widens them."""
+    def admits(case: ScanCase) -> bool:
+        if generation.numerics().accurate:
+            return exact_products(None, rime_launched(case.dtype))
+        return _port_precision(case)
+
+    return Requirement('precision', admits, f"{_PORT_PRECISION}; under the run's accurate forms, a dot "
+                       "algorithm that narrows or widens the fp32 products its launches multiply whole",
+                       row=INHERENT, kind='handoff')
+
+
+def _rime_scan_forms() -> Requirement[ScanCase]:
+    """What Rime's linear rule needs of a run for a rated scan: its fast forms, whose numbers its launches
+    compute, or its accurate forms, which they compute at fp32 (`rime_launched`), as exact as the portable
+    math's from float64 under every decay regime (check 1); never a call rounded past its declaration."""
+    return Requirement(
+        'forms', lambda case: generation.numerics().accurate or fast_rounding(case.dtype),
+        "a call the run's fast forms declare at a precision Rime's chunked launches do not compute there "
+        "(an fp32 call's above the default, whose products they take in TF32, or a dot algorithm narrowing "
+        "16-bit ones); the portable math computes it as declared", row=INHERENT, kind='handoff')
+
+
 def _rime_scan_declined(case: ScanCase, sm: str) -> str | None:
     """Why Rime's own planner declines the linear rule's launches of the rated scan's shard on `sm`
     (`_delta_launch`, the delta rule's alike): its decay a head's, its write gate the step, the forward's and
     the backward's where it trains."""
     rows, tokens, key_width, heads = case.shard
-    return _delta_launch(case.dtype, key_width, heads, (rows, tokens), case.segments, per_key=False,
-                         reads=False, training=case.product == 'training', slots=case.slots,
+    return _delta_launch(rime_launched(case.dtype), key_width, heads, (rows, tokens), case.segments,
+                         per_key=False, reads=False, training=case.product == 'training', slots=case.slots,
                          delta=False, wide=case.wide, skip=case.skip).declined(sm)
 
 
 RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     _varying(),
-    Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
-    _rime_forms(),
+    _rime_scan_precision(),
+    _rime_scan_forms(),
     Requirement('form', lambda case: not case.forked or case.slots is not None,
                 "documents entering more than one slot each (an entry write, an added slot or a turn): "
                 "Rime's linear rule computes those each entering one", row=INHERENT, kind='handoff'),
     _trains_decay(lambda case: True),
 )
 """What Rime's linear rule needs of a rated scan (`RIME_SUPPORTS`' of the delta rule's call): products at the
-run's declared precision under its fast forms, a forked call's documents each entering one slot, and no
-training of its decay (`_trains_decay`: its decay's gradient wrong until the rule's launch gives each step's
-own, ledger 21335, refused where a run names Rime); Rime's own planner admits the rest at the scan's shard
-(`_rime_scan_declined`), its output fp32 where its caller reads it wide."""
+run's declared precision under its fast forms or at fp32 under its accurate forms (`rime_launched`), a forked
+call's documents each entering one slot, and no training of its decay (`_trains_decay`: its launches'
+gradient held to mamba_ssm's on a GPU first, ledger 21335, refused where a run names Rime); Rime's own planner
+admits the rest at the scan's shard in the dtype it launches in (`_rime_scan_declined`), its output fp32 where
+its caller reads it wide."""
 
 RIME_SCAN = rime_kernel(RIME_SCAN_SUPPORTS, _rime_scan_declined, "rated scan")
 """Rime's chunked launches of the linear rule for the rated scan (`rime_delta.rule` without the delta rule:
@@ -1824,5 +1861,6 @@ SCAN: Op[ScanCase] = Op(Choice.SSD, (RIME_SCAN, TPU_SCAN, Kernel('xla', (), gene
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells): Rime's linear rule where its planner takes the scan's shard on the target, in any of its
 dtypes (16-bit and fp32, its products TF32 at the default precision), the TPU's Pallas scan where its tiling
-covers the geometry and a gradient is taken, else the portable math. An fp32 call at a precision above the
-default (`dew.nn.numerics.ACCURATE`) Rime declines (`_port_precision`), and the portable math trains it."""
+covers the geometry and a gradient is taken, else the portable math. Under the run's accurate forms Rime's
+launches take a call at fp32, their products IEEE (`rime_launched`); under its fast forms an fp32 call at a
+precision above the default Rime declines (`_rime_scan_precision`), and the portable math trains it."""

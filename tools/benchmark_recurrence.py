@@ -44,6 +44,7 @@ table); forward plus backward is counted as three times the forward.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import importlib
@@ -756,7 +757,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--out', help='append JSON lines here as well as printing them')
     parser.add_argument('--sha', default='unknown')
     parser.add_argument('--length', type=int, help="every shape's tokens, for a smoke run of the tool")
+    parser.add_argument('--forms', choices=('fast', 'accurate'), default='fast',
+                        help="jax mode: the run's forms its arms compute under (`Numerics.forms`)")
     args = parser.parse_args(argv)
+    if args.forms != 'fast' and args.mode != 'jax':
+        parser.error("--forms sets the JAX arms' forms; the torch arms run their own kernels' numbers")
     if args.mode == 'row':
         rows = [json.loads(line) for line in Path(args.runs).read_text().splitlines() if line.strip()]
         print('\n'.join(markdown(rows, args.sha)))
@@ -775,7 +780,8 @@ def main(argv: list[str] | None = None) -> None:
             command = [sys.executable, __file__, args.mode, '--shape', name, '--arm', arm, '--warmup',
                        str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
                        *(['--out', args.out] if args.out else []),
-                       *(['--length', str(args.length)] if args.length is not None else [])]
+                       *(['--length', str(args.length)] if args.length is not None else []),
+                       *(['--forms', args.forms] if args.mode == 'jax' else [])]
             ended = subprocess.run(command, check=False)
             if ended.returncode:
                 failed.append(f"{name} {arm} (exit {ended.returncode})")
@@ -784,9 +790,16 @@ def main(argv: list[str] | None = None) -> None:
         shape = SHAPES[name] if args.length is None else dataclasses.replace(SHAPES[name], length=args.length)
         if args.mode == 'jax':
             import jax
-            found = jax_arms(name, shape, args.warmup, args.repeats, arm)
+
+            from dew.nn.kernels import generation
+            from dew.nn.numerics import Numerics
+
+            # The accurate forms declared around its arms' compiles and calls; the fast ones the default.
+            with (generation.run_precision(Numerics(forms='accurate')) if args.forms == 'accurate'
+                  else contextlib.nullcontext()):
+                found = jax_arms(name, shape, args.warmup, args.repeats, arm)
             for row in found:
-                row['device'] = jax.devices()[0].device_kind
+                row.update(device=jax.devices()[0].device_kind, forms=args.forms)
         else:
             found = [torch_arm(name, shape, arm, args.warmup, args.repeats)]
         for row in found:
