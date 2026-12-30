@@ -287,6 +287,64 @@ def skewed_commit(args) -> dict:
     return {"committed": checkpoints.committed(), "steps": steps}
 
 
+def unclearable(args) -> dict:
+    """Two processes saving every step of a fit into one shared directory where process 0 cannot delete
+    what a save left: as its first projection clears what a killed save left (`unclearable_projection`), as
+    it clears a save that failed for room (`unclearable_save`, step 2's every save refused), or as its
+    projection's worker deletes the payloads a step kept for its weights alone no longer holds
+    (`undeletable_projection`), or as that worker cannot start (`unstartable_projection`). Reports the
+    failure each process raised."""
+    import threading
+    import types
+
+    import jax
+    from affine_run import Regression
+    from room_support import Quota, Quoted, nospace, scheduled
+
+    import dew.checkpoints as checkpointing
+    from dew.checkpoints import Checkpoints, Keep, _room
+
+    run = str(args.out.parent / "run")
+    name, module = {"unclearable_projection": ("cleared", checkpointing),
+                    "unclearable_save": ("cleared", _room),
+                    "undeletable_projection": ("_rmtrees", checkpointing),
+                    "unstartable_projection": ("threading", checkpointing)}[args.mode]
+    held = getattr(module, name)
+
+    class Unstarted(threading.Thread):
+        """A deletion worker the process has no thread left to start."""
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    def refused(*options) -> None:
+        if jax.process_index() == 0:
+            if name == "_rmtrees":
+                options[1].append(PermissionError(13, f"Permission denied deleting {options[0][0]}"))
+                return
+            raise PermissionError(13, f"Permission denied clearing {options[0]}")
+        held(*options)
+
+    if name == "threading":
+        refused = types.SimpleNamespace(**{**vars(threading), "Thread": Unstarted if jax.process_index() == 0
+                                           else threading.Thread})
+
+    if args.mode == "unclearable_save":
+        checkpoints = Quoted(run, scheduled({2: 1 << 30}), nospace, room=Quota(0), keep=10)
+    else:
+        kept = Keep(latest=1, every=1, weights_only=True) if "projection" in args.mode else 10
+        checkpoints = Checkpoints(run, keep=kept)
+    setattr(module, name, refused)
+    try:
+        fitted(checkpoints, Regression(), steps=4)
+        checkpoints.close()
+    except Exception as failure:
+        return {"raised": type(failure).__name__}
+    finally:
+        setattr(module, name, held)
+    return {"raised": None}
+
+
 def first_local_full(args) -> dict:
     """Two processes copying every step of a three-step fit to their hosts' own disks, rank 1's disk with no
     room to make its local directory as the first copy opens its writer, or, as `only_local_full`, of a
@@ -424,6 +482,8 @@ MODES = {"full_disk": full_disk, "full_disk_timeout": full_disk, "one_process_fu
          "replace_local": replace_local, "reread_local": reread_local,
          "first_local_full": first_local_full, "only_local_full": first_local_full,
          "refused_local": refused_local,
+         "unclearable_projection": unclearable, "unclearable_save": unclearable,
+         "undeletable_projection": unclearable, "unstartable_projection": unclearable,
          "local_backend_full": local_backend_full, "skewed_commit": skewed_commit,
          "late_commit_write": skewed_commit}
 

@@ -35,6 +35,7 @@ from etils import epath
 
 from dew._coordination import (
     PeerFailure,
+    agreed,
     broadcast_from_process_zero,
     by_rank,
     from_every_process,
@@ -157,6 +158,19 @@ def cleared(directory: str) -> None:
             entry.rmtree()
 
 
+def cleared_by_owner(checkpoints: Checkpoints, failed: BaseException) -> None:
+    """What a save that `failed` for room left in the checkpoints' directory cleared by process 0, the one
+    process that writes its shared steps' names (`cleared`), agreed, so a deletion that fails there ends every
+    process alike, none left at a later meeting process 0 never comes to: process 0 raises its own failure,
+    `failed` noted on it, the others a `PeerFailure`; the steps committed before the save stand untouched."""
+    try:
+        agreed("a failed save's partial writes cleared",
+               lambda: cleared(checkpoints.directory) if jax.process_index() == 0 else None)
+    except BaseException as clearing:
+        clearing.add_note(f"clearing what a save left that failed with {failed!r}")
+        raise
+
+
 def landed(checkpoints: Checkpoints, say: Callable[[str], None] = _log.warning) -> None:
     """The persistent save in flight waited for and settled (`settled`): one short of room skipped where
     `faults` allows, any other failure raised. Every wait on the persistent writer settles so, the run's
@@ -186,8 +200,7 @@ def settled(checkpoints: Checkpoints, failed: BaseException | None,
     if lacking is None:
         return
     checkpoints._staged.pop(step, None)
-    if jax.process_index() == 0:
-        cleared(checkpoints.directory)
+    cleared_by_owner(checkpoints, lacking)
     skip(checkpoints, step, size, lacking, say)
 
 
@@ -260,8 +273,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     if lacking is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
-        if jax.process_index() == 0:
-            cleared(checkpoints.directory)
+        cleared_by_owner(checkpoints, lacking)
     elif landed:
         # Waited for and agreed by the pool: its one outcome, which no later wait settles again (`landed`).
         checkpoints._unlanded = None

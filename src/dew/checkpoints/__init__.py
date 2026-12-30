@@ -70,10 +70,10 @@ from orbax.checkpoint.checkpoint_managers import preservation_policy as preserva
 
 from dew import _coordination, _records
 from dew._cleanup import attempted
-from dew._coordination import Admitted, agreed, broadcast_from_process_zero, from_every_process
+from dew._coordination import Admitted, agreed, agreed_values, broadcast_from_process_zero, from_every_process
 from dew._files import is_uri, write_atomically
 from dew._interrupts import interrupts_let
-from dew._records import JSON, duration, json_value, record, share
+from dew._records import JSON, duration, json_value, record, share, strings
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _commits, _host, _local, _planes
 from dew.checkpoints._bank_rows import BankRows, RowsRestore
@@ -634,9 +634,10 @@ class _RankedSteps(preservation.PreservationPolicy):
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
         # it dispatches the save's write, so what the deletion failed on waits for the run's next join.
-        if deleting is not None and any(not held[checkpoint.step] and checkpoint.step in deleting[2]
-                                        for checkpoint in checkpoints):
-            interrupts_let(deleting[0].join)
+        worker, cut = (None, frozenset()) if deleting is None else (deleting[0], deleting[2])
+        if worker is not None and any(not held[checkpoint.step] and checkpoint.step in cut
+                                      for checkpoint in checkpoints):
+            interrupts_let(worker.join)
         self.checkpoints._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
@@ -808,7 +809,7 @@ class Checkpoints:
         self._swept = False
         # Process 0's deletion of the items the last projection cut, run behind the pool (`_project`), and
         # what it failed on.
-        self._deleting: tuple[threading.Thread, list[OSError], frozenset[int]] | None = None
+        self._deleting: tuple[threading.Thread | None, list[OSError], frozenset[int]] | None = None
         self.local_directory = None if local_directory is None else str(location(local_directory))
         self.local_every = local_every
         # Why the run these checkpoints keep has no record that rebuilds it (`python_run`).
@@ -1454,14 +1455,22 @@ class Checkpoints:
         plan, self._plan = self._plan, None
         landed(self)
         newest, roles = plan
-        cuts: dict[str, list[str]] = {}
-        doomed: list[epath.Path] = []
-        if jax.process_index() == 0 and self._complete(newest):
+        failures: list[OSError] = []
+        workers: list[threading.Thread] = []
+
+        def cut() -> dict[str, list[str]]:
+            """Process 0's cut of the steps (its storage's one writer), what a killed save left cleared first,
+            and its worker deleting what the cut drops started, agreed with the pool, so a deletion, a write
+            or a worker that fails to start there ends every process alike."""
+            cuts: dict[str, list[str]] = {}
+            if jax.process_index() != 0 or not self._complete(newest):
+                return cuts
             steps = set(persistent.all_steps())
             swept(self, steps)
             if not self._swept:
                 # What a process killed as it saved left of its steps, no save of this one in flight.
                 cleared(self.directory)
+            doomed: list[epath.Path] = []
             for step, needed in roles.items():
                 if not needed or step not in steps or not self._complete(step):
                     continue
@@ -1475,33 +1484,48 @@ class Checkpoints:
                 if len(kept) == len(payloads) and not leftover:
                     continue
                 write_atomically(root / PROJECTED, json.dumps(kept))
-                doomed += [root / name for name in ROLES if name not in kept and (root / name).exists()]
+                doomed.extend(root / name for name in ROLES if name not in kept and (root / name).exists())
                 cuts[str(step)] = kept
-        cuts = broadcast_from_process_zero(cuts)
-        if doomed:
-            failures: list[OSError] = []
-            deleting = threading.Thread(target=_rmtrees, args=(doomed, failures),
-                                        name="checkpoint projection")
-            deleting.start()
-            self._deleting = deleting, failures, frozenset(int(step) for step in cuts)
+            if doomed:
+                worker = threading.Thread(target=_rmtrees, args=(doomed, failures),
+                                          name="checkpoint projection")
+                worker.start()
+                workers.append(worker)
+            return cuts
+
+        _, told = agreed_values("a projection's cut of the steps", cut,
+                                lambda cuts: json_value(cuts, "a projection's cut"))
+        cuts = record(told[0], "a projection's cut")
+        if cuts:
+            # Every process holds the cut's deletion, process 0 its worker, which every one settles at one
+            # meeting (`_deleted`).
+            worker = workers[0] if workers else None
+            self._deleting = worker, failures, frozenset(int(step) for step in cuts)
         self._swept = True
         for step, kept in cuts.items():
+            payloads = tuple(strings(kept, "a step's kept items"))
             for cache in (self._committed, self._staged):
                 if int(step) in cache:
-                    cache[int(step)] = cache[int(step)]._replace(payloads=tuple(kept))
+                    cache[int(step)] = cache[int(step)]._replace(payloads=payloads)
         if cuts:
             self._metadata = None
 
     def _deleted(self) -> None:
-        """Join the last projection's deletion (`_project`), raising what it failed on: a step whose
-        deletion failed reads as cut, and its leftovers go at a later process's first projection."""
+        """Join the last projection's deletion (`_project`), every process at one meeting, raising what it
+        failed on on every one: process 0's own failure, a `PeerFailure` on the others. A step whose deletion
+        failed reads as cut, and its leftovers go at a later process's first projection."""
         deleting, self._deleting = self._deleting, None
         if deleting is None:
             return
-        thread, failures, _ = deleting
-        interrupts_let(thread.join)
-        if failures:
-            raise failures[0]
+        worker, failures, _ = deleting
+
+        def joined() -> None:
+            if worker is not None:
+                interrupts_let(worker.join)
+            if failures:
+                raise failures[0]
+
+        agreed("a projection's deletion settled", joined)
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES

@@ -586,3 +586,19 @@ def test_a_pool_commits_a_save_each_process_wrote_in_time_by_its_own_clock(tmp_p
                              ("late_commit_write", tmp_path / "late", 2, flags), timeout=240)
     assert all((report["committed"], report["steps"]) == ([1, 2, 3, 4, 5, 6], 6) for report in skewed), skewed
     assert [report["raised"] for report in late] == ["PeerFailure", "TimeoutError"], late
+
+
+@pytest.mark.distributed
+def test_a_pool_whose_storage_owner_cannot_clear_a_saves_leftovers_ends_on_every_process(tmp_path):
+    """Two processes on one shared directory where process 0 cannot delete what a save left, as its first
+    projection clears what a killed save left, as it clears a save that failed for room, as its projection's
+    worker deletes the payloads a step kept for its weights alone no longer holds, or as it starts that
+    worker: every process ends at once, process 0 on its own failure and process 1 on a `PeerFailure`, none
+    left waiting for a process 0 that never came to their meeting."""
+    flags = {"script": ROOM_WORKER, "devices": 1}
+    modes = ("unclearable_projection", "unclearable_save", "undeletable_projection",
+             "unstartable_projection")
+    pools = run_pools(*((mode, tmp_path / mode, 2, flags) for mode in modes), timeout=300)
+    for mode, reports in zip(modes, pools, strict=True):
+        owner = "RuntimeError" if mode == "unstartable_projection" else "PermissionError"
+        assert [report["raised"] for report in reports] == [owner, "PeerFailure"], (mode, reports)
