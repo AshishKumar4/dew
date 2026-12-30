@@ -12,6 +12,7 @@ import contextvars
 import dataclasses
 import functools
 import json
+import logging
 import operator
 import threading
 import weakref
@@ -41,6 +42,7 @@ from dew.distributed.placement import (
 )
 from dew.held_updates import holds_back
 from dew.mesh import bound_rules
+from dew.nn.backbones.decoder_block import forward_module_key
 from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
@@ -51,12 +53,14 @@ from dew.nn.kernels.options import (
     laid_lowering,
     owned_program,
     program_key,
+    trace_context,
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host, traced_as
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at
+from dew.objectives.base import head_fused_of, head_tile_of
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import TrainState, apart, taken, together
@@ -90,6 +94,7 @@ from dew.training.narrow import (
     stored_root,
 )
 from dew.training.planning import splits
+from dew.training.repricing import Contests
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
 from dew.training.transaction import (
@@ -244,6 +249,8 @@ class Stepping[LossT, EffectsT]:
     shape: RunShape
     validation: Callable[[TrainState], Validation]
     admitting: _cache.Carried
+    contests: Contests = dataclasses.field(default_factory=Contests)
+    """The contests the fit running the step admits of its plans (`dew.training.contest.admitted`)."""
     """The trace states the compile this step is made in stood in (`_cache.carried`), which every admission
     of its batches is made under (`dew.training.compiler.admit_batch`): its compile's, its AutoPGLE trial's
     inside the search, and each call's after, whatever the caller holds then, so its verdict's program is
@@ -492,9 +499,49 @@ def step_weights(executable: jax.stages.Compiled) -> Origins:
     return entry_weights(executable, leaves)
 
 
+_log = logging.getLogger(__name__)
+
+
 def objective_rung(objective) -> str:
     """The head and rematerialization a search put the objective at, independent of compile options."""
     return json.dumps(rung_record(objective, xla_defaults=False, narrow=True), sort_keys=True)
+
+
+def forward_loss_key(objective) -> Hashable:
+    """Canonical key for `StepCompiler.loss_shaped` (`self._loss_shapes`), collapsing only backward-only
+    remat distinctions while preserving every forward-affecting remat choice, head setting, and `repr=False`
+    model field."""
+    entries = objective.program_key()
+    modules = tuple(forward_module_key(entry.module) for entry in entries)
+    if any(key is None for key in modules):
+        return ("rung", objective_rung(objective), tuple(id(entry.module) for entry in entries))
+    return ("stated", head_tile_of(objective), head_fused_of(objective),
+            tuple((key, entry.trained) for key, entry in zip(modules, entries, strict=True)))
+
+
+def loss_shaped_stepping(
+    objective, stepping: Stepping, schedule: Schedule,
+    traced: dict[Hashable, tuple[tuple, bool]],
+    trunks: collections.OrderedDict[Hashable, tuple],
+) -> Stepping:
+    """Wrap `stepping.loss_shape` so shape-only loss traces cache by `forward_loss_key` and replay
+    `LMObjective._trunk` via `caching_trunks` across `head_tile` changes."""
+    from dew.objectives.lm.chunked import caching_trunks
+
+    def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
+        key = (window, split, forward_loss_key(objective), DeviceStep.identity_of(stepping.device),
+               trace_context(), _shaped(view), _shaped(rows))
+        if key not in traced:
+            before, schedule.pipelined = schedule.pipelined, False
+            with caching_trunks(trunks):
+                shapes = held(view, rows, window, split)
+            traced[key] = shapes, schedule.pipelined
+            schedule.pipelined = before or schedule.pipelined
+        shapes, pipelined = traced[key]
+        schedule.pipelined = schedule.pipelined or pipelined
+        return shapes
+
+    return dataclasses.replace(stepping, loss_shape=loss_shape)
 
 
 def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,

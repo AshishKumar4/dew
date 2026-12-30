@@ -44,8 +44,8 @@ from dew.nn.coded_rows import (
     fp8_row_codes,
     rows_dot_general,
 )
-from dew.nn.dense import Dense, DenseGeneral
-from dew.nn.expert_parameters import EXPERT_AXES
+from dew.nn.dense import Dense, DenseGeneral, column_product
+from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
 from dew.nn.kernels import bits, coded_launches, formats, generation, mx_quantize
@@ -949,6 +949,87 @@ def test_a_split_fp8_linear_launches_on_each_devices_share(axes, depth):
             jax.make_jaxpr(product)(x, bank)
     taken = [route for route in routes if route.choice is generation.Choice.BLOCKWISE_FP8]
     assert len(taken) == 2 and {route.kernel for route in taken} == {'rime'}, taken
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize('form', ['fp8_128', 'fp8'])
+@pytest.mark.parametrize('owner', ['linear', 'experts'])
+def test_a_block_two_devices_hold_rounds_at_the_scale_its_largest_sets(owner, form):
+    """Inputs split at 192 of 384, inside their second block, whose largest lies past the split under a zero
+    weight: what the rest of the block rounds to tells its scale. A Linear whose rows the splitting axis holds
+    too, and a scanned stack's layer of experts over routed rows, each forward and back, compute what one
+    device does."""
+    rng, depth, width = np.random.default_rng(0xC07), 384, 256
+    layers, experts = (2, 4) if owner == 'experts' else (1, 1)
+    bank = _fp8_bank(rng, depth, width, layers * experts)
+    bank = dataclasses.replace(bank, codes=np.where(np.arange(depth) == 200, 0, bank.codes))
+    x = jnp.asarray(rng.standard_normal((8, depth)) / 128, jnp.float32).at[:, 200].set(100)
+    routes = jnp.asarray(rng.integers(0, 8, 12), jnp.int32)
+    moved = jnp.asarray(rng.standard_normal((8 if owner == 'linear' else 12, width)), jnp.float32)
+
+    def product(x):
+        if owner == 'linear':
+            matrix = jax.tree.map(lambda plane: plane[0], bank)
+            return fp8_linear_product(x, form, matrix, ('embed', 'mlp'), out_dtype=x.dtype)
+        kernel = Layered(jax.tree.map(
+            lambda plane: jnp.asarray(plane.reshape(layers, experts, *plane.shape[1:])), bank), jnp.int32(1))
+        return fp8_experts_product(RoundedRows(x, form, x.dtype), Gathered(x, routes, None), kernel,
+                                   EXPERT_AXES['down_proj'], jnp.asarray([5, 0, 4, 3], jnp.int32))
+
+    def both(x):
+        out, pull = jax.vjp(product, x)
+        return out, pull(moved)[0]
+
+    one = jax.jit(both)(x)
+    assert np.any(one[0] != jax.jit(product)(x.at[:, 200].set(0)))
+    spec = MeshSpec(fsdp=2, tensor=2) if owner == 'linear' else MeshSpec(tensor=2)
+    count = 4 if owner == 'linear' else 2
+    with jax.set_mesh(spec.build(jax.devices()[:count])), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.jit(both)(x)
+    for name, whole, shared in zip(('value', 'gradient'), one, split, strict=True):
+        assert_rows_near(np.asarray(shared), np.asarray(whole), f'{owner}, {form} rows, {name}', scaled=1e-6)
+
+
+@pytest.mark.parametrize('scoped', [False, True], ids=['model', 'scope'])
+def test_a_packed_linears_columns_round_their_rows_as_its_whole_call(scoped):
+    """A parent reading some columns of a biased Linear held as FP8 codes gets those of its whole call, its
+    rows rounded, whether a model or a caller's scope states the rounding, by a launch over those columns
+    alone; and a recipe that takes the Linear is refused by that read as by the call."""
+    bank = _fp8_bank(np.random.default_rng(0xC01), 256, 256)
+    record = InputQuantization(sites=(('packed', 'fp8_rows'),), rows='fp8_128')
+
+    class Reader(nn.Module):
+        whole: bool = False
+
+        @nn.compact
+        def __call__(self, x):
+            layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, name='packed')
+            read = None if self.whole else column_product(layer, x, [(0, 64)])
+            return layer(x)[..., :64] if read is None else read
+
+    x = jnp.asarray(np.random.default_rng(3).standard_normal((128, 256)), jnp.bfloat16)
+    marks = {} if scoped else record.declared()['packed']
+    variables = {QUANTIZATION: {'packed': {**marks, 'kernel': bank}},
+                 'params': {'packed': {'bias': jnp.arange(256, dtype=jnp.bfloat16)}}}
+
+    def run(x, whole, *roles):
+        model = Reader(whole) if scoped else record.apply(Reader(whole))
+        recipe = LowPrecision(recipe='nvfp4', roles=roles)
+        with (run_precision(Numerics(DTYPE_PRESETS['bf16-mixed'], low_precision=recipe)),
+              projection_role('mixer'), INPUT_ROWS('fp8_128') if scoped else contextlib.nullcontext()):
+            return jnp.asarray(model.apply(variables, x), jnp.float32)
+
+    def launched(whole):
+        with generation.assumed('sm90'):
+            graph = jax.make_jaxpr(lambda x: run(x, whole, 'mlp'))(x)
+        return {each.outvars[0].aval.shape[-1] for each in equations(graph)
+                if each.primitive.name == 'composite' and each.params['name'] == 'rime.grouped_gmm'}
+
+    assert (launched(False), launched(True)) == ({64}, {256})
+    assert_rows_near(np.asarray(run(x, False, 'mlp')), np.asarray(run(x, True, 'mlp')), 'columns read apart',
+                     scaled=2.0**-7)
+    with pytest.raises(RecipeRefused):
+        run(x, False, 'mixer')
 
 
 @pytest.mark.mesh(devices=2)

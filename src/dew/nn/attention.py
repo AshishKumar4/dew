@@ -25,7 +25,7 @@ from jax.extend import core
 from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
-from dew import _cache, _facts
+from dew import _cache, _devices, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
@@ -135,7 +135,7 @@ calls splash's mask descriptor cannot carry.
 Rime's forms, a softcap, sinks and dropout, on Rime's native launch on a GPU and its meaning in XLA
 elsewhere, which walks the keys a block at a time. 'auto' takes the reference Rime's launches are measured
 behind on a GPU generation where it takes the call (FlashAttention on an A100 and an H100, cuDNN on a B200 and
-a B300: `attention_kernels.MEASURED_REFERENCES`), else Rime's where its plan admits the call's launches
+a B300: `attention_kernels.REFERENCES`), else Rime's where its plan admits the call's launches
 (`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
 'cudnn_inference' run FlashAttention's or cuDNN's forward for a call no derivative is taken of and Rime's
 for one differentiated (`attention_kernels.primal_alone`): every kernel the attention selector holds is
@@ -704,25 +704,28 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         hooks = None if prologues is None else tuple(
             _sided(hook, site, prologue_sides) for site, hook in zip(sites, prologues, strict=True))
         gate = None if output is None else _sided(output, "output", prologue_sides)
+        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
+        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
+                         else None)
+        if (quantized or decoding) and hooks is not None:
+            # Neither the quantized launch nor the decode's takes a prologue: their operands prologued here.
+            query = prologued(query, hooks[0].fn, hooks[0].sides)
+            key = prologued(key, hooks[1].fn, hooks[1].sides)
         if quantized:
             from . import attention_quantized
 
             # A quantized model's products on Rime's quantized launch (A3), of its prologued operands.
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap, fill=fill)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         if decoding:
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             keyed = in_key and (hooks is None or hooks[1].fn is None)
             cache = composites.DecodeCache(key, None if keyed else value,
                                            value_dim=value.shape[-1] if keyed else None)
             out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap,
-                                        precision=precision)
-            return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
+                                        precision=precision, gate=launched_gate)
+            if gate is not None and launched_gate is None:
+                out = output_hooked_rows(out, gate.fn, gate.sides)
+            return out.astype(value.dtype)
         fused, keyed = {}, in_key
         if hooks is not None:
             launched = rime_prologues(hooks[0], hooks[1], query, key)
@@ -730,9 +733,6 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             keyed = in_key and _values_kept(launched, value.shape[-1])
             fused = {"prologue": launched.prologue, "key_angles": launched.key_angles,
                      "key_rope": launched.key_rope, "scale": query.shape[-1] ** -0.5 * launched.factor}
-        # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
-        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
-                         else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
         if key_sources is not None and spans.bits is None and spans.lengths is None:
@@ -1319,7 +1319,7 @@ def _jax_nn_algorithm(dtype, precision) -> jax.lax.DotAlgorithmPreset | None:
     if not asks_default_precision(precision, dtype=dtype):
         return None
     if (dtype == jnp.bfloat16 and bf16_dot_runs()) or (
-            dtype == jnp.float16 and generation.placed_platform() == 'gpu'):
+            dtype == jnp.float16 and _devices.is_gpu(generation.placed_platform())):
         return own_preset(dtype)
     return None
 

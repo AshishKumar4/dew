@@ -35,6 +35,7 @@ from transformers.models.gemma3.image_processing_pil_gemma3 import Gemma3ImagePr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from multimodal_families import DRAWN, FAMILIES, LEARNING_RATE, PROCESSOR_OPTIONS
+from recorded_inputs import normals
 
 ROOT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "hf"
 
@@ -384,7 +385,9 @@ def write_gemma4_native() -> None:
 
 
 def unified_draw(config, seed: int, *, side: int = 2) -> dict[str, np.ndarray]:
-    """Unequal image, video and audio runs, including holes in each media item's padded slots."""
+    """Unequal image, video and audio runs, including holes in each media item's padded slots: a recorded
+    site's draw (tests/test_gemma4_unified.py), its features `recorded_inputs.normals`, the same bits on
+    every host."""
     rng = np.random.default_rng(seed)
     image_tokens = side ** 2
     tokens = rng.integers(4, 50, (2, image_tokens + 10), dtype=np.int32)
@@ -409,7 +412,7 @@ def unified_draw(config, seed: int, *, side: int = 2) -> dict[str, np.ndarray]:
             "image_position_ids": positions,
             "pixel_values_videos": rng.random((1, 1, 4, patch_width), dtype=np.float32),
             "video_position_ids": np.asarray([[[[0, 0], [1, 0], [0, -1], [0, 1]]]], np.int32),
-            "input_features": rng.standard_normal((2, 4, config.audio_config.audio_embed_dim), np.float32),
+            "input_features": normals([0xFEA7, seed], (2, 4, config.audio_config.audio_embed_dim)),
             "input_features_mask": np.asarray([[1, 0, 1, 1], [1, 1, 0, 0]], bool)}
 
 

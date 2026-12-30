@@ -16,10 +16,9 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from float64_terms import float64_terms
 from map_judge import marked_seeds
 from model_support import assert_forwards_alike, float64_twin, refined_estimate, refined_query
-from reference_error import FEWEST_SEEDS, TruthAndTerms, as_given, assert_as_exact, dew_path, with_gradients
+from reference_error import FEWEST_SEEDS, SizedTruth, as_given, assert_as_exact, dew_path, with_gradients
 from rounding_bound import rounding_scale
 from selection_margins import MARGIN, clearing, routing_margin
 
@@ -286,7 +285,7 @@ def _outside_the_loop(path: tuple[str, ...]) -> bool:
 @functools.cache
 def _probed(model: CausalTransformer):
     """`model`'s training call of every pass with its gradients (`_trained`, uncounted) as `run(variables,
-    ids, cotangent)`, and beside them what the terms of its hyper-connections' mappings read
+    ids, cotangent)`, and beside the two what the terms of its hyper-connections' mappings read
     (`_mapped_terms`): the cotangents of a probe beside each prelude hyper-connection read's streams
     (`CollapsingNorm.collapsed`) and of one on each comb of a site outside the loop (`HyperConnection.comb`),
     and each such site's streams, pre weights and epsilon, each by its layer, site and call."""
@@ -329,8 +328,9 @@ def _probed(model: CausalTransformer):
                      if key[0] in PRELUDE},
                   **{(*key, "comb"): jnp.zeros((*streams.shape[:3], streams.shape[2]), pre.dtype)
                      for key, (streams, pre, _) in shapes.items()}}
-        return with_gradients(lambda variables, probes: called(variables, probes, ids), has_aux=True)(
-            variables, probes, cotangent)
+        trained = with_gradients(lambda variables, probes: called(variables, probes, ids), has_aux=True)
+        logits, gradients, pulled, read = trained(variables, probes, cotangent)
+        return (logits, gradients), (pulled, read)
     return run
 
 
@@ -388,24 +388,24 @@ def _comb_terms(spec: HyperConnections, logits, cotangent):
     return terms.reshape(logits.shape)
 
 
-def _trained_terms(reference: CausalTransformer) -> TruthAndTerms:
-    """The float64 truth of `reference`'s training call at a draw and its terms, its hyper-connections'
-    mapping rows at least their terms through the cancellations inside them (`_mapped_terms`), both by one
-    walk of the call (`_probed`): a walk, a truth and those terms by a program each traced and compiled the
-    model's float64 gradient three times a task."""
+def _trained_truth(reference: CausalTransformer) -> SizedTruth:
+    """The float64 truth of `reference`'s training call, each hyper-connection site's mapping rows sized by at
+    least their terms through the cancellations inside them (`_mapped_terms`), which it reads beside its
+    logits and gradients (`_probed`): a truth, a walk of its terms and those cancelled terms by a program each
+    traced and compiled the model's float64 gradient three times a task."""
     model = float64_twin(reference)
-    mapped = jax.jit(functools.partial(_mapped_terms, model.hyper_connections))
 
-    def walked(variables, ids, cotangent):
-        (*truth, pulled, read), (*terms, _, _) = float64_terms(_probed(model), variables, ids, cotangent)
-        logits, gradients = jax.tree.map(np.array, terms)
-        for (layer, site), held in mapped(variables["params"], pulled, read).items():
-            weights = functools.reduce(lambda tree, name: tree[name], layer, gradients["params"])[site]
-            for name, floor in zip(("fn", "base", "scale"), held, strict=True):
-                if name in weights:
-                    weights[name] = np.maximum(weights[name], np.sqrt(np.asarray(floor)))
-        return tuple(truth), (logits, gradients)
-    return TruthAndTerms(walked)
+    @jax.jit
+    def sized(terms, beside, variables, ids, cotangent):
+        logits, gradients = terms
+        params = flatten_dict(gradients["params"])
+        for (layer, site), floors in _mapped_terms(model.hyper_connections, variables["params"],
+                                                   *beside).items():
+            for name, floor in zip(("fn", "base", "scale"), floors, strict=True):
+                if (path := (*layer, site, name)) in params:
+                    params[path] = jnp.maximum(params[path], jnp.sqrt(floor))
+        return logits, {**gradients, "params": unflatten_dict(params)}
+    return SizedTruth(_probed(model), sized)
 
 
 # Each path declares 320 seeds, its looks from 64 to 1,600 draws (`parity_stages.looks`), which its draws
@@ -447,8 +447,7 @@ def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     # (`_mapped_terms`; seed 1137's float64 noise sized them as rows on one host, every program 1e8 past).
     assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
                     _routed_draw(_looping(), 0x7E0), label, seeds=marked_seeds(request),
-                    truth_fn=_trained(float64_twin(reference), "plain", counted=False),
-                    terms=_trained_terms(reference), conditioning_scale=_rounded(reference),
+                    truth_fn=_trained_truth(reference), conditioning_scale=_rounded(reference),
                     conditioning=request.node.get_closest_marker("check1_shards").kwargs["conditioning"])
 
 
@@ -1278,4 +1277,102 @@ def test_per_token_write_control_and_pass_transition_avoid_knot_width_intermedia
     assert not knot_width_ops, knot_width_ops
     tr_mem = hlo.memory_analysis(tr_exe)
     assert tr_mem is not None and tr_mem.temp_size_in_bytes < 7 * b * s * width * 4, tr_mem
+    # Verify `_transition_decode` fuses `scale_out` and `shift_out` into one forward `2 * width` decode GEMM
+    # (rather than two separate `width` decode GEMMs reading `features` twice), and verify
+    # `CrossPassMemory.update` fuses `qb` and `qm` into one `[lanes, 1 + lanes, width]` contraction reading
+    # `lanes` once.
+    with generation.assumed("sm103"), refusals.scope():
+        tr_fwd_exe = lowered_for(
+            lambda summary, delta, params, weights: transition.apply({"params": params}, summary, delta,
+                                                                     weights),
+            (tr_specs[0], tr_specs[1], tr_params, tr_specs[2]), "sm103").compile()
+    tr_fwd_dots = [
+        tuple((inst.proto.shape.tuple_shapes[0] if inst.proto.shape.tuple_shapes
+               else inst.proto.shape).dimensions)
+        for inst in hlo.instructions(hlo.walk(hlo_module(tr_fwd_exe)))
+        if inst.opcode == "dot" or (
+            inst.opcode == "custom-call" and inst.proto.custom_call_target.startswith("__cublas"))
+    ]
+    assert any(2 * width in dims and (b * s in dims or s in dims) for dims in tr_fwd_dots), tr_fwd_dots
+    assert not any(width in dims and (b * s in dims or s in dims) for dims in tr_fwd_dots), tr_fwd_dots
+    _check_memory_update_joined_query_on_sm103()
     _check_per_token_transition_and_write_parity(knots)
+
+
+def _check_memory_update_joined_query_on_sm103() -> None:
+    """Verify `CrossPassMemory.update` fuses `qb` (`[H, D]`) and `qm` (`[H, H, D]`) into a single
+    `[H, 1 + H, D]` contraction on `sm103` (zero separate `[H, D]` `qb` dot/reduce) and holds float64
+    forward/backward parity."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.activations import logistic
+    from dew.nn.hyper_connections import softmax_sinkhorn
+    from dew.nn.kernels import generation, refusals
+    from dew.nn.pass_rules import CrossPassMemory, _lane_last, _rows_and_inverse, mixed_lanes, mixed_table
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import hlo_module
+
+    b, s, lanes_n, knots, width = 2, 1024, 4, 3, 2048
+    memory = CrossPassMemory(rows=knots, update_rows=knots, lanes=lanes_n, features=width)
+    specs = (
+        jax.ShapeDtypeStruct((lanes_n, b, s, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((b, s, knots), jnp.float32),
+    )
+    params = unboxed(jax.eval_shape(
+        lambda key, lanes_in, total_in, weights_in: memory.init(
+            key, lanes_in, total_in, weights_in, method=CrossPassMemory.update),
+        jax.random.key(7), *specs))["params"]
+
+    def mem_loss(lanes_in, total_in, weights_in, params_in):
+        out = memory.apply({"params": params_in}, lanes_in, total_in, weights_in,
+                           method=CrossPassMemory.update)
+        return jnp.sum(jnp.sin(jnp.asarray(out, jnp.float32)))
+
+    with generation.assumed("sm103"), refusals.scope():
+        exe = lowered_for(jax.value_and_grad(mem_loss, argnums=(0, 1, 2, 3)),
+                          (*specs, params), "sm103").compile()
+    walked = hlo.walk(hlo_module(exe))
+    dot_shapes = [
+        tuple((inst.proto.shape.tuple_shapes[0] if inst.proto.shape.tuple_shapes
+               else inst.proto.shape).dimensions)
+        for inst in hlo.instructions(walked)
+        if inst.opcode == "dot" or (
+            inst.opcode == "custom-call" and inst.proto.custom_call_target.startswith("__cublas"))
+    ]
+    assert any(lanes_n + 1 in dims and lanes_n in dims for dims in dot_shapes), dot_shapes
+
+    rng = np.random.default_rng(20922)
+    sm = CrossPassMemory(rows=knots, update_rows=knots, lanes=lanes_n, features=32)
+    lanes_np = rng.normal(size=(lanes_n, 2, 6, 32)).astype(np.float32) * 0.3
+    total_np = rng.normal(size=(2, 6, 32)).astype(np.float32) * 0.3
+    w_np = jax.nn.softmax(rng.normal(size=(2, 6, knots)).astype(np.float32), axis=-1)
+    sm_vars = sm.init(jax.random.key(9), jnp.asarray(lanes_np), jnp.asarray(total_np), w_np,
+                      method=CrossPassMemory.update)
+    sm_p = {k: jax.tree.map(lambda leaf: jnp.asarray(rng.normal(size=leaf.shape).astype(np.float32) * 0.2), v)
+            for k, v in sm_vars["params"].items()}
+
+    def got_fn(lanes_in, total_in, w_in, p_in):
+        out = sm.apply({"params": p_in}, lanes_in, total_in, w_in, method=CrossPassMemory.update)
+        return jnp.sum(jnp.sin(jnp.asarray(out)))
+
+    def ref_fn(lanes_in, total_in, w_in, p_in):
+        rows, inv = _rows_and_inverse(lanes_in, sm.norm_eps)
+        qb = jnp.stack([p_in[f"q_beta_{i}"] for i in range(lanes_n)])
+        bb = jnp.stack([p_in[f"update_rate_{r}"] for r in range(knots)])
+        qm = jnp.stack([jnp.stack([p_in[f"q_mix_{i}_{j}"] for j in range(lanes_n)]) for i in range(lanes_n)])
+        bm = jnp.stack([jnp.stack([p_in[f"update_mix_{r}_{i}"] for i in range(lanes_n)])
+                        for r in range(knots)])
+        scale = _lane_last(inv) * (32 ** -0.5)
+        rate = logistic(jnp.einsum("h...d,hd->...h", rows, qb) * scale + mixed_table(w_in, bb))
+        logits = jnp.einsum("h...d,hjd->...hj", rows, qm) * scale[..., None] + mixed_table(w_in, bm)
+        mix = softmax_sinkhorn(logits, sm.sinkhorn_iters, 1e-6)
+        return jnp.sum(jnp.sin(mixed_lanes(lanes_in, mix, rate, total_in)))
+
+    with jax.enable_x64(new_val=True):
+        args64 = jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf), jnp.float64),
+                              (lanes_np, total_np, w_np, sm_p))
+        ref_vg = jax.value_and_grad(ref_fn, argnums=(0, 1, 2, 3))(*args64)
+    got_vg = jax.value_and_grad(got_fn, argnums=(0, 1, 2, 3))(
+        jnp.asarray(lanes_np), jnp.asarray(total_np), w_np, sm_p)
+    _assert_tree_near(got_vg, ref_vg, "CrossPassMemory.update fused qb+qm")

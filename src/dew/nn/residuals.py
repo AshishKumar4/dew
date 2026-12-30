@@ -182,11 +182,20 @@ OFFLOADED = _cache.OFFLOADED
 """Names a checkpoint rung explicitly offloads to pinned host memory."""
 
 
+def _together_in(left: Residual, right: Residual, retained, offloaded) -> bool:
+    """Both names retained in the same memory (`retained`, `offloaded`), on device or on host."""
+    return left in retained and right in retained and (left in offloaded) == (right in offloaded)
+
+
+def _same_destination(left: Residual, right: Residual, retained, offloaded) -> bool:
+    """Both names placed alike by `(retained, offloaded)`: both in the same memory or neither retained."""
+    return (left in retained) == (right in retained) and (
+        left not in retained or _together_in(left, right, retained, offloaded))
+
+
 def _retained_together(left: Residual, right: Residual) -> bool:
     """Both names retained in the same memory, on device or on host."""
-    retained = RETAINED.value
-    offloaded = OFFLOADED.value
-    return left in retained and right in retained and (left in offloaded) == (right in offloaded)
+    return _together_in(left, right, RETAINED.value, OFFLOADED.value)
 
 
 def _one_destination(left: Residual, right: Residual) -> bool:
@@ -196,9 +205,22 @@ def _one_destination(left: Residual, right: Residual) -> bool:
     what it names (`jax.checkpoint`'s `save_only_these_names`), its destinations unknown: none shared."""
     if RECOMPUTED.value is None:
         return False
-    retained = RETAINED.value
-    return (left in retained) == (right in retained) and (
-        left not in retained or _retained_together(left, right))
+    return _same_destination(left, right, RETAINED.value, OFFLOADED.value)
+
+
+def forward_policy_decisions(retained: frozenset[str],
+                             offloaded: frozenset[str]) -> tuple[bool, bool, bool, bool, bool]:
+    """Forward-affecting residual placement decisions for a block policy's `(retained, offloaded)` sets:
+    whether any residual is retained, whether gated product or MX codes are retained, whether gate and up
+    projections share one destination (`gate_up_apart`), and whether attention context coalesces
+    (`coalesced_context`)."""
+    return (
+        bool(retained),
+        Residual.GATED_PRODUCT in retained,
+        Residual.MX_CODES in retained,
+        _same_destination(Residual.GATE_PROJ, Residual.UP_PROJ, retained, offloaded),
+        _together_in(Residual.ATTENTION_KEPT, Residual.CONTEXT, retained, offloaded),
+    )
 
 
 def gate_up_apart() -> bool:

@@ -180,6 +180,35 @@ def intercepting(module: nn.Module | None = None) -> bool:
     return any(inspection.watched_by(interceptor, module) for interceptor in installed)
 
 
+@dataclasses.dataclass(frozen=True)
+class RowsInterceptor:
+    """A Flax method interceptor that tells what it makes of a Linear's call: `rounds(layer)`, the format it
+    rounds the layer's input rows to (`rounding_rows`) where that is all it does there, else None."""
+
+    intercept: Callable
+    rounds: Callable[[nn.Module], str | None]
+
+    def __call__(self, next_fun, args, kwargs, context):
+        return self.intercept(next_fun, args, kwargs, context)
+
+
+def _read_apart(layer: nn.Module) -> tuple[bool, str | None]:
+    """Whether a read past `layer`'s call (`column_product`) stands in for it, and the format its rows round
+    to there: its caller's scope's (`INPUT_ROWS`), or that of an interceptor that tells it
+    (`RowsInterceptor`). Any other interceptor's call is its own (`intercepting`)."""
+    from flax.linen import module as flax_module
+
+    from dew.nn import inspection
+
+    form = INPUT_ROWS.value
+    for interceptor in flax_module._global_interceptor_stack:
+        if inspection.watched_by(interceptor, layer):
+            form = interceptor.rounds(layer) if isinstance(interceptor, RowsInterceptor) else None
+            if form is None:
+                return False, None
+    return True, form
+
+
 STORED_COLUMNS: list[Callable] = []
 """How a stored quantized kernel (a served tree's, no array) gives its columns in spans, registered by the
 module that stores one (`dew.quantization.kernel_columns`, a list of each span's or None where a span cuts a
@@ -645,12 +674,14 @@ class Dense(_LinearEnvelope, nn.Dense):
             # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
             kernel = _tied_decoded(kernel, inputs)
         if INPUT_ROWS.value is not None and isinstance(kernel, Fp8Bank):
+            refuse_recipe(PACKED_OWNER, width, self.features)
             return self._coded(inputs, kernel, INPUT_ROWS.value, fetched(bias))
         # Else a product of FP8 rows takes a matrix (`coded_rows.rows_dot_general`).
         rounds = INPUT_ROWS.value is not None and isinstance(kernel, WORD_PACKED_FORMATS)
         if rounds or isinstance(kernel, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
+            refuse_recipe(PACKED_OWNER, width, self.features)
             return self._packed(inputs, kernel, fetched(bias))
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
@@ -669,7 +700,6 @@ class Dense(_LinearEnvelope, nn.Dense):
         bias added to the rounded product, as vLLM adds it."""
         from .coded_rows import fp8_linear_product, sums_of
 
-        refuse_recipe(PACKED_OWNER, *matrix.shape)
         rows = jnp.asarray(inputs, self.dtype or jnp.bfloat16)
         sums = sums_of(self.dot_general, form, rows.dtype, self.precision)
         out = fp8_linear_product(rows, form, matrix, self.kernel_axes, out_dtype=sums.rounded_to)
@@ -699,7 +729,6 @@ class Dense(_LinearEnvelope, nn.Dense):
             raise ValueError(f"{self.name}'s kernel is packed (a checkpoint's codes, served as they "
                              "are), and a quantization rule owns its product: load it without packed_weights")
         width = jnp.shape(inputs)[-1]
-        refuse_recipe(PACKED_OWNER, width, self.features)
         dtype = self.dtype if self.dtype is not None else jnp.result_type(inputs)
         # The rows counted, not inferred: a packed matrix of no depth takes inputs of no width.
         rows = jnp.reshape(inputs, (math.prod(jnp.shape(inputs)[:-1]), width))
@@ -740,9 +769,13 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     operands are promoted whole, its kernel placed as its whole product places it (`projections.dot_general`'s
     `columns`), its product the recipe's or the template's over the columns, a delayed recipe's rows at the
     layer's history's scale, this call's amax recorded once (`history_scale`, `recorded`), as its whole call
-    records it. None elsewhere: its caller then takes its whole call (row 15047). What a packed group's member
-    reads of its own input (`dew.nn.joined.members_apart`)."""
-    if type(layer) is not Dense or jnp.size(inputs) == 0 or intercepting(layer) or observed(layer):
+    records it. A layer whose source rounds its rows (`_read_apart`) rounds them so here too, over an FP8
+    bank's columns (`Dense._coded`). None elsewhere: its caller then takes its whole call (row 15047). What a
+    packed group's member reads of its own input (`dew.nn.joined.members_apart`)."""
+    if type(layer) is not Dense or jnp.size(inputs) == 0 or observed(layer):
+        return None
+    apart, form = _read_apart(layer)
+    if not apart:
         return None
     depth = jnp.shape(inputs)[-1]
     width = sum(end - start for start, end in spans)
@@ -764,15 +797,23 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
                 or layer.ruled()):
             return None
         matrix = fetched(matrix)
+        if form is not None:
+            if not isinstance(matrix, Fp8Bank):
+                return None
+            refuse_recipe(PACKED_OWNER, depth, layer.features)
+            return layer._coded(inputs, matrix.columns(spans), form, None if bias is None else columns(bias))
         if isinstance(matrix, (MxFp8Bank, Fp8Bank)):
             kernel = _tied_decoded(matrix, inputs, layer.dtype or jnp.bfloat16)
         elif not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
             # The packed product of the columns' codes and scales (`columns`), each column's its own.
+            refuse_recipe(PACKED_OWNER, depth, layer.features)
             kept = None if bias is None else columns(bias)
             return layer._packed(inputs, matrix.columns(spans), kept, width)
         else:
             # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
             kernel = _tied_decoded(matrix, inputs)
+    elif form is not None:
+        return None
     elif INTERCEPTED.value or providing():
         # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
         stored = nn.meta.unbox(layer.get_variable("params", "kernel"))

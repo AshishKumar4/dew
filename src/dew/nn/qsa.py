@@ -188,6 +188,13 @@ class QSAIndexer(nn.Module):
         self.q_layernorm = norm()
         self.k_layernorm = norm()
 
+    def heads(self, projected: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Normed query heads `[B, S, heads, width]` and raw key `[B, S, width]` from pre-projected
+        `index_qk_proj` rows."""
+        heads, width = self.spec.indexer_n_heads, self.spec.indexer_head_dim
+        query, key = jnp.split(projected, [heads * width], axis=-1)
+        return self.q_layernorm(query.reshape(*projected.shape[:2], heads, width), axes=HEADS), key
+
     def __call__(self, x, keys=None):
         """The normed query heads `[B, S, heads, width]` of `x` and the raw key `[B, S, width]` of `keys`: the
         input of its layer's keys' site where the layer reads them at one of their own (`InputSites`, a

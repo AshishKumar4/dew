@@ -186,7 +186,7 @@ def _check_recurrence_step_and_blend() -> None:
         total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), total_dtype)
         out_r, pull_r = jax.vjp(
             lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
-                lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes),
+                lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, plan=None),
             lanes, mixing, rate, total)
         out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
         name = jnp.dtype(total_dtype).name
@@ -249,7 +249,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
         mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
         rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
         tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
-        assert norm_swiglu.blend_kernel("rime", lanes12, mix12, rate12, tot12) == "rime"
+        assert norm_swiglu.blend_kernel("rime", lanes12, mix12, rate12, tot12)[0] == "rime"
         bf16_rows = jax.ShapeDtypeStruct((4096 * 8, 96), jnp.bfloat16)
         bf16_tbl = jax.ShapeDtypeStruct((4096, 8), jnp.int32)
         with generation.chosen(routed_sum="rime"):

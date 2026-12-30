@@ -402,12 +402,10 @@ def gated_product(activation: GatedActivation, *, implementation: str = 'auto',
     XLA's product. GeGLU and SiTU remain XLA products. `axes`, the
     operands' logical axes, place the kernel on a mesh. The kernels are imported where a product is
     asked, not with this module, which every activation's user imports (row 6740's cache warmth)."""
-    from .kernels import norm_swiglu
-
     if isinstance(activation, Situ):
         return activation
-    portable = _portable(_gate_function(activation, implementation), lambda gate, up: (gate, up))
-    return _dispatched(activation, portable, norm_swiglu.swiglu, implementation, axes)
+    _gate_function(activation, implementation)
+    return _dispatched(activation, implementation, axes, packed=False)
 
 
 def packed_gated_product(activation: str, *, implementation: str = 'auto',
@@ -417,15 +415,21 @@ def packed_gated_product(activation: str, *, implementation: str = 'auto',
     writes the packed layout (`norm_swiglu.packed_swiglu`), and XLA's product
     recomputes from the packed output itself, so neither copies a half out.
     `axes` are the product's logical axes, `[..., H]`'s."""
-    from .kernels import norm_swiglu
     from .sharding import whole_along
 
-    portable = _portable(_gate_function(activation, implementation),
-                         lambda gate_up: (gate_up[..., 0, :], gate_up[..., 1, :]))
-    product = _dispatched(activation, portable, norm_swiglu.packed_swiglu, implementation, axes)
+    _gate_function(activation, implementation)
+    product = _dispatched(activation, implementation, axes, packed=True)
     # The pair whole on each device before either product reads it (`whole_along`, row 12224), its mesh axis
     # moved onto the hidden width where it divides it, so each device computes its share (row 12225).
     return lambda gate_up: product(whole_along(gate_up, -2, onto=-1))
+
+
+def _pair_halves(gate: jax.Array, up: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return gate, up
+
+
+def _packed_halves(gate_up: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return gate_up[..., 0, :], gate_up[..., 1, :]
 
 
 def _portable(activate, halves):
@@ -442,7 +446,41 @@ def _portable(activate, halves):
     return portable
 
 
-def _dispatched(activation, portable, kernel, implementation, axes):
+@functools.cache
+def _portable_gated(activation: str, implementation: str, *, packed: bool):
+    return _portable(_gate_function(activation, implementation),
+                     _packed_halves if packed else _pair_halves)
+
+
+@functools.cache
+def _gated_ingress():
+    from .sharding import sums_first
+
+    return sums_first(_gated_body)
+
+
+def _gated_body(*operands: jax.Array, activation: str, implementation: str, axes,
+                packed: bool) -> jax.Array:
+    from .kernels import norm_swiglu
+
+    portable = _portable_gated(activation, implementation, packed=packed)
+    if activation == 'swiglu':
+        if packed:
+            return norm_swiglu.packed_swiglu(operands[0], portable, axes=axes, implementation=implementation)
+        return norm_swiglu.swiglu(operands[0], operands[1], portable, axes=axes,
+                                  implementation=implementation)
+    return portable(*operands)
+
+
+def _dispatched_gated(*operands: jax.Array, activation: str, implementation: str, axes,
+                      packed: bool) -> jax.Array:
+    """Module-level gated activation body routed through one cached `sharding.sums_first` ingress and
+    cached portable checkpoint body so `marked` spans reuse one top-level leaf without taxing eager calls."""
+    return _gated_ingress()(*operands, activation=activation, implementation=implementation,
+                            axes=axes, packed=packed)
+
+
+def _dispatched(activation: str, implementation: str, axes, *, packed: bool):
     """The product over the operands: SwiGLU's kernel chooses and runs one placement
     for its call (every order of its derivative is the portable product's;
     every level runs the kernels), else `portable`, which every other activation runs, on the operands'
@@ -450,12 +488,6 @@ def _dispatched(activation, portable, kernel, implementation, axes):
     one region of `activation`'s gated product over the operands (`derivative_kinds.Activation`: its
     activation and the rounded product, `_gate_function`, `_gated`); inlined, it is what the dispatcher
     emits."""
-    from .sharding import sums_first
-
-    @sums_first
-    def product(*operands: jax.Array) -> jax.Array:
-        if activation == 'swiglu':
-            return kernel(*operands, portable, axes=axes, implementation=implementation)
-        return portable(*operands)
-
-    return marked(derivative_kinds.Activation(activation, gated=True), product)
+    return marked(derivative_kinds.Activation(activation, gated=True),
+                  functools.partial(_dispatched_gated, activation=activation,
+                                    implementation=implementation, axes=axes, packed=packed))

@@ -5,6 +5,7 @@ shard does equal work (`stripe`).
 """
 
 import dataclasses
+import functools
 import math
 from collections.abc import Callable
 from typing import Protocol, Self, runtime_checkable
@@ -185,9 +186,10 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     taking its own queries' rows over every axis they split; then every operand read beside their positions
     placed exactly as they lie (`_placed_dimensions`): the values' positions as the keys', a dense mask or
     bias as the logits, each prologue's sides' positions as its operand's (`_sides_aligned`), a compact
-    bias's terms by its own statement of their positions (`PlacedBias`), and every id with its rows and heads
-    kept (`visibility_axes`), a query side's positions placed as the queries' (`query_axes`: runs of keys,
-    query slots and places, a cross call's query documents, packed bits' words), every other's whole."""
+    bias's terms by its own statement of their positions (`PlacedBias`), and every id as the queries lie
+    (`_id_placed`): its rows and query heads as theirs, a query side's positions as theirs (`query_axes`: runs
+    of keys, query slots and places, a cross call's query documents, packed bits' words), every other
+    dimension whole; so the spans its ids build lie as its logits do (`attention_masks.spans`)."""
     # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
     names = tuple(ids)
     query, key, value, mask, bias, prologues, held = sequence_whole(
@@ -199,8 +201,8 @@ def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **i
     prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
     held = tuple(
         each if each is None else jax.tree.map(
-            lambda leaf, logical, along: _id_placed(leaf, logical, along, queries),
-            each, visibility_axes(name, each), query_axes(name, each))
+            functools.partial(_id_placed, query, name, _batched_rank(name, each)), each,
+            query_axes(name, each))
         for name, each in zip(names, held, strict=True))
     return query, key, value, mask, bias, prologues, *held
 
@@ -289,7 +291,7 @@ def _placed_dimensions(x, placements: dict):
 def _entries_placed(entries: tuple, shape: tuple[int, ...], placements: dict) -> tuple:
     """`entries`, an array of `shape`'s partitions, with each dimension `placements` names on its entry (a
     dimension of one whole) and every other less the mesh axes those take: one mesh axis on one dimension,
-    the one rule each placement of positions takes (`_placed_dimensions`, `_id_placed`)."""
+    the one rule each placement of positions takes (`_placed_dimensions`)."""
     named = {dimension % len(entries): entry for dimension, entry in placements.items()}
     placed = {index: entry if shape[index] != 1 else None for index, entry in named.items()}
     taken = {axis for entry in placed.values() for axis in mesh_axes(entry)}
@@ -311,19 +313,23 @@ def _logits_aligned(x, queries, keys):
     return _placed_dimensions(x, {-1: keys} if x.ndim == 1 else {-2: queries, -1: keys})
 
 
-def _id_placed(leaf, logical: tuple, along: int | None, queries):
-    """A visibility id's array `leaf` in one reshard: its rows and query heads as they lie (its
-    `visibility_axes`, `logical`), its queries' positions (`along`, `query_axes`'; none of a key side's) as
-    the queries' lie (`queries`, their partition entry; a dimension of one whole), every other dimension
-    whole (a `[K]` validity's one, a `[B, H, K]` validity's keys, a run list's runs, packed bits' words); a
-    mesh axis its queries' positions take off the rows and heads that held it (`_entries_placed`: ids whose
-    rows a tensor axis splits beside queries whose positions it splits)."""
-    def edited(entries: tuple) -> tuple:
-        kept = tuple(entry if axis is not None else None
-                     for entry, axis in zip(entries, logical, strict=True))
-        return kept if along is None else _entries_placed(kept, leaf.shape, {along: queries})
-
-    return _repartitioned(leaf, edited)
+def _id_placed(query, name: str, rank: int, leaf, along: int | None):
+    """Visibility id `name`'s array `leaf`, of batched `rank` (`_batched_rank`), placed as the queries
+    `query` `[B, Q, H, D]` lie, in one reshard: its rows and query heads as theirs (`_id_entries`), its
+    queries' positions (`along`, `query_axes`'; none of a key side's) as theirs (a dimension of one whole),
+    every other dimension whole (a `[K]` validity's one, a `[B, H, K]` validity's keys, a run list's runs,
+    packed bits' words). One placement for every id, the queries' own: an id whose rows lay on another axis
+    (a group table split along data and tensor beside queries split along data, their positions along
+    tensor) placed so would build spans whose rows and queries took one axis twice. Itself where the
+    queries lie on no Explicit mesh."""
+    placed = explicit_placement(jax.typeof(query))
+    if placed is None or not isinstance(leaf, jax.Array):
+        return leaf
+    rows, positions, heads, _ = spec_partitions(placed.spec, query.ndim)
+    entries = _id_entries(name, rank, leaf, query.shape, rows=rows, heads=heads)
+    if along is not None and leaf.shape[along] != 1:
+        entries[along % leaf.ndim] = positions
+    return _repartitioned(leaf, lambda _: tuple(entries))
 
 
 def _row_leading(rank: int, leaf, rows: int) -> bool:

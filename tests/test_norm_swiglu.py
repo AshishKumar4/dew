@@ -1164,7 +1164,7 @@ def _row_kernels() -> dict:
                                           jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)),
                                           normal((2, 4, 256))),
                           (3, None, None, 2), lambda lanes, mixing, rate, total: norm_swiglu.blend_kernel(
-                              "auto", lanes, mixing, rate, total)),
+                              "auto", lanes, mixing, rate, total)[0]),
     }
 
 
@@ -1459,8 +1459,10 @@ def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
 
 def fused_blend(*, axes=None):
     """The memory blend's kernel called itself (`norm_swiglu.memory_blend`), as `fused_seam` is."""
-    return lambda lanes, mixing, rate, total: norm_swiglu.memory_blend(lanes, mixing, rate, total,
-                                                                       blend_portable, axes=axes)
+    def run(lanes, mixing, rate, total):
+        _, plan = norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total, axes=axes)
+        return norm_swiglu.memory_blend(lanes, mixing, rate, total, blend_portable, plan=plan)
+    return run
 
 
 @pytest.mark.check1_shards(seeds=32, per_task=8)
@@ -1559,8 +1561,9 @@ def _check_mhc_stream_mix_explicit(rng) -> None:
     lanes_e = jnp.moveaxis(args_e[3], -2, 0)
 
     def blend_selected(lanes, mixing, rate, total):
-        assert blend_kernel("auto", lanes, mixing, rate, total, axes=RESIDUAL) == "rime"
-        y = memory_blend(lanes, mixing, rate, total, _portable_blend, axes=RESIDUAL)
+        chosen_b, plan_b = blend_kernel("auto", lanes, mixing, rate, total, axes=RESIDUAL)
+        assert chosen_b == "rime", chosen_b
+        y = memory_blend(lanes, mixing, rate, total, _portable_blend, plan=plan_b)
         return jnp.sum(jnp.sin(y.astype(jnp.float32))), y
 
     with rime_routes("sm103"):
@@ -1615,7 +1618,13 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
     from dew.nn.kernels import refusals
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.norm_swiglu import blend_kernel, memory_blend
+    from dew.nn.kernels.norm_swiglu import (
+        BlendPlan,
+        StreamMixPlan,
+        blend_kernel,
+        memory_blend,
+        stream_mix_kernel,
+    )
     from dew.nn.sharding import RESIDUAL
     from dew.telemetry.instrumentation import declined_launches
     from dew.training import MeshSpec
@@ -1633,6 +1642,9 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
                                       sharding=NamedSharding(b4, P("fsdp", None, "tensor")))
         s_spec = jax.ShapeDtypeStruct((b, s, hc, width), jnp.bfloat16,
                                       sharding=NamedSharding(b4, P("fsdp", None, None, "tensor")))
+        chosen_mix, mix_plan = stream_mix_kernel("auto", s_spec, c_spec, p_spec, o_spec, axes=RESIDUAL)
+        assert chosen_mix == "rime" and isinstance(mix_plan, StreamMixPlan) and mix_plan.feat_split, (
+            chosen_mix, mix_plan)
         lowered = jax.jit(jax.value_and_grad(_mhc_mix_loss, argnums=(0, 1, 2, 3), has_aux=True)).trace(
             p_spec, c_spec, o_spec, s_spec).lower()
         compiled = lowered.compile()
@@ -1643,8 +1655,10 @@ def _check_mhc_stream_mix_tp_layout(rng) -> None:
 
     # Sibling `memory_blend` routed through production `blend_kernel` selector on the same 4x sm103 TP layout.
     def blend_loss(lanes, mixing, rate, total):
-        if blend_kernel("auto", lanes, mixing, rate, total, axes=RESIDUAL) == "rime":
-            y = memory_blend(lanes, mixing, rate, total, _portable_blend, axes=RESIDUAL)
+        chosen_b, b_plan = blend_kernel("auto", lanes, mixing, rate, total, axes=RESIDUAL)
+        if chosen_b == "rime":
+            assert isinstance(b_plan, BlendPlan) and b_plan.feat_split, b_plan
+            y = memory_blend(lanes, mixing, rate, total, _portable_blend, plan=b_plan)
         else:
             y = _portable_blend(lanes, mixing, rate, total)
         return jnp.sum(jnp.sin(y.astype(jnp.float32)))

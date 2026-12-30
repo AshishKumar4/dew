@@ -106,7 +106,7 @@ def test_a_bundle_states_each_files_weight_and_a_kept_one_what_its_rows_cost_whe
 
     ran = {"rows": {f"3.12:{light[0]}": 140.0, f"3.12:{light[1]}": 150.0}}
     monkeypatch.setenv("DEW_TEST_CACHE", "on")
-    monkeypatch.setattr(ci, "shared", lambda python: "common")
+    monkeypatch.setattr(ci, "shared", lambda python, reading: "common")
     monkeypatch.setattr(ci, "reusable", lambda python, rows, *rest, **named: dict.fromkeys(rows, "c:k"))
     assert costs(planned(light, ran)) == [(2.0, 290.0, 2)]
     assert costs(planned([late], deadlines)) == [(3.0, 850.0, 3)]

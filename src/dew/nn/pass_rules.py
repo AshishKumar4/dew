@@ -538,7 +538,12 @@ def mixed_table(weights: RowWeights, table: jax.Array, dtype: DTypeLike | None =
     and summed a row at a time: a token's few rows, in the fusion of the reader's arithmetic on the mixture,
     where a product of every row would form the mixture of every token apart first."""
     if not isinstance(weights, ActiveRows):
-        return jnp.tensordot(jnp.asarray(weights, dtype), table, axes=1)
+        weight_rows = jnp.asarray(weights, dtype)
+        if table.ndim >= 1 and weight_rows.ndim > 1 and 0 < table.shape[0] == weight_rows.shape[-1]:
+            from .kernels.mixed_sources import knot_mix
+
+            return knot_mix(weight_rows, table)
+        return jnp.tensordot(weight_rows, table, axes=1)
     run = weights.weights if dtype is None else weights.weights.astype(dtype)
     if not weights.start.ndim:
         return jnp.tensordot(run, jax.lax.dynamic_slice_in_dim(table, weights.start, run.shape[0]), axes=1)
@@ -713,18 +718,19 @@ def _transition_decode(features: jax.Array, weights: RowWeights, scale_out: jax.
     w_arr, (s_rows, u_rows) = weighed_rows(weights, (scale_out, shift_out))
     w_arr = jnp.asarray(w_arr, wide)
     if w_arr.ndim == 1:
-        ws = jnp.tensordot(w_arr, s_rows.astype(wide), axes=1)
-        wu = jnp.tensordot(w_arr, u_rows.astype(wide), axes=1)
-        dg = accumulated(jnp.matmul, features.astype(compute), ws.astype(compute)).astype(wide)
-        shift = accumulated(jnp.matmul, features.astype(compute), wu.astype(compute)).astype(wide)
+        both_rows = jnp.concatenate([s_rows.astype(wide), u_rows.astype(wide)], axis=-1)
+        w_both = jnp.tensordot(w_arr, both_rows, axes=1)
+        both = accumulated(jnp.matmul, features.astype(compute), w_both.astype(compute)).astype(wide)
+        dg, shift = jnp.split(both, 2, axis=-1)
     else:
         w_s = over_streams(w_arr, features.ndim)
         feat_w = features.astype(wide)
         knots, rank_dim, width = s_rows.shape
         weighed = feat_w[..., None, :] * w_s[..., :, None]
         feat_k = weighed.reshape(*weighed.shape[:-2], knots * rank_dim)
-        dg = jnp.matmul(feat_k, s_rows.astype(wide).reshape(knots * rank_dim, width))
-        shift = jnp.matmul(feat_k, u_rows.astype(wide).reshape(knots * rank_dim, width))
+        both_w = jnp.concatenate([s_rows.astype(wide), u_rows.astype(wide)], axis=-1).reshape(
+            knots * rank_dim, 2 * width)
+        dg, shift = jnp.split(jnp.matmul(feat_k, both_w), 2, axis=-1)
     return jnp.tanh(dg), shift
 
 
@@ -1004,12 +1010,13 @@ def _write_controlled(context: jax.Array, prior: jax.Array, tables: WriteTables,
     hidden = (jnp.einsum('bshd,khdr->bskr', u_delta, w_gate_u, out_sharding=rows)
               + jnp.einsum('bsf,kfr->bskr', feat, t.w_gate_f.astype(wide)) + t.b_gate_1.astype(wide))
     gate = silu(jnp.sum(hidden * knots[..., None], axis=-2))
+    from .kernels.mixed_sources import knot_mix
+
     k_count, rank_dim = w_gate_out.shape[:2]
     weighed_gate = gate[:, :, None, :] * knots[:, :, :, None]
     gate_k = weighed_gate.reshape(*weighed_gate.shape[:-2], k_count * rank_dim)
     w_out_k = w_gate_out.reshape(k_count * rank_dim, heads, head_dim)
-    bias_k = functools.reduce(
-        jnp.add, (knots[:, :, idx:idx + 1, None] * b_gate_out[idx][None, None] for idx in range(k_count)))
+    bias_k = knot_mix(knots, b_gate_out)
     dg = jnp.tanh(jnp.einsum('bsm,mhd->bshd', gate_k, w_out_k) + bias_k)
     return (u_delta + dg * u_delta).astype(context.dtype)
 
@@ -1263,11 +1270,14 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
 
     rows, inverse = _rows_and_inverse(lanes, eps)
     weights = over_streams(weights, rows.ndim - 1)
-    rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
     if qm is None:  # one lane, which no mixer has (`CrossPassMemory`)
+        rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
         return mixed_lanes(lanes, None, rate, total)
+    q_all = jnp.concatenate([qb[:, None, :], qm], axis=1)
     scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
-    logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + mixed_table(weights, bm)
+    all_dots = jnp.einsum('h...d,hjd->...hj', rows, q_all) * scale
+    rate = logistic(all_dots[..., 0] + mixed_table(weights, bb))
+    logits = all_dots[..., 1:] + mixed_table(weights, bm)
     axes = residual_axes(total)
     mixing = softmax_sinkhorn(logits, iterations, 1e-6, axes=(*axes[:-1], None, None))
     return _blended_lanes(lanes, mixing, rate, total, axes)
@@ -1292,9 +1302,9 @@ def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     a mesh of automatic axes, each token's lanes and features whole."""
     from .kernels import norm_swiglu
 
-    chosen = norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes)
+    chosen, plan = norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes)
     if chosen == 'rime':
-        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, axes=axes)
+        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, plan=plan)
     return mixed_lanes(lanes, mixing, rate, total)
 
 

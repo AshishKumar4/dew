@@ -175,7 +175,6 @@ from dew.parity import (
     _term_leaves,
     _verdict,
     conditioned,
-    judged_weighed,
     log_errors,
     modelled_heavy_masks,
     recorded_kinds,
@@ -943,7 +942,7 @@ def _truth_and_terms(truth_fn, terms_fn, inputs):
     """The float64 truth of `inputs` (`truth_fn` on them widened, unrewritten, as every truth the gate runs:
     one taken from a reference of Dew's own path, `dew_path`, which runs under the rewrite, included) and,
     with `terms_fn`, its terms (else None): a site's own terms program's (`_SiteTerms`), or both by one
-    program, the site's (`TruthAndTerms`) or the truth's own evaluated op by op (`float64_terms`)."""
+    walk, of a truth that sizes its own rows (`SizedTruth`) or of the truth op by op (`float64_terms`)."""
     truth_fn = unrewritten(truth_fn)
     if terms_fn is None or isinstance(terms_fn, _SiteTerms):
         with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
@@ -1153,16 +1152,24 @@ def _assembled(drawn: list, library_fn, library_leaves: Sequence[str], library_a
 
 
 @dataclasses.dataclass(frozen=True)
-class TruthAndTerms:
-    """A site's one program of its truth and that truth's terms (`assert_as_exact`'s `terms`): `fn` on a
-    draw's inputs widened to float64, both as `float64_terms` returns them, for a site whose terms read values
-    inside its truth, which a program of its terms alone would compute, trace and compile again. The site
-    still names the truth (`truth_fn`), whose program its first draw is held by (`_of_float64`)."""
+class SizedTruth:
+    """A site's float64 truth that sizes its own rows (`assert_as_exact`'s `truth_fn`), for terms that read
+    values inside the truth, which a program of the terms alone would compute, trace and compile again:
+    `program`, of a draw's inputs, gives the truth and those values beside it, and `sized`, of the truth's
+    terms as `float64_terms` walks them, those values and the inputs, gives its terms. One walk of `program`
+    is a draw's truth and terms (`of`); called, it is the truth alone, so whatever reads a site's truth (its
+    float64 check, `_of_float64`, its weighed check, a store's prepare) reads the program its rows come of."""
 
-    fn: Callable
+    program: Callable
+    sized: Callable
 
     def __call__(self, *inputs):
-        return self.fn(*inputs)
+        return self.program(*inputs)[0]
+
+    def of(self, *inputs):
+        """The truth at a draw's widened `inputs` and its terms."""
+        (truth, beside), (walked, _) = float64_terms(self.program, *inputs)
+        return truth, _own_terms(unrewritten(self.sized), truth, (walked, beside, *inputs))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1173,19 +1180,23 @@ class _SiteTerms:
     fn: Callable
 
     def of(self, truth, *inputs):
-        """The terms of `truth`, the draw's at `inputs`, held to its leaves, paths and shapes: by the program
-        a store compiled ahead where a run reads one (`truths_ahead.running`)."""
-        ran = running()
-        terms = jax.device_get(self.fn(*inputs) if ran is None
-                               else ran[0].called(ran[1], "site terms", inputs))
-        if _leaf_paths(terms) != _leaf_paths(truth):
-            raise ValueError(f"the site's terms are {_leaf_paths(terms)}, the truth's {_leaf_paths(truth)}")
-        for path, term, true in zip(_leaf_paths(truth), jax.tree.leaves(terms), jax.tree.leaves(truth),
-                                    strict=True):
-            if np.shape(term) != np.shape(true):
-                raise ValueError(f"{path}: the site's terms' shape is {np.shape(term)}, the truth's "
-                                 f"{np.shape(true)}")
-        return terms
+        """The terms of `truth`, the draw's at `inputs`."""
+        return _own_terms(self.fn, truth, inputs)
+
+
+def _own_terms(fn, truth, given: tuple):
+    """The terms of `truth` by a site's own program `fn` of `given`, held to the truth's leaves, paths and
+    shapes: by the program a store compiled ahead where a run reads one (`truths_ahead.running`)."""
+    ran = running()
+    terms = jax.device_get(fn(*given) if ran is None else ran[0].called(ran[1], "site terms", given))
+    if _leaf_paths(terms) != _leaf_paths(truth):
+        raise ValueError(f"the site's terms are {_leaf_paths(terms)}, the truth's {_leaf_paths(truth)}")
+    for path, term, true in zip(_leaf_paths(truth), jax.tree.leaves(terms), jax.tree.leaves(truth),
+                                strict=True):
+        if np.shape(term) != np.shape(true):
+            raise ValueError(f"{path}: the site's terms' shape is {np.shape(term)}, the truth's "
+                             f"{np.shape(true)}")
+    return terms
 
 
 def _cancelling_terms(draw, truth, program=None):
@@ -1260,10 +1271,10 @@ def _site(dew_fn, reference_fn, label: str, *, seeds: int, truth_fn, library_fn,
     traced truth (refused run as given or recorded), and its further references; refused below
     `FEWEST_SEEDS`, or with a library arm not named by its row and leaves."""
     terms_fn = None
-    if isinstance(terms, TruthAndTerms):
-        terms_fn = terms
-    elif callable(terms):
+    if callable(terms):
         terms_fn = _SiteTerms(unrewritten(terms))
+    elif terms is not False and isinstance(truth_fn, SizedTruth):
+        terms_fn = truth_fn
     elif terms:
         terms_fn = truth_fn if truth_fn is not None else reference_fn
         terms_fn = terms_fn.fn if isinstance(terms_fn, _Windowed) else terms_fn
@@ -1310,7 +1321,7 @@ def _prepare_site(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_f
     """Validate `assert_as_exact` options and handle `store.prepare`; return `(plain, done)`."""
     # A plain site has no library arm, further reference, custom terms program, or weighed check beside Dew
     # and its reference (`arm_store.compile_site`, row 9044).
-    plain = not (library_fn or also or callable(terms) or conditioning)
+    plain = not (library_fn or also or callable(terms) or isinstance(truth_fn, SizedTruth) or conditioning)
     refuse_rounded(label, reference_fn, *(also or {}).values(), truth_fn=truth_fn, followed=followed,
                    conditioning=conditioning)
     if returns and (conditioning is not None or followed is not None
@@ -1351,8 +1362,8 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     for the worst row, while pooling and sizing use the original order. `examples` marks the first
     axis of each leaf as independent examples. `terms` sizes cancelling rows by the RMS of what
     they sum, automatically for a zero row on the first draw, always for True and never for False.
-    A callable supplies those terms from widened inputs for cancellations behind the final sum, a
-    `TruthAndTerms` the truth beside them.
+    A callable supplies those terms from widened inputs for cancellations behind the final sum, as a
+    `truth_fn` that sizes its own rows does (`SizedTruth`), unless terms is False.
 
     The approved `library_row` exception uses the larger of the reference and `library_fn` errors
     on `library_leaves` alone. `conditioning` is the separately sized count for a still-undecided
@@ -1406,9 +1417,8 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
         scale = _read_again(scale, set(classing).intersection(own_units(offset) if drawing() else classing))
     weighing = functools.partial(_conditioning, draw=draw, seeds=classing, scale=scale)
     try:
-        weighed = functools.partial(measure, deferred, seeds=conditioning, terms=False, weighing=weighing,
-                                    offset=offset)
-        judged_weighed(undecided, label, weighed)
+        measure(deferred, seeds=conditioning, terms=False, weighing=weighing, offset=offset,
+                asked=functools.partial(still_undecided, undecided.findings, label))
     finally:
         released_scales()
 
@@ -1528,12 +1538,13 @@ def _written_pair(store, label: str, dew_fn, reference_fn, draw, arms):
 def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, orders, library_fn,
                  library_row, library_leaves, also, terms, examples: bool, weighing, offset: int = 0,
                  followed=None, defers_to: str | None = None,
-                 captured: dict[int, EvaluatedDraw] | None = None) -> None:
+                 captured: dict[int, EvaluatedDraw] | None = None, asked=list) -> None:
     """`assert_as_exact`'s judgment of one site under `label`, weighed where `weighing` is given (dew.parity's
     `Conditioning`: built of the site's compiled reference and truth where it draws, never in its judge), a
     map task recording its range's draws through the last look, its classes' digest beside them, its
     judge judging its map tasks' pooled draws (`_judged_pooled`), no arm or truth built. Its verdict
-    (`Verdict`) names the weighed check it `defers_to` where it stays undecided (`_measure`)."""
+    (`Verdict`) names the weighed check it `defers_to` where it stays undecided (`_measure`), which decides
+    the undecided findings `asked` of it (`staged_site`)."""
     given = reference_fn
     terms_fn, also = _site(dew_fn, reference_fn, label, seeds=seeds, truth_fn=truth_fn, library_fn=library_fn,
                            library_row=library_row, library_leaves=library_leaves, also=also, terms=terms)
@@ -1546,7 +1557,7 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     verdict = Verdict(seeds, labels, powers, library_fn is not None, defers_to, offset)
     library_also = len(also) if library_fn is not None and written and written[0][0] is None else None
     if judging():
-        _judged_pooled(label, verdict)
+        _judged_pooled(label, verdict, asked)
         return
     truth_program = _truth_program(truth_fn)
     terms_fn = _site_terms(terms_fn, terms, draw, truth_fn if truth_fn is not None else reference_fn,
@@ -1612,7 +1623,7 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     # A map task of the site's draws, or their judge (DRAWS, POOL).
     if _recorded(label, drawn_for, verdict, arms, staged_units(seeds), weighed, offset, first):
         return
-    _verdicts(drawn_for, verdict, narrow_leaves, lambda: _mode_of(arms))
+    _verdicts(drawn_for, verdict, narrow_leaves, lambda: _mode_of(arms), asked=asked)
 
 
 def _site_terms(terms_fn, terms, draw, truth, truth_program):
@@ -1623,9 +1634,9 @@ def _site_terms(terms_fn, terms, draw, truth, truth_program):
     signature, its static runs compiled once for the site's every draw (`float64_terms`)."""
     if terms is not False and not judging() and terms_fn is None:
         terms_fn = _cancelling_terms(draw, truth, truth_program)
-    if terms_fn is None or isinstance(terms_fn, _SiteTerms | TruthAndTerms):
+    if terms_fn is None or isinstance(terms_fn, _SiteTerms):
         return terms_fn
-    return functools.partial(float64_terms, terms_fn)
+    return terms_fn.of if isinstance(terms_fn, SizedTruth) else functools.partial(float64_terms, terms_fn)
 
 
 def _moved(draws: _Draws, stage: int) -> tuple[list[str], list[str], bool]:
@@ -1830,7 +1841,7 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
     for run in range(first, first + runs):
         base = run * 2 * span
 
-        def judged(weighing, count, named, base=base):
+        def judged(weighing, count, named, base=base, asked=list):
             def drawn(start, stop):
                 return _drawn(dew_fn or reference_fn, reference_fn, draw, range(base + start, base + stop),
                               truth_fn, orders=orders,
@@ -1838,17 +1849,16 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
                                                                         base + span + stop),
                               library_fn=library_fn, library_leaves=library_leaves, conditioning=weighing,
                               repeats=start == 0)[0]
-            return _staged(drawn, count, named, two_stage=two_stage)
+            return _staged(drawn, count, named, two_stage=two_stage, asked=asked)
 
         over, unresolved, stage = judged(None, seeds, label)
         verdict = _verdict(over, unresolved)
         if conditioning is not None and verdict == "inconclusive":
             weighing = _conditioning(reference_fn, truth_fn, draw, _classing(conditioning, base))
-            undecided = unresolved
-            # Judged under the weighed check's own label, as a site's is (`_measure`): its findings' prefix.
-            over, unresolved, stage = judged(weighing, conditioning, conditioned(label))
-            # The weighed check decides the leaves the unweighted one left undecided, as a site's does.
-            unresolved = still_undecided(undecided, label, unresolved)
+            # Judged as a site's is (`_measure`): under the weighed check's own label, its findings' prefix,
+            # and asked to decide the leaves the unweighted check left undecided.
+            over, unresolved, stage = judged(weighing, conditioning, conditioned(label),
+                                             asked=functools.partial(still_undecided, unresolved, label))
             verdict = f"{_verdict(over, unresolved)}, conditioned"
         verdicts.append((verdict, stage, [str(finding) for finding in over + unresolved]))
     return verdicts
