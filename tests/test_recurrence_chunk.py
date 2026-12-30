@@ -1461,6 +1461,15 @@ def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     assert gradient[8, 0] in (big, np.inf)
 
 
+def _value_gradient(run, hooks, operands):
+    """The gradient of `run(hooks, operands)`'s output summed, its cotangent ones, in the values."""
+    def loss(value):
+        out, _ = run(hooks, dataclasses.replace(operands, value=value))
+        return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
+
+    return jax.grad(loss)(operands.value)
+
+
 def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     """A 16-bit value both the recurrence writes and the skip adds (`D v`), their value gradients nearly
     cancelling (`D` near -1 against a write gate near 1): its gradient sums both in the working precision and
@@ -1473,15 +1482,8 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 1, 8), jnp.float32))
 
-    def gradient(run, operands):
-        def loss(value):
-            out, _ = run(hooks, dataclasses.replace(operands, value=value))
-            return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
-
-        return jax.grad(loss)(operands.value)
-
-    dew = jax.jit(lambda x: gradient(lambda hooks, x: chunk_on('xla', hooks, x), x))(operands)
-    reference = jax.jit(lambda x: gradient(token_by_token, x))
+    dew = jax.jit(lambda x: _value_gradient(lambda hooks, x: chunk_on('xla', hooks, x), hooks, x))(operands)
+    reference = jax.jit(lambda x: _value_gradient(token_by_token, hooks, x))
     with jax.enable_x64(new_val=True):
         truth = reference(widened((operands,))[0])
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
@@ -1507,14 +1509,7 @@ def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 16, 16), jnp.float32))
 
     def read_of(run, operands):
-        if read == "output":
-            return run(hooks, operands)[0]
-
-        def loss(value):
-            out, _ = run(hooks, dataclasses.replace(operands, value=value))
-            return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
-
-        return jax.grad(loss)(operands.value)
+        return run(hooks, operands)[0] if read == "output" else _value_gradient(run, hooks, operands)
 
     with rime_routes("sm90"):
         dew = jax.jit(lambda x: read_of(lambda hooks, x: chunk_on('rime', hooks, x), x))(operands)
