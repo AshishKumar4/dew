@@ -22,7 +22,6 @@ from dew.data.pipeline import Dataset, ObjectiveData
 from dew.data.plan import DataResume
 from dew.mesh import bound_rules
 from dew.telemetry.compiles import Costs, owning
-from dew.telemetry.derivations import Recorded, recording
 from dew.telemetry.instrumentation import count_compilation_cache
 from dew.training._fit import Resumed, admitted, opened_at
 from dew.training.budget import Horizon, run_steps, run_tokens
@@ -69,7 +68,7 @@ class _Announced(Costs):
 
 @dataclasses.dataclass
 class Startup:
-    """First-step phases and their compilation and algebra costs. Track concurrent work and subsequent
+    """First-step phases and their compilation costs. Track concurrent work and subsequent
     evaluation warming separately from the time to first step."""
 
     seconds: dict[str, float] = dataclasses.field(default_factory=dict)
@@ -81,7 +80,6 @@ class Startup:
     compiles: _Announced = dataclasses.field(default_factory=_Announced)
     warm: "Warmup" = dataclasses.field(default_factory=lambda: Warmup())
     spans: dict[str, tuple[float, float]] = dataclasses.field(default_factory=dict)
-    algebra: Recorded = dataclasses.field(default_factory=Recorded)
     open: list[str] = dataclasses.field(default_factory=list)
     """The phases open now, the outermost first: its work is heard from the outermost's start to its end."""
     apart: set[str] = dataclasses.field(default_factory=set)
@@ -113,7 +111,6 @@ class Startup:
             with contextlib.ExitStack() as heard:
                 if len(self.open) == 1:
                     heard.enter_context(self.compiles)
-                    heard.enter_context(recording(self.algebra))
                 yield
         finally:
             self.open.pop()

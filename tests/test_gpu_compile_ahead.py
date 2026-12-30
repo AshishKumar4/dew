@@ -18,7 +18,7 @@ from lane_environment import without_flags
 from ahead_programs import arguments
 from jax.experimental import topologies
 
-from dew._devices import pool_share
+from dew._devices import CUDA_LOWERINGS, pool_share
 from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import assumed
 from dew.telemetry.compiles import compiled_in, dumps
@@ -495,7 +495,7 @@ stated = ["--trainer.name", "run", "--trainer.checkpoint-dir", str(root / "runs"
 if arm == "build":
     run = LMRunConfig.cli(stated, default=lm(root, drawn=False))
     try:
-        run.lower(AheadTarget(generation=sys.argv[4], devices=1, path=step, topology=sys.argv[5]))
+        run.lower(AheadTarget(devices=1, path=step, **json.loads(sys.argv[4])))
     except CompiledAhead as ended:
         assert ended.code == 0
 else:
@@ -505,25 +505,34 @@ else:
     print(json.dumps([[program.name, program.where] for program in compiles.programs if program.built]))
 """
 """A tiny decoder's configured language-model run (`run_kinds.lm`) under argv[2]: `build` compiles its step
-ahead to argv[3] for the GPU generation argv[4] over the topology at argv[5], where no GPU is visible; `run`
-trains it handed that step (`--trainer.ahead`) through its public path (`RunConfig.run`) and prints each
-program it compiled."""
+ahead to argv[3] for the target whose fields argv[4] holds, where no GPU is visible; `run` trains it handed
+that step (`--trainer.ahead`) through its public path (`RunConfig.run`) and prints what it compiled."""
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)
-def test_a_configured_run_handed_its_step_compiles_nothing_on_this_gpu_as_its_process_readies(tmp_path):
-    """A configured run (`RunConfig.run`, the path `dew train` takes) handed its step compiled ahead over this
-    GPU's own topology where no GPU is visible trains in a fresh process over an empty cache compiling
-    nothing on the GPU: it reads its step before its process readies, so the runtime's probes built with it
-    are taken as the process makes its handles (row 20332: the process readied first, compiling each probe
-    on its GPU, and read its step after)."""
+@pytest.mark.parametrize("platform", CUDA_LOWERINGS)
+def test_a_configured_run_handed_its_step_compiles_nothing_on_this_gpu_as_its_process_readies(
+        platform, tmp_path):
+    """A configured run (`RunConfig.run`, the path `dew train` takes) handed its step compiled ahead for this
+    GPU where no GPU is visible trains in a fresh process over an empty cache compiling nothing on the GPU:
+    it reads its step before its process readies, so the runtime's probes built with it are taken as the
+    process makes its handles (row 20332: the process readied first, compiling each probe on its GPU, and
+    read its step after). XLA's step is compiled over this GPU's own topology, whose tuned choices it needs;
+    Rime's, which tunes nothing on a device, over its generation's (row 20732)."""
     (tmp_path / "configured.py").write_text(CONFIGURED)
-    environment = environment_of(tmp_path)
+    environment = {**environment_of(tmp_path), "JAX_PLATFORMS": f"{platform},cpu"}
     topology, step = tmp_path / "topology.bin", str(tmp_path / "step.dew-aot")
-    topology.write_bytes(topologies.get_attached_topology("cuda").serialize())
-    generation = BuildTarget.of(jax.devices()[:1]).generation
+    own = BuildTarget.of(jax.devices()[:1])
+    target = {"generation": own.generation, "platform": platform}
+    if platform == "cuda":
+        topology.write_bytes(topologies.get_attached_topology("cuda").serialize())
+        target["topology"] = str(topology)
+    else:
+        assert own.memory is not None
+        target |= {"multiprocessors": own.multiprocessors, "share": pool_share(),
+                   "capacity_gib": own.memory / pool_share() / 2**30}
     subprocess.run([sys.executable, str(tmp_path / "configured.py"), "build", str(tmp_path / "build"), step,
-                    generation, str(topology)],
+                    json.dumps(target)],
                    env={**environment, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}, check=True)
     run = [sys.executable, str(tmp_path / "configured.py"), "run", str(tmp_path / "run"), step]
     ran = subprocess.run(run, env=cold(environment, tmp_path / "run-cache"), check=True, capture_output=True,
@@ -637,12 +646,15 @@ import jax.numpy as jnp
 from kernel_compile import lowered_for
 
 from dew.nn.kernels.compiling import targeted
+from dew.telemetry import hlo
 
 heads = (jax.ShapeDtypeStruct((1, 16, 1, 64), jnp.bfloat16),) * 3
 attention = functools.partial(jax.nn.dot_product_attention, implementation="cudnn")
 for generation in ("sm80", "sm103"):
     lowered = lowered_for(attention, heads, generation)
-    assert "__cudnn$fmha" in lowered.compile(targeted(lowered, None)).as_text(), generation
+    (module,) = hlo.compiled_modules(lowered.compile(targeted(lowered, None)))
+    fused = [target for _, target, _, _ in hlo.custom_calls(module, lambda target: target)]
+    assert any(target.startswith("__cudnn$fmha") for target in fused), (generation, fused)
 """
 """Compiles cuDNN's fused attention for two generations' GPUs."""
 

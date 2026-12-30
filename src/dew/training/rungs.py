@@ -65,14 +65,11 @@ RECORD_VERSION = 5
 
 
 def search_policy() -> tuple:
-    """Settings that can change a step's memory without changing any input shape.
-    Rule membership is independent of the process's hash seed."""
-    rules = {name: sorted(value) if isinstance(value, frozenset) else value
-             for name, value in vars(_cache.ALGEBRA.value).items()}
+    """Settings that can change a step's memory without changing any input shape."""
     target = generation.assumption()
     mode = None if target is None else (target.generation, target.interpreted, target.portable)
     return (numerics_record(), _cache.KERNEL_CHOICES.value, _cache.KERNEL_PINS.value,
-            rules, sorted(compiler_options().items()), mode)
+            sorted(compiler_options().items()), mode)
 
 
 def _leaf_identity(leaf, *, device_independent: bool) -> list:
@@ -106,10 +103,11 @@ def _pool_asked(mesh: Mesh) -> list[tuple[str, str]]:
 def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                 mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
                 settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
-                gather_rate: float | None = None, device_independent: bool = False,
+                links: Mapping[str, float | None] | None = None, device_independent: bool = False,
                 examples: int | None = None) -> str | None:
-    """Canonical `rime-canon` digest of a step's traced inputs, settings, policy, code closure, and target,
-    shared by `rung_key` and `AheadOfTime` pre-trace cache keys (row 18761)."""
+    """Canonical `rime-canon` digest of a step's traced inputs, settings, policy, link figures (`links`: those
+    a search priced its gathers at, row 21137, or the run's stated ones), code closure, and target, shared by
+    `rung_key` and `AheadOfTime` pre-trace cache keys (row 18761)."""
     leaves, structure = jax.tree.flatten(arguments)
     configured = _configured(settings)
     if configured is None:
@@ -121,7 +119,7 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
         traced = str(stated([list(modules), list(device), step, structure,
                              [_leaf_identity(leaf, device_independent=device_independent) for leaf in leaves],
                              trace_context(), configured, search_policy() if policy is None else policy,
-                             gather_rate, axis_types, examples],
+                             links, axis_types, examples],
                             "the step a rung record names"))
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", str(unstated))
@@ -150,11 +148,11 @@ def rung_names(
     modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
     mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
     settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
-    gather_rate: float | None = None, examples: int | None = None,
+    links: Mapping[str, float | None] | None = None, examples: int | None = None,
 ) -> tuple[dict[str, JSON], str] | None:
     """A step's rung key (`rung_key`), and the name its record is kept by; None where nothing states it."""
     digest = step_digest(modules, arguments, splits, mesh, step, remat, settings=settings,
-                         device=device, policy=policy, gather_rate=gather_rate, examples=examples)
+                         device=device, policy=policy, links=links, examples=examples)
     if digest is None:
         return None
     devices = [device for device in mesh.devices.flat if device.process_index == jax.process_index()]
@@ -170,11 +168,11 @@ def rung_names(
 def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
              mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
              settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
-             gather_rate: float | None = None, examples: int | None = None,
+             links: Mapping[str, float | None] | None = None, examples: int | None = None,
              ) -> dict[str, JSON] | None:
     """Identify a search by its program settings, numerical policy, kernel choices and placement."""
     built = rung_names(modules, arguments, splits, mesh, step, remat, settings=settings, device=device,
-                       policy=policy, gather_rate=gather_rate, examples=examples)
+                       policy=policy, links=links, examples=examples)
     return None if built is None else built[0]
 
 
@@ -228,7 +226,7 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
 def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
                   settings: StepSettings, policy: tuple, device: Sequence[object] = (),
-                  gather_rate: float | None = None, consult: bool = True,
+                  links: Mapping[str, float | None] | None = None, consult: bool = True,
                   examples: int | None = None,
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
     """Where this step's rung record is kept and its key, and the rung it records, read once where `consult`
@@ -238,7 +236,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
         directory = rung_records()
         built = None if directory is None else rung_names(
             modules, arguments, splits, mesh, step, remat,
-            settings=settings, policy=policy, device=device, gather_rate=gather_rate, examples=examples,
+            settings=settings, policy=policy, device=device, links=links, examples=examples,
         )
         if directory is None or built is None:
             return None, {}, None

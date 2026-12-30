@@ -56,9 +56,9 @@ from .kernels.formats import (
     TernaryWeights,
 )
 from .numerics import LowPrecision, refuse_recipe
-from .parameters import stored_param
+from .parameters import drawn_types, stored_param
 from .precision import accumulated, biased, exact_products, float32_dot_general
-from .sharding import abstract, contracted_alike, declared
+from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -112,7 +112,7 @@ def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int,
     if module.has_variable("params", name):
         held = meta.unbox(module.get_variable("params", name))
         if np.shape(held) != tuple(shape):
-            box = abstract(lambda: init(jax.random.key(0), shape, dtype))
+            box = drawn_types(init, shape, dtype)
             names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
             if np.shape(held) == vocabulary_held(tuple(shape), names):
                 return held

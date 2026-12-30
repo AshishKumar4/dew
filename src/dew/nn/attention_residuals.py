@@ -850,11 +850,18 @@ def shifted_input(state, departure) -> AppliedShift:
     return AppliedShift(shifted, state, departure.dtype)
 
 
+def depth_query(kernel: jax.Array, scale: jax.Array | None, wide) -> jax.Array:
+    """A depth site's pseudo-query `[..., D]` in `wide`: its `kernel` `[..., D, 1]` by its gain `scale` `[...,
+    D]`, or alone where it holds none (`gained=False`)."""
+    query = kernel[..., 0].astype(wide)
+    return query if scale is None else scale.astype(wide) * query
+
+
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
                    normalize_values: bool, scaled: bool = False) -> jax.Array:
     """`DepthAttention`'s mixture of `values` `[B, S, n, D]` by its query's `scale` `[D]` and `kernel`
     `[D, 1]`, in `values`' dtype (`depth_read`'s of one query)."""
-    query = scale.astype(at_least_fp32(values.dtype)) * kernel[:, 0].astype(at_least_fp32(values.dtype))
+    query = depth_query(kernel, scale, at_least_fp32(values.dtype))
     return depth_read(values, query[:, None], norm_eps=norm_eps, normalize_values=normalize_values,
                       scaled=scaled)[:, :, 0]
 
@@ -868,7 +875,7 @@ def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias
     at least fp32, and the weighted sources (their keys where `normalize_values`) summed, in `values`'
     dtype. A zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
-    query = scale.astype(wide) * kernel[:, 0].astype(wide)
+    query = depth_query(kernel, scale, wide)
     keys = residual_rmsnorm(values, norm_eps)
     scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
     if scaled:
@@ -1234,7 +1241,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     batch_rows = _batch_rows(at, leaf)
     gpu_packed = mixed_sources.launches(values)
     use_shifted = not xla_epilogue and (
-        (batch_rows is not None and tables.bias is not None and (batch_rows > 1 or not gpu_packed))
+        (batch_rows is not None and tables.bias is not None and not gpu_packed)
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
     return adapted_read.adapted_shift_bound(

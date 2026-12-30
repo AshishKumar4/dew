@@ -1371,6 +1371,25 @@ def test_a_refined_evaluations_count_holds_its_routers_changes_by_pass():
     assert three > 0 and 3 * five == 5 * three, (three, five)
 
 
+def test_a_refined_evaluations_count_holds_its_first_passs_keys_as_a_later_pass_does():
+    """A refined evaluation's count (`refined_flops`) of a loop whose later passes read their first pass's
+    keys beside their window's (`Loop.pass_kv_window`) holds the attention past the call's count a later
+    pass of its walk does: with the window less without it, one of the walk's two later passes' share
+    (`later_pass_flops`)."""
+    from dew.nn.backbones.decoder_counts import later_pass_flops
+
+    lengths = np.array([12, 12])
+
+    def looped(window: int | None) -> CausalTransformer:
+        loop = Loop(3, step_norm=False, pass_kv_window=window, rule=ResidualReads(1, TimeReads(3)))
+        return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                    "loop": loop})
+
+    windowed = looped(2)
+    beyond = windowed.refined_flops(lengths) - looped(None).refined_flops(lengths)
+    assert beyond > 0 and 2 * beyond == later_pass_flops(windowed, lengths), beyond
+
+
 def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did():
     """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`), its changes moved off zero:
     its refined query from the walk's first estimate at its later pass's time is that pass's estimate, its
@@ -1644,12 +1663,15 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
 
 
 def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
-    """A recomputed loop's bf16 training step reading its residuals three layers at a time, compiled for a
-    GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
+    """A recomputed loop's training step reading its residuals three layers at a time, compiled for a GPU, its
+    blocks under a save list whose spans' reverses recompute each sub-block outside it
     (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
     checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
     more launches, fusions and either library's products, than under the list alone (row 17115's review: the
-    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more)."""
+    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more).
+    In fp32, whose steps launch the same of Rime's kernels under both: two fewer, and seven more where the
+    forward runs as no rung does. In bf16 Rime prices what it fuses in each apart, and 0.2.23rc17 folds an
+    input norm with its casts under the list alone (row 21273)."""
     from jax.sharding import Mesh
     from test_loop import tiny
 
@@ -1662,8 +1684,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
 
     def launches(rung) -> int:
         loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
-        # Heads 64 wide, as Rime's attention takes them on the GPU.
-        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop, emb_features=256)
+        model = tiny(num_layers=6, dtype="float32", remat=rung, loop=loop, emb_features=256)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
         def loss(params):

@@ -165,22 +165,21 @@ _HOSTS_GPUS: set = set()
 GPUs' program (`compile_ahead`'s `portable` where its mesh holds others)."""
 
 
-def host_gpus(generation: str, topology: str | Path, count: int, share: float = DEW_SHARE) -> tuple:
+def host_gpus(generation: str, topology: str | Path, count: int, share: float = DEW_SHARE,
+              platform: str = "cuda") -> tuple:
     """`count` compile-only devices of the CUDA `generation`'s GPUs a host serialized its own topology of
-    (`jax.experimental.topologies.get_attached_topology("cuda").serialize()`, written to `topology`), none
-    attached: XLA compiles over them as over that host's GPUs, the SKU's memory, clocks and multiprocessors
-    its own, so a program compiled here keys the persistent cache as that host's compile of it does (its
-    backend's platform version and topology fingerprint are the host's) and the host's run reads it. A
-    canonical target (`compile_only_gpus`) keys another entry: the least memory of the generation's parts
-    it states (an A100's 40 GB, `GpuTarget.memory`) against an 80 GB host's. Each is admitted at `share`,
-    the pool's share in the host's run (`StatedGpu`)."""
-    # The CUDA plugin, which a serialized topology deserializes through, initialized as the generation's
-    # compile-only GPUs initialize it: with no client and no GPU.
-    compile_only_gpus(generation, 1)
+    (`jax.experimental.topologies.get_attached_topology(platform).serialize()`, written to `topology`), none
+    attached: `platform`'s plugin, XLA's or Rime's, compiles over them as over that host's GPUs, the SKU's
+    memory, clocks and multiprocessors its own, so a program compiled here keys the persistent cache as that
+    host's compile of it does, and the host's run reads it. A canonical target (`compile_only_gpus`) keys
+    another entry: the least memory of the generation's parts (an A100's 40 GB, `GpuTarget.memory`) against
+    an 80 GB host's. Each is admitted at `share`, the pool's share in the host's run (`StatedGpu`)."""
+    # The plugin a serialized topology deserializes through, initialized with no client and no GPU.
+    compile_only_gpus(generation, 1, platform=platform)
     serialized = Path(topology).read_bytes()
     devices = topologies.TopologyDescription.deserialize(serialized).devices
     _HOSTS_GPUS.update(devices)
-    memory = topology_memory(serialized)
+    memory = devices[0].memory_bytes if platform in RIME_PLATFORMS else topology_memory(serialized)
     if memory is not None:
         STATED_GPUS.update(dict.fromkeys(devices, StatedGpu(memory, share)))
     if len(devices) < count:
@@ -1564,10 +1563,10 @@ def target_devices(target: AheadTarget) -> tuple:
         if target.multiprocessors is not None or target.capacity_gib is not None:
             raise ValueError("a host's topology states its GPUs' memory and multiprocessors; set neither "
                              "capacity_gib nor multiprocessors with it")
-        return host_gpus(target.generation, target.topology, target.devices, target.share)
+        return host_gpus(target.generation, target.topology, target.devices, target.share, target.platform)
     if ":" not in target.generation:
         return compile_only_gpus(target.generation, target.devices, target.memory, target.multiprocessors,
-                                 target.share)
+                                 target.share, platform=target.platform)
     if target.multiprocessors is not None:
         raise ValueError(f"a TPU topology ({target.generation}) states its own cores; set no "
                          "multiprocessors")

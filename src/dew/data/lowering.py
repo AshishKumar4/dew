@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
-import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -61,7 +60,7 @@ from dew.data.analysis import (
     position_span,
     reach as order_reach,
 )
-from dew.data.cache import _Mapped
+from dew.data.cache import _closing, _Filled, _fills, _Mapped
 from dew.data.completion import (
     BATCHES,
     HOLDING,
@@ -173,7 +172,7 @@ from dew.data.pipeline import (
     members_held,
     namespaced,
 )
-from dew.data.plan import Manifest
+from dew.data.plan import PASSES, Manifest
 from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
@@ -778,77 +777,6 @@ def _as_iter(rows: Rows, loading: Loading) -> pygrain.IterDataset:
     return _Filled(iterated, fills) if fills else iterated
 
 
-def _fills(rows: Rows) -> tuple[_Mapped, ...]:
-    """The cache reads among `rows` and the datasets they read, each once: the fills an iterator
-    of them starts, finishes when it runs out and closes with it. A cache's own parents are the
-    records it reads, which hold none."""
-    found: dict[int, _Mapped] = {}
-    pending: list[pygrain.MapDataset | pygrain.IterDataset] = [rows]
-    seen: set[int] = set()
-    while pending:
-        dataset = pending.pop()
-        if id(dataset) in seen:
-            continue
-        seen.add(id(dataset))
-        if isinstance(dataset, _Mapped):
-            found[id(dataset)] = dataset
-            continue
-        pending.extend(dataset.parents)
-    return tuple(found.values())
-
-
-@contextlib.contextmanager
-def _closing[Read: (pygrain.MapDataset, pygrain.IterDataset, Rows)](rows: Read) -> Iterator[Read]:
-    """`rows` read by a probe of the order, its cache fills finished and closed when it is done."""
-    fills = _fills(rows)
-    try:
-        yield rows
-        for fill in fills:
-            fill.finish()
-    finally:
-        for fill in fills:
-            fill.close()
-
-
-class _Filled(pygrain.IterDataset):
-    """An iterator of indexed rows that owns the cache fills they read: it starts them, finishes
-    them when it runs out, so a fill that read every input publishes, and closes them with it."""
-
-    def __init__(self, parent: pygrain.IterDataset, fills: tuple[_Mapped, ...]):
-        super().__init__(parent)
-        self._rows, self._fills = parent, fills
-
-    def __iter__(self) -> pygrain.DatasetIterator:
-        for fill in self._fills:
-            fill.start()
-        return _FilledIterator(self._rows.__iter__(), self._fills)
-
-
-class _FilledIterator(pygrain.DatasetIterator):
-    def __init__(self, parent: pygrain.DatasetIterator, fills: tuple[_Mapped, ...]):
-        super().__init__(parent)
-        self._rows, self._fills = parent, fills
-
-    def __next__(self):
-        try:
-            return next(self._rows)
-        except StopIteration:
-            for fill in self._fills:
-                fill.finish()
-            raise
-
-    def get_state(self) -> Mapping[str, object]:
-        return self._rows.get_state()
-
-    def set_state(self, state: Mapping[str, object]) -> None:
-        self._rows.set_state(state)
-
-    def close(self) -> None:
-        self._rows.close()
-        for fill in self._fills:
-            fill.close()
-
-
 class _Inputs(IndexedRows[Record | tuple[Record, ...]]):
     """A cache read by input, as the source's rows are: by index, at `positions` (the inputs a store
     holds, those it misses skipped, as an uncached read skips them), each input's outputs, or the
@@ -1419,7 +1347,8 @@ class _Build:
         rows are indexed (Grain's concatenation) and read in turn on the reading thread where one is a
         stream (`dew.data.shards._Sequential`, whose position is the member it reads and that member's).
         The join is the read's root: a training read cut per share repeats it unless the pipeline does,
-        as it repeats a store's share (`shared`)."""
+        as it repeats a store's share (`shared`), past its whole shuffle only where the join is read by
+        index, which a member cut per share into the streams it counts (a mix's) is not."""
         members = list(self.members(pipeline, partition, positioned))
         indexed = [parent for _, parent, _ in members if isinstance(parent, pygrain.MapDataset)]
         if len(indexed) == len(members):
@@ -1427,7 +1356,7 @@ class _Build:
         else:
             streams = [_as_iter(parent, build.loading) for build, parent, _ in members]
             rows = _Sequential(pygrain.MapDataset.range(len(streams)), streams.__getitem__, self.loading)
-        if self.training and not self.global_order and not self.lowering.repeated:
+        if self.share_repeat == 0 or (self.share_repeat and not isinstance(rows, pygrain.MapDataset)):
             rows = _repeated(rows, None, _name(pipeline), self.loading)
         return rows
 
@@ -1685,14 +1614,34 @@ class _Build:
         self, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
     ) -> pygrain.MapDataset:
         """The share of an indexed root that a per-share training read takes,
-        repeated unless the pipeline repeats it. Both are views by index, so a
-        cache under them still keys each row by its place in the source."""
+        repeated unless the pipeline repeats it, here or past the whole shuffle it begins with
+        (`share_repeat`). Both are views by index, so a cache under them still keys each row by its place in
+        the source."""
         if self.global_order or not self.training:
             return rows
         rows = rows[partition.cut()]
-        if not self.lowering.repeated:
+        if self.share_repeat == 0:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
         return rows
+
+    @property
+    def share_repeat(self) -> int | None:
+        """Where a training read cut per share repeats an order that repeats nowhere (`shared`,
+        `concatenated`), as the index of the stage it comes before (`_Lowering.passes_at`): past the whole
+        shuffle its rows reach by index, else at its root (0), as a read restored to a position naming no
+        such repeat (`unnamed`, `dew.data.plan.SINCE`) goes on reading; None where it repeats none."""
+        if self.global_order or not self.training or self.lowering.repeated:
+            return None
+        return 0 if "passes" in self.unnamed else self.lowering.passes_at
+
+    def passing(self, rows: Rows, pipeline: Pipeline, at: int) -> Rows:
+        """`rows` past `pipeline`'s stage `at`, repeated where a share's repeat stands after it
+        (`share_repeat`): each pass then draws each of the share's rows once in an order of its own, which
+        its positions name (`PASSES`)."""
+        if self.share_repeat != at + 1:
+            return rows
+        self.noted["passes"] = PASSES
+        return _repeated(rows, None, _name(pipeline), self.loading)
 
     def streamed(
         self, shards: ShardManifest, pipeline: Pipeline, partition: DataPartition,
@@ -1996,7 +1945,7 @@ class _Build:
                 order = functools.partial(self.reordered, stage)
                 hold = self.holding(pipeline, at, hold, apart=True)
                 held_rows = released_in_place(rows, order, hold, units, blocks=evenly(stage.window))
-                return self.skipping(held_rows, pipeline, at)
+                return self.passing(self.skipping(held_rows, pipeline, at), pipeline, at)
             hold = self.holding(pipeline, at, hold, apart=False)
             numbered = Numbered(_as_iter(rows, self.loading), reach=hold.reach, units=units)
             ends = not order_reach(pipeline.stages[:at], self.lowering.parts_unending)[0]
@@ -2006,7 +1955,7 @@ class _Build:
                 return Completed(WindowShuffle(numbered, window=stage.window, seed=stage.seed), units)
             raise ValueError(f"the shuffle of every row in {_name(pipeline)} never ends: shuffle in a window")
         if isinstance(stage, (Shuffle, Slice, Limit)) and isinstance(rows, pygrain.MapDataset):
-            return self.skipping(self.reordered(stage, rows), pipeline, at)
+            return self.passing(self.skipping(self.reordered(stage, rows), pipeline, at), pipeline, at)
         if isinstance(stage, Shuffle) and stage.window is not None:
             rows = WindowShuffle(_as_iter(rows, self.loading), window=stage.window, seed=stage.seed)
         elif isinstance(stage, (Shuffle, Slice)):

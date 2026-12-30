@@ -19,7 +19,7 @@ from process_support import fresh
 from reference_error import assert_computes_the_oracle
 
 from dew import _keys, _stated
-from dew._rime import cost as algebra_cost, facts, op_work
+from dew._rime import facts, op_work
 from dew.nn.kernels import generation, targets, tuning
 
 _ZERO_JAX_LOAD = """
@@ -314,13 +314,11 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     replaced = total.replace(span=3.0)
     assert replaced.span == 3.0 and total.span == 0.0
 
-    # Schedule pricing via dew._rime.cost (delegating to Rust Fused/Walk) and direct facts calls.
+    # Schedule pricing through Rust's Fused schedule and direct facts calls.
     h100_walk = facts.walked(total, h100)
     b200_walk = facts.walked(total, b200)
     assert h100_walk > 0.0 and b200_walk > 0.0
-    assert algebra_cost.Walk(h100)(total) == h100_walk
     assert facts.Fused(h100)(total) > 0.0
-    assert max(algebra_cost.Walk(v5e).pieces(w2)) == facts.walked(w2, v5e)
 
     # Modifying GpuTarget via its native replace method preserves unaffected provenance and updates facts.
     slower_h100 = h100.replace(multiprocessors=1)
@@ -438,31 +436,42 @@ def test_triton_pricing_reads_the_executed_grid_and_live_tiles():
     assert grid.work.operations == 3 * wide.work.operations > 0
 
 
-def test_triton_charges_only_the_slices_each_mamba_chunk_reads():
-    """The chunks partition all three input streams. Only the head rates are read by every chunk."""
+def test_triton_charges_only_the_slices_each_chunk_reads():
+    """A launch whose programs each read their chunk's rows (a slice of a whole-array block) and every head's
+    rate: the chunks partition the rows, and only the rates are read by every chunk, their reads past the
+    first served by L2; the device moves each buffer once."""
+    from jax.experimental import pallas as pl
+
     from dew._rime import triton
     from dew.nn import programs
-    from dew.nn.kernels import mamba_ssd
+    from dew.nn.kernels.chunked_launch import Tiles, triton_call
 
     heads, chunk = 32, 64
-    config = mamba_ssd.Tiles(16, 0, 0, 4, 3)
 
-    def backward(*arrays):
-        return mamba_ssd.ChunkCumsumBwd()._fwd(*arrays, chunk=chunk, config=config,
-                                                 interpret=False, exact_sums=False)[0]
+    def summed(rows_ref, rates_ref, out_ref):
+        start = pl.program_id(0) * chunk
+        out_ref[...] = jnp.sum(rows_ref[pl.ds(start, chunk), :] * rates_ref[...], axis=0)
+
+    def chunk_sums(rows, rates):
+        length = rows.shape[0]
+        return triton_call(Tiles(0, 0, 4, 3), interpret=False, kernel=summed, name="chunk_sums",
+                           grid=(length // chunk,),
+                           in_specs=[pl.BlockSpec((length, heads), lambda c: (0, 0)),
+                                     pl.BlockSpec((heads,), lambda c: (0,))],
+                           out_specs=pl.BlockSpec((None, heads), lambda c: (c, 0)),
+                           out_shape=jax.ShapeDtypeStruct((length // chunk, heads), jnp.float32))(rows, rates)
 
     with generation.assumed("sm90"):
         for length in (512, 4096):
-            first = jax.ShapeDtypeStruct((1, heads, length), jnp.float32)
-            rows = jax.ShapeDtypeStruct((1, length, heads), jnp.float32)
+            rows = jax.ShapeDtypeStruct((length, heads), jnp.float32)
             rates = jax.ShapeDtypeStruct((heads,), jnp.float32)
-            traced = jax.make_jaxpr(backward)(first, first, rows, rates)
+            traced = jax.make_jaxpr(chunk_sums)(rows, rates)
             kernel, = (eq for eq in programs.equations(traced.jaxpr)
                        if eq.primitive in programs.NATIVE_KERNELS)
             launch = triton.launch(kernel, generation.gpu_target())
             assert launch is not None
             assert launch.work.l2_bytes == (length // chunk - 1) * heads * 4
-            assert launch.work.device_bytes == (4 * length + 1 + length // chunk) * heads * 4
+            assert launch.work.device_bytes == (length + 1 + length // chunk) * heads * 4
 
 
 def test_a_target_pickled_by_fields_loads_as_the_handle_backed_one() -> None:
@@ -559,16 +568,15 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
 
     monkeypatch.delenv("DEW_CODE_ID", raising=False)
     targets_mods = _code.closure("dew.nn.kernels.targets")[0]
-    # The algebra's and its Rime bridge's modules a scan's derivation runs, apart from the kernels it reaches.
-    scan_mods = [m for m in _code.closure("dew.algebra.linear_scan")[0]
-                 if m.startswith(("dew.algebra.", "dew._rime."))]
+    # The Rime bridge's modules a traced region's pricing runs, apart from the kernels it reaches.
+    pricing_mods = [m for m in _code.closure("dew._rime.pricing")[0] if m.startswith("dew._rime.")]
     pure_mods = _code.closure("dew._records")[0]
     parts = _code._rime_parts()
 
     def moved(name: str) -> list[bool]:
         def digests() -> list[str]:
             _code.whole_digest.cache_clear()
-            return [*map(_code._digest, (targets_mods, scan_mods, pure_mods)), _code.whole_digest()]
+            return [*map(_code._digest, (targets_mods, pricing_mods, pure_mods)), _code.whole_digest()]
 
         before = digests()
         with monkeypatch.context() as released:
@@ -579,7 +587,7 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
 
     assert _code.code_digest("dew.nn.kernels.targets") == _code._digest(targets_mods)
     assert moved("TargetHandle") == [True, True, False, True]
-    assert moved("native_algebra_derive_scan_chunk") == [False, True, False, True]
+    assert moved("native_algebra_price_traced_region") == [False, True, False, True]
     assert moved("inspect_cubin_bytes") == [False, False, False, True]
 
 
@@ -896,14 +904,3 @@ def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
                        for share in (0.25, 0.5)]
             assert priced(target) < waiting[0] < waiting[1], (name, waiting)
             assert priced(target) < priced(target, exponentials=int(0.5 * computed * at.special)), name
-
-
-def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():
-    """An algebra walk's pieces on a TPU core (`dew._rime.cost.Walk.pieces`), whose longest the exact
-    extraction and its oracle minimize, are its tile's units as `facts.walked` prices them: its vector and
-    transcendental work one piece, which a softmax tile takes both of, so both extractions read the greedy
-    one's price."""
-    work = facts.Work(operations=1 << 24, exponentials=1 << 22)
-    for name in ("v5e", "v6e", "sm90"):
-        target = targets.TARGETS[name]
-        assert max(algebra_cost.Walk(target).pieces(work)) == facts.walked(work, target), name

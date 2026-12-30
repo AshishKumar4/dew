@@ -174,6 +174,7 @@ from dew.parity import (
     _staged,
     _term_leaves,
     _verdict,
+    conditioned,
     judged_weighed,
     log_errors,
     modelled_heavy_masks,
@@ -1350,7 +1351,7 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
 def _measure(measure, draw, label, seeds, terms, conditioning, scale):
     """A map task records its assigned range. A judge or local run needs the weighed draws
     only if the ordinary check exhausted its budget without a verdict."""
-    deferred = None if conditioning is None else f"{label}, conditioned"
+    deferred = None if conditioning is None else conditioned(label)
     try:
         measure(label, seeds=seeds, terms=terms, weighing=None, defers_to=deferred)
     except Inconclusive as found:
@@ -1371,7 +1372,7 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
     try:
         weighed = functools.partial(measure, deferred, seeds=conditioning, terms=False, weighing=weighing,
                                     offset=staged_units(seeds))
-        judged_weighed(undecided, label, deferred, weighed)
+        judged_weighed(undecided, label, weighed)
     finally:
         released_scales()
 
@@ -1792,7 +1793,7 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
     for run in range(first, first + runs):
         base = run * 2 * span
 
-        def judged(weighing, count, base=base):
+        def judged(weighing, count, named, base=base):
             def drawn(start, stop):
                 return _drawn(dew_fn or reference_fn, reference_fn, draw, range(base + start, base + stop),
                               truth_fn, orders=orders,
@@ -1800,16 +1801,17 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
                                                                         base + span + stop),
                               library_fn=library_fn, library_leaves=library_leaves, conditioning=weighing,
                               repeats=start == 0)[0]
-            return _staged(drawn, count, label, two_stage=two_stage)
+            return _staged(drawn, count, named, two_stage=two_stage)
 
-        over, unresolved, stage = judged(None, seeds)
+        over, unresolved, stage = judged(None, seeds, label)
         verdict = _verdict(over, unresolved)
         if conditioning is not None and verdict == "inconclusive":
             weighing = _conditioning(reference_fn, truth_fn, draw, _classing(conditioning, base))
             undecided = unresolved
-            over, unresolved, stage = judged(weighing, conditioning)
+            # Judged under the weighed check's own label, as a site's is (`_measure`): its findings' prefix.
+            over, unresolved, stage = judged(weighing, conditioning, conditioned(label))
             # The weighed check decides the leaves the unweighted one left undecided, as a site's does.
-            unresolved = still_undecided(undecided, label, unresolved, f"{label}, conditioned")
+            unresolved = still_undecided(undecided, label, unresolved)
             verdict = f"{_verdict(over, unresolved)}, conditioned"
         verdicts.append((verdict, stage, [str(finding) for finding in over + unresolved]))
     return verdicts

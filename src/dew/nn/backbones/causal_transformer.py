@@ -1397,10 +1397,10 @@ class CausalTransformer(LinearProducts):
         return decoder_drafts.reach(self, tokens, dtype)
 
     @nn.nowrap
-    def served_tables(self) -> Callable[[Mapping], dict] | None:
-        """What a server derives once a snapshot of its weights for its drafts (`DerivesServedTables`,
-        `decoder_drafts.served_tables`)."""
-        return decoder_drafts.served_tables(self)
+    def served_tables(self, *, drafts: bool = True) -> Callable[[Mapping], dict] | None:
+        """What a server derives once a snapshot of its weights, for its `drafts` among them where it draws by
+        them (`DerivesServedTables`, `decoder_drafts.served_tables`)."""
+        return decoder_drafts.served_tables(self, drafts=drafts)
 
     def draft_context(self, prediction_inputs: Mapping) -> jax.Array:
         """The block drafter's context `[B, S, targets * D]` from `prediction_inputs`
@@ -1543,6 +1543,12 @@ class CausalTransformer(LinearProducts):
           query's key intervals, whose union it reads, R of them, static, its
           key positions windowed within each run alone (the template's spans,
           `dew.nn.attention.scaled_dot_product_attention`'s `key_runs`).
+          A loop whose later passes read their own keys of a window over a
+          cache (`Loop.pass_kv_window`) holds them in a ring of each row's last
+          places, which a mask, runs or key validity over the cache's slots may
+          hide from a query beyond them: its cached call stating any of them is
+          refused by name, a tree within the call stated as its forks
+          (`dew.layout.Forks`) read exactly.
         - `routed_experts` `[B, S, layers, top_k]` (or one such a routed site, keyed by
           it, `LayerInputs.experts`, where a layer routes at several) replays a rollout engine's
           routing (vLLM's `routed_experts`, SGLang's

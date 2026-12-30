@@ -68,7 +68,7 @@ from dew.nn.inputs import (
     intersected_runs,
 )
 from dew.nn.inspection import QK
-from dew.nn.joined import members_apart, side_by_side, squared_dense
+from dew.nn.joined import members_apart, projected_output, side_by_side
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.hooks import Hook, Side
@@ -282,7 +282,9 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
         pairwise = jnp.asarray(pairwise)
         if pairwise.shape != (batch, queries, keys) or pairwise.dtype != jnp.bool_:
             raise ValueError("attention_pairwise_mask must be boolean [B, queries, keys]")
-        mask = pairwise[:, None] if valid is None else (pairwise & valid[:, None, :])[:, None]
+        # The caller's visibility, its key validity beside it: a later pass counts its window over what the
+        # query's ancestry reaches before the validity hides a key (`pass_keys.windowed`), as over runs.
+        mask = pairwise[:, None]
         if forked is not None:
             mask = mask & visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=runs)
         if sliding_window is not None and (key_positions is not None or (forked is not None and not cached)):
@@ -292,7 +294,7 @@ def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int
             mask = mask & windowed(query_positions[:, :, None], places[:, None, :], sliding_window,
                                    causal=False)[:, None]
         return CallVisibility(mask, None, None, key_places if key_positions is None else key_positions,
-                              query_places)
+                              query_places, valid)
     window = sliding_window if key_positions is not None or (forked is not None and not cached) else None
     key_places = key_places if key_positions is None else key_positions
     return CallVisibility(None, runs, window, key_places, query_places, valid)
@@ -2017,7 +2019,8 @@ class CausalSelfAttention(nn.Module):
         kernel = None if paged is None else store.paged_of(generation.published(paged))
         if kernel is not None:
             out = store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks,
-                               at, carried)[:, None]
+                               at, carried,
+                               window=None if starts is None else self.ctx.sliding_window)[:, None]
             out = out if gate is None else gated(out, gate, self.ctx.output_gate_activation)
             return checkpoint_name(out, Residual.CONTEXT)
         key, value = dense_kv() if callable(dense_kv) else dense_kv
@@ -2220,7 +2223,8 @@ class CausalSelfAttention(nn.Module):
         named = chosen_attention()
         # A kernel the run names besides Rime's runs the call's own route, which validates it.
         if named not in ('auto', 'rime') or not store.attends_rows(
-                query, self.ctx.attn_logit_softcap, sinks, groups=groups, band_width=band_width):
+                query, self.ctx.attn_logit_softcap, sinks, groups=groups, band_width=band_width,
+                window=self.ctx.sliding_window):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
@@ -2243,7 +2247,8 @@ class CausalSelfAttention(nn.Module):
         ends = jnp.maximum(slots + 1, 0)
         firsts = jnp.zeros_like(ends) if window is None else jnp.maximum(ends - window, 0)
         spans = KeySpans(firsts, ends, None, None, keys=store.keys_read)
-        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks, bias=bias)
+        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks, bias=bias,
+                                 window=window)
 
     def _decode_call(self, reads, starts, sinks) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
@@ -2282,7 +2287,8 @@ class CausalSelfAttention(nn.Module):
                                  arithmetic=reference_only(query, self.ctx.dtype, self.ctx.precision,
                                                            self.ctx.force_fp32_for_softmax),
                                  named=chosen_attention(), windowed=windowed, sinks=sinks,
-                                 kept=None if at is None else at.shape[-1], carried=carried)
+                                 kept=None if at is None else at.shape[-1], carried=carried,
+                                 window=self.ctx.sliding_window if windowed else None)
 
     def _carries(self, store, query, carried, sinks, starts) -> bool:
         """Whether a step reads its store from a `carried` state (a loop's later pass's own keys,
@@ -2372,9 +2378,7 @@ class CausalSelfAttention(nn.Module):
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)
-        if squares and (out := squared_dense(self.o_proj, joined, Residual.O_PROJ, squares)) is not None:
-            return out
-        return checkpoint_name(self.o_proj(joined), Residual.O_PROJ)
+        return projected_output(self.o_proj, joined, Residual.O_PROJ, squares)
 
 
 @dataclasses.dataclass(frozen=True)

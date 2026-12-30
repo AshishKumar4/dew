@@ -24,7 +24,7 @@ from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import stacks_depths
 from dew.nn.host_memory import on_host
-from dew.nn.kernels import generation, options, tuning
+from dew.nn.kernels import chunked_launch, fla_gdn, generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
 from dew.sampling import Sampling
 from dew.telemetry import hlo
@@ -220,7 +220,9 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
     server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
                               cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
                                             prefix_cache=False))
-    step = step_compiled(server, "sm103", admitting=admitting)
+    # Rime's launch is the contract: a B300's prefill default is cuDNN's (`MEASURED_REFERENCES`).
+    with generation.chosen(attention="rime"):
+        step = step_compiled(server, "sm103", admitting=admitting)
     assert _table_reads(step, 1024 // 64, codes="f8e4m3fn")
 
 
@@ -543,19 +545,35 @@ def stored_pick(launch, pick):
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
 
 
+@dataclasses.dataclass(frozen=True)
+class _TwoTiled(fla_gdn.KktSolve):
+    """fla's kkt solve (`fla_gdn.KktSolve`) offering a tuning run its heuristic and the next config its relief
+    steps to (`Relieved.relief`): a launch a stored pick may move off its own config, which no port's launch
+    offers (each offers its heuristic alone)."""
+
+    def variants(self, ba):
+        return self.relief(ba, ba.heuristics_config)[:2]
+
+
+def _two_tiled(k, g, beta):
+    """`_TwoTiled`'s launch over a row's own chunks, `k` `[B, T, H, K]`, `g` and `beta` `[B, T, HV]`."""
+    return chunked_launch.spanned(_TwoTiled(), k, g, None, beta, chunk=64, spans=None, sub=16,
+                                  interpret=not generation.cuda_at_least(8, 0))
+
+
 def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
     """A server's program (`serving_kernel.Dispatched`), compiled for an A100, launches the config stored for
     one of its launches where its server tunes, alone or as one of a pool, as a program with that config
     pinned does, and its launches' own where it does not, before and after (row 18968: a tuned lowering was
     dropped for the untuned program's executable; row 19117: a pool's steps read none)."""
-    from test_tuning import _shapes, loss
-
     mesh, _, placed = on_gpus("sm80")
-    program = options.program(jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6)))
+    program = options.program(_two_tiled)
+    shapes = (jax.ShapeDtypeStruct((1, 64, 1, 64), jnp.bfloat16),
+              jax.ShapeDtypeStruct((1, 64, 2), jnp.float32), jax.ShapeDtypeStruct((1, 64, 2), jnp.bfloat16))
 
     def compiled(**tuned) -> set[tuple[str, str | None]]:
         dispatched = serving_kernel.Dispatched(program, varying=(), **tuned)
-        return carried(dispatched.prepared(*placed(_shapes(64))))
+        return carried(dispatched.prepared(*placed(shapes)))
 
     with compiling_for("sm80", mesh):
         with tuning.seen() as found:
@@ -575,13 +593,13 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     peer names, with the roles that spilled; a spill either process's program launches nowhere is refused on
     both; and a process compiling alone keeps its own list."""
     from kernel_compile import lowered_for
-    from test_tuning import _shapes, picked, step, traced
+    from test_tuning import _shapes, relief, step, traced
 
-    from dew.nn.kernels import mamba_ssd, refusals, report
+    from dew.nn.kernels import refusals, report
 
-    # A chunk state's launch at another config of its space than its own, beside its own.
-    state = next(launch for launch in traced(64) if isinstance(launch.op, mamba_ssd.ChunkState))
-    other = picked(state)
+    # The memory walk's launch at another config than its own (its relief's next), beside its own.
+    state = next(launch for launch in traced(64) if isinstance(launch.op, fla_gdn.ChunkFwdH))
+    other = relief(state)[1]
 
     opaque = contextvars.ContextVar("serving_client")
     client = jax.make_user_context()
@@ -589,7 +607,7 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     def lowered_spill(*, split=False):
         def twice(*given):
             own = step()(*given)
-            with tuning.pinned({mamba_ssd.ChunkState: other}):
+            with tuning.pinned({fla_gdn.ChunkFwdH: other}):
                 first = step()(*given)
                 with _records.scoped(opaque, object()) if split else contextlib.nullcontext():
                     return own, first, step()(-given[0], *given[1:])

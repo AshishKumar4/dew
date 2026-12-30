@@ -111,7 +111,7 @@ def decision_runs(batch: int, seq: int, options: int):
 
 def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sinks=None, dtype=None,
                  block_groups=None, runs=None):
-    from dew.nn.attention import attention_implementation, scaled_dot_product_attention, widen_value_heads
+    from dew.nn.attention import attention_implementation, one_head_width, scaled_dot_product_attention
     from dew.nn.local_attention import local_attention
     window, softcap = config.sliding_window, config.softcap
     local = None if window is None else window_sides(causal, window)
@@ -126,7 +126,7 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
                 raise NotImplementedError("jax_cudnn takes only a left window")
 
         def upstream(q, k, v):
-            padded = widen_value_heads(q, v) if v.shape[-1] < q.shape[-1] else v
+            padded = one_head_width(q, k, v)[2] if v.shape[-1] < q.shape[-1] else v
             if implementation == "jax_cudnn":
                 y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
                                                  implementation="cudnn")

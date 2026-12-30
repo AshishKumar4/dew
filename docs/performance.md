@@ -952,7 +952,7 @@ A call with a window or attention sinks did not reach FlashAttention: sinks ran 
 attention, dense for a full layer, and a window ran cuDNN's where it took the call or XLA's band
 of blocks. dew_flash_attn 0.3.0 passes FlashAttention's window to both kernels, builds
 FlashAttention-3 with sliding windows and 192-wide heads (a narrower value is padded to the
-query's width, `widen_value_heads`: the FA3 port sets the value's strides from the query's
+query's width, `one_head_width`: the FA3 port sets the value's strides from the query's
 width, so its 192-by-128 kernels ran out of bounds and returned NaN on an H100), and composes
 sinks over the kernel's log-sum-exp. A sink adds `e^s` to each row's denominator, so the output
 is the kernel's times the share the keys keep, `sigmoid(lse - s)`; the kernel's own backward
@@ -2147,7 +2147,7 @@ thread, so a bf16 cache moved two bytes a store. At 128 rows each decode
 layer's key and value writes took 3.7 us apiece, and an admission's prefill
 windows took 28 us a cache. On a GPU, `write_cache` and admission's
 placement now move a one- or two-byte cache's bits as uint32 words
-(`dew.nn.kv_cache.as_words`). A word-wide or boolean leaf and an axis that
+(`dew.nn.kv_formats.as_words`). A word-wide or boolean leaf and an axis that
 does not fill whole words are written as they are, and so is every cache on
 a TPU, which tiles two-byte arrays on another axis. Over 16 caches in
 isolation the decode write went from 0.113 to 0.099 ms and admission's from
@@ -3193,6 +3193,8 @@ i9-12900K (AVX2), jaxlib 0.11.2, the one-short case at seed 0 compiled with `--x
 and with no cap differed bitwise in 2090 of the kernel's 4096 outputs and 2111 of the scan's.
 
 ### The Mamba-2 SSD scan on GPU: mamba_ssm's kernels
+
+This port is deleted: Rime's linear rule runs the rated scan on GPU in 16-bit and fp32 (`recurrence_chunk.SCAN`). The measurements below are the port's as it ran.
 
 `dew.nn.kernels.mamba_ssd` ports mamba_ssm 2.3.2.post1's Triton SSD (`mamba_chunk_scan_combined`) kernel for kernel to Pallas: five forward and nine backward launches, each a tuner `KernelOp`. `chunk_ssd` runs it wherever the GPU's target row names `'ssd': 'pallas'` (sm80 and sm90, measured below), and the XLA scan stays the oracle and the CPU and unmeasured-GPU path. Mamba-2 hands the scan its compute dtype, as mamba_ssm's conv hands its scan, so a bf16 model's `x`, `B` and `C` reach it in bf16. `chunk_ssd` forward, and forward plus backward of a sum of its output, bf16 `x`, `B`, `C` and fp32 step, median of 20 after a warmup, 2026-10-13, jax 0.11.2.post3. XLA is main `433d338ce`, whose scan casts every operand to fp32. mamba_ssm ran on torch 2.14 and Triton 3.8 on the same GPU in the same session. The port ran at its heuristic configs:
 

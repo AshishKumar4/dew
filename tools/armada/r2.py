@@ -16,6 +16,7 @@ own, such as a pooled one, which carries the same protocol.
 The standard library alone: the result-cache client also runs before a test environment is installed."""
 
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -527,25 +528,54 @@ VERSIONS = ".v"
 """The suffix of an object's directory of versions."""
 WIDTH = 12
 """The digits a version's name holds, so a directory's names sort as their versions do."""
+DIGEST = ".sha256-"
+"""What stands between a version's name and its file's digest in the name of the empty file that some earlier
+clients left beside it (`_unpacked`)."""
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
 PACKED = b"\x89dew-zlib\n"
-"""What a body kept compressed begins with (zlib's after it), which no other body does."""
+"""What a version's file begins with (`_packed`), which no body an earlier client kept as it was does."""
 PACKS_FROM = 1 << 12
-"""The least JSON body kept compressed: a filesystem's block, under which none takes less of the disk."""
+"""The least JSON body compressed: a filesystem's block, under which none takes less of the disk."""
 
 
 def _packed(body: bytes) -> bytes:
-    """`body` as the store keeps it: a JSON one of `PACKS_FROM` bytes or more compressed, a row's record
-    4.0 to 4.5 times smaller for 10 to 12 ms (100 real ones, 2026-12-25), as a reader waits on their bytes: a
-    plan's were 3.0 GB of a disk that gives 210 MB a second. Any other, a compiled program among them, as it
-    is."""
-    return PACKED + zlib.compress(body, 1) if len(body) >= PACKS_FROM and body[:1] in b"{[" else body
+    """`body` as a version's file holds it, all in the one file that a writer links: `PACKED`, the body as zlib
+    has it, and its SHA-256. A JSON one of `PACKS_FROM` bytes or more is compressed, a row's record 4.0 to 4.5
+    times smaller for 10 to 12 ms (100 real ones, 2026-12-25), as a reader waits on their bytes: a plan's
+    were 3.0 GB of a disk that gives 210 MB a second. Any other, a compiled program among them, is stored. A client
+    from before the digest reads it alike: what follows zlib's end is none of the body."""
+    level = 1 if len(body) >= PACKS_FROM and body[:1] in b"{[" else 0
+    return b"".join((PACKED, zlib.compress(body, level), hashlib.sha256(body).digest()))
 
 
-def _unpacked(data: bytes) -> bytes:
-    return zlib.decompress(data[len(PACKED):]) if data.startswith(PACKED) else data
+def _unpacked(path: Path, data: bytes) -> bytes:
+    """The body that a version's file `path`, read as `data`, holds; `Unavailable` where its bytes have not all
+    come: a mount can name a version before that, its size right and zeros for the rest, as a Modal Volume does
+    while hundreds of containers write (12 of 7,991 reads, 2026-12-30). A file that ends in its body's digest
+    (`_packed`) is proved by that alone. Any other is an earlier client's, its body compressed or as it was,
+    and has one of the digests named beside it (`DIGEST`). Where none is, its writer kept none: zlib's
+    checksum proves a compressed body, and one kept as it was is whole if it begins as no file with bytes to
+    come does."""
+    unread, body, packed = f"{path}: the bytes read are not those written", data, data.startswith(PACKED)
+    if packed:
+        stream = zlib.decompressobj()
+        try:
+            body = stream.decompress(data[len(PACKED):])
+        except zlib.error as error:
+            raise Unavailable(unread) from error
+        if stream.unused_data == hashlib.sha256(body).digest():
+            return body
+        if not stream.eof or stream.unused_data:
+            raise Unavailable(unread)
+    beside = f"{path.name}{DIGEST}"
+    named = {name.removeprefix(beside) for name in os.listdir(path.parent) if name.startswith(beside)}
+    whole = (hashlib.sha256(data).hexdigest() in named if named
+             else packed or not PACKED.startswith(data[:len(PACKED)].rstrip(b"\0")))
+    if not whole:
+        raise Unavailable(unread)
+    return body
 
 
 def _path_of_key(key: str) -> Path:
@@ -618,7 +648,7 @@ class FileStore:
             version,path,size=self.current(key)
             if not size:
                 return version, None
-            if size > limit:
+            if size > limit + (limit >> 10) + 64:  # What `_packed` adds to a body at most.
                 raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
             try:
                 data = path.read_bytes()
@@ -626,14 +656,15 @@ class FileStore:
                 continue
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
-            if len(body := _unpacked(data)) > limit:
+            if len(body := _unpacked(path, data)) > limit:
                 raise ValueError(f"GET {key}: {len(body)} bytes unpacked, past the {limit} read")
             return version, body
         raise Unavailable(f'{key}: its generations retired during every read')
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
-        another took it). Published generations remain immutable until the idle trim."""
+        another took it). Published generations remain immutable until the idle trim. One that another took is
+        that writer's whole, its body and digest in the file it linked: this one leaves nothing beside it."""
         directory = self.versions(key)
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -652,7 +683,7 @@ class FileStore:
                 temporary.unlink()
             return True
 
-        if not _link(directory / f"{version:0{WIDTH}d}", _packed(body)):
+        if not _link(directory / f"{version:0{WIDTH}d}", _packed(body) if body else b""):
             return False
         if version > 1:
             # Written AFTER publication: this timestamp never predates supersession.

@@ -2223,7 +2223,9 @@ def test_a_skipped_window_step_copies_nothing_on_eight_b300s():
     def loss(tree, ids, count):
         return jnp.sum(model.apply(tree, ids, train=True, loop_passes=count), dtype=jnp.float32)
 
-    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+    # Rime's attention named, as a host whose cuDNN plans with no device alone lowers a B300's default.
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout),
+          generation.chosen(attention="rime")):
         placed = jax.tree.map(lambda leaf, held: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=held),
                               shapes, layout.shardings(mesh, tree))
         compiled = jax.jit(jax.value_and_grad(loss)).lower(placed, ids, count).compile()

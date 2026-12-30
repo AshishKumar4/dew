@@ -7,6 +7,7 @@ takes no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s
 them."""
 
 import functools
+import json
 import math
 from collections.abc import Callable
 from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
@@ -16,6 +17,7 @@ import jax.numpy as jnp
 from flax.typing import Dtype
 from jax.core import ShapedArray, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
+from jax.experimental.xla_metadata import set_xla_metadata
 from jax.sharding import PartitionSpec as P
 
 from dew.mesh import batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
@@ -23,6 +25,7 @@ from dew.mesh import batch_axes, logical_spec, mesh_axes, spec_axes, spec_partit
 from .derivatives import Realization, Statement, bind, deferred_gradient_barrier, with_gradients_formed
 from .expert_routes import ExpertOrder, _inverted, expert_order
 from .kernels import formats, generation, projections
+from .kernels.outputs import OUTPUT_DIMS
 from .programs import holes
 from .sharding import placed_back, rows_over, varying_like
 
@@ -119,6 +122,13 @@ def wire_decoded(recipe: str, payload: jax.Array, depth: int, dtype: Dtype) -> j
     return blocks.reshape(codes.shape).astype(dtype)
 
 
+LANDED = {OUTPUT_DIMS: json.dumps([[[[0, 0]], [[0, 1]]]])}
+"""What an exchange states of the rows it lands (`outputs.OUTPUT_DIMS`), on its own result, whose call's
+operand 0 is the rows it sends: its buffer's rows are those rows (their leading axis, a row its width),
+however its peers' runs fill them, so a step's forecast reads an expert's projections of them as the batch's
+rows (`dew.training.keeping`), which the collective under it, stating nothing, lost."""
+
+
 def _exchanged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
                axes: tuple[str, ...], wired: Wired | None = None) -> jax.Array:
     """`output` with `operand`'s `sent` runs exchanged into it over the exchange's `axes` (`moe`'s), each
@@ -128,10 +138,13 @@ def _exchanged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs
     sends the cotangent's received runs back as they came over the held runs alone, with no exchange of their
     offsets and no mask of the rows written, and passes the cotangent to `output` whole. With `wired`, a call
     taking no derivative of it moves the operand's rows as their recipe's quantization (`Wired`, its bytes a
-    row about half a bf16 row's), landing decoded; one differentiating it, as they are (`_wired_exchange`)."""
+    row about half a bf16 row's), landing decoded; one differentiating it, as they are (`_wired_exchange`).
+    Its rows landed are the operand's, as the exchange states of its result (`LANDED`)."""
     if wired is None:
-        return _exchange(axes)(operand, output, *sent, *received)
-    return _wired_exchange(wired.recipe, axes)(operand, wired.payload, output, *sent, *received)
+        landed = _exchange(axes)(operand, output, *sent, *received)
+    else:
+        landed = _wired_exchange(wired.recipe, axes)(operand, wired.payload, output, *sent, *received)
+    return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **LANDED), landed)
 
 
 @functools.cache

@@ -93,7 +93,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec
-from .pass_published import PassPublished, run_layers
+from .pass_published import PassPublished, rows_held, run_layers
 from .spanned import in_recomputed_pass, spanned_run
 from .stack_view import StackView, _off_stage_axis, _on_stage_axis, _whole
 
@@ -1378,8 +1378,7 @@ def _run_passes(store, specs: Sequence[LayerSpec], first: int, count: int) -> Ru
                 positions[name] = (*positions.get(name, ()), position)
     repeats = count // period
     read = frozenset(name for name, held in positions.items()
-                     if isinstance(rows := store.get(name), PassPublished)
-                     and rows.holds(run_layers(first, repeats, period, held)))
+                     if rows_held(store.get(name), run_layers(first, repeats, period, held)))
     return RunPasses(positions, first, repeats, period, read)
 
 
@@ -1388,7 +1387,7 @@ def layer_store(store: Mapping, spec: LayerSpec, index: int) -> dict:
     its own row where the store holds one, none where its first pass is yet to publish it."""
     return {**{name: value for name, value in store.items() if name not in spec.pass_names},
             **{name: rows.row(index) for name in spec.pass_names
-               if isinstance(rows := store.get(name), PassPublished) and rows.holds((index,))}}
+               if rows_held(rows := store.get(name), (index,))}}
 
 
 def _run_inputs_and_rows(run, first_spec: LayerSpec, first: int, count: int, *, periodic: bool,

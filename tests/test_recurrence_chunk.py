@@ -48,20 +48,19 @@ norm magnifies every rounding before it, and the reference compared with itself 
 resolve (Mamba2's SSD with its norm over packed documents, at 512 seeds)."""
 
 HOOKS = [recurrence.Hooks(decay=decay, delta=delta, write_gate=not delta, skip=skip,
-                          scale=KEY_WIDTH ** -0.5 if delta else None, write_bound=1.0 if delta else None)
+                          scale=KEY_WIDTH ** -0.5 if delta else None)
          for decay, delta, skip in itertools.product(('none', 'scalar', 'vector'), (True, False),
                                                      (False, True))]
 """The decay kinds, the delta rule or a write gate alone (R = 0, Mamba2's SSD and the gated linear
-attentions), with and without the skip; the delta rule's declaring its draws' sigmoid write gates of unit
-keys (`write_bound`)."""
+attentions), with and without the skip."""
 
 FORMED = [
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(), l2norm=True),
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(write='step', limit=(0.0, 0.5)), delta=False,
                      skip=True),
-    recurrence.Hooks(decay='vector', l2norm=True, output=norms.OutputNorm(1e-6), write_bound=1.0),
+    recurrence.Hooks(decay='vector', l2norm=True, output=norms.OutputNorm(1e-6)),
     recurrence.Hooks(decay='scalar', scale=KEY_WIDTH ** -0.5,
-                     output=norms.OutputNorm(1e-5, 'sigmoid'), write_bound=1.0),
+                     output=norms.OutputNorm(1e-5, 'sigmoid')),
     recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True),
     recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, output=norms.OutputNorm(1e-5)),
     recurrence.Hooks(decay='scalar', rated=True, l2norm=True),
@@ -69,7 +68,7 @@ FORMED = [
                      output=norms.OutputNorm(1e-6, 'sigmoid')),
     recurrence.Hooks(decay='scalar', delta=False),
     recurrence.Hooks(decay='vector', delta=False, reads='before', own_weight=True),
-    recurrence.Hooks(decay='scalar', reads='before', scale=KEY_WIDTH ** -0.5, write_bound=1.0),
+    recurrence.Hooks(decay='scalar', reads='before', scale=KEY_WIDTH ** -0.5),
     recurrence.Hooks(decay='vector', delta=False, write_gate=True, own_weight=True),
     recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='apart'),
     recurrence.Hooks(decay='vector', delta=False, reads='apart'),
@@ -402,7 +401,7 @@ RWKV7_FLOOR = -math.exp(-0.5)
 
 ADDITIVE = recurrence.Hooks(decay='vector', erase='additive', scale=KEY_WIDTH ** -0.5)
 """RWKV7's additive diagonal plus low rank, a token erasing along its own vector the state it enters beside
-its write (`recurrence_chunk._erases_laid`, `linear_scan.Affine.erased_before`)."""
+its write (`recurrence_chunk._erases_laid`, `recurrence_forms.Transition.erased`)."""
 
 UNTIED = recurrence.Hooks(decay='vector', erase='untied', scale=KEY_WIDTH ** -0.5)
 """GDN-2's and Comba's erase vectors of their own under a decay a key dimension's, which laid tokens take."""
@@ -418,13 +417,16 @@ three) and an untied erase's two."""
 
 @pytest.mark.parametrize('stride', [2, 4])
 @pytest.mark.parametrize('delta', [True, False], ids=['delta rule', 'plain write'])
-def test_a_strided_walk_reads_every_strided_update_alone(stride, delta):
+@pytest.mark.parametrize(('decay', 'width'), [('scalar', KEY_WIDTH), ('vector', 1)],
+                         ids=["a head's decay", "a key dimension's decay over one key"])
+def test_a_strided_walk_reads_every_strided_update_alone(stride, delta, decay, width):
     """The portable walk reading every `stride`-th update alone (`xla_mainloop`'s `readout_stride`, row
     15159): given only those updates' queries, `[B, S / stride, H, Dk]`, its outputs are the full walk's at
     those updates bit for bit and its final memory the full walk's, a strided call's tokens read without the
-    others' work formed and dropped."""
-    hooks = recurrence.Hooks(decay='scalar', delta=delta, write_gate=not delta, scale=KEY_WIDTH ** -0.5)
-    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK)
+    others' work formed and dropped; a decay a key dimension's over keys one wide too, whose pairs the forms
+    take a head's way (`decays.paired`, row 21291)."""
+    hooks = recurrence.Hooks(decay=decay, delta=delta, write_gate=not delta, scale=width ** -0.5)
+    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK, key_width=width)
 
     def walked(query, readout_stride):
         return recurrence_mainloop.xla_mainloop(
@@ -478,7 +480,7 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     memory theirs; Rime's launches read every update, the op dropping the rest."""
     from generation_support import interprets
 
-    hooks = recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5, write_bound=1.0)
+    hooks = recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5)
     # Values 16 wide, the narrowest Rime's launches lay; 16-bit tokens, as a layer hands them over.
     (given,) = draw(hooks, packed=False, seed=8281, value_width=16)
     (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=8282, value_width=16,
@@ -690,7 +692,7 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
     """RWKV7's additive erase (`Hooks.erase` 'additive', `S' = D S - a (b^T S)`) through the chunked op, one
     token of no decay (`g = 0`) and no write over a memory `(1, 2^-27)`, erase vectors `b = (1, 0)` and `a =
     (0, 1/2)`: its final memory's second key's gradient by the decay exactly 2^-27, the decay's alone, the
-    erase reading the memory before its decay independent of it (`linear_scan.Affine.erased_before`, row
+    erase reading the memory before its decay independent of it (`recurrence_forms.Transition.erased`, row
     9670). Laid as the delta rule's correction of the decayed memory (`b exp(-g)` read through `D S`), its
     decay entered twice, the second key's `2^-27 - 1/2` rounded to `-1/2` before its decay, and the two
     cancelled to zero (row 9029)."""
@@ -1379,6 +1381,63 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
+@pytest.mark.parametrize("hooks", [FORMED[0], WHOLE], ids=["delta rule", "write gate and skip"])
+def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dtype(hooks):
+    """A call of bf16 queries and keys and fp32 values on Rime's launches, at an H100's facts and lowered to
+    their composites' meaning off a GPU: its launches take the operands' common dtype, fp32, the one its
+    planner is asked of (`port_case`; `rime_rule`'s `dtype`), and a skip's wide read of its values none
+    narrower: its output and every operand's gradient as exact as the portable math's (check 1). Launched
+    in the keys' bf16, its values rounded to it, they were not."""
+    from generation_support import rime_routes
+
+    def drawn(seed):
+        (given,) = draw(hooks, packed=False, seed=seed, value_width=16)
+        given = dataclasses.replace(given, query=jnp.asarray(given.query, jnp.bfloat16),
+                                    key=jnp.asarray(given.key, jnp.bfloat16))
+        return given, cotangents(given, seed)
+
+    def on(kernel):
+        def run(given):
+            with rime_routes("sm90"):
+                return chunk_on(kernel, hooks, given, chunk_size=CHUNK)
+        return run
+
+    assert_as_exact(jax.jit(with_gradients(on('rime'))), jax.jit(with_gradients(on('xla'))), drawn,
+                    "16-bit keys and fp32 values on Rime's launches", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+
+
+def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
+    """A bf16 step write gate with a skip, its forward and gradient compiled for an H100
+    (`kernel_compile.lowered_for`), read at the launches XLA makes of Rime's recurrence composites: its
+    backward emits its values' gradient `dV_new` fp32 (`bwd_dq_dh`'s `wide`), which the skip's adds to before
+    it rounds, no fallback to the portable math among them."""
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
+
+    (given,) = draw(WHOLE, packed=False, seed=0, value_width=16)
+    given = dataclasses.replace(given, **{name: jnp.asarray(getattr(given, name), jnp.bfloat16)
+                                          for name in ('query', 'key', 'value')})
+    shaped = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (given, cotangents(given, 0)))
+
+    def launch(operation):
+        name = rime_launch(operation)
+        if name != "rime.recurrence_chunk_bwd_dq_dh":
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+        return typed(operation.results), "wide" in attrs and ir.BoolAttr(attrs["wide"]).value
+
+    with generation.routes() as found:
+        launches = reached_operations(lowered_for(jax.jit(with_gradients(
+            lambda given: chunk(WHOLE, given, chunk_size=CHUNK))), shaped, "sm90"), launch)
+    assert {route.kernel for route in found if route.choice in ("ssd", "gated_delta_rule")} == {"rime"}, found
+    backward = [results for results, wide in launches if wide]
+    assert backward and all(results[2][1] == "f32" for results in backward), launches
+
+
 def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
     zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)
@@ -1402,6 +1461,15 @@ def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     assert gradient[8, 0] in (big, np.inf)
 
 
+def _value_gradient(run, hooks, operands):
+    """The gradient of `run(hooks, operands)`'s output summed, its cotangent ones, in the values."""
+    def loss(value):
+        out, _ = run(hooks, dataclasses.replace(operands, value=value))
+        return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
+
+    return jax.grad(loss)(operands.value)
+
+
 def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     """A 16-bit value both the recurrence writes and the skip adds (`D v`), their value gradients nearly
     cancelling (`D` near -1 against a write gate near 1): its gradient sums both in the working precision and
@@ -1414,26 +1482,23 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 1, 8), jnp.float32))
 
-    def gradient(run, operands):
-        def loss(value):
-            out, _ = run(hooks, dataclasses.replace(operands, value=value))
-            return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
-
-        return jax.grad(loss)(operands.value)
-
-    dew = jax.jit(lambda x: gradient(lambda hooks, x: chunk_on('xla', hooks, x), x))(operands)
-    reference = jax.jit(lambda x: gradient(token_by_token, x))
+    dew = jax.jit(lambda x: _value_gradient(lambda hooks, x: chunk_on('xla', hooks, x), hooks, x))(operands)
+    reference = jax.jit(lambda x: _value_gradient(token_by_token, hooks, x))
     with jax.enable_x64(new_val=True):
         truth = reference(widened((operands,))[0])
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
 
 
-def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round():
+@pytest.mark.parametrize("read", ["output", "value gradient"])
+def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round(read):
     """A 16-bit write gate's call with a skip (`D v`) on Rime's launches, at an H100's facts and lowered to
     their composites' meaning off a GPU, whose write and skip nearly cancel (`D` near -1 against a write gate
-    near 1): its launches' output stays wide where the skip adds to it in the working precision, and rounds
-    once, as the recurrence a token at a time does. Rounded to bf16 before the skip's sum, the output kept
-    none of the launches' low bits: Mamba-2's step write gate's output 28 times the reference's."""
+    near 1): its launches' output, and the values' gradient through them (`dV_new`), stay wide where the
+    skip's adds to them in the working precision, and round once, as the recurrence a token at a time does.
+    Rounded to bf16 before the skip's sum, each kept none of the launches' low bits: Mamba-2's step write
+    gate's output 28 times the reference's. Its output's cotangent is ones, exact in bf16, the dtype the
+    launches' products read it in (`rime_delta._backward`'s fast-form contract): the gradient's site is
+    `dV_new`'s own rounding, not a wide cotangent's."""
     from generation_support import rime_routes
 
     hooks = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True)
@@ -1443,12 +1508,16 @@ def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 16, 16), jnp.float32))
 
+    def read_of(run, operands):
+        return run(hooks, operands)[0] if read == "output" else _value_gradient(run, hooks, operands)
+
     with rime_routes("sm90"):
-        dew = jax.jit(lambda x: chunk_on('rime', hooks, x)[0])(operands)
-    reference = jax.jit(lambda x: token_by_token(hooks, x)[0])
+        dew = jax.jit(lambda x: read_of(lambda hooks, x: chunk_on('rime', hooks, x), x))(operands)
+    reference = jax.jit(lambda x: read_of(token_by_token, x))
     with jax.enable_x64(new_val=True):
         truth = reference(widened((operands,))[0])
-    assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip on Rime')
+    assert_rounds_where_the_reference_does(dew, reference(operands), truth,
+                                           f'a write and a skip on Rime, {read}')
 
 
 def test_a_step_write_gates_chunked_reference_is_its_recurrence_where_it_rounds_nothing():
@@ -1565,26 +1634,28 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
 
 
 def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
-    """A token's read through the portable scan's scalar replay (`scan._replay_step`) where the reader times
-    its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
-    (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
-    (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
-    the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log 2` (its stated
-    range, no write) on par with the recurrence a token at a time (check 1, each row by its own size)."""
+    """A token's read through the portable forms' scalar replay (`recurrence_forms._replay_step`) where the
+    reader times its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the
+    state rescues it (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128
+    times fp32's e^-80 (every product a power of two times it), as a read of the decayed state forms them (a
+    decay moved onto the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log
+    2` (its stated range, no write) on par with the recurrence a token at a time (check 1, each row by its own
+    size)."""
     from types import SimpleNamespace
 
-    from dew.algebra import scan
+    from dew.nn.kernels import recurrence_forms
 
     q = jnp.full((16,), 2. ** -100, jnp.float32)
     state = jnp.full((16, 8), 2. ** 100, jnp.float32)
     d_out = jnp.ones((8,), jnp.float32)
     zero_k, zero_v = jnp.zeros_like(q), jnp.zeros_like(d_out)
-    affine = SimpleNamespace(before=False, per_key=False, values_read=False, reader_scale=1., correction=None)
+    form = SimpleNamespace(erased=False, per_key=False, values_read=False, corrected=False)
 
     def read(g):
         factor = jnp.broadcast_to(jnp.exp(g), q.shape)
-        _, out = scan._replay_step(state, zero_k, zero_v, jnp.asarray(0., state.dtype), zero_k, None, None,
-                                   factor, factor[:, None], affine, readout=(q, zero_v))
+        _, out = recurrence_forms._replay_step(form, state, zero_k, zero_v, jnp.asarray(0., state.dtype),
+                                               zero_k, None, None, factor, factor[:, None], 1.,
+                                               readout=(q, zero_v))
         return out
 
     out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))

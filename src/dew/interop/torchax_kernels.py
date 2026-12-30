@@ -176,10 +176,7 @@ def _dew_chunk_rule(original: Callable) -> Callable:
     """transformers' chunked delta rule's signature over Dew's (`chunk_gated_delta_rule`): queries and keys
     l2-normalized in float32 where asked (FLA's `l2norm` at 1e-6), the rule over its kernel's operands (the
     source's dtype where its kernel takes them, else float32), its output in the queries' dtype; `original`
-    where it runs outside a trace or packs documents (`cu_seqlens`). Its write gates are at most one
-    (`write_bound`, as Dew's `GatedDeltaNet.declared` states its own) where its keys are l2-normalized: the
-    delta nets `kernel_parts` routes are Qwen3.5's and Qwen3-Next's by their code (`parts.identify`), each
-    gating its writes by `b.sigmoid()`; OLMo Hybrid's, doubling it, is none of them."""
+    where it runs outside a trace or packs documents (`cu_seqlens`)."""
     def rule(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
              use_qk_l2norm_in_kernel=False, **kwargs):
         from torchax.interop import jax_view, torch_view
@@ -199,7 +196,6 @@ def _dew_chunk_rule(original: Callable) -> Callable:
         # delta net): the projections' where the kernel takes them (`kernel_routed`, a bf16 source on a
         # GPU), float32 for the portable arithmetic (row 13280).
         narrow = given[0].dtype
-        bound = 1.0 if use_qk_l2norm_in_kernel else None
         rounded_q, rounded_k, rounded_v = (x.astype(narrow) for x in (q, k, v))
         if narrow != jnp.float32 and q.shape[1] > 1 and kernel_routed(rounded_q, rounded_k, rounded_v, decay):
             q, k, v = rounded_q, rounded_k, rounded_v
@@ -209,7 +205,7 @@ def _dew_chunk_rule(original: Callable) -> Callable:
         # entering memory, the final memory every token.
         # A program of its own named for the rule (`DELTA_RULE`), which the step's program holds as a call.
         def delta_rule(q, k, v, decay, write, state):
-            return chunk_gated_delta_rule(q, k, v, decay, write, state, chunk_size, write_bound=bound)
+            return chunk_gated_delta_rule(q, k, v, decay, write, state, chunk_size)
 
         out, final = attested(delta_rule, CAUSAL_ATTENTION, inputs=5, outputs=1)(q, k, v, decay, write, state)
         return (torch_view(out.astype(jax_view(query).dtype)),

@@ -1167,14 +1167,14 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
             advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
-        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode):
+        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode, attention="rime"):
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode
         selected = {(route.choice, route.kernel) for route in routes}
         assert ("gated_mlp", "fused") in selected and ("grouped_matmul", "rime") in selected, (
             scan_mode, selected)
         for spec in (MeshSpec(), MeshSpec(stage=2)):
-            with generation.chosen(layer_scan=scan_mode):
+            with generation.chosen(layer_scan=scan_mode, attention="rime"):
                 step_lowered = lowered_step(model, "sm103", 2, spec, 16)
             step_compiled = step_lowered.compile()
             rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
@@ -1405,19 +1405,20 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
 @COMPILES_ON_CPU
 def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_once():
-    """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 512 rows, 128 by 64 features),
-    named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows into parts
-    (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm` returns them FP32,
-    rounded to bf16 once after, and its value is the product's of each group's rows rounded once."""
+    """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 1024 rows, 128 by 64
+    features), named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows
+    into parts (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm`
+    returns them FP32, rounded to bf16 once after, and its value is the product's of each group's rows
+    rounded once."""
     from dew._rime import composites
     from dew.nn.kernels import gemm, generation
 
-    sizes = np.asarray([200, 312], np.int32)
+    sizes = np.asarray([400, 624], np.int32)
 
     def gradient(x, cotangent):
         return gemm.gemm_t(x, cotangent, jnp.asarray(sizes), out_dtype=jnp.bfloat16)
 
-    specs = (jax.ShapeDtypeStruct((512, 128), jnp.bfloat16), jax.ShapeDtypeStruct((512, 64), jnp.bfloat16))
+    specs = (jax.ShapeDtypeStruct((1024, 128), jnp.bfloat16), jax.ShapeDtypeStruct((1024, 64), jnp.bfloat16))
     assert composites.tgmm_parts("sm_103a", *specs, len(sizes), gather_mode="none") > 1
     named = (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"))
     with named[0], jax.default_device(generation.compile_only_gpus("sm103")[0]), named[1]:

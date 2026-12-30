@@ -586,11 +586,12 @@ class _TangentCase:
                 return held(candidate, kept=kept)
 
         # The strict and excused checks use the same traced candidates, prices and transpose rules.
-        with _generating(policy, target), self.standing(policy, self.function), jax.enable_x64(new_val=wide):
+        with _generating(policy), self.standing(policy, self.function), jax.enable_x64(new_val=wide):
             proposals = error.proposed(
                 self.whole, self.operands, equal=self.equal,
                 linear=range(len(self.primals), 2 * len(self.primals)),
-                laws=unit_norm.laws(self.form.meaning, self.primals), variants=TANGENT_VARIANTS)
+                laws=unit_norm.laws(self.form.meaning, self.primals), variants=TANGENT_VARIANTS,
+                target=target)
 
             def chose(held: Callable) -> error.Choice:
                 return error.select(*proposals, accurate=policy == "accurate", admits=gate,
@@ -618,12 +619,11 @@ class _TangentCase:
 
 
 @contextlib.contextmanager
-def _generating(policy: str, target: str) -> Iterator[None]:
-    """The context a declaration's case is traced and chosen in: priced for `target` (`_cache.ALGEBRA`'s),
-    under the run's numerics `policy` names (`generation.run_precision`: the accurate forms for "accurate",
-    the fast ones for "default"), which a declaration reading `generation.numerics()` traces by."""
-    with (_cache.ALGEBRA(dataclasses.replace(_cache.ALGEBRA.value, target=target)),
-          generation.run_precision(Numerics(forms="accurate" if policy == "accurate" else "fast"))):
+def _generating(policy: str) -> Iterator[None]:
+    """The context a declaration's case is traced and chosen in: under the run's numerics `policy` names
+    (`generation.run_precision`: the accurate forms for "accurate", the fast ones for "default"), which a
+    declaration reading `generation.numerics()` traces by."""
+    with generation.run_precision(Numerics(forms="accurate" if policy == "accurate" else "fast")):
         yield
 
 
@@ -832,19 +832,22 @@ def _dews(path: Path) -> set[str]:
 
 
 def _kept() -> Path | None:
-    """Where the text generation writes for its inputs is kept (`_inputs`): beside the extractions' verdicts
-    (`extract.directory`, a directory processes on many machines may share), its record named by those
+    """Where the text generation writes for its inputs is kept (`_inputs`): in `DEW_DERIVED_DIR` where it is
+    set (a directory processes on many machines may share), else beside the compilation cache as every
+    sidecar is (`_cache.kept_beside`, `dew-derived`), else in Dew's own cache, its record named by those
     inputs; None where no closure bounds them."""
     import hashlib
     import json
 
-    from dew.algebra import extract
+    from dew._builds import dew_cache_dir
 
     inputs = _inputs()
     if inputs is None:
         return None
     name = hashlib.blake2b(json.dumps(inputs).encode(), digest_size=20).hexdigest()
-    return Path(extract.directory()) / "generated" / f"{name}.json"
+    kept = _cache.kept_beside("dew-derived", variable="DEW_DERIVED_DIR")
+    directory = Path(dew_cache_dir()) / "algebra" / "derived" if kept is None else kept
+    return directory / "generated" / f"{name}.json"
 
 
 def _read_kept(path: Path) -> str | None:

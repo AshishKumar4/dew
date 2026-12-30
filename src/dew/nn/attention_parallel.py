@@ -6,12 +6,24 @@ shard does equal work (`stripe`).
 
 import dataclasses
 import math
+from collections.abc import Callable
+from typing import Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import SEQUENCE_AXIS, LayoutRefused, logical_spec, mesh_axes
+from dew.mesh import (
+    SEQUENCE_AXIS,
+    LayoutRefused,
+    explicit_placement,
+    kept_axes,
+    logical_spec,
+    mesh_axes,
+    sequence_whole,
+    spec_partitions,
+    with_partitions,
+)
 
 from .attention_masks import KeyBits, repeat_kv_heads, structural_mask
 from .sharding import HEADS, KV_HEADS, SCORES, manual_map
@@ -164,6 +176,156 @@ def visibility_axes(name: str, held):
     return jax.tree.map(axes, held)
 
 
+def whole_sequence_operands(query, key, value, mask, bias, prologues: tuple, **ids) -> tuple:
+    """A call of whole sequences' operands (`dew.nn.sharding.sequence_shards` 1), `query`, `key`, `value`,
+    `mask`, `bias`, its queries' and keys' `prologues` (two `hooks.Hook`s or None, whose sides a route
+    taking none applies beside them) and its visibility `ids` in their order, as an Explicit mesh may have
+    typed them: the sequence axis off each (`mesh.sequence_whole`); where queries' and keys' positions share
+    an axis besides, which their logits would hold twice, that axis off the keys' alone, each device still
+    taking its own queries' rows over every axis they split; then every operand read beside their positions
+    placed exactly as they lie (`_placed_dimensions`): the values' positions as the keys', a dense mask or
+    bias as the logits, each prologue's sides' positions as its operand's (`_sides_aligned`), a compact
+    bias's terms by its own statement of their positions (`PlacedBias`), and every id with its rows and heads
+    kept (`visibility_axes`), a query side's positions placed as the queries' (`query_axes`: runs of keys,
+    query slots and places, a cross call's query documents, packed bits' words), every other's whole."""
+    # The ids as a tuple in their order (a dict's tree is rebuilt in its keys' sorted order).
+    names = tuple(ids)
+    query, key, value, mask, bias, prologues, held = sequence_whole(
+        (query, key, value, mask, bias, prologues, tuple(ids.values())))
+    queries = _token_entry(query)
+    keys = _without(_token_entry(key), lambda axis: axis not in mesh_axes(queries))
+    key, value = (_placed_dimensions(each, {1: keys}) for each in (key, value))
+    mask, bias = (_logits_aligned(each, queries, keys) for each in (mask, bias))
+    prologues = (_sides_aligned(prologues[0], queries), _sides_aligned(prologues[1], keys))
+    held = tuple(
+        each if each is None else jax.tree.map(
+            lambda leaf, logical, along: _id_placed(leaf, logical, along, queries),
+            each, visibility_axes(name, each), query_axes(name, each))
+        for name, each in zip(names, held, strict=True))
+    return query, key, value, mask, bias, prologues, *held
+
+
+def query_axes(name: str, ids):
+    """A tree of `ids`' leaves (visibility id `name`'s), each its dimension holding the queries' positions,
+    None for a key side's or one every query shares: a cross call's query documents and query places
+    (`CrossDocuments`, a pair), packed keys' bits' words (`KeyBits`, `[B, W, Q]`), runs of keys (`[B, Q, R,
+    2]` or every row's `[Q, R, 2]`; `[R, 2]` every query's) and query slots, each its queries last but runs'
+    third from last. A self call's documents and places, read at queries and keys alike, are its keys'. The
+    one reading of which side an id lies on, which the gather's striped queries (`_striped_visibility`) and a
+    call of whole sequences' placement (`whole_sequence_operands`) both take."""
+    from dew.nn.documents import CrossDocuments
+
+    if ((name == "segment_ids" and isinstance(ids, CrossDocuments))
+            or (name == "places" and isinstance(ids, tuple))):
+        return jax.tree.unflatten(jax.tree.structure(ids), [-1, None])
+    if isinstance(ids, KeyBits):
+        return jax.tree.unflatten(jax.tree.structure(ids), [-1])
+    if name == "key_runs":
+        return -3 if jnp.ndim(ids) >= 3 else None
+    return -1 if name == "query_slots" else jax.tree.map(lambda _: None, ids)
+
+
+def _sides_aligned(hook, positions):
+    """A prologue `hook` (`hooks.Hook`, or None) with its sides' positions (their `queries` or `keys`
+    dimension, `Side.axes`: a rotation's angles name its operand's tokens `queries`, whichever it rotates)
+    placed as its operand's lie (`positions`, their partition entry; `_placed_dimensions`)."""
+    if hook is None:
+        return None
+
+    def aligned(side):
+        named = {index: positions for index, axis in enumerate(side.axes) if axis in ("queries", "keys")}
+        return dataclasses.replace(side, value=_placed_dimensions(side.value, named))
+
+    return dataclasses.replace(hook, sides=tuple(aligned(side) for side in hook.sides))
+
+
+def _repartitioned(x, edit):
+    """`x` resharded to `edit` of its Explicit placement's partitions, one per dimension; itself where it is
+    placed on no Explicit mesh (a value a jit closes over, a mask of another form) or `edit` keeps them."""
+    placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+    if placed is None:
+        return x
+    entries = tuple(spec_partitions(placed.spec, x.ndim))
+    edited = tuple(edit(entries))
+    if edited == entries:
+        return x
+    placement = jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, edited))
+    return jax.sharding.reshard(x, placement)
+
+
+def _without(entry, keep):
+    """Partition `entry` with only the mesh axes `keep` holds (`mesh.kept_axes`)."""
+    return kept_axes(P(entry), keep).partitions[0]
+
+
+def _token_entry(x):
+    """The partition entry an Explicit placement places `x`'s positions `[B, S, ...]` on, None off one."""
+    placed = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+    return None if placed is None else spec_partitions(placed.spec, x.ndim)[1]
+
+
+type Placing = Callable[[jax.Array, int], jax.Array]
+"""`(x, dimension) -> x` with `x`'s `dimension` placed as the queries' or the keys' positions lie
+(`_logits_aligned`'s, `_placed_dimensions`)."""
+
+
+@runtime_checkable
+class PlacedBias(Protocol):
+    """A compact bias that states its own terms' positions (`dew.nn.attention.SeparableBias`, `BandBias`,
+    `dew.nn.attention_terms.RelativeTerms`): itself with its queries' positions placed by `queries` and its
+    keys' by `keys`, every other placement as it was (`whole_sequence_operands`), before any route writes it
+    out or launches it. A capability apart from the form a route takes it in (`RouteBias`)."""
+
+    def placed(self, queries: Placing, keys: Placing) -> Self: ...
+
+
+def _placed_dimensions(x, placements: dict):
+    """`x` with each dimension `placements` names placed on its partition entry, as the positions it holds
+    lie (a dimension of one, a broadcast, whole: JAX's broadcasting reads no placement of it), every other
+    dimension as it was less the mesh axes those take, in one reshard (`_repartitioned`)."""
+    return _repartitioned(x, lambda entries: _entries_placed(entries, x.shape, placements))
+
+
+def _entries_placed(entries: tuple, shape: tuple[int, ...], placements: dict) -> tuple:
+    """`entries`, an array of `shape`'s partitions, with each dimension `placements` names on its entry (a
+    dimension of one whole) and every other less the mesh axes those take: one mesh axis on one dimension,
+    the one rule each placement of positions takes (`_placed_dimensions`, `_id_placed`)."""
+    named = {dimension % len(entries): entry for dimension, entry in placements.items()}
+    placed = {index: entry if shape[index] != 1 else None for index, entry in named.items()}
+    taken = {axis for entry in placed.values() for axis in mesh_axes(entry)}
+    return tuple(placed[index] if index in placed else _without(entry, lambda axis: axis not in taken)
+                 for index, entry in enumerate(entries))
+
+
+def _logits_aligned(x, queries, keys):
+    """A mask or bias read beside the logits `[..., Q, K]` placed as they lie: a compact bias by its own terms
+    (`PlacedBias`, each term placed on its own dimension); a dense one, broadcast to the logits (a scalar,
+    `[K]`, `[Q, K]` and on), with its queries' positions, where it holds them, placed as the queries' lie
+    (`queries`, their partition entry) and its keys' as the keys' (`keys`), in one reshard; any other form as
+    it is."""
+    if isinstance(x, PlacedBias):
+        return x.placed(lambda term, dimension: _placed_dimensions(term, {dimension: queries}),
+                        lambda term, dimension: _placed_dimensions(term, {dimension: keys}))
+    if not isinstance(x, jax.Array) or x.ndim == 0:
+        return x
+    return _placed_dimensions(x, {-1: keys} if x.ndim == 1 else {-2: queries, -1: keys})
+
+
+def _id_placed(leaf, logical: tuple, along: int | None, queries):
+    """A visibility id's array `leaf` in one reshard: its rows and query heads as they lie (its
+    `visibility_axes`, `logical`), its queries' positions (`along`, `query_axes`'; none of a key side's) as
+    the queries' lie (`queries`, their partition entry; a dimension of one whole), every other dimension
+    whole (a `[K]` validity's one, a `[B, H, K]` validity's keys, a run list's runs, packed bits' words); a
+    mesh axis its queries' positions take off the rows and heads that held it (`_entries_placed`: ids whose
+    rows a tensor axis splits beside queries whose positions it splits)."""
+    def edited(entries: tuple) -> tuple:
+        kept = tuple(entry if axis is not None else None
+                     for entry, axis in zip(entries, logical, strict=True))
+        return kept if along is None else _entries_placed(kept, leaf.shape, {along: queries})
+
+    return _repartitioned(leaf, edited)
+
+
 def _row_leading(rank: int, leaf, rows: int) -> bool:
     """Whether a visibility id's array `leaf` leads with the batch's `rows`: the id's batched `rank`
     (`_batched_rank`) and their count, never a shared id's length that equals it."""
@@ -205,56 +367,42 @@ def check_rows(shape: tuple[int, ...], ids: dict) -> None:
 
 def _striped_visibility(visibility: dict, shards: int, queries, shape: tuple[int, ...]) -> dict:
     """A self call's per-token ids as the gather's striped queries of `shape` read them, each with its split:
-    a query side striped (`stripe`) and split as the queries' sequence (`queries`' spec), a key side whole,
-    a row's split as the queries' rows and a head's as their heads (`_id_entries`); documents and places
-    their query's and key's apart (`CrossDocuments`, a pair); and each query's slot, its global place,
-    `query_slots` (a cached call's own slots striped, else the striped indices), so Rime's walk reads the
-    key-side ids at it and ends causality there; packed keys' bits (`KeyBits`) striped by their queries,
-    which their words lay last."""
+    a query side (`query_axes`) striped (`stripe`) and split as the queries' sequence (`queries`' spec), a
+    key side whole, a row's split as the queries' rows and a head's as their heads (`_id_entries`); a self
+    call's documents and places their query's and key's apart (`CrossDocuments`, a pair); and each query's
+    slot, its global place, `query_slots` (a cached call's own slots striped, else the striped indices), so
+    Rime's walk reads the key-side ids at it and ends causality there."""
     from dew.nn.documents import CrossDocuments
 
     rows, length = shape[0], shape[1]
+    apart = dict(visibility)
+    if (documents := apart.get("segment_ids")) is not None and not isinstance(documents, CrossDocuments):
+        apart["segment_ids"] = CrossDocuments(documents, documents)
+    if (places := apart.get("places")) is not None and not isinstance(places, tuple):
+        apart["places"] = (places, places)
+    slots = apart.get("query_slots")
+    apart["query_slots"] = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32) if slots is None else slots,
+                                            (rows, length))
 
-    def split(name: str, rank: int, leaf, query_axis: int | None):
-        """`leaf`'s spec: its rows and heads as the queries' (`_id_entries`), its `query_axis` as theirs."""
+    def striped(name: str, rank: int, leaf, along: int | None):
+        """`leaf` striped along its queries' axis `along` (none of a key side's), and its spec: its rows and
+        heads as the queries' (`_id_entries`), its queries' axis as theirs."""
         entries = _id_entries(name, rank, leaf, shape, rows=_entry(queries, 0), heads=_entry(queries, 2))
-        if query_axis is not None and leaf.shape[query_axis % jnp.ndim(leaf)] == length:
-            entries[query_axis % jnp.ndim(leaf)] = _entry(queries, 1)
-        return P(*entries)
-
-    def query_side(name: str, rank: int, leaf, axis: int):
-        return stripe(leaf, shards, axis=axis), split(name, rank, leaf, axis)
-
-    def key_side(name: str, rank: int, leaf):
-        return leaf, split(name, rank, leaf, None)
+        if along is None:
+            return leaf, P(*entries)
+        if leaf.shape[along % jnp.ndim(leaf)] == length:
+            entries[along % jnp.ndim(leaf)] = _entry(queries, 1)
+        return stripe(leaf, shards, axis=along), P(*entries)
 
     out = {}
-    for name, ids in visibility.items():
+    for name, ids in apart.items():
         rank = _batched_rank(name, ids)
-        if name == "segment_ids":
-            query_ids, key_ids = (ids.query, ids.key) if isinstance(ids, CrossDocuments) else (ids, ids)
-            (query_ids, query_spec), (key_ids, key_spec) = (query_side(name, rank, query_ids, -1),
-                                                            key_side(name, rank, key_ids))
-            documents = CrossDocuments(query_ids, key_ids)
-            out[name] = (documents, jax.tree.unflatten(jax.tree.structure(documents), [query_spec, key_spec]))
-        elif name == "places":
-            query_places, key_places = ids if isinstance(ids, tuple) else (ids, ids)
-            (query_places, query_spec), (key_places, key_spec) = (query_side(name, rank, query_places, -1),
-                                                                  key_side(name, rank, key_places))
-            out[name] = ((query_places, key_places), (query_spec, key_spec))
-        elif isinstance(ids, KeyBits):
-            # `[B, W, Q]` or every row's `[1, W, Q]`: each word's queries striped, every key's bit whole.
-            words, spec = query_side(name, rank, ids.words, -1)
-            out[name] = (dataclasses.replace(ids, words=words),
-                         jax.tree.unflatten(jax.tree.structure(ids), [spec]))
-        elif name == "key_runs" and jnp.ndim(ids) >= 3:
-            # `[B, Q, R, 2]` or every row's `[Q, R, 2]`, its queries third from last; `[R, 2]` every query's.
-            out[name] = query_side(name, rank, ids, -3)
-        elif name != "query_slots":
-            out[name] = key_side(name, rank, ids)
-    slots = visibility.get("query_slots")
-    slots = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32) if slots is None else slots, (rows, length))
-    out["query_slots"] = query_side("query_slots", _batched_rank("query_slots", slots), slots, -1)
+        pairs = jax.tree.map(lambda leaf, along, name=name, rank=rank: striped(name, rank, leaf, along),
+                             ids, query_axes(name, ids))
+        structure = jax.tree.structure(ids)
+        flat = structure.flatten_up_to(pairs)
+        out[name] = (structure.unflatten([leaf for leaf, _ in flat]),
+                     structure.unflatten([spec for _, spec in flat]))
     return out
 
 

@@ -22,7 +22,7 @@ import numpy as np
 from flax import struct
 
 from dew.batch import COORDINATES_FIELD, FLAT, POSITIONS_FIELD, SEGMENTS_FIELD, VALIDITY_FIELD, Batch
-from dew.mesh import explicit_placement, inferred_like, mesh_axes
+from dew.mesh import explicit_placement, inferred_like, kept_axes, mesh_axes, spec_axes, whole_along
 
 
 def document_spans(segments, count: int, *, xp=jnp):
@@ -471,9 +471,11 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
     `reduce` of the blocks' totals before it, the axis padded with `identity` to whole blocks. Where an
     Explicit mesh axis splits the scanned axis, each shard scans its own slice in local blocks and
     carries the preceding shards' totals across the split axes (`shard_map`), so any shard count and
-    length scan without cross-shard padding or reshapes. An empty axis scans to itself."""
+    length scan without cross-shard padding or reshapes; manual over every Explicit axis placing `x`, its
+    rows as they lie, so no axis left to the partitioner gathers a row's slices across another (a data
+    axis's). An empty axis scans to itself."""
     moved = jnp.moveaxis(x, axis, -1)
-    *lead, length = moved.shape
+    length = moved.shape[-1]
     if length == 0:
         return x
     placed = explicit_placement(jax.typeof(moved))
@@ -489,8 +491,7 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
     assert placed is not None
     shards = math.prod(placed.mesh.shape[name] for name in seq_axes)
     local_blocks = max(1, min(length // shards, -(-SCAN_BLOCKS // shards)))
-    seq_spec = seq_axes[0] if len(seq_axes) == 1 else seq_axes
-    spec = jax.sharding.PartitionSpec(*(None,) * len(lead), seq_spec)
+    spec = kept_axes(placed.spec, set(placed.mesh.explicit_axes).__contains__)
 
     def per_shard(part):
         scanned = _local_blocked_scan(part, local_blocks, scan, reduce, combine, identity)
@@ -505,7 +506,7 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
         return combine(scanned, carry[..., None]).astype(part.dtype)
 
     joined = jax.shard_map(per_shard, mesh=placed.mesh, in_specs=spec, out_specs=spec,
-                           axis_names=frozenset(seq_axes), check_vma=False)(moved)
+                           axis_names=frozenset(spec_axes(spec)), check_vma=False)(moved)
     return jnp.moveaxis(joined, -1, axis)
 
 
@@ -598,13 +599,64 @@ def _whole_rows(*rows: jax.Array) -> tuple[list[jax.Array], jax.sharding.NamedSh
     documents read along the whole row, a sort of its slots and the gathers it orders: `document_starts` and
     `document_firsts`, which every builder of a call's coordinates reads (row 17734: a split row's sort was
     refused in a step)."""
-    from dew.nn.sharding import explicit_spec, placed_alike, whole_along
+    from dew.nn.sharding import explicit_spec, placed_alike
 
     placed = placed_alike(rows)
     laid = explicit_spec(placed[0])
     if laid is None or laid.spec[1] is None:
         return placed, None
     return [whole_along(row, 1) for row in placed], laid
+
+
+class WholeCounts(struct.PyTreeNode):
+    """Each row's running count of what it holds read whole (`counted_whole`): `total` `[B, S + 1]`, 0 before
+    its first slot, each row whole on its device; read at slots (`before`) and searched for counts
+    (`reaching`), each answer shaped and placed as its question lay where an Explicit axis splits a row's
+    slots, as JAX gathers from and searches no split row."""
+
+    total: jax.Array
+
+    def before(self, slots: jax.Array) -> jax.Array:
+        """The count before each of `slots` `[B, ...]` in its row."""
+        return _row_answered(slots, lambda flat: jnp.take_along_axis(self.total, flat, -1))
+
+    def reaching(self, goals: jax.Array) -> jax.Array:
+        """Each of `goals` `[B, ...]`'s first slot of its row whose count before it reaches it."""
+        return _row_answered(goals, lambda flat: _searched(self.total, flat))
+
+
+def counted_whole(counts: jax.Array) -> WholeCounts:
+    """`counts` `[B, S]`, each row's running count of what it holds (`prefix_sum` of its real tokens), read
+    whole (`WholeCounts`, `_whole_rows`)."""
+    (held,), _ = _whole_rows(jnp.asarray(counts))
+    return WholeCounts(jnp.concatenate([jnp.zeros_like(held[:, :1]), held], axis=-1))
+
+
+def _searched(rows: jax.Array, goals: jax.Array) -> jax.Array:
+    """Each of `goals` `[B, N]`'s first index in its row of `rows` `[B, M]` (each never falling, whole on its
+    device) whose value reaches it."""
+    return jax.vmap(functools.partial(jnp.searchsorted, side="left"))(rows, goals).astype(jnp.int32)
+
+
+def _row_answered(question: jax.Array, answer: Callable[[jax.Array], jax.Array]) -> jax.Array:
+    """`answer` of `question` `[B, ...]` read along each whole row (`[B, N]`, its every dimension but its
+    rows whole on its device), shaped and placed as `question` lay."""
+    whole = question
+    for axis in range(1, question.ndim):
+        whole = whole_along(whole, axis)
+    found = answer(whole.reshape(question.shape[0], -1)).reshape(question.shape)
+    placed = explicit_placement(jax.typeof(question))
+    return found if placed is None else jax.sharding.reshard(found, placed)
+
+
+def counted_back(counts: jax.Array, by: int) -> jax.Array:
+    """Each slot's first slot `[B, S]` whose count is at least its own less `by`, `counts` `[B, S]` each row's
+    running count of what it holds (`prefix_sum` of its real tokens, never falling): where a window of `by`
+    of them back from the slot begins. A search of each whole row, placed back as the counts lay where an
+    Explicit axis splits a row's slots (`_whole_rows`), as JAX searches no split row."""
+    (held,), laid = _whole_rows(jnp.asarray(counts))
+    back = _searched(held, held - by)
+    return back if laid is None else jax.sharding.reshard(back, laid)
 
 
 def document_firsts(starts, documents: int, *, xp=jnp):

@@ -41,11 +41,11 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
 from dew._rime import rows_dispatch as _rime_rows
-from dew.algebra.scan import RESET_DECAY
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, mesh_axes
 from dew.nn.dense import Dense, column_product, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
+from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kv_cache import (
     AdmittedRows,
     Opened,
@@ -69,13 +69,13 @@ from .attention_masks import repeat_kv_heads
 from .blocks import normal_kernel
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
-from .joined import joined_dense, joins
+from .joined import joined_dense, joins, projected_output, side_by_side
 from .kernels import generation, recurrence_algebra
 from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.row_maps import mesh_anchor
 from .kernels.selection import Kernel, Op, Requirement, select
-from .norms import gated_rms_normalized
+from .norms import RmsRead, gated_rms_normalized
 from .parameters import stored_param
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general
 from .precision_values import asks_default_precision
@@ -1818,13 +1818,6 @@ class GatedDeltaNet(nn.Module):
         return self.key_features + self.householders * (self.key_features + self.value_features)
 
     @property
-    def declared(self) -> dict:
-        """What the layer declares of the chunked rule's operands at every call of it (`recurrence.Hooks`):
-        its write gates a sigmoid's, at most one (`write_bound`), as `KimiDeltaAttention.declared` states
-        its own."""
-        return {"write_bound": 1.0}
-
-    @property
     def per_v(self) -> int:
         return self.num_v_heads // self.num_k_heads
 
@@ -2020,6 +2013,10 @@ class GatedDeltaNet(nn.Module):
                 b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_PROJ), -1, 0)
             else:
                 b, a = (projected(dense, HEADS[:3]) for dense in gates)
+            if (plan := side_by_side((self.in_proj_qkv, self.in_proj_z), x)) is not None:
+                mixed, z = (checkpoint_name(constrain(part, RESIDUAL), Residual.DELTA_PROJ)
+                            for part in plan())
+                return mixed, z, b, a
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
         else:
             qkvz, ba = projected(self.in_proj_qkvz), projected(self.in_proj_ba)
@@ -2097,12 +2094,11 @@ class GatedDeltaNet(nn.Module):
     def _chunk_hooks(self, operand, normed: bool) -> recurrence.Hooks:
         """The sequence's chunked op (`chunk`) on the decode token's hooks (`_fused_hooks`), the conv and the
         l2 norm before it (the conv's pieces, `held_scan`): the gates from their pre-activations (a
-        DeltaProduct's formed, `Hooks.substeps`) and, where `normed`, the gated norm in its epilogue, under
-        the layer's declared bounds (`declared`)."""
+        DeltaProduct's formed, `Hooks.substeps`) and, where `normed`, the gated norm in its epilogue."""
         fused = self._fused_hooks(operand)
         return dataclasses.replace(fused, conv=None, l2norm=False, scale=self.head_k_dim ** -0.5,
                                    output=fused.output if normed else None, substeps=self.householders,
-                                   gates=fused.gates if self.householders == 1 else None, **self.declared)
+                                   gates=fused.gates if self.householders == 1 else None)
 
     def _fused_token(self, operand):
         """A decode token's conv, gates, update and gated norm in one launch (`fused_token`), `held_scan`'s
@@ -2134,8 +2130,13 @@ class GatedDeltaNet(nn.Module):
                                 widths=widths, dtype=jnp.dtype(wide), several=is_staged(), kernel='rime')
         return built
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is GatedDeltaNet.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: RmsRead | None = None):
         from .kernels.recurrence_chunk import chunk_gated_delta_rule, kernel_routed
         decode, attention_metadata = call.decode, call.metadata
         B, S, _ = x.shape
@@ -2216,8 +2217,7 @@ class GatedDeltaNet(nn.Module):
             raise NotImplementedError(f"a DeltaProduct's {self.householders} updates a token over forks or a "
                                       "split sequence: its chunked op takes the call's rows whole")
         if shards > 1:
-            rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
-                                     **self.declared)
+            rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments)
             # Each shard's rule gates and norms its output in its epilogue, as the unsplit op does.
             out = sequence_delta_rule(mixed, self.conv1d()[0], g, beta, tokens, valid, shards=shards,
                                       key_heads=self.num_k_heads, widths=widths, parts=heads,
@@ -2235,7 +2235,7 @@ class GatedDeltaNet(nn.Module):
                             named=not normed)
         if fused:
             # The fused step gated and normalized its output (`_fused_hooks`), in its epilogue's dtype.
-            return checkpoint_name(self.out_proj(out.astype(mixed.dtype)), Residual.DELTA_PROJ)
+            return projected_output(self.out_proj, out.astype(mixed.dtype), Residual.DELTA_PROJ, _squares)
 
         if not normed:
             # A token kernel's output a row's token whole (`SteppedToken`), the norm's by its heads.
@@ -2251,7 +2251,7 @@ class GatedDeltaNet(nn.Module):
             out = self.norm(out.astype(mixed.dtype), gate)
         # The gated norm's output, its epilogue's or XLA's, as the out projection's weight gradient reads it.
         out = checkpoint_name(out.reshape(B, S, self.value_features), Residual.MIXER_NORMED)
-        return checkpoint_name(self.out_proj(out), Residual.DELTA_PROJ)
+        return projected_output(self.out_proj, out, Residual.DELTA_PROJ, _squares)
 
 
 class DepthwiseConv1d(nn.Module):

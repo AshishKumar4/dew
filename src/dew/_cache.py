@@ -461,6 +461,41 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
             ("cudnn", loaded(cuda_versions.cudnn_get_version)))
 
 
+CUDNN_DEVICELESS_LEAST = (9, 8)
+"""The least cuDNN, by major and minor version, XLA plans a cuDNN call with where no device is
+(`dew.nn.kernels.compiling.CUDNN_DEVICELESS`): an older one refuses each such plan ("Deviceless cuDNN
+compilation requires cuDNN >= 9.8")."""
+
+CUDA_DRIVER = "libcuda.so.1"
+"""The CUDA driver's library, by the soname every driver installs: cuDNN's runtime-compiled engines link it,
+so a cuDNN plan compiled with no device loads it too."""
+
+
+@functools.cache
+def deviceless_cudnn() -> str | None:
+    """Why this host's cuDNN plans no call with no device (a compile-only GPU's, or a GPU assumed), None where
+    it does: a plan's compile loads cuDNN, of at least `CUDNN_DEVICELESS_LEAST`, the engines it compiles
+    plans from, which link the CUDA driver's library (`CUDA_DRIVER`; without it cuDNN fails to load them,
+    CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED), and cuBLAS's distribution, whose cuBLASLt XLA's compile loads
+    beside it (without it the compile aborts). Read once: a process installs none while it runs."""
+    import ctypes
+
+    libraries = dict(cuda_libraries())
+    cudnn = libraries.get("cudnn")
+    if cudnn is None:
+        return "this host loads no cuDNN library"
+    if divmod(cudnn, 100) < CUDNN_DEVICELESS_LEAST:
+        return (f"this host's cuDNN {cudnn // 100}.{cudnn % 100} plans nothing with no device, which "
+                f"{'.'.join(map(str, CUDNN_DEVICELESS_LEAST))} first does")
+    if libraries.get("cublas") is None:
+        return "this host loads no cuBLAS, whose cuBLASLt a cuDNN plan's compile loads"
+    try:
+        ctypes.CDLL(CUDA_DRIVER)
+    except OSError as missing:
+        return f"this host loads no CUDA driver library, which cuDNN's compiled engines link: {missing}"
+    return None
+
+
 def topology_digest(serialized: bytes) -> str:
     """The digest of a GPU topology as its client serializes it
     (`jax.experimental.topologies.get_attached_topology("cuda").serialize()`): a host's GPUs, its SKU's
@@ -665,40 +700,16 @@ program and its kernels' names hold; counted in a price's context, a tuned cold
 start kept every body under names its warm restart never read (a B300 step walking
 its 450 bodies again before each compile-cache hit)."""
 
-@dataclasses.dataclass(frozen=True)
-class Passes:
-    """Algebra settings for a trace. The target supplies device facts. Checked extraction
-    compares Rime's greedy solution with the exact HiGHS oracle. Rime owns the feasibility
-    tolerances and slack. A timing arm may run the carried split without its rule set
-    (`carried`, `dew.algebra.carry.left_out`).
-    """
-    target: str | None = None
-    checked: bool = False
-    carried: bool = True
-    oracle: tuple[tuple[str, float | bool], ...] = (
-        ("mip_rel_gap", 0.0),
-        ("mip_abs_gap", 0.0),
-        ("mip_feasibility_tolerance", 1e-8),
-        ("presolve", False),
-    )
-
-ALGEBRA = _context(Passes())
-"""The algebra's derivation settings (`Passes`), keyed on as `KERNEL_TUNES` is: a program traced under one is
-never run under another."""
-
-INLINE_DEFAULT = _context(default_value=False)
-"""An algebra declaration whose platform choices `forms.inlined` resolves to their default arms.
-Keep its nested traces separate from calls that execute the CPU wide sums."""
-
 BARRIERED = _context(default_value=False)
 """Whether precision's error-free transforms hold their operands behind an optimization barrier where the
 running jaxlib marks their arithmetic uncontracted instead (`dew.nn.precision.rounding_alone`), keyed on as
-`ALGEBRA` is: the suite runs the barrier path on a lane whose jaxlib marks (row 8378), and a program traced
-on one path is never run on the other."""
+`KERNEL_TUNES` is: the suite runs the barrier path on a lane whose jaxlib marks (row 8378), and a program
+traced on one path is never run on the other."""
 
 WHOLE = _context(default_value=False)
-"""Whether a model runs its layer stack and sequences whole (`dew.nn.sharding.whole`), keyed on as `ALGEBRA`
-is: a trace reads it, so JAX's trace context holds it, and a program traced whole is never run staged."""
+"""Whether a model runs its layer stack and sequences whole (`dew.nn.sharding.whole`), keyed on as
+`BARRIERED` is: a trace reads it, so JAX's trace context holds it, and a program traced whole is never run
+staged."""
 
 RULES_BOUND = _context(default_value=False)
 """Whether the layout rules in context are a layout's (`dew.mesh.bound_rules`), an empty table among them,
@@ -1304,7 +1315,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
     cache's own bound. Two threads missing one key at once each make it, the later kept: a held value is a
     function of its key and its facts, so either is the same. The one owner of what a process decides and
     derives once and the facts it read (rows 7167, 12296: a held value its facts did not hold kept a choice
-    an enclosing trace's key alone answered): a scan's forms and carry splits (`dew.algebra.scan`), a marked
+    an enclosing trace's key alone answered): a marked
     span (`dew.nn.derivatives`), a launch's derived config and its decision (`templates.base`,
     `projections`), a module's counted work (`dew.nn.flops`) and a keyed objective's traced work
     (`objectives.base.traced_update_flops`). A value whose facts answer otherwise here is kept beside the one

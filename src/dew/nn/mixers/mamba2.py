@@ -21,11 +21,11 @@ in at least fp32 as the reference casts its operands. The decode step is
 `mamba2_selective_state_update` (192-251, `recurrent_ssd`). tests/test_mamba2.py
 holds both to the reference's numbers.
 
-On a GPU the chunked scan is Rime's linear rule where its planner takes it, else
-mamba_ssm's own kernels (`dew.nn.kernels.mamba_ssd`, `recurrence_chunk.SCAN`),
-which multiply `x`, `B` and `C` in their own dtype into fp32 sums as
-mamba_ssm does; on a TPU whose tiling covers the geometry `dew.nn.kernels.ssd`'s
-Pallas kernel; elsewhere the portable math, chosen at trace time.
+On a GPU the chunked scan is Rime's linear rule where its planner takes it
+(`recurrence_chunk.SCAN`), which multiplies `x`, `B` and `C` in their own dtype
+into fp32 sums as mamba_ssm does; on a TPU whose tiling covers the geometry
+`dew.nn.kernels.ssd`'s Pallas kernel; elsewhere the portable math, chosen at
+trace time.
 Decoding stays on the recurrent form
 either way. The conv sums in at least fp32 and hands the scan its output in
 the model's compute dtype, as mamba_ssm's `causal_conv1d_fn` hands its scan
@@ -57,14 +57,15 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.algebra.scan import RESET_DECAY
 from dew.mesh import SEQUENCE_AXIS
 from dew.nn.activations import silu
 from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense, intercepting, observed
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
+from dew.nn.joined import projected_output
 from dew.nn.kernels import recurrence, recurrence_algebra
+from dew.nn.kernels.decays import RESET_DECAY
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
@@ -85,7 +86,7 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step, log_index
-from dew.nn.norms import OutputNorm, gated_rows, weighted_rows
+from dew.nn.norms import OutputNorm, RmsRead, gated_rows, weighted_rows
 from dew.nn.precision import (
     accurate_exp,
     at_least_fp32,
@@ -109,7 +110,7 @@ def chunk_ssd(x, dt, A, B, C, D, state=None, chunk_size: int = CHUNK_SIZE, start
     `[B, S, G, N]`, `D` `[H]`; returns `(output [B, S, H, P], state [B, H, P, N])` in
     `at_least_fp32` of the operands' common dtype, the output unrounded for what a caller adds to it
     (the earlier shards' state, `_ssd`). `starts` `[B, S]` marks packed documents' first tokens,
-    whose entering state drops. The op runs it on mamba_ssm's kernels where their port takes the
+    whose entering state drops. The op runs it on Rime's linear rule where its planner takes the
     call (`recurrence_chunk.SCAN`), on `x`, `B` and `C` in their common dtype; else in
     `at_least_fp32` of it, on the TPU's Pallas kernel where it takes the geometry, else the portable
     math.
@@ -455,8 +456,13 @@ class Mamba2(nn.Module):
                                 conv_bias=bias, pieces=('value', 'key', 'query'), scaled=False, grouped=True)
         return built
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return type(self).__call__ is Mamba2.__call__
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, *, _squares: RmsRead | None = None):
         decode = call.decode
         batch, length, _ = x.shape
         # A server's mixed call runs its rows' conv and scan apart, its projections and norm on its one row.
@@ -496,7 +502,7 @@ class Mamba2(nn.Module):
                                 heads=Heads(self.num_heads, self.n_groups, at))
             if valid is not None:
                 out = jnp.where(valid[:, :, None], out, 0)
-            return self.out_proj(self._gated(out, gate).astype(gate.dtype))
+            return projected_output(self.out_proj, self._gated(out, gate).astype(gate.dtype), None, _squares)
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
         # An initialization runs the general path, where the layer makes its parameters. Rime's staged step
@@ -530,7 +536,9 @@ class Mamba2(nn.Module):
                         named=normed is None)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
-        return self.out_proj((self._gated(out, gate) if normed is None else out).astype(gate.dtype))
+        return projected_output(self.out_proj,
+                                (self._gated(out, gate) if normed is None else out).astype(gate.dtype),
+                                None, _squares)
 
 
 

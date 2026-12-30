@@ -277,7 +277,7 @@ def _turned(memory, frame, *, transpose: bool = False):
     """
     if frame is None:
         return memory
-    from dew.algebra.scan import rotated
+    from dew.nn.kernels.decays import rotated
 
     cos, sin = frame[..., None, :, 0], frame[..., None, :, 1]
     return rotated(memory, cos, -sin if transpose else sin, axis=-2)
@@ -524,12 +524,13 @@ def recurrence_chunk_wu_bwd(k, v, beta, inverse, dw, du, g=None, reads=None, chu
 def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool = False,
                   has_chunks: bool = False, slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0,
                   slots_turns: int = 0, score_tape: bool = False,
-                  readout: str = "after", ranks: int = 1, q_scale: float = 1.0, **attrs):
+                  readout: str = "after", ranks: int = 1, q_scale: float = 1.0, wide: bool = False, **attrs):
     """The carry back's meaning, from the last chunk: each chunk's adjoint of the state it leaves `dH_{c+1}`
     in the tokens' dtype, the entering state's `dH_0`, and `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the
     chunk's decayed scores of the state each query reads, `_scores`; `K_dec = K 2^(g_last - g)`) in the
-    tokens' dtype; `dH_c = 2^g_last dH_{c+1} + Q_dec^T dO` (`Q_dec = Q 2^gq`, `_queried`), less `W^T dV_new`
-    under the delta rule, zero
+    tokens' dtype, or fp32 where its caller reads it `wide` (a linear rule's values' gradient, which a skip's
+    adds to before it rounds); `dH_c = 2^g_last dH_{c+1} + Q_dec^T dO` (`Q_dec = Q 2^gq`, `_queried`), less
+    `W^T dV_new` (its product's operand in the tokens' dtype) under the delta rule, zero
     leaving a chunk that starts a document, a chunk of no tokens passing it on, its own zero; each the
     forward's of its chunk's documents (`_ends`: the scores one document's, `K_dec`'s rows its last
     document's, `Q_dec`'s its first's, `dH_{c+1}`'s term none where a document starts past its first row). A
@@ -590,7 +591,7 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
             before = jnp.where(entered[:, None, None, None], 0.0, before)
         some = some[:, None, None, None]
         return (jnp.where(some, before, dh), dslots, dentries), (jnp.where(some, dh, 0.0).astype(dout.dtype),
-                                                                 dcorrected)
+                                                                 reads + writes if wide else dcorrected)
 
     starts, tokens = _reset(table), table[..., 1]
     loads, stores, adds = _forks(forks, batch, table.shape[1])
@@ -599,7 +600,8 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
     # The carries vary over every manual axis the chunks they read do (a checked map's rows).
     carry = tuple(varying_like(c, *xs) for c in (carry0, dslots, dentries))
     (dh0, dslots, dentries), (exits, dcorrected) = lax.scan(back, carry, xs, reverse=True)
-    dcorrected = _tokened(jnp.moveaxis(dcorrected, 0, 1), at, held, length, dout.dtype)
+    dcorrected = _tokened(jnp.moveaxis(dcorrected, 0, 1), at, held, length,
+                          jnp.float32 if wide else dout.dtype)
     if forks is None:
         return jnp.moveaxis(exits, 0, 2), dh0, dcorrected
     dgiven, dheld = dslots[:, :slots_given], dslots[:, slots_given:]
@@ -612,20 +614,20 @@ def recurrence_chunk_bwd_dq_dh(q, k, dout, w=None, g=None, dh_final=None, chunks
                                decay: str = "per_head",
                                delta_rule: bool = True, readout: str = "after", ranks: int = 1,
                                q_scale: float = 1.0, scores=None, accurate: bool | None = None,
-                               uses_pdl: bool = False):
+                               uses_pdl: bool = False, wide: bool = False):
     """Emit `rime.recurrence_chunk_bwd_dq_dh`: `(dH_{c+1} [B, Hv, NC, Dk, Dv], dH_0, dV_new)`, `dH_{c+1}` the
     tape the WY-key backward reads in the tokens' dtype (fla's `chunk_bwd_dhu`'s), of the scaled
     queries, keys, the output's gradient, `W` under the delta rule, the cumulative decays, the final state's
     gradient where given and a packed row's table where given; a forked call's `forks` table over `given`
     memories and `held`, `dH_0` the given memories' gradients `[B, S', Hv, Dk, Dv]`, the held ones' after, and
     its `entries` documents' entry writes' after them; each query reading the state its `readout` names
-    (`recurrence_chunk_o`'s)."""
+    (`recurrence_chunk_o`'s); `dV_new` fp32 where its caller reads it `wide`."""
     ops = [x for x in (q, k, dout, w, g, dh_final, scores, chunks, forks, turns) if x is not None]
     return _emit("rime.recurrence_chunk_bwd_dq_dh", _dq_dh_decomp, *ops, decay=decay, delta_rule=delta_rule,
                  q_scale=float(q_scale), has_state_out=dh_final is not None, has_chunks=chunks is not None,
                  **({"score_tape": True} if scores is not None else {}),
                  **_slots(forks, given, held, entries, turns), **_readout(readout, ranks),
-                 accurate=accurate, uses_pdl=uses_pdl)
+                 **({"wide": True} if wide else {}), accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = False, readout: str = "after",

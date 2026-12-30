@@ -162,8 +162,8 @@ def test_a_watched_layers_cotangent_is_summarized_as_the_losses_cotangent_there(
 def test_an_adapter_leaves_a_module_it_does_not_reach_on_its_own_route():
     """An adapter's branch intercepts the modules it adapts and those holding them alone
     (`inspection.reaching`): a sparse attention, which no adapter of the projections and experts
-    reaches, keeps Rime's route on sm103 (the branch, an interceptor on Flax's stack, was taken to reach
-    every module, which forced each attention onto XLA's)."""
+    reaches, keeps the route sm103 prefers for it, forced by nothing (the branch, an interceptor on Flax's
+    stack, was taken to reach every module, which forced each attention onto XLA's)."""
     from pathlib import Path
 
     from dew.interop.pretrained import Pretrained
@@ -179,7 +179,7 @@ def test_an_adapter_leaves_a_module_it_does_not_reach_on_its_own_route():
         jax.eval_shape(adapter.model.apply, adapter.variables, jax.ShapeDtypeStruct((2, 256), jnp.int32))
     attention = [route for route in taken if route.choice.value == "attention"]
     assert attention, taken
-    assert all(route.kernel == "rime" and route.forced is None for route in attention), attention
+    assert all(route.kernel == route.preferred and route.forced is None for route in attention), attention
 
 
 def test_overlapping_installations_of_one_interceptor_keep_their_own_reach():

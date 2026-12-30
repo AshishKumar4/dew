@@ -42,6 +42,7 @@ from dew.nn.inputs import (
     document_reach,
 )
 from dew.nn.inspection import INDEXER_COLLECTION, QK
+from dew.nn.joined import projected_output
 from dew.nn.kv_cache import (
     CURSOR,
     KVCache,
@@ -58,7 +59,7 @@ from dew.nn.kv_cache import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.attention import call_visibility, dense_visibility, group_fields
-from dew.nn.norms import LayerNorm, RMSNorm
+from dew.nn.norms import LayerNorm, RMSNorm, RmsRead
 from dew.nn.precision import at_least_fp32, float32_dot_general, float32_einsum, fp32_sum, widened
 
 # dsa_kpool reads INDEXER and the expanded cache below. Reading the registry
@@ -397,7 +398,7 @@ class MultiHeadLatentAttention(LinearProducts):
 
     The query width `qk_nope_head_dim + qk_rope_head_dim` (192 in the released
     V3 configs, past cudnn's tiles) decides the kernel, values padded to it
-    (`widen_value_heads`). A mask materialized outside decode (packed
+    (`one_head_width`). A mask materialized outside decode (packed
     documents, row validity, the selection) takes 'auto' and 'cudnn' to xla.
     """
 
@@ -779,8 +780,16 @@ class MultiHeadLatentAttention(LinearProducts):
                                        self.kv_lora_rank + self.qk_rope_head_dim) + projection_flops(
             context_lengths, self.kv_lora_rank, self.num_heads * (self.qk_nope_head_dim + self.v_head_dim))
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns its output projection's rows unchanged."""
+        return (type(self).__call__ is MultiHeadLatentAttention.__call__
+                and type(self)._attend is MultiHeadLatentAttention._attend
+                and type(self)._output is MultiHeadLatentAttention._output)
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL, prediction_phase: PredictionPhase = "ordinary"):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, prediction_phase: PredictionPhase = "ordinary", *,
+                 _squares: RmsRead | None = None):
         """Project, cache and attend through the latent shell with the kind's candidate selection."""
         batch, length, _ = x.shape
         self._check_call(call, batch, length)
@@ -790,8 +799,7 @@ class MultiHeadLatentAttention(LinearProducts):
         gating = x if gate is None else gate
         latent, rot = self._latents(x, place)
         decode, attention_metadata = call.decode, call.metadata
-        causal, mask, objective = self.causal, None, None
-        unselected = None
+        causal, mask, objective, unselected = self.causal, None, None, None
         implementation = chosen_attention()
         tokens = coordinates_of(attention_metadata, batch, length)
         # Each token's logical place (`Coordinates.places`); a cached call's default is its slot.
@@ -804,8 +812,7 @@ class MultiHeadLatentAttention(LinearProducts):
                   else jnp.asarray(attention_metadata.rotary_positions))
         # jnp splits at indices where torch splits into sizes: one cut point,
         # since the widths add up exactly.
-        q_pass, q_rot = jnp.split(
-            queries, [self.qk_nope_head_dim], axis=-1)
+        q_pass, q_rot = jnp.split(queries, [self.qk_nope_head_dim], axis=-1)
         query_basis, own, prologues = None, False, None
         if decode:
             q_rot, key, value, mask, query_basis, own = self._decode_step(
@@ -861,7 +868,8 @@ class MultiHeadLatentAttention(LinearProducts):
                 if self.sparse:
                     if self._attends_sparsely(selection, length):
                         return self._output(self._sparse_attention(
-                            q_pass, q_rot, latent, rot, selection, index_scores), gating)
+                            q_pass, q_rot, latent, rot, selection, index_scores), gating,
+                            **({} if _squares is None else {"squares": _squares}))
                     keep = selection_mask(selection, length)
                     mask, causal = keep[:, None], False
                     unselected = self._empty_selection(keep, row_valid)
@@ -898,7 +906,8 @@ class MultiHeadLatentAttention(LinearProducts):
         documents = None if unselected is None or segment_ids is None else (segment_ids, row_valid)
         return self._attend(query, key, value, gating, mask, implementation, causal=causal, bias=bias,
                             unselected=unselected, documents=documents,
-                            force_fp32_for_softmax=self.force_fp32_for_softmax, prologues=prologues)
+                            force_fp32_for_softmax=self.force_fp32_for_softmax, prologues=prologues,
+                            **({} if _squares is None else {"squares": _squares}))
 
     def _placed(self, q_rot, rot, positions, reach=None):
         """An uncached call's rope heads at `positions`, their angles and its prologues: the heads as given
@@ -1110,7 +1119,8 @@ class MultiHeadLatentAttention(LinearProducts):
                                  self.attention_chunk)
 
     def _attend(self, query, key, value, gating, mask, implementation, *, causal: bool = False, bias=None,
-                unselected=None, documents=None, force_fp32_for_softmax: bool = True, prologues=None):
+                unselected=None, documents=None, force_fp32_for_softmax: bool = True, prologues=None,
+                squares: RmsRead | None = None):
         """The attention over `key` and `value` and its output projection, sowing the per-head
         maxima QK-Clip reads where a caller opened the collection. A query `unselected` marks reads
         every key alike, the mean of the values, as a selection that chose nothing does in the
@@ -1139,7 +1149,8 @@ class MultiHeadLatentAttention(LinearProducts):
             uniform = (jnp.mean(widened(value), axis=1, keepdims=True)
                        if documents is None else document_means(value, *documents)).astype(attention.dtype)
             attention = jnp.where(unselected, uniform, attention)
-        return self._output(attention, gating)
+        return (self._output(attention, gating) if squares is None
+                else self._output(attention, gating, squares=squares))
 
     def _qk_open(self) -> bool:
         return not self.is_initializing() and self.is_mutable_collection(QK)
@@ -1197,7 +1208,7 @@ class MultiHeadLatentAttention(LinearProducts):
             latent, rot, key_weight, value_weight, selection,
             scale=1.0 / math.sqrt(nope + self.qk_rope_head_dim), precision=self.precision)
 
-    def _output(self, attention, gating):
+    def _output(self, attention, gating, *, squares: RmsRead | None = None):
         """o_proj over the heads' context, gated where it has a gate: by `sigmoid(g_proj(gating))`, the
         layer's input's, under `output_gate`; by `gating`'s own sigmoid, the gate's logits, under
         `query_gate`, in at least float32 and rounded once (modeling_axk2.py:670)."""
@@ -1210,7 +1221,7 @@ class MultiHeadLatentAttention(LinearProducts):
             context = (context.astype(wide) * logistic(gating.astype(wide))).astype(context.dtype)
         elif self.output_gate:
             context = context * logistic(self.g_proj(gating))
-        return checkpoint_name(self.o_proj(context), Residual.O_PROJ)
+        return projected_output(self.o_proj, context, Residual.O_PROJ, squares)
 
 
 def latent_refusals(ctx: MixerContext) -> Mapping[str, object]:
