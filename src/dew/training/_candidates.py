@@ -90,6 +90,7 @@ from dew.training.narrow import (
     stored_root,
 )
 from dew.training.planning import splits
+from dew.training.repricing import Contests
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
 from dew.training.transaction import (
@@ -244,6 +245,8 @@ class Stepping[LossT, EffectsT]:
     shape: RunShape
     validation: Callable[[TrainState], Validation]
     admitting: _cache.Carried
+    contests: Contests = dataclasses.field(default_factory=lambda: Contests(False, False))
+    """The contests the fit running the step admits of its plans (`dew.training.contest.admitted`)."""
     """The trace states the compile this step is made in stood in (`_cache.carried`), which every admission
     of its batches is made under (`dew.training.compiler.admit_batch`): its compile's, its AutoPGLE trial's
     inside the search, and each call's after, whatever the caller holds then, so its verdict's program is

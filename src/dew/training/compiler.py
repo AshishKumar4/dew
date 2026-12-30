@@ -2001,7 +2001,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 gathered_for(candidate.copies), hosted=stepping.resting(candidate.shardings)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
-            remat=self.remat, relaid=settings.diloco is None, ahead=self.ahead,
+            remat=self.remat, relaid=settings.diloco is None, contests=stepping.contests, ahead=self.ahead,
             provisional=provisional, stated_remat=stated, executables=self._executables,
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,

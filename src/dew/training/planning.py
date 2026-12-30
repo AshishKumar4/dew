@@ -103,6 +103,7 @@ from dew.training.memory import (
 )
 from dew.training.policy import Remat
 from dew.training.repricing import (
+    Contests,
     Finer,
     Floor,
     Priced,
@@ -676,6 +677,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the run's state window is laid out again for a step of another split at an update's end (none
     of DiLoCo's groups, whose split their first step binds): a challenger of another split hands the state on
     alike only where it is (`repricing.alike`)."""
+    contests: Contests = Contests(False, False)
+    """Which contests of its plans the fit admits (`dew.training.contest.admitted`), none outside a fit."""
     probes: list[Probe] = dataclasses.field(default_factory=list)
     refusals: list[Exception] = dataclasses.field(default_factory=list)
     lowered: dict[tuple[int, str], Candidate] = dataclasses.field(default_factory=dict)
@@ -2465,8 +2468,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Whether its devices run steps to time against each other (`dew.training.contest`): none a
         compile-only GPU's, nor any under JAX's AutoPGLE, which guides the one plan a search admits
         (`Planned.guided`), no challenger beside it (row 21307: it guided the plan, and a contest could take
-        the challenger it never guided for the rest of the run)."""
-        return not deviceless(self.mesh.devices.flat[0]) and not pgle_runs()
+        the challenger it never guided for the rest of the run), nor any the fit holds no contest of
+        (`contests`), which a search prices by its estimates as a compile-only one does."""
+        return self.contests.challenged and not deviceless(self.mesh.devices.flat[0]) and not pgle_runs()
 
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""

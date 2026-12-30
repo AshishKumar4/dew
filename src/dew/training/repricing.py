@@ -86,6 +86,16 @@ class Floor(NamedTuple):
         return max(self.flops, calls * self.read, calls * self.linked)
 
 
+class Contests(NamedTuple):
+    """Which contests of a step's plans its fit admits (`dew.training.contest.admitted`): a challenger's
+    beside the plan (`challenged`), its stated steps holding a whole one (`ORDER`); and one deferred, its
+    plan's updates alone first (`deferred`, `ALONE`), its steps holding those too. Neither outside a fit, in
+    a resumed one, or in one drawing its pass count a microbatch."""
+
+    challenged: bool
+    deferred: bool
+
+
 class Finer(NamedTuple):
     """The finer split a start on attached GPUs compiled none of (`outpaced`): its split, the place it is
     asked at (the start's, `rung`, as a plan's record states it) and the fewest seconds an update at it takes
@@ -410,9 +420,10 @@ def outpaced(search: FitSearch, coarse: int, split: int, named: list[str]) -> in
     less): priced before the finer compiles, as `FitSearch.repriced` would once it fit, one compile fewer
     (row 20727: 98 s of a two-GPU start's 540). A compile-only search takes it where its estimate at most
     is below that floor (row 21183: against the finer's uncompiled roofline, an estimate); a search on
-    attached GPUs, where only the run's updates time the two (`FitSearch.timed`), takes it where it fits,
-    the finer split held beside it uncompiled with its floor (`Finer`, `FitSearch.finer`), which the run
-    compiles only where the remat's updates read slower than that (`dew.training.contest`). None off a GPU,
+    attached GPUs, where only the run's updates time the two (`FitSearch.timed`), takes it where it fits
+    and the fit admits a deferred contest (`FitSearch.contests`), the finer split held beside it uncompiled
+    with its floor (`Finer`, `FitSearch.finer`), which the run compiles only where the remat's updates read
+    slower than that (`dew.training.contest`); one it admits none of prices by its estimate. None off a GPU,
     where the remat misses, where no floor is read, or where the walk goes on to the finer split."""
     device, start, finer = search.mesh.devices.flat[0], search.rung_now(), search.current()
     if not is_gpu(device.platform):
@@ -430,7 +441,7 @@ def outpaced(search: FitSearch, coarse: int, split: int, named: list[str]) -> in
         target = device_target(device)
         bound = search.floored(target)
         fewest = None if bound is None else bound.seconds(split, folded=False)
-        if fewest is not None and search.timed:
+        if fewest is not None and search.timed and search.contests.deferred:
             search.finer = Finer(split, finer, fewest)
             return at
         if fewest is not None and faster(search, at, Priced(target, split, fewest, bound)):

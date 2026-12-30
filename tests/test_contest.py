@@ -46,7 +46,7 @@ from dew.training.contest import (
 )
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
-from dew.training.repricing import Priced, Tried, alike, attempted
+from dew.training.repricing import Contests, Priced, Tried, alike, attempted
 
 
 @pytest.fixture
@@ -290,7 +290,7 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
     the finer split never compiled; where it is slower, the finer split compiles there, over the state at
     that boundary, and the two contest as any two plans do, the faster taken (row 21183: a two-GPU start
     compiled the finer split first, 98 s of its 540, however fast its remat updated)."""
-    for floor, compiles in ((3.0, False), (1.5, True)):
+    for floor, compiles, room in ((3.0, False, True), (1.5, True, True), (1.5, False, False)):
         ran, settled, compiled = [], [], []
         plan = _contestant(faked, 2.0, "plan", ran, 1, 2)
         challenger = _contestant(faked, 1.0, "challenger", ran, 1, 4)
@@ -299,7 +299,8 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
             compiled.append(state.window_size)
             return challenger
 
-        contest = Contest((plan,), _noted(settled), faked.lay, Deferred(floor, compile_finer))
+        contest = Contest((plan,), _noted(settled), faked.lay,
+                          Deferred(floor, compile_finer, lambda room=room: room))
         run = _held(contest, 1)
         _run(contest, len(ALONE))
         assert ran == ["plan"] * len(ALONE) and settled == [] and compiled == [], ran
@@ -312,8 +313,10 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
         _run(contest, 1 if not compiles else 1 + len(ORDER), state)
         del ran[len(ALONE)]
         if not compiles:
+            # No slower than its floor, or the run's steps left too few for the contest it would run.
+            by = "its floor" if room else "its remaining updates"
             assert compiled == [] and ran[len(ALONE):] == ["plan"], ran
-            assert settled == [("plan", None, Settled("plan", by="its floor", floored=(2.0, floor)), True)]
+            assert settled == [("plan", None, Settled("plan", by=by, floored=(2.0, floor)), True)], settled
         else:
             assert compiled == [boundary], compiled
             assert ran[len(ALONE):] == [("plan", "challenger")[each] for each in ORDER] + ["challenger"], ran
@@ -331,13 +334,32 @@ def test_a_deferred_challenger_its_search_refuses_leaves_the_run_on_its_plan(fak
         raise PlanRefused(())
 
     contest = Contest((_contestant(faked, 2.0, "plan", ran, 1, 2),), _noted(settled), faked.lay,
-                      Deferred(1.5, refused))
+                      Deferred(1.5, refused, lambda: True))
     _held(contest, 1)
     state, _ = _run(contest, len(ALONE))
     _run(contest, 2, state)
     assert ran == ["plan"] * (len(ALONE) + 2), ran
     missed = Settled("plan", by="its challenger's compile", floored=(2.0, 1.5))
     assert settled == [("plan", None, missed, True)], settled
+
+
+def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
+    """What a compile's search reads of the contests its fit admits (`contest.admitted`, which
+    `FitSearch.timed` and `repricing.outpaced` read before any challenger compiles): none outside a fit or
+    in one resumed; a challenger's where its steps left hold a whole contest; a deferred one's where they
+    hold its plan's updates alone first too, as a run of unstated steps does (row 21183: a search deferred a
+    finer split a run could never contest, or contest in time, which it let go)."""
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
+
+    def run(steps: int | None, checkpointed: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(steps=steps, current=0, checkpointed=checkpointed)
+
+    assert contests.admitted(trainer, None) == Contests(False, False)
+    assert contests.admitted(trainer, run(None, checkpointed=True)) == Contests(False, False)
+    assert contests.admitted(trainer, run(len(ORDER) - 1)) == Contests(False, False)
+    assert contests.admitted(trainer, run(len(ORDER))) == Contests(True, False)
+    assert contests.admitted(trainer, run(len(ALONE) + len(ORDER))) == Contests(True, True)
+    assert contests.admitted(trainer, run(None)) == Contests(True, True)
 
 
 def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(faked):
@@ -383,7 +405,7 @@ def test_a_search_under_autopgle_holds_no_challenger_beside_the_plan_it_guides()
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
     search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
                        lambda _: None, trainer.objective, trainer.device_mesh, xla_defaults=False,
-                       narrow=True, ns_group=None, base=None, resumed=None)
+                       narrow=True, ns_group=None, base=None, resumed=None, contests=Contests(True, True))
     assert search.timed
     enabled = jax.config.jax_enable_pgle
     jax.config.update("jax_enable_pgle", True)
