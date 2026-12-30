@@ -59,7 +59,7 @@ from dew.nn.derivatives import Realization, Statement, bind, with_gradients_form
 from dew.nn.host_memory import Index, fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, published
-from dew.nn.kernels.selection import Kernel, Op, Requirement, decided, forced
+from dew.nn.kernels.selection import Kernel, Op, Refusal, Requirement, decided, forced
 from dew.nn.kv_formats import (
     KVDtype,
     ScalePair,
@@ -1380,24 +1380,23 @@ class KVStore:
             scale = None if scale is None else jnp.swapaxes(scale if rows is None else rows.of(scale), 1, 2)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
-    def attends_rows(self, query: jax.Array | jax.ShapeDtypeStruct, softcap: float | None,
+    def list_refusal(self, query: jax.Array | jax.ShapeDtypeStruct, softcap: float | None,
                      sinks: jax.Array | jax.ShapeDtypeStruct | None, *, groups: int | None = None,
-                     band_width: int | None = None, window: int | None = None, carried: bool = False) -> bool:
-        """Plan one list on each shard using its own pages, sinks or carried state and relative band width.
-
-        A dense cache can split a list over devices when each shard holds whole groups.
-        Honor an explicitly requested kernel and the sequence exchange.
-        """
+                     band_width: int | None = None, window: int | None = None, carried: bool = False
+                     ) -> Refusal | None:
+        """Why Rime's launches do not walk `query`'s rows as one list (`attend_rows`), each shard's planned
+        over its own pages, sinks or carried state and band width; None where they do. A dense cache's list
+        splits over devices where each shard holds whole groups."""
         if sequence_shards() > 1 or forced(
                 Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'rime'):
-            return False
+            return Refusal('list', "a mesh splits the sequence, or the run names another decode", INHERENT)
         case = self.case(query, softcap=softcap, arithmetic=False, named='auto', sinks=sinks,
                          band_width=band_width, sources=groups is not None and self.layout.page_size is None,
                          window=window, carried=carried)
         row_shards, _ = query_shards((query.shape[0], *query.shape[2:]))
         if self.layout.page_size is None and groups is not None and groups % row_shards:
-            return False
-        return RIME_ROWS.refused(case) is None
+            return Refusal('groups', f"{row_shards} shards of rows split {groups} groups", INHERENT)
+        return RIME_ROWS.refused(case)
 
     def tile(self, query: jax.Array | jax.ShapeDtypeStruct, softcap: float | None,
              sinks: jax.Array | jax.ShapeDtypeStruct | None) -> int:

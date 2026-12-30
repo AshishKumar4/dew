@@ -431,7 +431,11 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
     """The kernel a run names for its attention reads a block's cached context too, and the read says which
     ran and why another did: Rime's launch where a GPU takes the list, else the block's own read; a named one
     over the context and the block joined, by the attention's own rules, which hand jax.nn's long fp32 sums
-    on a CPU to the reference and refuse a kernel the target has not."""
+    on a CPU to the reference and refuse a kernel the target has not. A row's real keys are one run, which a
+    named kernel is told by how many they are: no mask over them is formed, which cuDNN would read as a dense
+    bias of every query's every key (row 21330)."""
+    from reference_error import equations
+
     valid = np.arange(CONTEXT[1])[None] < np.array([0, 3, 40, CONTEXT[1]])[:, None]
     operands = normal_drawn(0x3C7F, (CONTEXT[0], 8, 4, 64), *((*CONTEXT, 2, 64),) * 2,
                             *((CONTEXT[0], 8, 2, 64),) * 2, dtype=jnp.dtype(dtype))(0)
@@ -442,16 +446,20 @@ def test_a_block_reads_its_context_by_the_attention_kernel_the_run_names(target,
         named_here = {} if name is None else {'attention': name}
         with contextlib.nullcontext() if target is None else generation.assumed(target), (
                 generation.chosen(**named_here)), generation.routes() as routes:
-            jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
+            program = jax.make_jaxpr(functools.partial(beside.apply, valid=valid, mutable=['cache']))(
                 {'cache': cache}, *operands)
-        return [each for each in routes if each.choice == generation.Choice.ATTENTION]
+        return [each for each in routes if each.choice == generation.Choice.ATTENTION], program
 
-    [route] = read(named)
+    [route], _ = read(named)
     assert (route.preferred, route.kernel, route.forced) == (preferred, kernel, named)
     assert (route.refusal is not None) == (kernel != preferred)
     if target is None:
         with pytest.raises(KernelRefused):
             read('cudnn')
+        formed = [made.aval for each in equations(
+            read('rime')[1], prune=lambda each: each.primitive.name == 'composite') for made in each.outvars]
+        masks = [each for each in formed if each.dtype == bool and each.shape[-1:] == (KEPT + 8,)]
+        assert not masks, masks
 
 
 @attending('reference')

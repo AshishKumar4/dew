@@ -37,11 +37,10 @@ from dew.nn.activations import logistic, silu
 from dew.nn.attention import chosen_attention, scaled_dot_product_attention
 from dew.nn.attention_masks import KeySpans
 from dew.nn.dense import Dense, watched_or_owned
-from dew.nn.kernels.generation import INHERENT, Choice, backend, route
+from dew.nn.kernels.generation import Choice, backend, route
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kv_cache import (
     CURSOR,
-    RIME_ROWS,
     CacheSpec,
     KVCache,
     KVSpec,
@@ -183,11 +182,12 @@ def added_norm(norm: nn.Module, x, residual) -> tuple[jax.Array, jax.Array]:
 
 class Context(NamedTuple):
     """A draft layer's context as given: its keys and values `[B, M, kv_heads, head_dim]`, the slots a block
-    after it sees `[B, M]`, and each row's anchor's place `[B]`, its count of context tokens."""
+    after it sees `[B, M]`, None where it sees every one, and each row's anchor's place `[B]`, its count of
+    context tokens."""
 
     keys: jax.Array
     values: jax.Array
-    seen: jax.Array
+    seen: jax.Array | None
     anchor: jax.Array
 
     def attended(self, query, keys, values, precision: PrecisionLike) -> jax.Array:
@@ -215,8 +215,9 @@ class StoredContext:
         store, count = self.store, jnp.minimum(self.anchor, self.store.keys_read)
         # A launch reads 16-bit queries alone (`kv_cache.RIME_READS`), whose products are whole in fp32 at any
         # `precision`; a wider block's are the gathered read's, at its own.
-        declined, named = list_declined(store, query), chosen_attention()
-        if declined is None and named in ('auto', 'rime'):
+        named, declined = chosen_attention(), None
+        if named in ('auto', 'rime') and (
+                declined := store.list_refusal(query, None, None, carried=True)) is None:
             route(Choice.ATTENTION, kernel='rime', forced=None if named == 'auto' else named)
             ends = jnp.broadcast_to(count[:, None], query.shape[:2])
             spans = KeySpans(jnp.zeros_like(ends), ends, None, None, keys=store.keys_read)
@@ -225,7 +226,7 @@ class StoredContext:
                                      carried=block_state(query, keys, values, precision))
         held, stored = store.read(cut=True)
         return read_beside(query, (store.plain(held), keys), (stored, values),
-                           jnp.arange(held.shape[1]) < count[:, None], precision, declined)
+                           jnp.arange(held.shape[1]) < count[:, None], precision, declined, count)
 
 
 class ContextStore(nn.Module):
@@ -348,11 +349,16 @@ class DraftAttention(nn.Module):
         return self.held_context(mixed, valid, rows, dtype, self.context)
 
     def given(self, mixed, valid) -> Context:
-        """The context `mixed` uncached, each real token (`valid`) at its rank among its row's, as a cache
-        holds it, a local layer's last `window` of them alone seen."""
+        """The context `mixed` uncached, each real token (`valid`, every one where None) at its rank among its
+        row's, as a cache holds it, a local layer's last `window` of them alone seen."""
         rows, length = mixed.shape[:2]
         window = self.spec.window if self.local else None
-        real = jnp.ones((rows, length), bool) if valid is None else jnp.asarray(valid, bool)
+        if valid is None:
+            first = 0 if window is None else max(length - window, 0)
+            places = jnp.broadcast_to(jnp.arange(first, length, dtype=jnp.int32), (rows, length - first))
+            count = jnp.full((rows,), length, jnp.int32)
+            return Context(*self.context(mixed[:, first:], places), None, count)
+        real = jnp.asarray(valid, bool)
         places = prefix_sum(real, dtype=jnp.int32) - 1
         keys, values = self.context(mixed, jnp.maximum(places, 0))
         count = jnp.sum(real, axis=1, dtype=jnp.int32)
@@ -371,46 +377,41 @@ class DraftAttention(nn.Module):
         return self.o_proj(attended.astype(x.dtype).reshape(rows, length, spec.num_heads * spec.head_dim))
 
 
-def list_declined(store: KVStore, query) -> Refusal | None:
-    """Why Rime's launch does not walk `store`'s rows for a block's `query` from the block's own softmax
-    (`KVStore.attends_rows`), None where it does."""
-    if store.attends_rows(query, None, None, carried=True):
-        return None
-    case = store.case(query, softcap=None, arithmetic=False, named='auto', sinks=None, carried=True)
-    return RIME_ROWS.refused(case) or Refusal(
-        'list', "a mesh axis splits the block's sequence, or the run names another kernel for its cache's "
-        "reads (`generation.chosen`)", INHERENT, kind='handoff')
-
-
-def read_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array], seen,
-                precision: PrecisionLike = None, declined: Refusal | None = None) -> jax.Array:
+def read_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array],
+                seen: jax.Array | None, precision: PrecisionLike = None, declined: Refusal | None = None,
+                count: jax.Array | None = None) -> jax.Array:
     """A block's queries over the context's keys and its own, as `attended_beside` takes them, by the kernel
     the run names for its attention (`chosen_attention`). Where it names none, or the reference, the one
     softmax over the two where they lie, reported so, on a GPU with what Rime's launch over a store
     `declined` it for. Any other reads the two joined, through the attention's own dispatch, which runs it
-    or refuses the call it does not take."""
+    or refuses the call it does not take: the block's keys first, so a row that sees its context's first
+    `count` `[B]` slots reads one run of keys from the start, stated by its length, where cuDNN would read a
+    mask of it as a dense bias; a mask states a context seen in part alone."""
     named = chosen_attention()
     if named in ('auto', 'reference'):
         handed = declined if named == 'auto' and backend() == 'gpu' else None
         route(Choice.ATTENTION, kernel='reference', preferred=None if handed is None else 'rime',
               refusal=handed, forced=None if named == 'auto' else named)
         return attended_beside(query, keys, values, seen, precision)
-    own = jnp.ones((query.shape[0], keys[1].shape[1]), bool)
-    joined = (jnp.concatenate([part.astype(query.dtype) for part in parts], axis=1)
+    joined = (jnp.concatenate([part.astype(query.dtype) for part in reversed(parts)], axis=1)
               for parts in (keys, values))
+    rows, block = keys[1].shape[:2]
+    real = None if seen is None or count is not None else jnp.concatenate(
+        [jnp.ones((rows, block), bool), seen], axis=1)
     return scaled_dot_product_attention(query, *joined, dtype=query.dtype, precision=precision,
-                                        implementation=named,
-                                        key_valid=jnp.concatenate([seen, own], axis=1))
+                                        implementation=named, key_valid=real,
+                                        key_value_seq_lengths=None if count is None else count + block)
 
 
-def attended_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array], seen,
-                    precision: PrecisionLike = None) -> jax.Array:
+def attended_beside(query, keys: tuple[jax.Array, jax.Array], values: tuple[jax.Array, jax.Array],
+                    seen: jax.Array | None, precision: PrecisionLike = None) -> jax.Array:
     """A block's queries `[B, K, H, D]` over the context's keys and its own, `[B, M, KV, D]` and `[B, K, KV,
     D]`, each where it lies, `[B, K, H, Dv]` in at least fp32: one softmax over both, each context key where
-    `seen` `[B, M]`, the block's every key by every query. The two share one maximum and one mass, so
-    neither is normalized apart and merged after, and no context key is copied beside the block's; a row
-    that sees no context reads its block alone."""
-    logits = (jnp.where(seen[:, None, None, None, :], block_scores(query, keys[0], precision), -jnp.inf),
+    `seen` `[B, M]`, every one where None, the block's every key by every query. The two share one maximum
+    and one mass, so neither is normalized apart and merged after, and no context key is copied beside the
+    block's; a row that sees no context reads its block alone."""
+    context = block_scores(query, keys[0], precision)
+    logits = (context if seen is None else jnp.where(seen[:, None, None, None, :], context, -jnp.inf),
               block_scores(query, keys[1], precision))
     # Every query sees its block, so the maximum is finite whatever it sees of the context.
     peak = jax.lax.stop_gradient(functools.reduce(jnp.maximum, (

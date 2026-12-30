@@ -2260,7 +2260,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
     when a selector asks its plan, of the very launches the call's dispatch makes of its operands,
     `prologues` and `output_hook` (`AttentionCase.declined`, `_rime_declined`): a quantized model's launch,
     or the attention launch; unless `planned` is False, a call whose caller plans the launches it runs
-    itself (a work list's, `KVStore.attends_rows`), or runs none of Rime's (a masked call's), whose case
+    itself (a work list's, `KVStore.list_refusal`), or runs none of Rime's (a masked call's), whose case
     asks Rime's planner nothing (`_planned_by_its_caller`)."""
     tpu = named == "tpu" or generation.backend() == "tpu"
     if tpu:
