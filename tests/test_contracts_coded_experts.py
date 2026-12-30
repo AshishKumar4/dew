@@ -28,15 +28,18 @@ from dew._rime import composites
 from dew.interop import Pretrained, codecs
 from dew.interop.codecs import source_quantization
 from dew.interop.decoder_parts import ExportRefused
+from dew.interop.drawn import initialized
 from dew.interop.sources import load_shards
 from dew.mesh import DEFAULT_RULES
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.coded_rows import coded_rows, fp8_bank_product, fp8_row_codes, rows_dot_general
 from dew.nn.dense import Dense, DenseGeneral
+from dew.nn.expert_parameters import EXPERT_AXES
 from dew.nn.expert_routes import Gathered
 from dew.nn.kept_slices import Kept, KeptSite
-from dew.nn.kernels import bits, formats, generation
+from dew.nn.kernels import bits, formats, generation, mx_quantize
 from dew.nn.kernels.generation import run_precision
-from dew.nn.moe import ExpertMLP, ExpertProjection, expert_projection, inference_exchanges
+from dew.nn.moe import ExpertMLP, ExpertProjection, expert_dispatch, expert_projection, inference_exchanges
 from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, RecipeRefused
 from dew.quantization import QUANTIZATION, InputQuantization, packed_values
 from dew.training import MeshSpec
@@ -153,12 +156,13 @@ def _fp8_product(x, kernel, form: str):
 class _Linears(nn.Module):
     """A Linear, and one of four batches of its own, of the same rows: Dew's, then flax's."""
 
-    product_class: Callable | None = None
+    owned: tuple[str, Callable] | None = None
+    """The field that gives each layer a product of its own, and that product."""
 
     @nn.compact
     def __call__(self, x):
         held = {'use_bias': False, 'dtype': jnp.bfloat16, 'param_dtype': jnp.bfloat16,
-                'dot_general_cls': self.product_class}
+                **({} if self.owned is None else dict([self.owned]))}
         batches = x.reshape(4, -1, x.shape[-1])
         return tuple(out for plain, grouped, owner in ((Dense, DenseGeneral, 'dew'),
                                                        (nn.Dense, nn.DenseGeneral, 'flax'))
@@ -172,7 +176,7 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
     grouped output projection), Dew's or flax's, with their gradients, on par with each block's fp32 sum of
     the codes' products times its fp32 scale (check 1), as vLLM's FP8 products take it. Two terms that cancel
     over the codes leave what those leave, where values rounded to bf16 first left 0.09. A layer whose
-    product is already a quantizer's class is refused."""
+    product is a quantizer's class, or a callable that states no sums to scale, is refused."""
     record = InputQuantization(sites=tuple((f'{owner}_{layer}', 'fp8_rows') for owner in ('dew', 'flax')
                                            for layer in ('grouped', 'plain')), rows=form)
 
@@ -193,14 +197,35 @@ def test_a_bf16_linear_takes_its_fp8_rows_scales_on_its_fp32_sums(form):
 
     assert_as_exact(jax.jit(with_gradients(dew)), jax.jit(with_gradients(stated)), draw,
                     f'a Linear of {form} rows', seeds=16)
-    owned = record.apply(_Linears(product_class=lambda: jax.lax.dot_general))
-    with pytest.raises(ValueError):
-        dew(*draw(0)[:3], model=owned)
+    for owned in (('dot_general_cls', lambda: jax.lax.dot_general),
+                  ('dot_general', lambda *operands, **options: jax.lax.dot_general(*operands, **options))):
+        with pytest.raises(ValueError):
+            dew(*draw(0)[:3], model=record.apply(_Linears(owned)))
     x = jnp.zeros((1, 256), jnp.bfloat16).at[0, :2].set(jnp.asarray([1, 220 / 2048], jnp.bfloat16))
     kernel = jnp.zeros((256, 1), jnp.bfloat16).at[:2, 0].set(jnp.asarray([-48, 448], jnp.bfloat16))
     out = rows_dot_general(form, jax.lax.dot_general, x, kernel, (((1,), (0,)), ((), ())))
     assert_rows_near(np.asarray(out.astype(jnp.float32)), np.asarray(_fp8_product(x, kernel, form)),
                      f'{form} terms that cancel', scaled=2.0**-10)
+
+
+@pytest.mark.parametrize('form', ['fp8', 'fp8_128'])
+def test_a_bf16_head_of_rounded_rows_scores_as_its_output_table_does(form):
+    """A bf16 decoder's untied head whose input its source rounds computes its logits in fp32, unrounded,
+    whichever reads them: its own call, a sampler's, or its output table, a loss's. Neither holds the rounded
+    states in bf16, as the head of an unmarked decoder holds its own."""
+    model = CausalTransformer(emb_features=256, num_heads=2, num_layers=1, vocab_size=96, max_seq_len=16,
+                              tie_embeddings=False, dtype='bfloat16')
+    record = InputQuantization(sites=(('lm_head', 'fp8_rows'),), rows=form)
+    variables = initialized(model, jax.random.key(0))
+    marked, held = record.apply(model), {**variables, QUANTIZATION: record.declared()}
+    hidden = jnp.asarray(np.random.default_rng(0xEAD).standard_normal((3, 5, 256)), jnp.bfloat16)
+    called = marked.apply(held, hidden, method='logits_from_hidden')
+    table = marked.apply(held, method='output_table')
+    assert called.dtype == jnp.float32 and np.any(called != called.astype(jnp.bfloat16).astype(jnp.float32))
+    stated = _fp8_product(hidden, variables['params']['lm_head']['kernel'], form)
+    for scored in (called, table.logits(hidden)):
+        assert_rows_near(np.asarray(scored).reshape(-1, 96), np.asarray(stated).reshape(-1, 96),
+                         f'a head of {form} rows', scaled=1e-5)
 
 
 def _coded_values(rows, form: str):
@@ -297,6 +322,47 @@ def test_an_expert_layer_rounds_its_inputs_as_vllm_does(form, held, routed_by):
     with jax.set_mesh(mesh) if devices > 1 else contextlib.nullcontext(), nn.logical_axis_rules(
             DEFAULT_RULES):
         assert_as_exact(jax.jit(dew), jax.jit(stated), draw, f'{form} experts, {held}, {routed_by}', seeds=16)
+
+
+def test_an_mxfp8_expert_codes_its_weighed_activation_as_its_release_does():
+    """An activation times its routing weight is coded from fp32, in which vLLM forms it: just below the
+    midpoint of two codes it takes the lower, where a rounding to bf16 on the way lands on the midpoint and
+    takes the higher, 11% above."""
+    layer = ExpertMLP(num_experts=2, hidden_features=32, out_features=32, input_format='mxfp8',
+                      dtype=jnp.bfloat16)
+    bank = jnp.zeros((2, 32, 32), jnp.bfloat16)
+    kernels = {'gate_proj': bank.at[0, 0, :2].set(1), 'down_proj': bank.at[0, 0, 0].set(1),
+               'up_proj': bank.at[0, 0, :2].set(jnp.asarray([1, 256], jnp.bfloat16))}
+    x = jnp.zeros((2, 32), jnp.bfloat16).at[:, 0].set(1)
+    weights = jnp.full((2, 1), 0.004633) / jax.nn.silu(1.0)
+    out = layer.apply({'params': {name: {'kernel': each} for name, each in kernels.items()}}, x, weights,
+                      jnp.zeros((2, 1), jnp.int32))
+    np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32))[:, 0], 1.125 * 2.0**-8)
+
+
+@pytest.mark.mesh(devices=2)
+def test_rows_exchanged_as_mxfp8_codes_reach_mxfp8_experts_with_their_routing_weights():
+    """An exchange stated to carry its rows as MXFP8 codes gives experts that weigh their hidden rows the
+    output it gives with the rows carried whole, over rows the codes hold exactly."""
+    draw = np.random.default_rng(0x81FE)
+    x = mx_quantize.decoded(jnp.asarray(draw.standard_normal((8, 64)), jnp.float32), dtype=jnp.bfloat16)
+    kernels = tuple(jnp.asarray(draw.standard_normal((4, *sides)), jnp.bfloat16)
+                    for sides in ((64, 32), (64, 32), (32, 64)))
+    indices = jnp.asarray(np.stack([draw.permutation(4)[:2] for _ in range(8)]), jnp.int32)
+    weights = jnp.asarray(draw.dirichlet(np.ones(2), 8), jnp.float32)
+    project = ExpertProjection('auto', None, jnp.bfloat16, (False,) * 3, activation='swiglu',
+                               swiglu_limit=None, input_format='mxfp8')
+
+    def exchanged(wire):
+        return jax.jit(lambda x, weights, kernels: expert_dispatch(
+            project, x, indices, kernels, tuple(EXPERT_AXES.values()), num_experts=4, dispatch='exchange',
+            output_dtype=jnp.bfloat16, input_weights=weights, gathered_project=project, combined=True,
+            wire=wire, wire_dtype=jnp.bfloat16)[0])(x, weights, kernels)
+
+    with jax.set_mesh(MeshSpec(expert=2).build(jax.devices()[:2])), nn.logical_axis_rules(DEFAULT_RULES):
+        with inference_exchanges():
+            carried, whole = exchanged('mxfp8'), exchanged(None)
+    np.testing.assert_array_equal(*(np.asarray(out.astype(jnp.float32)) for out in (carried, whole)))
 
 
 def test_the_experts_an_adapter_trains_whole_weigh_their_mxfp8_rows_too():

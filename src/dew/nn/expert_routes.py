@@ -367,10 +367,15 @@ class WeighsHidden[Parameters](Protocol):
                  parameters: Parameters) -> tuple[jax.Array, tuple[jax.Array, ...]]: ...
 
 
+def weighs_hidden(project: Callable) -> bool:
+    """Whether `project` takes its rows' routing weights into its hidden rows (`WeighsHidden`)."""
+    return isinstance(project, WeighsHidden) and project.weighs_hidden
+
+
 def weighed_by(project: Callable, weights: jax.Array) -> tuple[jax.Array | None, jax.Array]:
     """The routing `weights` a dispatch hands `project` with its rows, None where it takes none, and those its
     combine sums the projected rows by: ones where the projection weighed them (`WeighsHidden`)."""
-    if isinstance(project, WeighsHidden) and project.weighs_hidden:
+    if weighs_hidden(project):
         return weights, jnp.ones_like(weights)
     return None, weights
 

@@ -29,10 +29,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Sequence
-from typing import Protocol, Self, overload
+from typing import Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -77,6 +78,7 @@ __all__ = [
     "EXACT_FLOAT32",
     "FP32_SUMS",
     "L2NORM_EPS",
+    "SumsWide",
     "ROUNDING_STREAM",
     "WIDE_CPU_ARITHMETIC",
     "accumulated",
@@ -1464,18 +1466,35 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
     return own_preset(dtype)
 
 
-def fp32_result_dot_general(precision: PrecisionLike = None):
-    """Use the layer's promoted operand dtype, widening the accumulation and result to at least FP32."""
-    requested = precision
+@runtime_checkable
+class SumsWide(Protocol):
+    """A Linear's `dot_general` with a policy of its own over its precision and its result, which states its
+    sums without the policy's last rounding: what a caller that scales the sums multiplies by."""
 
-    def dot_general(lhs, rhs, dimension_numbers, precision=None,
-                    preferred_element_type=None):
+    def unrounded(self) -> Callable[..., jax.Array]:
+        """The same product, returning its sums in at least fp32 as they are."""
+        ...
+
+
+@dataclasses.dataclass(frozen=True)
+class _Fp32Result:
+    """`fp32_result_dot_general`'s product at the precision `asked`."""
+
+    asked: PrecisionLike
+
+    def __call__(self, lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None):
         del precision, preferred_element_type  # this head's policy, not the layer's
         return float32_dot_general(lhs, rhs, dimension_numbers,
-                                   precision=operand_precision(lhs.dtype, requested),
+                                   precision=operand_precision(lhs.dtype, self.asked),
                                    preferred_element_type=at_least_fp32(lhs.dtype))
 
-    return dot_general
+    def unrounded(self) -> _Fp32Result:
+        return self
+
+
+def fp32_result_dot_general(precision: PrecisionLike = None) -> _Fp32Result:
+    """Use the layer's promoted operand dtype, widening the accumulation and result to at least FP32."""
+    return _Fp32Result(precision)
 
 
 def scaled(x: jax.Array, factor: float) -> jax.Array:
@@ -2135,25 +2154,35 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
-def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None):
-    """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
-    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
-    IEEE float32 by default, so the sampler and loss read the same logits."""
-    resolved = operand_precision(dtype, precision)
-    rounds = rounds_to_bf16(dtype, precision)
+@dataclasses.dataclass(frozen=True)
+class _HeadDotGeneral:
+    """`head_dot_general`'s product of a model computing in `dtype`, at the precision `asked`."""
 
-    def dot_general(lhs, rhs, dimension_numbers, precision=None,
-                    preferred_element_type=None):
+    dtype: Dtype | None
+    asked: PrecisionLike
+
+    def __call__(self, lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None):
         del precision, preferred_element_type  # this head's policy, not the layer's
-        if rounds:
+        if rounds_to_bf16(self.dtype, self.asked):
             # The bf16 product, exact in fp32 (`bf16_product`).
             return bf16_logits(bf16_dot_general(lhs, rhs, dimension_numbers))
         return accumulated(functools.partial(
             jax.lax.dot_general, dimension_numbers=dimension_numbers,
-            precision=exact_float32(resolved)),
+            precision=exact_float32(operand_precision(self.dtype, self.asked))),
             lhs, rhs, preferred_element_type=at_least_fp32(lhs.dtype))
 
-    return dot_general
+    def unrounded(self) -> _HeadDotGeneral:
+        """The head of a model computing in at least fp32: states a source rounds are no bf16 numbers, so
+        neither they nor their logits round to it, in this call as in the output table every other reader
+        of the logits contracts (`InputQuantizer.reads`)."""
+        return dataclasses.replace(self, dtype=at_least_fp32(self.dtype))
+
+
+def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None) -> _HeadDotGeneral:
+    """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
+    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
+    IEEE float32 by default, so the sampler and loss read the same logits."""
+    return _HeadDotGeneral(dtype, precision)
 
 
 def scaled_logits(logits: jax.Array, scale: jax.Array | None, bias: jax.Array | None) -> jax.Array:

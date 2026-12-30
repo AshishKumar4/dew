@@ -16,7 +16,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import LogicalAxes
 from dew.nn.activations import GatedActivation, gated_product, relu2, swiglu_clamped
-from dew.nn.coded_rows import RoundedRows, fp8_bank_product
+from dew.nn.coded_rows import RoundedRows, coded_from, fp8_bank_product
 from dew.nn.expert_parameters import EXPERT_AXES, Layered
 from dew.nn.expert_routes import Gathered, _scattered, gathered
 from dew.nn.expert_shares import bank_shares, on_shares, summed_shares
@@ -26,7 +26,6 @@ from dew.nn.kernels import formats
 from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.product import SCALE_DEPTH
 from dew.nn.moe import Adapters, _computed, _ExpertKernel, _plain_rows, adapted_rows, expert_projection
-from dew.nn.precision import at_least_fp32
 from dew.nn.residuals import Residual
 
 
@@ -60,7 +59,7 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKe
     rows' own format, each device codes and multiplies its share of the rows, a block's scale its own
     channels' alone, and the shares' fp32 sums are added before their one rounding; any other split leaves
     the product to XLA's (`fp8_bank_product`)."""
-    compute = rounded.x.dtype
+    compute = rounded.compute
 
     def product(rows: RoundedRows, held, table, sizes, wide: bool) -> jax.Array:
         bank, first = (held.stack, held.layer * sizes.shape[0]) if isinstance(held, Layered) else (held, None)
@@ -83,7 +82,7 @@ def _fp8_experts(rounded: RoundedRows, table: Gathered | None, kernel: _ExpertKe
     def shared(x, kernels, sizes, landed, bias) -> jax.Array:
         del landed, bias
         tokens, rows = (x.tokens, x.rows) if isinstance(x, Gathered) else (x, None)
-        out = product(RoundedRows(tokens.astype(compute), rounded.form), kernels[0], rows, sizes,
+        out = product(RoundedRows(tokens.astype(compute), rounded.form, compute), kernels[0], rows, sizes,
                       wide=bool(depth))
         return summed_shares(out, depth, compute)
 
@@ -97,15 +96,15 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
                   adapted: Adapters | None = None) -> jax.Array:
     """An expert MLP's output of `x`'s expert-sorted rows where each product reads its rows rounded to `form`
     (`coded_rows.coded_rows`): the tokens once for the gate and up projections, whichever experts read them,
-    and the hidden activation for the down projection, each product's sums taking its rows' scales before
-    their one rounding. The hidden rows `x` states routing weights of (`Gathered.weights`) take them before
-    both roundings. An adapter's update reads the rows as they are. Its arguments else `gated_experts`',
-    `kernels` a gated MLP's three or a `relu2` one's two."""
+    and the hidden activation for the down projection, coded as wide as its release forms it (`coded_from`),
+    each product's sums taking its rows' scales before their one rounding. The hidden rows `x` states routing
+    weights of (`Gathered.weights`) take them first. An adapter's update reads the rows as they are. Its
+    arguments else `gated_experts`', `kernels` a gated MLP's three or a `relu2` one's two."""
     *opening, down = kernels
     plain = _plain_rows(x, compute)
     rows = plain if isinstance(plain, Gathered) and plain.scales is None else gathered(plain)
     table, source = (rows, rows.tokens) if isinstance(rows, Gathered) else (None, rows)
-    tokens = RoundedRows(source.astype(compute), form)
+    tokens = RoundedRows(source.astype(compute), form, compute)
     project = functools.partial(_coded_projection, group_sizes=group_sizes, compute=compute,
                                 implementation=implementation, precision=precision)
     names = (Residual.UP_PROJ,) if len(opening) == 1 else (Residual.GATE_PROJ, Residual.UP_PROJ)
@@ -121,15 +120,12 @@ def coded_experts(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group
         return (relu2(*made) if len(made) == 1
                 else gated_product(activation)(*swiglu_clamped(made[0], made[1], limit)))
 
-    if by is None:
-        hidden = activated(*made)
-    else:
-        wide = at_least_fp32(compute, by.dtype)
-        hidden = (activated(*(each.astype(wide) for each in made)) * by.astype(wide)[:, None]).astype(compute)
+    hidden = activated(*(each.astype(coded_from(form, compute)) for each in made))
+    hidden = hidden if by is None else hidden * by[:, None].astype(hidden.dtype)
     hidden = hidden if len(made) == 1 else named_gated_product(hidden)
 
     def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
-        return project(RoundedRows(hidden.astype(compute), form), None, down, 'down_proj', scatter=landed)
+        return project(RoundedRows(hidden, form, compute), None, down, 'down_proj', scatter=landed)
 
-    out = _computed(adapted_rows(adapted, len(opening), hidden, down_rows, scatter), compute)
+    out = _computed(adapted_rows(adapted, len(opening), hidden.astype(compute), down_rows, scatter), compute)
     return checkpoint_name(out, Residual.DOWN_PROJ)

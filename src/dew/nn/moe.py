@@ -116,6 +116,7 @@ from .expert_routes import (
     row_placement,
     slot_tokens,
     weighed_by,
+    weighs_hidden,
     with_row_axes,
 )
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
@@ -1900,7 +1901,9 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
         with with_row_axes(axes):
             return projected(rows, read(leaves, wide), runs)
 
-    use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
+    # Rows carried as codes state no routing weights beside them.
+    use_mxfp8 = (wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
+                 and not weighs_hidden(project))
     takes_rows = not (isinstance(project, MxFp8Only) and project.mxfp8_only)
     if most <= share:
         send = routed()
