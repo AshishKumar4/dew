@@ -923,6 +923,39 @@ def test_auto_attention_takes_the_reference_rimes_launch_is_measured_behind_wher
         assert _routed("auto", query, key, **facts) == taken
 
 
+@pytest.mark.parametrize("target", ["sm90", "sm103"], ids=["an H100", "a B300"])
+def test_a_forward_derivative_of_attention_walks_rimes_key_blocks_where_its_reference_is_reverse_only(target):
+    """A bf16 causal call (one row of 8192 queries, 8 heads of 128) differentiated forward
+    (`forward_mode_attention`, an sCM student's JVP), compiled for an H100 or a B300: Rime's, its launch
+    walking its keys a block at a time for its value and its tangent, never the reference the call takes
+    outside forward mode (FlashAttention-3, cuDNN), whose reverse-only rule would take its tangent from the
+    dense reference's probabilities: no compiled value holds the call's `[B, H, Q, K]` scores."""
+    import math
+
+    from kernel_compile import lowered_for
+
+    from dew.telemetry import hlo
+
+    query = jax.ShapeDtypeStruct((1, 8192, 8, 128), jnp.bfloat16)
+    with generation.assumed(target):
+        assert _routed("auto", query, query, causal=True) == {"sm90": "flash", "sm103": "cudnn"}[target]
+        with attention.forward_mode_attention():
+            assert _routed("auto", query, query, causal=True) == "rime"
+
+    def tangent(q, k, v):
+        def attended(q, k, v):
+            return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+        with attention.forward_mode_attention():
+            return jax.jvp(attended, (q, k, v), (q, k, v))[1]
+
+    compiled = lowered_for(tangent, (query, query, query), target).compile()
+    scores = 8 * 8192 * 8192
+    held = [tuple(op.proto.shape.dimensions) for module in hlo.compiled_modules(compiled)
+            for op in hlo.instructions(module) if math.prod(op.proto.shape.dimensions) >= scores]
+    assert not held, held
+
+
 def test_a_b300_calls_cudnn_default_lowers_where_this_hosts_cudnn_plans_and_refuses_elsewhere():
     """A bf16 causal call on a compile-only B300, whose default is cuDNN's (`MEASURED_REFERENCES`): it lowers
     on cuDNN where this host's cuDNN plans with no device (`dew._cache.deviceless_cudnn` None), and elsewhere
