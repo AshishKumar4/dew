@@ -101,10 +101,11 @@ def _run(contest: Contest, calls: int, state=None) -> tuple[SimpleNamespace, lis
 
 
 class _Run:
-    """A fit's run as a contest reads it (`dew.training._fit.FitRun`): its steps and what each launches."""
+    """A fit's run as a contest reads it (`dew.training._fit.FitRun`): its steps, what each launches and runs
+    beside its batch, and each one's split."""
 
     def __init__(self):
-        self.compiled, self.launched = CodeBounded(), {}
+        self.compiled, self.launched, self.programs, self.splits = CodeBounded(), {}, set(), {}
 
 
 def _held(contest: Contest, code: int, run: _Run | None = None, signature: str = "signature") -> _Run:
@@ -282,7 +283,6 @@ def test_a_contests_runs_steps_launch_its_plans_record_made_once(faked):
     plans = (_contestant(faked, 2.0, "plan", ran, 3, 2), _contestant(faked, 1.0, "challenger", ran, 4, 4))
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _Run()
-    run.splits, run.programs = {}, set()
     FitRun.hold_step(run, "signature", (contest, contest.counted), object(), None, "program")
     assert run.launched == {"signature": "plan"} and run.compiled.bytes == 7 and run.splits == {}
     _run(contest, len(ORDER))
