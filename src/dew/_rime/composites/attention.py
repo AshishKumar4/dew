@@ -1360,7 +1360,7 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     if initial is not None:
         acc = operands[at + 2] if initial == "carried_values" else None
         carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
-    (gate_values,), at = _take_optional(operands, at, gate is not None)
+    gating = None if gate is None else Gate(operands[at], gate, 1.0 if output_scale is None else output_scale)
     del codes
     cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
     keys = cache.rows(k, k_scale)
@@ -1378,9 +1378,7 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     out, lse, _ = _surface_forward_f32(walk, sinks=None if split else sink,
                                        carried=None if split else carried)
     if not split:
-        if gate is not None:
-            out = gate_applied(out, Gate(gate_values, gate, 1.0 if output_scale is None else output_scale))
-        return out.astype(q.dtype), lse
+        return (out if gating is None else gate_applied(out, gating)).astype(q.dtype), lse
     batch, queries, heads, width = out.shape
     splits = max(1, requested_splits)
     partials = jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width)
@@ -1528,16 +1526,16 @@ def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array,
         outs.append(means.finished(acc, total))
         totals.append(total)
         at += 2 if initial == "carried" else 3
-    (gate_values,), _ = _take_optional(rest, at, gate is not None)
+    gating = None if gate is None else Gate(rest[at], gate, 1.0 if output_scale is None else output_scale)
     merged, total, anchor = means.merged_state(
         jnp.concatenate(outs, axis=2), jnp.concatenate(totals, axis=-1), jnp.concatenate(anchors, axis=-1),
         means.Units(math.log(2.0), compensated=False), axis=2)
     some = means.holding(total)
     lse = jnp.where(some, anchor + jnp.log2(jnp.where(some, total, 1.0)), -jnp.inf)
-    if gate is not None:
+    if gating is not None:
         # The gate bshd, each head's rows laid as the merge's `[B * H, T]`.
-        laid = jnp.swapaxes(gate_values, 1, 2).reshape(rows, queries, gate_values.shape[-1])
-        merged = gate_applied(merged, Gate(laid, gate, 1.0 if output_scale is None else output_scale))
+        laid = jnp.swapaxes(gating.values, 1, 2).reshape(rows, queries, gating.values.shape[-1])
+        merged = gate_applied(merged, gating._replace(values=laid))
     return merged.astype(_out_dtype), lse
 
 

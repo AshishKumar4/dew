@@ -707,26 +707,25 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         # Rime's launch gates its output (`_rime_gate`); any other entrywise hook its output takes past it.
         launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
                          else None)
+        if (quantized or decoding) and hooks is not None:
+            # Neither the quantized launch nor the decode's takes a prologue: their operands prologued here.
+            query = prologued(query, hooks[0].fn, hooks[0].sides)
+            key = prologued(key, hooks[1].fn, hooks[1].sides)
         if quantized:
             from . import attention_quantized
 
             # A quantized model's products on Rime's quantized launch (A3), of its prologued operands.
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap, fill=fill)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         if decoding:
-            if hooks is not None:
-                query = prologued(query, hooks[0].fn, hooks[0].sides)
-                key = prologued(key, hooks[1].fn, hooks[1].sides)
             keyed = in_key and (hooks is None or hooks[1].fn is None)
             cache = composites.DecodeCache(key, None if keyed else value,
                                            value_dim=value.shape[-1] if keyed else None)
             out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap,
                                         precision=precision, gate=launched_gate)
-            past = gate is not None and launched_gate is None
-            return (output_hooked_rows(out, gate.fn, gate.sides) if past else out).astype(value.dtype)
+            if gate is not None and launched_gate is None:
+                out = output_hooked_rows(out, gate.fn, gate.sides)
+            return out.astype(value.dtype)
         fused, keyed = {}, in_key
         if hooks is not None:
             launched = rime_prologues(hooks[0], hooks[1], query, key)
