@@ -932,11 +932,11 @@ def test_a_local_saves_write_holds_no_array_it_was_handed_on_the_devices_while_i
         assert report["indexed"] == [True, True] and report["pending"], report
         assert report["before"] == 2 and report["remaining"] == 0, report
         assert report["held"] and report["key_held"], report
-        # Through the local tier's own manager, its directory signals contracted under its own rank's and
-        # directory's namespace, which no other pool shares (one's cleanup once took a key two pools of
-        # one shared under the other's wait).
-        assert report["contracted"] and set(report["contracted"]) == {report["prefix"]}, report
-    assert pool[0]["prefix"] != pool[1]["prefix"], pool
+        # Through the local tier's own manager, its directory signals contracted under one namespace, and a
+        # second handle's on the same rank, over a directory of its own, under another (one's cleanup once
+        # took a key two pools of one shared under the other's wait).
+        assert len(set(report["contracted"])) == len(set(report["beside"])) == 1, report
+        assert set(report["contracted"]).isdisjoint(report["beside"]), report
 
 
 @pytest.mark.distributed

@@ -315,7 +315,7 @@ def mode_pending_local(args) -> dict:
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from orbax.checkpoint._src.futures import future
 
-    from dew.checkpoints import Checkpoints, _local, submesh
+    from dew.checkpoints import Checkpoints, submesh
     from dew.checkpoints.submesh import omitted_replicas
 
     own = [sorted((device for device in jax.devices() if device.process_index == rank), key=lambda d: d.id)
@@ -376,8 +376,19 @@ def mode_pending_local(args) -> dict:
     restored = manager.restore(1, args=ocp.args.PyTreeRestore(restore_args={
         "x": ocp.ArrayRestoreArgs(sharding=placed, global_shape=values.shape, dtype=np.float32),
         "key": ocp.ArrayRestoreArgs(sharding=placed, global_shape=words.shape, dtype=words.dtype)}))
+    # A second handle's local tier on this rank, over a directory of its own, saving the same step: the
+    # namespace its signals go by.
+    contracted, namespaces[:] = list(namespaces), []
+    other = Checkpoints(f"{args.local_dir}-other/run", local_directory=f"{args.local_dir}-other", local_every=1)
+    beside = other._open_local()
+    contracting.start()
+    try:
+        beside.save(1, args=ocp.args.PyTreeSave({"x": restored["x"]}))
+        beside.wait_until_finished()
+    finally:
+        contracting.stop()
     return {"indexed": indexed, "pending": pending, "before": before, "remaining": remaining,
-            "contracted": namespaces, "prefix": _local.prefix(kept),
+            "contracted": contracted, "beside": namespaces,
             "held": all(np.array_equal(np.asarray(shard.data), values[shard.index])
                         for shard in restored["x"].addressable_shards),
             "key_held": all(np.array_equal(np.asarray(shard.data), words[shard.index])
