@@ -1381,6 +1381,63 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
+@pytest.mark.parametrize("hooks", [FORMED[0], WHOLE], ids=["delta rule", "write gate and skip"])
+def test_a_call_of_16_bit_keys_and_fp32_values_launches_rime_in_their_common_dtype(hooks):
+    """A call of bf16 queries and keys and fp32 values on Rime's launches, at an H100's facts and lowered to
+    their composites' meaning off a GPU: its launches take the operands' common dtype, fp32, the one its
+    planner is asked of (`port_case`; `rime_rule`'s `dtype`), and a skip's wide read of its values none
+    narrower: its output and every operand's gradient as exact as the portable math's (check 1). Launched
+    in the keys' bf16, its values rounded to it, they were not."""
+    from generation_support import rime_routes
+
+    def drawn(seed):
+        (given,) = draw(hooks, packed=False, seed=seed, value_width=16)
+        given = dataclasses.replace(given, query=jnp.asarray(given.query, jnp.bfloat16),
+                                    key=jnp.asarray(given.key, jnp.bfloat16))
+        return given, cotangents(given, seed)
+
+    def on(kernel):
+        def run(given):
+            with rime_routes("sm90"):
+                return chunk_on(kernel, hooks, given, chunk_size=CHUNK)
+        return run
+
+    assert_as_exact(jax.jit(with_gradients(on('rime'))), jax.jit(with_gradients(on('xla'))), drawn,
+                    "16-bit keys and fp32 values on Rime's launches", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+
+
+def test_a_16_bit_skips_training_compiles_its_values_gradient_wide():
+    """A bf16 step write gate with a skip, its forward and gradient compiled for an H100
+    (`kernel_compile.lowered_for`), read at the launches XLA makes of Rime's recurrence composites: its
+    backward emits its values' gradient `dV_new` fp32 (`bwd_dq_dh`'s `wide`), which the skip's adds to before
+    it rounds, no fallback to the portable math among them."""
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch, typed
+
+    (given,) = draw(WHOLE, packed=False, seed=0, value_width=16)
+    given = dataclasses.replace(given, **{name: jnp.asarray(getattr(given, name), jnp.bfloat16)
+                                          for name in ('query', 'key', 'value')})
+    shaped = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (given, cotangents(given, 0)))
+
+    def launch(operation):
+        name = rime_launch(operation)
+        if name != "rime.recurrence_chunk_bwd_dq_dh":
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+        return typed(operation.results), "wide" in attrs and ir.BoolAttr(attrs["wide"]).value
+
+    with generation.routes() as found:
+        launches = reached_operations(lowered_for(jax.jit(with_gradients(
+            lambda given: chunk(WHOLE, given, chunk_size=CHUNK))), shaped, "sm90"), launch)
+    assert {route.kernel for route in found if route.choice in ("ssd", "gated_delta_rule")} == {"rime"}, found
+    backward = [results for results, wide in launches if wide]
+    assert backward and all(results[2][1] == "f32" for results in backward), launches
+
+
 def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
     zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)
@@ -1404,6 +1461,15 @@ def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
     assert gradient[8, 0] in (big, np.inf)
 
 
+def _value_gradient(run, hooks, operands):
+    """The gradient of `run(hooks, operands)`'s output summed, its cotangent ones, in the values."""
+    def loss(value):
+        out, _ = run(hooks, dataclasses.replace(operands, value=value))
+        return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
+
+    return jax.grad(loss)(operands.value)
+
+
 def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     """A 16-bit value both the recurrence writes and the skip adds (`D v`), their value gradients nearly
     cancelling (`D` near -1 against a write gate near 1): its gradient sums both in the working precision and
@@ -1416,26 +1482,23 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 1, 8), jnp.float32))
 
-    def gradient(run, operands):
-        def loss(value):
-            out, _ = run(hooks, dataclasses.replace(operands, value=value))
-            return jnp.sum(out.astype(jnp.promote_types(out.dtype, jnp.float32)))
-
-        return jax.grad(loss)(operands.value)
-
-    dew = jax.jit(lambda x: gradient(lambda hooks, x: chunk_on('xla', hooks, x), x))(operands)
-    reference = jax.jit(lambda x: gradient(token_by_token, x))
+    dew = jax.jit(lambda x: _value_gradient(lambda hooks, x: chunk_on('xla', hooks, x), hooks, x))(operands)
+    reference = jax.jit(lambda x: _value_gradient(token_by_token, hooks, x))
     with jax.enable_x64(new_val=True):
         truth = reference(widened((operands,))[0])
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
 
 
-def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round():
+@pytest.mark.parametrize("read", ["output", "value gradient"])
+def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round(read):
     """A 16-bit write gate's call with a skip (`D v`) on Rime's launches, at an H100's facts and lowered to
     their composites' meaning off a GPU, whose write and skip nearly cancel (`D` near -1 against a write gate
-    near 1): its launches' output stays wide where the skip adds to it in the working precision, and rounds
-    once, as the recurrence a token at a time does. Rounded to bf16 before the skip's sum, the output kept
-    none of the launches' low bits: Mamba-2's step write gate's output 28 times the reference's."""
+    near 1): its launches' output, and the values' gradient through them (`dV_new`), stay wide where the
+    skip's adds to them in the working precision, and round once, as the recurrence a token at a time does.
+    Rounded to bf16 before the skip's sum, each kept none of the launches' low bits: Mamba-2's step write
+    gate's output 28 times the reference's. Its output's cotangent is ones, exact in bf16, the dtype the
+    launches' products read it in (`rime_delta._backward`'s fast-form contract): the gradient's site is
+    `dV_new`'s own rounding, not a wide cotangent's."""
     from generation_support import rime_routes
 
     hooks = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True)
@@ -1445,12 +1508,16 @@ def test_a_write_and_a_skip_of_one_value_on_rimes_launches_add_before_they_round
                      beta=jnp.full((1, 1, 1), 0.99609375, jnp.bfloat16),
                      skip=jnp.array([-0.9999], jnp.float32), state=jnp.zeros((1, 1, 16, 16), jnp.float32))
 
+    def read_of(run, operands):
+        return run(hooks, operands)[0] if read == "output" else _value_gradient(run, hooks, operands)
+
     with rime_routes("sm90"):
-        dew = jax.jit(lambda x: chunk_on('rime', hooks, x)[0])(operands)
-    reference = jax.jit(lambda x: token_by_token(hooks, x)[0])
+        dew = jax.jit(lambda x: read_of(lambda hooks, x: chunk_on('rime', hooks, x), x))(operands)
+    reference = jax.jit(lambda x: read_of(token_by_token, x))
     with jax.enable_x64(new_val=True):
         truth = reference(widened((operands,))[0])
-    assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip on Rime')
+    assert_rounds_where_the_reference_does(dew, reference(operands), truth,
+                                           f'a write and a skip on Rime, {read}')
 
 
 def test_a_step_write_gates_chunked_reference_is_its_recurrence_where_it_rounds_nothing():

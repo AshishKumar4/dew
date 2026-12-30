@@ -28,7 +28,7 @@ from .kernels import formats
 from .kernels.combined import Combined, summed_routes, weighted
 from .kernels.routed import gather_dot, routed_kernel, routes_summed
 from .precision import at_least_fp32, widened
-from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
+from .sharding import checked, explicit_placement, mapped_part, spec_partitions, varying, with_partitions
 
 
 def _permutation(*, padded: bool):
@@ -456,6 +456,22 @@ def row_placement() -> RowPlacement:
     """Manual mesh axes classified as input-varying or input-replicated in the enclosing expert scope."""
     held = _ROW_PLACEMENT.get()
     return RowPlacement() if held is None else held
+
+
+def entered_rows(operands: tuple, mesh: jax.sharding.AbstractMesh) -> RowPlacement:
+    """The placement of an expert map's input rows over the manual axes enclosing it (`mesh`'s), its
+    `operands` their input tensors (`input_operands`): exact from `sharding.varying` where the map is checked,
+    an axis they vary along varying and the rest replicated; else the enclosing expert scope's
+    (`row_placement`), no unchecked axis guessed. The one classification every expert map's entry reads: the
+    dispatch's and a map over shares of a bank's (`expert_shares.on_shares`), each declaring beside it only
+    the placement it changes."""
+    outer = frozenset(mesh.manual_axes)
+    if not outer:
+        return RowPlacement()
+    if checked():
+        var = varying(*operands) & outer
+        return RowPlacement(tuple(sorted(var)), tuple(sorted(outer - var)))
+    return row_placement()
 
 
 @contextlib.contextmanager
