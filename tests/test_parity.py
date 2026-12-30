@@ -135,7 +135,8 @@ def test_a_looks_interval_holds_errors_float64_scales_into_its_subnormals():
 def test_each_leafs_interval_read_beside_every_others_is_its_own_bootstraps():
     """The one stream every leaf and reference is resampled by gives each the interval of its own seeds
     resampled alone, summed by their logs: errors alike, heavy-tailed, exact on some seeds or past float64's
-    range apart, at a count of seeds one chunk of the stream holds and at one it does not."""
+    range apart, against a reference, against it the other way round and over half the seeds, at a count of
+    seeds one chunk of the stream holds and at one it does not."""
     from reference_error import assert_rows_near
     from scipy.special import logsumexp
 
@@ -146,14 +147,15 @@ def test_each_leafs_interval_read_beside_every_others_is_its_own_bootstraps():
         mine, theirs = (shared + rng.standard_normal((count, 4)) for _ in range(2))
         mine[::3, 2] = theirs[::3, 2] = -np.inf
         mine[1, 3] = theirs[1, 3] = 900.0
-        picks = np.random.default_rng(0).integers(0, count, (parity.BOOTSTRAP, count))
-        alone = [np.quantile(np.exp((logsumexp(mine[picks, leaf], axis=1)
-                                     - logsumexp(theirs[picks, leaf], axis=1)) / 2),
-                             (tails[0], 1 - tails[1])) for leaf in range(4)]
-        found = parity._shared_intervals([(mine, theirs), (theirs, mine), (mine, theirs)], tails,
-                                         parity.BOOTSTRAP)
-        for part in (found[0], found[2]):
-            assert_rows_near([each[1:] for each in part], alone, f"{count} seeds", scaled=1e-12)
+        parts = [(mine, theirs), (theirs, mine), (mine[:count // 2], theirs[:count // 2])]
+        for (ours, other), found in zip(parts, parity._shared_intervals(parts, tails, parity.BOOTSTRAP),
+                                        strict=True):
+            picks = np.random.default_rng(0).integers(0, len(ours), (parity.BOOTSTRAP, len(ours)))
+            alone = [np.quantile(np.exp((logsumexp(ours[picks, leaf], axis=1)
+                                         - logsumexp(other[picks, leaf], axis=1)) / 2),
+                                 (tails[0], 1 - tails[1])) for leaf in range(4)]
+            assert_rows_near([each[1:] for each in found], alone, f"{len(ours)} of {count} seeds",
+                             scaled=1e-12)
 
 
 def test_an_infinite_value_fails_a_look_not_finite_with_no_ratio_read():

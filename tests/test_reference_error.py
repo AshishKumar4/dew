@@ -2,6 +2,7 @@
 must refuse, and the rounding it must admit."""
 
 import json
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +15,8 @@ from reference_error import (
     FACTOR,
     PARITY,
     GateFailure,
+    TruthAndTerms,
+    _read_again,
     as_given,
     assert_as_exact,
     assert_within_roundings,
@@ -332,21 +335,22 @@ def test_check_1_sizes_a_row_that_cancels_behind_its_final_sum_by_the_sites_own_
     """A site's own terms program (`assert_as_exact`'s `terms`): the traced terms are a leaf's final
     sums' alone, so rows that cancel before a further product (`mixed`, as an attention query that keeps
     one key cancels its logit gradient before dQ sums it) have none and fail as rows of float64 zero; the
-    site's own terms, carried through the cancellation, size them, and nothing else is admitted: a
-    dropped term there is refused, a residue on rows whose terms are zero too is refused, and terms of
-    another tree are refused at the site."""
+    site's own terms, carried through the cancellation, size them, given alone or beside the truth by one
+    program (`TruthAndTerms`), and nothing else is admitted: a dropped term there is refused, a residue on
+    rows whose terms are zero too is refused, and terms of another tree are refused at the site."""
     reference = mixed(cancelling(split=False))
     with pytest.raises(GateFailure):
         assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "traced terms", seeds=16,
                         terms=True)
-    assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "the site's terms", seeds=16,
-                    terms=mixed_terms)
-    with pytest.raises(GateFailure):
-        assert_as_exact(mixed(cancelling(split=True, leak=True)), reference, cancelling_draw, "a leaked term",
-                        seeds=16, terms=mixed_terms)
-    with pytest.raises(GateFailure):
-        assert_as_exact(mixed(cancelling(split=True, residue=1e-20)), reference, cancelling_draw,
-                        "a residue on rows of no terms", seeds=16, terms=mixed_terms)
+    for terms in (mixed_terms, TruthAndTerms(lambda x, w: (reference(x, w), mixed_terms(x, w)))):
+        assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "the site's terms",
+                        seeds=16, terms=terms)
+        with pytest.raises(GateFailure):
+            assert_as_exact(mixed(cancelling(split=True, leak=True)), reference, cancelling_draw,
+                            "a leaked term", seeds=16, terms=terms)
+        with pytest.raises(GateFailure):
+            assert_as_exact(mixed(cancelling(split=True, residue=1e-20)), reference, cancelling_draw,
+                            "a residue on rows of no terms", seeds=16, terms=terms)
     with pytest.raises(ValueError):
         assert_as_exact(mixed(cancelling(split=True)), reference, cancelling_draw, "another tree", seeds=16,
                         terms=lambda x, w: mixed_terms(x, w)["rows"])
@@ -952,3 +956,22 @@ def test_a_chain_within_its_roundings_holds_and_one_past_them_or_past_the_normal
         assert_within_roundings(off, truth, roundings=2, dtype=np.float32)
     with pytest.raises(AssertionError):
         assert_within_roundings(np.float32(1e-40), np.float64(1e-40), roundings=1, dtype=np.float32)
+
+
+def test_a_sites_scale_is_walked_once_at_a_seed_classed_and_judged_and_held_no_longer():
+    """A weighed site's own rounding scale is walked once at a seed its weighing reads twice, held from the
+    first read to the second alone, and at a seed read once is never held."""
+    walked = []
+
+    class Scale:
+        """A scale a weak reference can follow."""
+
+    def scale(inputs, seed):
+        walked.append(seed)
+        return Scale()
+
+    read = _read_again(scale, {1})
+    twice, once = (weakref.ref(read(None, seed)) for seed in (1, 2))
+    assert twice() is not None and once() is None
+    assert read(None, 1) is not None
+    assert twice() is None and walked == [1, 2]
