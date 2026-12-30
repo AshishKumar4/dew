@@ -9,7 +9,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
-- The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 21283, 21304, 5284, 5285]
+- The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 21283, 5284, 5285]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 21300]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 21281, 21282, 21284]
@@ -68,7 +68,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21338]
+- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [21338, 21354]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -90,7 +90,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - Final post18 native wheels and Python correction. [19945]
-- Dew's CI, test cache and compile-ahead tests. [11756, 14356, 21337]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [21319]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
+- Dew's CI, test cache and compile-ahead tests. [11756, 14356]
