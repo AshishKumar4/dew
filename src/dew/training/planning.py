@@ -102,7 +102,7 @@ from dew.training.memory import (
 from dew.training.policy import Remat
 from dew.training.repricing import (
     Contests,
-    Finer,
+    Deferral,
     Floor,
     Priced,
     Updated,
@@ -385,8 +385,8 @@ class Planned:
     """The plan at another place a reprice on attached GPUs fit at and its screen kept
     (`FitSearch.challenger`), held beside this one till the two's updates tell them apart
     (`dew.training.contest`, row 21134)."""
-    finer: Finer | None = None
-    """The finer split its start compiled none of on attached GPUs (`repricing.outpaced`)."""
+    deferral: Deferral | None = None
+    """The place its search held uncompiled beside it on attached GPUs (`repricing.Deferral`)."""
 
     @property
     def judged(self) -> jax.stages.Compiled:
@@ -675,7 +675,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Whether the run's state window is laid out again for a step of another split at an update's end (none
     of DiLoCo's groups, whose split their first step binds): a challenger of another split hands the state on
     alike only where it is (`repricing.alike`)."""
-    contests: Contests = Contests(False, False)
+    contests: Contests = Contests()
     """Which contests of its plans the fit admits (`dew.training.contest.admitted`), none outside a fit."""
     probes: list[Probe] = dataclasses.field(default_factory=list)
     refusals: list[Exception] = dataclasses.field(default_factory=list)
@@ -716,9 +716,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The first place a reprice on attached GPUs fit at whose screen kept it and that hands the state on as
     the fit does (`repricing.attempted`): its plan, which only its updates against the fit's tell apart
     (`dew.training.contest`, row 21134)."""
-    finer: Finer | None = None
-    """The finer split a start on attached GPUs compiled none of, its remat at the split before taken
-    (`repricing.outpaced`): compiled where the run's updates read slower than its floor."""
+    deferral: Deferral | None = None
+    """The place a search on attached GPUs held uncompiled beside the plan it took (`repricing.outpaced`,
+    `repricing.attempted`): compiled where the run's updates read slower than its floor."""
     sampled: Companion | None = None
     commit: Companion | None = None
     prepare: Companion | None = None
@@ -1528,7 +1528,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit) is below the fit's update at fewest (`Priced`, `cheaper`), every process alike, the first that
         fits taken only where its own update at most is below the fit's at fewest (`repricing.faster`). A
         GPU's step alone, its compiled programs priced as their modules state their work, its weight gathers
-        read and each on the links it crosses (`repricing.priced_gathers`); after fits."""
+        read and each on the links it crosses (`repricing.priced_exchanges`); after fits."""
 
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
         coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
@@ -1627,7 +1627,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         the fit `priced` reads at fewest (`Priced`): its floor (`Priced.floor`, no place of the step updates
         in less; once a call where its split folds its gathers) below it, every process alike; a place of a
         step no floor is read of may (row 21183: screened by its uncompiled roofline, an estimate, a faster
-        place was never compiled)."""
+        place was never compiled). On attached GPUs every place may: the fit's figure is an estimate, no
+        bound of its update, and only its timed updates rule a place out (row 21331,
+        `dew.training.contest`)."""
+        if self.timed:
+            return True
         bound = None if priced.floor is None else priced.floor.seconds(split, folded=split in self.folded)
         if not all(self.gather(bound is None or bound < priced.fewest)):
             return False
@@ -2473,4 +2477,4 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fitted, (candidate, executable, options), sampled, commit, prepare = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
         return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
-                       commit=commit, prepare=prepare, challenger=self.challenger, finer=self.finer)
+                       commit=commit, prepare=prepare, challenger=self.challenger, deferral=self.deferral)

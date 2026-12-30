@@ -1046,8 +1046,9 @@ class FitRun:
             pass  # The state the step it runs returned, or a DiLoCo group's.
         elif isinstance(step, Contest) and step.taken is None and not branched():
             size = int(state.window_size)
-            opened = bool(update_open(state, "a contest's next update"))
-            key = signature if step.met(size, opened) else (signature, size // accumulation)
+            update = update_open(state, "a contest's next update")
+            opened = bool(update)
+            key = signature if step.met(size, update) else (signature, size // accumulation)
         else:
             split = (None if (stated := plan()) is None else stated.split) if held is None else (
                 step.plan.planned.split if isinstance(step, Contest) else self.splits.get(signature))

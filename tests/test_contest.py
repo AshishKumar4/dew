@@ -26,7 +26,7 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory, Phase as DataPhase, Steps, phases
 from dew.data.compile import compile
 from dew.data.dataset import Loader
-from dew.state import TrainState
+from dew.state import Open, TrainState
 from dew.training import Layout, Trainer, TrainerAdvanced, contest as contests
 from dew.training._fit import FitRun
 from dew.training.budget import Pause
@@ -46,7 +46,7 @@ from dew.training.contest import (
 )
 from dew.training.memory import CodeBounded
 from dew.training.planning import FitSearch, PlanRefused
-from dew.training.repricing import Contests, Priced, Tried, alike, attempted
+from dew.training.repricing import Contests, Deferral, Floor, Priced, Tried, alike, attempted
 
 
 @pytest.fixture
@@ -55,7 +55,8 @@ def faked(monkeypatch) -> SimpleNamespace:
     boundary, the fake state's own; and the layouts it asks (`lay`), each a new window size."""
     held = SimpleNamespace(now=0.0, laid=[])
     monkeypatch.setattr(contests, "time", SimpleNamespace(perf_counter=lambda: held.now))
-    monkeypatch.setattr(contests, "update_open", lambda state, phase: state.open)
+    monkeypatch.setattr(contests, "update_open",
+                        lambda state, phase: Open(int(state.open), update=state.update))
 
     def lay(state, window):
         held.laid.append(window)
@@ -82,7 +83,10 @@ def _contestant(faked: SimpleNamespace, seconds: float, name: str, ran: list[str
         ran.append(name)
         faked.now += seconds
         within = (state.within + 1) % calls
-        return SimpleNamespace(open=within > 0, within=within, window_size=object()), jnp.zeros(())
+        # An update named by the updates committed before it, one more where this call commits.
+        update = state.update + (within == 0)
+        stepped = SimpleNamespace(open=within > 0, within=within, window_size=object(), update=update)
+        return stepped, jnp.zeros(())
 
     return Contestant(_Compiled(name), step, code, window, name)
 
@@ -96,7 +100,7 @@ def _noted(into: list) -> Settle:
 
 def _run(contest: Contest, calls: int, state=None) -> tuple[SimpleNamespace, list[str]]:
     """`calls` calls of `contest` from `state` (a fresh one), with the count it states before each."""
-    state = SimpleNamespace(open=False, within=0, window_size=object()) if state is None else state
+    state = SimpleNamespace(open=False, within=0, window_size=object(), update=0) if state is None else state
     counted = []
     for _ in range(calls):
         counted.append(contest.counted)
@@ -249,10 +253,10 @@ def test_an_update_another_signatures_step_shares_moves_the_contest_on_untimed(f
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _held(contest, 2)
     for _ in ORDER:
-        assert contest.met(0, opened=False)
+        assert contest.met(0, Open())
         state, _ = _run(contest, 1)
         assert state.open
-    assert contest.met(0, opened=False)
+    assert contest.met(0, Open())
     assert ran == [("plan", "challenger")[each] for each in ORDER], ran
     assert settled == [("plan", "challenger", Settled("plan", by="shared updates"), True)], settled
     assert run.compiled.values() == [(contest, "plan")]
@@ -268,10 +272,10 @@ def test_a_contest_joins_an_update_another_step_opened_at_the_plan_of_its_window
                                                                         calls=2))
     contest = Contest(plans, _noted(settled), faked.lay)
     run = _held(contest, 2)
-    assert not contest.met(3, opened=True) and contest.joining is None
-    assert contest.met(4, opened=True)
+    assert not contest.met(3, Open(1, update=0)) and contest.joining is None
+    assert contest.met(4, Open(1, update=0))
     assert run.compiled.values() == [(contest, "challenger")]
-    opened = SimpleNamespace(open=True, within=1, window_size=object())
+    opened = SimpleNamespace(open=True, within=1, window_size=object(), update=0)
     state, _ = _run(contest, 1, opened)
     assert not state.open and contest.at == 0 and contest.joining is None
     assert run.compiled.values() == [(contest, "plan")]
@@ -281,6 +285,25 @@ def test_a_contest_joins_an_update_another_step_opened_at_the_plan_of_its_window
     _run(contest, calls)
     assert [len(each) for each in contest.seconds] == [TIMED, TIMED], contest.seconds
     assert settled == [("challenger", "plan", Settled("challenger", seconds=(2.0, 1.0)), True)], settled
+
+
+def test_an_update_another_layout_ends_and_opens_again_at_its_window_moves_the_contest_on(faked):
+    """At two batches an update, layouts A, B, B, A: the contest, A's step, begins an update; B's step ends
+    it and B's next opens another at the same window; A, met inside that one, reads it as another step's by
+    its name (`Open.update`, the updates committed before it), not by its window's size: its own update
+    moves it on untimed, and it joins B's at the plan of its window, none of its own begun (row 21329: read
+    by its size alone, B's update was A's own, timed as one whole, and A's turn never moved on)."""
+    ran, settled = [], []
+    plans = (_contestant(faked, 2.0, "plan", ran, 1, 2, calls=2),
+             _contestant(faked, 1.0, "challenger", ran, 1, 4, calls=2))
+    contest = Contest(plans, _noted(settled), faked.lay)
+    _held(contest, 2)
+    state, _ = _run(contest, 1)
+    assert state.open and contest.begun and contest.at == 0
+    assert contest.met(2, Open(1, update=1))
+    assert (contest.at, contest.begun, contest.joining, contest.seconds) == (1, False, 0, ([], []))
+    state, _ = _run(contest, 1, SimpleNamespace(open=True, within=1, window_size=object(), update=1))
+    assert not state.open and contest.at == 1 and ran == ["plan", "plan"], ran
 
 
 def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower_than_its_floor(faked):
@@ -306,8 +329,9 @@ def test_a_deferred_challenger_compiles_only_where_the_plans_updates_read_slower
         assert ran == ["plan"] * len(ALONE) and settled == [] and compiled == [], ran
         # Undecided, it meets an update another step opened at its plan's window: its plan joins it, and
         # it decides at the boundary that update's end makes, no compile inside it.
-        assert contest.met(2, opened=True)
-        state, _ = _run(contest, 1, SimpleNamespace(open=True, within=0, window_size=object()))
+        assert contest.met(2, Open(1, update=len(ALONE)))
+        joined = SimpleNamespace(open=True, within=0, window_size=object(), update=len(ALONE))
+        state, _ = _run(contest, 1, joined)
         assert compiled == [] and ran[-1] == "plan" and settled == [], ran
         boundary = state.window_size
         _run(contest, 1 if not compiles else 1 + len(ORDER), state)
@@ -355,12 +379,13 @@ def test_a_fit_admits_the_contests_its_steps_left_hold_and_none_outside_one():
     def run(steps: int | None, checkpointed: bool = False) -> SimpleNamespace:
         return SimpleNamespace(steps=steps, current=0, checkpointed=checkpointed)
 
-    assert contests.admitted(trainer, None) == Contests(False, False)
-    assert contests.admitted(trainer, run(None, checkpointed=True)) == Contests(False, False)
-    assert contests.admitted(trainer, run(len(ORDER) - 1)) == Contests(False, False)
-    assert contests.admitted(trainer, run(len(ORDER))) == Contests(True, False)
-    assert contests.admitted(trainer, run(len(ALONE) + len(ORDER))) == Contests(True, True)
-    assert contests.admitted(trainer, run(None)) == Contests(True, True)
+    assert contests.admitted(trainer, None) == Contests()
+    assert contests.admitted(trainer, run(None, checkpointed=True)) == Contests()
+    assert contests.admitted(trainer, run(len(ORDER) - 1)) == Contests()
+    assert contests.admitted(trainer, run(len(ORDER))) == Contests(challenged=True)
+    both = Contests(challenged=True, deferred=True)
+    assert contests.admitted(trainer, run(len(ALONE) + len(ORDER))) == both
+    assert contests.admitted(trainer, run(None)) == both
 
 
 def test_a_cooldowns_steps_run_the_runs_plan_and_leave_its_contest_as_it_was(faked):
@@ -392,7 +417,7 @@ def test_an_inspected_update_counts_for_neither_plan_and_each_is_timed_over_its_
     plans = (_contestant(faked, 2.0, "plan", ran, 1, 2), _contestant(faked, 1.0, "challenger", ran, 1, 4))
     contest = Contest(plans, _noted(settled), faked.lay)
     _held(contest, 2)
-    state = SimpleNamespace(open=False, within=0, window_size=object())
+    state = SimpleNamespace(open=False, within=0, window_size=object(), update=0)
     for update in range(2 * len(ORDER)):
         state, _ = contest(state, None, sampled=update % 2 == 0)
     assert ran == [("plan", "challenger")[each] for each in ORDER for _ in range(2)], ran
@@ -406,14 +431,15 @@ def test_a_search_under_autopgle_holds_no_challenger_beside_the_plan_it_guides()
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0))
     search = FitSearch(lambda *args, **kwargs: pytest.fail("the search lowers nothing here"),
                        lambda _: None, trainer.objective, trainer.device_mesh, xla_defaults=False,
-                       narrow=True, ns_group=None, base=None, resumed=None, contests=Contests(True, True))
+                       narrow=True, ns_group=None, base=None, resumed=None,
+                       contests=Contests(challenged=True, deferred=True))
     assert search.timed
     enabled = jax.config.jax_enable_pgle
-    jax.config.update("jax_enable_pgle", True)
+    jax.config.update("jax_enable_pgle", val=True)
     try:
         assert not search.timed
     finally:
-        jax.config.update("jax_enable_pgle", enabled)
+        jax.config.update("jax_enable_pgle", val=enabled)
 
 
 def test_a_contests_runs_steps_launch_each_plans_record_made_once_by_the_plan_that_ran(faked):
@@ -454,16 +480,28 @@ def test_a_reprice_on_attached_gpus_compiles_no_place_past_the_challenger_it_hol
     def plan(split: int, prepare: object) -> SimpleNamespace:
         return SimpleNamespace(split=split, prepare=prepare, commit=None, sampled=None)
 
-    search = SimpleNamespace(timed=True, relaid=True, challenger=None, asked=[], current="fit")
-    search.at = lambda place: setattr(search, "current", place)
-    search.rung_now = search.rung = lambda: search.current
-    search.cheaper = lambda split, priced: True
-    search.fits_here = lambda split: compiled.append(search.current) or True
-    search.found = lambda split: plan(split, object() if search.current == "unlike" else None)
-    named: list[str] = []
+    def searched(contests: Contests) -> SimpleNamespace:
+        search = SimpleNamespace(timed=True, relaid=True, challenger=None, deferral=None, asked=[],
+                                 standing="fit", contests=contests, folded={})
+        search.at = lambda place: setattr(search, "standing", place)
+        search.rung_now = search.rung = lambda: search.standing
+        search.current = lambda: {"place": search.standing}
+        search.cheaper = lambda split, priced: True
+        search.fits_here = lambda split: compiled.append(search.standing) or True
+        search.found = lambda split: plan(split, object() if search.standing == "unlike" else None)
+        return search
+
+    search, named = searched(Contests(challenged=True)), []
     assert attempted(search, order(), named, Priced(None, 2, 1.0, None)) == 2
     assert compiled == named == ["unlike", "alike"] and told == [Tried.UNLIKE], (compiled, told)
-    assert search.current == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
+    assert search.standing == "fit" and search.challenger.split == 4 and search.challenger.prepare is None
+    # A run that holds its plan's updates alone first holds the order's first place uncompiled, with the
+    # floor of an update there, which only the plan's timed updates rule out (row 21331).
+    told.clear(), compiled.clear()
+    search = searched(Contests(challenged=True, deferred=True))
+    assert attempted(search, order(), [], Priced(None, 2, 1.0, Floor(1.0, 1.0, 0.0))) == 2
+    assert (compiled, told, search.challenger, search.standing) == ([], [], None, "fit")
+    assert search.deferral == Deferral(4, {"place": "unlike"}, 4.0), search.deferral
 
 
 @pytest.mark.mesh(devices=2)

@@ -245,7 +245,7 @@ class Stepping[LossT, EffectsT]:
     shape: RunShape
     validation: Callable[[TrainState], Validation]
     admitting: _cache.Carried
-    contests: Contests = dataclasses.field(default_factory=lambda: Contests(False, False))
+    contests: Contests = dataclasses.field(default_factory=Contests)
     """The contests the fit running the step admits of its plans (`dew.training.contest.admitted`)."""
     """The trace states the compile this step is made in stood in (`_cache.carried`), which every admission
     of its batches is made under (`dew.training.compiler.admit_batch`): its compile's, its AutoPGLE trial's
