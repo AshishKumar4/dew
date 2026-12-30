@@ -219,6 +219,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     fake.rung = lambda: remat_record(fake.current.modules[0].remat)
     fake.short = lambda rung: (1, rung)
     fake.gather = lambda value: [value]
+    fake.timed = False  # A compile-only search, which estimates: attached devices time the two instead.
 
     # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s exposed and 0.5 s
     # hideable, at fewest 0.2 s beside the longer of 0.8 s and 1 s.
@@ -240,7 +241,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2))
+        priced = Priced(None, 2, fitted.least(2), None)
         return attempted(fake, defaulted(fake, lighter, 2), named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")
@@ -2143,7 +2144,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     with t_base._compiler.recording_pretrace():
         t_base.compile(t_base.place()[0], BATCH)
     base_info = t_base._compiler._last_pretrace
-    assert base_info is not None and t_base.executable is not None and t_base._shape.split is not None
+    assert base_info is not None and t_base.executable is not None and t_base._shape.decided is not None
     mesh = t_base.device_mesh
     devs = list(mesh.devices.flat)
     target = gpu_target()
@@ -2152,7 +2153,7 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
         base_info.digest, target=target, devices=devs, mesh_shape=mesh.shape, links=links,
         gathered=base_info.gathered, inspection=base_info.inspection,
         sampled_passes=base_info.sampled_passes, staging_sites=base_info.staging_sites,
-        split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
+        split=t_base._shape.decided, rung=base_info.rung, examples=base_info.examples,
     )
     ahead1 = AheadOfTime(
         target.generation, len(devs), dict(mesh.shape), "a" * 64,

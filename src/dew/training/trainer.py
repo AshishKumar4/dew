@@ -137,10 +137,12 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
+from dew.training._windows import resumed_stepping
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs, saves_landed
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
+from dew.training.contest import contested, contests_ended
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -1081,7 +1083,8 @@ class Trainer(Generic[Loss, Effects]):
         (`_planned_afresh`) and a later phase's off the loop (`dew.training.ahead.LaterPlans`): at the
         split the run was given, or the planner's for its own passes; a ramp's batches read whole (`staged`),
         the split given kept for a later fit."""
-        return dataclasses.replace(self._shape, split=1 if self._shape.ramp else self._given_split)
+        return dataclasses.replace(self._shape, split=1 if self._shape.ramp else self._given_split,
+                                   taken=None)
 
     def _update_known(self) -> None:
         """Refuse a state or a step of an update of tokens before a loader states the token batches it pools
@@ -1103,17 +1106,17 @@ class Trainer(Generic[Loss, Effects]):
         at its batch's phase's pass count (`PhasePasses.scoped`), drained, agreed (`StepCompiler.drained`)."""
         return self._compiler.drained(self._compiled_step, state, batch, trials, self.passes_words(state))
 
-    def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None,
-                       words: tuple[int, ...]) -> CompiledStep:
+    def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None, words: tuple[int, ...],
+                       run: FitRun | None = None) -> CompiledStep:
         """`compile`'s step, its pass counts drawn under `words` (`passes_words`, a fit's own), each state it
-        returns bound to them (`DrawBindings`)."""
+        returns bound to them (`DrawBindings`), its plan the trainer's, a fit's contested (`contested`)."""
         self._update_known()
         self._handed_ahead()
         _compiler.admit_batch(self.objective, batch, state.updates,
                               has_device_steps=bool(self.phase_passes.steps(batch)), under=_cache.carried())
         with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
-            compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
-        assert compiled.step is not None
+            compiled = self._compiler.compile(self._stepping(), state, batch, trials)
+            compiled = contested(self, compiled, run, batch)
         return self._compiler.drawing(compiled, words, functools.partial(self._pass_draws.bind, words=words))
 
     @ruled
@@ -1137,11 +1140,10 @@ class Trainer(Generic[Loss, Effects]):
         return planned
 
     def _took(self, compiled: Compiled) -> Compiled:
-        """Take what a compile found: its result the trainer's last (`plan`, `memory`, `executable`,
-        `step_flops`, `links`), the microbatches it decided the run's from here on, and the state its plan
-        holds between steps its validation where it planned one."""
+        """Take a compile's result as the trainer's last (`plan`, `memory`, `executable`, `step_flops`,
+        `links`; its split `RunShape.taken`), and its plan's validation of the state between steps."""
         self._compiled = compiled
-        self._shape = dataclasses.replace(self._shape, split=compiled.split)
+        self._shape = dataclasses.replace(self._shape, taken=compiled.split, laid=None)
         if compiled.validation is not None:
             self.validation = compiled.validation
         return compiled
@@ -1296,7 +1298,7 @@ class Trainer(Generic[Loss, Effects]):
                         admitted = resuming(self, step, training)
             if plan is None:
                 plan = self._fit_plan(dataset, startup=startup, **asked)
-            run = FitRun(startup.began, startup, compilation_cache=cache)
+            run = FitRun(startup.began, startup, compilation_cache=cache, steps=plan.steps)
             run.resumed = admitted
             # A refit starts at its original split. The restored window binds its own at compile time.
             self._planned_afresh()
@@ -1460,7 +1462,7 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
-        run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.split or 1)
+        run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.decided or 1)
         run.rolls_back = self._rolls_back
         if self.checkpoints is not None and initial is not None:
             run.window_handed(state, interval, self.rollout, handed_start(
@@ -1573,7 +1575,7 @@ class Trainer(Generic[Loss, Effects]):
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
                                  kept_paths=leaf_paths(checked(abstract)), skips_nonfinite=skip,
-                                 window=(self._shape.split or 1) * self.accumulation)
+                                 window=(self._shape.windowed or 1) * self.accumulation)
         live = self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
         live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
         return live
@@ -1604,7 +1606,7 @@ class Trainer(Generic[Loss, Effects]):
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else functools.partial(
                         saves_landed, self, checkpoints, run.current)),
-                    ("Display", self._display.close))
+                    ("Display", self._display.close), ("Contests", functools.partial(contests_ended, run)))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],
                       primary=error)
@@ -1641,9 +1643,9 @@ class Trainer(Generic[Loss, Effects]):
             if self.host_master:
                 admit_companion(self.state_mesh)
             # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
-            self._shape = _compiler.resumed_stepping(
+            self._shape = resumed_stepping(
                 self._stepping(), int(initial.window_size), held=initial.window is not None,
-                pools=bool(occupied(initial.window)),
+                pools=bool(update_open(initial, "a handed state's split")),
                 replicas=initial.inner is not None and int(initial.step) > 0).shape
             # A supplied state's trees are held as dicts too (`initial_state`), its optimizer's and
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
@@ -1921,7 +1923,7 @@ class Trainer(Generic[Loss, Effects]):
     def _fitting(self, state: TrainState, batch: Batch) -> Validation:
         """The report of the whole state (`_whole_validated`) in the first split its devices hold."""
         refusals = []
-        for split in splits(self._shape.cut, batch, self.device_mesh, self.microbatches, self._shape.split):
+        for split in splits(self._shape.cut, batch, self.device_mesh, self.microbatches, self._shape.decided):
             try:
                 return self._whole_validated(state, batch, split)
             except LayoutRefused as refused:
@@ -2427,12 +2429,13 @@ class Trainer(Generic[Loss, Effects]):
     def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]],
                       state: TrainState, batch: Batch, run: FitRun, interval: Interval,
                       reported: int | None = None) -> tuple[CompiledStep, CountedFlops | None, TrainState]:
-        """Return this signature's step and FLOPs and the state to step. Settle evaluation work
-        before a new signature can change the model or its plan. AutoPGLE may replace the original
-        state with its trial copy, including after a ramp changes the window."""
+        """Return this signature's step (at an open update's split, `FitRun.keyed`) and FLOPs and the state
+        to step. Settle evaluation work before a new signature can change the model or its plan. AutoPGLE
+        may replace the original state with its trial copy, including after a ramp changes the window."""
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
-        if signature not in compiled:
+        key, opened = run.keyed(signature, state, self.accumulation, lambda: self._compiler.plan_of(batch))
+        if key not in compiled:
             run.wait_for_evaluation(interval)
         later = (None if signature in compiled or self._later is None  # its phase's plan off the loop
                  else self._later.waited(self.phase_passes.phase, signature))
@@ -2450,7 +2453,7 @@ class Trainer(Generic[Loss, Effects]):
             self._compiler.settle_with(later)
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
-        if signature not in compiled:
+        if key not in compiled:
             if self.rollout is None or self.phase_passes.device:
                 # Each step the run has not compiled checks its batch against what the objective declares, a
                 # later ramp's, schedule's or cooldown's as the first; rollouts with device steps check
@@ -2461,26 +2464,25 @@ class Trainer(Generic[Loss, Effects]):
             # peers' never meet. Its batch was admitted on the host as its prefetch read it (`_prefetched`).
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
-            with region("compile"), run.held(), _compiler.host_admitted():
-                step = self._compiled_step(state, batch, trials, run.passes_words)
-            planned = None if self._compiled is None else self._compiled.planned
-            counted = None if self._compiled is None else self._compiled.counted
-            run.hold_step(signature, (step, counted), self.executable, planned,
-                          self.phase_passes.program)
+            with (region("compile"), run.held(), _compiler.host_admitted(),
+                  self._compiler.plan_kept(batch, key != signature)):
+                step = self._compiled_step(state, batch, trials, run.passes_words, None if opened else run)
+            planned, counted = (made.planned, made.counted) if (made := self._compiled) else (None, None)
+            run.hold_step(key, (step, counted), self.executable, planned, self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
             links = {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
-            run.signatures[signature] = signature_digest(signature)
+            run.signatures[key] = signature_digest(key)
             self._report(StepCompiled(seconds, recompute_record(self.objective), links, self.memory,
-                                      self.plan, run.signatures[signature]),
+                                      self.plan, run.signatures[key]),
                          int(trials.state.step) if reported is None else reported)
             self._unproven = True
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
         # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
         run.placed_ahead()
         # The step compiled for this batch's signature, which a profile window that stops after it names.
-        run.signature = run.signatures.get(signature)
-        return (*self._compiler.drawn(compiled[signature], interval, run.current), trials.state)
+        run.signature = run.signatures.get(key)
+        return (*self._compiler.drawn(compiled[key], interval, run.current), trials.state)
 
     def _report(self, value: Record, step: int, after: Callable[[], None] | None = None) -> None:
         """Hand one record to the tracker on rank zero, then agree with the pool.

@@ -13,22 +13,24 @@ import pytest
 from jax.sharding import Mesh
 
 from dew.nn.kernels.generation import assumed, device_generation, gpu_mesh, gpu_target, routes, runtime_facts
-from dew.nn.kernels.lowered import custom_calls
 from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
 
-def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
-    """A dense projection lowered for a GPU, where it is one kernel's launch: its roofline is no less than its
-    product takes at the GPU's peak, nor than its weights take to read, which XLA's cost analysis sees
-    neither of (it counts a custom call as -1); and looped, in either branch of a conditional, the launch
-    counts once, as that analysis counts what lies beside it."""
+def test_a_compiled_programs_seconds_take_its_kernels_at_their_work_and_each_loop_at_its_trips():
+    """A dense projection compiled for a GPU, one kernel's launch: its seconds as its compiled module states
+    its work (`repricing.compiled_seconds`) are no less than its product takes at the GPU's peak, nor than
+    its weights take to read (`instrumentation.traffic`); and looped four times, in either branch of a
+    conditional, its launch counts at each trip of the loop, the costlier branch once a trip (row 21183: the
+    uncompiled program's roofline, XLA's analysis of it, counted a loop's body once, whatever its trips)."""
+    from kernel_compile import lowered_for
+
     from dew.nn.dense import Dense
+    from dew.training.repricing import compiled_seconds
 
     layer = Dense(1024, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
     def looped(params, x):
         def either(x, _):
@@ -37,21 +39,61 @@ def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
 
         return jax.lax.scan(either, x, length=4)[0]
 
+    target = gpu_target("sm90")
+
     def seconds(function, rows: int) -> float:
         x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
         params = jax.eval_shape(layer.init, jax.random.key(0), x)
-        with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-            lowered = jax.jit(function).trace(params, x).lower(lowering_platforms=("cuda",))
-            taken = instrumentation.roofline(lowered, gpu_target())
-        assert taken is not None and custom_calls(lowered)
+        taken = compiled_seconds(lowered_for(function, (params, x), "sm90").compile(), target)
+        assert taken is not None
         return taken
 
-    target = gpu_target("sm90")
     many, few = 1 << 16, 64
     product = 2 * many * 1024 * 1024 / target.bf16_peak
-    for function in (layer.apply, looped):
-        assert product <= seconds(function, many) < 2 * product
+    assert product <= seconds(layer.apply, many) < 2 * product
+    assert 4 * product <= seconds(looped, many) < 8 * product
     assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
+
+
+def test_a_count_whose_read_failed_is_let_go_alone_and_a_traffic_asked_apart_lives_on():
+    """A program whose first read of its module fails, as a plugin's can, while its count reads it, and a
+    reprice asks its traffic meanwhile, read apart (`instrumentation.traffic`): the count fails and is let
+    go, so a later ask counts it again; the traffic, held apart, is read and kept (row 21183: the traffic
+    shared the count's entry, which its failure left holding the failed count for every later ask)."""
+    import itertools
+    import threading
+
+    compiled = jax.jit(lambda x: x @ x).lower(jax.ShapeDtypeStruct((64, 64), jnp.float32)).compile()
+    reading, asked = threading.Event(), threading.Event()
+
+    class Unready(type(compiled)):
+        """`compiled`, its first read of its placements, once `reading`, held till `asked` and then failed."""
+
+        def __init__(self):  # Not the stage's own: `compiled`'s, every field it holds read as it is.
+            for owner in type(compiled).__mro__:
+                for name in getattr(owner, "__slots__", ()):
+                    if name != "__weakref__" and hasattr(compiled, name):
+                        object.__setattr__(self, name, getattr(compiled, name))
+            self.__dict__.update(getattr(compiled, "__dict__", {}))
+            self.reads = itertools.count()
+
+        @property
+        def input_shardings(self):
+            if next(self.reads) == 0:
+                reading.set()
+                asked.wait(60)
+                raise RuntimeError("the plugin has not stated its module yet")
+            return compiled.input_shardings
+
+    unready = Unready()
+    count = instrumentation.counting(unready)
+    assert reading.wait(60)
+    moved = instrumentation.traffic(unready)
+    asked.set()
+    assert isinstance(count.exception(timeout=60), RuntimeError)
+    assert moved.result(timeout=60) >= 2 * 64 * 64 * 4 and instrumentation.traffic(unready) is moved
+    again = instrumentation.counting(unready)
+    assert again is not count and again.result(timeout=60) == instrumentation.counting(compiled).result()
 
 
 def _stated_doubled():
@@ -135,6 +177,68 @@ def test_a_compiled_gemm_reports_the_kernel_that_ran_its_rime_candidate(explicit
     ran_rime = bool(native_kernels(assembled.binaries(compiled)))
     assert planned and ("rime" in planned) == ran_rime, (launches, ran_rime)
     assert ran_rime == explicit, launches
+
+
+class _Moduleless(jax.stages.Compiled):
+    """A compiled program no module of which a count can read, placed on `platform`: Rime's plan (its
+    plugin's, `dew.telemetry.hlo.rime_compiled`), its cost stated; or a compile-only executable holding no
+    runtime one (`dew.telemetry.hlo.compiled_modules`)."""
+
+    def __init__(self, platform: str):
+        self.placed = (SimpleNamespace(device_set=[SimpleNamespace(platform=platform)]),)
+
+    @property
+    def input_shardings(self):
+        return self.placed
+
+    @property
+    def output_shardings(self):
+        return ()
+
+    def cost_analysis(self):
+        return {"hardware_flops": 64.0, "bounded_flops": 0.0, "unsized_launches": 0.0}
+
+    def runtime_executable(self):
+        return None
+
+
+@pytest.mark.parametrize("platform", ["rime_cuda", "cpu"], ids=["rime plan", "compile-only"])
+def test_a_program_no_module_states_leaves_its_launches_unread_and_its_candidates_standing(platform):
+    """A program whose launches no module states, Rime's plan or an executable holding no module, has them
+    unread (None), not none launched (row 21189: read as an empty tuple, a run's report said it launched
+    nothing in place of its lowering's candidates): a step of it reports none (`LaunchedStep.report`), and
+    a lowering's report of it stays its candidates (`realized`)."""
+    from dew.training._lowering import LaunchedStep, realized
+
+    program = _Moduleless(platform)
+    assert instrumentation.launching(program).result() is None
+    assert LaunchedStep((), (("step", instrumentation.launching(program)),)).report() is None
+    candidates = kernel_report(())
+    assert realized(candidates, program) is candidates and not candidates.launched
+
+
+def test_a_steps_report_holds_the_launches_of_every_program_its_plan_dispatches():
+    """A step's report holds the launches of each program its plan holds by its role (`Planned.inventory`:
+    the step, its prepare, its sampled step, its commit), here one matmul of its own shape each (row 21195:
+    the step's program alone was read, its companions' launches left out of what the run records); a host
+    step's, which plans none, its one program's."""
+    from dew.training._lowering import launched_step
+
+    shapes = {"step": (16, 32, 8), "prepare": (24, 16, 40), "commit": (8, 48, 24)}
+    programs = {role: jax.jit(jnp.matmul).lower(jax.ShapeDtypeStruct((m, k), jnp.float32),
+                                                jax.ShapeDtypeStruct((k, n), jnp.float32)).compile()
+                for role, (m, k, n) in shapes.items()}
+    planned = SimpleNamespace(candidate=SimpleNamespace(kernels=SimpleNamespace(routes=())),
+                              inventory=lambda: tuple(programs.items()))
+
+    def launched(report) -> tuple[int, float]:
+        """The calls and FLOPs a report's launches hold."""
+        launches = report.record()["launches"]
+        return sum(each["calls"] for each in launches), sum(each["flops"] for each in launches)
+
+    assert launched(launched_step(planned, programs["step"]).report()) == (
+        len(shapes), sum(2.0 * m * k * n for m, k, n in shapes.values()))
+    assert launched(launched_step(None, programs["step"]).report()) == (1, 2.0 * 16 * 32 * 8)
 
 
 def _expert_layer_step(rows: int):

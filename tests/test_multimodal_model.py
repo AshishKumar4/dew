@@ -265,18 +265,45 @@ def test_a_factorys_scalar_argument_reads_as_the_member_its_parameter_declares()
     """A record of a factory function reads each scalar argument as its parameter's annotation reads it, as a
     field's own does: a union of data and an enum, the enum's member by its value; an enum or a duration
     declared alone, optional or not, the member (row 21204: a function's text was passed as written but where
-    it declared a duration, `"fast"` handed to a `Mapping[str, JSON] | Mode` parameter as the text). A union
-    of two members either text spells keeps it as written."""
+    it declared a duration, `"fast"` handed to a `Mapping[str, JSON] | Mode` parameter as the text), a flag a
+    boolean enum's member where its parameter declares one (row 21220: a flag was passed as written whatever
+    its parameter declared). A union of two members either spells keeps it as written, a flag a plain `bool`
+    parameter's."""
     from dew._records import recorded_duration
     from dew.registry import from_record
 
     five = datetime.timedelta(minutes=5)
     made = {"_moded_by": (_Moded, "fast", _Mode.FAST), "_mode_by": (_Moded, "fast", _Mode.FAST),
             "_timed_by": (_Timed, recorded_duration(five), five),
-            "_spelled_by": (_Spelled, "fast", "fast")}
+            "_spelled_by": (_Spelled, "fast", "fast"), "_switched_by": (_Switched, True, _Switch.ON),
+            "_flagged_by": (_Switched, True, True), "_either_by": (_Switched, False, False)}
     for factory, (built, argument, held) in made.items():
         record = {"class": f"{__name__}:{factory}", "fields": {"held": argument}}
         assert from_record(built, record) == built(held), (factory, from_record(built, record))
+
+
+class _Switch(enum.Enum):
+    ON = True
+    OFF = False
+
+
+@dataclasses.dataclass(frozen=True)
+class _Switched:
+    """A record holding a mapping, a flag or a boolean enum's member, which it records as its flag."""
+
+    held: Mapping[str, JSON] | bool | _Switch
+
+
+def _switched_by(held: Mapping[str, JSON] | _Switch) -> _Switched:
+    return _Switched(held)
+
+
+def _flagged_by(held: bool) -> _Switched:
+    return _Switched(held)
+
+
+def _either_by(held: bool | _Switch) -> _Switched:
+    return _Switched(held)
 
 
 def _moded_by(held: Mapping[str, JSON] | _Mode) -> _Moded:

@@ -423,7 +423,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     with fit_base._compiler.recording_pretrace():
         fit_base.fit(batch, steps=1, log_every=1)
     assert fit_base.executable is not None and fit_base._compiler._last_pretrace is not None
-    assert fit_base._shape.split is not None
+    assert fit_base._shape.decided is not None
     fit_exe = fit_base.executable
     fit_info = fit_base._compiler._last_pretrace
     cpu_devices = list(cpu_mesh.devices.flat)
@@ -433,7 +433,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         fit_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
         links=fit_links, gathered=fit_info.gathered, inspection=fit_info.inspection,
         sampled_passes=fit_info.sampled_passes, staging_sites=fit_info.staging_sites,
-        split=fit_base._shape.split, rung=fit_info.rung, examples=fit_info.examples)
+        split=fit_base._shape.decided, rung=fit_info.rung, examples=fit_info.examples)
     assert fit_key is not None
     fit_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic",
@@ -631,7 +631,7 @@ def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
     with ex_trainer._compiler.recording_pretrace():
         ex_trainer.fit(dataset, examples=n_rows, log_every=1)
     assert ex_trainer.executable is not None and ex_trainer._compiler._last_pretrace is not None
-    assert ex_trainer._shape.split is not None
+    assert ex_trainer._shape.decided is not None
     ex_info = ex_trainer._compiler._last_pretrace
     assert ex_info.examples == n_rows
     cpu_devices = list(cpu_mesh.devices.flat)
@@ -641,7 +641,7 @@ def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
         ex_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
         links=ex_links, gathered=ex_info.gathered, inspection=ex_info.inspection,
         sampled_passes=ex_info.sampled_passes, staging_sites=ex_info.staging_sites,
-        split=ex_trainer._shape.split, rung=ex_info.rung, examples=ex_info.examples)
+        split=ex_trainer._shape.decided, rung=ex_info.rung, examples=ex_info.examples)
     assert ex_key is not None and ex_key["examples"] == n_rows
     ex_exe = ex_trainer.executable
     ahead_ex = AheadOfTime(
@@ -1003,7 +1003,7 @@ def _check_prepare_code_pretrace_and_streaming(
     streamed host-master `split` preparation."""
     from dew.distributed.batches import placed_abstract
     from dew.nn.kernels import generation
-    from dew.telemetry.instrumentation import StepFlops, roofline
+    from dew.telemetry.instrumentation import StepFlops
     from dew.training import (
         Layout,
         Trainer,
@@ -1014,7 +1014,7 @@ def _check_prepare_code_pretrace_and_streaming(
     )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
-    from dew.training.repricing import update_seconds
+    from dew.training.repricing import compiled_seconds, update_seconds
     from dew.training.startup import Startup
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1038,16 +1038,13 @@ def _check_prepare_code_pretrace_and_streaming(
         assert adm_tr._compiler.ahead is None
 
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    prep_lowered = planned.prepare.lowered
-    assert planned.candidate.program is not None and prep_lowered is not None
-    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`).
-    cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered, commit=None)
-    step, prep = (roofline(lowered, h100, planned.candidate.share)
-                  for lowered in (planned.candidate.program, prep_lowered))
+    # A logical step's prepare priced once beside each microbatch's program (`repricing.update_seconds`), each
+    # as its compiled module states its work.
+    prepared = planned.prepare.executable
+    step, prep = (compiled_seconds(executable, h100) for executable in (planned.executable, prepared))
     assert step is not None and prep is not None and prep > 0
-    assert update_seconds(cand_with_prep, 2, h100) == 2 * step + prep
-    unprepared = dataclasses.replace(cand_with_prep, prepare=None)
-    assert update_seconds(unprepared, 2, h100) == 2 * step
+    assert update_seconds(planned.executable, [prepared], 2, h100) == 2 * step + prep
+    assert update_seconds(planned.executable, [], 2, h100) == 2 * step
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
@@ -1165,7 +1162,7 @@ def _check_pretrace_resource_refusal_and_restore(
     with tp_base._compiler.recording_pretrace():
         tp_base.fit(batch, steps=1, log_every=1)
     assert tp_base.executable is not None and tp_base._compiler._last_pretrace is not None
-    assert tp_base._shape.split is not None
+    assert tp_base._shape.decided is not None
     tp_info = tp_base._compiler._last_pretrace
     tp_devices = list(tp_cpu_mesh.devices.flat)
     tp_target = gpu_target()
@@ -1173,7 +1170,7 @@ def _check_pretrace_resource_refusal_and_restore(
         tp_info.digest, target=tp_target, devices=tp_devices, mesh_shape=tp_cpu_mesh.shape,
         links={"tensor": artifact_link}, gathered=tp_info.gathered, inspection=tp_info.inspection,
         sampled_passes=tp_info.sampled_passes, staging_sites=tp_info.staging_sites,
-        split=tp_base._shape.split, rung=tp_info.rung, examples=tp_info.examples)
+        split=tp_base._shape.decided, rung=tp_info.rung, examples=tp_info.examples)
     assert tp_key is not None
     tp_ahead = AheadOfTime(
         tp_target.generation, len(tp_devices), dict(tp_cpu_mesh.shape), "synthetic-tp",
@@ -1355,7 +1352,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     with short_tr._compiler.recording_pretrace():
         short_tr.fit(batch, steps=2, log_every=2)
     assert short_tr.executable is not None and short_tr._compiler._last_pretrace is not None
-    assert short_tr._shape.split is not None
+    assert short_tr._shape.decided is not None
     short_info = short_tr._compiler._last_pretrace
     cpu_devices = list(cpu_mesh.devices.flat)
     cpu_target = ahead_mod.gpu_target()
@@ -1364,7 +1361,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
         short_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
         links=b1_links, gathered=short_info.gathered, inspection=short_info.inspection,
         sampled_passes=short_info.sampled_passes, staging_sites=short_info.staging_sites,
-        split=short_tr._shape.split, rung=short_info.rung, examples=short_info.examples)
+        split=short_tr._shape.decided, rung=short_info.rung, examples=short_info.examples)
     assert b1_key is not None
     b1_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "b1-synthetic",

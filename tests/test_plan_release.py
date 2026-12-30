@@ -113,3 +113,26 @@ def test_a_muon_run_that_states_its_stacks_group_keeps_it(monkeypatch):
     groups = [probe["ns_group"] for probe in plan["probes"]]
     assert plan["ns_group"] is None and plan["remat"] is not None, plan
     assert groups and 1 not in groups, groups
+
+
+def test_a_copy_release_is_asked_where_every_process_assents_to_one_split():
+    """A release of a rung's narrow copies is asked where, at one split the pool missed, every process
+    either fits already, which the release leaves fitting, or missed by no more than its copies free
+    (`FitSearch.release_covers`; row 21196: a process that fit vetoed it, though the release covers every
+    short one); not where each process's coverable miss is at another split, nor where one's room there is
+    unread."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch
+
+    def covers(mine: list[tuple[int, int | None]], theirs: list[int]) -> bool:
+        """This process's probes of the rung, each its split and room, beside the splits the other assents
+        to; every probe a miss of the pool's, its copies freeing 8 bytes."""
+        probes = [SimpleNamespace(rung_key="r", fits=False, split=split, headroom=room, copies=8)
+                  for split, room in mine]
+        return FitSearch.release_covers(SimpleNamespace(probes=probes, gather=lambda value: [value, theirs]),
+                                        "r")
+
+    assert covers([(2, 10)], [2]) and covers([(2, -5)], [2])
+    assert not covers([(2, -5), (4, -20)], [4])
+    assert not covers([(2, None)], [2]) and not covers([(2, -9)], [2])
